@@ -4,7 +4,7 @@ EXTENDS Naturals
 VARIABLES
   stock,              \* Redis coupon:{id}:stock (0..1)
   claimedRedis,       \* Redis coupon:{id}:claims[user] (0..1)
-  token,              \* "none" | "raw" | "proc" | "cons"
+  token,
   rollbackGuard,      \* BOOLEAN: coupon:{templateId}:rollback:{userCouponId}
   pendingSend,        \* BOOLEAN: claim() between Lua deduct and Kafka ack/timeout
   mqClaim,            \* BOOLEAN: CouponClaimMessage in Kafka
@@ -78,10 +78,9 @@ ClaimKafkaTimeoutRollback ==
 TokenTtlExpire ==
   /\ token = "raw"
   /\ ~pendingSend
-  /\ token' = "none"
+  /\ token' = "expired"
   /\ UNCHANGED <<stock, claimedRedis, rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
 
-\* 4. CouponClaimConsumer.onMessage (token_claim.lua, or coupon_expire_compensate.lua when token expired & DB none)
 ConsumeClaim ==
   /\ mqClaim
   /\ mqClaim' = FALSE
@@ -90,11 +89,6 @@ ConsumeClaim ==
           /\ dbReceived' = dbReceived + 1
           /\ token' = "cons"
           /\ UNCHANGED <<stock, claimedRedis, rollbackGuard>>
-     ELSE IF dbCoupon = "none" /\ token = "none" /\ ~rollbackGuard /\ claimedRedis > 0
-     THEN /\ rollbackGuard' = TRUE
-          /\ stock' = stock + 1
-          /\ claimedRedis' = claimedRedis - 1
-          /\ UNCHANGED <<dbCoupon, dbReceived, token>>
      ELSE UNCHANGED <<stock, claimedRedis, rollbackGuard, dbCoupon, dbReceived, token>>
   /\ UNCHANGED <<pendingSend, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
 
@@ -102,11 +96,12 @@ ConsumeClaim ==
 ReconcileStock ==
   /\ ~pendingSend
   /\ ~mqClaim
-  /\ token = "none"
+  /\ token \in {"none", "expired"}
   /\ (stock + dbReceived # 1 \/ claimedRedis # dbReceived)
   /\ stock' = 1 - dbReceived
   /\ claimedRedis' = dbReceived
-  /\ UNCHANGED <<token, rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
+  /\ token' = "none"
+  /\ UNCHANGED <<rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
 
 LockCoupon ==
   /\ dbCoupon = "unused"
@@ -238,9 +233,11 @@ Next ==
 
 \* ===== Invariants =====
 
-\* 1. At rest (no pending send/MQ), Redis stock + DB received == 1 and Redis claims == DB received
 CouponStockConserved ==
-  (~pendingSend /\ ~mqClaim) => (stock + dbReceived = 1 /\ claimedRedis = dbReceived)
+  /\ stock + claimedRedis = 1
+  /\ dbReceived <= claimedRedis
+  /\ (~pendingSend /\ ~mqClaim) =>
+      (claimedRedis = dbReceived + (IF token = "expired" THEN 1 ELSE 0))
 
 SettlementCouponConsistency ==
   /\ (settlement = "locked") <=> (dbCoupon = "locked")

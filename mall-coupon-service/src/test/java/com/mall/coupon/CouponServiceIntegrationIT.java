@@ -1,6 +1,8 @@
 package com.mall.coupon;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.mall.common.constants.RedisKey;
+import com.mall.common.message.CouponClaimMessage;
 import com.mall.coupon.consumer.CouponClaimConsumer;
 import com.mall.coupon.consumer.OrderCancelCouponRefundConsumer;
 import com.mall.coupon.domain.entity.CouponSettlement;
@@ -15,6 +17,7 @@ import com.mall.coupon.mapper.UserCouponMapper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -100,6 +103,46 @@ class CouponServiceIntegrationIT {
 
     @Autowired
     private OrderCancelCouponRefundConsumer refundConsumer;
+
+    @Autowired
+    private StringRedisTemplate redis;
+
+    @Test
+    void replayAfterLegacyGuardExpiryCannotReturnAnotherCouponFromTheSameUser() {
+        long template = 88091L;
+        long user = 88092L;
+        long staleId = 88093L;
+        long keptId = 88094L;
+        LocalDateTime now = LocalDateTime.now();
+        UserCoupon kept = new UserCoupon();
+        kept.setId(keptId);
+        kept.setUserId(user);
+        kept.setTemplateId(template);
+        kept.setExpireTime(now.plusDays(1));
+        kept.setCreateTime(now);
+        kept.setUpdateTime(now);
+        assertEquals(1, userCouponMapper.insert(kept));
+        String stock = RedisKey.couponStock(template);
+        String claims = RedisKey.couponClaimHash(template);
+        String expiredGuard = RedisKey.couponRollbackGuard(template, staleId);
+        redis.opsForValue().set(stock, "0");
+        redis.opsForHash().put(claims, String.valueOf(user), "1");
+        redis.opsForValue().set(expiredGuard, "1");
+        redis.expireAt(expiredGuard, java.time.Instant.EPOCH);
+        assertEquals(false, redis.hasKey(expiredGuard));
+        assertEquals(false, redis.hasKey(RedisKey.couponClaimToken(template, staleId)));
+
+        CouponClaimMessage stale = new CouponClaimMessage();
+        stale.setTemplateId(template);
+        stale.setId(staleId);
+        stale.setUserId(user);
+        claimConsumer.onMessage(List.of(stale));
+
+        assertNull(userCouponMapper.selectById(staleId));
+        assertNotNull(userCouponMapper.selectById(keptId));
+        assertEquals("0", redis.opsForValue().get(stock));
+        assertEquals("1", redis.opsForHash().get(claims, String.valueOf(user)));
+    }
 
     @Test
     void contextAndMapperSql_shouldWorkAgainstRealMysqlWithFlyway() {
