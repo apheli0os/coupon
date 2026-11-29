@@ -1,0 +1,235 @@
+{
+  "started_at": "2026-11-29T15:03:08.375Z",
+  "id": "mall-kraft-6748fbcb3d23",
+  "image": "apache/kafka:3.7.2",
+  "reserve_gib": 4.5,
+  "limits_mib": {
+    "broker_each": 448,
+    "observer": 192
+  },
+  "minimum_free_gib": 5.213,
+  "topic": "order-failover-probe",
+  "partitions": 1,
+  "rf": 3,
+  "min_isr": 2,
+  "producer_acks": "all",
+  "idempotent_producer": true,
+  "unclean_elections": false,
+  "read_isolation": "read_committed",
+  "acks": [
+    {
+      "key": "before-0",
+      "offset": 0,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-1",
+      "offset": 1,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-2",
+      "offset": 2,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-3",
+      "offset": 3,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-4",
+      "offset": 4,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-5",
+      "offset": 5,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-6",
+      "offset": 6,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "before-7",
+      "offset": 7,
+      "ms_from_kill_request": null
+    },
+    {
+      "key": "after-0",
+      "offset": 8,
+      "ms_from_kill_request": 12026
+    },
+    {
+      "key": "after-1",
+      "offset": 9,
+      "ms_from_kill_request": 12035
+    },
+    {
+      "key": "after-2",
+      "offset": 10,
+      "ms_from_kill_request": 12041
+    },
+    {
+      "key": "after-3",
+      "offset": 11,
+      "ms_from_kill_request": 12050
+    },
+    {
+      "key": "after-4",
+      "offset": 12,
+      "ms_from_kill_request": 12074
+    },
+    {
+      "key": "after-5",
+      "offset": 13,
+      "ms_from_kill_request": 12193
+    },
+    {
+      "key": "after-6",
+      "offset": 14,
+      "ms_from_kill_request": 12220
+    },
+    {
+      "key": "after-7",
+      "offset": 15,
+      "ms_from_kill_request": 12239
+    }
+  ],
+  "reads": [
+    {
+      "key": "before-0",
+      "offset": 0,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-1",
+      "offset": 1,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-2",
+      "offset": 2,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-3",
+      "offset": 3,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-4",
+      "offset": 4,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-5",
+      "offset": 5,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-6",
+      "offset": 6,
+      "ms_from_kill_request": 21156
+    },
+    {
+      "key": "before-7",
+      "offset": 7,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-0",
+      "offset": 8,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-1",
+      "offset": 9,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-2",
+      "offset": 10,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-3",
+      "offset": 11,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-4",
+      "offset": 12,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-5",
+      "offset": 13,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-6",
+      "offset": 14,
+      "ms_from_kill_request": 21157
+    },
+    {
+      "key": "after-7",
+      "offset": 15,
+      "ms_from_kill_request": 21157
+    }
+  ],
+  "metadata": [
+    {
+      "observation": "OBS",
+      "leader_or_error": "1",
+      "isr": "1,2,3",
+      "ms_from_kill_request": null
+    },
+    {
+      "observation": "OBS",
+      "leader_or_error": "2",
+      "isr": "2,3",
+      "ms_from_kill_request": 10695
+    }
+  ],
+  "readiness": [
+    {
+      "at": "2026-11-29T15:03:20.252Z",
+      "observed": "registered=1,2"
+    },
+    {
+      "at": "2026-11-29T15:03:21.583Z",
+      "observed": "registered=1,2,3"
+    }
+  ],
+  "faults": [],
+  "passed": true,
+  "image_id": "sha256:8bd63e1bd445e5e19427a4bdbcc3d23bf6efd774b058a41b36ba87fda7623e34",
+  "broker_dns": [
+    "172.26.0.2        n1  n1",
+    "172.26.0.3        n2  n2",
+    "172.26.0.4        n3  n3"
+  ],
+  "initial": {
+    "leader": 1,
+    "isr": "1,2,3",
+    "controller": 1
+  },
+  "target": "mall-kraft-6748fbcb3d23-n1",
+  "kill_requested_at": "2026-11-29T15:03:22.676Z",
+  "exit_confirmed_ms": 752,
+  "first_new_send_ms": 754,
+  "survivors": {
+    "leader": 2,
+    "isr": "2,3",
+    "controller": 3
+  },
+  "new_leader_observed_ms": 10695,
+  "first_new_ack_ms": 12026,
+  "new_write_latency_ms": 11272,
+  "all_acknowledged_records_read": true,
+  "cleanup_verified": true,
+  "finished_at": "2026-11-29T15:03:56.044Z"
+}
