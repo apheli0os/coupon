@@ -63,8 +63,7 @@ public class CouponClaimConsumer {
                     log.info("领券记录已落库，忽略凭证已过期的重复投递 templateId={} userId={} couponId={}",
                             msg.getTemplateId(), msg.getUserId(), msg.getId());
                 } else {
-                    compensateExpiredTokenQuietly(msg, tokenKey);
-                    log.warn("领券凭证缺失、已被生产端回滚或已过期，拒绝落库并已触发幂等补偿校验 templateId={} userId={} couponId={}",
+                    log.warn("[RECONCILE-ALERT] 历史领券消息缺少可认领凭证且未落库，保留当前库存待模板对账 templateId={} userId={} couponId={}",
                             msg.getTemplateId(), msg.getUserId(), msg.getId());
                 }
                 continue;
@@ -99,27 +98,6 @@ public class CouponClaimConsumer {
         scheduleMarkTokensConsumed(validMessages);
         log.info("领券批量落库完成 received={} valid={} inserted={}",
                 messages.size(), validMessages.size(), totalInserted);
-    }
-
-    private void compensateExpiredTokenQuietly(CouponClaimMessage msg, String tokenKey) {
-        try {
-            long[] res = luaExecutor.parse(luaExecutor.execute(
-                    LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE,
-                    List.of(
-                            RedisKey.couponStock(msg.getTemplateId()),
-                            RedisKey.couponClaimHash(msg.getTemplateId()),
-                            tokenKey,
-                            RedisKey.couponRollbackGuard(msg.getTemplateId(), msg.getId())),
-                    String.valueOf(msg.getUserId()),
-                    RedisKey.ROLLBACK_GUARD_TTL_SECONDS));
-            if (res[0] == 0L) {
-                log.info("领券凭证 TTL 过期，消费端已幂等归还预扣库存 templateId={} userId={} couponId={}",
-                        msg.getTemplateId(), msg.getUserId(), msg.getId());
-            }
-        } catch (Exception e) {
-            log.error("领券凭证过期补偿归还 Redis 库存失败 templateId={} userId={} couponId={}",
-                    msg.getTemplateId(), msg.getUserId(), msg.getId(), e);
-        }
     }
 
     private void scheduleMarkTokensConsumed(List<CouponClaimMessage> messages) {

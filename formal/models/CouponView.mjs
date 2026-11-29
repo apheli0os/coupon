@@ -1,4 +1,4 @@
-export const title = "Coupon Lifecycle (Fixed: Expire Compensate + Reconcile + Recheck + Cancel Refund)";
+export const title = "Coupon Lifecycle and Legacy Token Reconciliation";
 
 export const state = (v) => ({
   Claim: `stock=${v.stock}, db=${v.dbCoupon}, tok=${v.token}, guard=${v.rollbackGuard ? "1" : "0"}`,
@@ -11,7 +11,7 @@ export const step = (action) => {
     case "ClaimKafkaAck": return "Kafka ack";
     case "ClaimKafkaTimeoutRollback": return "Kafka timeout -> guarded rollback";
     case "TokenTtlExpire": return "token TTL expires (lag)";
-    case "ConsumeClaim": return "consumer inserts or expire-compensates";
+    case "ConsumeClaim": return "consume with a valid token or defer to reconciliation";
     case "ReconcileStock": return "reconcile job repairs drift";
     case "UseCheckOrderUnpaid": return "Feign pre-check order unpaid";
     case "UseCommitCoupon": return "DB marks coupon used";

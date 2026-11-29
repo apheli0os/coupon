@@ -23,6 +23,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class CouponClaimConsumerTest {
@@ -47,12 +48,8 @@ class CouponClaimConsumerTest {
         when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM),
                 eq(List.of(RedisKey.couponClaimToken(100L, 2L))), eq("2"), any()))
                 .thenReturn(List.of(0L, 0L));
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE),
-                anyList(), eq("1002"), eq(RedisKey.ROLLBACK_GUARD_TTL_SECONDS)))
-                .thenReturn(List.of(1L, 9L));
         when(luaExecutor.parse(List.of(1L, 0L))).thenReturn(new long[]{1L, 0L});
         when(luaExecutor.parse(List.of(0L, 0L))).thenReturn(new long[]{0L, 0L});
-        when(luaExecutor.parse(List.of(1L, 9L))).thenReturn(new long[]{1L, 9L});
         when(userCouponMapper.batchInsertIgnore(any())).thenReturn(1);
         when(templateMapper.incrReceivedBy(100L, 1)).thenReturn(1);
 
@@ -70,38 +67,28 @@ class CouponClaimConsumerTest {
     }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void onMessage_whenTokenExpiredAndNotInDb_shouldCompensateStockInsteadOfSilentlyDropping() {
+    void onMessage_whenLegacyTokenExpiredAndNotInDb_shouldLeaveStockForReconciliation() {
         UserCouponMapper userCouponMapper = mock(UserCouponMapper.class);
         CouponTemplateMapper templateMapper = mock(CouponTemplateMapper.class);
         LuaScriptExecutor luaExecutor = mock(LuaScriptExecutor.class);
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
-        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
-        when(redis.opsForValue()).thenReturn(valueOps);
         UserCouponCacheService cacheService = mock(UserCouponCacheService.class);
 
         CouponClaimMessage expiredMsg = sampleMsg(99L, 100L, 1001L);
         when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM),
                 eq(List.of(RedisKey.couponClaimToken(100L, 99L))), eq("99"), any()))
                 .thenReturn(List.of(0L, 0L));
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE),
-                anyList(), eq("1001"), eq(RedisKey.ROLLBACK_GUARD_TTL_SECONDS)))
-                .thenReturn(List.of(0L, 10L));
         when(luaExecutor.parse(List.of(0L, 0L))).thenReturn(new long[]{0L, 0L});
-        when(luaExecutor.parse(List.of(0L, 10L))).thenReturn(new long[]{0L, 10L});
         when(userCouponMapper.selectById(99L)).thenReturn(null);
 
         CouponClaimConsumer consumer = new CouponClaimConsumer(
                 userCouponMapper, templateMapper, luaExecutor, redis, cacheService);
         consumer.onMessage(List.of(expiredMsg));
 
-        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE),
-                eq(List.of(
-                        RedisKey.couponStock(100L),
-                        RedisKey.couponClaimHash(100L),
-                        RedisKey.couponClaimToken(100L, 99L),
-                        RedisKey.couponRollbackGuard(100L, 99L))),
-                eq("1001"), eq(RedisKey.ROLLBACK_GUARD_TTL_SECONDS));
+        verify(userCouponMapper).selectById(99L);
+        verify(luaExecutor, never()).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE), anyList(), any(), any());
+        verify(userCouponMapper, never()).batchInsertIgnore(any());
+        verifyNoInteractions(templateMapper, redis);
     }
 
     @Test
