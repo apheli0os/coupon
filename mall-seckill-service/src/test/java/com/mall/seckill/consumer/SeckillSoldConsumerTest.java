@@ -2,146 +2,57 @@ package com.mall.seckill.consumer;
 
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
-import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.mapper.SeckillActivityMapper;
+import com.mall.seckill.mapper.AdmissionMapper;
+import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.mapper.SoldContribution;
 import org.junit.jupiter.api.Test;
-import org.redisson.api.RLock;
-import org.redisson.api.RedissonClient;
 import org.springframework.kafka.annotation.KafkaListener;
 
-import java.lang.reflect.Method;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyList;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SeckillSoldConsumerTest {
 
-    @Test
-    void onSoldBatch_shouldDeduplicateByOrderIdAndAggregatePerActivity() throws Exception {
-        SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
-        Map<String, String> stateStore = new ConcurrentHashMap<>();
-        SeckillSoldConsumer consumer = newConsumerWithInMemoryStateMachine(mapper, stateStore);
-
-        consumer.onSoldBatch(List.of(msg(2001L, "O1"), msg(2001L, "O2"), msg(2001L, "O2"), msg(2001L, "O3")));
-
-        verify(mapper).incrSoldBy(2001L, 3);
-    }
+    private final SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
+    private final SeckillSoldConsumer consumer = new SeckillSoldConsumer(mapper, mock(AdmissionMapper.class), mock(AdmissionInventory.class));
 
     @Test
-    void onCancelBatch_shouldDecrementSoldCountAfterSold() throws Exception {
-        SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
-        Map<String, String> stateStore = new ConcurrentHashMap<>();
-        SeckillSoldConsumer consumer = newConsumerWithInMemoryStateMachine(mapper, stateStore);
-
-        consumer.onSoldBatch(List.of(msg(2001L, "O1")));
-        consumer.onCancelBatch(List.of(msg(2001L, "O1"), msg(2001L, "O1")));
-
-        verify(mapper).incrSoldBy(2001L, 1);
-        verify(mapper).decrSoldBy(2001L, 1);
+    void duplicateSalesAndCancelledOrdersDoNotAddContributions() {
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("A", "B"))).thenReturn(List.of(new SoldContribution("B", 0)));
+        consumer.onSoldBatch(List.of(message("A"), message("A"), message("B")));
+        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 3)));
+        verify(mapper).addContributions(1, 3);
     }
 
     @Test
-    void onSoldBatch_mustListenToOrderCreatedTopicAndNotRawSeckillTopic() throws NoSuchMethodException {
-        Method method = SeckillSoldConsumer.class.getMethod("onSoldBatch", List.class);
-        KafkaListener listener = method.getAnnotation(KafkaListener.class);
-        List<String> topics = List.of(listener.topics());
-        assertFalse(topics.contains(CommonConstant.MQ_TOPIC_SECKILL),
-                "销量消费者不得直接监听未落单的原始 seckill-topic，否则超时回滚消息会导致 sold_count 永久虚高");
-        assertTrue(topics.contains(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED),
-                "销量消费者必须监听真实落单后发布的 seckill-order-created-topic");
+    void cancelUsesStoredQuantityAndCreatesTombstoneForUnseenOrders() {
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("A", "B", "C")))
+                .thenReturn(List.of(new SoldContribution("A", 5), new SoldContribution("C", 0)));
+        consumer.onCancelBatch(List.of(message("A"), message("B"), message("C")));
+        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 0), new SoldContribution("B", 0)));
+        verify(mapper).addContributions(1, -5);
+        verify(mapper, never()).addContributions(1, -3);
     }
 
     @Test
-    void cancelArrivingBeforeSold_mustNotLeaveSoldCountInflated() throws Exception {
-        SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
-        AtomicInteger soldCount = new AtomicInteger(0);
-        when(mapper.incrSoldBy(eq(2001L), anyInt())).thenAnswer(inv -> {
-            int delta = inv.getArgument(1);
-            soldCount.addAndGet(delta);
-            return 1;
-        });
-        when(mapper.decrSoldBy(eq(2001L), anyInt())).thenAnswer(inv -> {
-            int delta = inv.getArgument(1);
-            if (soldCount.get() <= 0) {
-                return 0;
-            }
-            soldCount.set(Math.max(0, soldCount.get() - delta));
-            return 1;
-        });
-
-        Map<String, String> stateStore = new ConcurrentHashMap<>();
-        SeckillSoldConsumer consumer = newConsumerWithInMemoryStateMachine(mapper, stateStore);
-
-        consumer.onCancelBatch(List.of(msg(2001L, "O1")));
-        consumer.onSoldBatch(List.of(msg(2001L, "O1")));
-
-        assertEquals(0, soldCount.get(),
-                "取消事件先到达时，sold_count 最终应保持 0，不得在后续建单事件到达后永久残留 +1");
+    void salesListenOnlyToCommittedOrders() throws NoSuchMethodException {
+        var listener = SeckillSoldConsumer.class.getMethod("onSoldBatch", List.class).getAnnotation(KafkaListener.class);
+        assertArrayEquals(new String[]{CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED, CommonConstant.MQ_TOPIC_DURABLE_CREATED}, listener.topics());
     }
 
-    private SeckillSoldConsumer newConsumerWithInMemoryStateMachine(
-            SeckillActivityMapper mapper, Map<String, String> stateStore) throws Exception {
-        LuaScriptExecutor luaExecutor = mock(LuaScriptExecutor.class);
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_SOLD_STATE), anyList(), any(), any()))
-                .thenAnswer(inv -> {
-                    List<String> keys = inv.getArgument(1);
-                    String key = keys.get(0);
-                    String event = String.valueOf((Object) inv.getArgument(2));
-                    String cur = stateStore.get(key);
-                    if ("SOLD".equals(event)) {
-                        if (cur == null) {
-                            stateStore.put(key, "SOLD");
-                            return List.of(1L, 0L);
-                        }
-                        return List.of(0L, 0L);
-                    }
-                    if ("CANCEL".equals(event)) {
-                        if ("SOLD".equals(cur)) {
-                            stateStore.put(key, "CANCELLED");
-                            return List.of(-1L, 0L);
-                        }
-                        if (cur == null) {
-                            stateStore.put(key, "CANCELLED");
-                            return List.of(0L, 0L);
-                        }
-                        return List.of(0L, 0L);
-                    }
-                    return List.of(0L, 0L);
-                });
-        when(luaExecutor.parse(any())).thenAnswer(inv -> {
-            List<?> raw = inv.getArgument(0);
-            return new long[]{((Number) raw.get(0)).longValue(), ((Number) raw.get(1)).longValue()};
-        });
-
-        RedissonClient redisson = mock(RedissonClient.class);
-        RLock lock = mock(RLock.class);
-        when(redisson.getLock(anyString())).thenReturn(lock);
-        when(lock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
-
-        return new SeckillSoldConsumer(mapper, luaExecutor, redisson);
-    }
-
-    private SeckillOrderMessage msg(long activityId, String orderId) {
-        SeckillOrderMessage m = new SeckillOrderMessage();
-        m.setActivityId(activityId);
-        m.setOrderId(orderId);
-        m.setQuantity(1);
-        return m;
+    private SeckillOrderMessage message(String id) {
+        var message = new SeckillOrderMessage();
+        message.setActivityId(1L);
+        message.setOrderId(id);
+        message.setQuantity(3);
+        return message;
     }
 }

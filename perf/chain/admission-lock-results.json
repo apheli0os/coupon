@@ -1,0 +1,502 @@
+{
+  "device": "13th Gen Intel(R) Core(TM) i5-13600KF",
+  "host_logical_cores": "20",
+  "host_memory_gib": "31.79",
+  "after_jar_sha256": {
+    "mall-seckill-service": "478a731d6363475f842ba777f31f875db93505e00bbbd4945dcdb26de1023584",
+    "mall-order-service": "6ce267515c404e4e7afb6fdd4fb2ecb360857dc964bc43ea199bc4a2b4f3bd63",
+    "mall-gateway": "f5a67c5e6951fe0b6fecc3613c472fe047f048b7c9ca68eaeb6ad2b6fc772d5f"
+  },
+  "before_seckill_jar_sha256": null,
+  "gateways": 1,
+  "order_services": 1,
+  "seckill_services": 1,
+  "mysql_data": "tmpfs",
+  "offered_qps": 250,
+  "planned_per_round": 5000,
+  "run_order": [
+    "before1",
+    "before2",
+    "after1",
+    "after2"
+  ],
+  "rounds": {
+    "before1": {
+      "started_at": "2026-11-29T15:46:00.868Z",
+      "sample": {
+        "consumer_counters": {
+          "kafka_consumer_commit_sync_time_ns_total": 1358043500,
+          "mall_order_consumer_to_commit_seconds_sum": 6.9585797,
+          "kafka_consumer_coordinator_commit_total": 864,
+          "hikaricp_connections_acquire_seconds_count": 7007,
+          "hikaricp_connections_acquire_seconds_sum": 0.008996100000000007,
+          "kafka_consumer_fetch_manager_records_consumed_total": 2799,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 2,
+          "order_primary_key_lookups": 3134
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 371054,
+          "innodb_row_lock_waits": 3353,
+          "inventory_for_update_count": 3311,
+          "inventory_for_update_microseconds": 339799491
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-16": 324,
+          "consumer-order-admission-v2-group-15": 336,
+          "consumer-order-admission-v2-group-13": 340,
+          "consumer-order-admission-v2-group-14": 382,
+          "consumer-order-admission-v2-group-11": 365,
+          "consumer-order-admission-v2-group-12": 355,
+          "consumer-order-admission-v2-group-10": 338,
+          "consumer-order-admission-v2-group-9": 359
+        },
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 2799,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_send_to_consumer": {
+            "count": 2799,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 2799,
+            "p99_ms": 9,
+            "bucket_upper_ms": 10
+          }
+        },
+        "phase": "calibration",
+        "activity_id": "2127066557770244096",
+        "rate": 250,
+        "duration_s": 20.303,
+        "planned": 5000,
+        "outcomes": {
+          "accepted": 2799,
+          "http_429_biz_429": 1689,
+          "http_200_biz_2006": 512
+        },
+        "memory_stopped": false,
+        "scheduled": 5000,
+        "minimum_free_gib": 6.67,
+        "accepted_rps": 137.86,
+        "committed_during_window": 2709,
+        "committed_window_rps": 134.78,
+        "admission_p99_ms": 586.37,
+        "visible_sample": 114,
+        "visible_p99_ms": 794.74,
+        "visible_missing": 0,
+        "settled": {
+          "rows": 2799,
+          "users": 2799,
+          "ids": 2799,
+          "sold": 2799,
+          "receipts": 2799,
+          "unsettled_receipts": 0,
+          "remaining": 2501,
+          "frozen": 0
+        },
+        "stock_left": 2501,
+        "initial_stock": 5300,
+        "max_client_inflight": 68,
+        "max_lag": 25,
+        "final_sampled_lag": 0,
+        "gateway_rejections": {
+          "concurrency": 1689,
+          "backlog": 0
+        },
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 14,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 794.74
+          },
+          {
+            "from_s": 5,
+            "probes": 28,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 647.99
+          },
+          {
+            "from_s": 10,
+            "probes": 39,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 639.13
+          },
+          {
+            "from_s": 15,
+            "probes": 33,
+            "missing": 0,
+            "over_2s": 1,
+            "p99_ms": 2116.41
+          }
+        ],
+        "full_windows_within_budget": false,
+        "passes": false
+      }
+    },
+    "before2": {
+      "started_at": "2026-11-29T15:46:59.518Z",
+      "sample": {
+        "consumer_counters": {
+          "kafka_consumer_commit_sync_time_ns_total": 1292171700,
+          "mall_order_consumer_to_commit_seconds_sum": 7.3653687,
+          "kafka_consumer_coordinator_commit_total": 1159,
+          "hikaricp_connections_acquire_seconds_count": 8346,
+          "hikaricp_connections_acquire_seconds_sum": 0.006358100000000005,
+          "kafka_consumer_fetch_manager_records_consumed_total": 3431,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 0,
+          "order_primary_key_lookups": 3799
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 391138,
+          "innodb_row_lock_waits": 3701,
+          "inventory_for_update_count": 3431,
+          "inventory_for_update_microseconds": 379780995
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-16": 433,
+          "consumer-order-admission-v2-group-15": 396,
+          "consumer-order-admission-v2-group-13": 458,
+          "consumer-order-admission-v2-group-14": 415,
+          "consumer-order-admission-v2-group-11": 456,
+          "consumer-order-admission-v2-group-12": 441,
+          "consumer-order-admission-v2-group-10": 420,
+          "consumer-order-admission-v2-group-9": 412
+        },
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 3431,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_send_to_consumer": {
+            "count": 3431,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 3431,
+            "p99_ms": 8,
+            "bucket_upper_ms": 10
+          }
+        },
+        "phase": "calibration",
+        "activity_id": "2127066803703259136",
+        "rate": 250,
+        "duration_s": 20.212,
+        "planned": 5000,
+        "outcomes": {
+          "accepted": 3431,
+          "http_429_biz_429": 1569
+        },
+        "memory_stopped": false,
+        "scheduled": 5000,
+        "minimum_free_gib": 6.93,
+        "accepted_rps": 169.75,
+        "committed_during_window": 3383,
+        "committed_window_rps": 168.4,
+        "admission_p99_ms": 350.52,
+        "visible_sample": 140,
+        "visible_p99_ms": 607.42,
+        "visible_missing": 0,
+        "settled": {
+          "rows": 3431,
+          "users": 3431,
+          "ids": 3431,
+          "sold": 3431,
+          "receipts": 3431,
+          "unsettled_receipts": 0,
+          "remaining": 1869,
+          "frozen": 0
+        },
+        "stock_left": 1869,
+        "initial_stock": 5300,
+        "max_client_inflight": 55,
+        "max_lag": 20,
+        "final_sampled_lag": 0,
+        "gateway_rejections": {
+          "concurrency": 1569,
+          "backlog": 0
+        },
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 36,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 607.42
+          },
+          {
+            "from_s": 5,
+            "probes": 36,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 617.05
+          },
+          {
+            "from_s": 10,
+            "probes": 34,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 452.72
+          },
+          {
+            "from_s": 15,
+            "probes": 34,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 479.32
+          }
+        ],
+        "full_windows_within_budget": true,
+        "passes": false
+      }
+    },
+    "after1": {
+      "started_at": "2026-11-29T15:50:42.919Z",
+      "sample": {
+        "consumer_counters": {
+          "kafka_consumer_commit_sync_time_ns_total": 1599539600,
+          "mall_order_consumer_to_commit_seconds_sum": 8.124829800000002,
+          "kafka_consumer_coordinator_commit_total": 2057,
+          "hikaricp_connections_acquire_seconds_count": 11507,
+          "hikaricp_connections_acquire_seconds_sum": 0.008306199999999986,
+          "kafka_consumer_fetch_manager_records_consumed_total": 4951,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 0,
+          "order_primary_key_lookups": 5435
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 143992,
+          "innodb_row_lock_waits": 5161,
+          "inventory_for_update_count": 4951,
+          "inventory_for_update_microseconds": 134402541
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-16": 632,
+          "consumer-order-admission-v2-group-15": 622,
+          "consumer-order-admission-v2-group-13": 627,
+          "consumer-order-admission-v2-group-14": 612,
+          "consumer-order-admission-v2-group-11": 596,
+          "consumer-order-admission-v2-group-12": 624,
+          "consumer-order-admission-v2-group-10": 604,
+          "consumer-order-admission-v2-group-9": 634
+        },
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 4951,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_send_to_consumer": {
+            "count": 4951,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 4951,
+            "p99_ms": 6,
+            "bucket_upper_ms": 10
+          }
+        },
+        "phase": "calibration",
+        "activity_id": "2127067740803047424",
+        "rate": 250,
+        "duration_s": 20.017,
+        "planned": 5000,
+        "outcomes": {
+          "accepted": 4951,
+          "http_429_biz_429": 49
+        },
+        "memory_stopped": false,
+        "scheduled": 5000,
+        "minimum_free_gib": 7.42,
+        "accepted_rps": 247.34,
+        "committed_during_window": 4939,
+        "committed_window_rps": 245.65,
+        "admission_p99_ms": 192.72,
+        "visible_sample": 198,
+        "visible_p99_ms": 386.57,
+        "visible_missing": 0,
+        "settled": {
+          "rows": 4951,
+          "users": 4951,
+          "ids": 4951,
+          "sold": 4951,
+          "receipts": 4951,
+          "unsettled_receipts": 0,
+          "remaining": 349,
+          "frozen": 0
+        },
+        "stock_left": 349,
+        "initial_stock": 5300,
+        "max_client_inflight": 43,
+        "max_lag": 25,
+        "final_sampled_lag": 15,
+        "gateway_rejections": {
+          "concurrency": 49,
+          "backlog": 0
+        },
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 48,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 386.57
+          },
+          {
+            "from_s": 5,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 324.81
+          },
+          {
+            "from_s": 10,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 203.86
+          },
+          {
+            "from_s": 15,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 1907.62
+          }
+        ],
+        "full_windows_within_budget": true,
+        "passes": false
+      }
+    },
+    "after2": {
+      "started_at": "2026-11-29T15:51:03.925Z",
+      "sample": {
+        "consumer_counters": {
+          "kafka_consumer_commit_sync_time_ns_total": 1550190500,
+          "mall_order_consumer_to_commit_seconds_sum": 7.689535999999997,
+          "kafka_consumer_coordinator_commit_total": 2207,
+          "hikaricp_connections_acquire_seconds_count": 11547,
+          "hikaricp_connections_acquire_seconds_sum": 0.006400699999999981,
+          "kafka_consumer_fetch_manager_records_consumed_total": 4963,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 0,
+          "order_primary_key_lookups": 5423
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 45825,
+          "innodb_row_lock_waits": 4446,
+          "inventory_for_update_count": 4963,
+          "inventory_for_update_microseconds": 38900609
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-16": 580,
+          "consumer-order-admission-v2-group-15": 612,
+          "consumer-order-admission-v2-group-13": 641,
+          "consumer-order-admission-v2-group-14": 626,
+          "consumer-order-admission-v2-group-11": 594,
+          "consumer-order-admission-v2-group-12": 616,
+          "consumer-order-admission-v2-group-10": 617,
+          "consumer-order-admission-v2-group-9": 677
+        },
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 4963,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_send_to_consumer": {
+            "count": 4963,
+            "p99_ms": 99,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 4963,
+            "p99_ms": 5,
+            "bucket_upper_ms": 5
+          }
+        },
+        "phase": "calibration",
+        "activity_id": "2127067828908597248",
+        "rate": 250,
+        "duration_s": 20.014,
+        "planned": 5000,
+        "outcomes": {
+          "accepted": 4963,
+          "http_429_biz_429": 37
+        },
+        "memory_stopped": false,
+        "scheduled": 5000,
+        "minimum_free_gib": 7.24,
+        "accepted_rps": 247.98,
+        "committed_during_window": 4947,
+        "committed_window_rps": 246.18,
+        "admission_p99_ms": 199.19,
+        "visible_sample": 199,
+        "visible_p99_ms": 438.25,
+        "visible_missing": 0,
+        "settled": {
+          "rows": 4963,
+          "users": 4963,
+          "ids": 4963,
+          "sold": 4963,
+          "receipts": 4963,
+          "unsettled_receipts": 0,
+          "remaining": 337,
+          "frozen": 0
+        },
+        "stock_left": 337,
+        "initial_stock": 5300,
+        "max_client_inflight": 47,
+        "max_lag": 17,
+        "final_sampled_lag": 0,
+        "gateway_rejections": {
+          "concurrency": 37,
+          "backlog": 0
+        },
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 221.81
+          },
+          {
+            "from_s": 5,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 197.59
+          },
+          {
+            "from_s": 10,
+            "probes": 49,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 481.26
+          },
+          {
+            "from_s": 15,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 197.29
+          }
+        ],
+        "full_windows_within_budget": true,
+        "passes": false
+      }
+    }
+  }
+}

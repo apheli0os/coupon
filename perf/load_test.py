@@ -17,7 +17,7 @@
   gateway  经网关秒杀（验证路由 + 鉴权 + 网关限流链路）
 
 业务码约定见 ResultCode：0=成功，1004=券抢光，2004=已抢光，2005=重复参与，
-429=限流，2006=系统繁忙。压测把这些当"预期拒绝"单独统计，不算 HTTP 故障。
+已知的限流、售罄、重复与活动时间拒绝单独统计。HTTP 5xx 和其他失败响应分别计数。
 """
 from __future__ import annotations
 
@@ -37,6 +37,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from bench_auth import prepare_tokens
 
 # 业务码 -> 语义（用于报告）
 CODE_LABELS = {
@@ -69,7 +70,9 @@ class Config:
     think_ms: float
     keepalive: bool
     output_dir: Path
-    fresh_user: bool = False  # 每请求换新用户，绕开"每人限领"约束以测真实吞吐
+    fresh_user: bool = False
+    auth_base: str = "http://localhost:8080"
+    identity_count: int = 10000
 
 
 @dataclass
@@ -79,6 +82,7 @@ class Collector:
     success: int = 0
     expected_reject: int = 0
     http_5xx: int = 0
+    other_failed: int = 0
     network_error: int = 0
     timeout: int = 0
     biz_codes: Counter = field(default_factory=Counter)
@@ -100,10 +104,12 @@ class Collector:
             self.network_error += 1
         elif http_status >= 500:
             self.http_5xx += 1
-        elif code == 0:
+        elif 200 <= http_status < 300 and code == 0:
             self.success += 1
-        elif code in EXPECTED_REJECTS:
+        elif http_status == 429 or (200 <= http_status < 300 and code in EXPECTED_REJECTS):
             self.expected_reject += 1
+        else:
+            self.other_failed += 1
         if error and len(self.error_samples) < 20:
             self.error_samples.append(error[:300])
 
@@ -141,7 +147,7 @@ def build_urls(cfg: Config) -> list[str]:
 
 async def worker(cfg: Config, urls: list[str], collector: Collector,
                  wid: int, start_at: float, deadline: float, stop: asyncio.Event,
-                 connector: aiohttp.TCPConnector, limiter: asyncio.Semaphore | None) -> None:
+                 connector: aiohttp.TCPConnector, tokens: list[str], fresh_tokens) -> None:
     """单个虚拟用户：在 ramp 期内错峰启动，然后持续压到 deadline。"""
     delay = start_at + (wid / max(1, cfg.users - 1)) * cfg.ramp - time.monotonic()
     if delay > 0:
@@ -152,25 +158,26 @@ async def worker(cfg: Config, urls: list[str], collector: Collector,
             pass
 
     uid = cfg.uid_base + wid
-    headers = {"X-User-Id": str(uid), "User-Agent": f"loadgen-{cfg.scenario}"}
+    headers = {"User-Agent": f"loadgen-{cfg.scenario}"}
+    if not cfg.fresh_user:
+        headers["Authorization"] = f"Bearer {tokens[wid]}"
     timeout = aiohttp.ClientTimeout(total=cfg.timeout, connect=cfg.timeout)
-    session = aiohttp.ClientSession(connector=connector, timeout=timeout,
+    session = aiohttp.ClientSession(connector=connector, connector_owner=False, timeout=timeout,
                                     headers=headers, raise_for_status=False)
 
     idx = 0
-    # fresh_user 模式：每个 worker 用独立的号段，保证并发请求之间 uid 不重复
-    fresh_counter = [cfg.uid_base + wid * 10_000_000]
     try:
         while not stop.is_set() and time.monotonic() < deadline:
             url = urls[idx % len(urls)]
             idx += 1
             if cfg.fresh_user:
-                fresh_counter[0] += 1
-                session.headers["X-User-Id"] = str(fresh_counter[0])
+                token = next(fresh_tokens, None)
+                if token is None:
+                    stop.set()
+                    break
+                session.headers["Authorization"] = f"Bearer {token}"
             t0 = time.perf_counter()
             try:
-                if limiter:
-                    await limiter.acquire()
                 async with session.post(url) as resp:
                     text = await resp.text()
                     cost = (time.perf_counter() - t0) * 1000
@@ -184,9 +191,6 @@ async def worker(cfg: Config, urls: list[str], collector: Collector,
             except Exception as e:  # 不让单个 worker 崩掉整场压测
                 collector.record(0, -1, (time.perf_counter() - t0) * 1000,
                                  f"UNEXPECTED {type(e).__name__}: {e}", kind="network")
-            finally:
-                if limiter:
-                    limiter.release()
             if cfg.think_ms > 0:
                 await asyncio.sleep(cfg.think_ms / 1000.0)
     finally:
@@ -215,6 +219,8 @@ def make_report(cfg: Config, c: Collector, elapsed: float) -> dict:
             "users": cfg.users,
             "duration_sec": round(elapsed, 2),
             "ramp_sec": cfg.ramp,
+            "identity_pool_size": cfg.identity_count if cfg.fresh_user else cfg.users,
+            "fresh_identity_pool_exhausted": cfg.fresh_user and c.total >= cfg.identity_count,
             "timestamp": datetime.now().isoformat(timespec="seconds"),
         },
         "summary": {
@@ -225,6 +231,7 @@ def make_report(cfg: Config, c: Collector, elapsed: float) -> dict:
             "success_rate_pct": round(c.success / c.total * 100, 2) if c.total else 0,
             "expected_rejects": c.expected_reject,
             "http_5xx": c.http_5xx,
+            "other_failed_responses": c.other_failed,
             "timeouts": c.timeout,
             "network_errors": c.network_error,
             "http_2xx": http_ok,
@@ -253,7 +260,7 @@ def print_live(cfg: Config, c: Collector, elapsed: float) -> None:
     sys.stdout.write(
         f"\r[{elapsed:6.1f}s] total={c.total:7d}  QPS(cur/avg)={cur:5d}/{avg:6.1f}  "
         f"OK={c.success:6d}  reject={c.expected_reject:6d}  "
-        f"5xx={c.http_5xx:4d}  err={c.network_error + c.timeout:4d}"
+        f"5xx={c.http_5xx:4d}  other_failed={c.other_failed:4d}  err={c.network_error + c.timeout:4d}"
     )
     sys.stdout.flush()
 
@@ -274,16 +281,17 @@ def save_report(cfg: Config, report: dict, c: Collector) -> tuple[Path, Path]:
 
 async def run(cfg: Config) -> dict:
     urls = build_urls(cfg)
+    tokens = list(prepare_tokens(cfg.auth_base, cfg.uid_base, cfg.identity_count if cfg.fresh_user else cfg.users))
+    fresh_tokens = iter(tokens)
     connector = aiohttp.TCPConnector(
         limit=cfg.users + 50,
         limit_per_host=cfg.users + 50,
-        keepalive_timeout=30,
+        **({"keepalive_timeout": 30} if cfg.keepalive else {}),
         force_close=not cfg.keepalive,
         ttl_dns_cache=300,
     )
     collector = Collector()
     stop = asyncio.Event()
-    limiter = None  # 需要全局 QPS 上限时可在 CLI 暴露
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -300,7 +308,7 @@ async def run(cfg: Config) -> dict:
     print("开始压测（Ctrl+C 可提前结束并出报告）...")
 
     tasks = [asyncio.create_task(worker(cfg, urls, collector, i, start_at,
-                                        deadline, stop, connector, limiter))
+                                        deadline, stop, connector, tokens, fresh_tokens))
              for i in range(cfg.users)]
     t0 = time.monotonic()
     last_print = 0.0
@@ -313,8 +321,8 @@ async def run(cfg: Config) -> dict:
             last_print = now
         await asyncio.sleep(0.2)
     stop.set()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    elapsed = min(time.monotonic() - t0, cfg.duration + cfg.ramp + 2)
+    await asyncio.gather(*tasks)
+    elapsed = max(time.monotonic() - start_at, 0.001)
     print_live(cfg, collector, elapsed)
     print()
     await connector.close()
@@ -326,7 +334,7 @@ async def run(cfg: Config) -> dict:
     print("=" * 72)
     print(f"总请求 {s['total_requests']}  平均QPS {s['avg_qps']}  峰值QPS {s['peak_qps']}")
     print(f"成功 {s['success']} ({s['success_rate_pct']}%)  预期拒绝 {s['expected_rejects']}  "
-          f"5xx {s['http_5xx']}  超时 {s['timeouts']}  网络错 {s['network_errors']}")
+          f"5xx {s['http_5xx']}  其他失败响应 {s['other_failed_responses']}  超时 {s['timeouts']}  网络错 {s['network_errors']}")
     print(f"延迟(ms) avg={lat['avg']} p50={lat['p50']} p95={lat['p95']} p99={lat['p99']} max={lat['max']}")
     print("业务码分布:")
     for code, n in list(report["biz_codes"].items())[:8]:
@@ -345,10 +353,12 @@ def main() -> None:
     _default_base = os.getenv("BASE_URL")
     if not _default_base:
         _default_base = {"seckill": "http://localhost:8082",
-                         "gateway": "http://localhost:8080"}.get(
+                         "gateway": "http://localhost:8080", "mixed": "http://localhost:8080"}.get(
             next((x for x in sys.argv if x in ("coupon", "seckill", "mixed", "gateway")), ""),
             "http://localhost:8081")
     p.add_argument("--base-url", default=_default_base)
+    p.add_argument("--auth-base", default=os.getenv("AUTH_URL", "http://localhost:8080"))
+    p.add_argument("--identity-count", type=int, default=10000, help="fresh-user 模式预签发身份数，用尽即停")
     p.add_argument("--users", type=int, default=100)
     p.add_argument("--duration", type=float, default=30.0, help="稳定压测秒数")
     p.add_argument("--ramp", type=float, default=5.0, help="爬坡秒数")
@@ -368,6 +378,7 @@ def main() -> None:
         activity_id=a.activity_id, uid_base=a.uid_base, timeout=a.timeout,
         think_ms=a.think_ms, keepalive=not a.no_keepalive,
         output_dir=Path(a.output_dir).resolve(), fresh_user=a.fresh_user,
+        auth_base=a.auth_base, identity_count=a.identity_count,
     )
     try:
         asyncio.run(run(cfg))

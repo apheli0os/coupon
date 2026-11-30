@@ -5,12 +5,18 @@ import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplatePageQueryDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
 
 public interface CouponTemplateService {
 
-    Long create(CouponTemplateCreateDTO dto);
+    @Transactional(rollbackFor = Exception.class)
+    default Long create(CouponTemplateCreateDTO dto) {
+        return create(dto, null);
+    }
+
+    Long create(CouponTemplateCreateDTO dto, Long merchantId);
 
     /** 发布活动：加锁 + 状态切换 + 库存预热到 Redis */
     void publish(Long templateId);

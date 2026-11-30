@@ -23,4 +23,5 @@ public class CouponLockRequest implements Serializable {
     @DecimalMin("0.01")
     private BigDecimal orderAmount;
     private String productCode;
+    private Long merchantId;
 }

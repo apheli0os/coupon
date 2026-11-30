@@ -5,6 +5,8 @@ import com.mall.common.context.UserContext;
 import com.mall.common.idempotent.NoDuplicateSubmit;
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillActivityPage;
+import com.mall.seckill.domain.vo.SeckillActivityCounts;
 import com.mall.seckill.service.SeckillActivityService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -15,6 +17,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -54,5 +57,16 @@ public class SeckillActivityController {
     @GetMapping
     public R<List<SeckillActivity>> list() {
         return R.ok(activityService.listAll());
+    }
+
+    @GetMapping("/page")
+    public R<SeckillActivityPage> page(@RequestParam(defaultValue = "false") boolean activeOnly,
+            @RequestParam(required = false) Long beforeId) {
+        return R.ok(activityService.page(activeOnly, beforeId));
+    }
+
+    @GetMapping("/counts")
+    public R<SeckillActivityCounts> counts() {
+        return R.ok(activityService.counts());
     }
 }

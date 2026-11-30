@@ -6,20 +6,48 @@
 dataSources:
   ds0:
     dataSourceClassName: com.zaxxer.hikari.HikariDataSource
-    jdbcUrl: jdbc:mysql://127.0.0.1:3306/mall_order_0?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    jdbcUrl: jdbc:mysql://127.0.0.1:3306/mall_order_0?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&preserveInstants=false&allowPublicKeyRetrieval=true&useSSL=false
     username: root
     password: root123456
     maximumPoolSize: 20
   ds1:
     dataSourceClassName: com.zaxxer.hikari.HikariDataSource
-    jdbcUrl: jdbc:mysql://127.0.0.1:3306/mall_order_1?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false
+    jdbcUrl: jdbc:mysql://127.0.0.1:3306/mall_order_1?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&preserveInstants=false&allowPublicKeyRetrieval=true&useSSL=false
     username: root
     password: root123456
     maximumPoolSize: 20
 
 rules:
+  - !SINGLE
+    tables:
+      - ds0.coupon_experiment
+      - ds0.coupon_experiment_slot
   - !SHARDING
     tables:
+      coupon_experiment_member:
+        actualDataNodes: ds${0..1}.coupon_experiment_member
+        databaseStrategy:
+          standard:
+            shardingColumn: user_id
+            shardingAlgorithmName: order-db-inline
+      local_channel_charge:
+        actualDataNodes: ds${0..1}.local_channel_charge
+        databaseStrategy:
+          standard:
+            shardingColumn: user_id
+            shardingAlgorithmName: order-db-inline
+      order_payment_ledger:
+        actualDataNodes: ds${0..1}.order_payment_ledger
+        databaseStrategy:
+          standard:
+            shardingColumn: user_id
+            shardingAlgorithmName: order-db-inline
+      seckill_release_receipt:
+        actualDataNodes: ds${0..1}.seckill_release_receipt
+        databaseStrategy:
+          standard:
+            shardingColumn: user_id
+            shardingAlgorithmName: order-db-inline
       seckill_order:
         actualDataNodes: ds${0..1}.seckill_order_${0..3}
         databaseStrategy:
@@ -42,3 +70,4 @@ rules:
 
 props:
   sql-show: false
+  max-connections-size-per-query: 1

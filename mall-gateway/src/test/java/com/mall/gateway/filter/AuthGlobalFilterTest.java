@@ -29,6 +29,26 @@ import static org.mockito.Mockito.when;
 
 class AuthGlobalFilterTest {
 
+    @Test
+    void gatewayRejectsDefaultSigningKeysOutsideExplicitLocalProfiles() {
+        var environment = new org.springframework.mock.env.MockEnvironment();
+        org.springframework.beans.factory.ObjectProvider<ReactiveStringRedisTemplate> provider = mock();
+        for (String profiles : List.of("", "ha", "prod", "local,prod", "sharding", "dev,ha")) {
+            environment.setActiveProfiles(profiles.isEmpty() ? new String[0] : profiles.split(","));
+            for (String invalid : List.of("", " ", "mall-coupon-platform-default-secret-key-2026", "please-replace-with-k8s-secret-in-production")) {
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                        () -> new AuthGlobalFilter(invalid, provider, environment));
+            }
+            org.junit.jupiter.api.Assertions.assertThrows(io.jsonwebtoken.security.WeakKeyException.class,
+                    () -> new AuthGlobalFilter("short", provider, environment));
+            assertNotNull(new AuthGlobalFilter(SECRET, provider, environment));
+        }
+        for (String local : List.of("local", "dev")) {
+            environment.setActiveProfiles(local);
+            assertNotNull(new AuthGlobalFilter("", provider, environment));
+        }
+    }
+
     private static final String SECRET = "test-gateway-secret-key-at-least-32-bytes-long-2026";
     private final AuthGlobalFilter filter = new AuthGlobalFilter(SECRET);
 

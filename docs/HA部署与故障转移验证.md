@@ -1,6 +1,20 @@
 # 高可用部署与故障转移验证
 
+2026-11-29 的补充实验记录了[Redis 落后副本接管后的逐笔差异](../perf/chain/redis-promotion-results.json)和[MySQL 强停旧主到首笔新写入的时间线](../perf/mysql-failover-2026-11-29.md)。
+
 ## 两套环境的关系
+
+部署前给网关、券、订单、秒杀四个进程注入同一份随机 `JWT_SECRET`。在 Bash 中可用 `export JWT_SECRET="$(openssl rand -base64 48)"` 将随机密钥存入本次会话；从同一会话启动四个进程，或通过部署环境的密钥管理器分发同一值。无 profile、`ha`、`prod`、`sharding` 和混合部署都会拒绝空值及仓库公开的演示密钥，HMAC 密钥最少 32 字节。只有显式启用 `local` 或 `dev` 才开放演示签发。轮换共享密钥会使旧 JWT 失效，需同步更新四个进程并重新登录。
+
+用户认证和内部调用使用独立密钥。券、订单和秒杀服务还要共享随机的 `MALL_INTERNAL_KEY`，用来验证库存归还、核销等服务间请求。本地 HA 实验可在同一终端执行 `export MALL_INTERNAL_KEY="$(openssl rand -base64 48)"`。无 profile、HA、生产及混合部署缺少该值或沿用公开演示值时会拒绝启动。
+
+Kubernetes 清单从 `mall` 命名空间的 Secret `mall-jwt-signing` 读 `JWT_SECRET`。三个业务服务另从 `mall-service-auth` 读取服务间密钥。首次部署时用下面的命令直接从随机源创建，避免把密钥明文写进 Git、命令参数或 ConfigMap。已有 Secret 由部署系统维护。
+
+```bash
+kubectl apply -f k8s/namespace-configmap.yaml
+openssl rand -base64 48 | tr -d '\n' | kubectl -n mall create secret generic mall-jwt-signing --from-file=JWT_SECRET=/dev/stdin
+openssl rand -base64 48 | tr -d '\n' | kubectl -n mall create secret generic mall-service-auth --from-file=MALL_INTERNAL_KEY=/dev/stdin
+```
 
 | 环境 | 编排文件 | 用途 | 是否需要 K8s |
 | --- | --- | --- | --- |
@@ -114,14 +128,14 @@ docker compose -f docker-compose.yml up -d
 | 领券压测（HA profile） | 50 并发 15s，成功 5000（库存全发完），0 个 5xx，p99 158ms，平均 QPS 1560 / 峰值 3214 |
 | 秒杀压测（HA profile） | 150 并发 15s，成功 3000（库存全售罄），0 个 5xx，p99 1.2s，平均 QPS 380 |
 | 数据对账 | 领券：主库 5000 = received 5000 = 从库 5000，Redis 归零；秒杀：订单 3000 = 3000 个不同用户，从库 3000 |
-| **HA 性能代价（已受控排查修正）** | 最初测到 380 QPS 并误归因于 `acks=all`，实为**内存 swap  thrashing**：WSL2 只剩 1.7GB 可用、swap 用掉一半。三次对照实验证明：内存释放后 `acks=all` 就有 2958 QPS；预热后 `acks=1` 为 4094 QPS。**acks=all 真实代价约 28%**（与业界 15-35% 吻合），而非 8.6 倍。详见下方"性能排查"章节 |
+| **HA 秒杀请求吞吐** | 内存紧张时平均 380 次请求/秒，释放内存后的 `acks=all` 组为 2,958，显式预热后的 `acks=1` 组为 4,094。两组分别受理 5,000 笔。测试条件及请求结果分布见下一节。 |
 | **运行中切主** | 停 Redis 主库后 15s 内哨兵完成切换（172.23.0.13 → 172.23.0.2），三服务 health 全程 200，业务接口正常返回业务码——应用无感知自动重连 |
 
 **本机资源注意**：WSL2 需 `memory=8GB`（原 6GB 装不下 13+ 容器，触发 swap thrashing 把磁盘打满、daemon 假死）。配置见 `C:\Users\.wslconfig`：`memory=8GB` + `swap=1GB` + `autoMemoryReclaim=gradual`。HA 全套 + 3 业务服务实测稳定在 7.1GB。压测前停掉非必需的 demo 容器可再省 ~700MB。
 
-## 五点六、QPS 下降根因排查（2026-11-19 受控实验）
+## 五点六、HA 秒杀短测中的内存、预热和吞吐（2026-11-19）
 
-初测 HA 秒杀 380 QPS / p99 1.2s，我最初归咎于 `acks=all`——**这是错的**。做了三组对照实验（同环境、同 300 并发、同 5000 库存，每次新活动 + fresh-user）：
+初测 HA 秒杀为 380 QPS，P99 为 1.2 秒。后续 A、B、C 三组分别创建新活动，使用新用户、300 并发和 5,000 库存。QPS 统计所有请求结果。
 
 | 实验 | 配置 | 平均 QPS | 峰值 | p50 | p99 | 网络错 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -130,12 +144,9 @@ docker compose -f docker-compose.yml up -d
 | B | acks=1，容器刚重启（未预热） | 1239 | 2939 | 126ms | 503ms | 292 |
 | C | acks=1，预热 50 请求后 | 4094 | 6252 | 48ms | 302ms | 144 |
 
-**根因排序**：
-1. **内存 swap thrashing（主因，7.8 倍）**：初测时 WSL2 `MemAvailable=1.7GB`、`SwapFree` 仅剩 500MB/1GB。Redis/Kafka/JVM 的页被换出，p99 从 377ms 飙到 1200ms、max 5.6s。停掉 coupon/order 容器释放到 2.89GB 后，QPS 立刻回升到 2958，`acks` 配置没动。
-2. **JVM 冷启动（3.3 倍）**：实验 B 刚重启就压测，JIT 未编译、连接池未建立、Kafka 生产者未攒批；预热后实验 C 从 1239 升到 4094。
-3. **acks=all 真实代价（约 28%）**：实验 C(acks=1) 4094 vs 实验 A(acks=all) 2958，与业界调研的 15-35% 区间吻合。
+初测时 WSL2 可用内存约 1.7 GB，1 GB swap 已使用约一半。停掉非必需容器后，可用内存升到 2.89 GB，A 组的请求延迟也下降了。初测与 A 组的活动规模及并发不同。B 组刚重启，C 组明确预热了 50 个请求。对比这些组需要同时考虑内存、预热和请求中的售罄比例。
 
-**结论**：`acks=all` 该留——秒杀订单丢了要道歉，28% 的吞吐税值得付。真正的优化方向是：保证内存充足、压测前预热、用 batch/压缩/分区把吞吐补回来。**压测必须在内存充裕 + 服务预热的状态下做，否则数据完全失真。**
+A 组 15.48 秒成功受理 5,000 笔，约 323 笔/秒。C 组 15.52 秒也受理 5,000 笔，约 322 笔/秒。两组总请求速率相差约 28%（以 C 为分母），有效请求均受活动总库存限制。要估算确认机制本身的开销，需要相同预热、充足库存和相同负载，交替切换 `acks`，观察成功受理、Kafka 确认延迟和最终落库。这两份报告可用于说明不同口径会得出多大的数字差异。[A 组原始报告](../perf/reports/seckill_20261119_073436.json) · [C 组原始报告](../perf/reports/seckill_20261119_073638.json)
 
 ## 六、实测踩坑（已修复）
 
@@ -153,3 +164,8 @@ docker compose -f docker-compose.yml up -d
 - Redis 用哨兵而非 Cluster：哨兵只解决故障切换、不解决容量扩展。本项目 key 均带 hash tag，切 Cluster 无需改 key；本地受 8GB 限制选哨兵。
 - MySQL 主从是异步/半同步混合，故障切换存在秒级数据延迟窗口；金融级场景需 MGR 或 InnoDB Cluster。
 - 本地 HA 验证的是"中间件层故障转移"，应用多副本 + K8s 自愈需在真实多机集群验证。
+### 订单快照在多个副本之间读取
+
+订单服务的三个 Pod 共用 `order-exports` 这个 1 GiB 的 ReadWriteMany 卷，导出文件写在 `/var/lib/mall-shared/exports`。后台生成快照的 Pod 和处理下一次下载请求的 Pod 可以不同。部署时为该 PVC 选择支持跨节点读写、文件锁及一致目录可见性的存储类，并保证各订单副本使用可互相读取快照的同一运行 UID。PVC 必须先成功绑定，才能安排依赖它的 Pod。[部署清单](../k8s/deployments.yaml)
+
+本地双实例演练为两个订单 JVM 配置同一导出目录。在第二实例创建快照，先从第一实例读 READY，停止生成快照的第二实例后，再从第一实例读取原始分块并验证 SHA-256。该实验检验应用的跨进程行为；生产网络文件系统的挂载、锁语义及节点失联仍需在目标集群复核。[双实例演练](../perf/chain/ha-load.cjs)

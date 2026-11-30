@@ -29,9 +29,7 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
@@ -49,6 +47,9 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     private final TransactionTemplate transactionTemplate;
     private final OrderFeignClient orderFeignClient;
     private final UserCouponCacheService userCouponCacheService;
+    private SweepCursor nextSweep;
+
+    private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
 
     @Override
     public CouponLockResult lockCoupon(CouponLockRequest request) {
@@ -63,10 +64,12 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         CouponSettlement existed = settlementMapper.selectByOrderAndCoupon(
                 request.getUserId(), orderId, request.getUserCouponId());
         if (existed != null) {
+            CouponPricing.requireMerchant(existed.getIssuerMerchantId(), request.getMerchantId());
             return replayLock(existed, request.getUserId(), request.getUserCouponId());
         }
 
         UserCoupon coupon = loadOwnedCoupon(request.getUserCouponId(), request.getUserId());
+        CouponPricing.requireMerchant(coupon.getMerchantId(), request.getMerchantId());
         LocalDateTime now = LocalDateTime.now();
         if (coupon.getExpireTime() != null && coupon.getExpireTime().isBefore(now)) {
             throw new BizException(ResultCode.COUPON_EXPIRED);
@@ -88,6 +91,8 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         settlement.setOrderId(orderId);
         settlement.setUserCouponId(coupon.getId());
         settlement.setTemplateId(coupon.getTemplateId());
+        settlement.setIssuerMerchantId(coupon.getMerchantId());
+        settlement.setOrderMerchantId(request.getMerchantId());
         settlement.setStatus(CouponEnums.SETTLEMENT_LOCKED);
         settlement.setOrderAmount(request.getOrderAmount().setScale(2, RoundingMode.HALF_UP));
         settlement.setDiscountAmount(priced.discountAmount());
@@ -171,33 +176,58 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     @Override
-    public int sweepExpiredLocks() {
-        int handled = 0;
-        Set<Long> visitedIds = new HashSet<>();
-        for (int batch = 0; batch < SWEEP_MAX_BATCHES; batch++) {
-            LocalDateTime deadline = LocalDateTime.now().minusMinutes(LOCK_TIMEOUT_MINUTES);
-            List<CouponSettlement> expired = settlementMapper.findExpiredLocked(deadline, SWEEP_BATCH_SIZE);
-            if (expired == null || expired.isEmpty()) {
-                break;
+    public void refundPaidOrder(long userId, String orderId, String refundId) {
+        Boolean returned = transactionTemplate.execute(tx -> {
+            var settlements = settlementMapper.lockForRefund(userId, orderId);
+            if (settlements.isEmpty()) {
+                return userCouponMapper.returnLegacyPlatformCoupon(userId, orderId) > 0;
             }
-            boolean batchProgressed = false;
-            for (CouponSettlement settlement : expired) {
-                if (!visitedIds.add(settlement.getId())) {
+            boolean changed = false;
+            for (var settlement : settlements) {
+                if (settlement.getStatus() != CouponEnums.SETTLEMENT_LOCKED
+                        && settlement.getStatus() != CouponEnums.SETTLEMENT_SETTLED) {
                     continue;
                 }
+                CouponPricing.requireMerchant(settlement.getIssuerMerchantId(), settlement.getOrderMerchantId());
+                if (settlementMapper.refund(settlement.getId(), userId, refundId) != 1
+                        || userCouponMapper.returnAfterRefund(settlement.getUserCouponId(), userId, orderId,
+                        settlement.getIssuerMerchantId()) != 1) {
+                    throw new IllegalStateException("退款记录与原订单用券不一致 orderId=" + orderId);
+                }
+                changed = true;
+            }
+            return changed;
+        });
+        if (Boolean.TRUE.equals(returned)) {
+            userCouponCacheService.evictUnusedCoupons(userId);
+        }
+    }
+
+    @Override
+    public synchronized int sweepExpiredLocks() {
+        int handled = 0;
+        SweepCursor cursor = nextSweep == null
+                ? new SweepCursor(LocalDateTime.now().minusMinutes(LOCK_TIMEOUT_MINUTES), null, null) : nextSweep;
+        for (int batch = 0; batch < SWEEP_MAX_BATCHES; batch++) {
+            List<CouponSettlement> expired = settlementMapper.findExpiredLocked(
+                    cursor.deadline(), cursor.afterTime(), cursor.afterId(), SWEEP_BATCH_SIZE);
+            for (CouponSettlement settlement : expired) {
                 try {
                     if (reconcileSingleExpiredLock(settlement)) {
                         handled++;
-                        batchProgressed = true;
                     }
                 } catch (Exception e) {
                     log.error("巡检超时锁券结算单异常 settlementId={} orderId={}",
                             settlement.getId(), settlement.getOrderId(), e);
                 }
             }
-            if (expired.size() < SWEEP_BATCH_SIZE || !batchProgressed) {
+            if (expired.size() < SWEEP_BATCH_SIZE) {
+                nextSweep = null;
                 break;
             }
+            CouponSettlement last = expired.get(expired.size() - 1);
+            cursor = new SweepCursor(cursor.deadline(), last.getLockTime(), last.getId());
+            nextSweep = cursor;
         }
         return handled;
     }
@@ -205,7 +235,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     private boolean reconcileSingleExpiredLock(CouponSettlement settlement) {
         R<OrderQueryResult> orderResp;
         try {
-            orderResp = orderFeignClient.getOrder(settlement.getOrderId());
+            orderResp = orderFeignClient.getOrder(settlement.getOrderId(), settlement.getUserId());
         } catch (Exception e) {
             log.warn("巡检超时锁券查询订单失败，跳过本轮 orderId={} cause={}",
                     settlement.getOrderId(), e.getMessage());
@@ -365,6 +395,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         result.setThreshold(coupon.getThreshold());
         result.setTarget(coupon.getTarget() == null ? Integer.valueOf(CouponEnums.TARGET_ALL) : coupon.getTarget());
         result.setProductCode(coupon.getProductCode());
+        result.setMerchantId(coupon.getMerchantId());
         return result;
     }
 }

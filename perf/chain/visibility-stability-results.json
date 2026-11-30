@@ -1,0 +1,3123 @@
+{
+  "date": "2026-11-29",
+  "arrival_rps": 500,
+  "heap_limit_mib_per_app": 224,
+  "order_partitions": 8,
+  "order_consumers": 8,
+  "setup": "Gateway / seckill / order JVMs, single Kafka broker, Redis and single MySQL on tmpfs, Windows host shared with training",
+  "warmup": {
+    "seconds": 12,
+    "rate": 300
+  },
+  "visible_poll_interval_ms": 80,
+  "visible_probe_timeout_ms": 6000,
+  "headroom_gib": {
+    "initial_stack": 6.7,
+    "before_load": 5,
+    "stop_sending": 4.5
+  },
+  "reports_relative_to": "target/chain-benchmark",
+  "rounds": [
+    {
+      "variant": "historical / pre-read",
+      "report": "optimized-c1.json",
+      "started_at": "2026-11-29T08:45:27.122Z",
+      "activity": "2126960719835570176",
+      "duration_s": 60.033,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.73,
+      "db_window_rps": 498.99,
+      "memory_stopped": false,
+      "minimum_free_gib": 5.96,
+      "passed": true,
+      "admission_p99_ms": 42.24,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 252,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 242,
+          "bucket_upper_ms": 250
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 24,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 314.76,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": null,
+      "worst_5s_visible_p99_ms": null,
+      "peak_lag": 72,
+      "lag_at_window_end": 7,
+      "peak_timeline_sample": {
+        "t_s": 10.061,
+        "lag": 72,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 5009,
+        "users": 5009,
+        "ids": 5009,
+        "sold": 4956
+      },
+      "first_15s": [
+        {
+          "t_s": 0.08,
+          "rows": 5,
+          "lag": 0
+        },
+        {
+          "t_s": 1.152,
+          "rows": 556,
+          "lag": 0
+        },
+        {
+          "t_s": 2.284,
+          "rows": 1075,
+          "lag": 16
+        },
+        {
+          "t_s": 3.416,
+          "rows": 1649,
+          "lag": 40
+        },
+        {
+          "t_s": 4.532,
+          "rows": 2145,
+          "lag": 40
+        },
+        {
+          "t_s": 5.62,
+          "rows": 2788,
+          "lag": 61
+        },
+        {
+          "t_s": 6.734,
+          "rows": 3342,
+          "lag": 61
+        },
+        {
+          "t_s": 7.842,
+          "rows": 3888,
+          "lag": 16
+        },
+        {
+          "t_s": 8.972,
+          "rows": 4444,
+          "lag": 16
+        },
+        {
+          "t_s": 10.061,
+          "rows": 5009,
+          "lag": 72
+        },
+        {
+          "t_s": 11.147,
+          "rows": 5551,
+          "lag": 72
+        },
+        {
+          "t_s": 12.237,
+          "rows": 6087,
+          "lag": 7
+        },
+        {
+          "t_s": 13.295,
+          "rows": 6621,
+          "lag": 7
+        },
+        {
+          "t_s": 14.376,
+          "rows": 7162,
+          "lag": 5
+        }
+      ],
+      "consumer_counters": {
+        "kafka_consumer_commit_sync_time_ns_total": 22683859200,
+        "mall_order_consumer_to_commit_seconds_sum": 124.1650869,
+        "hikaricp_connections_acquire_seconds_count": 63694,
+        "hikaricp_connections_acquire_seconds_sum": 0.14124810000000002,
+        "kafka_consumer_coordinator_commit_total": 18572,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 2
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3850,
+        "consumer-order-seckill-consumer-group-2": 3741,
+        "consumer-order-seckill-consumer-group-7": 3773,
+        "consumer-order-seckill-consumer-group-1": 3745,
+        "consumer-order-seckill-consumer-group-6": 3702,
+        "consumer-order-seckill-consumer-group-5": 3758,
+        "consumer-order-seckill-consumer-group-4": 3772,
+        "consumer-order-seckill-consumer-group-8": 3659
+      },
+      "db_rows_at_window_end": 30000,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "historical / pre-read",
+      "report": "optimized-c2.json",
+      "started_at": "2026-11-29T08:50:19.299Z",
+      "activity": "2126961949815218176",
+      "duration_s": 60.018,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.85,
+      "db_window_rps": 499.06,
+      "memory_stopped": false,
+      "minimum_free_gib": 5.47,
+      "passed": false,
+      "admission_p99_ms": 69.68,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 2561,
+          "bucket_upper_ms": 4000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 2496,
+          "bucket_upper_ms": 4000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 47,
+          "bucket_upper_ms": 50
+        }
+      },
+      "visible_p99_ms": 2276.32,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": null,
+      "worst_5s_visible_p99_ms": null,
+      "peak_lag": 1145,
+      "lag_at_window_end": 5,
+      "peak_timeline_sample": {
+        "t_s": 10.504,
+        "lag": 1145,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 4476,
+        "users": 4476,
+        "ids": 4476,
+        "sold": 4370
+      },
+      "first_15s": [
+        {
+          "t_s": 0.077,
+          "rows": 0,
+          "lag": 0
+        },
+        {
+          "t_s": 1.19,
+          "rows": 446,
+          "lag": 114
+        },
+        {
+          "t_s": 2.276,
+          "rows": 1037,
+          "lag": 114
+        },
+        {
+          "t_s": 3.364,
+          "rows": 1616,
+          "lag": 100
+        },
+        {
+          "t_s": 4.532,
+          "rows": 1958,
+          "lag": 100
+        },
+        {
+          "t_s": 5.776,
+          "rows": 2402,
+          "lag": 428
+        },
+        {
+          "t_s": 6.904,
+          "rows": 2722,
+          "lag": 428
+        },
+        {
+          "t_s": 8.102,
+          "rows": 3143,
+          "lag": 925
+        },
+        {
+          "t_s": 9.37,
+          "rows": 3720,
+          "lag": 925
+        },
+        {
+          "t_s": 10.504,
+          "rows": 4476,
+          "lag": 1145
+        },
+        {
+          "t_s": 11.666,
+          "rows": 5233,
+          "lag": 987
+        },
+        {
+          "t_s": 12.819,
+          "rows": 6353,
+          "lag": 987
+        },
+        {
+          "t_s": 13.955,
+          "rows": 6937,
+          "lag": 16
+        }
+      ],
+      "consumer_counters": {
+        "kafka_consumer_commit_sync_time_ns_total": 32389621000,
+        "hikaricp_connections_acquire_seconds_count": 64677,
+        "hikaricp_connections_acquire_seconds_sum": 0.39951519999999996,
+        "kafka_consumer_coordinator_commit_total": 13970,
+        "mall_order_consumer_to_commit_seconds_sum": 237.00148240000004,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 2
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3731,
+        "consumer-order-seckill-consumer-group-2": 3723,
+        "consumer-order-seckill-consumer-group-7": 3829,
+        "consumer-order-seckill-consumer-group-1": 3667,
+        "consumer-order-seckill-consumer-group-6": 3812,
+        "consumer-order-seckill-consumer-group-5": 3736,
+        "consumer-order-seckill-consumer-group-4": 3827,
+        "consumer-order-seckill-consumer-group-8": 3675
+      },
+      "db_rows_at_window_end": 30000,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "default fetch / pre-read",
+      "report": "stability-control1.json",
+      "started_at": "2026-11-29T09:08:18.701Z",
+      "activity": "2126966481966211072",
+      "duration_s": 60.02,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.84,
+      "db_window_rps": 499.03,
+      "memory_stopped": false,
+      "minimum_free_gib": 7.04,
+      "passed": true,
+      "admission_p99_ms": 28.79,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 47,
+          "bucket_upper_ms": 50
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 41,
+          "bucket_upper_ms": 50
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 18,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 128.83,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 146.26,
+      "peak_lag": 18,
+      "lag_at_window_end": 3,
+      "peak_timeline_sample": {
+        "t_s": 1.152,
+        "lag": 18,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 551,
+        "users": 551,
+        "ids": 551,
+        "sold": 488,
+        "sql": {
+          "lookup": {
+            "count": 4328,
+            "seconds": 1.639556934
+          },
+          "insert": {
+            "count": 4149,
+            "seconds": 0.753328276
+          }
+        },
+        "scheduled": 573,
+        "accepted": 559,
+        "consumer": {
+          "kafka_consumer_coordinator_rebalance_total": 14,
+          "kafka_consumer_coordinator_commit_total": 2720,
+          "kafka_consumer_commit_sync_time_ns_total": 10271935500,
+          "fetched_position_lag": {}
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.073,
+          "accepted": 15,
+          "rows": 15,
+          "lag": 0,
+          "insert": {
+            "count": 3614,
+            "seconds": 0.456951449
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 1.152,
+          "accepted": 559,
+          "rows": 551,
+          "lag": 18,
+          "insert": {
+            "count": 4149,
+            "seconds": 0.753328276
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 2.256,
+          "accepted": 1118,
+          "rows": 1108,
+          "lag": 18,
+          "insert": {
+            "count": 4710,
+            "seconds": 1.133227606
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 3.385,
+          "accepted": 1681,
+          "rows": 1644,
+          "lag": 8,
+          "insert": {
+            "count": 5264,
+            "seconds": 1.968907429
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 4.484,
+          "accepted": 2232,
+          "rows": 2225,
+          "lag": 8,
+          "insert": {
+            "count": 5822,
+            "seconds": 2.319102377
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 5.567,
+          "accepted": 2772,
+          "rows": 2764,
+          "lag": 0,
+          "insert": {
+            "count": 6361,
+            "seconds": 2.624998927
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 6.631,
+          "accepted": 3305,
+          "rows": 3295,
+          "lag": 0,
+          "insert": {
+            "count": 6894,
+            "seconds": 2.928548251
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 7.699,
+          "accepted": 3835,
+          "rows": 3826,
+          "lag": 6,
+          "insert": {
+            "count": 7430,
+            "seconds": 3.166585098
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 8.799,
+          "accepted": 4383,
+          "rows": 4373,
+          "lag": 6,
+          "insert": {
+            "count": 7976,
+            "seconds": 3.450994251
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 9.868,
+          "accepted": 4918,
+          "rows": 4910,
+          "lag": 6,
+          "insert": {
+            "count": 8511,
+            "seconds": 3.7290326
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 10.943,
+          "accepted": 5462,
+          "rows": 5451,
+          "lag": 6,
+          "insert": {
+            "count": 9048,
+            "seconds": 3.986509794
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 12.023,
+          "accepted": 6000,
+          "rows": 5991,
+          "lag": 4,
+          "insert": {
+            "count": 9589,
+            "seconds": 4.29187876
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 13.107,
+          "accepted": 6541,
+          "rows": 6534,
+          "lag": 8,
+          "insert": {
+            "count": 10130,
+            "seconds": 4.538742722
+          },
+          "rebalances": 14
+        },
+        {
+          "t_s": 14.169,
+          "accepted": 7071,
+          "rows": 7067,
+          "lag": 8,
+          "insert": {
+            "count": 10665,
+            "seconds": 4.780305779
+          },
+          "rebalances": 14
+        }
+      ],
+      "consumer_counters": {
+        "hikaricp_connections_acquire_seconds_count": 63794,
+        "hikaricp_connections_acquire_seconds_sum": 0.0504874,
+        "kafka_consumer_coordinator_commit_total": 19358,
+        "kafka_consumer_commit_sync_time_ns_total": 17993712300,
+        "mall_order_consumer_to_commit_seconds_sum": 110.102303,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 0
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3825,
+        "consumer-order-seckill-consumer-group-2": 3820,
+        "consumer-order-seckill-consumer-group-7": 3695,
+        "consumer-order-seckill-consumer-group-1": 3701,
+        "consumer-order-seckill-consumer-group-6": 3776,
+        "consumer-order-seckill-consumer-group-5": 3662,
+        "consumer-order-seckill-consumer-group-4": 3837,
+        "consumer-order-seckill-consumer-group-8": 3684
+      },
+      "db_rows_at_window_end": 30000,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "bounded fetch / pre-read",
+      "report": "stability-fetch1.json",
+      "started_at": "2026-11-29T09:12:22.174Z",
+      "activity": "2126967493753970688",
+      "duration_s": 60.024,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.8,
+      "db_window_rps": 498.66,
+      "memory_stopped": false,
+      "minimum_free_gib": 7,
+      "passed": true,
+      "admission_p99_ms": 26.71,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 99,
+          "bucket_upper_ms": 100
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 99,
+          "bucket_upper_ms": 100
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 10,
+          "bucket_upper_ms": 10
+        }
+      },
+      "visible_p99_ms": 130.5,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 138.35,
+      "peak_lag": 37,
+      "lag_at_window_end": 22,
+      "peak_timeline_sample": {
+        "t_s": 56.861,
+        "lag": 37,
+        "admitting": 1,
+        "limit": 66,
+        "rows": 28352,
+        "users": 28352,
+        "ids": 28352,
+        "sold": 28331,
+        "sql": {
+          "lookup": {
+            "count": 33340,
+            "seconds": 6.174797061
+          },
+          "insert": {
+            "count": 31970,
+            "seconds": 14.334550752
+          }
+        },
+        "scheduled": 28428,
+        "accepted": 28415,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 100,
+          "jvm_gc_pause_seconds_sum": 0.231,
+          "mall_order_consumer_to_commit_seconds_count": 31925,
+          "mall_order_consumer_to_commit_seconds_sum": 91.0845692,
+          "kafka_consumer_coordinator_commit_total": 8778,
+          "kafka_consumer_coordinator_rebalance_total": 13,
+          "kafka_consumer_commit_sync_time_ns_total": 11624749300,
+          "hikaricp_connections_acquire_seconds_count": 68842,
+          "hikaricp_connections_acquire_seconds_sum": 0.108813
+        },
+        "partitions": {
+          "0": 6,
+          "1": 2,
+          "2": 3,
+          "3": 8,
+          "4": 1,
+          "5": 2,
+          "6": 13,
+          "7": 2
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.066,
+          "accepted": 18,
+          "rows": 1,
+          "lag": 0,
+          "insert": {
+            "count": 3599,
+            "seconds": 1.590616797
+          },
+          "handler_count": 3599,
+          "handler_seconds": 15.2412018,
+          "gc_pause_seconds": 0.096,
+          "rebalances": 13
+        },
+        {
+          "t_s": 1.152,
+          "accepted": 562,
+          "rows": 540,
+          "lag": 22,
+          "insert": {
+            "count": 4137,
+            "seconds": 1.839105358
+          },
+          "handler_count": 4108,
+          "handler_seconds": 16.7780414,
+          "gc_pause_seconds": 0.099,
+          "rebalances": 13
+        },
+        {
+          "t_s": 2.212,
+          "accepted": 1092,
+          "rows": 1064,
+          "lag": 22,
+          "insert": {
+            "count": 4661,
+            "seconds": 2.06518745
+          },
+          "handler_count": 4644,
+          "handler_seconds": 18.2606471,
+          "gc_pause_seconds": 0.10300000000000001,
+          "rebalances": 13
+        },
+        {
+          "t_s": 3.288,
+          "accepted": 1633,
+          "rows": 1609,
+          "lag": 27,
+          "insert": {
+            "count": 5206,
+            "seconds": 2.289503323
+          },
+          "handler_count": 5183,
+          "handler_seconds": 19.5956989,
+          "gc_pause_seconds": 0.10900000000000001,
+          "rebalances": 13
+        },
+        {
+          "t_s": 4.355,
+          "accepted": 2165,
+          "rows": 2138,
+          "lag": 27,
+          "insert": {
+            "count": 5739,
+            "seconds": 2.505835953
+          },
+          "handler_count": 5717,
+          "handler_seconds": 21.0374509,
+          "gc_pause_seconds": 0.11099999999999999,
+          "rebalances": 13
+        },
+        {
+          "t_s": 5.428,
+          "accepted": 2698,
+          "rows": 2675,
+          "lag": 21,
+          "insert": {
+            "count": 6266,
+            "seconds": 2.759460016
+          },
+          "handler_count": 6251,
+          "handler_seconds": 22.5273912,
+          "gc_pause_seconds": 0.11599999999999999,
+          "rebalances": 13
+        },
+        {
+          "t_s": 6.501,
+          "accepted": 3240,
+          "rows": 3209,
+          "lag": 21,
+          "insert": {
+            "count": 6804,
+            "seconds": 2.982348443
+          },
+          "handler_count": 6775,
+          "handler_seconds": 23.8256042,
+          "gc_pause_seconds": 0.118,
+          "rebalances": 13
+        },
+        {
+          "t_s": 7.587,
+          "accepted": 3782,
+          "rows": 3757,
+          "lag": 32,
+          "insert": {
+            "count": 7350,
+            "seconds": 3.235505031
+          },
+          "handler_count": 7323,
+          "handler_seconds": 25.2504785,
+          "gc_pause_seconds": 0.12,
+          "rebalances": 13
+        },
+        {
+          "t_s": 8.652,
+          "accepted": 4313,
+          "rows": 4287,
+          "lag": 32,
+          "insert": {
+            "count": 7887,
+            "seconds": 3.441887934
+          },
+          "handler_count": 7870,
+          "handler_seconds": 26.5252807,
+          "gc_pause_seconds": 0.124,
+          "rebalances": 13
+        },
+        {
+          "t_s": 9.745,
+          "accepted": 4866,
+          "rows": 4831,
+          "lag": 19,
+          "insert": {
+            "count": 8424,
+            "seconds": 3.702348468
+          },
+          "handler_count": 8401,
+          "handler_seconds": 27.8291207,
+          "gc_pause_seconds": 0.126,
+          "rebalances": 13
+        },
+        {
+          "t_s": 10.828,
+          "accepted": 5404,
+          "rows": 5385,
+          "lag": 19,
+          "insert": {
+            "count": 8974,
+            "seconds": 3.91833477
+          },
+          "handler_count": 8953,
+          "handler_seconds": 29.1301443,
+          "gc_pause_seconds": 0.129,
+          "rebalances": 13
+        },
+        {
+          "t_s": 11.916,
+          "accepted": 5946,
+          "rows": 5918,
+          "lag": 24,
+          "insert": {
+            "count": 9517,
+            "seconds": 4.146081974
+          },
+          "handler_count": 9486,
+          "handler_seconds": 30.3795822,
+          "gc_pause_seconds": 0.131,
+          "rebalances": 13
+        },
+        {
+          "t_s": 12.989,
+          "accepted": 6481,
+          "rows": 6448,
+          "lag": 24,
+          "insert": {
+            "count": 10044,
+            "seconds": 4.319556123
+          },
+          "handler_count": 10029,
+          "handler_seconds": 31.5939222,
+          "gc_pause_seconds": 0.133,
+          "rebalances": 13
+        },
+        {
+          "t_s": 14.094,
+          "accepted": 7031,
+          "rows": 6995,
+          "lag": 24,
+          "insert": {
+            "count": 10594,
+            "seconds": 4.490256564
+          },
+          "handler_count": 10575,
+          "handler_seconds": 32.7183154,
+          "gc_pause_seconds": 0.136,
+          "rebalances": 13
+        }
+      ],
+      "consumer_counters": {
+        "hikaricp_connections_acquire_seconds_count": 64175,
+        "hikaricp_connections_acquire_seconds_sum": 0.04254229999999999,
+        "mall_order_consumer_to_commit_seconds_sum": 81.5665929,
+        "kafka_consumer_commit_sync_time_ns_total": 7441816100,
+        "kafka_consumer_coordinator_commit_total": 7881,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 0
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3804,
+        "consumer-order-seckill-consumer-group-2": 3656,
+        "consumer-order-seckill-consumer-group-7": 3781,
+        "consumer-order-seckill-consumer-group-1": 3765,
+        "consumer-order-seckill-consumer-group-6": 3659,
+        "consumer-order-seckill-consumer-group-5": 3888,
+        "consumer-order-seckill-consumer-group-4": 3654,
+        "consumer-order-seckill-consumer-group-8": 3793
+      },
+      "db_rows_at_window_end": 29997,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "default fetch / pre-read",
+      "report": "stability-20261129-021349595-legacy-12ms/round-1.json",
+      "started_at": "2026-11-29T09:14:32.047Z",
+      "activity": "2126968043086159872",
+      "duration_s": 60.03,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 26897,
+        "http_429_biz_429": 56,
+        "http_503_biz_503": 3047
+      },
+      "accepted_rps": 448.06,
+      "db_window_rps": 447.01,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.62,
+      "passed": false,
+      "admission_p99_ms": 78.98,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 26897,
+          "p99_ms": 6622,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 26897,
+          "p99_ms": 6605,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 26897,
+          "p99_ms": 49,
+          "bucket_upper_ms": 50
+        }
+      },
+      "visible_p99_ms": 4426.97,
+      "probes": 537,
+      "missed": 0,
+      "observed_over_2s": 51,
+      "worst_5s_visible_p99_ms": 4515.06,
+      "peak_lag": 2056,
+      "lag_at_window_end": 10,
+      "peak_timeline_sample": {
+        "t_s": 10.361,
+        "lag": 2056,
+        "admitting": 0,
+        "limit": 51,
+        "rows": 3284,
+        "users": 3284,
+        "ids": 3284,
+        "sold": 3269,
+        "sql": {
+          "lookup": {
+            "count": 8892,
+            "seconds": 9.247834829
+          },
+          "insert": {
+            "count": 6882,
+            "seconds": 39.489792148
+          }
+        },
+        "scheduled": 5178,
+        "accepted": 4826,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 53,
+          "jvm_gc_pause_seconds_sum": 0.15400000000000003,
+          "mall_order_consumer_to_commit_seconds_count": 6844,
+          "mall_order_consumer_to_commit_seconds_sum": 113.5438898,
+          "kafka_consumer_coordinator_commit_total": 1991,
+          "hikaricp_connections_acquire_seconds_count": 16719,
+          "hikaricp_connections_acquire_seconds_sum": 0.1937265,
+          "kafka_consumer_commit_sync_time_ns_total": 17131056700,
+          "kafka_consumer_coordinator_rebalance_total": 12
+        },
+        "partitions": {
+          "0": 229,
+          "1": 271,
+          "2": 343,
+          "3": 282,
+          "4": 236,
+          "5": 219,
+          "6": 260,
+          "7": 216
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.074,
+          "accepted": 17,
+          "rows": 4,
+          "lag": 0,
+          "insert": {
+            "count": 3596,
+            "seconds": 8.281240455
+          },
+          "handler_count": 3590,
+          "handler_seconds": 44.6542892,
+          "gc_pause_seconds": 0.121,
+          "rebalances": 12
+        },
+        {
+          "t_s": 1.185,
+          "accepted": 544,
+          "rows": 454,
+          "lag": 0,
+          "insert": {
+            "count": 4050,
+            "seconds": 10.406248772
+          },
+          "handler_count": 4012,
+          "handler_seconds": 50.975882,
+          "gc_pause_seconds": 0.124,
+          "rebalances": 12
+        },
+        {
+          "t_s": 2.281,
+          "accepted": 1129,
+          "rows": 1060,
+          "lag": 169,
+          "insert": {
+            "count": 4653,
+            "seconds": 11.762882876
+          },
+          "handler_count": 4610,
+          "handler_seconds": 57.8255322,
+          "gc_pause_seconds": 0.129,
+          "rebalances": 12
+        },
+        {
+          "t_s": 3.392,
+          "accepted": 1675,
+          "rows": 1528,
+          "lag": 169,
+          "insert": {
+            "count": 5118,
+            "seconds": 13.227317766
+          },
+          "handler_count": 5096,
+          "handler_seconds": 63.0456658,
+          "gc_pause_seconds": 0.132,
+          "rebalances": 12
+        },
+        {
+          "t_s": 4.514,
+          "accepted": 2198,
+          "rows": 1811,
+          "lag": 168,
+          "insert": {
+            "count": 5407,
+            "seconds": 17.70437714
+          },
+          "handler_count": 5373,
+          "handler_seconds": 70.7175492,
+          "gc_pause_seconds": 0.134,
+          "rebalances": 12
+        },
+        {
+          "t_s": 5.751,
+          "accepted": 2808,
+          "rows": 2077,
+          "lag": 168,
+          "insert": {
+            "count": 5699,
+            "seconds": 22.996529921
+          },
+          "handler_count": 5649,
+          "handler_seconds": 78.6904031,
+          "gc_pause_seconds": 0.136,
+          "rebalances": 12
+        },
+        {
+          "t_s": 6.922,
+          "accepted": 3403,
+          "rows": 2402,
+          "lag": 820,
+          "insert": {
+            "count": 5994,
+            "seconds": 28.50657154
+          },
+          "handler_count": 5966,
+          "handler_seconds": 87.7924774,
+          "gc_pause_seconds": 0.14,
+          "rebalances": 12
+        },
+        {
+          "t_s": 8.075,
+          "accepted": 3975,
+          "rows": 2697,
+          "lag": 1375,
+          "insert": {
+            "count": 6296,
+            "seconds": 32.319921291
+          },
+          "handler_count": 6263,
+          "handler_seconds": 96.435414,
+          "gc_pause_seconds": 0.14400000000000002,
+          "rebalances": 12
+        },
+        {
+          "t_s": 9.237,
+          "accepted": 4541,
+          "rows": 2988,
+          "lag": 1375,
+          "insert": {
+            "count": 6586,
+            "seconds": 34.392691583
+          },
+          "handler_count": 6552,
+          "handler_seconds": 104.2048559,
+          "gc_pause_seconds": 0.15000000000000002,
+          "rebalances": 12
+        },
+        {
+          "t_s": 10.361,
+          "accepted": 4826,
+          "rows": 3284,
+          "lag": 2056,
+          "insert": {
+            "count": 6882,
+            "seconds": 39.489792148
+          },
+          "handler_count": 6844,
+          "handler_seconds": 113.5438898,
+          "gc_pause_seconds": 0.15400000000000003,
+          "rebalances": 12
+        },
+        {
+          "t_s": 11.463,
+          "accepted": 4826,
+          "rows": 3719,
+          "lag": 2056,
+          "insert": {
+            "count": 7319,
+            "seconds": 45.936853137
+          },
+          "handler_count": 7289,
+          "handler_seconds": 121.9975392,
+          "gc_pause_seconds": 0.15999999999999998,
+          "rebalances": 12
+        },
+        {
+          "t_s": 12.579,
+          "accepted": 4826,
+          "rows": 4191,
+          "lag": 1479,
+          "insert": {
+            "count": 7792,
+            "seconds": 52.575867968
+          },
+          "handler_count": 7763,
+          "handler_seconds": 130.3082606,
+          "gc_pause_seconds": 0.16699999999999998,
+          "rebalances": 12
+        },
+        {
+          "t_s": 13.651,
+          "accepted": 4826,
+          "rows": 4692,
+          "lag": 1479,
+          "insert": {
+            "count": 8285,
+            "seconds": 59.077758018
+          },
+          "handler_count": 8264,
+          "handler_seconds": 138.4732925,
+          "gc_pause_seconds": 0.173,
+          "rebalances": 12
+        },
+        {
+          "t_s": 14.723,
+          "accepted": 4826,
+          "rows": 4826,
+          "lag": 474,
+          "insert": {
+            "count": 8413,
+            "seconds": 60.70800566
+          },
+          "handler_count": 8416,
+          "handler_seconds": 140.6442175,
+          "gc_pause_seconds": 0.175,
+          "rebalances": 12
+        }
+      ],
+      "consumer_counters": {
+        "mall_order_consumer_to_commit_seconds_sum": 262.0081281,
+        "kafka_consumer_commit_sync_time_ns_total": 29357979700,
+        "kafka_consumer_coordinator_commit_total": 13126,
+        "hikaricp_connections_acquire_seconds_count": 59229,
+        "hikaricp_connections_acquire_seconds_sum": 0.8620407,
+        "kafka_consumer_fetch_manager_records_consumed_total": 26897,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 5
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3323,
+        "consumer-order-seckill-consumer-group-2": 3344,
+        "consumer-order-seckill-consumer-group-7": 3372,
+        "consumer-order-seckill-consumer-group-1": 3442,
+        "consumer-order-seckill-consumer-group-6": 3405,
+        "consumer-order-seckill-consumer-group-5": 3385,
+        "consumer-order-seckill-consumer-group-4": 3320,
+        "consumer-order-seckill-consumer-group-8": 3306
+      },
+      "db_rows_at_window_end": 26897,
+      "settled": {
+        "rows": 26897,
+        "users": 26897,
+        "ids": 26897,
+        "sold": 26897
+      },
+      "initial_stock": 30300,
+      "stock_left": 3403,
+      "injected": {
+        "insert_delay_ms": 12,
+        "from_utc": "2026-11-29 09:14:38.024875",
+        "until_utc": "2026-11-29 09:14:48.024875"
+      }
+    },
+    {
+      "variant": "bounded fetch / pre-read",
+      "report": "stability-20261129-021559730-bounded-12ms/round-1.json",
+      "started_at": "2026-11-29T09:16:40.616Z",
+      "activity": "2126968586839924736",
+      "duration_s": 60.041,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.66,
+      "db_window_rps": 498.77,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.61,
+      "passed": true,
+      "admission_p99_ms": 25.71,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 481,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 477,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 24,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 487.41,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 590.62,
+      "peak_lag": 236,
+      "lag_at_window_end": 23,
+      "peak_timeline_sample": {
+        "t_s": 14.147,
+        "lag": 236,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 7033,
+        "users": 7033,
+        "ids": 7033,
+        "sold": 7023,
+        "sql": {
+          "lookup": {
+            "count": 11405,
+            "seconds": 3.285571603
+          },
+          "insert": {
+            "count": 10635,
+            "seconds": 63.188637825
+          }
+        },
+        "scheduled": 7071,
+        "accepted": 7061,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 60,
+          "jvm_gc_pause_seconds_sum": 0.151,
+          "kafka_consumer_commit_sync_time_ns_total": 6292074500,
+          "kafka_consumer_coordinator_rebalance_total": 12,
+          "kafka_consumer_coordinator_commit_total": 2334,
+          "mall_order_consumer_to_commit_seconds_count": 10614,
+          "mall_order_consumer_to_commit_seconds_sum": 93.4671267,
+          "hikaricp_connections_acquire_seconds_count": 23532,
+          "hikaricp_connections_acquire_seconds_sum": 0.0836274
+        },
+        "partitions": {
+          "0": 45,
+          "1": 29,
+          "2": 19,
+          "3": 30,
+          "4": 33,
+          "5": 31,
+          "6": 28,
+          "7": 21
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.068,
+          "accepted": 26,
+          "rows": 2,
+          "lag": 0,
+          "insert": {
+            "count": 3602,
+            "seconds": 2.750975071
+          },
+          "handler_count": 3600,
+          "handler_seconds": 19.6693294,
+          "gc_pause_seconds": 0.10300000000000001,
+          "rebalances": 12
+        },
+        {
+          "t_s": 1.159,
+          "accepted": 569,
+          "rows": 539,
+          "lag": 26,
+          "insert": {
+            "count": 4140,
+            "seconds": 3.244535913
+          },
+          "handler_count": 4109,
+          "handler_seconds": 21.6949986,
+          "gc_pause_seconds": 0.10500000000000001,
+          "rebalances": 12
+        },
+        {
+          "t_s": 2.216,
+          "accepted": 1095,
+          "rows": 1072,
+          "lag": 26,
+          "insert": {
+            "count": 4674,
+            "seconds": 3.507722322
+          },
+          "handler_count": 4657,
+          "handler_seconds": 23.2757196,
+          "gc_pause_seconds": 0.10900000000000001,
+          "rebalances": 12
+        },
+        {
+          "t_s": 3.291,
+          "accepted": 1634,
+          "rows": 1604,
+          "lag": 27,
+          "insert": {
+            "count": 5208,
+            "seconds": 3.759577524
+          },
+          "handler_count": 5182,
+          "handler_seconds": 24.6885658,
+          "gc_pause_seconds": 0.11199999999999999,
+          "rebalances": 12
+        },
+        {
+          "t_s": 4.359,
+          "accepted": 2168,
+          "rows": 2072,
+          "lag": 27,
+          "insert": {
+            "count": 5672,
+            "seconds": 7.163400225
+          },
+          "handler_count": 5655,
+          "handler_seconds": 28.7788806,
+          "gc_pause_seconds": 0.11599999999999999,
+          "rebalances": 12
+        },
+        {
+          "t_s": 5.468,
+          "accepted": 2719,
+          "rows": 2569,
+          "lag": 179,
+          "insert": {
+            "count": 6172,
+            "seconds": 13.601846118
+          },
+          "handler_count": 6132,
+          "handler_seconds": 35.8203493,
+          "gc_pause_seconds": 0.12,
+          "rebalances": 12
+        },
+        {
+          "t_s": 6.552,
+          "accepted": 3265,
+          "rows": 3105,
+          "lag": 179,
+          "insert": {
+            "count": 6711,
+            "seconds": 20.528088992
+          },
+          "handler_count": 6682,
+          "handler_seconds": 43.8505209,
+          "gc_pause_seconds": 0.124,
+          "rebalances": 12
+        },
+        {
+          "t_s": 7.647,
+          "accepted": 3815,
+          "rows": 3661,
+          "lag": 198,
+          "insert": {
+            "count": 7256,
+            "seconds": 27.51859519
+          },
+          "handler_count": 7229,
+          "handler_seconds": 51.7464353,
+          "gc_pause_seconds": 0.128,
+          "rebalances": 12
+        },
+        {
+          "t_s": 8.709,
+          "accepted": 4342,
+          "rows": 4196,
+          "lag": 198,
+          "insert": {
+            "count": 7797,
+            "seconds": 34.443469587
+          },
+          "handler_count": 7778,
+          "handler_seconds": 59.612377,
+          "gc_pause_seconds": 0.131,
+          "rebalances": 12
+        },
+        {
+          "t_s": 9.799,
+          "accepted": 4891,
+          "rows": 4729,
+          "lag": 193,
+          "insert": {
+            "count": 8329,
+            "seconds": 41.357849279
+          },
+          "handler_count": 8297,
+          "handler_seconds": 67.1287856,
+          "gc_pause_seconds": 0.135,
+          "rebalances": 12
+        },
+        {
+          "t_s": 10.895,
+          "accepted": 5436,
+          "rows": 5277,
+          "lag": 193,
+          "insert": {
+            "count": 8874,
+            "seconds": 48.469462785
+          },
+          "handler_count": 8845,
+          "handler_seconds": 75.1406203,
+          "gc_pause_seconds": 0.139,
+          "rebalances": 12
+        },
+        {
+          "t_s": 11.99,
+          "accepted": 5979,
+          "rows": 5827,
+          "lag": 207,
+          "insert": {
+            "count": 9427,
+            "seconds": 55.632814801
+          },
+          "handler_count": 9396,
+          "handler_seconds": 83.1142356,
+          "gc_pause_seconds": 0.14300000000000002,
+          "rebalances": 12
+        },
+        {
+          "t_s": 13.072,
+          "accepted": 6524,
+          "rows": 6361,
+          "lag": 207,
+          "insert": {
+            "count": 9956,
+            "seconds": 62.507540392
+          },
+          "handler_count": 9933,
+          "handler_seconds": 91.1440203,
+          "gc_pause_seconds": 0.14700000000000002,
+          "rebalances": 12
+        },
+        {
+          "t_s": 14.147,
+          "accepted": 7061,
+          "rows": 7033,
+          "lag": 236,
+          "insert": {
+            "count": 10635,
+            "seconds": 63.188637825
+          },
+          "handler_count": 10614,
+          "handler_seconds": 93.4671267,
+          "gc_pause_seconds": 0.151,
+          "rebalances": 12
+        }
+      ],
+      "consumer_counters": {
+        "kafka_consumer_coordinator_commit_total": 7102,
+        "kafka_consumer_commit_sync_time_ns_total": 5922778000,
+        "mall_order_consumer_to_commit_seconds_sum": 128.75399879999998,
+        "hikaricp_connections_acquire_seconds_count": 64448,
+        "hikaricp_connections_acquire_seconds_sum": 0.06239530000000001,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 1
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3728,
+        "consumer-order-seckill-consumer-group-2": 3834,
+        "consumer-order-seckill-consumer-group-7": 3691,
+        "consumer-order-seckill-consumer-group-1": 3870,
+        "consumer-order-seckill-consumer-group-6": 3690,
+        "consumer-order-seckill-consumer-group-5": 3789,
+        "consumer-order-seckill-consumer-group-4": 3737,
+        "consumer-order-seckill-consumer-group-8": 3661
+      },
+      "db_rows_at_window_end": 29997,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": {
+        "insert_delay_ms": 12,
+        "from_utc": "2026-11-29 09:16:46.749709",
+        "until_utc": "2026-11-29 09:16:56.749709"
+      }
+    },
+    {
+      "variant": "bounded fetch / first claim inserts",
+      "report": "stability-20261129-021836319-bounded-0ms/round-1.json",
+      "started_at": "2026-11-29T09:19:18.565Z",
+      "activity": "2126969240299905024",
+      "duration_s": 60.031,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.74,
+      "db_window_rps": 498.83,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.13,
+      "passed": true,
+      "admission_p99_ms": 76.92,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 450,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 442,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 28,
+          "bucket_upper_ms": 50
+        }
+      },
+      "visible_p99_ms": 533.69,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 694.87,
+      "peak_lag": 261,
+      "lag_at_window_end": 22,
+      "peak_timeline_sample": {
+        "t_s": 18.514,
+        "lag": 261,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 8938,
+        "users": 8938,
+        "ids": 8938,
+        "sold": 8915,
+        "sql": {
+          "lookup": {
+            "count": 720,
+            "seconds": 0.618276067
+          },
+          "insert": {
+            "count": 12597,
+            "seconds": 17.539812673
+          }
+        },
+        "scheduled": 9256,
+        "accepted": 9237,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 54,
+          "jvm_gc_pause_seconds_sum": 0.158,
+          "mall_order_consumer_to_commit_seconds_count": 12515,
+          "mall_order_consumer_to_commit_seconds_sum": 84.1477786,
+          "hikaricp_connections_acquire_seconds_count": 14553,
+          "hikaricp_connections_acquire_seconds_sum": 0.2860712,
+          "kafka_consumer_coordinator_rebalance_total": 8,
+          "kafka_consumer_commit_sync_time_ns_total": 15899419800,
+          "kafka_consumer_coordinator_commit_total": 2940
+        },
+        "partitions": {
+          "0": 54,
+          "1": 23,
+          "2": 21,
+          "3": 33,
+          "4": 15,
+          "5": 31,
+          "6": 56,
+          "7": 28
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.063,
+          "accepted": 16,
+          "rows": 2,
+          "lag": 0,
+          "insert": {
+            "count": 3601,
+            "seconds": 4.912350955
+          },
+          "handler_count": 3600,
+          "handler_seconds": 28.7578913,
+          "gc_pause_seconds": 0.095,
+          "rebalances": 8
+        },
+        {
+          "t_s": 1.17,
+          "accepted": 568,
+          "rows": 536,
+          "lag": 0,
+          "insert": {
+            "count": 4134,
+            "seconds": 5.345541238
+          },
+          "handler_count": 4106,
+          "handler_seconds": 30.7045531,
+          "gc_pause_seconds": 0.1,
+          "rebalances": 8
+        },
+        {
+          "t_s": 2.286,
+          "accepted": 1133,
+          "rows": 1075,
+          "lag": 44,
+          "insert": {
+            "count": 4694,
+            "seconds": 6.17797888
+          },
+          "handler_count": 4642,
+          "handler_seconds": 33.7005343,
+          "gc_pause_seconds": 0.10200000000000001,
+          "rebalances": 8
+        },
+        {
+          "t_s": 3.387,
+          "accepted": 1683,
+          "rows": 1632,
+          "lag": 44,
+          "insert": {
+            "count": 5245,
+            "seconds": 6.901775113
+          },
+          "handler_count": 5203,
+          "handler_seconds": 36.4972638,
+          "gc_pause_seconds": 0.108,
+          "rebalances": 8
+        },
+        {
+          "t_s": 4.522,
+          "accepted": 2244,
+          "rows": 2171,
+          "lag": 48,
+          "insert": {
+            "count": 5785,
+            "seconds": 7.86972173
+          },
+          "handler_count": 5754,
+          "handler_seconds": 40.3275781,
+          "gc_pause_seconds": 0.11,
+          "rebalances": 8
+        },
+        {
+          "t_s": 5.64,
+          "accepted": 2808,
+          "rows": 2771,
+          "lag": 48,
+          "insert": {
+            "count": 6374,
+            "seconds": 7.092316458
+          },
+          "handler_count": 6330,
+          "handler_seconds": 43.3133825,
+          "gc_pause_seconds": 0.117,
+          "rebalances": 8
+        },
+        {
+          "t_s": 6.775,
+          "accepted": 3371,
+          "rows": 3315,
+          "lag": 34,
+          "insert": {
+            "count": 6930,
+            "seconds": 7.663732232
+          },
+          "handler_count": 6878,
+          "handler_seconds": 46.1204882,
+          "gc_pause_seconds": 0.11900000000000001,
+          "rebalances": 8
+        },
+        {
+          "t_s": 7.901,
+          "accepted": 3939,
+          "rows": 3890,
+          "lag": 34,
+          "insert": {
+            "count": 7511,
+            "seconds": 8.24565641
+          },
+          "handler_count": 7460,
+          "handler_seconds": 48.6840641,
+          "gc_pause_seconds": 0.126,
+          "rebalances": 8
+        },
+        {
+          "t_s": 9.024,
+          "accepted": 4499,
+          "rows": 4453,
+          "lag": 39,
+          "insert": {
+            "count": 8068,
+            "seconds": 9.066486254
+          },
+          "handler_count": 7990,
+          "handler_seconds": 52.6773826,
+          "gc_pause_seconds": 0.131,
+          "rebalances": 8
+        },
+        {
+          "t_s": 10.185,
+          "accepted": 5081,
+          "rows": 4999,
+          "lag": 74,
+          "insert": {
+            "count": 8633,
+            "seconds": 10.074543411
+          },
+          "handler_count": 8559,
+          "handler_seconds": 56.7297102,
+          "gc_pause_seconds": 0.133,
+          "rebalances": 8
+        },
+        {
+          "t_s": 11.343,
+          "accepted": 5652,
+          "rows": 5590,
+          "lag": 74,
+          "insert": {
+            "count": 9220,
+            "seconds": 11.216421192
+          },
+          "handler_count": 9173,
+          "handler_seconds": 60.7298383,
+          "gc_pause_seconds": 0.137,
+          "rebalances": 8
+        },
+        {
+          "t_s": 12.509,
+          "accepted": 6245,
+          "rows": 6170,
+          "lag": 89,
+          "insert": {
+            "count": 9803,
+            "seconds": 12.040714541
+          },
+          "handler_count": 9746,
+          "handler_seconds": 64.0507745,
+          "gc_pause_seconds": 0.13999999999999999,
+          "rebalances": 8
+        },
+        {
+          "t_s": 13.617,
+          "accepted": 6797,
+          "rows": 6753,
+          "lag": 89,
+          "insert": {
+            "count": 10365,
+            "seconds": 12.730354765
+          },
+          "handler_count": 10298,
+          "handler_seconds": 67.5097195,
+          "gc_pause_seconds": 0.146,
+          "rebalances": 8
+        },
+        {
+          "t_s": 14.853,
+          "accepted": 7388,
+          "rows": 7310,
+          "lag": 86,
+          "insert": {
+            "count": 10942,
+            "seconds": 13.822535977
+          },
+          "handler_count": 10842,
+          "handler_seconds": 71.3279154,
+          "gc_pause_seconds": 0.148,
+          "rebalances": 8
+        }
+      ],
+      "consumer_counters": {
+        "mall_order_consumer_to_commit_seconds_sum": 124.96164990000001,
+        "kafka_consumer_commit_sync_time_ns_total": 14240861300,
+        "kafka_consumer_coordinator_commit_total": 7307,
+        "hikaricp_connections_acquire_seconds_count": 33937,
+        "hikaricp_connections_acquire_seconds_sum": 0.09603830000000002,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 1,
+        "order_primary_key_lookups": 1290
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3685,
+        "consumer-order-seckill-consumer-group-2": 3726,
+        "consumer-order-seckill-consumer-group-7": 3904,
+        "consumer-order-seckill-consumer-group-1": 3759,
+        "consumer-order-seckill-consumer-group-6": 3660,
+        "consumer-order-seckill-consumer-group-5": 3841,
+        "consumer-order-seckill-consumer-group-4": 3692,
+        "consumer-order-seckill-consumer-group-8": 3733
+      },
+      "db_rows_at_window_end": 29998,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "bounded fetch / first claim inserts",
+      "report": "stability-20261129-021836319-bounded-0ms/round-2.json",
+      "started_at": "2026-11-29T09:21:11.835Z",
+      "activity": "2126969719885012992",
+      "duration_s": 60.025,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.79,
+      "db_window_rps": 498.65,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.1,
+      "passed": true,
+      "admission_p99_ms": 33.21,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 99,
+          "bucket_upper_ms": 100
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 99,
+          "bucket_upper_ms": 100
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 15,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 137.93,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 226.06,
+      "peak_lag": 56,
+      "lag_at_window_end": 31,
+      "peak_timeline_sample": {
+        "t_s": 24.172,
+        "lag": 56,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 11983,
+        "users": 11983,
+        "ids": 11983,
+        "sold": 11956,
+        "sql": {
+          "insert": {
+            "count": 15615,
+            "seconds": 8.557238444
+          },
+          "lookup": {
+            "count": 721,
+            "seconds": 0.262050356
+          }
+        },
+        "scheduled": 12083,
+        "accepted": 12075,
+        "consumer": {
+          "kafka_consumer_commit_sync_time_ns_total": 9898067300,
+          "hikaricp_connections_acquire_seconds_count": 18218,
+          "hikaricp_connections_acquire_seconds_sum": 0.111178,
+          "kafka_consumer_coordinator_rebalance_total": 13,
+          "mall_order_consumer_to_commit_seconds_count": 15555,
+          "mall_order_consumer_to_commit_seconds_sum": 47.4017926,
+          "jvm_gc_pause_seconds_count": 43,
+          "jvm_gc_pause_seconds_sum": 0.15400000000000003,
+          "kafka_consumer_coordinator_commit_total": 4370
+        },
+        "partitions": {
+          "0": 6,
+          "1": 5,
+          "2": 7,
+          "3": 4,
+          "4": 4,
+          "5": 8,
+          "6": 6,
+          "7": 16
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.059,
+          "accepted": 8,
+          "rows": 2,
+          "lag": 0,
+          "insert": {
+            "count": 3594,
+            "seconds": 2.74391676
+          },
+          "handler_count": 3592,
+          "handler_seconds": 16.80047,
+          "gc_pause_seconds": 0.098,
+          "rebalances": 13
+        },
+        {
+          "t_s": 1.142,
+          "accepted": 561,
+          "rows": 533,
+          "lag": 0,
+          "insert": {
+            "count": 4125,
+            "seconds": 3.39102829
+          },
+          "handler_count": 4086,
+          "handler_seconds": 19.0918413,
+          "gc_pause_seconds": 0.10099999999999999,
+          "rebalances": 13
+        },
+        {
+          "t_s": 2.262,
+          "accepted": 1123,
+          "rows": 1077,
+          "lag": 23,
+          "insert": {
+            "count": 4674,
+            "seconds": 3.870203976
+          },
+          "handler_count": 4626,
+          "handler_seconds": 20.9603683,
+          "gc_pause_seconds": 0.105,
+          "rebalances": 13
+        },
+        {
+          "t_s": 3.362,
+          "accepted": 1665,
+          "rows": 1626,
+          "lag": 23,
+          "insert": {
+            "count": 5225,
+            "seconds": 4.3224812
+          },
+          "handler_count": 5195,
+          "handler_seconds": 23.2728959,
+          "gc_pause_seconds": 0.109,
+          "rebalances": 13
+        },
+        {
+          "t_s": 4.475,
+          "accepted": 2227,
+          "rows": 2184,
+          "lag": 38,
+          "insert": {
+            "count": 5785,
+            "seconds": 3.107003331
+          },
+          "handler_count": 5750,
+          "handler_seconds": 25.5535453,
+          "gc_pause_seconds": 0.113,
+          "rebalances": 13
+        },
+        {
+          "t_s": 5.545,
+          "accepted": 2762,
+          "rows": 2738,
+          "lag": 38,
+          "insert": {
+            "count": 6331,
+            "seconds": 3.443485831
+          },
+          "handler_count": 6308,
+          "handler_seconds": 27.2345558,
+          "gc_pause_seconds": 0.116,
+          "rebalances": 13
+        },
+        {
+          "t_s": 6.617,
+          "accepted": 3292,
+          "rows": 3274,
+          "lag": 30,
+          "insert": {
+            "count": 6866,
+            "seconds": 3.672451207
+          },
+          "handler_count": 6848,
+          "handler_seconds": 28.3489127,
+          "gc_pause_seconds": 0.12,
+          "rebalances": 13
+        },
+        {
+          "t_s": 7.688,
+          "accepted": 3833,
+          "rows": 3812,
+          "lag": 30,
+          "insert": {
+            "count": 7407,
+            "seconds": 3.885288354
+          },
+          "handler_count": 7378,
+          "handler_seconds": 29.3321545,
+          "gc_pause_seconds": 0.122,
+          "rebalances": 13
+        },
+        {
+          "t_s": 8.754,
+          "accepted": 4367,
+          "rows": 4341,
+          "lag": 27,
+          "insert": {
+            "count": 7932,
+            "seconds": 4.115868896
+          },
+          "handler_count": 7911,
+          "handler_seconds": 30.2916979,
+          "gc_pause_seconds": 0.124,
+          "rebalances": 13
+        },
+        {
+          "t_s": 9.85,
+          "accepted": 4917,
+          "rows": 4882,
+          "lag": 27,
+          "insert": {
+            "count": 8475,
+            "seconds": 4.314682059
+          },
+          "handler_count": 8452,
+          "handler_seconds": 31.1992683,
+          "gc_pause_seconds": 0.126,
+          "rebalances": 13
+        },
+        {
+          "t_s": 10.914,
+          "accepted": 5446,
+          "rows": 5418,
+          "lag": 27,
+          "insert": {
+            "count": 9007,
+            "seconds": 4.5354425
+          },
+          "handler_count": 8986,
+          "handler_seconds": 32.1434803,
+          "gc_pause_seconds": 0.128,
+          "rebalances": 13
+        },
+        {
+          "t_s": 12.007,
+          "accepted": 5992,
+          "rows": 5970,
+          "lag": 30,
+          "insert": {
+            "count": 9561,
+            "seconds": 5.014238437
+          },
+          "handler_count": 9526,
+          "handler_seconds": 33.7622812,
+          "gc_pause_seconds": 0.13,
+          "rebalances": 13
+        },
+        {
+          "t_s": 13.101,
+          "accepted": 6539,
+          "rows": 6513,
+          "lag": 30,
+          "insert": {
+            "count": 10105,
+            "seconds": 5.205251844
+          },
+          "handler_count": 10080,
+          "handler_seconds": 34.6425363,
+          "gc_pause_seconds": 0.131,
+          "rebalances": 13
+        },
+        {
+          "t_s": 14.177,
+          "accepted": 7079,
+          "rows": 7046,
+          "lag": 22,
+          "insert": {
+            "count": 10634,
+            "seconds": 5.401895573
+          },
+          "handler_count": 10622,
+          "handler_seconds": 35.5446048,
+          "gc_pause_seconds": 0.133,
+          "rebalances": 13
+        }
+      ],
+      "consumer_counters": {
+        "kafka_consumer_commit_sync_time_ns_total": 9963703900,
+        "hikaricp_connections_acquire_seconds_count": 34052,
+        "hikaricp_connections_acquire_seconds_sum": 0.06555499999999999,
+        "mall_order_consumer_to_commit_seconds_sum": 83.6190992,
+        "kafka_consumer_coordinator_commit_total": 7830,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 2,
+        "order_primary_key_lookups": 1197
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3723,
+        "consumer-order-seckill-consumer-group-2": 3750,
+        "consumer-order-seckill-consumer-group-7": 3658,
+        "consumer-order-seckill-consumer-group-1": 3785,
+        "consumer-order-seckill-consumer-group-6": 3775,
+        "consumer-order-seckill-consumer-group-5": 3795,
+        "consumer-order-seckill-consumer-group-4": 3765,
+        "consumer-order-seckill-consumer-group-8": 3749
+      },
+      "db_rows_at_window_end": 30000,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "bounded fetch / first claim inserts",
+      "report": "stability-20261129-021836319-bounded-0ms/round-3.json",
+      "started_at": "2026-11-29T09:23:01.384Z",
+      "activity": "2126970179371016192",
+      "duration_s": 60.025,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.79,
+      "db_window_rps": 498.8,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.09,
+      "passed": true,
+      "admission_p99_ms": 35.37,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 161,
+          "bucket_upper_ms": 250
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 124,
+          "bucket_upper_ms": 250
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 20,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 154.03,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 224.7,
+      "peak_lag": 61,
+      "lag_at_window_end": 22,
+      "peak_timeline_sample": {
+        "t_s": 1.14,
+        "lag": 61,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 523,
+        "users": 523,
+        "ids": 523,
+        "sold": 456,
+        "sql": {
+          "insert": {
+            "count": 4118,
+            "seconds": 6.255448636
+          },
+          "lookup": {
+            "count": 315,
+            "seconds": 0.892580973
+          }
+        },
+        "scheduled": 567,
+        "accepted": 559,
+        "consumer": {
+          "kafka_consumer_commit_sync_time_ns_total": 8103519900,
+          "hikaricp_connections_acquire_seconds_count": 5179,
+          "hikaricp_connections_acquire_seconds_sum": 0.1670878,
+          "kafka_consumer_coordinator_rebalance_total": 13,
+          "jvm_gc_pause_seconds_count": 27,
+          "jvm_gc_pause_seconds_sum": 0.097,
+          "mall_order_consumer_to_commit_seconds_count": 4073,
+          "mall_order_consumer_to_commit_seconds_sum": 31.935644,
+          "kafka_consumer_coordinator_commit_total": 1176
+        },
+        "partitions": {
+          "0": 3,
+          "1": 7,
+          "2": 8,
+          "3": 8,
+          "4": 6,
+          "5": 7,
+          "6": 7,
+          "7": 15
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.046,
+          "accepted": 0,
+          "rows": 0,
+          "lag": 0,
+          "insert": {
+            "count": 3593,
+            "seconds": 5.39145429
+          },
+          "handler_count": 3593,
+          "handler_seconds": 29.2522158,
+          "gc_pause_seconds": 0.093,
+          "rebalances": 13
+        },
+        {
+          "t_s": 1.14,
+          "accepted": 559,
+          "rows": 523,
+          "lag": 61,
+          "insert": {
+            "count": 4118,
+            "seconds": 6.255448636
+          },
+          "handler_count": 4073,
+          "handler_seconds": 31.935644,
+          "gc_pause_seconds": 0.097,
+          "rebalances": 13
+        },
+        {
+          "t_s": 2.239,
+          "accepted": 1104,
+          "rows": 1079,
+          "lag": 61,
+          "insert": {
+            "count": 4674,
+            "seconds": 6.823688281
+          },
+          "handler_count": 4629,
+          "handler_seconds": 34.3922809,
+          "gc_pause_seconds": 0.10099999999999999,
+          "rebalances": 13
+        },
+        {
+          "t_s": 3.322,
+          "accepted": 1644,
+          "rows": 1614,
+          "lag": 31,
+          "insert": {
+            "count": 5224,
+            "seconds": 7.289222567
+          },
+          "handler_count": 5188,
+          "handler_seconds": 36.571253,
+          "gc_pause_seconds": 0.104,
+          "rebalances": 13
+        },
+        {
+          "t_s": 4.397,
+          "accepted": 2186,
+          "rows": 2146,
+          "lag": 31,
+          "insert": {
+            "count": 5744,
+            "seconds": 7.840213785
+          },
+          "handler_count": 5717,
+          "handler_seconds": 39.2996165,
+          "gc_pause_seconds": 0.107,
+          "rebalances": 13
+        },
+        {
+          "t_s": 5.516,
+          "accepted": 2736,
+          "rows": 2687,
+          "lag": 38,
+          "insert": {
+            "count": 6281,
+            "seconds": 8.566324702
+          },
+          "handler_count": 6249,
+          "handler_seconds": 41.9199964,
+          "gc_pause_seconds": 0.111,
+          "rebalances": 13
+        },
+        {
+          "t_s": 6.684,
+          "accepted": 3331,
+          "rows": 3264,
+          "lag": 38,
+          "insert": {
+            "count": 6892,
+            "seconds": 9.591067489
+          },
+          "handler_count": 6826,
+          "handler_seconds": 45.6692782,
+          "gc_pause_seconds": 0.11699999999999999,
+          "rebalances": 13
+        },
+        {
+          "t_s": 7.781,
+          "accepted": 3881,
+          "rows": 3837,
+          "lag": 28,
+          "insert": {
+            "count": 7445,
+            "seconds": 8.639725039
+          },
+          "handler_count": 7399,
+          "handler_seconds": 47.9706274,
+          "gc_pause_seconds": 0.119,
+          "rebalances": 13
+        },
+        {
+          "t_s": 8.952,
+          "accepted": 4459,
+          "rows": 4386,
+          "lag": 28,
+          "insert": {
+            "count": 8023,
+            "seconds": 9.445245039
+          },
+          "handler_count": 7947,
+          "handler_seconds": 50.5778081,
+          "gc_pause_seconds": 0.12,
+          "rebalances": 13
+        },
+        {
+          "t_s": 10.044,
+          "accepted": 5013,
+          "rows": 4969,
+          "lag": 51,
+          "insert": {
+            "count": 8578,
+            "seconds": 9.958526949
+          },
+          "handler_count": 8540,
+          "handler_seconds": 53.0141489,
+          "gc_pause_seconds": 0.122,
+          "rebalances": 13
+        },
+        {
+          "t_s": 11.171,
+          "accepted": 5570,
+          "rows": 5519,
+          "lag": 36,
+          "insert": {
+            "count": 9133,
+            "seconds": 10.511594509
+          },
+          "handler_count": 9078,
+          "handler_seconds": 55.0427471,
+          "gc_pause_seconds": 0.126,
+          "rebalances": 13
+        },
+        {
+          "t_s": 12.309,
+          "accepted": 6143,
+          "rows": 6084,
+          "lag": 36,
+          "insert": {
+            "count": 9694,
+            "seconds": 10.911403855
+          },
+          "handler_count": 9643,
+          "handler_seconds": 56.9400003,
+          "gc_pause_seconds": 0.128,
+          "rebalances": 13
+        },
+        {
+          "t_s": 13.416,
+          "accepted": 6695,
+          "rows": 6659,
+          "lag": 44,
+          "insert": {
+            "count": 10261,
+            "seconds": 11.39801043
+          },
+          "handler_count": 10216,
+          "handler_seconds": 59.0325235,
+          "gc_pause_seconds": 0.13,
+          "rebalances": 13
+        },
+        {
+          "t_s": 14.504,
+          "accepted": 7238,
+          "rows": 7209,
+          "lag": 44,
+          "insert": {
+            "count": 10802,
+            "seconds": 11.775539797
+          },
+          "handler_count": 10775,
+          "handler_seconds": 60.588732,
+          "gc_pause_seconds": 0.132,
+          "rebalances": 13
+        }
+      ],
+      "consumer_counters": {
+        "mall_order_consumer_to_commit_seconds_sum": 96.683871,
+        "kafka_consumer_commit_sync_time_ns_total": 11975726000,
+        "hikaricp_connections_acquire_seconds_count": 34005,
+        "hikaricp_connections_acquire_seconds_sum": 0.06449080000000001,
+        "kafka_consumer_coordinator_commit_total": 7737,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 0,
+        "order_primary_key_lookups": 1203
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3822,
+        "consumer-order-seckill-consumer-group-2": 3697,
+        "consumer-order-seckill-consumer-group-7": 3833,
+        "consumer-order-seckill-consumer-group-1": 3782,
+        "consumer-order-seckill-consumer-group-6": 3738,
+        "consumer-order-seckill-consumer-group-5": 3696,
+        "consumer-order-seckill-consumer-group-4": 3771,
+        "consumer-order-seckill-consumer-group-8": 3661
+      },
+      "db_rows_at_window_end": 29995,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": null
+    },
+    {
+      "variant": "bounded fetch / first claim inserts",
+      "report": "stability-20261129-022417800-bounded-12ms/round-1.json",
+      "started_at": "2026-11-29T09:25:00.432Z",
+      "activity": "2126970673984315392",
+      "duration_s": 60.025,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 30000
+      },
+      "accepted_rps": 499.79,
+      "db_window_rps": 499.04,
+      "memory_stopped": false,
+      "minimum_free_gib": 6.12,
+      "passed": true,
+      "admission_p99_ms": 22.53,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 30000,
+          "p99_ms": 476,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_send_to_consumer": {
+          "count": 30000,
+          "p99_ms": 472,
+          "bucket_upper_ms": 500
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 30000,
+          "p99_ms": 24,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 473.25,
+      "probes": 600,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 578.3,
+      "peak_lag": 194,
+      "lag_at_window_end": 21,
+      "peak_timeline_sample": {
+        "t_s": 7.619,
+        "lag": 194,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 3653,
+        "users": 3653,
+        "ids": 3653,
+        "sold": 3596,
+        "sql": {
+          "insert": {
+            "count": 7229,
+            "seconds": 20.512814445
+          },
+          "lookup": {
+            "count": 486,
+            "seconds": 0.305061823
+          }
+        },
+        "scheduled": 3808,
+        "accepted": 3803,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 74,
+          "jvm_gc_pause_seconds_sum": 0.161,
+          "kafka_consumer_coordinator_commit_total": 1858,
+          "mall_order_consumer_to_commit_seconds_count": 7204,
+          "mall_order_consumer_to_commit_seconds_sum": 51.9181171,
+          "hikaricp_connections_acquire_seconds_count": 8745,
+          "hikaricp_connections_acquire_seconds_sum": 0.0962504,
+          "kafka_consumer_commit_sync_time_ns_total": 8965854500,
+          "kafka_consumer_coordinator_rebalance_total": 13
+        },
+        "partitions": {
+          "0": 30,
+          "1": 17,
+          "2": 14,
+          "3": 29,
+          "4": 21,
+          "5": 22,
+          "6": 39,
+          "7": 22
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.058,
+          "accepted": 22,
+          "rows": 0,
+          "lag": 0,
+          "insert": {
+            "count": 3572,
+            "seconds": 5.462235391
+          },
+          "handler_count": 3574,
+          "handler_seconds": 30.7893671,
+          "gc_pause_seconds": 0.134,
+          "rebalances": 13
+        },
+        {
+          "t_s": 1.135,
+          "accepted": 560,
+          "rows": 533,
+          "lag": 0,
+          "insert": {
+            "count": 4107,
+            "seconds": 5.845969313
+          },
+          "handler_count": 4079,
+          "handler_seconds": 32.243272,
+          "gc_pause_seconds": 0.137,
+          "rebalances": 13
+        },
+        {
+          "t_s": 2.223,
+          "accepted": 1102,
+          "rows": 1076,
+          "lag": 30,
+          "insert": {
+            "count": 4651,
+            "seconds": 6.196958599
+          },
+          "handler_count": 4617,
+          "handler_seconds": 33.6226639,
+          "gc_pause_seconds": 0.14,
+          "rebalances": 13
+        },
+        {
+          "t_s": 3.289,
+          "accepted": 1635,
+          "rows": 1606,
+          "lag": 30,
+          "insert": {
+            "count": 5184,
+            "seconds": 6.552087239
+          },
+          "handler_count": 5157,
+          "handler_seconds": 35.032547,
+          "gc_pause_seconds": 0.14400000000000002,
+          "rebalances": 13
+        },
+        {
+          "t_s": 4.358,
+          "accepted": 2168,
+          "rows": 2139,
+          "lag": 31,
+          "insert": {
+            "count": 5713,
+            "seconds": 6.934827738
+          },
+          "handler_count": 5695,
+          "handler_seconds": 36.4247517,
+          "gc_pause_seconds": 0.14900000000000002,
+          "rebalances": 13
+        },
+        {
+          "t_s": 5.45,
+          "accepted": 2716,
+          "rows": 2667,
+          "lag": 31,
+          "insert": {
+            "count": 6241,
+            "seconds": 7.581583193
+          },
+          "handler_count": 6224,
+          "handler_seconds": 37.8092037,
+          "gc_pause_seconds": 0.154,
+          "rebalances": 13
+        },
+        {
+          "t_s": 6.549,
+          "accepted": 3265,
+          "rows": 3145,
+          "lag": 24,
+          "insert": {
+            "count": 6722,
+            "seconds": 13.894611548
+          },
+          "handler_count": 6688,
+          "handler_seconds": 44.5065101,
+          "gc_pause_seconds": 0.158,
+          "rebalances": 13
+        },
+        {
+          "t_s": 7.619,
+          "accepted": 3803,
+          "rows": 3653,
+          "lag": 194,
+          "insert": {
+            "count": 7229,
+            "seconds": 20.512814445
+          },
+          "handler_count": 7204,
+          "handler_seconds": 51.9181171,
+          "gc_pause_seconds": 0.161,
+          "rebalances": 13
+        },
+        {
+          "t_s": 8.687,
+          "accepted": 4333,
+          "rows": 4183,
+          "lag": 194,
+          "insert": {
+            "count": 7756,
+            "seconds": 27.393690647
+          },
+          "handler_count": 7735,
+          "handler_seconds": 59.4561392,
+          "gc_pause_seconds": 0.166,
+          "rebalances": 13
+        },
+        {
+          "t_s": 9.765,
+          "accepted": 4871,
+          "rows": 4727,
+          "lag": 168,
+          "insert": {
+            "count": 8296,
+            "seconds": 34.378603897
+          },
+          "handler_count": 8277,
+          "handler_seconds": 67.0311413,
+          "gc_pause_seconds": 0.169,
+          "rebalances": 13
+        },
+        {
+          "t_s": 10.83,
+          "accepted": 5408,
+          "rows": 5254,
+          "lag": 168,
+          "insert": {
+            "count": 8828,
+            "seconds": 41.279725886
+          },
+          "handler_count": 8811,
+          "handler_seconds": 74.4942369,
+          "gc_pause_seconds": 0.17500000000000002,
+          "rebalances": 13
+        },
+        {
+          "t_s": 11.921,
+          "accepted": 5955,
+          "rows": 5814,
+          "lag": 178,
+          "insert": {
+            "count": 9387,
+            "seconds": 48.508717612
+          },
+          "handler_count": 9353,
+          "handler_seconds": 82.0152448,
+          "gc_pause_seconds": 0.18000000000000002,
+          "rebalances": 13
+        },
+        {
+          "t_s": 13.019,
+          "accepted": 6496,
+          "rows": 6346,
+          "lag": 178,
+          "insert": {
+            "count": 9922,
+            "seconds": 55.416521307
+          },
+          "handler_count": 9893,
+          "handler_seconds": 89.4838058,
+          "gc_pause_seconds": 0.185,
+          "rebalances": 13
+        },
+        {
+          "t_s": 14.084,
+          "accepted": 7029,
+          "rows": 6895,
+          "lag": 183,
+          "insert": {
+            "count": 10463,
+            "seconds": 62.328818863
+          },
+          "handler_count": 10448,
+          "handler_seconds": 97.0406542,
+          "gc_pause_seconds": 0.19,
+          "rebalances": 13
+        }
+      ],
+      "consumer_counters": {
+        "kafka_consumer_coordinator_commit_total": 7190,
+        "kafka_consumer_commit_sync_time_ns_total": 6688989200,
+        "mall_order_consumer_to_commit_seconds_sum": 117.5634388,
+        "hikaricp_connections_acquire_seconds_count": 34413,
+        "hikaricp_connections_acquire_seconds_sum": 0.03937149999999999,
+        "kafka_consumer_fetch_manager_records_consumed_total": 30000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 2,
+        "order_primary_key_lookups": 1432
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 3659,
+        "consumer-order-seckill-consumer-group-2": 3828,
+        "consumer-order-seckill-consumer-group-7": 3735,
+        "consumer-order-seckill-consumer-group-1": 3705,
+        "consumer-order-seckill-consumer-group-6": 3693,
+        "consumer-order-seckill-consumer-group-5": 3741,
+        "consumer-order-seckill-consumer-group-4": 3817,
+        "consumer-order-seckill-consumer-group-8": 3822
+      },
+      "db_rows_at_window_end": 29999,
+      "settled": {
+        "rows": 30000,
+        "users": 30000,
+        "ids": 30000,
+        "sold": 30000
+      },
+      "initial_stock": 30300,
+      "stock_left": 300,
+      "injected": {
+        "insert_delay_ms": 12,
+        "from_utc": "2026-11-29 09:25:05.478203",
+        "until_utc": "2026-11-29 09:25:15.478203"
+      }
+    },
+    {
+      "variant": "bounded fetch / first claim inserts",
+      "report": "visibility-soak.json",
+      "started_at": "2026-11-29T09:27:10.509Z",
+      "activity": "2126971224293777408",
+      "duration_s": 180.031,
+      "planned": 90000,
+      "outcomes": {
+        "accepted": 90000
+      },
+      "accepted_rps": 499.91,
+      "db_window_rps": 499.17,
+      "memory_stopped": false,
+      "minimum_free_gib": 5.27,
+      "passed": true,
+      "admission_p99_ms": 34.82,
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 90000,
+          "p99_ms": 162,
+          "bucket_upper_ms": 250
+        },
+        "mall_order_send_to_consumer": {
+          "count": 90000,
+          "p99_ms": 136,
+          "bucket_upper_ms": 250
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 90000,
+          "p99_ms": 19,
+          "bucket_upper_ms": 25
+        }
+      },
+      "visible_p99_ms": 162.83,
+      "probes": 1800,
+      "missed": 0,
+      "observed_over_2s": 0,
+      "worst_5s_visible_p99_ms": 263.8,
+      "peak_lag": 79,
+      "lag_at_window_end": 31,
+      "peak_timeline_sample": {
+        "t_s": 1.219,
+        "lag": 79,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 550,
+        "users": 550,
+        "ids": 550,
+        "sold": 464,
+        "sql": {
+          "insert": {
+            "count": 4130,
+            "seconds": 8.89895739
+          },
+          "lookup": {
+            "count": 367,
+            "seconds": 0.660176353
+          }
+        },
+        "scheduled": 607,
+        "accepted": 592,
+        "consumer": {
+          "kafka_consumer_commit_sync_time_ns_total": 9741273800,
+          "system_cpu_usage": 0.9775245385934251,
+          "jvm_gc_pause_seconds_count": 29,
+          "jvm_gc_pause_seconds_sum": 0.09999999999999999,
+          "kafka_consumer_coordinator_rebalance_total": 12,
+          "hikaricp_connections_acquire_seconds_count": 5241,
+          "hikaricp_connections_acquire_seconds_sum": 0.255372,
+          "process_cpu_usage": 0.06035730598052249,
+          "mall_order_consumer_to_commit_seconds_count": 4131,
+          "mall_order_consumer_to_commit_seconds_sum": 36.2924727,
+          "kafka_consumer_coordinator_commit_total": 1099
+        },
+        "partitions": {
+          "0": 5,
+          "1": 24,
+          "2": 6,
+          "3": 11,
+          "4": 6,
+          "5": 15,
+          "6": 8,
+          "7": 4
+        }
+      },
+      "first_15s": [
+        {
+          "t_s": 0.115,
+          "accepted": 39,
+          "rows": 8,
+          "lag": 0,
+          "insert": {
+            "count": 3588,
+            "seconds": 8.031088755
+          },
+          "handler_count": 3591,
+          "handler_seconds": 32.6745669,
+          "gc_pause_seconds": 0.097,
+          "rebalances": 12
+        },
+        {
+          "t_s": 1.219,
+          "accepted": 592,
+          "rows": 550,
+          "lag": 79,
+          "insert": {
+            "count": 4130,
+            "seconds": 8.89895739
+          },
+          "handler_count": 4131,
+          "handler_seconds": 36.2924727,
+          "gc_pause_seconds": 0.09999999999999999,
+          "rebalances": 12
+        },
+        {
+          "t_s": 2.338,
+          "accepted": 1159,
+          "rows": 1107,
+          "lag": 79,
+          "insert": {
+            "count": 4686,
+            "seconds": 9.371546141
+          },
+          "handler_count": 4719,
+          "handler_seconds": 38.5249958,
+          "gc_pause_seconds": 0.103,
+          "rebalances": 12
+        },
+        {
+          "t_s": 3.484,
+          "accepted": 1726,
+          "rows": 1665,
+          "lag": 53,
+          "insert": {
+            "count": 5252,
+            "seconds": 9.838123461
+          },
+          "handler_count": 5290,
+          "handler_seconds": 40.5183662,
+          "gc_pause_seconds": 0.108,
+          "rebalances": 12
+        },
+        {
+          "t_s": 4.597,
+          "accepted": 2283,
+          "rows": 2238,
+          "lag": 53,
+          "insert": {
+            "count": 5826,
+            "seconds": 10.947745615
+          },
+          "handler_count": 5823,
+          "handler_seconds": 44.0087631,
+          "gc_pause_seconds": 0.111,
+          "rebalances": 12
+        },
+        {
+          "t_s": 5.767,
+          "accepted": 2869,
+          "rows": 2791,
+          "lag": 44,
+          "insert": {
+            "count": 6398,
+            "seconds": 11.722976973
+          },
+          "handler_count": 6370,
+          "handler_seconds": 46.6661148,
+          "gc_pause_seconds": 0.11599999999999999,
+          "rebalances": 12
+        },
+        {
+          "t_s": 6.895,
+          "accepted": 3430,
+          "rows": 3393,
+          "lag": 44,
+          "insert": {
+            "count": 6989,
+            "seconds": 12.209390747
+          },
+          "handler_count": 6969,
+          "handler_seconds": 49.1081803,
+          "gc_pause_seconds": 0.118,
+          "rebalances": 12
+        },
+        {
+          "t_s": 8.02,
+          "accepted": 3998,
+          "rows": 3944,
+          "lag": 31,
+          "insert": {
+            "count": 7549,
+            "seconds": 12.811532784
+          },
+          "handler_count": 7539,
+          "handler_seconds": 51.2318277,
+          "gc_pause_seconds": 0.12,
+          "rebalances": 12
+        },
+        {
+          "t_s": 9.106,
+          "accepted": 4539,
+          "rows": 4505,
+          "lag": 31,
+          "insert": {
+            "count": 8100,
+            "seconds": 13.437710049
+          },
+          "handler_count": 8103,
+          "handler_seconds": 53.475602,
+          "gc_pause_seconds": 0.124,
+          "rebalances": 12
+        },
+        {
+          "t_s": 10.24,
+          "accepted": 5103,
+          "rows": 5052,
+          "lag": 38,
+          "insert": {
+            "count": 8659,
+            "seconds": 13.904879497
+          },
+          "handler_count": 8657,
+          "handler_seconds": 55.2274424,
+          "gc_pause_seconds": 0.125,
+          "rebalances": 12
+        },
+        {
+          "t_s": 11.408,
+          "accepted": 5688,
+          "rows": 5605,
+          "lag": 38,
+          "insert": {
+            "count": 9235,
+            "seconds": 14.537605792
+          },
+          "handler_count": 9221,
+          "handler_seconds": 57.6937291,
+          "gc_pause_seconds": 0.129,
+          "rebalances": 12
+        },
+        {
+          "t_s": 12.526,
+          "accepted": 6250,
+          "rows": 6190,
+          "lag": 60,
+          "insert": {
+            "count": 9793,
+            "seconds": 14.999449295
+          },
+          "handler_count": 9783,
+          "handler_seconds": 59.564373,
+          "gc_pause_seconds": 0.131,
+          "rebalances": 12
+        },
+        {
+          "t_s": 13.618,
+          "accepted": 6800,
+          "rows": 6762,
+          "lag": 27,
+          "insert": {
+            "count": 10351,
+            "seconds": 15.442935558
+          },
+          "handler_count": 10351,
+          "handler_seconds": 61.380588,
+          "gc_pause_seconds": 0.132,
+          "rebalances": 12
+        },
+        {
+          "t_s": 14.764,
+          "accepted": 7364,
+          "rows": 7312,
+          "lag": 27,
+          "insert": {
+            "count": 10917,
+            "seconds": 15.852906914
+          },
+          "handler_count": 10893,
+          "handler_seconds": 62.70888,
+          "gc_pause_seconds": 0.136,
+          "rebalances": 12
+        }
+      ],
+      "consumer_counters": {
+        "mall_order_consumer_to_commit_seconds_sum": 262.29136250000005,
+        "kafka_consumer_coordinator_commit_total": 23418,
+        "kafka_consumer_commit_sync_time_ns_total": 29887661800,
+        "hikaricp_connections_acquire_seconds_count": 102160,
+        "hikaricp_connections_acquire_seconds_sum": 0.19840029999999997,
+        "kafka_consumer_fetch_manager_records_consumed_total": 90000,
+        "order_schema_explicit_commits": 0,
+        "order_schema_set_autocommit": 1,
+        "order_primary_key_lookups": 3605
+      },
+      "fetched_by_client": {
+        "consumer-order-seckill-consumer-group-3": 11170,
+        "consumer-order-seckill-consumer-group-2": 11358,
+        "consumer-order-seckill-consumer-group-7": 11146,
+        "consumer-order-seckill-consumer-group-1": 11341,
+        "consumer-order-seckill-consumer-group-6": 11342,
+        "consumer-order-seckill-consumer-group-5": 11188,
+        "consumer-order-seckill-consumer-group-4": 11349,
+        "consumer-order-seckill-consumer-group-8": 11106
+      },
+      "db_rows_at_window_end": 89997,
+      "settled": {
+        "rows": 90000,
+        "users": 90000,
+        "ids": 90000,
+        "sold": 90000
+      },
+      "initial_stock": 90300,
+      "stock_left": 300,
+      "injected": null
+    }
+  ],
+  "faults": {
+    "order_retry": {
+      "failed_inserts": 1,
+      "reservation_after_failure": "PROCESSING",
+      "final_state": "COMMITTED",
+      "settled": {
+        "rows": 1,
+        "users": 1,
+        "ids": 1,
+        "sold": 1
+      }
+    },
+    "injected_sql_failures": 1,
+    "rolled_back_contributions": 0,
+    "after_retry": {
+      "rows": 1,
+      "users": 1,
+      "ids": 1,
+      "sold": 1
+    },
+    "ack_attempts_before_restart": 2,
+    "pending_while_stopped": 1,
+    "pending_after_restart": 0,
+    "after_restart": {
+      "rows": 1,
+      "users": 1,
+      "ids": 1,
+      "sold": 1
+    }
+  }
+}

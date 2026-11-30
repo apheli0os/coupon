@@ -18,7 +18,7 @@ public interface OrderFeignClient {
     R<Boolean> exists(@PathVariable("orderId") String orderId);
 
     @GetMapping("/internal/{orderId}")
-    R<OrderQueryResult> getOrder(@PathVariable("orderId") String orderId);
+    R<OrderQueryResult> getOrder(@PathVariable("orderId") String orderId, @RequestParam(value = "userId", required = false) Long userId);
 
     @PostMapping("/internal/{orderId}/apply-coupon")
     R<Void> applyCoupon(

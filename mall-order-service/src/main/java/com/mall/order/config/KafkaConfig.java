@@ -10,8 +10,10 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.TopicBuilder;
+import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
@@ -26,6 +28,15 @@ public class KafkaConfig {
 
     @Value("${mall.kafka.topic.replicas:1}")
     private int replicas;
+
+    @Bean
+    public KafkaAdmin.NewTopics durableTopics() {
+        return new KafkaAdmin.NewTopics(
+                TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_ORDER).partitions(partitions).replicas(replicas).build(),
+                TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ).partitions(partitions).replicas(replicas).build(),
+                TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_CREATED).partitions(partitions).replicas(replicas).build(),
+                TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_CANCEL).partitions(partitions).replicas(replicas).build());
+    }
 
     @Bean
     public NewTopic seckillTopic() {
@@ -98,6 +109,7 @@ public class KafkaConfig {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(
                 (record, ex) -> log.error("[DLQ-SKIP] DLQ 消息处理/反序列化异常，已跳过避免递归死信 topic={} partition={} offset={}",
                         record.topic(), record.partition(), record.offset(), ex),

@@ -59,6 +59,20 @@ jobs:
       - name: Run Testcontainers integration suite (*IT)
         run: mvn -B -Dskip.ut=true verify
 
+      - name: Verify existing MySQL layouts and order sharding
+        shell: pwsh
+        run: |
+          docker pull mysql:8.0
+          if ($LASTEXITCODE -ne 0) { throw "MySQL 8 image unavailable" }
+          ./perf/shards/run-order-shard-drill.ps1 -VerifyUpgrade -Result target/order-shard-acceptance.json
+
+      - name: Upload physical routing and reconciliation evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: order-shard-acceptance
+          path: target/order-shard-acceptance.json
+          if-no-files-found: error
+
   formal-tla:
     runs-on: ubuntu-latest
     steps:
@@ -93,6 +107,13 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      - name: Verify load report and receipt accounting
+        run: |
+          python3 -B -m unittest discover -s perf/experiments
+          python3 -B -m unittest discover -s perf -p test_verify.py
+          python3 -B sql/migration-v7-test.py
+          node --test perf/chain/*.test.cjs
 
       - name: Typecheck and build frontend
         working-directory: web

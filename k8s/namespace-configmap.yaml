@@ -14,4 +14,3 @@ data:
   REDIS_HOST: "redis.mall.svc.cluster.local"
   REDIS_PORT: "6379"
   KAFKA_BOOTSTRAP: "kafka.mall.svc.cluster.local:9092"
-  JWT_SECRET: "please-replace-with-k8s-secret-in-production"

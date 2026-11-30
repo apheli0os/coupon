@@ -1,0 +1,189 @@
+{
+  "date": "2026-11-29",
+  "method": "Three successive forced exits of the extra order JVM under low traffic on the same isolated host. Before each exit both JVMs own partitions. The gateway routes order detail to the surviving JVM. Timings are seconds from the host confirming peer exit; fractional seconds reflect sampling.",
+  "raw_reports_directory": "target/chain-benchmark/takeover-20261129-050121",
+  "order_partitions": 8,
+  "app_max_heap_mib": 160,
+  "observed_consumer_config_ms": {
+    "heartbeat_interval": 3000,
+    "session_timeout": 45000
+  },
+  "host_resources": {
+    "before": {
+      "c_free_bytes": 40072433664,
+      "swap_bytes": 1044381696,
+      "history_bytes": 911831040,
+      "free_gib": 11.71713638305664
+    },
+    "after": {
+      "c_free_bytes": 40064819200,
+      "swap_bytes": 1044381696,
+      "history_bytes": 912027648,
+      "free_gib": 11.019950866699219
+    }
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "raw": "round-1.json",
+      "activity": "2127010110227226624",
+      "initial_stock": 2000,
+      "before_partition_counts": [
+        4,
+        4
+      ],
+      "stop_returned_s": 0.05,
+      "time_origin": "peer process confirmed absent on host",
+      "exit_confirmed_utc": "2026-11-29T12:02:04.622Z",
+      "kill_to_exit_confirmed_ms": 33,
+      "all_partitions_on_survivor_s": 43.087,
+      "first_guard_closed_s": 6.442,
+      "guard_reopened_s": 44.599,
+      "first_503_s": 6.446,
+      "first_success_after_503_s": 44.639,
+      "pre_gate_accepted_orders": 32,
+      "pre_gate_orders_persisted_s": 43.153,
+      "drained_s": 44.798,
+      "outcomes": {
+        "accepted": 33,
+        "http_503_biz_503": 211
+      },
+      "missing_accepted_ids": 0,
+      "settled": {
+        "rows": 33,
+        "users": 33,
+        "ids": 33,
+        "sold": 33
+      },
+      "stock_left": 1967,
+      "minimum_sampled_headroom_above_reserve_gib": 5.4,
+      "example": {
+        "order_id": "2127010202740989952",
+        "buy_trace": "9cf3ceef825449b6a47b5ead8ac6ee82, 9cf3ceef825449b6a47b5ead8ac6ee82",
+        "first_detail_trace": "fe6a3cac44604f77ae91a5a327b34dd5, fe6a3cac44604f77ae91a5a327b34dd5",
+        "first_detail_code": 3001,
+        "final_detail_code": 0,
+        "visible_after_recovery": true
+      },
+      "passed": true,
+      "primary_partitions_before_exit": [
+        1,
+        2,
+        5,
+        7
+      ],
+      "last_partial_assignment_sample_s": 42.901,
+      "primary_log_all_eight_partitions_s": 42.994,
+      "peak_sampled_lag": 11,
+      "minimum_free_gib": 9.9
+    },
+    {
+      "round": 2,
+      "raw": "round-2.json",
+      "activity": "2127010391329480704",
+      "initial_stock": 2000,
+      "before_partition_counts": [
+        4,
+        4
+      ],
+      "stop_returned_s": 0.046,
+      "time_origin": "peer process confirmed absent on host",
+      "exit_confirmed_utc": "2026-11-29T12:03:11.064Z",
+      "kill_to_exit_confirmed_ms": 30,
+      "all_partitions_on_survivor_s": 42.768,
+      "first_guard_closed_s": 6.598,
+      "guard_reopened_s": 44.789,
+      "first_503_s": 6.434,
+      "first_success_after_503_s": 44.814,
+      "pre_gate_accepted_orders": 33,
+      "pre_gate_orders_persisted_s": 43.005,
+      "drained_s": 44.973,
+      "outcomes": {
+        "accepted": 34,
+        "http_503_biz_503": 213
+      },
+      "missing_accepted_ids": 0,
+      "settled": {
+        "rows": 34,
+        "users": 34,
+        "ids": 34,
+        "sold": 34
+      },
+      "stock_left": 1966,
+      "minimum_sampled_headroom_above_reserve_gib": 5.3,
+      "example": {
+        "order_id": "2127010482152939520",
+        "buy_trace": "a9346078e099414c8f5a343be73c6a9e, a9346078e099414c8f5a343be73c6a9e",
+        "first_detail_trace": "a981f211ccb64a599276198041033aae, a981f211ccb64a599276198041033aae",
+        "first_detail_code": 3001,
+        "final_detail_code": 0,
+        "visible_after_recovery": true
+      },
+      "passed": true,
+      "primary_partitions_before_exit": [
+        0,
+        2,
+        4,
+        7
+      ],
+      "last_partial_assignment_sample_s": 42.599,
+      "primary_log_all_eight_partitions_s": 42.725,
+      "peak_sampled_lag": 18,
+      "minimum_free_gib": 9.8
+    },
+    {
+      "round": 3,
+      "raw": "round-3.json",
+      "activity": "2127010670603018240",
+      "initial_stock": 2000,
+      "before_partition_counts": [
+        4,
+        4
+      ],
+      "stop_returned_s": 0.047,
+      "time_origin": "peer process confirmed absent on host",
+      "exit_confirmed_utc": "2026-11-29T12:04:17.685Z",
+      "kill_to_exit_confirmed_ms": 31,
+      "all_partitions_on_survivor_s": 42.35,
+      "first_guard_closed_s": 6.503,
+      "guard_reopened_s": 42.793,
+      "first_503_s": 6.506,
+      "first_success_after_503_s": 42.6,
+      "pre_gate_accepted_orders": 33,
+      "pre_gate_orders_persisted_s": 42.577,
+      "drained_s": 42.995,
+      "outcomes": {
+        "accepted": 35,
+        "http_503_biz_503": 200
+      },
+      "missing_accepted_ids": 0,
+      "settled": {
+        "rows": 35,
+        "users": 35,
+        "ids": 35,
+        "sold": 35
+      },
+      "stock_left": 1965,
+      "minimum_sampled_headroom_above_reserve_gib": 5.21,
+      "example": {
+        "order_id": "2127010770666528768",
+        "buy_trace": "bf4b02c38b7c4e31a64c73fccf3e2ac8, bf4b02c38b7c4e31a64c73fccf3e2ac8",
+        "first_detail_trace": "5ce7a3685d2d43d98d715e09dfc8940b, 5ce7a3685d2d43d98d715e09dfc8940b",
+        "first_detail_code": 3001,
+        "final_detail_code": 0,
+        "visible_after_recovery": true
+      },
+      "passed": true,
+      "primary_partitions_before_exit": [
+        1,
+        2,
+        5,
+        7
+      ],
+      "last_partial_assignment_sample_s": 42.16,
+      "primary_log_all_eight_partitions_s": 42.271,
+      "peak_sampled_lag": 16,
+      "minimum_free_gib": 9.71
+    }
+  ]
+}

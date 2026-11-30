@@ -35,7 +35,7 @@
         <springdoc.version>2.3.0</springdoc.version>
         <jjwt.version>0.12.5</jjwt.version>
         <hutool.version>5.8.32</hutool.version>
-        <shardingsphere.version>5.4.1</shardingsphere.version>
+        <shardingsphere.version>5.5.2</shardingsphere.version>
         <!-- 本机高版本 JDK（24/25），需覆盖 Boot 3.2 自带的旧版 Lombok / ByteBuddy / Mockito / JaCoCo，同时完全兼容 CI JDK 17 -->
         <lombok.version>1.18.48</lombok.version>
         <byte-buddy.version>1.17.5</byte-buddy.version>
@@ -151,7 +151,7 @@
             </dependency>
             <dependency>
                 <groupId>org.apache.shardingsphere</groupId>
-                <artifactId>shardingsphere-jdbc-core</artifactId>
+                <artifactId>shardingsphere-jdbc</artifactId>
                 <version>${shardingsphere.version}</version>
             </dependency>
             <dependency>

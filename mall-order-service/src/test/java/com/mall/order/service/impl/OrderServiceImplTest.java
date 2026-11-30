@@ -2,28 +2,35 @@ package com.mall.order.service.impl;
 
 import com.mall.common.R;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.CommonConstant;
+import com.mall.order.service.OrderCommitMetrics;
+import com.mall.order.service.LocalPayments;
+import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
-import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.pricing.CouponPricing;
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.seckill.SeckillReservationStore.Claim;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.CouponFeignClient;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.mapper.ReleasedReservationMapper;
+import com.mall.common.seckill.ReleaseReason;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionSynchronizationUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
@@ -35,6 +42,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -42,6 +50,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class OrderServiceImplTest {
@@ -51,9 +60,12 @@ class OrderServiceImplTest {
     private ValueOperations<String, String> valueOps;
     private LuaScriptExecutor luaExecutor;
     private TransactionTemplate transactionTemplate;
-    private KafkaTemplate<String, Object> kafkaTemplate;
+    private OrderCommitMetrics commitMetrics;
     private CouponFeignClient couponFeignClient;
     private SeckillReservationStore reservations;
+    private final ReleasedReservationMapper receipts = mock(ReleasedReservationMapper.class);
+    private final LocalPayments payments = mock(LocalPayments.class);
+    private final AdmissionFeignClient admissions = mock(AdmissionFeignClient.class);
     private OrderServiceImpl orderService;
 
     @BeforeEach
@@ -69,18 +81,87 @@ class OrderServiceImplTest {
             TransactionCallback<?> cb = inv.getArgument(0);
             return cb.doInTransaction(mock(TransactionStatus.class));
         });
-        kafkaTemplate = mock(KafkaTemplate.class);
+        commitMetrics = mock(OrderCommitMetrics.class);
         couponFeignClient = mock(CouponFeignClient.class);
         reservations = mock(SeckillReservationStore.class);
         orderService = new OrderServiceImpl(
                 orderMapper, stringRedisTemplate, luaExecutor, transactionTemplate,
-                kafkaTemplate, couponFeignClient, reservations);
+                commitMetrics, couponFeignClient, reservations, receipts, admissions, payments);
+    }
+
+    @Test
+    void ordinaryMessageCarriesQuantityAndAuthoritativeMerchantIntoAStandaloneOrder() {
+        var msg = sampleMessage("ORD-N",2001L,1001L);
+        msg.setDurableAdmission(true);
+        msg.setActivityId(null);
+        msg.setMerchantId(77L);
+        msg.setQuantity(3);
+        msg.setStockBucket(SeckillOrderMessage.ORDINARY_STOCK);
+        orderService.createSeckillOrder(msg);
+        var inserted = ArgumentCaptor.forClass(SeckillOrder.class);
+        verify(orderMapper).insert(inserted.capture());
+        assertNull(inserted.getValue().getActivityId());
+        assertEquals(77L,inserted.getValue().getMerchantId());
+        assertEquals(new BigDecimal("17997.00"),inserted.getValue().getPayAmount());
+        assertEquals(1,inserted.getValue().getEventFlags());
+        verifyNoInteractions(luaExecutor,reservations);
+    }
+
+    @Test
+    void onlyAnExactConcurrentDurableInsertCanBeTreatedAsDelivered() {
+        var msg = sampleMessage("ORD-C",2001L,1001L);
+        msg.setDurableAdmission(true);
+        msg.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        when(orderMapper.insert(any(SeckillOrder.class))).thenThrow(new DuplicateKeyException("occupied"));
+        assertThrows(DuplicateKeyException.class, () -> orderService.createSeckillOrder(msg));
+        when(orderMapper.findOwned("ORD-C",1001L)).thenReturn(null,sampleOrder("ORD-C",2001L,1001L));
+        orderService.createSeckillOrder(msg);
+        verifyNoInteractions(luaExecutor,reservations,commitMetrics);
+    }
+
+    @Test
+    void legacyActivityConflictCannotConsumeAnotherOrdersToken() {
+        var message = sampleMessage("LEGACY-1",2001L,1001L);
+        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM),anyList(),any(),any())).thenReturn(List.of(1L,0L));
+        when(luaExecutor.parse(List.of(1L,0L))).thenReturn(new long[]{1,0});
+        when(orderMapper.insert(any(SeckillOrder.class))).thenThrow(new DuplicateKeyException("activity already sold to user"));
+        assertThrows(DuplicateKeyException.class, () -> orderService.createSeckillOrder(message));
+        verifyNoInteractions(valueOps);
+        verify(luaExecutor,never()).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_EXPIRE_COMPENSATE),anyList(),any(),any());
+        when(orderMapper.findOwned("LEGACY-1",1001L)).thenReturn(null,sampleOrder("LEGACY-1",2001L,1001L));
+        orderService.createSeckillOrder(message);
+        verify(valueOps).set(any(),eq("CONSUMED:LEGACY-1"),any(Duration.class));
+    }
+
+    @Test
+    void cancelledOrdinaryOrderWaitsForPositiveStockAcknowledgement() {
+        var order = sampleOrder("ORD-R",2001L,1001L);
+        order.setStockBucket(SeckillOrderMessage.ORDINARY_STOCK);
+        order.setActivityId(null);
+        when(admissions.release(0L,1001L,"ORD-R")).thenReturn(R.ok(false),R.ok(true));
+        assertThrows(IllegalStateException.class, () -> orderService.restoreStockForCancelledOrder(order));
+        verify(orderMapper,never()).markStockRestored("ORD-R",1001L);
+        orderService.restoreStockForCancelledOrder(order);
+        verify(orderMapper).markStockRestored("ORD-R",1001L);
+        verifyNoInteractions(luaExecutor);
+    }
+
+    @Test
+    void missingOrderReturnsOnlyItsOwnArchivedRelease() {
+        when(receipts.find(1001L, 2001L, "old")).thenReturn(ReleaseReason.DISPATCH_UNCONFIRMED);
+        var result = orderService.queryResult(2001L, 1001L, "old");
+        assertNull(result.getOrderId());
+        assertEquals("old", result.getReceiptOrderId());
+        assertEquals(ReleaseReason.DISPATCH_UNCONFIRMED, result.getReleaseReason());
+        assertNull(orderService.queryResult(2001L, 1002L, "old"));
+        assertNull(orderService.queryResult(2001L, 1001L, "new"));
+        assertNull(orderService.queryResult(2002L, 1001L, "old"));
     }
 
     @Test
     void createSeckillOrder_shouldRejectAndTriggerExpireCompensationWhenTokenMissing() {
         SeckillOrderMessage msg = sampleMessage("ORD-1", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-1")).thenReturn(null);
+        when(orderMapper.findOwned("ORD-1", 1001L)).thenReturn(null);
         when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM), anyList(), any(), any()))
                 .thenReturn(List.of(0L, 0L));
         when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_EXPIRE_COMPENSATE), anyList(), any(), any()))
@@ -91,15 +172,14 @@ class OrderServiceImplTest {
         orderService.createSeckillOrder(msg);
 
         verify(orderMapper, never()).insert(any(SeckillOrder.class));
-        verify(kafkaTemplate, never()).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), any(), any());
         verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_EXPIRE_COMPENSATE),
                 anyList(), eq("1001"), any());
     }
 
     @Test
-    void createSeckillOrder_shouldInsertMarkConsumedAndPublishOrderCreatedWhenTokenClaimed() {
+    void createSeckillOrder_shouldInsertMarkConsumedAndPersistPendingEventWhenTokenClaimed() {
         SeckillOrderMessage msg = sampleMessage("ORD-2", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-2")).thenReturn(null);
+        when(orderMapper.findOwned("ORD-2", 1001L)).thenReturn(null);
         when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM), anyList(), any(), any()))
                 .thenReturn(List.of(1L, 0L));
         when(luaExecutor.parse(List.of(1L, 0L))).thenReturn(new long[]{1L, 0L});
@@ -112,17 +192,20 @@ class OrderServiceImplTest {
         assertEquals(BigDecimal.ZERO, orderCaptor.getValue().getDiscountAmount());
         assertEquals(new BigDecimal("5999.00"), orderCaptor.getValue().getPayAmount());
         verify(valueOps).set(eq("seckill:{2001}:token:ORD-2"), eq("CONSUMED:ORD-2"), any(Duration.class));
-        verify(kafkaTemplate).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("ORD-2"), any());
+        assertEquals(1, orderCaptor.getValue().getEventFlags());
+        verify(commitMetrics).record(eq(msg.getProducerSendMillis()), org.mockito.ArgumentMatchers.anyLong(),
+                org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test
     void createSeckillOrder_shouldRejectReleasedReservationWithoutLegacyCompensation() {
         SeckillOrderMessage message = sampleMessage("ORD-RELEASED", 2001L, 1001L);
         message.setReservationTracked(true);
+        when(reservations.claimForCreation(message)).thenReturn(Claim.REJECTED);
 
         orderService.createSeckillOrder(message);
 
-        verify(reservations).claim(message);
+        verify(reservations).claimForCreation(message);
         verify(orderMapper, never()).insert(any(SeckillOrder.class));
         verify(luaExecutor, never()).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_EXPIRE_COMPENSATE), anyList(), any(), any());
     }
@@ -131,64 +214,106 @@ class OrderServiceImplTest {
     void createSeckillOrder_shouldCompleteReservationWhenRetryFindsCommittedOrder() {
         SeckillOrderMessage message = sampleMessage("ORD-RECOVER", 2001L, 1001L);
         message.setReservationTracked(true);
-        when(orderMapper.selectById("ORD-RECOVER")).thenReturn(sampleOrder("ORD-RECOVER", 2001L, 1001L));
+        when(reservations.claimForCreation(message)).thenReturn(Claim.RESUMED);
+        when(orderMapper.findOwned("ORD-RECOVER", 1001L)).thenReturn(sampleOrder("ORD-RECOVER", 2001L, 1001L));
 
         orderService.createSeckillOrder(message);
 
-        verify(reservations, never()).claim(message);
         verify(reservations).complete(2001L, "ORD-RECOVER");
         verify(orderMapper, never()).insert(any(SeckillOrder.class));
     }
 
     @Test
-    void findByOrderIdForUser_shouldRejectOtherUserWithForbidden() {
+    void duplicateWithinAnOuterTransactionCompletesOnlyAfterCommit() {
+        var message = sampleMessage("ORD-OUTER", 2001L, 1001L);
+        message.setReservationTracked(true);
+        when(reservations.claimForCreation(message)).thenReturn(Claim.RESUMED);
+        when(orderMapper.findOwned("ORD-OUTER", 1001L)).thenReturn(sampleOrder("ORD-OUTER", 2001L, 1001L));
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            orderService.createSeckillOrder(message);
+            verify(reservations, never()).complete(2001L, "ORD-OUTER");
+            TransactionSynchronizationUtils.triggerAfterCommit();
+            verify(reservations).complete(2001L, "ORD-OUTER");
+        } finally {
+            TransactionSynchronizationManager.clear();
+        }
+    }
+
+    @Test
+    void failedClaimCanSkipOnlyAnAlreadyPersistedOrder() {
+        var message = sampleMessage("ORD-REDIS-RETRY", 2001L, 1001L);
+        message.setReservationTracked(true);
+        when(reservations.claimForCreation(message)).thenThrow(new DataAccessResourceFailureException("redis unavailable"));
+        when(orderMapper.findOwned(message.getOrderId(), message.getUserId()))
+                .thenReturn(null, sampleOrder(message.getOrderId(), 2001L, 1001L));
+        assertThrows(DataAccessResourceFailureException.class, () -> orderService.createSeckillOrder(message));
+        orderService.createSeckillOrder(message);
+        verify(orderMapper, never()).insert(any(SeckillOrder.class));
+        verify(reservations).complete(message.getActivityId(), message.getOrderId());
+    }
+
+    @Test
+    void firstClaimInsertsWithoutLookupAndRetriesStillCheckMysql() {
+        var message = sampleMessage("ORD-FIRST", 2001L, 1001L);
+        message.setReservationTracked(true);
+        when(reservations.claimForCreation(message)).thenReturn(Claim.FIRST, Claim.RESUMED);
+        var failure = new DataAccessResourceFailureException("insert failed");
+        when(orderMapper.insert(any(SeckillOrder.class))).thenThrow(failure).thenReturn(1);
+        assertThrows(DataAccessResourceFailureException.class, () -> orderService.createSeckillOrder(message));
+        verify(orderMapper, never()).findOwned(message.getOrderId(), message.getUserId());
+        verify(reservations, never()).complete(message.getActivityId(), message.getOrderId());
+        orderService.createSeckillOrder(message);
+        verify(orderMapper).findOwned(message.getOrderId(), message.getUserId());
+        verify(reservations).complete(message.getActivityId(), message.getOrderId());
+    }
+
+    @Test
+    void scopedOrderOperationsHideOtherOwnersAndAdminCanReadThem() {
         SeckillOrder order = sampleOrder("ORD-3", 2001L, 1001L);
         when(orderMapper.selectById("ORD-3")).thenReturn(order);
 
-        BizException ex = assertThrows(BizException.class,
-                () -> orderService.findByOrderIdForUser("ORD-3", 2002L, false));
-        assertEquals(ResultCode.FORBIDDEN.getCode(), ex.getCode());
+        int missing = ResultCode.ORDER_NOT_FOUND.getCode();
+        assertEquals(missing, assertThrows(BizException.class,
+                () -> orderService.findByOrderIdForUser("ORD-3", 2002L, false)).getCode());
+        assertEquals(missing, assertThrows(BizException.class,
+                () -> orderService.cancel("ORD-3", 2002L, false)).getCode());
+        assertEquals(missing, assertThrows(BizException.class,
+                () -> orderService.applyCoupon("ORD-3", 2002L, 77L)).getCode());
+        verify(orderMapper, never()).selectById("ORD-3");
+        verify(orderMapper, never()).pay("ORD-3", 2002L);
+        assertEquals(order, orderService.findByOrderIdForUser("ORD-3", 2002L, true));
     }
 
     @Test
-    void pay_shouldRejectOtherUserWithForbidden() {
-        SeckillOrder order = sampleOrder("ORD-4", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-4")).thenReturn(order);
-
-        BizException ex = assertThrows(BizException.class, () -> orderService.pay("ORD-4", 9999L));
-        assertEquals(ResultCode.FORBIDDEN.getCode(), ex.getCode());
-        verify(orderMapper, never()).pay("ORD-4");
-    }
-
-    @Test
-    void cancel_shouldRollbackRedisMarkRestoredAndPublishCancelEvent() {
+    void cancellationMarksLegacyStockOnlyAfterTheAuthorityConfirmsIt() {
         SeckillOrder order = sampleOrder("ORD-5", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-5")).thenReturn(order);
-        when(orderMapper.cancel("ORD-5")).thenReturn(1);
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(), any(), any()))
-                .thenReturn(List.of(0L, 10L));
+        when(orderMapper.findOwned("ORD-5", 1001L)).thenReturn(order);
+        when(orderMapper.cancel("ORD-5", 1001L)).thenReturn(1);
+        when(admissions.releaseLegacy(2001, 1001, "ORD-5", 3)).thenReturn(R.ok(true));
 
         orderService.cancel("ORD-5", 1001L, false);
 
-        verify(orderMapper).cancel("ORD-5");
-        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(),
-                eq("1001"), eq("ORD-5"), any());
-        verify(orderMapper).markStockRestored("ORD-5");
-        verify(kafkaTemplate).send(eq(CommonConstant.MQ_TOPIC_SECKILL_CANCEL), eq("ORD-5"), any());
+        verify(orderMapper).cancel("ORD-5", 1001L);
+        verify(orderMapper).markStockRestored("ORD-5", 1001L);
+        verifyNoInteractions(luaExecutor);
     }
 
     @Test
-    void cancel_shouldLeaveStockPendingRestoreWhenRedisFails() {
+    void failedOrUnconfirmedLegacyReleaseCanBeRetriedFromTheOrderRow() {
         SeckillOrder order = sampleOrder("ORD-6", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-6")).thenReturn(order);
-        when(orderMapper.cancel("ORD-6")).thenReturn(1);
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(), any(), any()))
-                .thenThrow(new RuntimeException("Redis down"));
+        when(orderMapper.findOwned("ORD-6", 1001L)).thenReturn(order);
+        when(orderMapper.cancel("ORD-6", 1001L)).thenReturn(1);
+        when(admissions.releaseLegacy(2001, 1001, "ORD-6", 3))
+                .thenThrow(new IllegalStateException("release response lost")).thenReturn(R.ok(false)).thenReturn(R.ok(true));
 
         orderService.cancel("ORD-6", 1001L, false);
-
-        verify(orderMapper).cancel("ORD-6");
-        verify(orderMapper, never()).markStockRestored("ORD-6");
+        assertThrows(IllegalStateException.class, () -> orderService.restoreStockForCancelledOrder(order));
+        verify(orderMapper, never()).markStockRestored("ORD-6", 1001L);
+        orderService.restoreStockForCancelledOrder(order);
+        verify(orderMapper).markStockRestored("ORD-6", 1001L);
+        verifyNoInteractions(luaExecutor);
     }
 
     @Test
@@ -204,7 +329,7 @@ class OrderServiceImplTest {
         String ord2TokenKey = com.mall.common.constants.RedisKey.seckillOrderToken(2001L, "ORD-2");
         redisStore.put(ord2TokenKey, "ORD-2");
 
-        when(orderMapper.selectById(any())).thenAnswer(inv -> dbOrders.get(inv.getArgument(0)));
+        when(orderMapper.findOwned(any(), eq(1001L))).thenAnswer(inv -> dbOrders.get(inv.getArgument(0)));
         when(orderMapper.insert(any(SeckillOrder.class))).thenAnswer(inv -> {
             SeckillOrder o = inv.getArgument(0);
             dbOrders.put(o.getOrderId(), o);
@@ -238,19 +363,9 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void pay_shouldPublishOrderPaidEventWithCouponId() {
-        SeckillOrder order = sampleOrder("ORD-PAY", 2001L, 1001L);
-        order.setCouponId(9001L);
-        when(orderMapper.selectById("ORD-PAY")).thenReturn(order);
-        when(orderMapper.pay("ORD-PAY")).thenReturn(1);
-
+    void payUsesLocalChannelForTheAuthenticatedOwner() {
         orderService.pay("ORD-PAY", 1001L);
-
-        ArgumentCaptor<OrderPaidMessage> paidCaptor = ArgumentCaptor.forClass(OrderPaidMessage.class);
-        verify(kafkaTemplate).send(eq(CommonConstant.MQ_TOPIC_ORDER_PAID), eq("ORD-PAY"), paidCaptor.capture());
-        assertEquals("ORD-PAY", paidCaptor.getValue().getOrderId());
-        assertEquals(1001L, paidCaptor.getValue().getUserId());
-        assertEquals(9001L, paidCaptor.getValue().getCouponId());
+        verify(payments).pay("ORD-PAY", 1001L);
     }
 
     @Test
@@ -260,7 +375,7 @@ class OrderServiceImplTest {
         bound.setCouponId(501L);
         bound.setDiscountAmount(new BigDecimal("200.00"));
         bound.setPayAmount(new BigDecimal("5799.00"));
-        when(orderMapper.selectById("ORD-10")).thenReturn(initial, bound);
+        when(orderMapper.findOwned("ORD-10", 1001L)).thenReturn(initial, bound);
 
         CouponLockResult lockResult = discountLockResult(501L, new BigDecimal("200.00"), new BigDecimal("5799.00"));
         when(couponFeignClient.lockCoupon(any(CouponLockRequest.class))).thenReturn(R.ok(lockResult));
@@ -278,7 +393,7 @@ class OrderServiceImplTest {
     void applyCoupon_shouldReplayIdempotentlyOrRejectDifferentCoupon() {
         SeckillOrder already = sampleOrder("ORD-11", 2001L, 1001L);
         already.setCouponId(501L);
-        when(orderMapper.selectById("ORD-11")).thenReturn(already);
+        when(orderMapper.findOwned("ORD-11", 1001L)).thenReturn(already);
 
         SeckillOrder replayed = orderService.applyCoupon("ORD-11", 1001L, 501L);
         assertEquals(501L, replayed.getCouponId());
@@ -294,7 +409,7 @@ class OrderServiceImplTest {
         SeckillOrder initial = sampleOrder("ORD-12", 2001L, 1001L);
         SeckillOrder raced = sampleOrder("ORD-12", 2001L, 1001L);
         raced.setCouponId(999L);
-        when(orderMapper.selectById("ORD-12")).thenReturn(initial, initial, raced);
+        when(orderMapper.findOwned("ORD-12", 1001L)).thenReturn(initial, initial, raced);
 
         CouponLockResult mismatched = discountLockResult(501L, new BigDecimal("500.00"), new BigDecimal("5499.00"));
         when(couponFeignClient.lockCoupon(any(CouponLockRequest.class))).thenReturn(R.ok(mismatched));
@@ -316,7 +431,7 @@ class OrderServiceImplTest {
     @Test
     void applyCoupon_shouldPropagateCouponErrorAndFailClosedOnUnavailable() {
         SeckillOrder order = sampleOrder("ORD-13", 2001L, 1001L);
-        when(orderMapper.selectById("ORD-13")).thenReturn(order);
+        when(orderMapper.findOwned("ORD-13", 1001L)).thenReturn(order);
         when(couponFeignClient.lockCoupon(any()))
                 .thenReturn(R.fail(ResultCode.COUPON_THRESHOLD_NOT_MET.getCode(), "未满足使用门槛"));
 
@@ -338,11 +453,14 @@ class OrderServiceImplTest {
         order.setPayAmount(new BigDecimal("5799.00"));
         when(orderMapper.selectById("ORD-Q")).thenReturn(order);
 
-        OrderQueryResult res = orderService.queryByOrderId("ORD-Q");
+        OrderQueryResult res = orderService.queryByOrderId("ORD-Q", null);
         assertEquals("SKU-2026-001", res.getProductCode());
         assertEquals(701L, res.getCouponId());
         assertEquals(new BigDecimal("200.00"), res.getDiscountAmount());
         assertEquals(new BigDecimal("5799.00"), res.getPayAmount());
+        assertNull(orderService.queryByOrderId("ORD-Q", 1002L));
+        when(orderMapper.findOwned("ORD-Q", 1001L)).thenReturn(order);
+        assertEquals(701L, orderService.queryByOrderId("ORD-Q", 1001L).getCouponId());
     }
 
     private CouponLockResult discountLockResult(long couponId, BigDecimal discount, BigDecimal pay) {

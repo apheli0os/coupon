@@ -14,7 +14,7 @@
         <el-menu-item index="/my-coupons"><el-icon><Wallet /></el-icon>我的优惠券</el-menu-item>
         <el-menu-item index="/activities"><el-icon><Calendar /></el-icon>秒杀活动</el-menu-item>
         <el-menu-item index="/seckill"><el-icon><Lightning /></el-icon>秒杀抢购</el-menu-item>
-        <el-menu-item index="/orders"><el-icon><Document /></el-icon>订单查询</el-menu-item>
+        <el-menu-item index="/orders"><el-icon><Document /></el-icon>订单</el-menu-item>
         <el-menu-item index="/monitoring"><el-icon><Monitor /></el-icon>监控中心</el-menu-item>
       </el-menu>
       <div class="aside-footer">Vue 3 · Element Plus<br/>Gateway :8080</div>

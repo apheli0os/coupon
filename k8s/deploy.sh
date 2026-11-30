@@ -8,6 +8,14 @@ TAG="${TAG:-1.0.0}"
 
 echo "==> 1/4 创建命名空间与配置"
 kubectl apply -f "$(dirname "$0")/namespace-configmap.yaml"
+if [[ -z "$(kubectl -n "$NAMESPACE" get secret mall-jwt-signing -o 'jsonpath={.data.JWT_SECRET}')" ]]; then
+  echo "Provision mall-jwt-signing with JWT_SECRET before deploying" >&2
+  exit 1
+fi
+if [[ -z "$(kubectl -n "$NAMESPACE" get secret mall-service-auth -o 'jsonpath={.data.MALL_INTERNAL_KEY}')" ]]; then
+  echo "Provision mall-service-auth with MALL_INTERNAL_KEY before deploying" >&2
+  exit 1
+fi
 
 echo "==> 2/4 替换镜像地址为实际仓库 ${REGISTRY}:${TAG}"
 for f in deployments.yaml gateway.yaml; do

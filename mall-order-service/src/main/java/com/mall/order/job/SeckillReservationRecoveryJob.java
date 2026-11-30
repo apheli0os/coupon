@@ -1,6 +1,7 @@
 package com.mall.order.job;
 
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.order.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,6 +26,7 @@ public class SeckillReservationRecoveryJob {
     private final RedissonClient redissonClient;
     private final SeckillReservationStore reservations;
     private final OrderService orderService;
+    private final ReleasedReservationMapper receipts;
 
     @Scheduled(fixedDelayString = "${mall.order.reservation-scan-ms:10000}", initialDelay = 10000)
     public void recoverDueReservations() {
@@ -49,7 +51,7 @@ public class SeckillReservationRecoveryJob {
     private void recoverActivity(Long activityId) {
         for (String orderId : reservations.dueOrderIds(activityId, BATCH_SIZE)) {
             try {
-                reservations.recover(activityId, orderId).ifPresent(orderService::createSeckillOrder);
+                reservations.recover(activityId, orderId, receipts::archive).ifPresent(orderService::createSeckillOrder);
             } catch (RuntimeException e) {
                 log.warn("恢复秒杀预占失败 activityId={} orderId={}", activityId, orderId, e);
             }

@@ -14,16 +14,21 @@ import java.time.LocalDateTime;
 public class SeckillOrderMessage implements Serializable {
 
     private static final long serialVersionUID = 1L;
+    public static final int DURABLE_STOCK_BUCKET = -1;
+    public static final int ORDINARY_STOCK = -2;
 
     private String orderId;
     private Long userId;
     private Long activityId;
     private String productCode;
+    private Long merchantId;
     private String productName;
     private BigDecimal seckillPrice;
     private Integer quantity;
     /** 预扣库存命中的桶索引，关单归还库存时需要 */
     private Integer stockBucket;
     private LocalDateTime createTime;
+    private Long producerSendMillis;
     private Boolean reservationTracked;
+    private Boolean durableAdmission;
 }

@@ -1,0 +1,65 @@
+{
+  "started_at": "2026-11-29T15:44:18.872Z",
+  "passed": true,
+  "minimum_free_gib": 6.725471496582031,
+  "before_promotion": {
+    "activity": "2127066129733132288",
+    "order": "2127066155452604416",
+    "primary": "D:1:3",
+    "replica": "D:0:4",
+    "sql_remaining_revision_frozen_active_orders_sold": [
+      3,
+      1,
+      0,
+      1,
+      1,
+      1
+    ]
+  },
+  "frozen": {
+    "original_receipt": "2127066155452604416",
+    "new_request_code": 2006,
+    "sql_remaining_revision_frozen_active_orders_sold": [
+      3,
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "manual_route_restart_and_probe_ms": 21696
+  },
+  "repaired": {
+    "second_order": "2127066248360632320",
+    "reissued_order": "2127066248360632320",
+    "stock_state": "D:3:2",
+    "sql_remaining_revision_frozen_active_orders_sold": [
+      2,
+      3,
+      0,
+      2,
+      2,
+      2
+    ],
+    "stock_buckets": [
+      1,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "repair_through_second_order_visible_ms": 20894
+  },
+  "finished_at": "2026-11-29T15:45:30.096Z"
+}

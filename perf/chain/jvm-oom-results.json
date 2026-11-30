@@ -1,0 +1,19 @@
+{
+  "measured_at": "2026-11-29T15:28:52.949Z",
+  "service": "mall-gateway",
+  "image": "apache/kafka:3.7.2",
+  "heap_mib": 144,
+  "cgroup_memory_mib": 576,
+  "cgroup_oom_killed": false,
+  "exit_code": 3,
+  "failure": "java.lang.OutOfMemoryError: Java heap space",
+  "probe": "/actuator/health/liveness",
+  "failed_probes": 45,
+  "first_start_ms": 7903,
+  "intervention_to_heap_oom_ms": 538,
+  "heap_oom_to_exit_ms": 9,
+  "relaunch_to_liveness_ms": 7332,
+  "first_failed_probe_to_liveness_ms": 7332,
+  "injection_to_recovery_ms": 7879,
+  "minimum_host_available_gib": 9.45
+}

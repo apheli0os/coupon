@@ -1,6 +1,8 @@
 # 压测手册
 
-本目录提供两套等价的压测方案：**Python 异步引擎**（无需额外安装，开箱即用）和 **JMeter 测试计划**（团队常用、图形化分析结果）。两者都验证同一个核心命题：**高并发下不超卖、不超领、不重复落单**。
+秒杀建单、订单可见延迟、故障重放和 15 分钟自动关单的实测使用 [全链路压测手册](chain/README.md)。该入口经过 JWT 网关，按成功订单、库存和销量对账。
+
+Python 闭环压测需要 Python 3.10+ 和 aiohttp。它记录请求、业务拒绝和延迟；JMeter 计划可用同一开发签发接口准备的身份。校验库存和订单还需在停止发压、消费追平后核对数据库与 Redis。下列 Python 校验命令面向默认 Compose 单库。
 
 ## 一、压测分层（从下往上，逐层定位瓶颈）
 
@@ -43,30 +45,33 @@ bash perf/run_benchmark.sh
 
 **压测机调优**：单机模拟 500 并发没问题；上千并发要调高 `ulimit -n`（Linux/Mac），Windows 上注意 ephemeral port 耗尽（默认约 16000 个，TIME_WAIT 会占满）。遇到 `网络错` 激增先看是不是端口耗尽，不是服务的问题。
 
+默认每个虚拟用户复用自己的 JWT，适合重复提交场景。`--fresh-user --identity-count 5000` 会在计时前签发 5,000 个身份，每次请求取一个，用完即结束。报告中的 `fresh_identity_pool_exhausted` 标记压测端身份耗尽，短跑不能用于宣称持续容量。只在活动独属于一份报告时向 `verify.py` 传 `--report`；重复使用同一活动的多场压测应合并受理流水。签发地址默认指向本机开发网关，混合领券和抢购也默认走网关。
+
 ## 三、JMeter 方案
 
-打开 `perf/jmeter/seckill-test.jmx`，修改变量 `BASE_URL` / `ACTIVITY_ID` / `UID_BASE` 即可。
+在开发环境先签发一份每行一个 JWT 的无表头文件。将文件保存在本机临时目录，测完删除。
 
 - 线程组默认 500 线程、30 秒爬坡、120 秒持续，可按机器性能下调
-- `虚拟用户ID计数器` 保证每个线程唯一 uid，避免 2005 重复参与污染结果
-- JSON 断言把「售罄/限流/重复」计为业务成功（这些是预期拒绝，不是系统故障）
+- 身份文件由全部线程共享，每次抢购取一行，用尽后停止；获得订单号才用同一身份查询本次结果
+- 业务码断言允许售罄与重复参与，统计有效受理只数业务码 0 的抢购响应
 - 聚合报告输出到 `perf/reports/jmeter-summary.csv`
 
 命令行跑法：
 ```bash
-jmeter -n -t perf/jmeter/seckill-test.jmx -l perf/reports/jmeter-result.jtl -e -o perf/reports/dashboard
+python3 perf/bench_auth.py --count 1000 --output /tmp/mall-jmeter-tokens.csv
+jmeter -n -t perf/jmeter/seckill-test.jmx -Jtokens=/tmp/mall-jmeter-tokens.csv -Jactivity=<活动ID> -Jhost=localhost -Jport=8080 -l perf/reports/jmeter-result.jtl
 ```
 
 ## 四、关注指标与验收标准
 
 | 指标 | 关注点 | 参考阈值（单机 Docker demo） |
 | --- | --- | --- |
-| 峰值 QPS | 系统吞吐上限 | ⚠️ 实测修正：领券**同步落库仅 ~100 QPS**（MySQL 单写瓶颈）；快速拒绝路径可达 3600+ QPS。秒杀若异步落库可达数千 QPS |
-| p99 延迟 | 长尾请求 | ⚠️ 实测：真实领券 p99 ≈ 1000ms（同步写库）；快速拒绝 p99 < 30ms |
+| QPS | 每秒发出、受理、落库各记一列 | 过载拒绝很快时总 QPS 仍会升高；结合文首的写链路结果报告容量 |
+| P99 延迟 | 按业务成功路径统计受理与详情首次可见 | 全链路实验以订单可见 P99 ≤2 秒并且没有超时探针作为指标之一 |
 | 5xx / 超时 | 系统故障 | 必须为 0（业务拒绝码不算） |
 | 限流(429) 比例 | Sentinel 是否生效 | 高压下应出现，证明限流生效 |
 | 售罄(1004/2004) 比例 | 库存耗尽后的行为 | 应平稳返回，不报错 |
-| DB 落单 vs 成功数 | MQ 最终一致性 | 允许 5% 内异步延迟偏差，15s 后应基本吻合 |
+| DB 落单 vs 成功数 | MQ 最终一致性 | 独立活动在正常运行且消费追平后与受理数精确核对；出现释放、未决预占或响应超时须逐笔解释差额 |
 | 超卖/超领/重复 | **一票否决** | 必须为 0 |
 
 ## 五、报告产物

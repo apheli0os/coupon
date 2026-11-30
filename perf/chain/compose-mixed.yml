@@ -1,0 +1,18 @@
+services:
+  mysql:
+    mem_limit: 640m
+    memswap_limit: 640m
+    tmpfs:
+      - /var/lib/mysql:mode=1777,size=384m
+    command: ["--skip-log-bin", "--innodb-doublewrite=OFF", "--innodb-buffer-pool-size=64M", "--innodb-redo-log-capacity=32M", "--max-connections=64", "--table-open-cache=256", "--performance-schema-digests-size=1024", "--default-time-zone=+08:00"]
+  redis:
+    mem_limit: 112m
+    memswap_limit: 112m
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "noeviction"]
+  kafka:
+    mem_limit: 512m
+    memswap_limit: 512m
+    environment:
+      KAFKA_HEAP_OPTS: -Xms48m -Xmx176m -XX:ActiveProcessorCount=2
+      KAFKA_JVM_PERFORMANCE_OPTS: -XX:+UseSerialGC -Djava.awt.headless=true
+      KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE: 4194304

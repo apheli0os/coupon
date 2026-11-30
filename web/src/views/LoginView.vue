@@ -5,13 +5,17 @@
       <div class="sub">演示登录 · 通过网关白名单签发 JWT（仅 dev/local profile）</div>
       <el-form label-position="top" @submit.prevent>
         <el-form-item label="用户 ID">
-          <el-input-number v-model="uid" :min="1" :max="99999999" style="width:100%" />
+          <el-input v-model.trim="uid" inputmode="numeric" placeholder="输入用户 ID（如 1001 或 19 位雪花 ID）" clearable style="width:100%" />
         </el-form-item>
         <el-form-item label="角色">
           <el-radio-group v-model="role">
             <el-radio-button value="USER">普通用户</el-radio-button>
             <el-radio-button value="ADMIN">管理员</el-radio-button>
+            <el-radio-button value="MERCHANT">商家</el-radio-button>
           </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="role !== 'USER'" :label="role === 'ADMIN' ? '管理员演示密钥' : '商家个人密钥'">
+          <el-input v-model="credential" type="password" autocomplete="off" show-password />
         </el-form-item>
         <el-button type="primary" style="width:100%" size="large" :loading="loading" @click="doLogin">登录并进入管理台</el-button>
       </el-form>
@@ -30,16 +34,25 @@ import { useAuthStore } from '@/stores/auth'
 const auth = useAuthStore()
 const router = useRouter()
 const route = useRoute()
-const uid = ref(auth.userId || 1001)
+const uid = ref<string>(auth.userId || '1001')
 const role = ref(auth.role || 'USER')
 const loading = ref(false)
+const credential = ref('')
 
 async function doLogin() {
+  if (!/^[1-9]\d{0,18}$/.test(uid.value) || (uid.value.length === 19 && uid.value > '9223372036854775807')) {
+    ElMessage.warning('请输入合法的正整数用户 ID')
+    return
+  }
   loading.value = true
   try {
-    await auth.login(uid.value, role.value)
+    await auth.login(uid.value, role.value, credential.value)
+    credential.value = ''
     ElMessage.success('登录成功')
-    router.push((route.query.redirect as string) || '/dashboard')
+    const redirect = typeof route.query.redirect === 'string' && route.query.redirect.startsWith('/')
+      ? route.query.redirect
+      : '/dashboard'
+    await router.push(redirect)
   } finally {
     loading.value = false
   }

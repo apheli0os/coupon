@@ -3,7 +3,6 @@ package com.mall.common.idempotent;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
@@ -121,10 +120,6 @@ public class NoDuplicateSubmitAspect {
         }
         if (RequestContextHolder.getRequestAttributes() instanceof ServletRequestAttributes attrs) {
             HttpServletRequest request = attrs.getRequest();
-            String userHeader = request.getHeader(CommonConstant.USER_ID_HEADER);
-            if (StringUtils.hasText(userHeader)) {
-                return "u:" + userHeader.trim();
-            }
             String forwarded = request.getHeader("X-Forwarded-For");
             if (StringUtils.hasText(forwarded)) {
                 String firstHop = forwarded.split(",")[0].trim();

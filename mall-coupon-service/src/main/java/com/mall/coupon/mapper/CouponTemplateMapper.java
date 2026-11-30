@@ -4,12 +4,16 @@ import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.LocalDateTime;
 
 @Mapper
 public interface CouponTemplateMapper extends BaseMapper<CouponTemplate> {
+
+    @Select("SELECT * FROM coupon_template WHERE id = #{id} FOR UPDATE")
+    CouponTemplate findForPublish(@Param("id") long id);
 
     /** 条件自增已领数量，防止 DB 层超发（保留供同步场景使用） */
     @Update("UPDATE coupon_template SET received = received + 1 " +

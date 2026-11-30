@@ -1,0 +1,448 @@
+{
+  "environment": {
+    "scope": "Isolated local Compose project, Windows, co-resident deep-learning workload during capacity rerun",
+    "jvm": "JDK 17, one instance per service, 384 MiB max heap each",
+    "kafka": "3.7.2, 1 broker",
+    "buy_producer_acks": "1",
+    "redis": "7.2",
+    "mysql": "8.0, tmpfs, binlog and doublewrite disabled",
+    "max_client_inflight": 768,
+    "host_gib": 31.8,
+    "visibility_probe": "GET via gateway, 80ms polling, ~6s horizon",
+    "source": "Bench client samples, Kafka group offsets, MySQL row counts and 16 Redis stock buckets",
+    "notes": "Completed stages retained. The stack was restarted before round 2 at 500/s and round 3 at 525/s to release tmpfs RAM. A low-volume fault probe preceded the last stage. Compare as measurements under shared-host load."
+  },
+  "capacity_started_utc": "2026-11-29T07:57:52.192Z",
+  "capacity": [
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 800,
+          "p99_ms": 990,
+          "bucket_upper_ms": 1000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 800,
+          "p99_ms": 982,
+          "bucket_upper_ms": 1000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 800,
+          "p99_ms": 175,
+          "bucket_upper_ms": 250
+        }
+      },
+      "phase": "warmup",
+      "rate": 100,
+      "duration_s": 8.022,
+      "planned": 800,
+      "outcomes": {
+        "accepted": 800
+      },
+      "accepted_rps": 99.73,
+      "committed_during_window": 800,
+      "committed_window_rps": 99.05,
+      "admission_p99_ms": 352.34,
+      "visible_sample": 80,
+      "visible_p99_ms": 1385.57,
+      "visible_missing": 0,
+      "settled": {
+        "rows": 800,
+        "users": 800,
+        "ids": 800,
+        "sold": 800
+      },
+      "stock_left": 300,
+      "initial_stock": 1100,
+      "max_client_inflight": 42,
+      "max_lag": 59,
+      "final_sampled_lag": 0,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 24628,
+          "p99_ms": 7895,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 24628,
+          "p99_ms": 7895,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 24628,
+          "p99_ms": 67,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "round-1",
+      "rate": 500,
+      "duration_s": 60.007,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 24628,
+        "http_429_biz_429": 24,
+        "http_503_biz_503": 5348
+      },
+      "accepted_rps": 410.42,
+      "committed_during_window": 23141,
+      "committed_window_rps": 383.4,
+      "admission_p99_ms": 102.06,
+      "visible_sample": 492,
+      "visible_p99_ms": 5909.44,
+      "visible_missing": 31,
+      "settled": {
+        "rows": 24628,
+        "users": 24628,
+        "ids": 24628,
+        "sold": 24628
+      },
+      "stock_left": 5672,
+      "initial_stock": 30300,
+      "max_client_inflight": 81,
+      "max_lag": 3118,
+      "final_sampled_lag": 1810,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 18085,
+          "p99_ms": 15609,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 18085,
+          "p99_ms": 15607,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 18085,
+          "p99_ms": 93,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "round-1",
+      "rate": 525,
+      "duration_s": 60.006,
+      "planned": 31500,
+      "outcomes": {
+        "accepted": 18085,
+        "http_429_biz_429": 173,
+        "http_503_biz_503": 13242
+      },
+      "accepted_rps": 301.39,
+      "committed_during_window": 15111,
+      "committed_window_rps": 250.65,
+      "admission_p99_ms": 143.04,
+      "visible_sample": 347,
+      "visible_p99_ms": 5878.44,
+      "visible_missing": 135,
+      "settled": {
+        "rows": 18085,
+        "users": 18085,
+        "ids": 18085,
+        "sold": 18085
+      },
+      "stock_left": 13715,
+      "initial_stock": 31800,
+      "max_client_inflight": 92,
+      "max_lag": 3123,
+      "final_sampled_lag": 3123,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 11961,
+          "p99_ms": 15851,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 11961,
+          "p99_ms": 15850,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 11961,
+          "p99_ms": 98,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "round-2",
+      "rate": 525,
+      "duration_s": 60.015,
+      "planned": 31500,
+      "outcomes": {
+        "accepted": 11961,
+        "http_429_biz_429": 648,
+        "http_503_biz_503": 18891
+      },
+      "accepted_rps": 199.3,
+      "committed_during_window": 10566,
+      "committed_window_rps": 175.29,
+      "admission_p99_ms": 162.64,
+      "visible_sample": 230,
+      "visible_p99_ms": 6005,
+      "visible_missing": 151,
+      "settled": {
+        "rows": 11961,
+        "users": 11961,
+        "ids": 11961,
+        "sold": 11961
+      },
+      "stock_left": 19839,
+      "initial_stock": 31800,
+      "max_client_inflight": 94,
+      "max_lag": 2769,
+      "final_sampled_lag": 1625,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 27169,
+          "p99_ms": 7541,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 27169,
+          "p99_ms": 7540,
+          "bucket_upper_ms": 8000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 27169,
+          "p99_ms": 42,
+          "bucket_upper_ms": 50
+        }
+      },
+      "phase": "round-2",
+      "rate": 500,
+      "duration_s": 60.038,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 27169,
+        "http_429_biz_429": 791,
+        "http_503_biz_503": 2040
+      },
+      "memory_stopped": false,
+      "scheduled": 30000,
+      "minimum_free_gib": 5.35,
+      "accepted_rps": 452.53,
+      "committed_during_window": 27074,
+      "committed_window_rps": 449.22,
+      "admission_p99_ms": 1030.14,
+      "visible_sample": 543,
+      "visible_p99_ms": 5475.73,
+      "visible_missing": 1,
+      "settled": {
+        "rows": 27169,
+        "users": 27169,
+        "ids": 27169,
+        "sold": 27169
+      },
+      "stock_left": 3131,
+      "initial_stock": 30300,
+      "max_client_inflight": 628,
+      "max_lag": 2282,
+      "final_sampled_lag": 126,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 27913,
+          "p99_ms": 12890,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 27913,
+          "p99_ms": 12868,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 27913,
+          "p99_ms": 64,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "round-3",
+      "rate": 500,
+      "duration_s": 60.018,
+      "planned": 30000,
+      "outcomes": {
+        "accepted": 27913,
+        "http_503_biz_503": 2079,
+        "http_429_biz_429": 8
+      },
+      "memory_stopped": false,
+      "scheduled": 30000,
+      "minimum_free_gib": 4.55,
+      "accepted_rps": 465.08,
+      "committed_during_window": 25501,
+      "committed_window_rps": 422.71,
+      "admission_p99_ms": 91.46,
+      "visible_sample": 558,
+      "visible_p99_ms": 5264.07,
+      "visible_missing": 44,
+      "settled": {
+        "rows": 27913,
+        "users": 27913,
+        "ids": 27913,
+        "sold": 27913
+      },
+      "stock_left": 2387,
+      "initial_stock": 30300,
+      "max_client_inflight": 75,
+      "max_lag": 2400,
+      "final_sampled_lag": 2400,
+      "passes": false
+    },
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 11766,
+          "p99_ms": 15734,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 11766,
+          "p99_ms": 15733,
+          "bucket_upper_ms": 16000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 11766,
+          "p99_ms": 99,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "round-3",
+      "rate": 525,
+      "duration_s": 60.03,
+      "planned": 31500,
+      "outcomes": {
+        "accepted": 11766,
+        "transport_ECONNREFUSED": 59,
+        "http_429_biz_429": 1070,
+        "http_503_biz_503": 18605
+      },
+      "memory_stopped": false,
+      "scheduled": 31500,
+      "minimum_free_gib": 4.89,
+      "accepted_rps": 196,
+      "committed_during_window": 11667,
+      "committed_window_rps": 194.02,
+      "admission_p99_ms": 1037.97,
+      "visible_sample": 226,
+      "visible_p99_ms": 6004.05,
+      "visible_missing": 138,
+      "settled": {
+        "rows": 11766,
+        "users": 11766,
+        "ids": 11766,
+        "sold": 11766
+      },
+      "stock_left": 20034,
+      "initial_stock": 31800,
+      "max_client_inflight": 325,
+      "max_lag": 2680,
+      "final_sampled_lag": 146,
+      "passes": false
+    }
+  ],
+  "lifecycle": {
+    "local_date": "2026-11-27",
+    "initial": 1060,
+    "accepted": 960,
+    "paid": 320,
+    "cancelled": 320,
+    "failures": [],
+    "final": {
+      "rows": 960,
+      "users": 960,
+      "ids": 960,
+      "sold": 625,
+      "paid": 320,
+      "cancelled": 335,
+      "unpaid": 305,
+      "restored": 335,
+      "outbox": 0,
+      "canary": 2,
+      "stock": 435,
+      "automatic_closures": 15
+    },
+    "passes": true,
+    "duration_s": 959.1584112999999
+  },
+  "calibration": [
+    {
+      "components": {
+        "mall_order_send_to_commit": {
+          "count": 12000,
+          "p99_ms": 3789,
+          "bucket_upper_ms": 4000
+        },
+        "mall_order_send_to_consumer": {
+          "count": 12000,
+          "p99_ms": 3784,
+          "bucket_upper_ms": 4000
+        },
+        "mall_order_consumer_to_commit": {
+          "count": 12000,
+          "p99_ms": 91,
+          "bucket_upper_ms": 100
+        }
+      },
+      "phase": "calibration",
+      "rate": 200,
+      "duration_s": 60.059,
+      "planned": 12000,
+      "outcomes": {
+        "accepted": 12000
+      },
+      "memory_stopped": false,
+      "scheduled": 12000,
+      "minimum_free_gib": 5.09,
+      "accepted_rps": 199.8,
+      "committed_during_window": 11869,
+      "committed_window_rps": 197.33,
+      "admission_p99_ms": 104.3,
+      "visible_sample": 600,
+      "visible_p99_ms": 3226.78,
+      "visible_missing": 0,
+      "settled": {
+        "rows": 12000,
+        "users": 12000,
+        "ids": 12000,
+        "sold": 12000
+      },
+      "stock_left": 300,
+      "initial_stock": 12300,
+      "max_client_inflight": 36,
+      "max_lag": 507,
+      "final_sampled_lag": 153,
+      "passes": false
+    }
+  ],
+  "fault_injection": {
+    "rolled_back_contributions": 0,
+    "after_retry": {
+      "rows": 1,
+      "users": 1,
+      "ids": 1,
+      "sold": 1
+    },
+    "ack_attempts_before_restart": 3,
+    "pending_while_stopped": 1,
+    "pending_after_restart": 0,
+    "after_restart": {
+      "rows": 1,
+      "users": 1,
+      "ids": 1,
+      "sold": 1
+    },
+    "isolated_mysql_sold_update_digest_errors_after_fault": 2
+  }
+}

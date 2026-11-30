@@ -14,5 +14,7 @@ public interface CouponSettlementService {
 
     void unlockOrRefundByOrder(String orderId, Long userId);
 
+    void refundPaidOrder(long userId, String orderId, String refundId);
+
     int sweepExpiredLocks();
 }

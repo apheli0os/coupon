@@ -47,7 +47,7 @@
         <!-- 纯 API 依赖，无自动配置；由 @Profile("sharding") 决定是否创建分片数据源 -->
         <dependency>
             <groupId>org.apache.shardingsphere</groupId>
-            <artifactId>shardingsphere-jdbc-core</artifactId>
+            <artifactId>shardingsphere-jdbc</artifactId>
         </dependency>
         <dependency>
             <groupId>com.alibaba.cloud</groupId>

@@ -2,13 +2,17 @@ import { request, getToken } from './request'
 import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
   UserCoupon, CouponQuoteResponse,
-  SeckillActivity, SeckillActivityCreate, SeckillResult, SeckillOrder,
+  SeckillActivity, SeckillActivityCreate, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
 } from '@/types'
 
-export async function demoLogin(userId: number, role = 'USER'): Promise<string> {
+export async function demoLogin(userId: string | number, role = 'USER', secret = ''): Promise<string> {
+  if (role === 'MERCHANT') {
+    return request<string>({ url: '/api/auth/merchant-token', method: 'post', data: { userId, secret } })
+  }
   const res = await request<string>({
-    url: `/api/auth/token?userId=${userId}&role=${encodeURIComponent(role)}`,
+    url: `/api/auth/token?userId=${encodeURIComponent(String(userId))}&role=${encodeURIComponent(role)}`,
     method: 'get',
+    headers: role === 'ADMIN' ? { 'X-Demo-Admin-Key': secret } : {},
   })
   return res
 }
@@ -22,6 +26,9 @@ export const getTemplate = (id: string) => request<CouponTemplate>({ url: `/api/
 export const pageTemplates = (params: CouponTemplatePageQuery) => request<PageResult<CouponTemplate>>({ url: '/api/coupon/templates/page', method: 'get', params })
 export const createTemplate = (data: CouponTemplateCreate) => request<string>({ url: '/api/coupon/templates', method: 'post', data })
 export const publishTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/publish`, method: 'post' })
+export const bindMerchantAccount = (user: string, merchant: string) => request<string>({
+  url: `/api/coupon/templates/merchant-accounts/${encodeURIComponent(user)}/${encodeURIComponent(merchant)}/credentials`, method: 'post',
+})
 export const increaseTemplateStock = (id: string, delta: number) => request<void>({ url: `/api/coupon/templates/${id}/increase-stock`, method: 'post', data: { delta } })
 export const terminateTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/terminate`, method: 'post' })
 
@@ -29,23 +36,36 @@ export const claimCoupon = (templateId: string) => request<void>({ url: `/api/co
 export const listMyCoupons = (status?: number) => request<UserCoupon[]>({
   url: '/api/coupon/my', method: 'get', params: status === undefined ? {} : { status },
 })
-export const quoteCoupons = (data: { orderAmount: number; productCode?: string }) => request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data })
+export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string }) => request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data })
 export const useCoupon = (data: { userCouponId: string; orderId: string; orderAmount?: number }) =>
   request<void>({ url: '/api/coupon/use', method: 'post', data })
 
 export const listActivities = () => request<SeckillActivity[]>({ url: '/api/seckill/activities', method: 'get' })
+export const getActivityCounts = () => request<{ total: string; running: string }>({ url: '/api/seckill/activities/counts', method: 'get' })
+export const getActivityPage = (activeOnly: boolean, beforeId?: string) =>
+  request<{ records: SeckillActivity[]; nextCursor: string | null }>({
+    url: '/api/seckill/activities/page', method: 'get', params: { activeOnly, beforeId },
+  })
 export const getActivity = (id: string) => request<SeckillActivity>({ url: `/api/seckill/activities/${id}`, method: 'get' })
 export const createActivity = (data: SeckillActivityCreate) => request<string>({ url: '/api/seckill/activities', method: 'post', data })
 export const publishActivity = (id: string) => request<void>({ url: `/api/seckill/activities/${id}/publish`, method: 'post' })
-export const seckillBuy = (activityId: string) => request<string>({ url: `/api/seckill/${activityId}/buy`, method: 'post' })
-export const seckillResult = (activityId: string) => request<SeckillResult>({
-  url: '/api/seckill/result', method: 'get', params: { activityId },
+export const seckillBuy = (activityId: string, requestId?: string) => request<string>({
+  url: `/api/seckill/${activityId}/buy`, method: 'post', headers: { 'Idempotency-Key': requestId },
+})
+export const seckillResult = (activityId: string, orderId?: string) => request<SeckillResult>({
+  url: '/api/seckill/result', method: 'get', params: { activityId, orderId },
+})
+export const seckillReceipt = (activityId: string, requestId: string) => request<string | null>({
+  url: `/api/seckill/${activityId}/receipt`, method: 'get', headers: { 'Idempotency-Key': requestId },
 })
 
-export const getOrder = (orderId: string) => request<SeckillOrder>({ url: `/api/orders/${orderId}`, method: 'get' })
-export const applyOrderCoupon = (orderId: string, userCouponId: string) => request<SeckillOrder>({ url: `/api/orders/${orderId}/apply-coupon`, method: 'post', data: { userCouponId } })
-export const payOrder = (orderId: string) => request<void>({ url: `/api/orders/${orderId}/pay`, method: 'post' })
-export const cancelOrder = (orderId: string) => request<void>({ url: `/api/orders/${orderId}/cancel`, method: 'post' })
+export const listOrders = (params: OrderListQuery, allOrders: boolean) => request<OrderListPage>({
+  url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,
+})
+export const getOrder = (orderId: string) => request<SeckillOrder>({ url: `/api/orders/${encodeURIComponent(orderId)}`, method: 'get' })
+export const applyOrderCoupon = (orderId: string, userCouponId: string) => request<SeckillOrder>({ url: `/api/orders/${encodeURIComponent(orderId)}/apply-coupon`, method: 'post', data: { userCouponId } })
+export const payOrder = (orderId: string) => request<void>({ url: `/api/orders/${encodeURIComponent(orderId)}/pay`, method: 'post' })
+export const cancelOrder = (orderId: string) => request<void>({ url: `/api/orders/${encodeURIComponent(orderId)}/cancel`, method: 'post' })
 
 export { getToken }
 export type { R }

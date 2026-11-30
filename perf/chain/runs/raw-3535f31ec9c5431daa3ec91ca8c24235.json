@@ -1,0 +1,299 @@
+{
+    "mode":  "raw",
+    "started_utc":  "2026-11-29T17:02:18.8171945Z",
+    "java_home":  "C:/Program Files/Java/jdk-17",
+    "floor_gib":  5,
+    "adaptive":  "false",
+    "pending_age_limit":  "1h",
+    "small_mixed":  "0",
+    "application_jvm_options":  "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+    "artifacts":  {
+                      "mall-seckill-service":  "5534BF2F93F2ECB5AA8B6D5FB90D70D9C0EB48517D4EAFB23F22C4672F91B9E8",
+                      "mall-gateway":  "4282CBC89745DAB9F12B79386336304A6E8BF1DBDE73660C533BFB48B77C42AC",
+                      "mall-order-service":  "63B905DCF9B82F70E13024CFD73C0815A5A000179882445BAF571E64A396F736"
+                  },
+    "stages":  [
+
+               ],
+    "status":  "interrupted",
+    "cleanup":  true,
+    "smoke":  {
+                  "consumer_counters":  {
+                                            "hikaricp_connections_acquire_seconds_count":  214,
+                                            "hikaricp_connections_acquire_seconds_sum":  0.0033791999999999997,
+                                            "kafka_consumer_coordinator_commit_total":  9,
+                                            "mall_order_consumer_to_commit_seconds_sum":  0.0555288,
+                                            "kafka_consumer_commit_sync_time_ns_total":  60084500,
+                                            "kafka_consumer_fetch_manager_records_consumed_total":  9,
+                                            "order_schema_explicit_commits":  0,
+                                            "order_schema_set_autocommit":  0,
+                                            "order_primary_key_lookups":  44
+                                        },
+                  "mysql_lock_counters":  {
+                                              "innodb_row_lock_time":  21,
+                                              "innodb_row_lock_waits":  3,
+                                              "inventory_for_update_count":  30,
+                                              "inventory_for_update_microseconds":  5725
+                                          },
+                  "fetched_by_client":  {
+                                            "consumer-order-admission-v2-group-10":  0,
+                                            "consumer-order-admission-v2-group-9":  3,
+                                            "consumer-order-admission-v2-group-11":  1,
+                                            "consumer-order-admission-v2-group-14":  0,
+                                            "consumer-order-admission-v2-group-15":  3,
+                                            "consumer-order-admission-v2-group-12":  0,
+                                            "consumer-order-admission-v2-group-13":  0,
+                                            "consumer-order-admission-v2-group-16":  2
+                                        },
+                  "components":  {
+                                     "mall_order_send_to_commit":  {
+                                                                       "count":  9,
+                                                                       "p99_ms":  243,
+                                                                       "bucket_upper_ms":  250
+                                                                   },
+                                     "mall_order_send_to_consumer":  {
+                                                                         "count":  9,
+                                                                         "p99_ms":  243,
+                                                                         "bucket_upper_ms":  250
+                                                                     },
+                                     "mall_order_consumer_to_commit":  {
+                                                                           "count":  9,
+                                                                           "p99_ms":  48,
+                                                                           "bucket_upper_ms":  50
+                                                                       }
+                                 },
+                  "phase":  "smoke",
+                  "activity_id":  "2127085873643266048",
+                  "rate":  10,
+                  "duration_s":  3.033,
+                  "planned":  30,
+                  "outcomes":  {
+                                   "accepted":  9,
+                                   "http_200_biz_2006":  21
+                               },
+                  "memory_stopped":  false,
+                  "scheduled":  30,
+                  "minimum_free_gib":  9.85,
+                  "accepted_rps":  2.97,
+                  "committed_during_window":  9,
+                  "committed_window_rps":  2.89,
+                  "admission_p99_ms":  63.28,
+                  "visible_sample":  9,
+                  "visible_p99_ms":  1919.54,
+                  "visible_missing":  0,
+                  "settled":  {
+                                  "rows":  9,
+                                  "users":  9,
+                                  "ids":  9,
+                                  "sold":  9,
+                                  "receipts":  9,
+                                  "unsettled_receipts":  0,
+                                  "remaining":  321,
+                                  "frozen":  0
+                              },
+                  "stock_left":  321,
+                  "initial_stock":  330,
+                  "max_client_inflight":  1,
+                  "max_lag":  0,
+                  "final_sampled_lag":  0,
+                  "timeline":  [
+                                   {
+                                       "t_s":  0.106,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "rows":  0,
+                                       "users":  0,
+                                       "ids":  0,
+                                       "sold":  0,
+                                       "receipts":  0,
+                                       "unsettled_receipts":  0,
+                                       "remaining":  330,
+                                       "frozen":  0,
+                                       "sql":  {
+
+                                               },
+                                       "scheduled":  1,
+                                       "accepted":  0,
+                                       "consumer":  {
+                                                        "kafka_consumer_coordinator_commit_total":  0,
+                                                        "jvm_gc_pause_seconds_count":  12,
+                                                        "jvm_gc_pause_seconds_sum":  0.065,
+                                                        "process_cpu_usage":  0.029859081854731507,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  0,
+                                                        "mall_order_consumer_to_commit_seconds_count":  0,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0,
+                                                        "system_cpu_usage":  0.38231800433127316,
+                                                        "hikaricp_connections_acquire_seconds_count":  226,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.001127,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      }
+                                   },
+                                   {
+                                       "t_s":  1.216,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "rows":  8,
+                                       "users":  8,
+                                       "ids":  8,
+                                       "sold":  8,
+                                       "receipts":  9,
+                                       "unsettled_receipts":  1,
+                                       "remaining":  321,
+                                       "frozen":  0,
+                                       "sql":  {
+                                                   "lookup":  {
+                                                                  "count":  26,
+                                                                  "seconds":  0.007158919
+                                                              },
+                                                   "insert":  {
+                                                                  "count":  8,
+                                                                  "seconds":  0.002632506
+                                                              }
+                                               },
+                                       "scheduled":  12,
+                                       "accepted":  9,
+                                       "consumer":  {
+                                                        "kafka_consumer_coordinator_commit_total":  8,
+                                                        "jvm_gc_pause_seconds_count":  13,
+                                                        "jvm_gc_pause_seconds_sum":  0.07100000000000001,
+                                                        "process_cpu_usage":  0.07595013941815681,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  57811200,
+                                                        "mall_order_consumer_to_commit_seconds_count":  8,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0.0525744,
+                                                        "system_cpu_usage":  0.49315331709453697,
+                                                        "hikaricp_connections_acquire_seconds_count":  305,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.0029417,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      }
+                                   },
+                                   {
+                                       "t_s":  2.328,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "rows":  8,
+                                       "users":  8,
+                                       "ids":  8,
+                                       "sold":  8,
+                                       "receipts":  9,
+                                       "unsettled_receipts":  1,
+                                       "remaining":  321,
+                                       "frozen":  0,
+                                       "sql":  {
+                                                   "lookup":  {
+                                                                  "count":  37,
+                                                                  "seconds":  0.010020836
+                                                              },
+                                                   "insert":  {
+                                                                  "count":  8,
+                                                                  "seconds":  0.002632506
+                                                              }
+                                               },
+                                       "scheduled":  23,
+                                       "accepted":  9,
+                                       "consumer":  {
+                                                        "kafka_consumer_coordinator_commit_total":  8,
+                                                        "jvm_gc_pause_seconds_count":  13,
+                                                        "jvm_gc_pause_seconds_sum":  0.07100000000000001,
+                                                        "process_cpu_usage":  0.02678305692316422,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  57811200,
+                                                        "mall_order_consumer_to_commit_seconds_count":  8,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0.0525744,
+                                                        "system_cpu_usage":  0.3649309292359434,
+                                                        "hikaricp_connections_acquire_seconds_count":  367,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.0041152,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      }
+                                   }
+                               ],
+                  "gateway_rejections":  {
+                                             "concurrency":  0,
+                                             "backlog":  0
+                                         },
+                  "visibility_by_send_window":  [
+                                                    {
+                                                        "from_s":  0,
+                                                        "probes":  9,
+                                                        "missing":  0,
+                                                        "over_2s":  0,
+                                                        "p99_ms":  1919.54
+                                                    }
+                                                ],
+                  "full_windows_within_budget":  true,
+                  "passes":  false
+              },
+    "error":  "Smoke did not settle",
+    "first_errors_order":  [
+
+                           ],
+    "diagnostics_order":  [
+                              "2026-11-30T01:02:48.388+08:00  WARN [traceId=41b9a1120e3841b3995d9bc4e0f1fb2a] 35672 --- [mall-order-service] [.1-33183-exec-1] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.487+08:00  WARN [traceId=39e689a38ec8450ba567113b19c621c6] 35672 --- [mall-order-service] [.1-33183-exec-3] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.589+08:00  WARN [traceId=ae24a9d863b447339902e7aa33f02b73] 35672 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.682+08:00  WARN [traceId=88841e53ee91429aa509b59a52bb6036] 35672 --- [mall-order-service] [.1-33183-exec-4] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.777+08:00  WARN [traceId=341de3141a3347d8bbc3359b21a8397d] 35672 --- [mall-order-service] [.1-33183-exec-9] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.883+08:00  WARN [traceId=21fa5eac7e0a4b4eb72481418a14961b] 35672 --- [mall-order-service] [.1-33183-exec-6] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:48.982+08:00  WARN [traceId=b24d0cd6ad8f4f09a30d9db8aecd151c] 35672 --- [mall-order-service] [1-33183-exec-10] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:49.085+08:00  WARN [traceId=30349713334c45e7b48b3480e659d8f7] 35672 --- [mall-order-service] [.1-33183-exec-2] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:49.179+08:00  WARN [traceId=22d5d934cc314e3ea4520108d38658ac] 35672 --- [mall-order-service] [.1-33183-exec-7] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:49.273+08:00  WARN [traceId=f14492dc8db740c6887b18c729f91cdd] 35672 --- [mall-order-service] [.1-33183-exec-1] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:49.365+08:00  WARN [traceId=3fd710ebb7904e9e95f030cb3601a502] 35672 --- [mall-order-service] [.1-33183-exec-3] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在",
+                              "2026-11-30T01:02:49.459+08:00  WARN [traceId=73a3ac5ada12499aa728a62789bebb78] 35672 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/orders/2127085879456571392 code=3001 msg=订单不存在"
+                          ],
+    "first_errors_gateway":  [
+
+                             ],
+    "diagnostics_gateway":  [
+
+                            ],
+    "first_errors_seckill":  [
+
+                             ],
+    "diagnostics_seckill":  [
+                                "2026-11-30T01:02:48.669+08:00  WARN [traceId=3418191abd2d4634a1ef67ca0cc4bda6] 89624 --- [mall-seckill-service] [.1-33182-exec-5] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:48.763+08:00  WARN [traceId=15e5bd2daffc4d4a9b960a2f935f42ad] 89624 --- [mall-seckill-service] [.1-33182-exec-6] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:48.869+08:00  WARN [traceId=f951cb03d8624ddbbb5e90df7f597664] 89624 --- [mall-seckill-service] [.1-33182-exec-7] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:48.965+08:00  WARN [traceId=14283f0b75da46cdbf89ba60a9e0d257] 89624 --- [mall-seckill-service] [.1-33182-exec-8] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.076+08:00  WARN [traceId=ac1ee68207244adfa6e6c9eb49d65965] 89624 --- [mall-seckill-service] [.1-33182-exec-9] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.168+08:00  WARN [traceId=1fd1094c7a41443080f20342e72e9dbf] 89624 --- [mall-seckill-service] [1-33182-exec-10] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.264+08:00  WARN [traceId=3f305b00bf264fe8b5771acc8a1eea8c] 89624 --- [mall-seckill-service] [.1-33182-exec-1] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.372+08:00  WARN [traceId=6b57de96fcaa4d76a2674d0b3bf02612] 89624 --- [mall-seckill-service] [.1-33182-exec-2] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.464+08:00  WARN [traceId=d5fa06de7f6c4dac90d7ae3e83176068] 89624 --- [mall-seckill-service] [.1-33182-exec-3] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.572+08:00  WARN [traceId=79687227b6864dec98e8b97b1c5b7dae] 89624 --- [mall-seckill-service] [.1-33182-exec-4] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.664+08:00  WARN [traceId=8b16a7a9c5b84648be7d7bba9357a909] 89624 --- [mall-seckill-service] [.1-33182-exec-5] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试",
+                                "2026-11-30T01:02:49.775+08:00  WARN [traceId=3ded43a7c7ac4e489ff53e2817b0869c] 89624 --- [mall-seckill-service] [.1-33182-exec-6] c.m.c.exception.GlobalExceptionHandler   : 业务异常 uri=/api/seckill/2127085873643266048/buy code=2006 msg=建单积压或采样过期，请保留请求标识稍后重试"
+                            ],
+    "finished_utc":  "2026-11-29T17:02:54.2322833Z"
+}

@@ -20,6 +20,7 @@ public class CouponClaimMessage implements Serializable {
     private Long id;
     private Long userId;
     private Long templateId;
+    private Long merchantId;
     private String couponName;
     private Integer type;
     private BigDecimal discountValue;
@@ -31,4 +32,5 @@ public class CouponClaimMessage implements Serializable {
     private LocalDateTime expireTime;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
+    private Boolean reservationTracked;
 }

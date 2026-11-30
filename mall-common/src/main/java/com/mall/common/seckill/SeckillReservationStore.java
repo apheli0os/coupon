@@ -6,7 +6,6 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.util.LuaScriptExecutor;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
@@ -16,11 +15,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 
-@Slf4j
 @Component
 @RequiredArgsConstructor
 public class SeckillReservationStore {
+
+    public enum Claim { FIRST, RESUMED, REJECTED }
+
+    public record ReleasedReservation(long activityId, String orderId, long userId, ReleaseReason reason) { }
 
     private static final long PENDING_MILLIS = Duration.ofSeconds(RedisKey.TOKEN_TTL_SECONDS).toMillis();
     private static final long PROCESSING_RETRY_MILLIS = Duration.ofSeconds(30).toMillis();
@@ -30,6 +33,14 @@ public class SeckillReservationStore {
     private final ObjectMapper objectMapper;
 
     public long[] reserve(SeckillOrderMessage message) {
+        return reserve(message, null, Duration.ZERO);
+    }
+
+    public String findRequestReceipt(Long activityId, long userId, String requestId) {
+        return redis.opsForValue().get(RedisKey.seckillRequestReceipt(activityId, userId, requestId));
+    }
+
+    public long[] reserve(SeckillOrderMessage message, String requestId, Duration receiptTtl) {
         Long activityId = message.getActivityId();
         String orderId = message.getOrderId();
         String payload;
@@ -44,16 +55,26 @@ public class SeckillReservationStore {
         keys.add(RedisKey.seckillReservationOwners(activityId));
         keys.add(RedisKey.seckillReservation(activityId, orderId));
         keys.add(RedisKey.seckillReservationsDue(activityId));
+        if (requestId != null) {
+            keys.add(RedisKey.seckillRequestReceipt(activityId, message.getUserId(), requestId));
+        }
         return luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL, keys,
                 message.getUserId(), RedisKey.bucketOf(message.getUserId()), RedisKey.SECKILL_STOCK_BUCKETS,
-                orderId, PENDING_MILLIS, payload));
+                orderId, PENDING_MILLIS, payload, receiptTtl.toMillis()));
     }
 
     public boolean claim(SeckillOrderMessage message) {
+        return claimForCreation(message) != Claim.REJECTED;
+    }
+
+    public Claim claimForCreation(SeckillOrderMessage message) {
         List<String> keys = reservationKeys(message.getActivityId(), message.getOrderId());
         long[] result = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM,
                 keys, message.getOrderId(), message.getUserId(), message.getStockBucket(), PROCESSING_RETRY_MILLIS));
-        return result[0] == 1;
+        if (result[0] != 1) {
+            return Claim.REJECTED;
+        }
+        return result[1] == 1 ? Claim.FIRST : Claim.RESUMED;
     }
 
     public void complete(Long activityId, String orderId) {
@@ -71,10 +92,13 @@ public class SeckillReservationStore {
         return due == null ? Set.of() : due;
     }
 
-    public Optional<SeckillOrderMessage> recover(Long activityId, String orderId) {
+    public Optional<SeckillOrderMessage> recover(Long activityId, String orderId, Consumer<ReleasedReservation> archive) {
         long[] result = resolve(activityId, orderId, PROCESSING_RETRY_MILLIS);
-        if (result[0] == 0) {
-            log.info("超时秒杀预占已释放 activityId={} orderId={}", activityId, orderId);
+        if (result[0] == 4 || result[0] == 5) {
+            ReleaseReason reason = result[0] == 4 ? ReleaseReason.RESERVATION_EXPIRED : ReleaseReason.DISPATCH_UNCONFIRMED;
+            archive.accept(new ReleasedReservation(activityId, orderId, result[1], reason));
+            luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_RECEIPT_ARCHIVED,
+                    reservationKeys(activityId, orderId), orderId, reason.name());
         }
         if (result[0] != 3) {
             return Optional.empty();

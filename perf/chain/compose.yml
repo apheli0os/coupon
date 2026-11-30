@@ -1,0 +1,57 @@
+services:
+  mysql:
+    image: mysql:8.0
+    mem_limit: 1700m
+    ports:
+      - "127.0.0.1:33406:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${BENCH_DB_PASSWORD:?}
+      MYSQL_ROOT_HOST: "%"
+      TZ: Asia/Shanghai
+    tmpfs:
+      - /var/lib/mysql:mode=1777,size=1500m
+    command: ["--skip-log-bin", "--innodb-doublewrite=OFF", "--innodb-buffer-pool-size=128M", "--default-time-zone=+08:00"]
+  redis:
+    image: redis:7.2-alpine
+    mem_limit: 750m
+    ports:
+      - "127.0.0.1:33479:6379"
+    tmpfs:
+      - /data:mode=1777,size=128m
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "600mb", "--maxmemory-policy", "noeviction"]
+  kafka:
+    image: apache/kafka:3.7.2
+    mem_limit: 1400m
+    ports:
+      - "127.0.0.1:33492:33492"
+    tmpfs:
+      - /tmp/kraft-combined-logs:mode=1777,size=1000m
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_LISTENERS: PLAINTEXT://:33492,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:33492
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    mem_limit: 192m
+    profiles: ["monitoring"]
+    ports: ["127.0.0.1:33185:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    command: ["--config.file=/etc/prometheus/chain.yml", "--storage.tsdb.path=/prometheus"]
+  grafana:
+    image: grafana/grafana:11.2.0
+    mem_limit: 256m
+    profiles: ["monitoring"]
+    ports: ["127.0.0.1:33186:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: ${BENCH_GRAFANA_PASSWORD:?}

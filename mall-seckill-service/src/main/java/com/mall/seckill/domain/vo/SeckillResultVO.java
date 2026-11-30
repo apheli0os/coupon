@@ -1,6 +1,7 @@
 package com.mall.seckill.domain.vo;
 
 import lombok.Data;
+import com.mall.common.seckill.ReleaseReason;
 
 import java.math.BigDecimal;
 
@@ -9,6 +10,8 @@ import java.math.BigDecimal;
 public class SeckillResultVO {
 
     private String orderId;
+    private String receiptOrderId;
+    private ReleaseReason releaseReason;
     /** 0=待支付 1=已支付 2=已取消 */
     private Integer orderStatus;
     private String statusDesc;

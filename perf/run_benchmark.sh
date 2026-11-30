@@ -6,13 +6,14 @@ cd "$(dirname "$0")/.."
 
 COUPON_URL="${COUPON_URL:-http://localhost:8081}"
 SECKILL_URL="${SECKILL_URL:-http://localhost:8082}"
+export AUTH_URL="${AUTH_URL:-http://localhost:8080}"
 DATASET="perf/reports/dataset.json"
 REPORT_DIR="perf/reports"
 mkdir -p "$REPORT_DIR"
 
 echo "===== [1/5] 准备压测数据 ====="
 python3 perf/setup_data.py \
-  --coupon-base "$COUPON_URL" --seckill-base "$SECKILL_URL" \
+  --base-url "$AUTH_URL" --coupon-base "$COUPON_URL" --seckill-base "$SECKILL_URL" \
   --coupon-stock 20000 --seckill-stock 5000
 
 TID=$(python3 -c "import json;print(json.load(open('$DATASET'))['templateId'])")
@@ -29,18 +30,12 @@ python3 perf/load_test.py --scenario seckill --base-url "$SECKILL_URL" \
 
 echo "===== [4/5] 混合场景：200 并发 × 30s ====="
 python3 perf/load_test.py --scenario mixed \
-  --base-url "$SECKILL_URL" --users 200 --duration 30 --ramp 10 \
+  --base-url "$AUTH_URL" --users 200 --duration 30 --ramp 10 \
   --template-id "$TID" --activity-id "$AID"
-# mixed 场景两个服务不同 base-url，用环境变量覆盖后单独重跑券侧更准确
 
 echo "===== [5/5] 正确性校验 ====="
-LATEST=$(ls -t "$REPORT_DIR"/seckill_*.json 2>/dev/null | head -1 || true)
-if [ -n "$LATEST" ]; then
-  python3 perf/verify.py --template-id "$TID" --activity-id "$AID" \
-    --report "$LATEST" --wait-mq 15
-else
-  python3 perf/verify.py --template-id "$TID" --activity-id "$AID" --wait-mq 15
-fi
+python3 perf/verify.py --template-id "$TID" --activity-id "$AID" --wait-mq 15 \
+  --auth-base "$AUTH_URL" --coupon-base "$COUPON_URL" --seckill-base "$SECKILL_URL"
 
 echo "===== 压测完成，报告目录：$REPORT_DIR ====="
 ls -lt "$REPORT_DIR" | head -20

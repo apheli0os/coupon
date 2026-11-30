@@ -1,11 +1,14 @@
 package com.mall.common.util;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.config.ExplicitDemoProfile;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
+import org.springframework.core.env.Environment;
 import org.springframework.util.StringUtils;
 
 import javax.crypto.SecretKey;
@@ -21,12 +24,29 @@ public final class JwtUtil {
 
     public static final String HEADER = "Authorization";
     public static final String PREFIX = "Bearer ";
+    private static final String LOCAL_SIGNING_KEY = "mall-coupon-platform-default-secret-key-2026";
 
     private final SecretKey key;
     private final long expireMillis;
 
-    public JwtUtil(@Value("${mall.jwt.secret:mall-coupon-platform-default-secret-key-2026}") String secret,
-                   @Value("${mall.jwt.expire-seconds:86400}") long expireSeconds) {
+    @Autowired
+    public JwtUtil(@Value("${mall.jwt.secret:}") String secret,
+                   @Value("${mall.jwt.expire-seconds:86400}") long expireSeconds, Environment environment) {
+        this(configuredSecret(secret, environment.getActiveProfiles()), expireSeconds);
+    }
+
+    private static String configuredSecret(String secret, String[] profiles) {
+        if (StringUtils.hasText(secret) && !LOCAL_SIGNING_KEY.equals(secret.trim())
+                && !"please-replace-with-k8s-secret-in-production".equals(secret.trim())) {
+            return secret;
+        }
+        if (ExplicitDemoProfile.active(profiles)) {
+            return LOCAL_SIGNING_KEY;
+        }
+        throw new IllegalStateException("Configure a private JWT_SECRET for this deployment");
+    }
+
+    public JwtUtil(String secret, long expireSeconds) {
         this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
         this.expireMillis = expireSeconds * 1000L;
     }
@@ -36,6 +56,14 @@ public final class JwtUtil {
     }
 
     public String generateToken(Long userId, String username, String role) {
+        return issue(userId, username, role, null);
+    }
+
+    public String merchantToken(long userId, String binding) {
+        return issue(userId, "merchant-" + userId, CommonConstant.ROLE_MERCHANT, binding);
+    }
+
+    private String issue(Long userId, String username, String role, String binding) {
         Date now = new Date();
         String safeRole = StringUtils.hasText(role) ? role.toUpperCase() : CommonConstant.ROLE_USER;
         return Jwts.builder()
@@ -44,6 +72,7 @@ public final class JwtUtil {
                 .claim("userId", userId)
                 .claim("username", username)
                 .claim("role", safeRole)
+                .claim("merchantBinding", binding)
                 .issuedAt(now)
                 .expiration(new Date(now.getTime() + expireMillis))
                 .signWith(key)

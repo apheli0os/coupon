@@ -21,11 +21,14 @@ public class SentinelConfig {
     @Value("${mall.sentinel.seckill-qps:100}")
     private int seckillQps;
 
+    @Value("${mall.sentinel.seckill-max-concurrent:0}")
+    private int maxConcurrent;
+
     @PostConstruct
     public void initFlowRules() {
         FlowRule rule = new FlowRule("seckill");
-        rule.setCount(seckillQps);
-        rule.setGrade(RuleConstant.FLOW_GRADE_QPS);
+        rule.setCount(maxConcurrent > 0 ? maxConcurrent : seckillQps);
+        rule.setGrade(maxConcurrent > 0 ? RuleConstant.FLOW_GRADE_THREAD : RuleConstant.FLOW_GRADE_QPS);
         rule.setLimitApp("default");
         FlowRuleManager.loadRules(List.of(rule));
     }

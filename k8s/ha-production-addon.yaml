@@ -115,6 +115,10 @@ spec:
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
+            - secretRef:
+                name: mall-service-auth
           env:
             - name: WORKER_ID
               value: "auto"

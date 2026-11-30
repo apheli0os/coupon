@@ -8,6 +8,7 @@ import com.mall.common.constants.RedisKey;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.CouponTemplateService;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RLock;
@@ -95,12 +96,11 @@ class CouponTemplateActivationJobTest {
                     .toList();
         });
 
-        CouponTemplateActivationJob job = new CouponTemplateActivationJob(mapper, redis, cache, redisson);
+        CouponTemplateService service = mock(CouponTemplateService.class);
+        CouponTemplateActivationJob job = new CouponTemplateActivationJob(mapper, redis, cache, redisson, service);
         job.syncTemplateStatus();
 
-        verify(mapper).updateStatusIfMatch(
-                eq(99L), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ACTIVE), any());
-        verify(valueOps).set(eq(RedisKey.couponStatus(99L)), eq(RedisKey.STATUS_ACTIVE), any(Duration.class));
+        verify(service).publish(99L);
         verify(mapper).updateStatusIfMatch(
                 eq(100L), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ENDED), any());
         verify(valueOps).set(eq(RedisKey.couponStatus(100L)), eq(RedisKey.STATUS_ENDED), any(Duration.class));

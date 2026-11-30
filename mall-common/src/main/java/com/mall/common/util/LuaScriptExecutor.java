@@ -22,14 +22,18 @@ import java.util.concurrent.ConcurrentHashMap;
 public class LuaScriptExecutor {
 
     public static final String SCRIPT_COUPON_CLAIM = "lua/coupon_claim.lua";
+    public static final String SCRIPT_COUPON_CLAIM_RESOLVE = "lua/coupon_claim_resolve.lua";
+    public static final String SCRIPT_COUPON_PUBLISH = "lua/coupon_publish.lua";
     public static final String SCRIPT_COUPON_ROLLBACK = "lua/coupon_rollback.lua";
     public static final String SCRIPT_COUPON_EXPIRE_COMPENSATE = "lua/coupon_expire_compensate.lua";
     public static final String SCRIPT_COUPON_STOCK_INCR_IF_PRESENT = "lua/coupon_stock_incr_if_present.lua";
     public static final String SCRIPT_COUPON_RECONCILE_STOCK = "lua/coupon_reconcile_stock.lua";
     public static final String SCRIPT_SECKILL = "lua/seckill.lua";
+    public static final String SCRIPT_SECKILL_PUBLISH = "lua/seckill_publish.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM = "lua/seckill_reservation_claim.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_RESOLVE = "lua/seckill_reservation_resolve.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_COMPLETE = "lua/seckill_reservation_complete.lua";
+    public static final String SCRIPT_SECKILL_RECEIPT_ARCHIVED = "lua/seckill_receipt_archived.lua";
     public static final String SCRIPT_SECKILL_ROLLBACK = "lua/seckill_rollback.lua";
     public static final String SCRIPT_SECKILL_EXPIRE_COMPENSATE = "lua/seckill_expire_compensate.lua";
     public static final String SCRIPT_SECKILL_CANCEL_ROLLBACK = "lua/seckill_cancel_rollback.lua";

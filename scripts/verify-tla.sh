@@ -29,8 +29,12 @@ else
 fi
 
 cd "$models_dir"
-for model in SeckillProtocol CouponLifecycle ActivityTemplateLifecycle StockReconcileDebounce; do
-  meta_dir="$(mktemp -d)"
+scratch="$repo_root/target/tlc"
+mkdir -p "$scratch"
+for config in *.cfg; do
+  [[ -f "$config" ]] || { echo "No TLA+ model configurations in $models_dir" >&2; exit 1; }
+  model="${config%.cfg}"
+  meta_dir="$(mktemp -d "$scratch/$model.XXXXXXXX")"
   echo "Verifying TLA+ model: $model"
   set +e
   "$java_cmd" -XX:+UseParallelGC -cp "$tla_jar" tlc2.TLC -workers auto -cleanup -metadir "$meta_dir" -config "${model}.cfg" "${model}.tla"

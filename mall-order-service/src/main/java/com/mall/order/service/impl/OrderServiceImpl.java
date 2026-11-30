@@ -2,31 +2,33 @@ package com.mall.order.service.impl;
 
 import com.mall.common.R;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
-import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.pricing.CouponPricing;
 import com.mall.common.pricing.CouponPricingResult;
 import com.mall.common.pricing.CouponPricingRule;
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.seckill.ReleaseReason;
+import com.mall.common.seckill.SeckillReservationStore.Claim;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.CouponFeignClient;
+import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.mapper.ReleasedReservationMapper;
+import com.mall.order.service.LocalPayments;
+import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -46,27 +48,20 @@ public class OrderServiceImpl implements OrderService {
     private final StringRedisTemplate stringRedisTemplate;
     private final LuaScriptExecutor luaExecutor;
     private final TransactionTemplate transactionTemplate;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final OrderCommitMetrics commitMetrics;
     private final CouponFeignClient couponFeignClient;
     private final SeckillReservationStore reservations;
+    private final ReleasedReservationMapper receipts;
+    private final AdmissionFeignClient admissions;
+    private final LocalPayments payments;
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public void createSeckillOrder(SeckillOrderMessage message) {
+        long startedNanos = System.nanoTime();
+        long receivedMillis = System.currentTimeMillis();
         boolean tracked = Boolean.TRUE.equals(message.getReservationTracked());
         String tokenKey = RedisKey.seckillOrderToken(message.getActivityId(), message.getOrderId());
-        SeckillOrder existing = orderMapper.selectById(message.getOrderId());
-        if (existing != null) {
-            if (tracked || !Integer.valueOf(2).equals(existing.getStatus())) {
-                completeReservation(message, tokenKey);
-            }
-            log.info("订单已存在，幂等跳过 orderId={} status={}", message.getOrderId(), existing.getStatus());
-            return;
-        }
-
-        if (!claimReservation(message, tokenKey)) {
-            log.warn("秒杀凭证已过期、已释放或不匹配，拒绝落单 orderId={} activityId={} userId={}",
-                    message.getOrderId(), message.getActivityId(), message.getUserId());
+        if (!shouldInsert(message, tokenKey, tracked)) {
             return;
         }
 
@@ -75,6 +70,7 @@ public class OrderServiceImpl implements OrderService {
         order.setUserId(message.getUserId());
         order.setActivityId(message.getActivityId());
         order.setProductCode(message.getProductCode());
+        order.setMerchantId(message.getMerchantId());
         order.setProductName(message.getProductName());
         order.setSeckillPrice(message.getSeckillPrice());
         order.setQuantity(message.getQuantity() == null ? Integer.valueOf(1) : message.getQuantity());
@@ -86,28 +82,71 @@ public class OrderServiceImpl implements OrderService {
         order.setStockBucket(message.getStockBucket() == null ? Integer.valueOf(0) : message.getStockBucket());
         order.setStatus(0);
         order.setStockRestored(0);
+        order.setEventFlags(1);
         order.setCreateTime(message.getCreateTime() == null ? LocalDateTime.now() : message.getCreateTime());
 
         try {
             orderMapper.insert(order);
-            runAfterCommit(() -> {
-                completeReservation(message, tokenKey);
-                publishOrderCreatedEventQuietly(order);
-            });
-            log.info("秒杀订单落库成功 orderId={} userId={}", order.getOrderId(), order.getUserId());
         } catch (DuplicateKeyException e) {
-            if (tracked) {
+            if (Boolean.TRUE.equals(message.getDurableAdmission())) {
+                if (orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
+                    throw e;
+                }
+                return;
+            }
+            if (!completeExisting(message, tokenKey, tracked)) {
                 throw e;
             }
-            runAfterCommit(() -> markTokenConsumed(tokenKey, message.getOrderId()));
-            log.info("消息重复消费，幂等忽略 orderId={}", message.getOrderId());
+            return;
         }
+        runAfterCommit(() -> {
+            commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos);
+            completeReservation(message, tokenKey);
+        });
+        log.info("秒杀订单落库成功 orderId={} userId={}", order.getOrderId(), order.getUserId());
     }
 
-    private boolean claimReservation(SeckillOrderMessage message, String tokenKey) {
-        if (Boolean.TRUE.equals(message.getReservationTracked())) {
-            return reservations.claim(message);
+    private boolean shouldInsert(SeckillOrderMessage message, String tokenKey, boolean tracked) {
+        if (Boolean.TRUE.equals(message.getDurableAdmission())) {
+            return orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null;
         }
+        if (!tracked) {
+            return !completeExisting(message, tokenKey, false) && claimLegacyToken(message, tokenKey);
+        }
+        Claim claim;
+        try {
+            claim = reservations.claimForCreation(message);
+        } catch (RuntimeException failure) {
+            if (completeExisting(message, tokenKey, true)) {
+                return false;
+            }
+            throw failure;
+        }
+        if (claim == Claim.FIRST) {
+            return true;
+        }
+        if (completeExisting(message, tokenKey, true)) {
+            return false;
+        }
+        if (claim == Claim.REJECTED) {
+            log.warn("预占未获认领，跳过建单 orderId={} activityId={}", message.getOrderId(), message.getActivityId());
+        }
+        return claim == Claim.RESUMED;
+    }
+
+    private boolean completeExisting(SeckillOrderMessage message, String tokenKey, boolean tracked) {
+        SeckillOrder existing = orderMapper.findOwned(message.getOrderId(), message.getUserId());
+        if (existing == null) {
+            return false;
+        }
+        if (tracked || !Integer.valueOf(2).equals(existing.getStatus())) {
+            runAfterCommit(() -> completeReservation(message, tokenKey));
+        }
+        log.info("订单已存在，幂等跳过 orderId={} status={}", message.getOrderId(), existing.getStatus());
+        return true;
+    }
+
+    private boolean claimLegacyToken(SeckillOrderMessage message, String tokenKey) {
         long[] result = luaExecutor.parse(luaExecutor.execute(
                 LuaScriptExecutor.SCRIPT_TOKEN_CLAIM, List.of(tokenKey),
                 message.getOrderId(), RedisKey.TOKEN_TTL_SECONDS));
@@ -115,10 +154,15 @@ public class OrderServiceImpl implements OrderService {
             return true;
         }
         compensateExpiredTokenQuietly(message, tokenKey);
+        log.warn("秒杀凭证已过期、已释放或不匹配，拒绝落单 orderId={} activityId={} userId={}",
+                message.getOrderId(), message.getActivityId(), message.getUserId());
         return false;
     }
 
     private void completeReservation(SeckillOrderMessage message, String tokenKey) {
+        if (Boolean.TRUE.equals(message.getDurableAdmission())) {
+            return;
+        }
         if (!Boolean.TRUE.equals(message.getReservationTracked())) {
             markTokenConsumed(tokenKey, message.getOrderId());
             return;
@@ -131,8 +175,13 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public List<SeckillOrder> findExpiredUnpaid(LocalDateTime threshold, int limit) {
-        return orderMapper.findExpiredUnpaid(threshold, limit);
+    public List<SeckillOrder> findExpiredUnpaid(int limit) {
+        return orderMapper.findExpiredUnpaid(limit);
+    }
+
+    @Override
+    public long outstandingStockCountForCutover(long activityId) {
+        return orderMapper.outstandingStockCountForCutover(activityId);
     }
 
     @Override
@@ -152,24 +201,35 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public SeckillOrder findByOrderIdForUser(String orderId, long userId, boolean isAdmin) {
-        SeckillOrder order = orderMapper.selectById(orderId);
+        SeckillOrder order = isAdmin ? orderMapper.selectById(orderId) : orderMapper.findOwned(orderId, userId);
         if (order == null) {
             throw new BizException(ResultCode.ORDER_NOT_FOUND);
-        }
-        if (!isAdmin && !Long.valueOf(userId).equals(order.getUserId())) {
-            throw new BizException(ResultCode.FORBIDDEN, "无权查看他人订单");
         }
         return order;
     }
 
     @Override
-    public OrderQueryResult queryResult(Long activityId, Long userId) {
-        return toQueryResult(findByActivityAndUser(activityId, userId));
+    public OrderQueryResult queryResult(Long activityId, Long userId, String orderId) {
+        if (orderId == null) {
+            return toQueryResult(findByActivityAndUser(activityId, userId));
+        }
+        SeckillOrder order = orderMapper.findByReceipt(activityId, userId, orderId);
+        if (order != null) {
+            return toQueryResult(order);
+        }
+        ReleaseReason reason = receipts.find(userId, activityId, orderId);
+        if (reason == null) {
+            return null;
+        }
+        OrderQueryResult released = new OrderQueryResult();
+        released.setReceiptOrderId(orderId);
+        released.setReleaseReason(reason);
+        return released;
     }
 
     @Override
-    public OrderQueryResult queryByOrderId(String orderId) {
-        return toQueryResult(orderMapper.selectById(orderId));
+    public OrderQueryResult queryByOrderId(String orderId, Long userId) {
+        return toQueryResult(userId == null ? orderMapper.selectById(orderId) : orderMapper.findOwned(orderId, userId));
     }
 
     @Override
@@ -179,23 +239,7 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public void pay(String orderId, long userId) {
-        transactionTemplate.execute(txStatus -> {
-            SeckillOrder order = orderMapper.selectById(orderId);
-            if (order == null) {
-                throw new BizException(ResultCode.ORDER_NOT_FOUND);
-            }
-            if (!Long.valueOf(userId).equals(order.getUserId())) {
-                throw new BizException(ResultCode.FORBIDDEN, "无权支付他人订单");
-            }
-            if (orderMapper.pay(orderId) == 0) {
-                throw new BizException(ResultCode.ORDER_STATUS_INVALID);
-            }
-            return Boolean.TRUE;
-        });
-        SeckillOrder paidOrder = orderMapper.selectById(orderId);
-        if (paidOrder != null) {
-            publishOrderPaidEventQuietly(paidOrder);
-        }
+        payments.pay(orderId, userId);
     }
 
     @Override
@@ -203,13 +247,7 @@ public class OrderServiceImpl implements OrderService {
         if (!StringUtils.hasText(orderId) || userCouponId == null) {
             throw new BizException(ResultCode.PARAM_ERROR, "订单号或优惠券 ID 不能为空");
         }
-        SeckillOrder order = orderMapper.selectById(orderId);
-        if (order == null) {
-            throw new BizException(ResultCode.ORDER_NOT_FOUND);
-        }
-        if (!Long.valueOf(userId).equals(order.getUserId())) {
-            throw new BizException(ResultCode.FORBIDDEN, "无权操作他人订单");
-        }
+        SeckillOrder order = findByOrderIdForUser(orderId, userId, false);
         if (!Integer.valueOf(0).equals(order.getStatus())) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
@@ -226,6 +264,7 @@ public class OrderServiceImpl implements OrderService {
         lockRequest.setUserCouponId(userCouponId);
         lockRequest.setOrderAmount(order.getTotalAmount());
         lockRequest.setProductCode(order.getProductCode());
+        lockRequest.setMerchantId(order.getMerchantId());
 
         R<CouponLockResult> lockResp;
         try {
@@ -251,7 +290,7 @@ public class OrderServiceImpl implements OrderService {
         int updated = orderMapper.applyCoupon(
                 orderId, userId, userCouponId, lock.getDiscountAmount(), lock.getPayAmount());
         if (updated == 0) {
-            SeckillOrder latest = orderMapper.selectById(orderId);
+            SeckillOrder latest = orderMapper.findOwned(orderId, userId);
             if (latest != null && userCouponId.equals(latest.getCouponId())) {
                 return latest;
             }
@@ -261,7 +300,7 @@ public class OrderServiceImpl implements OrderService {
             }
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
-        return orderMapper.selectById(orderId);
+        return orderMapper.findOwned(orderId, userId);
     }
 
     private void verifyCrossPricingOrUnlock(
@@ -271,6 +310,7 @@ public class OrderServiceImpl implements OrderService {
             CouponLockResult lock) {
         CouponPricingResult verified;
         try {
+            CouponPricing.requireMerchant(lock.getMerchantId(), order.getMerchantId());
             CouponPricingRule rule = new CouponPricingRule(
                     lock.getType() == null ? 0 : lock.getType(),
                     lock.getDiscountValue(),
@@ -306,30 +346,11 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
-    private void publishOrderPaidEventQuietly(SeckillOrder order) {
-        try {
-            OrderPaidMessage event = new OrderPaidMessage();
-            event.setOrderId(order.getOrderId());
-            event.setUserId(order.getUserId());
-            event.setCouponId(order.getCouponId());
-            event.setPayTime(LocalDateTime.now());
-            kafkaTemplate.send(CommonConstant.MQ_TOPIC_ORDER_PAID, order.getOrderId(), event);
-        } catch (Exception e) {
-            log.warn("发送订单支付成功事件失败（待巡检任务兜底核销） orderId={}", order.getOrderId(), e);
-        }
-    }
-
     @Override
     public void cancel(String orderId, long userId, boolean isAdmin) {
         SeckillOrder cancelled = transactionTemplate.execute(status -> {
-            SeckillOrder order = orderMapper.selectById(orderId);
-            if (order == null) {
-                throw new BizException(ResultCode.ORDER_NOT_FOUND);
-            }
-            if (!isAdmin && !Long.valueOf(userId).equals(order.getUserId())) {
-                throw new BizException(ResultCode.FORBIDDEN, "无权取消他人订单");
-            }
-            if (orderMapper.cancel(orderId) == 0) {
+            SeckillOrder order = findByOrderIdForUser(orderId, userId, isAdmin);
+            if (orderMapper.cancel(orderId, order.getUserId()) == 0) {
                 throw new BizException(ResultCode.ORDER_STATUS_INVALID);
             }
             return order;
@@ -340,41 +361,28 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public boolean cancelBySystem(String orderId) {
-        SeckillOrder cancelled = transactionTemplate.execute(status -> {
-            SeckillOrder order = orderMapper.selectById(orderId);
-            if (order == null || orderMapper.cancel(orderId) == 0) {
-                return null;
-            }
-            return order;
-        });
-        if (cancelled == null) {
+    public boolean cancelExpired(SeckillOrder order) {
+        if (orderMapper.cancelExpired(order.getOrderId(), order.getUserId()) == 0) {
             return false;
         }
-        tryRestoreStockQuietly(cancelled);
+        runAfterCommit(() -> tryRestoreStockQuietly(order));
         return true;
     }
 
     @Override
     public void restoreStockForCancelledOrder(SeckillOrder order) {
         int bucket = order.getStockBucket() == null ? 0 : order.getStockBucket();
-        luaExecutor.execute(
-                LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK,
-                List.of(
-                        RedisKey.seckillStockBucket(order.getActivityId(), bucket),
-                        RedisKey.seckillUsers(order.getActivityId()),
-                        RedisKey.seckillOrderRollbackGuard(order.getActivityId(), order.getOrderId()),
-                        RedisKey.seckillOrderToken(order.getActivityId(), order.getOrderId()),
-                        RedisKey.seckillReservationOwners(order.getActivityId()),
-                        RedisKey.seckillReservationsDue(order.getActivityId()),
-                        RedisKey.seckillReservation(order.getActivityId(), order.getOrderId())),
-                String.valueOf(order.getUserId()),
-                order.getOrderId(),
-                RedisKey.ROLLBACK_GUARD_TTL_SECONDS);
-        orderMapper.markStockRestored(order.getOrderId());
-        publishCancelEventQuietly(order);
-        log.info("取消订单归还库存成功 orderId={} activityId={} bucket={}",
-                order.getOrderId(), order.getActivityId(), bucket);
+        R<Boolean> result;
+        if (bucket == SeckillOrderMessage.DURABLE_STOCK_BUCKET || bucket == SeckillOrderMessage.ORDINARY_STOCK) {
+            long scope = bucket == SeckillOrderMessage.ORDINARY_STOCK ? 0 : order.getActivityId();
+            result = admissions.release(scope, order.getUserId(), order.getOrderId());
+        } else {
+            result = admissions.releaseLegacy(order.getActivityId(), order.getUserId(), order.getOrderId(), bucket);
+        }
+        if (result == null || !result.isSuccess() || !Boolean.TRUE.equals(result.getData())) {
+            throw new IllegalStateException("Outstanding admission release " + order.getOrderId());
+        }
+        orderMapper.markStockRestored(order.getOrderId(), order.getUserId());
     }
 
     private void tryRestoreStockQuietly(SeckillOrder order) {
@@ -383,21 +391,6 @@ public class OrderServiceImpl implements OrderService {
         } catch (Exception e) {
             // DB 已落 stock_restored=0，后台定时任务会在下轮扫描幂等补齐归还，避免永久丢库存
             log.error("取消订单归还 Redis 库存失败，待后台补偿重试 orderId={}", order.getOrderId(), e);
-        }
-    }
-
-    private void publishCancelEventQuietly(SeckillOrder order) {
-        try {
-            SeckillOrderMessage event = new SeckillOrderMessage();
-            event.setOrderId(order.getOrderId());
-            event.setUserId(order.getUserId());
-            event.setActivityId(order.getActivityId());
-            event.setQuantity(order.getQuantity() == null ? Integer.valueOf(1) : order.getQuantity());
-            event.setStockBucket(order.getStockBucket());
-            event.setCreateTime(LocalDateTime.now());
-            kafkaTemplate.send(CommonConstant.MQ_TOPIC_SECKILL_CANCEL, order.getOrderId(), event);
-        } catch (Exception e) {
-            log.warn("发送取消扣减销量事件失败（不影响核心库存一致性） orderId={}", order.getOrderId(), e);
         }
     }
 
@@ -437,21 +430,6 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
-    private void publishOrderCreatedEventQuietly(SeckillOrder order) {
-        try {
-            SeckillOrderMessage event = new SeckillOrderMessage();
-            event.setOrderId(order.getOrderId());
-            event.setUserId(order.getUserId());
-            event.setActivityId(order.getActivityId());
-            event.setQuantity(order.getQuantity() == null ? Integer.valueOf(1) : order.getQuantity());
-            event.setStockBucket(order.getStockBucket());
-            event.setCreateTime(order.getCreateTime() == null ? LocalDateTime.now() : order.getCreateTime());
-            kafkaTemplate.send(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED, order.getOrderId(), event);
-        } catch (Exception e) {
-            log.warn("发送建单销量计数事件失败（不影响核心订单落库） orderId={}", order.getOrderId(), e);
-        }
-    }
-
     private void markTokenConsumed(String tokenKey, String orderId) {
         try {
             stringRedisTemplate.opsForValue().set(tokenKey, "CONSUMED:" + orderId,
@@ -471,6 +449,7 @@ public class OrderServiceImpl implements OrderService {
         result.setStatus(order.getStatus());
         result.setStatusDesc(statusDesc(order.getStatus()));
         result.setProductCode(order.getProductCode());
+        result.setMerchantId(order.getMerchantId());
         result.setProductName(order.getProductName());
         result.setTotalAmount(order.getTotalAmount());
         result.setCouponId(order.getCouponId());

@@ -1,0 +1,186 @@
+{
+  "uid": "mall-order-chain",
+  "title": "秒杀建单与过载保护",
+  "tags": [
+    "mall",
+    "seckill"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "从抢购到订单可见 · P99",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_bench_admission_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "客户端收到受理响应"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_seckill_latency_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "秒杀服务成功受理"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_order_send_to_consumer_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "发消息到进入建单"
+        },
+        {
+          "refId": "D",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_order_consumer_to_commit_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "进入建单到事务提交"
+        },
+        {
+          "refId": "E",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_order_send_to_commit_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "发消息到事务提交"
+        },
+        {
+          "refId": "F",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(mall_bench_visible_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "客户端首次查到订单"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "受理、落库与拒绝速率",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(mall_seckill_success_total[$__rate_interval]))",
+          "legendFormat": "成功受理/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(mall_order_committed_total[$__rate_interval]))",
+          "legendFormat": "事务提交/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (reason) (rate(mall_gateway_adaptive_rejected_total{route=\"seckill-buy\"}[$__rate_interval]))",
+          "legendFormat": "准入拒绝/s · {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "当前积压与并发名额",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(mall_gateway_adaptive_kafka_lag)",
+          "legendFormat": "建单消费组未提交记录"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(mall_gateway_adaptive_inflight{route=\"seckill-buy\"})",
+          "legendFormat": "正在处理"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(mall_gateway_adaptive_limit{route=\"seckill-buy\"})",
+          "legendFormat": "并发名额"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "延迟样本数",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(increase(mall_order_send_to_commit_seconds_count[$__rate_interval]))",
+          "legendFormat": "消息到提交"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(increase(mall_bench_visible_seconds_count[$__rate_interval]))",
+          "legendFormat": "客户端可见"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(increase(mall_bench_visible_missed_total[$__rate_interval]))",
+          "legendFormat": "观察窗内未查到"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "建单消费组各分区未提交记录数",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 18 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (partition) (mall_gateway_adaptive_kafka_partition_lag)",
+          "legendFormat": "分区 {{partition}}"
+        }
+      ]
+    }
+  ]
+}

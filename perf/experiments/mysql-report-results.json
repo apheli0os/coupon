@@ -1,0 +1,95 @@
+{
+  "synthetic": true,
+  "checked_at": "2026-11-29T15:14:12.720Z",
+  "cleanup_verified": true,
+  "value": [
+    {
+      "experiment_id": "858afb26-e40f-4722-a408-8e24c067bd14",
+      "as_of": "2026-11-29 23:14:11.231913",
+      "mature": true,
+      "report_after": "2024-01-25 00:00:00.000000",
+      "databases": [
+        "mall_order"
+      ],
+      "groups": {
+        "control": {
+          "assigned": 3,
+          "exposed": 1,
+          "buyers": 2,
+          "orders": 3,
+          "captured": "19.50",
+          "refunded": "10.00",
+          "net_contribution": "5.000000000000000000000000000000",
+          "paid_conversion": "0.66666666666666666666666666666666666666666666666667",
+          "net_per_assigned": "1.6666666666666666666666666666666666666666666666667"
+        },
+        "treatment": {
+          "assigned": 3,
+          "exposed": 2,
+          "buyers": 2,
+          "orders": 2,
+          "captured": "42.00",
+          "refunded": "12.00",
+          "net_contribution": "26.000000000000000000000000000000",
+          "paid_conversion": "0.66666666666666666666666666666666666666666666666667",
+          "net_per_assigned": "8.6666666666666666666666666666666666666666666666667"
+        }
+      },
+      "treatment_minus_control": {
+        "paid_conversion": {
+          "difference": "0E-50",
+          "approximate_ci95": null
+        },
+        "net_per_assigned": {
+          "difference": "7.0000000000000000000000000000000000000000000000000",
+          "approximate_ci95": null
+        }
+      }
+    },
+    {
+      "experiment_id": "858afb26-e40f-4722-a408-8e24c067bd14",
+      "as_of": "2026-11-29 23:14:11.493002",
+      "mature": true,
+      "report_after": "2024-01-25 00:00:00.000000",
+      "databases": [
+        "mall_order_0",
+        "mall_order_1"
+      ],
+      "groups": {
+        "control": {
+          "assigned": 3,
+          "exposed": 1,
+          "buyers": 2,
+          "orders": 3,
+          "captured": "19.50",
+          "refunded": "10.00",
+          "net_contribution": "5.000000000000000000000000000000",
+          "paid_conversion": "0.66666666666666666666666666666666666666666666666667",
+          "net_per_assigned": "1.6666666666666666666666666666666666666666666666667"
+        },
+        "treatment": {
+          "assigned": 3,
+          "exposed": 2,
+          "buyers": 2,
+          "orders": 2,
+          "captured": "42.00",
+          "refunded": "12.00",
+          "net_contribution": "26.000000000000000000000000000000",
+          "paid_conversion": "0.66666666666666666666666666666666666666666666666667",
+          "net_per_assigned": "8.6666666666666666666666666666666666666666666666667"
+        }
+      },
+      "treatment_minus_control": {
+        "paid_conversion": {
+          "difference": "0E-50",
+          "approximate_ci95": null
+        },
+        "net_per_assigned": {
+          "difference": "7.0000000000000000000000000000000000000000000000000",
+          "approximate_ci95": null
+        }
+      }
+    }
+  ],
+  "minimum_free_gib": 8.52
+}

@@ -3,6 +3,15 @@ package com.mall.seckill;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
 import com.mall.seckill.mapper.SeckillActivityMapper;
+import com.mall.common.context.UserContext;
+import com.mall.common.constants.RedisKey;
+import com.mall.common.exception.BizException;
+import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.SeckillService;
+import com.mall.seckill.service.SeckillActivityService;
+import com.mall.seckill.service.SkuSales;
+import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -53,6 +62,10 @@ class SeckillSoldIntegrationIT {
 
     @DynamicPropertySource
     static void registerProps(DynamicPropertyRegistry registry) {
+        String jwtKey = java.util.UUID.randomUUID().toString();
+        registry.add("mall.jwt.secret", () -> jwtKey);
+        String internalKey = java.util.UUID.randomUUID().toString();
+        registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
@@ -72,10 +85,230 @@ class SeckillSoldIntegrationIT {
     }
 
     @Autowired
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    @Autowired
     private SeckillSoldConsumer soldConsumer;
 
     @Autowired
     private SeckillActivityMapper activityMapper;
+
+    @Autowired
+    private SeckillService purchasing;
+    @Autowired
+    private SeckillActivityService activities;
+    @Autowired
+    private AdmissionInventory inventory;
+    @Autowired
+    private com.mall.seckill.service.LegacyAdmissionCutover legacyCutover;
+    @Autowired
+    private StringRedisTemplate redis;
+    @Autowired
+    private SkuSales skus;
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void expiryQueriesSeparateLedgerWorkFromUnknownDraftsAndRetireClosedNativeQuotas() {
+        long base = 9_000_000_000_000_000_000L;
+        var now = java.time.LocalDateTime.now().withNano(0);
+        for (int offset = 1; offset <= 8; offset++) {
+            int status = offset == 2 ? 1 : 0;
+            jdbc.update("""
+                    INSERT INTO seckill_activity
+                    (id,name,product_code,product_name,seckill_price,original_price,total_stock,sold_count,
+                     start_time,end_time,status,create_time,update_time)
+                    VALUES (?,'expiry','expiry-it','fixture',1,2,4,?,?,?,?,?,?)
+                    """, base + offset, offset == 7 ? 1 : 0, now.minusHours(2),
+                    offset == 8 ? now.plusHours(1) : now.minusHours(1), status, now, now);
+        }
+        jdbc.update("INSERT INTO seckill_admission_inventory(activity_id,remaining) VALUES (?,3)", base + 3);
+        for (int offset = 4; offset <= 7; offset++) {
+            jdbc.update("""
+                    INSERT INTO sku_activity_allocation(activity_id,product_code,quantity,closed,legacy_quota)
+                    VALUES (?,'expiry-it',4,?,?)
+                    """, base + offset, offset == 6, offset == 5);
+        }
+        var page = activityMapper.dueExpiries(now, base, base + 8, 2);
+        assertEquals(List.of(base + 2, base + 3), page.stream().map(SeckillActivityMapper.ExpiryCandidate::id).toList());
+        org.junit.jupiter.api.Assertions.assertTrue(page.stream().allMatch(SeckillActivityMapper.ExpiryCandidate::published));
+        assertEquals(List.of(new SeckillActivityMapper.ExpiryCandidate(base + 4, now.minusHours(1), false)),
+                activityMapper.dueExpiries(now, base + 3, base + 8, 2));
+        var legacy = activityMapper.legacyExpiryProbes(now, base, base + 8, 8);
+        assertEquals(List.of(base + 1, base + 5, base + 7),
+                legacy.stream().map(SeckillActivityMapper.ExpiryCandidate::id).toList());
+        jdbc.update("UPDATE sku_activity_allocation SET closed=TRUE WHERE activity_id=?", base + 4);
+        assertEquals(List.of(), activityMapper.dueExpiries(now, base + 3, base + 8, 8));
+        assertEquals(legacy, activityMapper.legacyExpiryProbes(now, base, base + 8, 7));
+    }
+
+    @Test
+    void twoCampaignsAndOrdinaryOrdersShareARegisteredMerchantsStock() {
+        String code = "shared-it";
+        var price = java.math.BigDecimal.TEN;
+        skus.register(code, "Shared", 77L, price, 9);
+        var campaign = new SeckillActivityCreateDTO();
+        campaign.setName("Shared");
+        campaign.setProductCode(code);
+        campaign.setProductName("Shared");
+        campaign.setSeckillPrice(price);
+        campaign.setStartTime(java.time.LocalDateTime.now().minusHours(1));
+        campaign.setEndTime(java.time.LocalDateTime.now().plusHours(1));
+        campaign.setTotalStock(3);
+        long first = activities.create(campaign);
+        long second = activities.create(campaign);
+        activities.publish(first);
+        activities.publish(second);
+        assertEquals(3, skus.get(code).available());
+        String ordinary = skus.buy(code, 3, "A", 41);
+        assertEquals(ordinary, skus.buy(code, 3, "A", 41));
+        org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> skus.buy(code, 1, "B", 42));
+        try {
+            UserContext.set(42L);
+            String sale = purchasing.seckill(first,"first");
+            purchasing.seckill(second,"second");
+            assertEquals("77", jdbc.queryForObject("""
+                    SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.merchantId')) FROM seckill_admission_receipt WHERE order_id=?
+                    """, String.class, sale));
+            jdbc.update("UPDATE seckill_activity SET end_time=? WHERE id=?", java.time.LocalDateTime.now().minusSeconds(1), first);
+            activities.end(first);
+            assertEquals(2, activityMapper.selectById(first).getStatus());
+            assertEquals(2, skus.get(code).available());
+            inventory.release(first,42,sale);
+            inventory.release(first,42,sale);
+            assertEquals(3, skus.get(code).available());
+            skus.releasePurchase(41, ordinary);
+            skus.releasePurchase(41, ordinary);
+            assertEquals(6, skus.get(code).available());
+        } finally {
+            UserContext.clear();
+        }
+    }
+
+    @Test
+    void deletedPreheatMarkerCanBeRebuiltOrExpiredFromDurableQuotaOnly() {
+        String code = "managed-preheat-it";
+        var now = java.time.LocalDateTime.now();
+        skus.register(code, "Prepared", 81L, java.math.BigDecimal.TEN, 6);
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Future");
+        candidate.setProductCode(code);
+        candidate.setProductName("Prepared");
+        candidate.setSeckillPrice(java.math.BigDecimal.ONE);
+        candidate.setStartTime(now.plusHours(1));
+        candidate.setEndTime(now.plusHours(2));
+        candidate.setTotalStock(3);
+        long opens = activities.create(candidate);
+        long expires = activities.create(candidate);
+        activities.publish(opens);
+        activities.publish(expires);
+        redis.delete(RedisKey.seckillStatus(opens));
+        redis.delete(RedisKey.seckillStockBucket(opens,0));
+        jdbc.update("UPDATE seckill_activity SET start_time=? WHERE id=?",now.minusHours(1),opens);
+        redis.opsForSet().add(RedisKey.seckillUsers(opens),"older-owner");
+        org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> activities.activatePreheated(opens));
+        assertEquals(0, activityMapper.selectById(opens).getStatus());
+        redis.opsForSet().remove(RedisKey.seckillUsers(opens),"older-owner");
+        activities.activatePreheated(opens);
+        assertEquals(1, activityMapper.selectById(opens).getStatus());
+        assertEquals("D:0:3",redis.opsForValue().get(RedisKey.seckillStatus(opens)));
+        assertEquals("1",redis.opsForValue().get(RedisKey.seckillStockBucket(opens,0)));
+        redis.delete(RedisKey.seckillStatus(expires));
+        jdbc.update("UPDATE seckill_activity SET start_time=?,end_time=? WHERE id=?",now.minusHours(2),now.minusHours(1),expires);
+        org.junit.jupiter.api.Assertions.assertTrue(activities.reclaimExpiredDraft(expires));
+        org.junit.jupiter.api.Assertions.assertFalse(activities.reclaimExpiredDraft(expires));
+        assertEquals(3,skus.get(code).available());
+        assertEquals(2,activityMapper.selectById(expires).getStatus());
+    }
+
+    @Test
+    void legacyCancelReturnsExactlyOneUnitBeforeAndAfterTheAuthorityChanges() {
+        var activity = new SeckillActivityCreateDTO();
+        activity.setName("Old orders");
+        activity.setProductCode("migrated-cancel-it");
+        activity.setProductName("Old SKU");
+        activity.setSeckillPrice(java.math.BigDecimal.ONE);
+        activity.setStartTime(java.time.LocalDateTime.now().minusHours(1));
+        activity.setEndTime(java.time.LocalDateTime.now().plusHours(1));
+        activity.setTotalStock(2);
+        long id = activities.create(activity);
+        long user = 8821;
+        String stock = RedisKey.seckillStockBucket(id, 3);
+        redis.opsForValue().set(stock, "0");
+        redis.opsForValue().set(RedisKey.seckillStatus(id), "MIGRATING");
+        redis.opsForSet().add(RedisKey.seckillUsers(id), Long.toString(user));
+        redis.opsForHash().put(RedisKey.seckillReservationOwners(id), Long.toString(user), "old-before");
+        org.junit.jupiter.api.Assertions.assertTrue(inventory.releaseLegacy(id, user, "old-before", 3));
+        org.junit.jupiter.api.Assertions.assertTrue(inventory.releaseLegacy(id, user, "old-before", 3));
+        assertEquals("1", redis.opsForValue().get(stock));
+
+        jdbc.update("UPDATE seckill_activity SET status=1 WHERE id=?", id);
+        jdbc.update("INSERT INTO seckill_admission_inventory(activity_id,remaining,frozen,cutover_pending) VALUES (?,1,TRUE,TRUE)", id);
+        jdbc.update("INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,payload,retry_at) VALUES (?,?,?,JSON_OBJECT(),NULL)",
+                "old-imported", id, user);
+        org.junit.jupiter.api.Assertions.assertTrue(inventory.releaseLegacy(id, user, "old-imported", 3));
+        assertEquals("MIGRATING", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+        inventory.recover(id);
+        assertEquals("D:2:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+        try {
+            UserContext.set(user);
+            String next = purchasing.seckill(id, "after-old-cancel");
+            org.junit.jupiter.api.Assertions.assertTrue(inventory.releaseLegacy(id, user, "old-imported", 3));
+            org.junit.jupiter.api.Assertions.assertFalse(inventory.releaseLegacy(id, user, "never-imported", 3));
+            assertEquals("D:3:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            assertEquals(next, jdbc.queryForObject("SELECT order_id FROM seckill_admission_receipt WHERE activity_id=? AND active_user=?",
+                    String.class, id, user));
+        } finally {
+            UserContext.clear();
+        }
+    }
+
+    @Test
+    void staleRedisCannotReplaceACommittedReceiptOrSellTheSameUnitTwice() {
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Durable");
+        candidate.setProductCode("durable-it");
+        candidate.setProductName("Durable");
+        candidate.setSeckillPrice(java.math.BigDecimal.TEN);
+        candidate.setStartTime(java.time.LocalDateTime.now().minusHours(1));
+        candidate.setEndTime(java.time.LocalDateTime.now().plusHours(1));
+        candidate.setTotalStock(2);
+        long id = activities.create(candidate);
+        activities.publish(id);
+        try {
+            UserContext.set(91L);
+            String accepted = purchasing.seckill(id, "same-request");
+            redis.opsForValue().set(RedisKey.seckillStatus(id), "D:0:2");
+            redis.opsForValue().set(RedisKey.seckillStockBucket(id, 1), "1");
+            assertEquals(accepted, purchasing.seckill(id, "same-request"));
+            UserContext.set(92L);
+            org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> purchasing.seckill(id, "next"));
+            assertEquals(1, jdbc.queryForObject("SELECT frozen FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            jdbc.update("UPDATE seckill_admission_inventory SET cutover_pending=TRUE WHERE activity_id=?",id);
+            redis.delete(RedisKey.seckillStatus(id));
+            redis.opsForList().rightPush(RedisKey.seckillStatus(id),"unreadable");
+            org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> inventory.recover(id));
+            assertEquals("1:1:1",jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
+            redis.delete(RedisKey.seckillStatus(id));
+            inventory.recover(id);
+            legacyCutover.migrate(id);
+            assertEquals("2:0:0",jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
+            String second = purchasing.seckill(id, "next");
+            assertEquals(0, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            assertEquals(true, inventory.release(id, 91L, accepted));
+            assertEquals(true, inventory.release(id, 91L, accepted));
+            assertEquals(false, inventory.release(id, 93L, second));
+            UserContext.set(91L);
+            assertEquals(accepted, purchasing.seckill(id, "same-request"));
+            String replacement = purchasing.seckill(id, "rebuy");
+            org.junit.jupiter.api.Assertions.assertNotEquals(accepted, replacement);
+            assertEquals(2, jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=? AND active=1", Integer.class, id));
+        } finally {
+            UserContext.clear();
+        }
+    }
 
     @Test
     void soldConsumer_shouldHandleOutOfOrderCancelAndSoldInRealRedisAndMysql() {
@@ -91,6 +324,25 @@ class SeckillSoldIntegrationIT {
 
         soldConsumer.onCancelBatch(List.of(msg(2001L, "ORD-NORM-IT")));
         assertEquals(0, activityMapper.selectById(2001L).getSoldCount());
+    }
+
+    @Test
+    void retryAfterDatabaseFailureMustApplySale() {
+        int before = activityMapper.selectById(2001L).getSoldCount();
+        var batch = List.of(msg(2001L, "fault-sale"));
+        jdbc.execute("CREATE TRIGGER inject_sold_failure BEFORE UPDATE ON seckill_activity "
+                + "FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected failure'");
+        try {
+            org.junit.jupiter.api.Assertions.assertThrows(RuntimeException.class, () -> soldConsumer.onSoldBatch(batch));
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_sold_contribution "
+                    + "WHERE order_id='fault-sale'", Integer.class));
+        } finally {
+            jdbc.execute("DROP TRIGGER inject_sold_failure");
+        }
+        soldConsumer.onSoldBatch(batch);
+        soldConsumer.onSoldBatch(batch);
+        assertEquals(before + 1, activityMapper.selectById(2001L).getSoldCount());
+        soldConsumer.onCancelBatch(batch);
     }
 
     private SeckillOrderMessage msg(long activityId, String orderId) {

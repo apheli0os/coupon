@@ -1,13 +1,11 @@
 package com.mall.seckill.job;
 
-import com.baomidou.mybatisplus.core.MybatisConfiguration;
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
-import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
-import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.mapper.SeckillActivityMapper;
-import org.apache.ibatis.builder.MapperBuilderAssistant;
+import com.mall.seckill.mapper.SeckillActivityMapper.ExpiryCandidate;
+import com.mall.seckill.service.SeckillActivityService;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -16,80 +14,93 @@ import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
-import java.util.Collection;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
+import java.util.stream.LongStream;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
+import static com.mall.seckill.job.SeckillActivityActivationJob.PAGE_SIZE;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SeckillActivityActivationJobTest {
+    private final SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
+    private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
+    @SuppressWarnings("unchecked")
+    private final ValueOperations<String, String> values = mock(ValueOperations.class);
+    private final MultiLevelCache cache = mock(MultiLevelCache.class);
+    private final RedissonClient redisson = mock(RedissonClient.class);
+    private final RLock lock = mock(RLock.class);
+    private final SeckillActivityService service = mock(SeckillActivityService.class);
+    private final SeckillActivityActivationJob job = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service);
+    private final LocalDateTime ended = LocalDateTime.now().minusHours(1);
+
+    @BeforeEach
+    void acquireSchedulerLock() throws Exception {
+        when(redisson.getLock(RedisKey.seckillActivateJobLock())).thenReturn(lock);
+        when(lock.tryLock(0, TimeUnit.SECONDS)).thenReturn(true);
+        when(lock.isHeldByCurrentThread()).thenReturn(true);
+        when(redis.opsForValue()).thenReturn(values);
+    }
 
     @Test
-    @SuppressWarnings("unchecked")
-    void syncActivityStatus_shouldEndPreheatedActivityThatMissedActiveWindowWithoutTouchingDraft() throws Exception {
-        TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new MybatisConfiguration(), ""), SeckillActivity.class);
-        SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
-        StringRedisTemplate redis = mock(StringRedisTemplate.class);
-        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
-        when(redis.opsForValue()).thenReturn(valueOps);
-        MultiLevelCache cache = mock(MultiLevelCache.class);
-        RedissonClient redisson = mock(RedissonClient.class);
-        RLock lock = mock(RLock.class);
-        when(redisson.getLock(RedisKey.seckillActivateJobLock())).thenReturn(lock);
-        when(lock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(true);
-        when(lock.isHeldByCurrentThread()).thenReturn(true);
+    void durableAdmissionsExpireWithoutRedisAndOnlyProvenLegacyDraftsChangeState() {
+        when(mapper.highestActivityId()).thenReturn(250L);
+        when(mapper.duePreheats(any())).thenReturn(List.of(250L));
+        when(mapper.dueExpiries(any(), eq(0L), eq(250L), eq(PAGE_SIZE))).thenReturn(List.of(
+                new ExpiryCandidate(200, ended, true), new ExpiryCandidate(201, ended, false)));
+        when(mapper.legacyExpiryProbes(any(), eq(0L), eq(250L), eq(PAGE_SIZE))).thenReturn(List.of(
+                new ExpiryCandidate(202, ended, false), new ExpiryCandidate(203, ended, false),
+                new ExpiryCandidate(204, ended, false)));
+        when(values.get(RedisKey.seckillStatus(202L))).thenReturn(RedisKey.STATUS_PREHEATED);
+        when(values.get(RedisKey.seckillStatus(203L))).thenReturn(RedisKey.STATUS_RECONCILE);
+        when(service.end(200L)).thenReturn(true);
+        when(service.end(202L)).thenReturn(true);
+        when(service.end(203L)).thenReturn(true);
 
-        SeckillActivity preheatedExpired = new SeckillActivity();
-        preheatedExpired.setId(200L);
-        preheatedExpired.setStatus(0);
-        preheatedExpired.setStartTime(LocalDateTime.now().minusHours(2));
-        preheatedExpired.setEndTime(LocalDateTime.now().minusMinutes(5));
-
-        SeckillActivity draftExpired = new SeckillActivity();
-        draftExpired.setId(201L);
-        draftExpired.setStatus(0);
-        draftExpired.setStartTime(LocalDateTime.now().minusHours(2));
-        draftExpired.setEndTime(LocalDateTime.now().minusMinutes(5));
-
-        when(valueOps.get(RedisKey.seckillStatus(200L))).thenReturn(RedisKey.STATUS_PREHEATED);
-        when(valueOps.get(RedisKey.seckillStatus(201L))).thenReturn(null);
-
-        List<SeckillActivity> expiredRows = List.of(preheatedExpired, draftExpired);
-        AtomicInteger queryCount = new AtomicInteger(0);
-        when(mapper.selectList(any(LambdaQueryWrapper.class))).thenAnswer(inv -> {
-            int call = queryCount.incrementAndGet();
-            if (call == 1) {
-                return List.of();
-            }
-            LambdaQueryWrapper<?> wrapper = inv.getArgument(0);
-            wrapper.getSqlSegment();
-            Set<Object> params = wrapper.getParamNameValuePairs().values().stream()
-                    .flatMap(v -> v instanceof Collection<?> c ? c.stream() : Stream.of(v))
-                    .collect(Collectors.toSet());
-            return expiredRows.stream()
-                    .filter(a -> params.contains(a.getStatus()))
-                    .toList();
-        });
-
-        SeckillActivityActivationJob job = new SeckillActivityActivationJob(mapper, redis, cache, redisson);
         job.syncActivityStatus();
 
-        assertEquals(2, preheatedExpired.getStatus(),
-                "已预发布但错过激活窗口的秒杀活动到期后必须自动结束为 status=2");
-        verify(valueOps).set(eq(RedisKey.seckillStatus(200L)), eq(RedisKey.STATUS_ENDED), any(Duration.class));
-        assertEquals(0, draftExpired.getStatus(),
-                "从未预热的草稿秒杀活动不得被定时任务误改状态");
-        verify(valueOps, never()).set(eq(RedisKey.seckillStatus(201L)), any(), any(Duration.class));
+        verify(service).activatePreheated(250L);
+        verify(values, never()).get(RedisKey.seckillStatus(200L));
+        verify(service).reclaimExpiredDraft(201L);
+        verify(values, never()).set(eq(RedisKey.seckillStatus(201L)), any(), any(Duration.class));
+        verify(service, never()).end(204L);
+        verify(service, never()).reclaimExpiredDraft(204L);
+        for (long id : List.of(200L, 202L, 203L)) {
+            verify(values).set(eq(RedisKey.seckillStatus(id)), eq(RedisKey.STATUS_ENDED), any(Duration.class));
+            verify(cache).invalidate(RedisKey.seckillActivityCache(id));
+        }
+    }
+
+    @Test
+    void fullLegacyPageAndFailingPublishedRowCannotStarveLaterWorkAsNewIdsArrive() {
+        long boundary = PAGE_SIZE + 2;
+        when(mapper.highestActivityId()).thenReturn(boundary, boundary + 1, boundary + 2);
+        when(mapper.dueExpiries(any(), eq(0L), eq(boundary), eq(PAGE_SIZE))).thenReturn(List.of(
+                new ExpiryCandidate(1, ended, true), new ExpiryCandidate(2, ended, true)));
+        doThrow(new IllegalStateException("retry")).when(service).end(1L);
+        var historical = LongStream.rangeClosed(1, PAGE_SIZE)
+                .mapToObj(id -> new ExpiryCandidate(id, ended, false)).toList();
+        when(mapper.legacyExpiryProbes(any(), eq(0L), eq(boundary), eq(PAGE_SIZE))).thenReturn(historical);
+        when(mapper.legacyExpiryProbes(any(), eq((long) PAGE_SIZE), eq(boundary), eq(PAGE_SIZE)))
+                .thenReturn(List.of(new ExpiryCandidate(boundary, ended, false)));
+        when(values.get(RedisKey.seckillStatus(boundary))).thenReturn(RedisKey.STATUS_PREHEATED);
+        when(mapper.dueExpiries(any(), eq(0L), eq(boundary + 1), eq(PAGE_SIZE)))
+                .thenReturn(List.of(new ExpiryCandidate(1, ended, true)));
+
+        job.syncActivityStatus();
+        job.syncActivityStatus();
+        job.syncActivityStatus();
+
+        verify(service, times(2)).end(1L);
+        verify(service).end(2L);
+        verify(service).end(boundary);
+        verify(service, never()).reclaimExpiredDraft(3L);
+        verify(mapper).legacyExpiryProbes(any(), eq(0L), eq(boundary + 2), eq(PAGE_SIZE));
     }
 }

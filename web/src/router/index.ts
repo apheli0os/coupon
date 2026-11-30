@@ -13,7 +13,7 @@ const routes = [
       { path: 'my-coupons', name: 'MyCoupons', component: () => import('@/views/MyCouponsView.vue'), meta: { title: '我的优惠券' } },
       { path: 'activities', name: 'Activities', component: () => import('@/views/ActivitiesView.vue'), meta: { title: '秒杀活动' } },
       { path: 'seckill', name: 'Seckill', component: () => import('@/views/SeckillView.vue'), meta: { title: '秒杀抢购' } },
-      { path: 'orders', name: 'Orders', component: () => import('@/views/OrdersView.vue'), meta: { title: '订单查询' } },
+      { path: 'orders', name: 'Orders', component: () => import('@/views/OrdersView.vue'), meta: { title: '订单' } },
       { path: 'monitoring', name: 'Monitoring', component: () => import('@/views/MonitoringView.vue'), meta: { title: '监控中心' } },
     ],
   },

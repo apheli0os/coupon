@@ -28,12 +28,14 @@ $javaCmd = if ($env:JAVA -and (Test-Path $env:JAVA)) {
     "java"
 }
 
-$models = @("SeckillProtocol", "CouponLifecycle", "ActivityTemplateLifecycle", "StockReconcileDebounce")
+$models = @(Get-ChildItem -LiteralPath $modelsDir -Filter "*.cfg" -File | Sort-Object Name | ForEach-Object { $_.BaseName })
+if ($models.Count -eq 0) { throw "No TLA+ model configurations in $modelsDir" }
+$scratch = (New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'target\tlc')).FullName
 
 Push-Location $modelsDir
 try {
     foreach ($model in $models) {
-        $metaDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tlc-meta-" + $model + "-" + [System.Guid]::NewGuid().ToString("N"))
+        $metaDir = Join-Path $scratch ($model + "-" + [System.Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Force -Path $metaDir | Out-Null
         try {
             Write-Output "Verifying TLA+ model: $model"
@@ -42,8 +44,10 @@ try {
                 throw "TLC failed on model $model with exit code $LASTEXITCODE"
             }
         } finally {
-            if (Test-Path $metaDir) {
-                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $metaDir
+            if (Test-Path -LiteralPath $metaDir) {
+                $resolved = (Resolve-Path -LiteralPath $metaDir).Path
+                if ((Split-Path -Parent $resolved) -ne $scratch) { throw "Unexpected TLC path: $resolved" }
+                Remove-Item -LiteralPath $resolved -Recurse -Force
             }
         }
     }

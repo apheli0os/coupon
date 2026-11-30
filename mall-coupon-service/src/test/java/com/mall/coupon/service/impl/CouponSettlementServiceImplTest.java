@@ -27,11 +27,14 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -68,6 +71,30 @@ class CouponSettlementServiceImplTest {
         service = new CouponSettlementServiceImpl(
                 settlementMapper, userCouponMapper, idGenerator,
                 transactionTemplate, orderFeignClient, userCouponCacheService);
+    }
+
+    @Test
+    void rejectsOtherMerchantDespiteMatchingSkuAndRefundCannotCreditDifferentIssuer() {
+        UserCoupon coupon = unusedDiscountCoupon(501L, 1001L);
+        coupon.setMerchantId(8L);
+        var input = lockRequest(1001, "one", 501, BigDecimal.TEN);
+        input.setMerchantId(9L);
+        when(userCouponMapper.selectByIdAndUser(501L, 1001L)).thenReturn(coupon);
+        assertEquals(ResultCode.COUPON_MERCHANT_MISMATCH.getCode(),
+                assertThrows(BizException.class, () -> service.lockCoupon(input)).getCode());
+        var original = settlement(7, 1001, "one", 501, CouponEnums.SETTLEMENT_SETTLED);
+        original.setIssuerMerchantId(8L);
+        original.setOrderMerchantId(9L);
+        when(settlementMapper.lockForRefund(1001, "one")).thenReturn(List.of(original));
+        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "refund"));
+        verify(settlementMapper, never()).refund(7, 1001, "refund");
+        original.setOrderMerchantId(8L);
+        when(settlementMapper.refund(7, 1001, "refund")).thenReturn(1);
+        when(userCouponMapper.returnAfterRefund(501, 1001, "one", 8L)).thenReturn(1);
+        service.refundPaidOrder(1001, "one", "refund");
+        original.setStatus(CouponEnums.SETTLEMENT_REFUNDED);
+        service.refundPaidOrder(1001, "one", "refund");
+        verify(userCouponMapper).returnAfterRefund(501, 1001, "one", 8L);
     }
 
     @Test
@@ -215,16 +242,16 @@ class CouponSettlementServiceImplTest {
         CouponSettlement unpaidNull = settlement(6L, 1001L, "ORD-U3", 16L, CouponEnums.SETTLEMENT_LOCKED);
         CouponSettlement feignDown = settlement(7L, 1001L, "ORD-ERR", 17L, CouponEnums.SETTLEMENT_LOCKED);
 
-        when(settlementMapper.findExpiredLocked(any(), anyInt()))
+        when(settlementMapper.findExpiredLocked(any(), any(), any(), anyInt()))
                 .thenReturn(List.of(paidBound, paidOrphan, cancelled, unpaidOther, unpaidSame, unpaidNull, feignDown));
 
-        when(orderFeignClient.getOrder("ORD-P1")).thenReturn(R.ok(orderResult("ORD-P1", 1, 11L)));
-        when(orderFeignClient.getOrder("ORD-P2")).thenReturn(R.ok(orderResult("ORD-P2", 1, null)));
-        when(orderFeignClient.getOrder("ORD-C1")).thenReturn(R.ok(orderResult("ORD-C1", 2, null)));
-        when(orderFeignClient.getOrder("ORD-U1")).thenReturn(R.ok(orderResult("ORD-U1", 0, 99L)));
-        when(orderFeignClient.getOrder("ORD-U2")).thenReturn(R.ok(orderResult("ORD-U2", 0, 15L)));
-        when(orderFeignClient.getOrder("ORD-U3")).thenReturn(R.ok(orderResult("ORD-U3", 0, null)));
-        when(orderFeignClient.getOrder("ORD-ERR")).thenThrow(new RuntimeException("timeout"));
+        when(orderFeignClient.getOrder("ORD-P1", 1001L)).thenReturn(R.ok(orderResult("ORD-P1", 1, 11L)));
+        when(orderFeignClient.getOrder("ORD-P2", 1001L)).thenReturn(R.ok(orderResult("ORD-P2", 1, null)));
+        when(orderFeignClient.getOrder("ORD-C1", 1001L)).thenReturn(R.ok(orderResult("ORD-C1", 2, null)));
+        when(orderFeignClient.getOrder("ORD-U1", 1001L)).thenReturn(R.ok(orderResult("ORD-U1", 0, 99L)));
+        when(orderFeignClient.getOrder("ORD-U2", 1001L)).thenReturn(R.ok(orderResult("ORD-U2", 0, 15L)));
+        when(orderFeignClient.getOrder("ORD-U3", 1001L)).thenReturn(R.ok(orderResult("ORD-U3", 0, null)));
+        when(orderFeignClient.getOrder("ORD-ERR", 1001L)).thenThrow(new RuntimeException("timeout"));
 
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-P1", 11L)).thenReturn(paidBound);
         when(settlementMapper.advanceToSettled(1L, 1001L)).thenReturn(1);
@@ -245,6 +272,31 @@ class CouponSettlementServiceImplTest {
         verify(settlementMapper, never()).advanceToCancelled(5L, 1001L);
         verify(settlementMapper, never()).advanceToCancelled(6L, 1001L);
         verify(settlementMapper, never()).advanceToCancelled(7L, 1001L);
+    }
+
+    @Test
+    void sweepContinuesPastTwentyUnavailablePagesAndRetriesThemAfterWrapping() {
+        var lockedAt = LocalDateTime.of(2025, 1, 1, 0, 0);
+        List<CouponSettlement> locks = LongStream.rangeClosed(1, 2001).mapToObj(id -> {
+            var row = settlement(id, 12L, "ord-" + id, id, CouponEnums.SETTLEMENT_LOCKED);
+            row.setLockTime(lockedAt);
+            return row;
+        }).toList();
+        when(settlementMapper.findExpiredLocked(any(), any(), any(), eq(100))).thenAnswer(invocation -> {
+            Long lastId = invocation.getArgument(2);
+            int start = lastId == null ? 0 : lastId.intValue();
+            return locks.subList(start, Math.min(start + 100, locks.size()));
+        });
+        var tail = locks.get(2000);
+        when(orderFeignClient.getOrder("ord-2001", 12L)).thenReturn(R.ok(orderResult("ord-2001", 2, null)));
+        when(settlementMapper.selectByOrderAndCoupon(12L, "ord-2001", 2001L)).thenReturn(tail);
+        when(settlementMapper.advanceToCancelled(2001L, 12L)).thenReturn(1);
+        when(userCouponMapper.unlockLockedCoupon(eq(2001L), eq(12L), eq("ord-2001"))).thenReturn(1);
+        assertEquals(0, service.sweepExpiredLocks());
+        assertEquals(1, service.sweepExpiredLocks());
+        verify(settlementMapper).findExpiredLocked(any(), eq(lockedAt), eq(2000L), eq(100));
+        assertEquals(0, service.sweepExpiredLocks());
+        verify(settlementMapper, org.mockito.Mockito.times(2)).findExpiredLocked(any(), isNull(), isNull(), eq(100));
     }
 
     @Test

@@ -1,0 +1,71 @@
+{
+  "ownedDetailPhysicalSql": "Actual SQL: ds1 ::: SELECT * FROM seckill_order_1 WHERE order_id = ? AND user_id = ? ::: [shard-proof, 13]",
+  "ownedPaymentLockPhysicalSql": "Actual SQL: ds1 ::: SELECT order_id FROM seckill_order_1 WHERE order_id = ? AND user_id = ? FOR UPDATE ::: [shard-proof, 13]",
+  "ownedCouponPhysicalSql": "Actual SQL: ds1 ::: UPDATE seckill_order_1 SET coupon_id = ?, discount_amount = ?, pay_amount = ? WHERE order_id = ? AND user_id = ? AND status = 0 AND coupon_id IS NULL AND create_time > DATE_SUB(NOW(), INTERVAL 15 MINUTE) ::: [77, 0, 17.00, shard-proof, 13]",
+  "ownedPaymentPhysicalSql": "Actual SQL: ds1 ::: UPDATE seckill_order_1 SET status = 1, pay_time = NOW(6), event_flags = event_flags + 2 WHERE order_id = ? AND user_id = ? AND status = 0 AND create_time > DATE_SUB(NOW(), INTERVAL 15 MINUTE) ::: [shard-proof, 13]",
+  "ownedCancellationPhysicalSql": "Actual SQL: ds1 ::: UPDATE seckill_order_1 SET status = 2, stock_restored = 0, event_flags = event_flags + 4 WHERE order_id = ? AND user_id = ? AND status = 0 ::: [shard-proof, 13]",
+  "pendingEventRowsAcrossShards": 513,
+  "refundedPayment": {
+    "orderId": "shard-proof",
+    "channel": {
+      "orderId": "shard-proof",
+      "capturedAmount": 17.0,
+      "capturedAt": [
+        2026,
+        11,
+        29,
+        16,
+        56,
+        51,
+        840763000
+      ],
+      "refundedAt": [
+        2026,
+        11,
+        29,
+        16,
+        56,
+        52,
+        187699000
+      ]
+    },
+    "merchant": {
+      "orderId": "shard-proof",
+      "capturedAmount": 17.0,
+      "paidAt": [
+        2026,
+        11,
+        29,
+        16,
+        56,
+        51,
+        900588000
+      ],
+      "refundedAmount": 17.0,
+      "refundedAt": [
+        2026,
+        11,
+        29,
+        16,
+        56,
+        52,
+        187699000
+      ],
+      "state": "REFUNDED",
+      "reason": "REQUESTED"
+    },
+    "result": "MATCH"
+  },
+  "exportShards": 8,
+  "snapshotRowsMatched": 513,
+  "rowsChangedAfterFirstPage": 3,
+  "cutoverToFirstWriteMs": 1978,
+  "rollbackToFirstWriteMs": 1641,
+  "rowsComparedWithEveryColumn": 517,
+  "writeDuringNewRoutingRecovered": true,
+  "expandedPhysicalTables": 16,
+  "fencedInactiveWriterAccounts": 2,
+  "minimumFreeHostGiB": 9.86,
+  "verifiedV7Upgrade": true,
+  "completedUtc": "2026-11-29T16:56:57.5877355Z"
+}

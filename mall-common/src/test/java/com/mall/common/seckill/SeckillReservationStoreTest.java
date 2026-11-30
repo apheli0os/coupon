@@ -18,6 +18,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -31,6 +32,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.when;
 
 class SeckillReservationStoreTest {
@@ -46,6 +48,9 @@ class SeckillReservationStoreTest {
     private final LuaScriptExecutor lua = mock(LuaScriptExecutor.class);
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
     private final SeckillReservationStore store = new SeckillReservationStore(lua, redis, mapper);
+    private final Consumer<SeckillReservationStore.ReleasedReservation> archived = receipt -> {
+        throw new AssertionError(receipt);
+    };
 
     @BeforeEach
     void useProductionScriptResultParsing() {
@@ -61,13 +66,13 @@ class SeckillReservationStoreTest {
                 RedisKey.seckillReservationOwners(ACTIVITY), RECORD_KEY, DUE_KEY));
         long pendingMs = Duration.ofSeconds(RedisKey.TOKEN_TTL_SECONDS).toMillis();
         when(lua.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL), eq(keys), eq(USER_ID), eq(RedisKey.bucketOf(USER_ID)),
-                eq(RedisKey.SECKILL_STOCK_BUCKETS), eq(ORDER), eq(pendingMs), anyString())).thenReturn(List.of(0L, 4L));
+                eq(RedisKey.SECKILL_STOCK_BUCKETS), eq(ORDER), eq(pendingMs), anyString(), eq(0L))).thenReturn(List.of(0L, 4L));
 
         assertArrayEquals(new long[]{0, 4}, store.reserve(message));
 
         ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
         verify(lua).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL), eq(keys), eq(USER_ID), eq(RedisKey.bucketOf(USER_ID)),
-                eq(RedisKey.SECKILL_STOCK_BUCKETS), eq(ORDER), eq(pendingMs), payload.capture());
+                eq(RedisKey.SECKILL_STOCK_BUCKETS), eq(ORDER), eq(pendingMs), payload.capture(), eq(0L));
         assertEquals(message, mapper.readValue(payload.getValue(), SeckillOrderMessage.class));
     }
 
@@ -75,9 +80,10 @@ class SeckillReservationStoreTest {
     void shouldClaimWithExactOwnerAndCompleteAfterCommit() {
         List<String> keys = List.of(RECORD_KEY, DUE_KEY);
         when(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM, keys, ORDER, USER_ID, 4, RETRY_MS))
-                .thenReturn(List.of(1L, 0L)).thenReturn(List.of(0L, 0L));
+                .thenReturn(List.of(1L, 1L)).thenReturn(List.of(1L, 0L)).thenReturn(List.of(0L, 0L));
 
-        assertTrue(store.claim(message()));
+        assertEquals(SeckillReservationStore.Claim.FIRST, store.claimForCreation(message()));
+        assertEquals(SeckillReservationStore.Claim.RESUMED, store.claimForCreation(message()));
         assertFalse(store.claim(message()));
         store.complete(ACTIVITY, ORDER);
 
@@ -97,7 +103,7 @@ class SeckillReservationStoreTest {
 
         assertEquals(Set.of(ORDER), store.dueOrderIds(ACTIVITY, 100));
         assertTrue(store.dueOrderIds(ACTIVITY, 100).isEmpty());
-        assertTrue(store.recover(ACTIVITY, ORDER).isEmpty());
+        assertTrue(store.recover(ACTIVITY, ORDER, archived).isEmpty());
         assertFalse(store.confirmClaimOrRelease(ACTIVITY, ORDER));
     }
 
@@ -113,9 +119,26 @@ class SeckillReservationStoreTest {
         when(record.get(RECORD_KEY, "message")).thenReturn(mapper.writeValueAsString(original), null, "{");
 
         assertTrue(store.confirmClaimOrRelease(ACTIVITY, ORDER));
-        assertEquals(message(), store.recover(ACTIVITY, ORDER).orElseThrow());
-        assertTrue(store.recover(ACTIVITY, ORDER).isEmpty());
-        assertThrows(IllegalStateException.class, () -> store.recover(ACTIVITY, ORDER));
+        assertEquals(message(), store.recover(ACTIVITY, ORDER, archived).orElseThrow());
+        assertTrue(store.recover(ACTIVITY, ORDER, archived).isEmpty());
+        assertThrows(IllegalStateException.class, () -> store.recover(ACTIVITY, ORDER, archived));
+    }
+
+    @Test
+    void keepsReleasePendingUntilArchiveSucceeds() {
+        long owner = 9007199254740993L;
+        whenResolutionReturns(RETRY_MS, 4, owner);
+        assertThrows(IllegalStateException.class, () -> store.recover(ACTIVITY, ORDER, receipt -> {
+            throw new IllegalStateException("archive unavailable");
+        }));
+        verify(lua, never()).execute(LuaScriptExecutor.SCRIPT_SECKILL_RECEIPT_ARCHIVED,
+                List.of(RECORD_KEY, DUE_KEY), ORDER, "RESERVATION_EXPIRED");
+
+        var saved = new ArrayList<SeckillReservationStore.ReleasedReservation>();
+        assertTrue(store.recover(ACTIVITY, ORDER, saved::add).isEmpty());
+        assertEquals(List.of(new SeckillReservationStore.ReleasedReservation(ACTIVITY, ORDER, owner,
+                ReleaseReason.RESERVATION_EXPIRED)), saved);
+        verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RECEIPT_ARCHIVED, List.of(RECORD_KEY, DUE_KEY), ORDER, "RESERVATION_EXPIRED");
     }
 
     private void whenResolutionReturns(long retryMs, long code, long bucket) {

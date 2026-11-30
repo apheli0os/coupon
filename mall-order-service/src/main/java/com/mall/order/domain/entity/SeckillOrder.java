@@ -18,6 +18,7 @@ public class SeckillOrder {
     private Long userId;
     private Long activityId;
     private String productCode;
+    private Long merchantId;
     private String productName;
     private BigDecimal seckillPrice;
     private Integer quantity;
@@ -31,6 +32,8 @@ public class SeckillOrder {
     private Integer status;
     /** 取消后 Redis 库存是否已归还：0=未归还 1=已归还 */
     private Integer stockRestored;
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    private Integer eventFlags;
     private LocalDateTime createTime;
     private LocalDateTime payTime;
 }

@@ -1,10 +1,10 @@
 package com.mall.coupon.config;
 
+import com.mall.common.config.InternalServiceKey;
 import com.mall.common.constants.CommonConstant;
 import feign.RequestInterceptor;
 import feign.RequestTemplate;
 import org.slf4j.MDC;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
@@ -13,9 +13,8 @@ public class InternalFeignRequestInterceptor implements RequestInterceptor {
 
     private final String internalKey;
 
-    public InternalFeignRequestInterceptor(
-            @Value("${mall.internal.key:" + CommonConstant.DEFAULT_INTERNAL_KEY + "}") String internalKey) {
-        this.internalKey = internalKey == null ? CommonConstant.DEFAULT_INTERNAL_KEY : internalKey;
+    public InternalFeignRequestInterceptor(InternalServiceKey internalKey) {
+        this.internalKey = internalKey.value();
     }
 
     @Override

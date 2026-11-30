@@ -6,6 +6,7 @@ import com.mall.common.constants.RedisKey;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.CouponTemplateService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -28,6 +29,7 @@ public class CouponTemplateActivationJob {
     private final StringRedisTemplate stringRedisTemplate;
     private final MultiLevelCache multiLevelCache;
     private final RedissonClient redissonClient;
+    private final CouponTemplateService templateService;
 
     @Scheduled(fixedDelayString = "${mall.coupon.activate-scan-ms:10000}", initialDelay = 10000)
     public void syncTemplateStatus() {
@@ -52,31 +54,33 @@ public class CouponTemplateActivationJob {
 
     private void activatePreheated(LocalDateTime now) {
         List<CouponTemplate> candidates = templateMapper.selectList(new LambdaQueryWrapper<CouponTemplate>()
-                .eq(CouponTemplate::getStatus, CouponEnums.TEMPLATE_DRAFT)
+                .in(CouponTemplate::getStatus, List.of(CouponEnums.TEMPLATE_DRAFT, CouponEnums.TEMPLATE_ACTIVE))
                 .le(CouponTemplate::getStartTime, now)
                 .gt(CouponTemplate::getEndTime, now));
-        transitionCandidates(candidates, now, false);
+        for (CouponTemplate template : candidates) {
+            if (RedisKey.STATUS_PREHEATED.equals(stringRedisTemplate.opsForValue()
+                    .get(RedisKey.couponStatus(template.getId())))) {
+                try {
+                    templateService.publish(template.getId());
+                } catch (RuntimeException e) {
+                    log.warn("优惠券模板激活未完成 templateId={}", template.getId(), e);
+                }
+            }
+        }
     }
 
     private void endExpired(LocalDateTime now) {
         List<CouponTemplate> expired = templateMapper.selectList(new LambdaQueryWrapper<CouponTemplate>()
                 .in(CouponTemplate::getStatus, List.of(CouponEnums.TEMPLATE_DRAFT, CouponEnums.TEMPLATE_ACTIVE))
                 .le(CouponTemplate::getEndTime, now));
-        transitionCandidates(expired, now, true);
-    }
-
-    private void transitionCandidates(List<CouponTemplate> candidates, LocalDateTime now, boolean expire) {
-        if (candidates == null || candidates.isEmpty()) {
-            return;
-        }
-        for (CouponTemplate candidate : candidates) {
-            if (!transitionSingleTemplate(candidate.getId(), now, expire)) {
+        for (CouponTemplate candidate : expired) {
+            if (!endTemplate(candidate.getId(), now)) {
                 return;
             }
         }
     }
 
-    private boolean transitionSingleTemplate(Long templateId, LocalDateTime now, boolean expire) {
+    private boolean endTemplate(Long templateId, LocalDateTime now) {
         RLock templateLock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
         boolean locked = false;
         try {
@@ -89,23 +93,22 @@ public class CouponTemplateActivationJob {
                 return true;
             }
             int currentStatus = latest.getStatus();
-            if (expire ? currentStatus == CouponEnums.TEMPLATE_ENDED
-                    : currentStatus != CouponEnums.TEMPLATE_DRAFT) {
+            if (currentStatus == CouponEnums.TEMPLATE_ENDED || latest.getEndTime().isAfter(now)) {
                 return true;
             }
             String statusKey = RedisKey.couponStatus(latest.getId());
-            if (currentStatus == CouponEnums.TEMPLATE_DRAFT
-                    && !RedisKey.STATUS_PREHEATED.equals(stringRedisTemplate.opsForValue().get(statusKey))) {
-                return true;
+            if (currentStatus == CouponEnums.TEMPLATE_DRAFT) {
+                String status = stringRedisTemplate.opsForValue().get(statusKey);
+                if (!RedisKey.STATUS_PREHEATED.equals(status) && !RedisKey.STATUS_RECONCILE.equals(status)) {
+                    return true;
+                }
             }
-            int targetStatus = expire ? CouponEnums.TEMPLATE_ENDED : CouponEnums.TEMPLATE_ACTIVE;
-            String redisStatus = expire ? RedisKey.STATUS_ENDED : RedisKey.STATUS_ACTIVE;
+            int targetStatus = CouponEnums.TEMPLATE_ENDED;
             if (templateMapper.updateStatusIfMatch(latest.getId(), currentStatus, targetStatus, now) > 0) {
                 Duration ttl = RedisKey.activityKeyTtl(now, latest.getEndTime());
-                stringRedisTemplate.opsForValue().set(statusKey, redisStatus, ttl);
+                stringRedisTemplate.opsForValue().set(statusKey, RedisKey.STATUS_ENDED, ttl);
                 multiLevelCache.invalidate(RedisKey.couponTemplateCache(latest.getId()));
-                log.info(expire ? "优惠券模板到期自动结束 templateId={}" : "预发布优惠券模板到点自动激活 templateId={}",
-                        latest.getId());
+                log.info("优惠券模板到期自动结束 templateId={}", latest.getId());
             }
             return true;
         } catch (InterruptedException e) {

@@ -24,4 +24,5 @@ public final class CouponEnums {
     public static final int SETTLEMENT_LOCKED = 0;
     public static final int SETTLEMENT_SETTLED = 1;
     public static final int SETTLEMENT_CANCELLED = 2;
+    public static final int SETTLEMENT_REFUNDED = 3;
 }

@@ -1,7 +1,9 @@
 <template>
   <div class="page">
     <div class="page-header">
-      <div><h1 class="page-title">我的优惠券</h1><div class="page-subtitle">领券异步落库，秒级最终一致；可按状态筛选</div></div>
+      <CouponExperimentOffer>
+        <h1 class="page-title">我的优惠券</h1><div class="page-subtitle">领券异步落库，秒级最终一致；可按状态筛选</div>
+      </CouponExperimentOffer>
       <div class="toolbar" style="margin:0">
         <el-select v-model="status" placeholder="全部状态" clearable style="width:140px" @change="load">
           <el-option v-for="(label, k) in USER_COUPON_STATUS" :key="k" :label="label" :value="Number(k)" />
@@ -13,6 +15,9 @@
       <el-table :data="coupons" v-loading="loading" empty-text="暂无优惠券，去「券模板管理」领一张">
         <el-table-column prop="id" label="券 ID" width="160" show-overflow-tooltip />
         <el-table-column prop="couponName" label="优惠券名称" min-width="150" show-overflow-tooltip />
+        <el-table-column label="发行方" min-width="110">
+          <template #default="{ row }">{{ row.merchantId ? '商家 ' + row.merchantId : '平台' }}</template>
+        </el-table-column>
         <el-table-column label="优惠规则" min-width="190">
           <template #default="{ row }">{{ formatRule(row) }}</template>
         </el-table-column>
@@ -64,6 +69,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
+import CouponExperimentOffer from './CouponExperimentOffer.vue'
 import { listMyCoupons, applyOrderCoupon } from '@/api'
 import { USER_COUPON_STATUS, COUPON_TARGET } from '@/types'
 import type { UserCoupon } from '@/types'

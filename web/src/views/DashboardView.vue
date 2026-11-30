@@ -11,7 +11,7 @@
     <div class="stat-grid">
       <div class="stat-card primary"><div class="label">券模板</div><div class="value">{{ templates.length }}</div><div class="hint">已发布 {{ publishedTemplates }} 个</div></div>
       <div class="stat-card success"><div class="label">我的优惠券</div><div class="value">{{ myCoupons.length }}</div><div class="hint">可用 {{ usableCoupons }} 张</div></div>
-      <div class="stat-card warning"><div class="label">秒杀活动</div><div class="value">{{ activities.length }}</div><div class="hint">进行中 {{ runningActivities }} 个</div></div>
+      <div class="stat-card warning"><div class="label">秒杀活动</div><div class="value">{{ activityCounts.total }}</div><div class="hint">进行中 {{ activityCounts.running }} 个</div></div>
       <div class="stat-card"><div class="label">累计放券</div><div class="value">{{ totalReceived.toLocaleString() }}</div><div class="hint">全平台模板 received 合计</div></div>
     </div>
 
@@ -53,26 +53,25 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted } from 'vue'
-import { listTemplates, listMyCoupons, listActivities } from '@/api'
+import { listTemplates, listMyCoupons, getActivityCounts } from '@/api'
 import { COUPON_STATUS } from '@/types'
-import type { CouponTemplate, UserCoupon, SeckillActivity } from '@/types'
+import type { CouponTemplate, UserCoupon } from '@/types'
 
 const loading = ref(false)
 const templates = ref<CouponTemplate[]>([])
 const myCoupons = ref<UserCoupon[]>([])
-const activities = ref<SeckillActivity[]>([])
+const activityCounts = ref({ total: '0', running: '0' })
 
 const publishedTemplates = computed(() => templates.value.filter(t => t.status === 1).length)
 const usableCoupons = computed(() => myCoupons.value.filter(c => c.status === 0).length)
-const runningActivities = computed(() => activities.value.filter(a => a.status === 1).length)
 const totalReceived = computed(() => templates.value.reduce((s, t) => s + (t.received || 0), 0))
 
 async function load() {
   loading.value = true
-  const [t, c, a] = await Promise.allSettled([listTemplates(), listMyCoupons(), listActivities()])
+  const [t, c, a] = await Promise.allSettled([listTemplates(), listMyCoupons(), getActivityCounts()])
   if (t.status === 'fulfilled') templates.value = t.value || []
   if (c.status === 'fulfilled') myCoupons.value = c.value || []
-  if (a.status === 'fulfilled') activities.value = a.value || []
+  if (a.status === 'fulfilled') activityCounts.value = a.value
   loading.value = false
 }
 onMounted(load)

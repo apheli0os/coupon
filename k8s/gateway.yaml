@@ -21,6 +21,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
           resources:
             requests:
               cpu: 300m

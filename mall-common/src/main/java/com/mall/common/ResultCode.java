@@ -33,6 +33,7 @@ public enum ResultCode {
     COUPON_LOCKED(1010, "优惠券已锁定在待支付订单中"),
     COUPON_PRODUCT_NOT_MATCHED(1011, "优惠券不适用于当前商品"),
     COUPON_SETTLEMENT_CONFLICT(1012, "优惠券结算单状态冲突"),
+    COUPON_MERCHANT_MISMATCH(1013, "该券限发券商家的订单使用"),
 
     /* 秒杀 2xxx */
     SECKILL_ACTIVITY_NOT_FOUND(2001, "秒杀活动不存在"),

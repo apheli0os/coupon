@@ -1,10 +1,11 @@
 package com.mall.order.config;
 
 import org.apache.shardingsphere.driver.api.yaml.YamlShardingSphereDataSourceFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
-import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
@@ -15,8 +16,8 @@ import java.io.InputStream;
 public class ShardingDataSourceConfig {
 
     @Bean
-    public DataSource dataSource() throws Exception {
-        try (InputStream in = new ClassPathResource("sharding.yaml").getInputStream()) {
+    public DataSource dataSource(@Value("${mall.order.sharding-config:classpath:sharding.yaml}") Resource config) throws Exception {
+        try (InputStream in = config.getInputStream()) {
             return YamlShardingSphereDataSourceFactory.createDataSource(in.readAllBytes());
         }
     }

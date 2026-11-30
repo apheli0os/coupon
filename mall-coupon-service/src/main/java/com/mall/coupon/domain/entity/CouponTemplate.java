@@ -15,6 +15,7 @@ public class CouponTemplate {
 
     @TableId(type = IdType.ASSIGN_ID)
     private Long id;
+    private Long merchantId;
     private String name;
     /** 1=满减 2=折扣 */
     private Integer type;

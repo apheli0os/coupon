@@ -1,40 +1,55 @@
 package com.mall.seckill.service.impl;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.mall.common.ResultCode;
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.IdGenerator;
+import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillActivityPage;
+import com.mall.seckill.domain.vo.SeckillActivityCounts;
 import com.mall.seckill.mapper.SeckillActivityMapper;
+import com.mall.seckill.mapper.AdmissionMapper;
+import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.SkuSales;
 import com.mall.seckill.service.SeckillActivityService;
 import lombok.RequiredArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
-@Slf4j
 @Service
 @RequiredArgsConstructor
 public class SeckillActivityServiceImpl implements SeckillActivityService {
 
+    private static final int PAGE_SIZE = 50;
+    private final Cache<Boolean, SeckillActivityPage> activeFirstPage = Caffeine.newBuilder()
+            .maximumSize(1).expireAfterWrite(Duration.ofSeconds(2)).build();
+    private final Cache<Boolean, SeckillActivityCounts> countCache = Caffeine.newBuilder()
+            .maximumSize(1).expireAfterWrite(Duration.ofSeconds(2)).build();
+
     private final SeckillActivityMapper activityMapper;
-    private final StringRedisTemplate stringRedisTemplate;
+    private final LuaScriptExecutor lua;
     private final RedissonClient redissonClient;
     private final IdGenerator idGenerator;
     private final MultiLevelCache multiLevelCache;
     private final TransactionTemplate transactionTemplate;
+    private final AdmissionMapper admissions;
+    private final AdmissionInventory inventory;
+    private final SkuSales skus;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -57,82 +72,49 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         activity.setCreateTime(LocalDateTime.now());
         activity.setUpdateTime(activity.getCreateTime());
         activityMapper.insert(activity);
+        skus.allocate(activity);
         return activity.getId();
     }
 
-    /**
-     * 分布式锁包裹事务（锁在外、TransactionTemplate 在内），确保 DB 提交后再释放锁；
-     * 对已处于进行中且 Redis 库存桶已预热的活动仅做幂等刷新，绝不重置分桶库存或清空已购用户 Set。
-     */
     @Override
     public void publish(Long activityId) {
         RLock lock = redissonClient.getLock(RedisKey.seckillActivityLock(activityId));
         boolean locked = false;
         try {
-            locked = lock.tryLock(3, 10, TimeUnit.SECONDS);
+            locked = lock.tryLock(3, TimeUnit.SECONDS);
             if (!locked) {
                 throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
             }
-            LocalDateTime now = LocalDateTime.now();
-            PublishContext ctx = transactionTemplate.execute(txStatus -> {
-                SeckillActivity activity = activityMapper.selectById(activityId);
+            transactionTemplate.executeWithoutResult(tx -> {
+                SeckillActivity activity = activityMapper.findForPublish(activityId);
                 if (activity == null) {
                     throw new BizException(ResultCode.SECKILL_ACTIVITY_NOT_FOUND);
                 }
-                if (now.isAfter(activity.getEndTime())) {
+                LocalDateTime now = LocalDateTime.now();
+                int previous = activity.getStatus();
+                if (!now.isBefore(activity.getEndTime()) || previous == 2) {
                     throw new BizException(ResultCode.PARAM_ERROR, "活动已结束，无法发布");
                 }
-                int prevStatus = activity.getStatus() == null ? 0 : activity.getStatus();
-                int targetStatus = now.isBefore(activity.getStartTime()) ? 0 : 1;
-                activity.setStatus(targetStatus);
-                activity.setUpdateTime(now);
-                activityMapper.updateById(activity);
-                return new PublishContext(activity, prevStatus, targetStatus);
-            });
-            if (ctx == null) {
-                return;
-            }
-            SeckillActivity activity = ctx.activity();
-            Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
-            String firstBucketKey = RedisKey.seckillStockBucket(activityId, 0);
-            String statusKey = RedisKey.seckillStatus(activityId);
-            String usersKey = RedisKey.seckillUsers(activityId);
-            String redisStatus = ctx.targetStatus() == 1 ? RedisKey.STATUS_ACTIVE : RedisKey.STATUS_PREHEATED;
-
-            boolean alreadyPreheated = Boolean.TRUE.equals(stringRedisTemplate.hasKey(firstBucketKey));
-            if (ctx.prevStatus() == 1 && alreadyPreheated) {
-                // 进行中活动重复发布：严禁覆盖分桶库存与清空 seckillUsers Set
-                stringRedisTemplate.opsForValue().set(statusKey, redisStatus, ttl);
-                for (int i = 0; i < RedisKey.SECKILL_STOCK_BUCKETS; i++) {
-                    stringRedisTemplate.expire(RedisKey.seckillStockBucket(activityId, i), ttl);
+                AdmissionMapper.Inventory current = admissions.lock(activityId);
+                if (current == null) {
+                    if (previous != 0 || !Integer.valueOf(0).equals(activity.getSoldCount())) {
+                        throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "旧活动须先排空在途订单并迁移库存");
+                    }
+                    skus.requireNativeAllocation(activity);
+                    long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
+                    publishInventory(publishKeys(activityId), "admissionPrepare", true, activity.getTotalStock(), ttl);
+                    admissions.initialize(activityId, activity.getTotalStock());
+                    current = new AdmissionMapper.Inventory(activityId, activity.getTotalStock(), 0, false);
                 }
-                stringRedisTemplate.expire(RedisKey.seckillStock(activityId), ttl);
-                stringRedisTemplate.expire(usersKey, ttl);
-                multiLevelCache.invalidate(RedisKey.seckillActivityCache(activityId));
-                log.info("秒杀活动已处于活跃态，幂等刷新状态与TTL activityId={} status={}", activityId, ctx.targetStatus());
-                return;
-            }
-
-            long remain = Math.max(0, activity.getTotalStock() - (activity.getSoldCount() == null ? 0 : activity.getSoldCount()));
-            // 库存均分到 N 个桶，余数分给前几个桶，总和严格等于 remain
-            int buckets = RedisKey.SECKILL_STOCK_BUCKETS;
-            long base = remain / buckets;
-            int extra = (int) (remain % buckets);
-            for (int i = 0; i < buckets; i++) {
-                long bucketStock = base + (i < extra ? 1 : 0);
-                stringRedisTemplate.opsForValue().set(
-                        RedisKey.seckillStockBucket(activityId, i), String.valueOf(bucketStock), ttl);
-            }
-            // 兼容旧的总库存 key，供监控/查询使用
-            stringRedisTemplate.opsForValue().set(RedisKey.seckillStock(activityId), String.valueOf(remain), ttl);
-            stringRedisTemplate.opsForValue().set(statusKey, redisStatus, ttl);
-            if (ctx.prevStatus() == 0 && (activity.getSoldCount() == null || activity.getSoldCount() == 0)) {
-                stringRedisTemplate.delete(usersKey);
-            } else {
-                stringRedisTemplate.expire(usersKey, ttl);
-            }
+                if (!now.isBefore(activity.getStartTime())) {
+                    if (previous == 0 && activityMapper.changeStatus(activityId, 0, 1) != 1) {
+                        throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动状态已变更，请重试");
+                    }
+                    inventory.open(activity, current);
+                }
+            });
+            activeFirstPage.invalidate(true);
             multiLevelCache.invalidate(RedisKey.seckillActivityCache(activityId));
-            log.info("秒杀活动发布成功 activityId={} remain={} status={}", activityId, remain, ctx.targetStatus());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
@@ -151,11 +133,108 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     }
 
     @Override
+    public boolean end(long id) {
+        return finishExpired(id, false);
+    }
+
+    @Override
+    public boolean reclaimExpiredDraft(long id) {
+        return finishExpired(id, true);
+    }
+
+    private boolean finishExpired(long id, boolean preserveDraft) {
+        return Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
+            var activity = activityMapper.findForPublish(id);
+            if (activity == null || activity.getStatus() == 2 || LocalDateTime.now().isBefore(activity.getEndTime())) {
+                return false;
+            }
+            var current = admissions.lock(id);
+            if (current != null) {
+                skus.close(id, current.remaining());
+            } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
+                skus.closeUnpublished(id);
+            }
+            if (current == null && preserveDraft) {
+                return false;
+            }
+            return activityMapper.changeStatus(id, activity.getStatus(), 2) == 1;
+        }));
+    }
+
+    @Override
+    public void activatePreheated(long id) {
+        boolean activated = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
+            var activity = activityMapper.findForPublish(id);
+            LocalDateTime now = LocalDateTime.now();
+            if (activity == null || activity.getStatus() != 0 || now.isBefore(activity.getStartTime()) || !now.isBefore(activity.getEndTime())) {
+                return false;
+            }
+            var current = admissions.lock(id);
+            if (current == null || current.frozen() || current.revision() != 0 || current.remaining() != activity.getTotalStock()
+                    || activity.getSoldCount() != 0 || admissions.activeCount(id) != 0) {
+                return false;
+            }
+            if (activityMapper.changeStatus(id, 0, 1) != 1) {
+                return false;
+            }
+            inventory.activatePreheated(activity, current);
+            return true;
+        }));
+        if (activated) {
+            activeFirstPage.invalidate(true);
+            multiLevelCache.invalidate(RedisKey.seckillActivityCache(id));
+        }
+    }
+
+    @Override
     public List<SeckillActivity> listAll() {
         return activityMapper.selectList(new LambdaQueryWrapper<SeckillActivity>()
                 .orderByDesc(SeckillActivity::getCreateTime));
     }
 
-    private record PublishContext(SeckillActivity activity, int prevStatus, int targetStatus) {
+    @Override
+    public SeckillActivityPage page(boolean activeOnly, Long beforeId) {
+        if (beforeId != null && beforeId <= 0) {
+            throw new BizException(ResultCode.PARAM_ERROR, "活动游标必须是正整数");
+        }
+        if (activeOnly && beforeId == null) {
+            return activeFirstPage.get(true, key -> queryPage(true, null));
+        }
+        return queryPage(activeOnly, beforeId);
     }
+
+    private SeckillActivityPage queryPage(boolean activeOnly, Long beforeId) {
+        List<SeckillActivity> rows = activityMapper.findPage(activeOnly, beforeId, PAGE_SIZE + 1);
+        if (rows.size() <= PAGE_SIZE) {
+            return new SeckillActivityPage(List.copyOf(rows), null);
+        }
+        return new SeckillActivityPage(List.copyOf(rows.subList(0, PAGE_SIZE)), rows.get(PAGE_SIZE - 1).getId());
+    }
+
+    @Override
+    public SeckillActivityCounts counts() {
+        return countCache.get(true, key -> activityMapper.counts());
+    }
+
+    private List<String> publishKeys(long activityId) {
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; i < RedisKey.SECKILL_STOCK_BUCKETS; i++) {
+            keys.add(RedisKey.seckillStockBucket(activityId, i));
+        }
+        keys.add(RedisKey.seckillStatus(activityId));
+        keys.add(RedisKey.seckillStock(activityId));
+        keys.add(RedisKey.seckillUsers(activityId));
+        keys.add(RedisKey.seckillReservationOwners(activityId));
+        keys.add(RedisKey.seckillReservationsDue(activityId));
+        return keys;
+    }
+
+    private void publishInventory(List<String> keys, String phase, boolean fresh, int stock, long ttl) {
+        long[] result = lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_PUBLISH,
+                keys, phase, fresh ? 1 : 0, stock, ttl));
+        if (result[0] != 1) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动库存状态异常，需核对库存和在途订单后恢复");
+        }
+    }
+
 }

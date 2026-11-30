@@ -7,6 +7,10 @@ public interface SeckillService {
     /** 抢购：Redis Lua 预占资格 + MQ 异步下单，返回订单号 */
     String seckill(Long activityId);
 
+    String seckill(Long activityId, String requestId);
+
+    String findReceipt(Long activityId, String requestId);
+
     /** 轮询抢购结果 */
-    SeckillResultVO result(Long activityId);
+    SeckillResultVO result(Long activityId, String orderId);
 }

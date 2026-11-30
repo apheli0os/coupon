@@ -15,6 +15,17 @@ import java.util.Map;
 @Mapper
 public interface UserCouponMapper extends BaseMapper<UserCoupon> {
 
+    @Update("UPDATE user_coupon SET status = CASE WHEN expire_time > NOW() THEN 0 ELSE 2 END, " +
+            "order_id = NULL, use_time = NULL, update_time = NOW() WHERE id = #{id} AND user_id = #{userId} " +
+            "AND order_id = #{orderId} AND merchant_id <=> #{issuer} AND status IN (1,3)")
+    int returnAfterRefund(@Param("id") long id, @Param("userId") long userId, @Param("orderId") String orderId,
+                          @Param("issuer") Long issuer);
+
+    @Update("UPDATE user_coupon SET status = CASE WHEN expire_time > NOW() THEN 0 ELSE 2 END, " +
+            "order_id = NULL, use_time = NULL, update_time = NOW() WHERE user_id = #{userId} " +
+            "AND order_id = #{orderId} AND merchant_id IS NULL AND status = 1")
+    int returnLegacyPlatformCoupon(@Param("userId") long userId, @Param("orderId") String orderId);
+
     /** 核销：仅当未使用且未过期时才能占用，天然幂等 */
     @Update("UPDATE user_coupon SET status = 1, order_id = #{orderId}, use_time = NOW(), update_time = NOW() " +
             "WHERE id = #{id} AND user_id = #{userId} AND status = 0 AND expire_time > NOW()")
@@ -74,16 +85,30 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
             "WHERE template_id = #{templateId} GROUP BY user_id")
     List<Map<String, Object>> countGroupedByUser(@Param("templateId") Long templateId);
 
+    @Select({"<script>",
+            "SELECT user_id AS userId, COUNT(1) AS cnt FROM user_coupon WHERE template_id = #{templateId}",
+            "<if test='after != null'>AND user_id &gt; #{after}</if>",
+            "GROUP BY user_id ORDER BY user_id LIMIT #{limit}",
+            "</script>"})
+    List<Map<String, Object>> pageClaimCounts(@Param("templateId") long templateId,
+                                             @Param("after") Long after, @Param("limit") int limit);
+
+    @Select({"<script>",
+            "SELECT DISTINCT user_id FROM user_coupon WHERE template_id = #{templateId} AND user_id IN",
+            "<foreach collection='users' item='user' open='(' separator=',' close=')'>#{user}</foreach>",
+            "</script>"})
+    List<Long> existingClaimUsers(@Param("templateId") long templateId, @Param("users") List<Long> users);
+
     /**
      * 批量幂等落库：主键为雪花 ID，重复消费时 INSERT IGNORE 直接跳过。
      * 返回实际新增行数，供调用方精确累加模板 received，避免重复消费导致计数虚高。
      */
     @Insert({"<script>",
-            "INSERT IGNORE INTO user_coupon (id, user_id, template_id, coupon_name, type, " +
+            "INSERT IGNORE INTO user_coupon (id, user_id, template_id, merchant_id, coupon_name, type, " +
                     "discount_value, max_discount_amount, threshold, target, product_code, " +
                     "status, expire_time, create_time, update_time) VALUES ",
             "<foreach collection='list' item='e' separator=','>",
-            "(#{e.id}, #{e.userId}, #{e.templateId}, #{e.couponName}, #{e.type}, " +
+            "(#{e.id}, #{e.userId}, #{e.templateId}, #{e.merchantId}, #{e.couponName}, #{e.type}, " +
                     "#{e.discountValue}, #{e.maxDiscountAmount}, #{e.threshold}, " +
                     "COALESCE(#{e.target}, 0), #{e.productCode}, " +
                     "#{e.status}, #{e.expireTime}, #{e.createTime}, #{e.updateTime})",
