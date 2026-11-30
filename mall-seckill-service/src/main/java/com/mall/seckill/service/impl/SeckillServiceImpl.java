@@ -153,6 +153,7 @@ public class SeckillServiceImpl implements SeckillService {
         }
         vo.setOrderId(order.getOrderId());
         vo.setOrderStatus(order.getStatus());
+        vo.setStockRestored(order.getStockRestored());
         vo.setStatusDesc(order.getStatusDesc());
         vo.setTotalAmount(order.getTotalAmount());
         vo.setMessage(Integer.valueOf(2).equals(order.getStatus()) ? "订单已取消" : "订单已生成");

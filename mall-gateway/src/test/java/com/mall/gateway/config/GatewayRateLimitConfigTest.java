@@ -1,0 +1,141 @@
+package com.mall.gateway.config;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.RequestRateLimiterGatewayFilterFactory;
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
+import org.springframework.cloud.gateway.route.Route;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.HttpStatus;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.web.server.ResponseStatusException;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
+
+import java.net.InetSocketAddress;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class GatewayRateLimitConfigTest {
+    private final KeyResolver resolver = new GatewayRateLimitConfig().userKeyResolver();
+
+    @Test
+    void eachConfiguredRateLimitedRouteHasItsOwnUserBudget() {
+        var routes = List.of("coupon-claim-route", "coupon-route", "seckill-buy-route", "seckill-route", "order-route");
+        long keys = routes.stream().map(route -> resolve(route, "/same/path", "42", null)).distinct().count();
+        assertEquals(5, keys);
+    }
+
+    @Test
+    void bothGatewaysShareOneBuyKeyForAllActivitiesAndIdempotencyKeysOfAUser() {
+        var first = exchange("seckill-buy-route", "/api/seckill/21/buy", "42", new InetSocketAddress("127.0.0.1", 39120));
+        var second = exchange("seckill-buy-route", "/api/seckill/123456789/buy?attempt=2", "42", new InetSocketAddress("127.0.0.2", 39121))
+                .mutate().request(request -> request.header("Idempotency-Key", "second-attempt")).build();
+        String expected = resolver.resolve(first).block();
+        assertEquals("v2:seckill-buy-route:user:42", expected);
+        assertEquals(expected, new GatewayRateLimitConfig().userKeyResolver().resolve(second).block());
+    }
+
+    @Test
+    void gatewayFilterKeepsOrderReadsAvailableWhenTheBuyBucketIsDepletedOnAnotherGateway() {
+        var script = new DefaultRedisScript<List<Long>>();
+        Set<List<String>> spent = new HashSet<>();
+        var storage = new ReactiveStringRedisTemplate(new LettuceConnectionFactory()) {
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> Flux<T> execute(RedisScript<T> redisScript, List<String> keys, List<?> args) {
+                assertEquals(script, redisScript);
+                return Flux.just((T) List.of(spent.add(keys) ? 1L : 0L, 0L));
+            }
+        };
+        var limiter = new RedisRateLimiter(storage, script, null);
+        for (String route : List.of("seckill-buy-route", "order-route")) {
+            limiter.getConfig().put(route, new RedisRateLimiter.Config().setReplenishRate(1).setBurstCapacity(1));
+        }
+        GatewayFilter first = gatewayFilter(limiter);
+        GatewayFilter peer = gatewayFilter(limiter);
+        assertEquals(HttpStatus.OK, response(first, "seckill-buy-route", "/api/seckill/1/buy"));
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response(peer, "seckill-buy-route", "/api/seckill/2/buy"));
+        assertEquals(HttpStatus.OK, response(peer, "order-route", "/api/orders/100"));
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, response(first, "order-route", "/api/orders/101"));
+        assertEquals(Set.of(redisKeys("seckill-buy-route"), redisKeys("order-route")), spent);
+    }
+
+    private static List<String> redisKeys(String route) {
+        String prefix = "request_rate_limiter.{v2:" + route + ":user:42}.";
+        return List.of(prefix + "tokens", prefix + "timestamp");
+    }
+
+    private static GatewayFilter gatewayFilter(RedisRateLimiter limiter) {
+        var factory = new RequestRateLimiterGatewayFilterFactory(limiter, new GatewayRateLimitConfig().userKeyResolver());
+        return factory.apply(new RequestRateLimiterGatewayFilterFactory.Config());
+    }
+
+    private static HttpStatus response(GatewayFilter filter, String route, String path) {
+        var exchange = exchange(route, path, "42", null);
+        filter.filter(exchange, routed -> {
+            routed.getResponse().setStatusCode(HttpStatus.OK);
+            return Mono.empty();
+        }).block();
+        return HttpStatus.valueOf(exchange.getResponse().getStatusCode().value());
+    }
+
+    @Test
+    void usersBehindOneNatHaveSeparateBudgetsAndAnonymousKeysUseTheSocketAddress() {
+        var peer = new InetSocketAddress("127.0.0.1", 31000);
+        String first = resolve("order-route", "/", "42", peer);
+        String second = resolve("order-route", "/", "43", peer);
+        var anonymous = exchange("order-route", "/", null, new InetSocketAddress("127.0.0.1", 31001))
+                .mutate().request(request -> request.header("X-Forwarded-For", "192.0.2.3")).build();
+        assertNotEquals(first, second);
+        assertEquals("v2:order-route:ip:7f000001", resolver.resolve(anonymous).block());
+        assertEquals(resolver.resolve(anonymous).block(), resolve("order-route", "/", null, peer));
+        assertEquals("v2:order-route:ip:unknown", resolve("order-route", "/", null, null));
+    }
+
+    @Test
+    void missingOrInvalidRouteFailsClosedBeforeIdentityResolution() {
+        for (String route : new String[]{null, "untrusted{part}", "a".repeat(65)}) {
+            var failure = assertThrows(ResponseStatusException.class, () -> resolve(route, "/api/seckill/1/buy", "42", null));
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, failure.getStatusCode());
+        }
+    }
+
+    @Test
+    void invalidAuthenticatedIdentitiesCannotBecomeIpKeys() {
+        var failure = assertThrows(ResponseStatusException.class, () -> resolve("order-route", "/", "not-a-long", null));
+        assertEquals(HttpStatus.UNAUTHORIZED, failure.getStatusCode());
+    }
+
+    private String resolve(String route, String path, String user, InetSocketAddress peer) {
+        return resolver.resolve(exchange(route, path, user, peer)).block();
+    }
+
+    private static MockServerWebExchange exchange(String route, String path, String user, InetSocketAddress peer) {
+        var request = MockServerHttpRequest.method(path.startsWith("/api/orders/") ? HttpMethod.GET : HttpMethod.POST, path);
+        if (user != null) {
+            request.header("X-User-Id", user);
+        }
+        if (peer != null) {
+            request.remoteAddress(peer);
+        }
+        var exchange = MockServerWebExchange.from(request);
+        if (route != null) {
+            exchange.getAttributes().put(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR,
+                    Route.async().id(route).uri("http://127.0.0.1").predicate(ignored -> true).build());
+        }
+        return exchange;
+    }
+}

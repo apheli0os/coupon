@@ -6,7 +6,7 @@
   "description": "优惠券 & 秒杀平台管理台 - Vue 3 + TypeScript + Element Plus",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && node --test tests/template-roles.mjs && vite build",
+    "build": "vue-tsc --noEmit && node --test --test-concurrency=1 tests/template-roles.mjs tests/seckill-recovery.mjs tests/coupon-experiment-session.mjs && vite build",
     "preview": "vite preview",
     "typecheck": "vue-tsc --noEmit"
   },

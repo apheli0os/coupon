@@ -18,6 +18,7 @@ public class OrderQueryResult implements Serializable {
     private Long userId;
     /** 0=待支付 1=已支付 2=已取消 */
     private Integer status;
+    private Integer stockRestored;
     private String statusDesc;
     private String productCode;
     private Long merchantId;

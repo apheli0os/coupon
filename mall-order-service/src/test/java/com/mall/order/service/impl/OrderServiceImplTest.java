@@ -446,14 +446,17 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void queryByOrderId_shouldExposeProductAndCouponFields() {
+    void queryByOrderIdReturnsProductDiscountAndRestorationState() {
         SeckillOrder order = sampleOrder("ORD-Q", 2001L, 1001L);
+        order.setStatus(2);
+        order.setStockRestored(1);
         order.setCouponId(701L);
         order.setDiscountAmount(new BigDecimal("200.00"));
         order.setPayAmount(new BigDecimal("5799.00"));
         when(orderMapper.selectById("ORD-Q")).thenReturn(order);
 
         OrderQueryResult res = orderService.queryByOrderId("ORD-Q", null);
+        assertEquals(1, res.getStockRestored());
         assertEquals("SKU-2026-001", res.getProductCode());
         assertEquals(701L, res.getCouponId());
         assertEquals(new BigDecimal("200.00"), res.getDiscountAmount());

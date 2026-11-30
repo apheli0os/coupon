@@ -14,6 +14,7 @@ public class SeckillResultVO {
     private ReleaseReason releaseReason;
     /** 0=待支付 1=已支付 2=已取消 */
     private Integer orderStatus;
+    private Integer stockRestored;
     private String statusDesc;
     private String productName;
     private BigDecimal seckillPrice;
