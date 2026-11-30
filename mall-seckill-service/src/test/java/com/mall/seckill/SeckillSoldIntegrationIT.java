@@ -4,12 +4,14 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.seckill.drill.ActivityCursorProbe;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.ResultCode;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.common.context.UserContext;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.AdmissionBacklog;
 import com.mall.seckill.service.SeckillService;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.SkuSales;
@@ -135,6 +137,8 @@ class SeckillSoldIntegrationIT {
     @Autowired
     private AdmissionInventory inventory;
     @Autowired
+    private AdmissionBacklog backlog;
+    @Autowired
     private com.mall.seckill.service.LegacyAdmissionCutover legacyCutover;
     @Autowired
     private StringRedisTemplate redis;
@@ -256,13 +260,19 @@ class SeckillSoldIntegrationIT {
         activities.publish(first);
         activities.publish(second);
         assertEquals(3, skus.get(code).available());
+        awaitHealthyAdmission();
         String ordinary = skus.buy(code, 3, "A", 41);
+        var ordinaryCreated = msg(0L, ordinary);
+        ordinaryCreated.setQuantity(3);
+        ordinaryCreated.setStockBucket(SeckillOrderMessage.ORDINARY_STOCK);
+        soldConsumer.onSoldBatch(List.of(ordinaryCreated));
         assertEquals(ordinary, skus.buy(code, 3, "A", 41));
-        org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> skus.buy(code, 1, "B", 42));
+        assertEquals(ResultCode.SECKILL_SOLD_OUT.getCode(),
+                org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> skus.buy(code, 1, "B", 42)).getCode());
         try {
             UserContext.set(42L);
-            String sale = purchasing.seckill(first,"first");
-            purchasing.seckill(second,"second");
+            String sale = purchaseWithCreatedEvent(first, "first");
+            purchaseWithCreatedEvent(second, "second");
             assertEquals("77", jdbc.queryForObject("""
                     SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.merchantId')) FROM seckill_admission_receipt WHERE order_id=?
                     """, String.class, sale));
@@ -272,6 +282,8 @@ class SeckillSoldIntegrationIT {
             assertEquals(2, skus.get(code).available());
             inventory.release(first,42,sale);
             inventory.release(first,42,sale);
+            confirmCancellation(first, 42, sale);
+            assertEquals(0, activityMapper.selectById(first).getSoldCount());
             assertEquals(3, skus.get(code).available());
             skus.releasePurchase(41, ordinary);
             skus.releasePurchase(41, ordinary);
@@ -348,7 +360,7 @@ class SeckillSoldIntegrationIT {
         assertEquals("D:2:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
         try {
             UserContext.set(user);
-            String next = purchasing.seckill(id, "after-old-cancel");
+            String next = purchaseWithCreatedEvent(id, "after-old-cancel");
             org.junit.jupiter.api.Assertions.assertTrue(inventory.releaseLegacy(id, user, "old-imported", 3));
             org.junit.jupiter.api.Assertions.assertFalse(inventory.releaseLegacy(id, user, "never-imported", 3));
             assertEquals("D:3:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
@@ -373,7 +385,7 @@ class SeckillSoldIntegrationIT {
         activities.publish(id);
         try {
             UserContext.set(91L);
-            String accepted = purchasing.seckill(id, "same-request");
+            String accepted = purchaseWithCreatedEvent(id, "same-request");
             redis.opsForValue().set(RedisKey.seckillStatus(id), "D:0:2");
             redis.opsForValue().set(RedisKey.seckillStockBucket(id, 1), "1");
             assertEquals(accepted, purchasing.seckill(id, "same-request"));
@@ -391,15 +403,17 @@ class SeckillSoldIntegrationIT {
             legacyCutover.migrate(id);
             assertEquals("2:0:0",jdbc.queryForObject(
                     "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
-            String second = purchasing.seckill(id, "next");
+            String second = purchaseWithCreatedEvent(id, "next");
             assertEquals(0, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
             assertEquals(true, inventory.release(id, 91L, accepted));
             assertEquals(true, inventory.release(id, 91L, accepted));
+            confirmCancellation(id, 91L, accepted);
             assertEquals(false, inventory.release(id, 93L, second));
             UserContext.set(91L);
             assertEquals(accepted, purchasing.seckill(id, "same-request"));
-            String replacement = purchasing.seckill(id, "rebuy");
+            String replacement = purchaseWithCreatedEvent(id, "rebuy");
             org.junit.jupiter.api.Assertions.assertNotEquals(accepted, replacement);
+            assertEquals(2, activityMapper.selectById(id).getSoldCount());
             assertEquals(2, jdbc.queryForObject(
                     "SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=? AND active=1", Integer.class, id));
         } finally {
@@ -440,6 +454,49 @@ class SeckillSoldIntegrationIT {
         soldConsumer.onSoldBatch(batch);
         assertEquals(before + 1, activityMapper.selectById(2001L).getSoldCount());
         soldConsumer.onCancelBatch(batch);
+    }
+
+    @Test
+    void overdueReceiptBlocksAdmissionUntilTheCreatedEventIsConfirmed() {
+        String orderId = "IT-OVERDUE-RECEIPT";
+        awaitHealthyAdmission();
+        try {
+            jdbc.update("""
+                    INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,payload,retry_at,accepted_at)
+                    VALUES (?,0,91321,JSON_OBJECT(),CURRENT_TIMESTAMP(3) + INTERVAL 1 HOUR,CURRENT_TIMESTAMP(3) - INTERVAL 2 SECOND)
+                    """, orderId);
+            backlog.sample();
+            assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(),
+                    org.junit.jupiter.api.Assertions.assertThrows(BizException.class, backlog::requireCapacity).getCode());
+            var confirmed = msg(0L, orderId);
+            confirmed.setStockBucket(SeckillOrderMessage.ORDINARY_STOCK);
+            soldConsumer.onSoldBatch(List.of(confirmed));
+            assertEquals(0, jdbc.queryForObject("SELECT delivery_pending FROM seckill_admission_receipt WHERE order_id=?",
+                    Integer.class, orderId));
+            awaitHealthyAdmission();
+        } finally {
+            jdbc.update("DELETE FROM seckill_admission_receipt WHERE order_id=?", orderId);
+        }
+    }
+
+    private String purchaseWithCreatedEvent(long activity, String key) {
+        awaitHealthyAdmission();
+        String order = purchasing.seckill(activity, key);
+        soldConsumer.onSoldBatch(List.of(msg(activity, order)));
+        return order;
+    }
+
+    private void awaitHealthyAdmission() {
+        org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(10)).pollInterval(Duration.ofMillis(100)).untilAsserted(() -> {
+            backlog.sample();
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(backlog::requireCapacity);
+        });
+    }
+
+    private void confirmCancellation(long activity, long user, String order) {
+        var cancelled = msg(activity, order);
+        cancelled.setUserId(user);
+        soldConsumer.onCancelBatch(List.of(cancelled));
     }
 
     private SeckillOrderMessage msg(long activityId, String orderId) {
