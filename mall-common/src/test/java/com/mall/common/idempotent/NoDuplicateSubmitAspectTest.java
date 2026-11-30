@@ -133,11 +133,12 @@ class NoDuplicateSubmitAspectTest {
 
         MockHttpServletRequest headerUserRequest = new MockHttpServletRequest();
         headerUserRequest.addHeader(CommonConstant.USER_ID_HEADER, "8888");
+        headerUserRequest.setRemoteAddr("10.0.0.7");
         RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(headerUserRequest));
         when(pjp.getArgs()).thenReturn(new Object[0]);
         doReturn("hdr-ok").when(pjp).proceed();
         assertEquals("hdr-ok", aspect.around(pjp, windowAnno));
-        verify(valueOps).setIfAbsent(startsWith("idempotent:submit:u:8888:"), anyString(), any(Duration.class));
+        verify(valueOps).setIfAbsent(startsWith("idempotent:submit:ip:10.0.0.7:"), anyString(), any(Duration.class));
 
         RequestContextHolder.resetRequestAttributes();
         doReturn("anon-ok").when(pjp).proceed();

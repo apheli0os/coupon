@@ -2,15 +2,17 @@
 \* Models CouponTemplateServiceImpl + CouponTemplateActivationJob
 \* and SeckillActivityServiceImpl + SeckillActivityActivationJob
 
-VARIABLES
+VARIABLES damaged, userQuota, issued,
   now,            \* "before" | "during" | "after"
   dbStatus,       \* 0 (DRAFT) | 1 (ACTIVE) | 2 (ENDED)
   redisStatus,    \* "none" | "0" (PREHEATED) | "1" (ACTIVE) | "2" (ENDED)
   jobTickedAfter  \* BOOLEAN: ActivationJob executed at least once while now = "after"
 
-vars == <<now, dbStatus, redisStatus, jobTickedAfter>>
+vars == <<now, dbStatus, redisStatus, jobTickedAfter, damaged, userQuota, issued>>
 
 Init ==
+  /\ damaged = FALSE
+  /\ userQuota = FALSE /\ issued = FALSE
   /\ now = "before"
   /\ dbStatus = 0
   /\ redisStatus = "none"
@@ -30,6 +32,7 @@ AdvanceToAfter ==
 Publish ==
   /\ now # "after"
   /\ dbStatus # 2
+  /\ ~damaged
   /\ IF now = "before"
      THEN /\ dbStatus' = 0
           /\ redisStatus' = "0"
@@ -46,7 +49,8 @@ Terminate ==
 \* ActivationJob.activatePreheated(): WHERE status=0 AND start<=now AND end>now, Redis=="0"
 JobActivatePreheated ==
   /\ now = "during"
-  /\ dbStatus = 0
+  /\ dbStatus \in {0, 1}
+  /\ ~damaged
   /\ redisStatus = "0"
   /\ dbStatus' = 1
   /\ redisStatus' = "1"
@@ -56,7 +60,7 @@ JobActivatePreheated ==
 \* for status=0, only end when Redis=="0" (preheated), keeping unpublished drafts (Redis=="none") at 0
 JobEndExpired ==
   /\ now = "after"
-  /\ (dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus = "0"))
+  /\ (dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus \in {"0", "review"}))
   /\ dbStatus' = 2
   /\ redisStatus' = "2"
   /\ jobTickedAfter' = TRUE
@@ -65,7 +69,7 @@ JobEndExpired ==
 \* ActivationJob runs when now = "after", but neither active nor preheated matches (e.g., unpublished draft or already ended)
 JobTickIdleAfter ==
   /\ now = "after"
-  /\ ~(dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus = "0"))
+  /\ ~(dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus \in {"0", "review"}))
   /\ ~jobTickedAfter
   /\ jobTickedAfter' = TRUE
   /\ UNCHANGED <<now, dbStatus, redisStatus>>
@@ -75,7 +79,24 @@ Done ==
   /\ jobTickedAfter
   /\ UNCHANGED vars
 
-Next ==
+PrepareBeforeCommit ==
+  /\ now # "after" /\ dbStatus = 0 /\ redisStatus = "none"
+  /\ redisStatus' = "0"
+  /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
+
+CommitBeforeOpening ==
+  /\ now = "during" /\ dbStatus = 0 /\ redisStatus = "0"
+  /\ dbStatus' = 1
+  /\ UNCHANGED <<now, redisStatus, jobTickedAfter>>
+
+DetectIncompleteActiveStock ==
+  /\ now # "after" /\ dbStatus \in {0, 1} /\ redisStatus \in {"0", "1"} /\ ~damaged
+  /\ redisStatus' = "review" /\ damaged' = TRUE
+  /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
+
+LifecycleStep ==
+  \/ PrepareBeforeCommit
+  \/ CommitBeforeOpening
   \/ AdvanceToDuring
   \/ AdvanceToAfter
   \/ Publish
@@ -84,6 +105,23 @@ Next ==
   \/ JobEndExpired
   \/ JobTickIdleAfter
   \/ Done
+
+FirstCoupon ==
+  /\ dbStatus = 1 /\ redisStatus = "1" /\ now = "during" /\ ~userQuota
+  /\ userQuota' = TRUE /\ issued' = TRUE
+  /\ UNCHANGED <<now, dbStatus, redisStatus, jobTickedAfter, damaged>>
+
+RestoreAfterReconciliation ==
+  /\ damaged /\ now # "after" /\ redisStatus = "review" /\ dbStatus \in {0, 1}
+  /\ userQuota = issued
+  /\ damaged' = FALSE /\ redisStatus' = "0"
+  /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
+
+Next == (((LifecycleStep /\ UNCHANGED damaged) \/ DetectIncompleteActiveStock \/ RestoreAfterReconciliation)
+         /\ UNCHANGED <<userQuota, issued>>) \/ FirstCoupon
+
+DamagedStockStaysClosed == damaged => redisStatus \in {"review", "2"}
+PublicationPreservesQuota == issued = userQuota
 
 \* ===== Invariants =====
 

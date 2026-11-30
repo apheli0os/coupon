@@ -11,13 +11,29 @@ CREATE DATABASE IF NOT EXISTS mall_order_1 DEFAULT CHARACTER SET utf8mb4 COLLATE
 
 -- 券模板表数据量小，留在单库 mall_coupon_0，不做分片（seckill_activity 属于 mall_seckill 独立域，不放在订单库）
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template LIKE mall_coupon.coupon_template;
-INSERT IGNORE INTO mall_coupon_0.coupon_template SELECT * FROM mall_coupon.coupon_template;
+INSERT IGNORE INTO mall_coupon_0.coupon_template
+(id,name,type,discount_value,max_discount_amount,threshold,target,product_code,total,received,per_user_limit,valid_days,
+ start_time,end_time,status,create_time,update_time,merchant_id)
+SELECT id,name,type,discount_value,max_discount_amount,threshold,target,product_code,total,received,per_user_limit,valid_days,
+ start_time,end_time,status,create_time,update_time,merchant_id FROM mall_coupon.coupon_template;
+CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_merchant_account LIKE mall_coupon.coupon_merchant_account;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_audit_log LIKE mall_coupon.coupon_template_audit_log;
+CREATE TABLE IF NOT EXISTS mall_order_0.seckill_release_receipt LIKE mall_order.seckill_release_receipt;
+CREATE TABLE IF NOT EXISTS mall_order_1.seckill_release_receipt LIKE mall_order.seckill_release_receipt;
+CREATE TABLE IF NOT EXISTS mall_order_0.local_channel_charge LIKE mall_order.local_channel_charge;
+CREATE TABLE IF NOT EXISTS mall_order_1.local_channel_charge LIKE mall_order.local_channel_charge;
+CREATE TABLE IF NOT EXISTS mall_order_0.order_payment_ledger LIKE mall_order.order_payment_ledger;
+CREATE TABLE IF NOT EXISTS mall_order_1.order_payment_ledger LIKE mall_order.order_payment_ledger;
+CREATE TABLE IF NOT EXISTS mall_order_0.coupon_experiment LIKE mall_order.coupon_experiment;
+CREATE TABLE IF NOT EXISTS mall_order_0.coupon_experiment_slot LIKE mall_order.coupon_experiment_slot;
+INSERT INTO mall_order_0.coupon_experiment_slot (slot_id) VALUES (1) ON DUPLICATE KEY UPDATE slot_id = 1;
+CREATE TABLE IF NOT EXISTS mall_order_0.coupon_experiment_member LIKE mall_order.coupon_experiment_member;
+CREATE TABLE IF NOT EXISTS mall_order_1.coupon_experiment_member LIKE mall_order.coupon_experiment_member;
 
 DELIMITER $$
 
-DROP PROCEDURE IF EXISTS mall_create_sharding_tables $$
-CREATE PROCEDURE mall_create_sharding_tables()
+DROP PROCEDURE IF EXISTS mall_order.mall_create_sharding_tables $$
+CREATE PROCEDURE mall_order.mall_create_sharding_tables()
 BEGIN
     DECLARE i INT DEFAULT 0;
     WHILE i < 4 DO
@@ -39,5 +55,5 @@ END $$
 
 DELIMITER ;
 
-CALL mall_create_sharding_tables();
-DROP PROCEDURE mall_create_sharding_tables;
+CALL mall_order.mall_create_sharding_tables();
+DROP PROCEDURE mall_order.mall_create_sharding_tables;

@@ -7,6 +7,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
+import com.mall.coupon.service.CouponClaimReservations;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
@@ -23,10 +24,31 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class CouponClaimConsumerTest {
+
+    @Test
+    void trackedClaimsRecoverOnceAndReleasedCopiesCannotEnterLegacyCompensation() {
+        UserCouponMapper coupons = mock(UserCouponMapper.class);
+        CouponTemplateMapper templates = mock(CouponTemplateMapper.class);
+        LuaScriptExecutor scripts = mock(LuaScriptExecutor.class);
+        UserCouponCacheService cache = mock(UserCouponCacheService.class);
+        CouponClaimReservations reservations = mock(CouponClaimReservations.class);
+        CouponClaimConsumer consumer = new CouponClaimConsumer(coupons, templates, scripts,
+                mock(StringRedisTemplate.class), cache, reservations);
+        CouponClaimMessage pending = sampleMsg(99, 10, 1);
+        pending.setReservationTracked(true);
+        CouponClaimMessage released = sampleMsg(100, 10, 1);
+        released.setReservationTracked(true);
+        when(reservations.claim(pending)).thenReturn(true);
+        when(coupons.batchInsertIgnore(any())).thenReturn(0);
+        consumer.onMessage(List.of(pending, released));
+        verify(reservations).complete(pending);
+        verify(reservations, never()).complete(released);
+        verify(templates, never()).incrReceivedBy(any(), org.mockito.ArgumentMatchers.anyInt());
+        org.mockito.Mockito.verifyNoInteractions(scripts);
+    }
 
     @Test
     @SuppressWarnings("unchecked")
@@ -54,7 +76,7 @@ class CouponClaimConsumerTest {
         when(templateMapper.incrReceivedBy(100L, 1)).thenReturn(1);
 
         CouponClaimConsumer consumer = new CouponClaimConsumer(
-                userCouponMapper, templateMapper, luaExecutor, redis, cacheService);
+                userCouponMapper, templateMapper, luaExecutor, redis, cacheService, mock(CouponClaimReservations.class));
         consumer.onMessage(List.of(valid, rolledBack));
 
         verify(userCouponMapper).batchInsertIgnore(argThat(list -> list.size() == 1
@@ -82,13 +104,13 @@ class CouponClaimConsumerTest {
         when(userCouponMapper.selectById(99L)).thenReturn(null);
 
         CouponClaimConsumer consumer = new CouponClaimConsumer(
-                userCouponMapper, templateMapper, luaExecutor, redis, cacheService);
+                userCouponMapper, templateMapper, luaExecutor, redis, cacheService, mock(CouponClaimReservations.class));
         consumer.onMessage(List.of(expiredMsg));
 
         verify(userCouponMapper).selectById(99L);
         verify(luaExecutor, never()).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE), anyList(), any(), any());
         verify(userCouponMapper, never()).batchInsertIgnore(any());
-        verifyNoInteractions(templateMapper, redis);
+        org.mockito.Mockito.verifyNoInteractions(templateMapper, redis);
     }
 
     @Test
@@ -112,7 +134,7 @@ class CouponClaimConsumerTest {
         when(userCouponMapper.selectById(88L)).thenReturn(existing);
 
         CouponClaimConsumer consumer = new CouponClaimConsumer(
-                userCouponMapper, templateMapper, luaExecutor, redis, cacheService);
+                userCouponMapper, templateMapper, luaExecutor, redis, cacheService, mock(CouponClaimReservations.class));
         consumer.onMessage(List.of(redelivered));
 
         verify(luaExecutor, never()).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_EXPIRE_COMPENSATE),
@@ -139,7 +161,7 @@ class CouponClaimConsumerTest {
         when(templateMapper.incrReceivedBy(100L, 1)).thenReturn(0);
 
         CouponClaimConsumer consumer = new CouponClaimConsumer(
-                userCouponMapper, templateMapper, luaExecutor, redis, cacheService);
+                userCouponMapper, templateMapper, luaExecutor, redis, cacheService, mock(CouponClaimReservations.class));
         assertThrows(IllegalStateException.class, () -> consumer.onMessage(List.of(valid)));
     }
 

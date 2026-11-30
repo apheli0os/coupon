@@ -29,6 +29,8 @@ class GatewayContextIT {
 
     @DynamicPropertySource
     static void registerProps(DynamicPropertyRegistry registry) {
+        String jwtKey = java.util.UUID.randomUUID().toString();
+        registry.add("mall.jwt.secret", () -> jwtKey);
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");

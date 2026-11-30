@@ -14,14 +14,28 @@ public final class UserContext {
 
     private static final ThreadLocal<Long> USER_ID = new ThreadLocal<>();
     private static final ThreadLocal<String> USER_ROLE = new ThreadLocal<>();
+    private static final ThreadLocal<String> MERCHANT_BINDING = new ThreadLocal<>();
 
     public static void set(Long userId) {
-        USER_ID.set(userId);
+        set(userId, CommonConstant.ROLE_USER);
     }
 
     public static void set(Long userId, String role) {
+        set(userId, role, null);
+    }
+
+    public static void set(Long userId, String role, String binding) {
         USER_ID.set(userId);
         USER_ROLE.set(role == null || role.isBlank() ? CommonConstant.ROLE_USER : role);
+        if (binding == null) {
+            MERCHANT_BINDING.remove();
+        } else {
+            MERCHANT_BINDING.set(binding);
+        }
+    }
+
+    public static String merchantBinding() {
+        return MERCHANT_BINDING.get();
     }
 
     public static Long get() {
@@ -58,5 +72,6 @@ public final class UserContext {
     public static void clear() {
         USER_ID.remove();
         USER_ROLE.remove();
+        MERCHANT_BINDING.remove();
     }
 }

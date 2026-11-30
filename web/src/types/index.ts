@@ -14,6 +14,7 @@ export interface PageResult<T> {
 }
 
 export interface CouponTemplate {
+  merchantId?: string | null
   id: string
   name: string
   type: number
@@ -58,6 +59,7 @@ export interface CouponTemplatePageQuery {
 }
 
 export interface UserCoupon {
+  merchantId?: string | null
   id: string
   templateId: string
   userId: string
@@ -76,6 +78,7 @@ export interface UserCoupon {
 }
 
 export interface CouponQuoteItem {
+  merchantId?: string | null
   userCouponId: string
   templateId: string
   couponName: string
@@ -124,12 +127,14 @@ export interface SeckillActivityCreate {
 }
 
 export interface SeckillResult {
-  orderId: string
-  orderStatus: number
-  statusDesc: string
-  productName: string
-  seckillPrice: number
-  totalAmount: number
+  receiptOrderId?: string
+  releaseReason?: 'RESERVATION_EXPIRED' | 'DISPATCH_UNCONFIRMED'
+  orderId?: string
+  orderStatus?: number
+  statusDesc?: string
+  productName?: string
+  seckillPrice?: number
+  totalAmount?: number
   message: string
 }
 
@@ -150,6 +155,20 @@ export interface SeckillOrder {
   stockRestored?: number
   createTime: string
   payTime?: string
+}
+
+export type OrderListItem = Pick<SeckillOrder, 'orderId' | 'userId' | 'productName' | 'status' | 'createTime'> & {
+  payAmount: number
+}
+
+export interface OrderListPage {
+  records: OrderListItem[]
+  nextCursor: string | null
+}
+
+export interface OrderListQuery {
+  status?: number
+  cursor?: string
 }
 
 export const COUPON_STATUS: Record<number, string> = { 0: '草稿', 1: '进行中', 2: '已结束' }

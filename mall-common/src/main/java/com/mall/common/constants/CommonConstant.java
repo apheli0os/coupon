@@ -15,11 +15,17 @@ public final class CommonConstant {
     public static final String MDC_TRACE_ID = "traceId";
     public static final String ROLE_USER = "USER";
     public static final String ROLE_ADMIN = "ADMIN";
+    public static final String ROLE_MERCHANT = "MERCHANT";
 
     public static final String MQ_TAG_SECKILL_ORDER = "seckill-order";
     public static final String MQ_TAG_ORDER_TIMEOUT = "order-timeout";
     public static final String MQ_TOPIC_COUPON = "coupon-topic";
     public static final String MQ_TOPIC_SECKILL = "seckill-topic";
+    public static final String MQ_TOPIC_DURABLE_ORDER = "seckill-admission-v2";
+    public static final String MQ_TOPIC_DURABLE_ORDER_DLQ = MQ_TOPIC_DURABLE_ORDER + ".DLQ";
+    public static final String MQ_TOPIC_DURABLE_CREATED = "seckill-created-v2";
+    public static final String MQ_TOPIC_DURABLE_CANCEL = "seckill-cancel-v2";
+    public static final String MQ_GROUP_DURABLE_ORDER = "order-admission-v2-group";
     /** 死信队列：消费重试耗尽后的消息在这里兜底告警 */
     public static final String MQ_DLQ_SECKILL_ORDER = "%DLQ%order-seckill-consumer-group";
     public static final String MQ_GROUP_SECKILL_ORDER = "order-seckill-consumer-group";
@@ -36,5 +42,7 @@ public final class CommonConstant {
     public static final String MQ_GROUP_SECKILL_SOLD = "seckill-sold-counter-group";
     public static final String MQ_GROUP_COUPON_CANCEL_REFUND = "coupon-cancel-refund-group";
     public static final String MQ_TOPIC_ORDER_PAID = "order-paid-topic";
+    public static final String MQ_TOPIC_ORDER_REFUNDED = "order-refunded-topic";
+    public static final String MQ_GROUP_COUPON_ORDER_REFUNDED = "coupon-order-refunded-group";
     public static final String MQ_GROUP_COUPON_ORDER_PAID = "coupon-order-paid-group";
 }

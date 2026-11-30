@@ -14,6 +14,14 @@ import java.util.List;
 public interface CouponSettlementMapper extends BaseMapper<CouponSettlement> {
 
     @Select("SELECT * FROM coupon_settlement WHERE user_id = #{userId} AND order_id = #{orderId} " +
+            "ORDER BY id FOR UPDATE")
+    List<CouponSettlement> lockForRefund(@Param("userId") long userId, @Param("orderId") String orderId);
+
+    @Update("UPDATE coupon_settlement SET status = 3, refund_id = #{refundId}, update_time = NOW() " +
+            "WHERE id = #{id} AND user_id = #{userId} AND status IN (0,1)")
+    int refund(@Param("id") long id, @Param("userId") long userId, @Param("refundId") String refundId);
+
+    @Select("SELECT * FROM coupon_settlement WHERE user_id = #{userId} AND order_id = #{orderId} " +
             "AND user_coupon_id = #{userCouponId} LIMIT 1")
     CouponSettlement selectByOrderAndCoupon(
             @Param("userId") Long userId,
@@ -40,7 +48,15 @@ public interface CouponSettlementMapper extends BaseMapper<CouponSettlement> {
             "WHERE id = #{id} AND user_id = #{userId} AND status = 0")
     int advanceToCancelled(@Param("id") Long id, @Param("userId") Long userId);
 
-    @Select("SELECT * FROM coupon_settlement WHERE status = 0 AND lock_time <= #{deadline} " +
-            "ORDER BY lock_time ASC LIMIT #{limit}")
-    List<CouponSettlement> findExpiredLocked(@Param("deadline") LocalDateTime deadline, @Param("limit") int limit);
+    @Select("""
+            <script>
+            SELECT * FROM coupon_settlement WHERE status = 0 AND lock_time &lt;= #{deadline}
+            <if test="afterTime != null">
+              AND (lock_time &gt; #{afterTime} OR (lock_time = #{afterTime} AND id &gt; #{afterId}))
+            </if>
+            ORDER BY lock_time, id LIMIT #{limit}
+            </script>
+            """)
+    List<CouponSettlement> findExpiredLocked(@Param("deadline") LocalDateTime deadline,
+            @Param("afterTime") LocalDateTime afterTime, @Param("afterId") Long afterId, @Param("limit") int limit);
 }

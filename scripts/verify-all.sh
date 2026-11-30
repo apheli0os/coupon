@@ -28,7 +28,11 @@ fi
 echo "[2/3] Running formal TLA+ verification..."
 bash "$repo_root/scripts/verify-tla.sh"
 
-echo "[3/3] Running frontend typecheck and build..."
+echo "[3/3] Checking benchmark accounting, frontend types and build..."
+python3 -B -m unittest discover -s perf/experiments
+python3 -B -m unittest discover -s perf -p test_verify.py
+python3 -B sql/migration-v7-test.py
+node --test perf/chain/*.test.cjs
 cd "$repo_root/web"
 if [[ ! -d node_modules ]]; then
   npm ci

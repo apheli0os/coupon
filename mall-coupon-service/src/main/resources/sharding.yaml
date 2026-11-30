@@ -20,6 +20,8 @@ rules:
     tables:
       coupon_template:
         actualDataNodes: ds0.coupon_template
+      coupon_merchant_account:
+        actualDataNodes: ds0.coupon_merchant_account
       coupon_template_audit_log:
         actualDataNodes: ds0.coupon_template_audit_log
       user_coupon:
@@ -47,10 +49,12 @@ rules:
         type: INLINE
         props:
           algorithm-expression: ds${Math.floorMod(user_id.intdiv(4).longValue(), 2)}
+          allow-range-query-with-inline-sharding: true
       coupon-tbl-inline:
         type: INLINE
         props:
           algorithm-expression: user_coupon_${Math.floorMod(user_id.longValue(), 4)}
+          allow-range-query-with-inline-sharding: true
       coupon-settlement-tbl-inline:
         type: INLINE
         props:

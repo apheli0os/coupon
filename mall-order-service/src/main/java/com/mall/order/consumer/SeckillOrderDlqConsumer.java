@@ -4,6 +4,8 @@ import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.stereotype.Component;
 
 /**
@@ -14,11 +16,13 @@ import org.springframework.stereotype.Component;
 @Component
 public class SeckillOrderDlqConsumer {
 
-    @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL_DLQ,
+    @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_DLQ, CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ},
             groupId = "seckill-order-dlq-monitor-group",
             containerFactory = "dlqKafkaListenerContainerFactory")
-    public void onMessage(SeckillOrderMessage message) {
-        log.error("[DLQ-ALERT] 秒杀订单消息进入死信队列，需人工介入 orderId={} userId={} activityId={} bucket={}",
-                message.getOrderId(), message.getUserId(), message.getActivityId(), message.getStockBucket());
+    public void onMessage(SeckillOrderMessage message, @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
+                          @Header(KafkaHeaders.OFFSET) long offset, @Header(KafkaHeaders.RECEIVED_TOPIC) String topic) {
+        log.error("[DLQ-ALERT] topic={} partition={} offset={} orderId={} userId={} activityId={} bucket={}",
+                topic, partition, offset, message.getOrderId(),
+                message.getUserId(), message.getActivityId(), message.getStockBucket());
     }
 }

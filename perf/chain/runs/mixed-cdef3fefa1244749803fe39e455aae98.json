@@ -1,0 +1,40 @@
+{
+    "mode":  "mixed",
+    "started_utc":  "2026-11-29T16:23:45.2078404Z",
+    "java_home":  "C:/Program Files/Java/jdk-17",
+    "floor_gib":  4.5,
+    "adaptive":  "true",
+    "pending_age_limit":  "750ms",
+    "small_mixed":  "1",
+    "application_jvm_options":  "-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2",
+    "artifacts":  {
+                      "mall-seckill-service":  "654DBBFF7EC2B6B2B8026014EAE428241638C3C2DCF0C8D7278723C8253CE419",
+                      "mall-gateway":  "4282CBC89745DAB9F12B79386336304A6E8BF1DBDE73660C533BFB48B77C42AC",
+                      "mall-order-service":  "F51B2CC61BD842F6A496950C5840C83C6191E0B447E8CC2FC4AA6DCAA9A528F8"
+                  },
+    "stages":  [
+
+               ],
+    "status":  "interrupted",
+    "cleanup":  true,
+    "error":  "Mixed load services did not become ready",
+    "first_errors_order":  [
+
+                           ],
+    "diagnostics_order":  [
+
+                          ],
+    "first_errors_gateway":  [
+
+                             ],
+    "diagnostics_gateway":  [
+
+                            ],
+    "first_errors_seckill":  [
+
+                             ],
+    "diagnostics_seckill":  [
+
+                            ],
+    "finished_utc":  "2026-11-29T16:24:03.3756093Z"
+}

@@ -43,6 +43,18 @@ public final class RedisKey {
         return "coupon:{" + templateId + "}:rollback:" + userCouponId;
     }
 
+    public static String couponClaimPayloads(Long templateId) {
+        return "coupon:{" + templateId + "}:claim:payloads";
+    }
+
+    public static String couponClaimsDue(Long templateId) {
+        return "coupon:{" + templateId + "}:claim:due";
+    }
+
+    public static String couponClaimRevision(Long templateId) {
+        return "coupon:{" + templateId + "}:claim:revision";
+    }
+
     public static String couponReconcilePending(Long templateId) {
         return "coupon:{" + templateId + "}:reconcile:pending";
     }
@@ -108,6 +120,10 @@ public final class RedisKey {
 
     public static String seckillReservation(Long activityId, String orderId) {
         return "seckill:{" + activityId + "}:reservation:" + orderId;
+    }
+
+    public static String seckillRequestReceipt(Long activityId, long userId, String requestId) {
+        return "seckill:{" + activityId + "}:request:" + userId + ":" + requestId;
     }
 
     public static String seckillReservationOwners(Long activityId) {
@@ -180,6 +196,7 @@ public final class RedisKey {
     public static final String STATUS_PREHEATED = "0";
     public static final String STATUS_ACTIVE = "1";
     public static final String STATUS_ENDED = "2";
+    public static final String STATUS_RECONCILE = "RECONCILE";
     public static final long TEMPLATE_CACHE_TTL_SECONDS = 60 * 30;
     public static final long TOKEN_TTL_SECONDS = 60 * 30;
     public static final long CONSUMED_TOKEN_TTL_SECONDS = 60 * 5;

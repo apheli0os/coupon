@@ -2,10 +2,13 @@ package com.mall.seckill.service;
 
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import com.mall.seckill.domain.entity.SeckillActivity;
-
-import java.util.List;
+import com.mall.seckill.domain.vo.SeckillActivityPage;
+import com.mall.seckill.domain.vo.SeckillActivityCounts;
 
 public interface SeckillActivityService {
+    boolean end(long id);
+    boolean reclaimExpiredDraft(long id);
+    void activatePreheated(long id);
 
     Long create(SeckillActivityCreateDTO dto);
 
@@ -14,5 +17,7 @@ public interface SeckillActivityService {
 
     SeckillActivity getDetail(Long activityId);
 
-    List<SeckillActivity> listAll();
+    SeckillActivityPage page(boolean activeOnly, Long beforeId);
+
+    SeckillActivityCounts counts();
 }

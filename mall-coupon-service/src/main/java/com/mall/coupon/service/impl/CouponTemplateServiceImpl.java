@@ -17,6 +17,7 @@ import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.CouponTemplateAuditService;
+import com.mall.coupon.service.CouponMerchantAccess;
 import com.mall.coupon.service.CouponTemplateService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -50,14 +51,16 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     private final LuaScriptExecutor luaExecutor;
     private final CouponTemplateBloomFilter bloomFilter;
     private final CouponTemplateAuditService auditService;
+    private final CouponMerchantAccess access;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public Long create(CouponTemplateCreateDTO dto) {
+    public Long create(CouponTemplateCreateDTO dto, Long merchantId) {
         validateCreateDto(dto);
         int target = dto.getTarget() == null ? CouponEnums.TARGET_ALL : dto.getTarget();
         CouponTemplate t = new CouponTemplate();
         t.setId(idGenerator.nextId());
+        t.setMerchantId(merchantId);
         t.setName(dto.getName());
         t.setType(dto.getType());
         t.setDiscountValue(dto.getDiscountValue());
@@ -127,76 +130,48 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         }
     }
 
-    /**
-     * 分布式锁包裹事务（锁外层、TransactionTemplate 内层），保证 DB 事务提交后再释放锁；
-     * 且对已处于 ACTIVE 且 Redis 已预热的模板执行幂等刷新，严禁清空已领 Hash 或用异步滞后 DB received 覆盖库存。
-     */
     @Override
     public void publish(Long templateId) {
         RLock lock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
         boolean locked = false;
         try {
-            locked = lock.tryLock(3, 10, TimeUnit.SECONDS);
+            locked = lock.tryLock(3, TimeUnit.SECONDS);
             if (!locked) {
                 throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
             }
             LocalDateTime now = LocalDateTime.now();
             PublishContext ctx = transactionTemplate.execute(txStatus -> {
-                CouponTemplate t = templateMapper.selectById(templateId);
+                CouponTemplate t = templateMapper.findForPublish(templateId);
                 if (t == null) {
                     throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
                 }
                 if (Integer.valueOf(CouponEnums.TEMPLATE_ENDED).equals(t.getStatus())) {
                     throw new BizException(ResultCode.COUPON_ENDED, "活动已终止，无法重新发布");
                 }
-                if (now.isAfter(t.getEndTime())) {
+                if (!now.isBefore(t.getEndTime())) {
                     throw new BizException(ResultCode.PARAM_ERROR, "活动已结束，无法发布");
                 }
                 int prevStatus = t.getStatus() == null ? CouponEnums.TEMPLATE_DRAFT : t.getStatus();
                 int targetStatus = now.isBefore(t.getStartTime())
                         ? CouponEnums.TEMPLATE_DRAFT : CouponEnums.TEMPLATE_ACTIVE;
-                if (prevStatus != targetStatus) {
-                    templateMapper.updateStatusIfMatch(templateId, prevStatus, targetStatus, now);
-                    t.setStatus(targetStatus);
-                    t.setUpdateTime(now);
+                long ttl = Math.max(1L, RedisKey.activityKeyTtl(now, t.getEndTime()).toSeconds());
+                boolean fresh = prevStatus == CouponEnums.TEMPLATE_DRAFT && Integer.valueOf(0).equals(t.getReceived());
+                long stock = publishInventory(templateId, "prepare", fresh, t.getTotal(), ttl);
+                if (prevStatus != targetStatus && templateMapper.updateStatusIfMatch(
+                        templateId, prevStatus, targetStatus, now) != 1) {
+                    throw new BizException(ResultCode.SYSTEM_ERROR, "优惠券模板状态已变更，请重试");
                 }
-                return new PublishContext(t, prevStatus, targetStatus);
+                return new PublishContext(ttl, targetStatus, stock);
             });
             if (ctx == null) {
                 return;
             }
-            CouponTemplate t = ctx.template();
-            Duration ttl = RedisKey.activityKeyTtl(now, t.getEndTime());
-            String stockKey = RedisKey.couponStock(templateId);
-            String statusKey = RedisKey.couponStatus(templateId);
-            String claimHashKey = RedisKey.couponClaimHash(templateId);
-            String redisStatus = ctx.targetStatus() == CouponEnums.TEMPLATE_ACTIVE
-                    ? RedisKey.STATUS_ACTIVE : RedisKey.STATUS_PREHEATED;
-
-            boolean alreadyPreheated = Boolean.TRUE.equals(stringRedisTemplate.hasKey(stockKey));
-            if (ctx.prevStatus() == CouponEnums.TEMPLATE_ACTIVE && alreadyPreheated) {
-                // 进行中活动重复发布：绝不覆盖运行中库存、绝不删除用户限领 Hash，仅刷新状态与 TTL
-                stringRedisTemplate.opsForValue().set(statusKey, redisStatus, ttl);
-                stringRedisTemplate.expire(stockKey, ttl);
-                stringRedisTemplate.expire(claimHashKey, ttl);
-                multiLevelCache.invalidate(RedisKey.couponTemplateCache(templateId));
-                bloomFilter.add(templateId);
-                log.info("优惠券模板已处于活跃态，幂等刷新状态与TTL templateId={} status={}", templateId, ctx.targetStatus());
-                return;
-            }
-
-            long remain = Math.max(0, t.getTotal() - (t.getReceived() == null ? 0 : t.getReceived()));
-            stringRedisTemplate.opsForValue().set(stockKey, String.valueOf(remain), ttl);
-            stringRedisTemplate.opsForValue().set(statusKey, redisStatus, ttl);
-            if (ctx.prevStatus() == CouponEnums.TEMPLATE_DRAFT && (t.getReceived() == null || t.getReceived() == 0)) {
-                stringRedisTemplate.delete(claimHashKey);
-            } else {
-                stringRedisTemplate.expire(claimHashKey, ttl);
+            if (ctx.targetStatus() == CouponEnums.TEMPLATE_ACTIVE) {
+                publishInventory(templateId, "activate", false, 0, ctx.ttl());
             }
             multiLevelCache.invalidate(RedisKey.couponTemplateCache(templateId));
             bloomFilter.add(templateId);
-            auditService.record(templateId, "PUBLISH", "status=" + ctx.targetStatus() + ",remain=" + remain);
-            log.info("优惠券模板发布成功 templateId={} remain={} status={}", templateId, remain, ctx.targetStatus());
+            auditService.record(templateId, "PUBLISH", "status=" + ctx.targetStatus() + ",remain=" + ctx.stock());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
@@ -219,7 +194,7 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
 
     @Override
     public List<CouponTemplate> listAll() {
-        return templateMapper.selectList(new LambdaQueryWrapper<CouponTemplate>()
+        return templateMapper.selectList(access.visibleTemplates()
                 .orderByDesc(CouponTemplate::getCreateTime));
     }
 
@@ -310,7 +285,7 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         CouponTemplatePageQueryDTO effective = query == null ? new CouponTemplatePageQueryDTO() : query;
         long pageNum = Math.max(1L, effective.getPageNum());
         long pageSize = Math.min(100L, Math.max(1L, effective.getPageSize()));
-        LambdaQueryWrapper<CouponTemplate> wrapper = new LambdaQueryWrapper<CouponTemplate>()
+        LambdaQueryWrapper<CouponTemplate> wrapper = access.visibleTemplates()
                 .like(StringUtils.hasText(effective.getName()), CouponTemplate::getName,
                         effective.getName() == null ? null : effective.getName().trim())
                 .eq(effective.getType() != null, CouponTemplate::getType, effective.getType())
@@ -331,6 +306,18 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         return auditService.listByTemplate(templateId);
     }
 
-    private record PublishContext(CouponTemplate template, int prevStatus, int targetStatus) {
+    private long publishInventory(long template, String phase, boolean fresh, int total, long ttl) {
+        List<String> keys = List.of(RedisKey.couponStock(template), RedisKey.couponStatus(template),
+                RedisKey.couponClaimHash(template), RedisKey.couponClaimPayloads(template),
+                RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template));
+        long[] result = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH,
+                keys, phase, fresh ? 1 : 0, total, ttl));
+        if (result[0] != 1) {
+            throw new BizException(ResultCode.SYSTEM_ERROR, "模板库存待核对，暂缓开放领取");
+        }
+        return result[1];
+    }
+
+    private record PublishContext(long ttl, int targetStatus, long stock) {
     }
 }

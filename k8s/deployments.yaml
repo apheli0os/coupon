@@ -26,6 +26,10 @@ spec:
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
+            - secretRef:
+                name: mall-service-auth
           env:
             # auto 模式由 IdGenerator 通过 Redis INCR mod 1024 为每个 Pod 分配唯一雪花节点号
             - name: WORKER_ID
@@ -86,14 +90,25 @@ spec:
         prometheus.io/port: "8082"
         prometheus.io/path: "/actuator/prometheus"
     spec:
+      volumes:
+        - name: activity-list-scratch
+          emptyDir:
+            sizeLimit: 2Gi
       containers:
         - name: seckill-service
           image: registry.example.com/mall/seckill-service:1.0.0
+          volumeMounts:
+            - name: activity-list-scratch
+              mountPath: /var/lib/mall-activity-lists
           ports:
             - containerPort: 8082
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
+            - secretRef:
+                name: mall-service-auth
           env:
             - name: WORKER_ID
               value: "auto"
@@ -101,6 +116,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: MALL_SECKILL_LEGACY_LIST_DIRECTORY
+              value: /var/lib/mall-activity-lists
             - name: DB_URL
               value: "jdbc:mysql://mysql.mall.svc.cluster.local:3306/mall_seckill?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
             - name: DB_USER
@@ -117,9 +134,11 @@ spec:
             requests:
               cpu: 500m
               memory: 1Gi
+              ephemeral-storage: 2Gi
             limits:
               cpu: "2"
               memory: 2Gi
+              ephemeral-storage: 3Gi
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
@@ -133,6 +152,18 @@ spec:
             initialDelaySeconds: 40
             periodSeconds: 20
 
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: order-exports
+  namespace: mall
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 1Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -153,14 +184,25 @@ spec:
         prometheus.io/port: "8083"
         prometheus.io/path: "/actuator/prometheus"
     spec:
+      volumes:
+        - name: order-exports
+          persistentVolumeClaim:
+            claimName: order-exports
       containers:
         - name: order-service
           image: registry.example.com/mall/order-service:1.0.0
+          volumeMounts:
+            - name: order-exports
+              mountPath: /var/lib/mall-shared
           ports:
             - containerPort: 8083
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
+            - secretRef:
+                name: mall-service-auth
           env:
             - name: WORKER_ID
               value: "auto"
@@ -168,6 +210,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: MALL_ORDER_EXPORT_DIRECTORY
+              value: /var/lib/mall-shared/exports
             - name: DB_URL
               value: "jdbc:mysql://mysql.mall.svc.cluster.local:3306/mall_order?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
             - name: DB_USER

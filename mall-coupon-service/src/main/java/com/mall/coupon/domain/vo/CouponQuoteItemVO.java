@@ -16,6 +16,7 @@ public class CouponQuoteItemVO {
 
     private Long userCouponId;
     private Long templateId;
+    private Long merchantId;
     private String couponName;
     private Integer type;
     private BigDecimal discountValue;

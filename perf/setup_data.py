@@ -16,19 +16,16 @@ import sys
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+from bench_auth import issue_token
 
-DEFAULT_ADMIN_USER = "9900000"  # 管理接口也走同一套鉴权兜底
-
-
-def call(base: str, path: str, body: dict | None = None) -> dict:
+def call(base: str, path: str, token: str, body: dict) -> dict:
     url = base.rstrip("/") + path
-    data = json.dumps(body).encode("utf-8") if body is not None else None
+    data = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(
-        url, data=data, method="POST" if data else "GET",
+        url, data=data, method="POST",
         headers={
             "Content-Type": "application/json",
-            "X-User-Id": DEFAULT_ADMIN_USER,
-            "X-User-Role": "ADMIN",
+            "Authorization": f"Bearer {token}",
         },
     )
     with urllib.request.urlopen(req, timeout=15) as resp:
@@ -44,7 +41,7 @@ def fmt(dt: datetime) -> str:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--base-url", default="http://localhost:8080", help="网关地址（仅探活用）")
+    p.add_argument("--base-url", default="http://localhost:8080", help="本地开发环境 JWT 签发地址")
     p.add_argument("--coupon-base", default="http://localhost:8081")
     p.add_argument("--seckill-base", default="http://localhost:8082")
     p.add_argument("--coupon-stock", type=int, default=20000)
@@ -52,29 +49,30 @@ def main() -> None:
     p.add_argument("--per-user-limit", type=int, default=1)
     p.add_argument("--output", default="perf/reports/dataset.json")
     a = p.parse_args()
+    token = issue_token(a.base_url, 9900000, "ADMIN")
 
     now = datetime.now()
     start, end = fmt(now - timedelta(minutes=10)), fmt(now + timedelta(days=1))
     stamp = now.strftime("%m%d%H%M%S")
 
     print("创建券模板 ...")
-    tid = call(a.coupon_base, "/api/coupon/templates", {
+    tid = call(a.coupon_base, "/api/coupon/templates", token, {
         "name": f"压测满减券-{stamp}", "type": 1, "discountValue": 10,
         "threshold": 100, "total": a.coupon_stock,
         "perUserLimit": a.per_user_limit, "validDays": 30,
         "startTime": start, "endTime": end,
     })["data"]
-    call(a.coupon_base, f"/api/coupon/templates/{tid}/publish", {})
+    call(a.coupon_base, f"/api/coupon/templates/{tid}/publish", token, {})
     print(f"  模板 ID={tid} 库存={a.coupon_stock} 已发布")
 
     print("创建秒杀活动 ...")
-    aid = call(a.seckill_base, "/api/seckill/activities", {
+    aid = call(a.seckill_base, "/api/seckill/activities", token, {
         "name": f"压测秒杀活动-{stamp}", "productCode": f"BENCH-{stamp}",
         "productName": "压测商品", "seckillPrice": 1,
         "originalPrice": 100, "totalStock": a.seckill_stock,
         "startTime": start, "endTime": end,
     })["data"]
-    call(a.seckill_base, f"/api/seckill/activities/{aid}/publish", {})
+    call(a.seckill_base, f"/api/seckill/activities/{aid}/publish", token, {})
     print(f"  活动 ID={aid} 库存={a.seckill_stock} 已发布")
 
     out = Path(a.output).resolve()

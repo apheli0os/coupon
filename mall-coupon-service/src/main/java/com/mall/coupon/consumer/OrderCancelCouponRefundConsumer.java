@@ -15,7 +15,7 @@ public class OrderCancelCouponRefundConsumer {
 
     private final CouponSettlementService settlementService;
 
-    @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL_CANCEL,
+    @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_CANCEL, CommonConstant.MQ_TOPIC_DURABLE_CANCEL},
             groupId = CommonConstant.MQ_GROUP_COUPON_CANCEL_REFUND)
     public void onOrderCancelled(List<SeckillOrderMessage> messages) {
         if (messages == null || messages.isEmpty()) {

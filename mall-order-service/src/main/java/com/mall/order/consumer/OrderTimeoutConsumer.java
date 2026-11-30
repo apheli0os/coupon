@@ -10,7 +10,6 @@ import org.redisson.api.RedissonClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 
@@ -26,7 +25,6 @@ import java.util.concurrent.TimeUnit;
 @RequiredArgsConstructor
 public class OrderTimeoutConsumer {
 
-    private static final long TIMEOUT_MINUTES = 15;
     private static final int BATCH_SIZE = 100;
     private static final int MAX_LOOPS_PER_TICK = 20;
 
@@ -55,14 +53,13 @@ public class OrderTimeoutConsumer {
     }
 
     private void drainExpiredUnpaid() {
-        LocalDateTime threshold = LocalDateTime.now().minusMinutes(TIMEOUT_MINUTES);
         int loops = 0;
         List<SeckillOrder> expired;
         do {
-            expired = orderService.findExpiredUnpaid(threshold, BATCH_SIZE);
+            expired = orderService.findExpiredUnpaid(BATCH_SIZE);
             for (SeckillOrder order : expired) {
                 try {
-                    orderService.cancelBySystem(order.getOrderId());
+                    orderService.cancelExpired(order);
                 } catch (Exception e) {
                     log.error("超时关单失败 orderId={} 将在下轮重试", order.getOrderId(), e);
                 }

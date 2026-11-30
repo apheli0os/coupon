@@ -11,12 +11,14 @@ import org.junit.jupiter.api.Test;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +41,11 @@ class CouponStockReconcileJobTest {
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(valueOps);
+        HashOperations<String, String, String> hashes = mock(HashOperations.class);
+        when(redis.<String, String>opsForHash()).thenReturn(hashes);
+        when(hashes.size(RedisKey.couponClaimHash(100L))).thenReturn(0L);
+        when(hashes.multiGet(RedisKey.couponClaimHash(100L), List.of("1001", "1002")))
+                .thenReturn(Arrays.asList(null, null));
         Cursor<String> emptyCursor = mock(Cursor.class);
         when(emptyCursor.hasNext()).thenReturn(false);
         when(redis.scan(any(ScanOptions.class))).thenReturn(emptyCursor);
@@ -60,7 +67,7 @@ class CouponStockReconcileJobTest {
         when(userCouponMapper.countByTemplate(100L)).thenReturn(2L);
         when(valueOps.get(RedisKey.couponStock(100L))).thenReturn("7");
         when(valueOps.get(RedisKey.couponReconcilePending(100L))).thenReturn(null, "UNDER", "UNDER", "UNDER");
-        when(userCouponMapper.countGroupedByUser(100L)).thenReturn(List.of(
+        when(userCouponMapper.pageClaimCounts(100L, null, 256)).thenReturn(List.of(
                 Map.of("userId", 1001L, "cnt", 1L),
                 Map.of("userId", 1002L, "cnt", 1L)));
 
@@ -71,15 +78,13 @@ class CouponStockReconcileJobTest {
         verify(valueOps).set(eq(RedisKey.couponReconcilePending(100L)), eq("UNDER"), any(Duration.class));
         verify(luaExecutor, never()).execute(any(), any(), any());
 
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK), any(), any(), any(), any(),
-                any(), any(), any(), any())).thenReturn(List.of(1L, 8L));
+        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK), any(), any(Object[].class))).thenReturn(List.of(1L, 8L));
         when(luaExecutor.parse(List.of(1L, 8L))).thenReturn(new long[]{1L, 8L});
 
         job.reconcileSingle(tpl, LocalDateTime.now());
         verify(metrics).recordCouponReconcileAutoFix();
 
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK), any(), any(), any(), any(),
-                any(), any(), any(), any())).thenReturn(List.of(0L, 0L));
+        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK), any(), any(Object[].class))).thenReturn(List.of(0L, 0L));
         when(luaExecutor.parse(List.of(0L, 0L))).thenReturn(new long[]{0L, 0L});
         job.reconcileSingle(tpl, LocalDateTime.now());
         verify(metrics, org.mockito.Mockito.times(1)).recordCouponReconcileAutoFix();
@@ -91,9 +96,23 @@ class CouponStockReconcileJobTest {
         verify(redis).delete(RedisKey.couponReconcilePending(100L));
 
         tpl.setTotal(10);
+        when(hashes.size(RedisKey.couponClaimHash(100L))).thenReturn(2L);
+        when(hashes.multiGet(RedisKey.couponClaimHash(100L), List.of("1001", "1002")))
+                .thenReturn(List.of("1", "1"));
         when(valueOps.get(RedisKey.couponStock(100L))).thenReturn("8");
         job.reconcileSingle(tpl, LocalDateTime.now());
         verify(redis, org.mockito.Mockito.times(2)).delete(RedisKey.couponReconcilePending(100L));
+
+        when(hashes.size(RedisKey.couponClaimHash(100L))).thenReturn(1L);
+        when(hashes.multiGet(RedisKey.couponClaimHash(100L), List.of("1001", "1002")))
+                .thenReturn(Arrays.asList("2", null));
+        when(valueOps.get(RedisKey.couponReconcilePending(100L))).thenReturn(null, "CLAIMS");
+        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK), any(), any(Object[].class)))
+                .thenReturn(List.of(1L, 8L));
+        job.reconcileSingle(tpl, LocalDateTime.now());
+        job.reconcileSingle(tpl, LocalDateTime.now());
+        verify(valueOps).set(eq(RedisKey.couponReconcilePending(100L)), eq("CLAIMS"), any(Duration.class));
+        verify(metrics, org.mockito.Mockito.times(2)).recordCouponReconcileAutoFix();
     }
 
     @Test
@@ -106,7 +125,9 @@ class CouponStockReconcileJobTest {
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
         when(redis.opsForValue()).thenReturn(valueOps);
         Cursor<String> busyCursor = mock(Cursor.class);
-        when(busyCursor.hasNext()).thenReturn(true);
+        when(busyCursor.hasNext()).thenReturn(true, false);
+        when(busyCursor.next()).thenReturn("legacy-token");
+        when(valueOps.multiGet(List.of("legacy-token"))).thenReturn(List.of("PROCESSING:1"));
         when(redis.scan(any(ScanOptions.class))).thenReturn(busyCursor);
         RedissonClient redisson = mock(RedissonClient.class);
         RLock lock = mock(RLock.class);

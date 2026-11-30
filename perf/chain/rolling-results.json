@@ -1,0 +1,51 @@
+{
+  "started_at": "2026-11-29T15:51:25.435Z",
+  "passed": true,
+  "baseline": {
+    "sha256": {
+      "order": "a2407e4e336582f6a01de6e9273f17c822555ce5e296e37c9e624c39bdeeb287",
+      "seckill": "337c91d6ad3b28f35eae74abe00954a1b70791b5660e701a9b67b2c0e1d80388"
+    },
+    "commit": "83488c360776a90b3bc4730761559edb8211a335"
+  },
+  "minimum_free_gib": 7.017051696777344,
+  "legacy_producer": {
+    "activity": "2127067964447551488",
+    "order": "2127067965542264832",
+    "current_order_rows": 1,
+    "durable_activity_rejection": 2002
+  },
+  "legacy_consumer": {
+    "legacy": 1,
+    "durable": 0
+  },
+  "duplicate_replay": {
+    "activity": "2127067919501369344",
+    "order": "2127068022664470528",
+    "source_partition": "2",
+    "source_offset": "0",
+    "preview": "preview-only",
+    "first": "seckill-admission-v2/2/2046",
+    "second": "seckill-admission-v2/2/2047",
+    "final_row_stock_frozen_held_materialized_sold": [
+      1,
+      2,
+      1,
+      1,
+      1,
+      1
+    ]
+  },
+  "rollback": {
+    "old_sale_on_legacy": "2127068108341538816",
+    "old_sale_on_managed_code": 2002,
+    "current_read": "2127068022664470528",
+    "current_sale_after_reopen": "2127068109130047488",
+    "final_remaining_frozen_sold": [
+      1,
+      0,
+      2
+    ]
+  },
+  "finished_at": "2026-11-29T15:52:11.412Z"
+}

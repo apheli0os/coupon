@@ -18,6 +18,8 @@ import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.CouponTemplateAuditService;
+import com.mall.coupon.service.CouponMerchantAccess;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -80,6 +83,7 @@ class CouponTemplateServiceImplTest {
         rLock = mock(RLock.class);
         when(redissonClient.getLock(anyString())).thenReturn(rLock);
         when(rLock.tryLock(anyLong(), anyLong(), any(TimeUnit.class))).thenReturn(true);
+        when(rLock.tryLock(anyLong(), any(TimeUnit.class))).thenReturn(true);
         when(rLock.isHeldByCurrentThread()).thenReturn(true);
         idGenerator = mock(IdGenerator.class);
         multiLevelCache = mock(MultiLevelCache.class);
@@ -97,10 +101,12 @@ class CouponTemplateServiceImplTest {
         bloomFilter = mock(CouponTemplateBloomFilter.class);
         when(bloomFilter.mightContain(anyLong())).thenReturn(true);
         auditService = mock(CouponTemplateAuditService.class);
+        var access = mock(CouponMerchantAccess.class);
+        when(access.visibleTemplates()).thenAnswer(inv -> new LambdaQueryWrapper<CouponTemplate>());
         service = new CouponTemplateServiceImpl(
                 templateMapper, stringRedisTemplate, redissonClient,
                 idGenerator, multiLevelCache, transactionTemplate, luaExecutor,
-                bloomFilter, auditService);
+                bloomFilter, auditService, access);
     }
 
     @Test
@@ -192,14 +198,39 @@ class CouponTemplateServiceImplTest {
         t.setStatus(CouponEnums.TEMPLATE_ACTIVE);
         t.setStartTime(LocalDateTime.now().minusHours(1));
         t.setEndTime(LocalDateTime.now().plusDays(1));
-        when(templateMapper.selectById(1001L)).thenReturn(t);
-        when(stringRedisTemplate.hasKey(RedisKey.couponStock(1001L))).thenReturn(true);
+        when(templateMapper.findForPublish(1001L)).thenReturn(t);
+        when(luaExecutor.parse(anyList())).thenReturn(new long[]{1, 919});
 
         service.publish(1001L);
 
         verify(valueOps, never()).set(eq(RedisKey.couponStock(1001L)), anyString(), any(Duration.class));
         verify(stringRedisTemplate, never()).delete(RedisKey.couponClaimHash(1001L));
+        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH),
+                anyList(), eq("prepare"), eq(0), eq(1000), anyLong());
+        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH),
+                anyList(), eq("activate"), eq(0), eq(0), anyLong());
         verify(rLock).unlock();
+    }
+
+    @Test
+    void frozenInventoryOrLostDraftTransitionNeverOpensClaims() {
+        var template = new CouponTemplate();
+        template.setId(801L);
+        template.setStatus(CouponEnums.TEMPLATE_DRAFT);
+        template.setReceived(0);
+        template.setTotal(10);
+        template.setStartTime(LocalDateTime.now().minusMinutes(1));
+        template.setEndTime(LocalDateTime.now().plusHours(1));
+        when(templateMapper.findForPublish(801L)).thenReturn(template);
+        when(luaExecutor.parse(anyList())).thenReturn(new long[]{-1, 0}, new long[]{1, 10});
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class, () -> service.publish(801L)).getCode());
+        verify(templateMapper, never()).updateStatusIfMatch(anyLong(), anyInt(), anyInt(), any());
+        when(templateMapper.updateStatusIfMatch(eq(801L), eq(CouponEnums.TEMPLATE_DRAFT),
+                eq(CouponEnums.TEMPLATE_ACTIVE), any())).thenReturn(0);
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class, () -> service.publish(801L)).getCode());
+        verify(luaExecutor, never()).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH),
+                anyList(), eq("activate"), eq(0), eq(0), anyLong());
+        verify(auditService, never()).record(anyLong(), eq("PUBLISH"), anyString());
     }
 
     @Test
@@ -209,7 +240,7 @@ class CouponTemplateServiceImplTest {
         t.setStatus(CouponEnums.TEMPLATE_ENDED);
         t.setStartTime(LocalDateTime.now().minusHours(1));
         t.setEndTime(LocalDateTime.now().plusDays(1));
-        when(templateMapper.selectById(1001L)).thenReturn(t);
+        when(templateMapper.findForPublish(1001L)).thenReturn(t);
 
         BizException ex = assertThrows(BizException.class, () -> service.publish(1001L));
         assertEquals(ResultCode.COUPON_ENDED.getCode(), ex.getCode());

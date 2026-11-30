@@ -1,31 +1,56 @@
 package com.mall.coupon;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.constants.CommonConstant;
+import com.mall.common.context.UserContext;
 import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.message.CouponLockRequest;
+import com.mall.common.message.OrderPaidMessage;
+import com.mall.common.message.OrderRefundedMessage;
+import com.mall.common.exception.BizException;
+import com.mall.coupon.controller.CouponTemplateController;
 import com.mall.coupon.consumer.CouponClaimConsumer;
 import com.mall.coupon.consumer.OrderCancelCouponRefundConsumer;
 import com.mall.coupon.domain.entity.CouponSettlement;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
 import com.mall.coupon.domain.entity.UserCoupon;
+import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
+import com.mall.coupon.domain.dto.CouponTemplateIncreaseStockDTO;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
+import com.mall.coupon.job.CouponClaimRecoveryJob;
+import com.mall.coupon.service.CouponClaimReservations;
+import com.mall.coupon.service.CouponService;
+import com.mall.coupon.service.CouponTemplateService;
+import com.mall.coupon.service.CouponMerchantAccess;
+import com.mall.coupon.service.CouponSettlementService;
+import org.apache.kafka.clients.admin.Admin;
+import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -33,13 +58,23 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.awaitility.Awaitility.await;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 
 @SpringBootTest(classes = CouponServiceApplication.class)
+@AutoConfigureMockMvc
+@ActiveProfiles("local")
 class CouponServiceIntegrationIT {
+
+    private static final String ADMIN_ACCESS = java.util.UUID.randomUUID().toString();
 
     private static final MySQLContainer<?> MYSQL =
             new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
                     .withDatabaseName("mall_coupon")
+                    .withCreateContainerCmdModifier(command -> command.getHostConfig().withMemory(640L << 20).withMemorySwap(640L << 20))
                     .withTmpFs(Map.of("/var/lib/mysql", "rw,nosuid,size=512m,mode=1777"))
                     .withCommand(
                             "--character-set-server=utf8mb4",
@@ -53,11 +88,14 @@ class CouponServiceIntegrationIT {
     private static final GenericContainer<?> REDIS =
             new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
                     .withExposedPorts(6379)
+                    .withCreateContainerCmdModifier(command -> command.getHostConfig().withMemory(96L << 20).withMemorySwap(96L << 20))
                     .withCommand("redis-server", "--save", "", "--appendonly", "no");
 
     private static final KafkaContainer KAFKA =
             new KafkaContainer(DockerImageName.parse("apache/kafka:3.7.2"))
                     .withTmpFs(Map.of("/tmp/kraft-combined-logs", "rw,nosuid,size=128m,mode=1777"))
+                    .withCreateContainerCmdModifier(command -> command.getHostConfig().withMemory(512L << 20).withMemorySwap(512L << 20))
+                    .withEnv("KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE", "4194304")
                     .withEnv("KAFKA_HEAP_OPTS", "-Xms128m -Xmx256m");
 
     static {
@@ -69,6 +107,7 @@ class CouponServiceIntegrationIT {
     @DynamicPropertySource
     static void registerProps(DynamicPropertyRegistry registry) {
         registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("mall.demo.admin-key", () -> ADMIN_ACCESS);
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
@@ -106,6 +145,249 @@ class CouponServiceIntegrationIT {
 
     @Autowired
     private StringRedisTemplate redis;
+
+    @Autowired
+    private CouponTemplateService templates;
+
+    @Autowired
+    private CouponService coupons;
+
+    @Autowired
+    private CouponClaimRecoveryJob recovery;
+
+    @Autowired
+    private CouponClaimReservations reservations;
+
+    @Autowired
+    private KafkaListenerEndpointRegistry listeners;
+
+    @Autowired
+    private CouponMerchantAccess merchants;
+
+    @Autowired
+    private CouponTemplateController management;
+
+    @Autowired
+    private CouponSettlementService settlements;
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafka;
+
+    @Autowired
+    private MockMvc http;
+
+    @Autowired
+    private ObjectMapper json;
+
+    @Test
+    void managementEndpointsRequireCurrentMerchantCredentialAndIgnoreClientRoleHeaders() throws Exception {
+        String path = "/api/coupon/templates/merchant-accounts/751/91/credentials";
+        http.perform(get("/api/auth/token").param("userId", "751").param("role", "MERCHANT"))
+                .andExpect(jsonPath("$.code").value(403));
+        String user = tokenAs("751", "USER");
+        http.perform(post(path).header("Authorization", "Bearer " + user).header("X-User-Role", "ADMIN"))
+                .andExpect(jsonPath("$.code").value(403));
+        String admin = tokenAs("1", "ADMIN");
+        String binding = http.perform(post(path).header("Authorization", "Bearer " + admin))
+                .andExpect(jsonPath("$.code").value(0)).andReturn().getResponse().getContentAsString();
+        String secret = json.readTree(binding).get("data").asText();
+        String credentials = json.writeValueAsString(Map.of("userId", 751, "secret", secret));
+        String login = http.perform(post("/api/auth/merchant-token").contentType("application/json").content(credentials))
+                .andExpect(jsonPath("$.code").value(0)).andReturn().getResponse().getContentAsString();
+        String merchant = json.readTree(login).get("data").asText();
+        http.perform(get("/api/coupon/templates/page").header("Authorization", "Bearer " + merchant))
+                .andExpect(jsonPath("$.code").value(0)).andExpect(jsonPath("$.data.records").isEmpty());
+        http.perform(post(path).header("Authorization", "Bearer " + merchant)).andExpect(jsonPath("$.code").value(403));
+        http.perform(post(path).header("Authorization", "Bearer " + admin)).andExpect(jsonPath("$.code").value(0));
+        http.perform(get("/api/coupon/templates/page").header("Authorization", "Bearer " + merchant))
+                .andExpect(jsonPath("$.code").value(403));
+        http.perform(post("/api/auth/merchant-token").contentType("application/json").content(credentials))
+                .andExpect(jsonPath("$.code").value(401));
+    }
+
+    private String tokenAs(String user, String role) throws Exception {
+        var request = get("/api/auth/token").param("userId", user).param("role", role);
+        if ("ADMIN".equals(role)) {
+            request.header("X-Demo-Admin-Key", ADMIN_ACCESS);
+        }
+        String reply = http.perform(request).andExpect(jsonPath("$.code").value(0))
+                .andReturn().getResponse().getContentAsString();
+        return json.readTree(reply).get("data").asText();
+    }
+
+    @Test
+    void twoMerchantsWithIdenticalOffersCannotManageOrChargeEachOthersCoupon() throws Exception {
+        UserContext.set(1L, CommonConstant.ROLE_ADMIN);
+        String firstKey = merchants.bind(811L, 81L);
+        String secondKey = merchants.bind(822L, 82L);
+        var terms = new CouponTemplateCreateDTO();
+        terms.setName("同名店铺券");
+        terms.setType(CouponEnums.TYPE_FIXED);
+        terms.setDiscountValue(BigDecimal.ONE);
+        terms.setTotal(3);
+        terms.setTarget(CouponEnums.TARGET_PRODUCT);
+        terms.setProductCode("same-code");
+        terms.setStartTime(LocalDateTime.now().minusHours(1));
+        terms.setEndTime(LocalDateTime.now().plusDays(1));
+        Long first = null;
+        Long second = null;
+        try {
+            UserContext.set(811L, CommonConstant.ROLE_MERCHANT, merchants.authenticate(811, firstKey));
+            first = management.create(terms).getData();
+            long firstTemplate = first;
+            UserContext.set(822L, CommonConstant.ROLE_MERCHANT, merchants.authenticate(822, secondKey));
+            second = management.create(terms).getData();
+            assertNull(management.detail(firstTemplate).getData());
+            assertThrows(BizException.class, () -> management.publish(firstTemplate));
+            var increase = new CouponTemplateIncreaseStockDTO();
+            increase.setDelta(1);
+            assertThrows(BizException.class, () -> management.increaseStock(firstTemplate, increase));
+            assertThrows(BizException.class, () -> management.audits(firstTemplate));
+            assertEquals(List.of(second), management.list().getData().stream().map(CouponTemplate::getId).toList());
+            UserContext.set(811L, CommonConstant.ROLE_MERCHANT, merchants.authenticate(811, firstKey));
+            management.publish(firstTemplate);
+            UserContext.set(981L, CommonConstant.ROLE_USER);
+            assertNull(management.detail(second).getData());
+            coupons.claim(firstTemplate);
+            await().atMost(Duration.ofSeconds(45)).until(() -> userCouponMapper.countByUserAndTemplate(981L, firstTemplate) == 1L);
+            var held = userCouponMapper.selectOne(new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<UserCoupon>()
+                    .eq(UserCoupon::getUserId, 981L).eq(UserCoupon::getTemplateId, firstTemplate));
+            assertEquals(81L, held.getMerchantId());
+            var lock = new CouponLockRequest();
+            lock.setUserId(981L);
+            lock.setUserCouponId(held.getId());
+            lock.setOrderId("merchant-refund-test");
+            lock.setOrderAmount(BigDecimal.TEN);
+            lock.setProductCode("same-code");
+            lock.setMerchantId(82L);
+            assertThrows(BizException.class, () -> settlements.lockCoupon(lock));
+            lock.setMerchantId(81L);
+            assertEquals(81L, settlements.lockCoupon(lock).getMerchantId());
+            var paid = new OrderPaidMessage();
+            paid.setOrderId(lock.getOrderId());
+            paid.setUserId(981L);
+            paid.setCouponId(held.getId());
+            paid.setPayTime(LocalDateTime.now());
+            var refund = new OrderRefundedMessage();
+            refund.setUserId(981L);
+            refund.setOrderId(lock.getOrderId());
+            refund.setRefundId("refund-once");
+            try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+                deliverAndWait(admin, CommonConstant.MQ_TOPIC_ORDER_PAID, CommonConstant.MQ_GROUP_COUPON_ORDER_PAID, lock.getOrderId(), paid);
+                assertEquals(CouponEnums.SETTLEMENT_SETTLED, settlementMapper.selectByOrderAndCoupon(981L, lock.getOrderId(), held.getId()).getStatus());
+                deliverAndWait(admin, CommonConstant.MQ_TOPIC_ORDER_REFUNDED, CommonConstant.MQ_GROUP_COUPON_ORDER_REFUNDED, lock.getOrderId(), refund);
+                deliverAndWait(admin, CommonConstant.MQ_TOPIC_ORDER_PAID, CommonConstant.MQ_GROUP_COUPON_ORDER_PAID, lock.getOrderId(), paid);
+                deliverAndWait(admin, CommonConstant.MQ_TOPIC_ORDER_REFUNDED, CommonConstant.MQ_GROUP_COUPON_ORDER_REFUNDED, lock.getOrderId(), refund);
+            }
+            var row = settlementMapper.selectByOrderAndCoupon(981L, lock.getOrderId(), held.getId());
+            assertEquals(CouponEnums.SETTLEMENT_REFUNDED, row.getStatus());
+            assertEquals(81L, row.getIssuerMerchantId());
+            assertEquals(81L, row.getOrderMerchantId());
+            assertEquals("refund-once", row.getRefundId());
+            assertEquals(CouponEnums.COUPON_UNUSED, userCouponMapper.selectById(held.getId()).getStatus());
+            redis.delete(RedisKey.couponStock(firstTemplate));
+            assertThrows(BizException.class, () -> templates.publish(firstTemplate));
+            UserContext.set(1L, CommonConstant.ROLE_ADMIN);
+            assertEquals(2L, management.recoverStock(firstTemplate).getData());
+            templates.publish(firstTemplate);
+            assertEquals("2", redis.opsForValue().get(RedisKey.couponStock(firstTemplate)));
+            assertEquals("1", redis.opsForHash().get(RedisKey.couponClaimHash(firstTemplate), "981"));
+        } finally {
+            UserContext.clear();
+            if (first != null) {
+                templateMapper.deleteById(first);
+            }
+            if (second != null) {
+                templateMapper.deleteById(second);
+            }
+        }
+    }
+
+    private void deliverAndWait(Admin admin, String topic, String group, String orderId, Object message) throws Exception {
+        var record = kafka.send(topic, orderId, message).get(10, java.util.concurrent.TimeUnit.SECONDS).getRecordMetadata();
+        var partition = new TopicPartition(topic, record.partition());
+        await().atMost(Duration.ofSeconds(30)).until(() -> {
+            var committed = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                    .get(3, java.util.concurrent.TimeUnit.SECONDS).get(partition);
+            return committed != null && committed.offset() > record.offset();
+        });
+    }
+
+    @Test
+    void acceptedClaimSurvivesStoppedConsumerAndLaterBrokerReplay() throws Exception {
+        long user = 95109L;
+        var template = new CouponTemplateCreateDTO();
+        template.setName("领券积压回归");
+        template.setType(CouponEnums.TYPE_FIXED);
+        template.setDiscountValue(BigDecimal.ONE);
+        template.setTotal(1);
+        template.setStartTime(LocalDateTime.now().minusHours(1));
+        template.setEndTime(LocalDateTime.now().plusDays(2));
+        long templateId = templates.create(template);
+        var listener = listeners.getListenerContainers().stream()
+                .filter(item -> CommonConstant.MQ_GROUP_COUPON_CLAIM.equals(item.getGroupId()))
+                .findFirst().orElseThrow();
+        try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            listener.stop();
+            UserContext.set(user);
+            templates.publish(templateId);
+            String due = RedisKey.couponClaimsDue(templateId);
+            String payloads = RedisKey.couponClaimPayloads(templateId);
+            var abandoned = new CouponClaimMessage();
+            abandoned.setId(951091L);
+            abandoned.setUserId(user);
+            abandoned.setTemplateId(templateId);
+            abandoned.setReservationTracked(true);
+            assertEquals(0L, reservations.reserve(abandoned, 1));
+            redis.opsForZSet().add(due, "951091", 0);
+            recovery.recover();
+            assertNull(userCouponMapper.selectById(abandoned.getId()));
+            assertEquals("1", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            coupons.claim(templateId);
+            var partition = new TopicPartition(CommonConstant.MQ_TOPIC_COUPON_CLAIM, 0);
+            long acknowledged = admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get()
+                    .get(partition).offset();
+            var ids = redis.opsForZSet().range(due, 0, -1);
+            assertNotNull(ids);
+            assertEquals(1, ids.size());
+            String id = ids.iterator().next();
+            String payload = redis.<String, String>opsForHash().get(payloads, id);
+            assertNotNull(payload);
+            assertNull(userCouponMapper.selectById(Long.valueOf(id)));
+            redis.opsForHash().put(payloads, "broken-0", "{");
+            for (int n = 0; n < 100; n++) {
+                redis.opsForZSet().add(due, "broken-" + n, 0);
+            }
+            redis.opsForZSet().add(due, id, 1);
+            recovery.recover();
+            recovery.recover();
+            assertEquals(user, userCouponMapper.selectById(Long.valueOf(id)).getUserId());
+            assertEquals("{", redis.opsForHash().get(payloads, "broken-0"));
+            assertEquals(100L, redis.opsForZSet().zCard(due));
+            redis.opsForHash().put(payloads, id, payload);
+            redis.opsForValue().set(RedisKey.couponClaimToken(templateId, Long.parseLong(id)), "PROCESSING:" + id);
+            redis.opsForZSet().add(due, id, 0);
+            recovery.recover();
+            assertNull(redis.opsForZSet().score(due, id));
+            listener.start();
+            await().atMost(Duration.ofSeconds(60)).until(() -> {
+                var committed = admin.listConsumerGroupOffsets(CommonConstant.MQ_GROUP_COUPON_CLAIM)
+                        .partitionsToOffsetAndMetadata().get().get(partition);
+                return committed != null && committed.offset() >= acknowledged;
+            });
+            assertEquals(1L, userCouponMapper.countByUserAndTemplate(user, templateId));
+            assertEquals(1, templateMapper.selectById(templateId).getReceived());
+            assertEquals("0", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            assertEquals("1", redis.opsForHash().get(RedisKey.couponClaimHash(templateId), String.valueOf(user)));
+        } finally {
+            UserContext.clear();
+            if (!listener.isRunning()) {
+                listener.start();
+            }
+            redis.delete(List.of(RedisKey.couponClaimsDue(templateId), RedisKey.couponClaimPayloads(templateId)));
+            templateMapper.deleteById(templateId);
+        }
+    }
 
     @Test
     void replayAfterLegacyGuardExpiryCannotReturnAnotherCouponFromTheSameUser() {
@@ -168,6 +450,9 @@ class CouponServiceIntegrationIT {
         assertEquals(0, userCouponMapper.batchInsertIgnore(List.of(active)));
         assertEquals(1L, userCouponMapper.countByTemplate(1001L));
         assertEquals(1, userCouponMapper.countGroupedByUser(1001L).size());
+        assertEquals(1, userCouponMapper.pageClaimCounts(1001L, null, 1).size());
+        assertEquals(0, userCouponMapper.pageClaimCounts(1001L, 10001L, 1).size());
+        assertEquals(List.of(10001L), userCouponMapper.existingClaimUsers(1001L, List.of(10001L, 10002L)));
 
         assertEquals(1, userCouponMapper.lockCoupon(90001L, 10001L, "ORD-IT-LOCK"));
         assertEquals(CouponEnums.COUPON_LOCKED, userCouponMapper.selectById(90001L).getStatus());

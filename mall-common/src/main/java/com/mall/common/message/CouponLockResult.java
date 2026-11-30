@@ -19,4 +19,5 @@ public class CouponLockResult implements Serializable {
     private BigDecimal threshold;
     private Integer target;
     private String productCode;
+    private Long merchantId;
 }

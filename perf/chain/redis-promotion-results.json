@@ -1,0 +1,400 @@
+{
+  "startedAt": "2026-11-29T14:11:39.233Z",
+  "finishedAt": "2026-11-29T14:12:13.123Z",
+  "dockerVersion": "28.5.1",
+  "redisImage": "redis:7.2-alpine",
+  "imageId": "sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335",
+  "admissionScriptSha256": "3212f30a3ba97893b3ce7285f357d665805e34a8729b3ab4f0d416f8c57012c1",
+  "publishScriptSha256": "a37dcb17c122a1ec2ffd311ff19bb662889e2b60d11a572e7dccb6ce72dcf54a",
+  "hostReserveGiB": 4.5,
+  "minimumSampledFreeGiB": 6.21,
+  "containersAfterCleanup": 0,
+  "networksAfterCleanup": 0,
+  "runs": [
+    {
+      "mode": "synced",
+      "activityId": "77001",
+      "redisVersion": "7.2.17",
+      "initialStock": 64,
+      "witnessed": 4,
+      "applicationProtocol": "direct Redis admission Lua success + exact GET receipt, host fsync",
+      "replicationBeforeKill": {
+        "primaryOffset": "4860",
+        "replicaOffset": "4860",
+        "connectedReplicas": "1",
+        "link": "up"
+      },
+      "preKillPrimary": {
+        "matched": 4,
+        "buckets": [
+          3,
+          3,
+          3,
+          3,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ]
+      },
+      "afterManualPromotion": {
+        "role": "master",
+        "commandToRoleReadMs": 260,
+        "buckets": [
+          3,
+          3,
+          3,
+          3,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "matched": 4,
+        "lost": [],
+        "rows": [
+          {
+            "order": "9100000000000000000",
+            "user": "89000000",
+            "request": "1d9b418c-bf3c-4fc0-9d7c-c65c7831391f",
+            "primaryBucket": 0,
+            "waitReplicas": 1,
+            "receiptOrder": "9100000000000000000",
+            "ownerOrder": "9100000000000000000",
+            "userPresent": true,
+            "duePresent": true,
+            "reservation": [
+              "PENDING",
+              "89000000",
+              "0"
+            ]
+          },
+          {
+            "order": "9100000000000000001",
+            "user": "89000001",
+            "request": "9f68e5a2-59f9-4f59-bad2-ff292081e7e2",
+            "primaryBucket": 1,
+            "waitReplicas": 1,
+            "receiptOrder": "9100000000000000001",
+            "ownerOrder": "9100000000000000001",
+            "userPresent": true,
+            "duePresent": true,
+            "reservation": [
+              "PENDING",
+              "89000001",
+              "1"
+            ]
+          },
+          {
+            "order": "9100000000000000002",
+            "user": "89000002",
+            "request": "72b102f1-9142-4582-ad37-8bd8cbb73124",
+            "primaryBucket": 2,
+            "waitReplicas": 1,
+            "receiptOrder": "9100000000000000002",
+            "ownerOrder": "9100000000000000002",
+            "userPresent": true,
+            "duePresent": true,
+            "reservation": [
+              "PENDING",
+              "89000002",
+              "2"
+            ]
+          },
+          {
+            "order": "9100000000000000003",
+            "user": "89000003",
+            "request": "16ef2d22-2297-475b-b2ad-a90a0e7d0f2d",
+            "primaryBucket": 3,
+            "waitReplicas": 1,
+            "receiptOrder": "9100000000000000003",
+            "ownerOrder": "9100000000000000003",
+            "userPresent": true,
+            "duePresent": true,
+            "reservation": [
+              "PENDING",
+              "89000003",
+              "3"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "mode": "lagged",
+      "activityId": "77002",
+      "redisVersion": "7.2.17",
+      "initialStock": 64,
+      "witnessed": 4,
+      "applicationProtocol": "direct Redis admission Lua success + exact GET receipt, host fsync",
+      "replicationBeforeKill": {
+        "primaryOffset": "4846",
+        "replicaOffset": "2464",
+        "connectedReplicas": "0",
+        "link": "down"
+      },
+      "preKillPrimary": {
+        "matched": 4,
+        "buckets": [
+          3,
+          3,
+          3,
+          3,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ]
+      },
+      "afterManualPromotion": {
+        "role": "master",
+        "commandToRoleReadMs": 208,
+        "buckets": [
+          3,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4,
+          4
+        ],
+        "matched": 1,
+        "lost": [
+          "9100000000000000001",
+          "9100000000000000002",
+          "9100000000000000003"
+        ],
+        "rows": [
+          {
+            "order": "9100000000000000000",
+            "user": "89000000",
+            "request": "0284ade3-40e5-4c37-94d8-b83ed3bae413",
+            "primaryBucket": 0,
+            "waitReplicas": 1,
+            "receiptOrder": "9100000000000000000",
+            "ownerOrder": "9100000000000000000",
+            "userPresent": true,
+            "duePresent": true,
+            "reservation": [
+              "PENDING",
+              "89000000",
+              "0"
+            ]
+          },
+          {
+            "order": "9100000000000000001",
+            "user": "89000001",
+            "request": "06be556c-32b6-437a-8a48-39618212948d",
+            "primaryBucket": 1,
+            "waitReplicas": 0,
+            "receiptOrder": null,
+            "ownerOrder": null,
+            "userPresent": false,
+            "duePresent": false,
+            "reservation": null
+          },
+          {
+            "order": "9100000000000000002",
+            "user": "89000002",
+            "request": "6948ab37-e2bc-47d6-a7b4-2a9740a4c8ce",
+            "primaryBucket": 2,
+            "waitReplicas": 0,
+            "receiptOrder": null,
+            "ownerOrder": null,
+            "userPresent": false,
+            "duePresent": false,
+            "reservation": null
+          },
+          {
+            "order": "9100000000000000003",
+            "user": "89000003",
+            "request": "7db6206f-aae8-4f07-97b6-4d7156651c64",
+            "primaryBucket": 3,
+            "waitReplicas": 0,
+            "receiptOrder": null,
+            "ownerOrder": null,
+            "userPresent": false,
+            "duePresent": false,
+            "reservation": null
+          }
+        ]
+      }
+    }
+  ],
+  "waitGuardExperiment": {
+    "startedAt": "2026-11-29T14:14:29.330Z",
+    "finishedAt": "2026-11-29T14:14:54.032Z",
+    "dockerVersion": "28.5.1",
+    "redisImage": "redis:7.2-alpine",
+    "imageId": "sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335",
+    "admissionScriptSha256": "3212f30a3ba97893b3ce7285f357d665805e34a8729b3ab4f0d416f8c57012c1",
+    "publishScriptSha256": "a37dcb17c122a1ec2ffd311ff19bb662889e2b60d11a572e7dccb6ce72dcf54a",
+    "hostReserveGiB": 4.5,
+    "minimumSampledFreeGiB": 7.33,
+    "containersAfterCleanup": 0,
+    "networksAfterCleanup": 0,
+    "runs": [
+      {
+        "mode": "wait-guard",
+        "activityId": "77003",
+        "redisVersion": "7.2.17",
+        "initialStock": 64,
+        "witnessed": 4,
+        "clientResults": {
+          "accepted": 1,
+          "unknown": 3,
+          "acceptedMatchedOnNewPrimary": 1,
+          "unknownWithExactReceiptOnNewPrimary": 0,
+          "unknownWithMissingOriginalKeyOnNewPrimary": 3
+        },
+        "applicationProtocol": "same connection EVALSHA reserve, WAIT 1 500; accepted only for WAIT >= 1; fsync classified outcomes",
+        "replicationBeforeKill": {
+          "primaryOffset": "4846",
+          "replicaOffset": "2450",
+          "connectedReplicas": "0",
+          "link": "down"
+        },
+        "preKillPrimary": {
+          "matched": 4,
+          "buckets": [
+            3,
+            3,
+            3,
+            3,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ]
+        },
+        "afterManualPromotion": {
+          "role": "master",
+          "commandToRoleReadMs": 210,
+          "buckets": [
+            3,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ],
+          "matched": 1,
+          "lost": [
+            "9100000000000000001",
+            "9100000000000000002",
+            "9100000000000000003"
+          ],
+          "rows": [
+            {
+              "order": "9100000000000000000",
+              "user": "89000000",
+              "request": "63919d0d-f194-438e-98df-f178e7a053f2",
+              "primaryBucket": 0,
+              "waitReplicas": 1,
+              "clientOutcome": "accepted",
+              "receiptOrder": "9100000000000000000",
+              "ownerOrder": "9100000000000000000",
+              "userPresent": true,
+              "duePresent": true,
+              "reservation": [
+                "PENDING",
+                "89000000",
+                "0"
+              ]
+            },
+            {
+              "order": "9100000000000000001",
+              "user": "89000001",
+              "request": "b87fdc23-c257-452e-83e1-a6f130b6b7ac",
+              "primaryBucket": 1,
+              "waitReplicas": 0,
+              "clientOutcome": "unknown",
+              "receiptOrder": null,
+              "ownerOrder": null,
+              "userPresent": false,
+              "duePresent": false,
+              "reservation": null
+            },
+            {
+              "order": "9100000000000000002",
+              "user": "89000002",
+              "request": "9cd37cb9-27ea-48fc-b332-047ed6fe4208",
+              "primaryBucket": 2,
+              "waitReplicas": 0,
+              "clientOutcome": "unknown",
+              "receiptOrder": null,
+              "ownerOrder": null,
+              "userPresent": false,
+              "duePresent": false,
+              "reservation": null
+            },
+            {
+              "order": "9100000000000000003",
+              "user": "89000003",
+              "request": "0f3a2b4d-4095-4af8-9994-6a478dcb86e7",
+              "primaryBucket": 3,
+              "waitReplicas": 0,
+              "clientOutcome": "unknown",
+              "receiptOrder": null,
+              "ownerOrder": null,
+              "userPresent": false,
+              "duePresent": false,
+              "reservation": null
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -2,7 +2,10 @@
   <div class="page">
     <div class="page-header">
       <div><h1 class="page-title">券模板管理</h1><div class="page-subtitle">创建、发布优惠券模板，支持条件分页、动态控量与规则配置</div></div>
-      <el-button type="primary" @click="openCreate">新建模板</el-button>
+      <div>
+        <el-button v-if="auth.isAdmin" @click="bindVisible = true">绑定商家账号</el-button>
+        <el-button v-if="auth.canManageTemplates" type="primary" @click="openCreate">新建模板</el-button>
+      </div>
     </div>
     <div class="card">
       <div class="toolbar">
@@ -24,6 +27,9 @@
       <el-table :data="records" v-loading="loading" empty-text="暂无模板，点击右上角新建">
         <el-table-column prop="id" label="ID" width="150" show-overflow-tooltip />
         <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
+        <el-table-column label="发行方" min-width="110">
+          <template #default="{ row }">{{ row.merchantId ? '商家 ' + row.merchantId : '平台' }}</template>
+        </el-table-column>
         <el-table-column label="优惠" width="190">
           <template #default="{ row }">{{ formatDiscount(row) }}</template>
         </el-table-column>
@@ -49,9 +55,9 @@
         <el-table-column label="操作" width="230" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="claim(row)">领一张</el-button>
-            <el-button v-if="row.status === 0" link type="success" @click="publish(row)">发布</el-button>
-            <el-button v-if="row.status === 0 || row.status === 1" link type="warning" @click="openIncrease(row)">增发库存</el-button>
-            <el-button v-if="row.status === 0 || row.status === 1" link type="danger" @click="terminate(row)">终止</el-button>
+            <el-button v-if="auth.canManageTemplates && row.status === 0" link type="success" @click="publish(row)">发布</el-button>
+            <el-button v-if="auth.canManageTemplates && row.status !== 2" link type="warning" @click="openIncrease(row)">增发库存</el-button>
+            <el-button v-if="auth.canManageTemplates && row.status !== 2" link type="danger" @click="terminate(row)">终止</el-button>
             <el-button link @click="detail(row)">详情</el-button>
           </template>
         </el-table-column>
@@ -109,6 +115,20 @@
       <template #footer><el-button @click="createVisible=false">取消</el-button><el-button type="primary" :loading="saving" @click="submitCreate">创建</el-button></template>
     </el-dialog>
 
+    <el-dialog v-model="bindVisible" title="绑定商家账号" width="460px" @closed="issuedSecret = ''">
+      <el-form label-width="90px" @submit.prevent>
+        <el-form-item label="用户 ID"><el-input v-model.trim="merchantUser" inputmode="numeric" /></el-form-item>
+        <el-form-item label="商家 ID"><el-input v-model.trim="merchantId" inputmode="numeric" /></el-form-item>
+        <el-form-item v-if="issuedSecret" label="商家密钥"><el-input :model-value="issuedSecret" readonly /></el-form-item>
+      </el-form>
+      <p v-if="issuedSecret">请把密钥交给该账号持有人。关闭后仅能重新签发。</p>
+      <p v-else>重新绑定会轮换该账号的密钥，原商家登录凭据随即失效。</p>
+      <template #footer>
+        <el-button v-if="issuedSecret" @click="bindVisible = false">完成</el-button>
+        <el-button v-else type="primary" @click="bindAccount">确认绑定</el-button>
+      </template>
+    </el-dialog>
+
     <el-dialog v-model="increaseVisible" title="增发库存" width="420px">
       <div style="margin-bottom:12px">模板：<span class="code">{{ increaseRow?.id }}</span></div>
       <el-form label-width="100px">
@@ -141,12 +161,27 @@ import { ref, reactive, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   pageTemplates, createTemplate, publishTemplate, claimCoupon,
-  increaseTemplateStock, terminateTemplate,
+  increaseTemplateStock, terminateTemplate, bindMerchantAccount,
 } from '@/api'
+import { useAuthStore } from '@/stores/auth'
 import { COUPON_STATUS, COUPON_TARGET } from '@/types'
 import type { CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery } from '@/types'
 
 const loading = ref(false)
+const auth = useAuthStore()
+const bindVisible = ref(false)
+const merchantUser = ref('')
+const merchantId = ref('')
+const issuedSecret = ref('')
+
+async function bindAccount() {
+  if (![merchantUser.value, merchantId.value].every(id => /^[1-9]\d{0,18}$/.test(id))) {
+    ElMessage.warning('请输入正整数用户 ID 和商家 ID')
+    return
+  }
+  issuedSecret.value = await bindMerchantAccount(merchantUser.value, merchantId.value)
+  ElMessage.success('商家账号已绑定')
+}
 const records = ref<CouponTemplate[]>([])
 const pageTotal = ref(0)
 const query = reactive<CouponTemplatePageQuery>({ pageNum: 1, pageSize: 20, name: '', type: undefined, status: undefined, target: undefined, productCode: '' })

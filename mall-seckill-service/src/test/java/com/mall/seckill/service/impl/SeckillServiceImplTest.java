@@ -1,36 +1,36 @@
 package com.mall.seckill.service.impl;
 
+import com.mall.common.R;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.util.IdGenerator;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.feign.OrderFeignClient;
+import com.mall.seckill.feign.fallback.OrderFeignClientFallbackFactory;
 import com.mall.seckill.service.SeckillActivityService;
-import org.apache.kafka.clients.producer.RecordMetadata;
-import org.apache.kafka.common.TopicPartition;
+import com.mall.seckill.service.AdmissionInventory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.support.SendResult;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -38,7 +38,7 @@ class SeckillServiceImplTest {
 
     private SeckillActivityService activityService;
     private SeckillReservationStore reservations;
-    private KafkaTemplate<String, Object> kafkaTemplate;
+    private AdmissionInventory admissions;
     private IdGenerator idGenerator;
     private OrderFeignClient orderFeignClient;
     private BusinessMetrics metrics;
@@ -49,12 +49,12 @@ class SeckillServiceImplTest {
     void setUp() {
         activityService = mock(SeckillActivityService.class);
         reservations = mock(SeckillReservationStore.class);
-        kafkaTemplate = mock(KafkaTemplate.class);
+        admissions = mock(AdmissionInventory.class);
         idGenerator = mock(IdGenerator.class);
         orderFeignClient = mock(OrderFeignClient.class);
         metrics = mock(BusinessMetrics.class);
         seckillService = new SeckillServiceImpl(
-                activityService, reservations, kafkaTemplate,
+                activityService, reservations, admissions,
                 idGenerator, orderFeignClient, metrics);
         UserContext.set(1001L);
     }
@@ -65,49 +65,91 @@ class SeckillServiceImplTest {
     }
 
     @Test
-    void seckill_shouldResolveUnclaimedReservationWhenKafkaSendFails() {
-        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
-        when(reservations.reserve(any(SeckillOrderMessage.class))).thenReturn(new long[]{0L, 4L});
-        when(idGenerator.nextIdStr()).thenReturn("ORD-9001");
-        when(kafkaTemplate.send(anyString(), eq("ORD-9001"), any()))
-                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("timeout")));
+    void retriesReturnTheOriginalReceiptWithoutOpeningTheActivityOrPublishingAgain() {
+        when(admissions.receipt(2001L, 1001L, "client-123")).thenReturn("9007199254740993");
 
-        BizException ex = assertThrows(BizException.class, () -> seckillService.seckill(2001L));
-        assertEquals(ResultCode.MQ_SEND_FAILED.getCode(), ex.getCode());
-        verify(reservations).confirmClaimOrRelease(2001L, "ORD-9001");
+        assertEquals("9007199254740993", seckillService.seckill(2001L, "client-123"));
+        verifyNoInteractions(activityService, idGenerator, reservations);
     }
 
     @Test
-    void seckill_shouldReturnOrderIdWhenConsumerAlreadyClaimedReservationOnKafkaTimeout() {
-        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
-        when(reservations.reserve(any(SeckillOrderMessage.class))).thenReturn(new long[]{0L, 4L});
-        when(idGenerator.nextIdStr()).thenReturn("ORD-9002");
-        when(kafkaTemplate.send(anyString(), eq("ORD-9002"), any()))
-                .thenReturn(CompletableFuture.failedFuture(new RuntimeException("ack timeout")));
-        when(reservations.confirmClaimOrRelease(2001L, "ORD-9002")).thenReturn(true);
-
-        String orderId = seckillService.seckill(2001L);
-        assertEquals("ORD-9002", orderId);
+    void existingLegacyReceiptRemainsReadable() {
+        when(reservations.findRequestReceipt(2001L, 1001L, "old")).thenReturn("old-order");
+        assertEquals("old-order", seckillService.seckill(2001L, "old"));
+        verifyNoInteractions(activityService, idGenerator);
     }
 
     @Test
-    void seckill_shouldPropagateProductCodeInOrderMessage() {
-        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
-        when(reservations.reserve(any(SeckillOrderMessage.class))).thenReturn(new long[]{0L, 4L});
-        when(idGenerator.nextIdStr()).thenReturn("ORD-9003");
-        SendResult<String, Object> sendResult = new SendResult<>(
-                null,
-                new RecordMetadata(new TopicPartition(CommonConstant.MQ_TOPIC_SECKILL, 0), 0, 0, 0, 0, 0));
-        when(kafkaTemplate.send(anyString(), eq("ORD-9003"), any()))
-                .thenReturn(CompletableFuture.completedFuture(sendResult));
+    void rejectsAnInvalidRequestIdBeforeReservingStock() {
+        assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class,
+                () -> seckillService.seckill(2001L, " ")).getCode());
+        verifyNoInteractions(reservations, admissions);
+    }
 
-        String orderId = seckillService.seckill(2001L);
-        assertEquals("ORD-9003", orderId);
-        ArgumentCaptor<SeckillOrderMessage> captor = ArgumentCaptor.forClass(SeckillOrderMessage.class);
-        verify(kafkaTemplate).send(eq(CommonConstant.MQ_TOPIC_SECKILL), eq("ORD-9003"), captor.capture());
-        assertEquals("SKU-2026-001", captor.getValue().getProductCode());
-        assertEquals(4, captor.getValue().getStockBucket());
-        assertTrue(captor.getValue().getReservationTracked());
+    @Test
+    void propagatesProductAndOriginalRequestIdentityIntoTheDurableLedger() {
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        when(idGenerator.nextIdStr()).thenReturn("candidate");
+        when(admissions.accept(any(), eq("key"))).thenReturn("first-order");
+        assertEquals("first-order", seckillService.seckill(2001L, "key"));
+        var message = ArgumentCaptor.forClass(SeckillOrderMessage.class);
+        verify(admissions).accept(message.capture(), eq("key"));
+        assertEquals("SKU-2026-001", message.getValue().getProductCode());
+        assertEquals(SeckillOrderMessage.DURABLE_STOCK_BUCKET, message.getValue().getStockBucket());
+        assertTrue(message.getValue().getDurableAdmission());
+    }
+
+    @Test
+    void resultWaitsForTheAcceptedOrderEvenWhenAnOlderServerReturnsTheCancelledOrder() {
+        OrderQueryResult previous = new OrderQueryResult();
+        previous.setOrderId("previous");
+        previous.setStatus(2);
+        OrderQueryResult current = new OrderQueryResult();
+        current.setOrderId("current");
+        current.setStatus(0);
+        when(orderFeignClient.findByActivity(2001L, 1001L, "current"))
+                .thenReturn(R.ok(previous)).thenReturn(R.ok(null)).thenReturn(R.ok(current));
+
+        assertNull(seckillService.result(2001L, "current").getOrderId());
+        assertNull(seckillService.result(2001L, "current").getOrderId());
+        assertEquals("current", seckillService.result(2001L, "current").getOrderId());
+    }
+
+    @Test
+    void onlyReportsAReleaseForTheRequestedReceipt() {
+        OrderQueryResult released = new OrderQueryResult();
+        released.setReceiptOrderId("old");
+        released.setReleaseReason(ReleaseReason.RESERVATION_EXPIRED);
+        when(orderFeignClient.findByActivity(2001L, 1001L, "old")).thenReturn(R.ok(released));
+        when(orderFeignClient.findByActivity(2001L, 1001L, "new")).thenReturn(R.ok(released));
+
+        var result = seckillService.result(2001L, "old");
+        assertNull(result.getOrderId());
+        assertEquals("old", result.getReceiptOrderId());
+        assertEquals(ReleaseReason.RESERVATION_EXPIRED, result.getReleaseReason());
+        assertNull(seckillService.result(2001L, "new").getReleaseReason());
+    }
+
+    @Test
+    void resultWithoutReceiptKeepsTheActivityLookupAndReportsCancellation() {
+        OrderQueryResult previous = new OrderQueryResult();
+        previous.setOrderId("previous");
+        previous.setStatus(2);
+        when(orderFeignClient.findByActivity(2001L, 1001L, null)).thenReturn(R.ok(previous));
+
+        var result = seckillService.result(2001L, null);
+        assertEquals("previous", result.getOrderId());
+        assertEquals("订单已取消", result.getMessage());
+    }
+
+    @Test
+    void unavailableOrderServiceIsDistinguishableFromAnOrderThatIsNotYetVisible() {
+        var unavailable = new OrderFeignClientFallbackFactory().create(new RuntimeException("timeout"));
+        when(orderFeignClient.findByActivity(2001L, 1001L, "current"))
+                .thenReturn(unavailable.findByActivity(2001L, 1001L, "current"));
+
+        BizException error = assertThrows(BizException.class, () -> seckillService.result(2001L, "current"));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), error.getCode());
     }
 
     private SeckillActivity activeActivity(long id) {

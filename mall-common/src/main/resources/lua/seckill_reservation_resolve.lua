@@ -18,9 +18,19 @@ end
 if retryDelay == 0 and state == 'PROCESSING' then
   return {2, 0}
 end
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local function queueReceipt(reason)
+  local userId = redis.call('HGET', reservationKey, 'user')
+  if retryDelay > 0 or state == 'PENDING' then
+    redis.call('ZADD', dueKey, now + retryDelay, orderId)
+  end
+  return {reason == 'RESERVATION_EXPIRED' and 4 or 5, userId}
+end
+if state == 'RESERVATION_EXPIRED' or state == 'DISPATCH_UNCONFIRMED' then
+  return queueReceipt(state)
+end
 if retryDelay > 0 then
-  local time = redis.call('TIME')
-  local now = time[1] * 1000 + math.floor(time[2] / 1000)
   local deadline = tonumber(redis.call('ZSCORE', dueKey, orderId))
   if not deadline or deadline > now then
     return {1, 0}
@@ -44,6 +54,7 @@ if redis.call('HGET', ownersKey, userId) == orderId then
   redis.call('SREM', usersKey, userId)
   redis.call('HDEL', ownersKey, userId)
 end
-redis.call('ZREM', dueKey, orderId)
-redis.call('DEL', reservationKey)
-return {0, bucket}
+local reason = retryDelay > 0 and 'RESERVATION_EXPIRED' or 'DISPATCH_UNCONFIRMED'
+redis.call('HSET', reservationKey, 'state', reason)
+redis.call('HDEL', reservationKey, 'message', 'bucket')
+return queueReceipt(reason)

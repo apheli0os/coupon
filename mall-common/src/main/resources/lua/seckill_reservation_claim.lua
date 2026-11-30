@@ -18,4 +18,4 @@ if not deadline or deadline <= now then
 end
 redis.call('HSET', KEYS[1], 'state', 'PROCESSING')
 redis.call('ZADD', KEYS[2], now + tonumber(ARGV[4]), ARGV[1])
-return {1, 0}
+return {1, 1}

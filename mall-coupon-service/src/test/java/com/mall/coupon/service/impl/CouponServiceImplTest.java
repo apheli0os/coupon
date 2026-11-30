@@ -6,13 +6,11 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.PageResult;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.util.IdGenerator;
-import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.dto.CouponQuoteRequestDTO;
 import com.mall.coupon.domain.dto.CouponQuoteResponseDTO;
@@ -23,6 +21,7 @@ import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponTemplateService;
+import com.mall.coupon.service.CouponClaimReservations;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.TopicPartition;
@@ -31,8 +30,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.mockito.ArgumentMatchers;
-import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 
@@ -46,7 +43,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
@@ -58,9 +54,7 @@ class CouponServiceImplTest {
 
     private CouponTemplateService templateService;
     private UserCouponMapper userCouponMapper;
-    private LuaScriptExecutor luaExecutor;
-    private StringRedisTemplate stringRedisTemplate;
-    private ValueOperations<String, String> valueOps;
+    private CouponClaimReservations reservations;
     private IdGenerator idGenerator;
     private OrderFeignClient orderFeignClient;
     private BusinessMetrics metrics;
@@ -75,10 +69,8 @@ class CouponServiceImplTest {
                 new MapperBuilderAssistant(new MybatisConfiguration(), ""), UserCoupon.class);
         templateService = mock(CouponTemplateService.class);
         userCouponMapper = mock(UserCouponMapper.class);
-        luaExecutor = mock(LuaScriptExecutor.class);
-        stringRedisTemplate = mock(StringRedisTemplate.class);
-        valueOps = mock(ValueOperations.class);
-        when(stringRedisTemplate.opsForValue()).thenReturn(valueOps);
+        reservations = mock(CouponClaimReservations.class);
+        when(reservations.beginDispatch(any())).thenReturn(true);
         idGenerator = mock(IdGenerator.class);
         orderFeignClient = mock(OrderFeignClient.class);
         metrics = mock(BusinessMetrics.class);
@@ -87,7 +79,7 @@ class CouponServiceImplTest {
         when(userCouponCacheService.listUnusedCoupons(anyLong(), any()))
                 .thenAnswer(inv -> userCouponMapper.selectList(null));
         couponService = new CouponServiceImpl(
-                templateService, userCouponMapper, luaExecutor, stringRedisTemplate,
+                templateService, userCouponMapper, reservations,
                 idGenerator, orderFeignClient, metrics, kafkaTemplate, userCouponCacheService);
         UserContext.set(1001L);
     }
@@ -106,9 +98,6 @@ class CouponServiceImplTest {
         tpl.setTarget(CouponEnums.TARGET_PRODUCT);
         tpl.setProductCode("SKU-2026-001");
         when(templateService.getDetail(101L)).thenReturn(tpl);
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_CLAIM), anyList(), any(), any()))
-                .thenReturn(List.of(0L, 19L));
-        when(luaExecutor.parse(List.of(0L, 19L))).thenReturn(new long[]{0L, 19L});
         when(idGenerator.nextId()).thenReturn(9001L);
         SendResult<String, Object> sendResult = new SendResult<>(
                 null,
@@ -126,29 +115,82 @@ class CouponServiceImplTest {
     }
 
     @Test
+    void expiredReservationCannotStartAKafkaSend() {
+        when(templateService.getDetail(100L)).thenReturn(activeTemplate(100L));
+        when(reservations.beginDispatch(any())).thenReturn(false);
+        BizException failure = assertThrows(BizException.class, () -> couponService.claim(100L));
+        assertEquals(ResultCode.MQ_SEND_FAILED.getCode(), failure.getCode());
+        org.mockito.Mockito.verifyNoInteractions(kafkaTemplate);
+    }
+
+    @Test
+    void deniedReservationsNeverSendOrCountAsAcceptedClaims() {
+        CouponTemplate template = activeTemplate(100L);
+        when(templateService.getDetail(100L)).thenReturn(template);
+        var denied = java.util.Map.of(-1L, ResultCode.COUPON_NOT_STARTED, -2L, ResultCode.COUPON_LIMIT_EXCEEDED,
+                -3L, ResultCode.COUPON_SOLD_OUT, -4L, ResultCode.SYSTEM_ERROR, -5L, ResultCode.SYSTEM_ERROR);
+        denied.forEach((reservation, expected) -> {
+            when(reservations.reserve(any(), eq(template.getPerUserLimit()))).thenReturn(reservation);
+            assertEquals(expected.getCode(), assertThrows(BizException.class, () -> couponService.claim(100L)).getCode());
+        });
+        org.mockito.Mockito.verifyNoInteractions(kafkaTemplate, metrics);
+    }
+
+    @Test
+    void brokerTimeoutAfterConsumerClaimsPreservesTheOriginalReceipt() {
+        CouponTemplate template = activeTemplate(100L);
+        template.setMerchantId(31L);
+        when(templateService.getDetail(100L)).thenReturn(template);
+        when(idGenerator.nextId()).thenReturn(188L);
+        when(kafkaTemplate.send(anyString(), eq("188"), any())).thenReturn(
+                CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException("ACK unknown")));
+        when(reservations.releaseOrConfirmClaim(any())).thenReturn(true);
+        couponService.claim(100L);
+        var claim = ArgumentCaptor.forClass(CouponClaimMessage.class);
+        verify(reservations).releaseOrConfirmClaim(claim.capture());
+        assertEquals(188L, claim.getValue().getId());
+        assertEquals(31L, claim.getValue().getMerchantId());
+        verify(metrics).recordCouponClaim();
+    }
+
+    @Test
     void claim_shouldWriteTokenAndRollbackOnKafkaFailure() {
         CouponTemplate tpl = activeTemplate(100L);
         when(templateService.getDetail(100L)).thenReturn(tpl);
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_CLAIM), anyList(), any(), any()))
-                .thenReturn(List.of(0L, 99L));
-        when(luaExecutor.parse(List.of(0L, 99L))).thenReturn(new long[]{0L, 99L});
         when(idGenerator.nextId()).thenReturn(8888L);
         when(kafkaTemplate.send(anyString(), anyString(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
-        when(luaExecutor.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_ROLLBACK), anyList(),
-                eq("1001"), eq("8888"), eq(RedisKey.ROLLBACK_GUARD_TTL_SECONDS)))
-                .thenReturn(List.of(0L, 100L));
-        when(luaExecutor.parse(List.of(0L, 100L))).thenReturn(new long[]{0L, 100L});
-
         BizException ex = assertThrows(BizException.class, () -> couponService.claim(100L));
         assertEquals(ResultCode.MQ_SEND_FAILED.getCode(), ex.getCode());
-        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_ROLLBACK),
-                eq(List.of(
-                        RedisKey.couponStock(100L),
-                        RedisKey.couponClaimHash(100L),
-                        RedisKey.couponClaimToken(100L, 8888L),
-                        RedisKey.couponRollbackGuard(100L, 8888L))),
-                eq("1001"), eq("8888"), eq(RedisKey.ROLLBACK_GUARD_TTL_SECONDS));
+        ArgumentCaptor<CouponClaimMessage> claim = ArgumentCaptor.forClass(CouponClaimMessage.class);
+        verify(reservations).releaseOrConfirmClaim(claim.capture());
+        verify(reservations).reserve(claim.getValue(), tpl.getPerUserLimit());
+        assertEquals(8888L, claim.getValue().getId());
+        assertTrue(claim.getValue().getReservationTracked());
+    }
+
+    @Test
+    void quoteUsesPersistedMerchantAndAmountEvenWhenCallerSuppliesDifferentTerms() {
+        UserCoupon owned = fixedCoupon(11L, new BigDecimal("2.00"), BigDecimal.ZERO, LocalDateTime.now().plusHours(1));
+        UserCoupon other = fixedCoupon(12L, BigDecimal.ONE, BigDecimal.ZERO, LocalDateTime.now().plusHours(1));
+        owned.setMerchantId(8L);
+        other.setMerchantId(9L);
+        when(userCouponMapper.selectList(any())).thenReturn(List.of(owned, other));
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderId("one");
+        input.setOrderAmount(new BigDecimal("9999"));
+        var order = new com.mall.common.message.OrderQueryResult();
+        order.setOrderId("one");
+        order.setUserId(1001L);
+        order.setMerchantId(9L);
+        order.setTotalAmount(BigDecimal.TEN);
+        when(orderFeignClient.getOrder("one", 1001L)).thenReturn(R.ok(order));
+        var result = couponService.quoteCoupons(input);
+        assertEquals(9L, result.getAvailableCoupons().get(0).getMerchantId());
+        assertEquals(new BigDecimal("9.00"), result.getAvailableCoupons().get(0).getPayAmount());
+        assertEquals(8L, result.getUnavailableCoupons().get(0).getMerchantId());
+        order.setUserId(42L);
+        assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
     }
 
     @Test

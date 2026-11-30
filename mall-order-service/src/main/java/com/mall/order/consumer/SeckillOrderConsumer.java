@@ -23,8 +23,27 @@ public class SeckillOrderConsumer {
     private final OrderService orderService;
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL,
-            groupId = CommonConstant.MQ_GROUP_SECKILL_ORDER)
+            groupId = CommonConstant.MQ_GROUP_SECKILL_ORDER,
+            properties = {"fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:8192}",
+                    "fetch.max.wait.ms=${mall.order.kafka.fetch-max-wait-ms:60}"})
     public void onMessage(SeckillOrderMessage message) {
+        if (Boolean.TRUE.equals(message.getDurableAdmission())) {
+            throw new IllegalArgumentException("Durable admissions require the v2 topic");
+        }
+        consume(message);
+    }
+
+    @KafkaListener(topics = CommonConstant.MQ_TOPIC_DURABLE_ORDER, groupId = CommonConstant.MQ_GROUP_DURABLE_ORDER,
+            properties = {"fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:8192}",
+                    "fetch.max.wait.ms=${mall.order.kafka.fetch-max-wait-ms:60}"})
+    public void onDurableMessage(SeckillOrderMessage message) {
+        if (!Boolean.TRUE.equals(message.getDurableAdmission())) {
+            throw new IllegalArgumentException("Legacy messages require the legacy order topic");
+        }
+        consume(message);
+    }
+
+    private void consume(SeckillOrderMessage message) {
         try {
             orderService.createSeckillOrder(message);
             log.info("秒杀订单消费完成 orderId={} userId={}", message.getOrderId(), message.getUserId());

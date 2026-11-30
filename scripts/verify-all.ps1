@@ -24,7 +24,18 @@ try {
         throw "TLA+ verification failed with exit code $LASTEXITCODE"
     }
 
-    Write-Output "[3/3] Running frontend typecheck and build..."
+    Write-Output "[3/3] Checking benchmark accounting, frontend types and build..."
+    & python -B -m unittest discover -s perf/experiments
+    if ($LASTEXITCODE -ne 0) { throw "Coupon experiment report tests failed" }
+    & python -B -m unittest discover -s perf -p test_verify.py
+    if ($LASTEXITCODE -ne 0) { throw "Inventory accounting tests failed" }
+    & python -B sql/migration-v7-test.py
+    if ($LASTEXITCODE -ne 0) { throw "Existing database upgrade contract failed" }
+    $benchmarkTests = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'perf/chain') -Filter '*.test.cjs' -File | ForEach-Object FullName
+    & node --test $benchmarkTests
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark accounting tests failed with exit code $LASTEXITCODE"
+    }
     $webDir = Join-Path $repoRoot "web"
     Push-Location $webDir
     try {

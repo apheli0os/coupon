@@ -1,0 +1,128 @@
+{
+  "mode": "sku",
+  "started_utc": "2026-11-30T05:42:50.6730582Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "floor_gib": 5.0,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "1",
+  "application_jvm_options": "-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2",
+  "artifacts": {
+    "mall-seckill-service": "B481323DCAA9AC856CDC667FC3D23B14CE5A582108B1EA3BB51D885EA3FE181B",
+    "mall-gateway": "62FF0E75A1A83D29041D4389B3EC3A1CCC97FAB6E40363E6FF4222C39641CA8D",
+    "mall-order-service": "4D47F02A1032975893C552AD350DBEC4621D3489E4ED0281DADA3C64EE6C5CFA"
+  },
+  "stages": [],
+  "status": "observed",
+  "cleanup": true,
+  "sku": {
+    "started_at": "2026-11-30T05:43:22.39Z",
+    "sku": "SKU-DRILL-2c38391615",
+    "passed": true,
+    "stock": [
+      {
+        "step": "allocated",
+        "total": 12,
+        "public_available": 6,
+        "active_campaign_remaining": 6,
+        "active_order_units": 0,
+        "closed_campaigns": 0
+      },
+      {
+        "step": "four concurrent orders",
+        "total": 12,
+        "public_available": 1,
+        "active_campaign_remaining": 4,
+        "active_order_units": 7,
+        "closed_campaigns": 0
+      },
+      {
+        "step": "cancel while campaign open",
+        "total": 12,
+        "public_available": 1,
+        "active_campaign_remaining": 5,
+        "active_order_units": 6,
+        "closed_campaigns": 0
+      },
+      {
+        "step": "first campaign closes",
+        "total": 12,
+        "public_available": 3,
+        "active_campaign_remaining": 3,
+        "active_order_units": 6,
+        "closed_campaigns": 1
+      },
+      {
+        "step": "cancel after close and ordinary quantity three",
+        "total": 12,
+        "public_available": 7,
+        "active_campaign_remaining": 3,
+        "active_order_units": 2,
+        "closed_campaigns": 1
+      },
+      {
+        "step": "all orders cancelled",
+        "total": 12,
+        "public_available": 9,
+        "active_campaign_remaining": 3,
+        "active_order_units": 0,
+        "closed_campaigns": 1
+      },
+      {
+        "step": "second campaign closes",
+        "total": 12,
+        "public_available": 12,
+        "active_campaign_remaining": 0,
+        "active_order_units": 0,
+        "closed_campaigns": 2
+      }
+    ],
+    "admission_retries": {
+      "2006": 2
+    },
+    "minimum_free_gib": 7.521266937255859,
+    "orders": [
+      {
+        "order": "2127277291288535040",
+        "activity": "2127277289728253952",
+        "quantity": 1,
+        "merchant": 77,
+        "total": 7
+      },
+      {
+        "order": "2127277291292729344",
+        "activity": "2127277290583891968",
+        "quantity": 1,
+        "merchant": 77,
+        "total": 7
+      },
+      {
+        "order": "2127277291280146432",
+        "activity": null,
+        "quantity": 3,
+        "merchant": 77,
+        "total": 30
+      },
+      {
+        "order": "2127277291250786304",
+        "activity": null,
+        "quantity": 2,
+        "merchant": 77,
+        "total": 20
+      }
+    ],
+    "conflicting_quantity": 400,
+    "insufficient_public_stock": 2004,
+    "final_orders": {
+      "orders": 4,
+      "units": 7,
+      "cancelled_and_stock_restored": 4,
+      "merchant_snapshots": 4,
+      "campaign_sold": 0
+    },
+    "finished_at": "2026-11-30T05:44:35.925Z"
+  },
+  "finished_utc": "2026-11-30T05:44:40.8481038Z"
+}

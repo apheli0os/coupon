@@ -69,6 +69,15 @@ spring:
                 redis-rate-limiter.replenishRate: 30
                 redis-rate-limiter.burstCapacity: 60
                 key-resolver: "#{@userKeyResolver}"
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
+                metricTag: seckill-buy
+                checkBacklog: true
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:64}
+                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:256}
+                target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
               args:
                 name: seckillServiceCb
@@ -107,6 +116,15 @@ spring:
                 redis-rate-limiter.replenishRate: 100
                 redis-rate-limiter.burstCapacity: 200
                 key-resolver: "#{@userKeyResolver}"
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
+                metricTag: order-admin-list
+                onlyGetPath: /api/orders/admin
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_ADMIN_INITIAL:64}
+                maximum: ${GATEWAY_ADAPTIVE_ADMIN_MAX:256}
+                target: ${GATEWAY_ADAPTIVE_ADMIN_TARGET:100ms}
             - name: CircuitBreaker
               args:
                 name: orderServiceCb
@@ -135,7 +153,17 @@ spring:
 
 mall:
   jwt:
-    secret: ${JWT_SECRET:mall-coupon-platform-default-secret-key-2026}
+    secret: ${JWT_SECRET:}
+  gateway:
+    adaptive:
+      kafka:
+        enabled: ${GATEWAY_ADAPTIVE_KAFKA_ENABLED:true}
+        bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
+        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-admission-v2}
+        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-admission-v2-group}
+        max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
+        stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:750ms}
+        poll-ms: ${GATEWAY_ADAPTIVE_KAFKA_POLL_MS:250}
 
 management:
   endpoints:

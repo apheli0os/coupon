@@ -1,10 +1,10 @@
 # 优惠券 & 秒杀平台（mall-coupon-platform）
 
-一套对齐大厂主流实现的 Java 后端参考项目：多模块 Spring Boot 3.2 + Spring Cloud Alibaba 2023，覆盖**优惠券生命周期**与**秒杀高并发链路**。重点不在 CRUD，而在**防超卖、防超领、削峰填谷、幂等与最终一致性**。
+Java 17 多模块商城项目，覆盖领券、秒杀、普通购买、支付、退款和库存核账。普通领券在 Redis 里原子登记预占与投递意图，再由 Kafka 消费者写入用户券。秒杀先在 MySQL 事务中保存原订单号并扣减活动余量，校验 Redis 投影后提交，再异步建单。买家断线重试可以凭同一个幂等键查回原号。[交易链路教程](docs/项目实战教程.md) · [秒杀回执与故障恢复](docs/秒杀回执故障恢复.md)
 
-已具备生产级能力：API 网关统一鉴权限流、Caffeine 多级缓存、热点库存 16 桶拆分、ShardingSphere 分库分表、**Kafka 异步削峰 + Token 幂等 + 死信兜底 + 定时关单**、Sentinel 规则 Nacos 动态下发、Prometheus + Grafana 可观测、K8s 编排，以及本地可运行的**高可用分布式环境**（MySQL 主从 + Redis 哨兵 + Kafka 3 broker）。领券与秒杀的请求线程均只做 Redis 原子预扣 + Kafka 投递，DB 落库全部异步化。
+**这个版本能承受多大流量？** 单主机、单热门活动，开启保护的 30 秒阶梯中，200 QPS 的 6,000 笔全部受理，受理 P99 为 20 ms，订单可见 P99 为 202 ms。升至 300 QPS，9,000 次到达中有 523 次被网关拒绝。500 QPS 三轮的受理率为 43.30%～56.25%，成功受理样本的可见 P99 为 306～657 ms。旧版 Redis 预占协议曾在 900 QPS 档全部受理。[当前构建](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json) · [历史构建](perf/chain/capacity-failover-results.json)
 
-> **实测数据（务必看测试环境）**：单点 demo 环境领券 3244 QPS / p99 58ms、秒杀 3269 QPS / p99 149ms；HA 环境（同样是 `acks=all`）领券 2958 QPS / p99 377ms、秒杀预热后 4094 QPS / p99 302ms。`acks=all` 的真实吞吐代价约 28%（与业界 15-35% 吻合）——早期测到的 380 QPS 是 WSL2 内存 swap thrashing 导致的失真数据，已排查修正。详见 `docs/HA部署与故障转移验证.md`。
+面试练习从一次取消后重新抢购开始，沿一笔订单讲清预占、投递、落库和支付，再用压测解释容量与故障接管。公开题源逐条标记了作者自述、资料引流、转载和正文待核。[项目面试追问与证据](docs/项目面试追问与证据.md) · [面经来源核验](docs/面经来源核验.md) · [21 项实施优先级与验收](docs/面试缺口实施与验收.md)
 
 Docker Compose 单机编排用于本地 demo，HA 验证用 `docker-compose-ha.yml`，生产多机用 `k8s/` 清单。
 
@@ -21,7 +21,7 @@ Docker Compose 单机编排用于本地 demo，HA 验证用 `docker-compose-ha.y
 | 微服务治理 | Spring Cloud Alibaba Nacos | 服务注册发现、配置中心 |
 | 流量治理 | Sentinel + Gateway RateLimiter | 网关与服务双层限流 |
 | 远程调用 | OpenFeign + Resilience4j | 服务间调用与降级 |
-| 数据层 | MySQL 8、MyBatis-Plus、Flyway、ShardingSphere 5.4 | 持久化、数据库版本管理、2 库×4 表分片 |
+| 数据层 | MySQL 8、MyBatis-Plus、Flyway、ShardingSphere 5.5 | 持久化、数据库版本管理、2 库×4 表分片 |
 | 缓存/并发 | Redis 7、Redisson、Lua、Caffeine | 多级缓存、库存分桶预扣、分布式锁 |
 | 消息队列 | Kafka 3.7（KRaft） | 削峰、异步落库、Token 幂等、死信队列、定时关单 |
 | 可观测性 | Actuator + Prometheus + Grafana + Alertmanager | 业务指标、health/liveness/readiness、Dashboard、告警分级路由 |
@@ -56,58 +56,51 @@ sequenceDiagram
 
     U->>C: POST /api/coupon/claim/{templateId}
     C->>C: Sentinel 限流 + 时间窗校验
-    C->>R: Lua: 状态/限领/库存校验 + DECR + HINCRBY
+    C->>R: 校验与预扣，保存领取快照及到期索引
     R-->>C: {code, 剩余库存}
     alt 预扣成功
-        C->>MQ: send(coupon-claim-topic, key=雪花ID)
+        C->>R: 标记开始投递
+        C->>MQ: 以领取 ID 发送消息
         MQ-->>C: 记录落盘
         C-->>U: 领取成功（异步落库）
         MQ->>D: CouponClaimConsumer 批量 INSERT IGNORE + 累加 received
-    else MQ 发送失败
-        C->>R: 补偿脚本回滚库存与已领计数
-        C-->>U: 系统繁忙
+    else 发送未获确认
+        C->>R: 检查消费者认领状态，仲裁是否归还
+        C-->>U: 根据仲裁结果应答
     end
 ```
 
 **为什么用 Lua？** 「查库存 → 判断 → 扣减」如果在客户端分多条命令执行，并发下必然超发。Lua 在 Redis 内原子执行，是单机/单 slot 内防超发的标准解法。
 
-**为什么异步落库？** DB 同步写入是实测瓶颈（同步链路仅 ~100 QPS、p99 1s）。改为 Kafka 异步后请求线程不再碰 DB，批量消费按主键幂等（`INSERT IGNORE` + 实际新增行数累加 received），QPS 提升至 3200+。代价是秒级最终一致性。
+**领券成功后为什么还要查领取状态？** 接口可以在 Kafka 确认后返回。用户券要等消费者或恢复任务写入数据库后才能查询。发送超时时，若消费者已经认领，仍按同一个券 ID 完成；若能够确认无人认领，生产者才归还名额。消费者按主键去重，模板的已领数只增加实际新增的行数。[普通领券故障恢复](docs/普通领券故障恢复.md)
 
 ### 3.2 秒杀抢购
 
 ```mermaid
 sequenceDiagram
-    participant U as 用户
-    participant S as seckill-service
-    participant R as Redis(Lua)
-    participant MQ as Kafka
-    participant O as order-service
-
-    U->>S: POST /api/seckill/{activityId}/buy
-    S->>S: Sentinel 限流 + 活动时间校验 + 生成 orderId
-    S->>R: Lua 原子扣减库存并登记预占和到期索引
-    R-->>S: {code, 扣减桶索引}
-    S->>MQ: send(seckill-topic, key=orderId).get()
-    MQ-->>S: Broker 确认
-    S-->>U: 返回 orderId（异步落单）
-    MQ->>O: 消费消息（失败重试5次→DLQ）
-    O->>R: 认领预占
-    O->>O: DB 唯一索引幂等 + 订单落库
-    O->>R: 提交后完成预占并移除到期索引
-    MQ->>S: seckill-sold-counter-group 异步累加销量
-    U->>S: GET /api/seckill/result?activityId=xxx 轮询结果
+    participant U as 买家
+    participant S as 秒杀服务
+    participant A as 受理库
+    participant R as Redis
+    participant K as Kafka
+    participant O as 订单服务
+    U->>S: POST buy，带 Idempotency-Key
+    S->>A: 查原回执，锁库存，登记回执与扣减
+    S->>R: Lua 校验并推进版本及 16 桶投影
+    S->>A: 提交事务
+    S-->>U: 原订单号
+    S->>A: 投递任务领取到期回执
+    S->>K: 按原订单号发送建单消息
+    K->>O: 幂等写订单及待发事件标记
+    O->>K: 发送已建单事件
+    K->>S: 更新销量贡献，确认建单
 ```
 
-**关键设计：**
+1. **受理。** 同一活动、用户和幂等键重试返回原订单号。持有库存行锁时检查活动、用户资格和余量，保存回执。Redis 版本或库存桶不匹配时，本次 SQL 变更回滚，活动进入核账流程。取消后重新购买使用新键。
+2. **投递。** SQL 提交后即可返回受理。投递任务领取带租约的回执，向 `seckill-admission-v2` 发送消息。收到 Kafka 确认后还需等待订单库提交及创建事件，租约到期可按原号重投。
+3. **可见与取消。** 订单详情按登录用户定位分片，用户凭原号查询。15 分钟仍未支付时，关单、库存归还和券解锁各有幂等依据。用户可在订单页看到库存是否已经归还。
 
-1. **库存预热**。发布活动时把库存写入 16 个 Redis 桶，抢购请求在 Redis 校验并扣减库存。
-2. **一人一单**。Lua 检查购买资格并绑定预占归属。订单库通过 `uk_activity_user_active` 约束同一用户在同一活动中的有效订单数量。
-3. **未落单预占恢复**。发送失败时，Lua 只释放尚未认领的预占。订单服务默认每 10 秒扫描到期索引。30 分钟内未被认领的预占会归还库存，已认领的预占每隔 30 秒可以用原消息尝试落单或确认已有订单。
-4. **请求线程零 DB 写入**。订单落库和销量累加走异步链路，Kafka 消费并发可配置。
-5. **异步可感知**：抢购接口返回 orderId，前端轮询 `/api/seckill/result` 获取最终订单状态。
-6. **订单超时**。Kafka 消费重试耗尽后进入 DLQ 并告警。已落单且 15 分钟未支付的订单，由关单任务按 `stock_bucket` 归还库存。
-
-滚动发布先更新订单服务，再更新秒杀服务。订单服务支持存量 Kafka 消息携带的旧 token。使用 Redis 持久化及复制可降低故障切换时丢失预占记录的风险。
+升级早期 Redis 预占活动要先排空旧生产者、核对持有者和原订单，再迁移受理账本。升级单库和分片库的步骤可分别复现。[协议与恢复](docs/秒杀回执故障恢复.md) · [已有数据库升级](docs/已有数据库升级与续跑.md) · [滚动升级演练](docs/交易链路滚动升级.md)
 
 ### 3.3 Hash Tag 与 Redis Cluster
 
@@ -119,7 +112,7 @@ seckill:{2001}:users
 seckill:{2001}:status
 ```
 
-保证 Lua 访问的多个 key 落在同一 slot，平滑迁移到 Redis Cluster 时无需改代码。
+这些 key 位于同一 Redis Cluster slot，Lua 可以原子核对同一活动的状态。一个热门活动的 16 个桶仍由一个主节点服务，不同活动的 hash tag 可以落到不同节点。
 
 ## 4. 本地快速启动
 
@@ -149,7 +142,7 @@ docker compose up -d
 docker compose ps   # 确认 MySQL/Redis/Kafka/Nacos/Sentinel 健康
 ```
 
-> **想验证高可用？** 用 `docker compose -f docker-compose-ha.yml up -d` 启动 HA 栈（MySQL 主从 + Redis 哨兵 + Kafka 3 broker，端口完全隔离），应用加 `--spring.profiles.active=ha` 即可。故障转移实测步骤见 `docs/HA部署与故障转移验证.md`。本地用的是 Compose 编排，不需要 K8s；K8s 清单留给生产多机集群。
+> **验证高可用**时，用 `docker compose -f docker-compose-ha.yml up -d` 启动 MySQL 主从、Redis 哨兵及 Kafka 三副本，再给应用设置 `--spring.profiles.active=ha`。给网关与三个服务注入同一份随机 `JWT_SECRET`，再向三个业务服务分发独立的共享密钥 `MALL_INTERNAL_KEY`。缺少所需密钥或沿用公开演示值时，应用会在启动阶段报错。[部署与故障转移验证](docs/HA部署与故障转移验证.md)
 
 MySQL 首次启动会自动执行 `sql/init.sql`，示例数据：
 
@@ -162,7 +155,7 @@ MySQL 首次启动会自动执行 `sql/init.sql`，示例数据：
 mvn clean package -DskipTests
 ```
 
-### 4.3 启动三个服务
+### 4.3 启动网关和三个业务服务
 
 在 IDE 中分别运行（或 `java -jar`）：
 
@@ -179,11 +172,11 @@ com.mall.order.OrderServiceApplication          :8083
 
 ### 4.4 联调步骤
 
-> 本地联调需激活 `dev` profile（`--spring.profiles.active=dev`）以启用演示签发 Token 接口 `/api/auth/token`；生产/HA 环境不暴露该接口。
+> 本机联调使用 `--spring.profiles.active=dev`。项目只在显式的 `local`/`dev` 环境提供演示登录和默认签名密钥。启动服务前设置独立的 `MALL_DEMO_ADMIN_KEY`，并在下方命令所在终端设置相同值。对外部署须为四个进程配置同一份随机 `JWT_SECRET`，三个业务服务另需共享随机 `MALL_INTERNAL_KEY`。
 
 ```bash
 # 1. 获取管理员与普通用户 token（创建/发布模板与活动需要 ADMIN 角色）
-ADMIN_TOKEN=$(curl -s "http://localhost:8081/api/auth/token?userId=1&role=ADMIN" | sed -E 's/.*"data":"([^"]+)".*/\1/')
+ADMIN_TOKEN=$(curl -s -H "X-Demo-Admin-Key: $MALL_DEMO_ADMIN_KEY" "http://localhost:8081/api/auth/token?userId=1&role=ADMIN" | sed -E 's/.*"data":"([^"]+)".*/\1/')
 ADMIN_AUTH="Authorization: Bearer $ADMIN_TOKEN"
 
 TOKEN=$(curl -s "http://localhost:8081/api/auth/token?userId=1001" | sed -E 's/.*"data":"([^"]+)".*/\1/')
@@ -202,7 +195,7 @@ curl -H "$AUTH" http://localhost:8081/api/coupon/my
 curl -X POST -H "$ADMIN_AUTH" http://localhost:8082/api/seckill/activities/2001/publish
 
 # 6. 抢购
-curl -X POST -H "$AUTH" http://localhost:8082/api/seckill/2001/buy
+curl -X POST -H "$AUTH" -H 'Idempotency-Key: demo-buy-001' http://localhost:8082/api/seckill/2001/buy
 
 # 7. 轮询抢购结果（等待 MQ 异步落单）
 curl -H "$AUTH" "http://localhost:8082/api/seckill/result?activityId=2001"
@@ -226,34 +219,24 @@ Swagger UI：<http://localhost:8081/swagger-ui.html>（8082/8083 同理）
 | seckill | POST | `/api/seckill/activities/{id}/publish` | 发布活动 |
 | seckill | POST | `/api/seckill/{activityId}/buy` | 抢购 |
 | seckill | GET | `/api/seckill/result?activityId=` | 查询抢购结果 |
+| order | GET | `/api/orders` | 我的订单，按状态筛选和游标分页 |
+| order | GET | `/api/orders/admin` | 管理员查询全站订单，按状态筛选和游标分页 |
 | order | GET | `/api/orders/{orderId}` | 订单详情 |
 | order | POST | `/api/orders/{orderId}/pay` | 支付 |
 | order | POST | `/api/orders/{orderId}/cancel` | 取消 |
 
-## 6. 生产级能力说明
+## 6. 一致性、容量与故障恢复
 
-已落地的关键能力：
-
-- **热点库存分桶**：单个活动的库存拆成 16 个 key（`seckill:{id}:stock:{bucket}`），Lua 从 userId 对应桶开始轮询，既打散 Redis Cluster 热点，又避免某桶售罄导致少卖。回滚按实际扣减桶归还。
-- **多级缓存**：Caffeine 本地缓存（10s）+ Redis（30min），发布活动时通过 Pub/Sub 广播失效所有实例；空值哨兵短 TTL 防穿透。
-- **MQ 可靠性**：Redis Token 凭证 + Kafka 幂等消费替代事务消息（不依赖 Broker 回查）；发送失败立即回滚预扣；消费重试耗尽进 DLQ 告警；15 分钟未支付由定时扫描订单表按 `stock_bucket` 关单并归还库存。
-- **分库分表**：`user_coupon` 按 `user_id`、`seckill_order` 按 `activity_id` 分 2 库×4 表，见下方启用方式。
-- **双层限流**：网关按用户的令牌桶 + 服务层 Sentinel 资源限流；Sentinel 规则支持 Nacos 动态下发（`sentinel.nacos.enabled=true`，关闭时本地规则兜底）。
-- **数据库版本管理**：Flyway，每个服务独立迁移自己的 schema（`db/migration/V1__init.sql`），默认关闭、由 `FLYWAY_ENABLED=true` 开启；与 Docker initdb.d 二选一。详见 `docs/工程化配置说明.md`。
-- **代码质量**：Checkstyle（规范，CI 门禁）+ JaCoCo（覆盖率报告）+ Spotless（格式工具，存量代码未统一前不作门禁），CI 模板见 `.github/workflows/ci.yml`。
-- **可观测性**：`/actuator/prometheus` 暴露 `mall_seckill_success_total`、`mall_seckill_soldout_total`、`mall_seckill_latency` 等业务指标；`k8s/alerts.yml` 告警规则 + `monitoring/grafana/` Dashboard（10 面板，含 HA 状态）。
-- **高可用验证环境**：`docker-compose-ha.yml` 一键起 MySQL 主从 + Redis 1主1从3哨兵 + Kafka 3 broker，实测停主库后 15s 内自动切主、应用无感。
-- **✅ 领券异步化**：领券与秒杀均为「Redis 预扣 + Kafka 异步落库」，请求线程零 DB 写入，对账零超卖零重复。见 `perf/README.md`。
-- **✅ Kafka 事务可选能力**：`kafka.transaction.enabled=true` 开启 read-process-write 原子提交（Exactly-Once），默认仍用 at-least-once + 幂等 + 对账。见 `docs/Kafka事务Exactly-Once说明.md`。
-- **✅ 单元测试**：`mall-common` 覆盖 JWT / 雪花 ID / 消息序列化 / Redis Key hash tag / Lua 脚本完整性，共 14 个用例。
-
-上线前仍需补齐：
-
-- **库存预热自动化**：发布活动改由定时任务/配置中心触发，Redis 宕机时提供降级开关。
-- **Nacos / Redis Cluster 本地验证**：3 节点 Nacos 与 6 节点 Redis Cluster 编排已写好（`docker-compose-nacos-cluster.yml` / `docker-compose-redis-cluster.yml`），但本地 8GB 装不下，需在云环境启动验证。
-- **跨系统强一致**：Kafka 事务只保证 Kafka 内部原子性；要跨 MySQL + Kafka 真正一致需 outbox 模式。当前用幂等 + 定时对账兜底，秒杀链路按行业惯例采用最终一致性。
+- **库存和消息。** 秒杀以 SQL 受理回执和版本化 Redis 投影恢复原单，订单事务保存待发事件，消费重试按原订单号去重。普通领券使用 Redis 中独立的领取凭据。[秒杀演练](docs/秒杀回执故障恢复.md) · [领券演练](docs/普通领券故障恢复.md)
+- **分片。** 按 `user_id` 分两库八表。实测用户 13 的查单、支付行锁、支付、用券和取消均落在同一物理表。管理员导出和订单发件箱则需遍历各片。[路由与回切](docs/订单扩分片与回切.md)
+- **流量保护。** 网关按用户限流，并按时延和积压反馈调整抢购并发；服务层使用 Sentinel。评估容量时同时看请求数、成功回执率、受理与可见 P99、窗口内落库数。[逐档原始数据](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json)
+- **故障恢复。** 单主机 100 QPS 演练中强停一个订单实例，294 ms 时已从原网关读到旧订单，45.316 秒时幸存消费者持有全部分区。3,694 个成功回执均有订单，期间 4,489 次抢购返回 503。另一次 MySQL 三节点实验中，已预热 Hikari 池在原 Router 地址恢复写入用了 9.451 秒。[订单接管](perf/chain/runs/ha-69081a5cb66c4a67b903ab040c474bcd.json) · [MySQL 自动选主](docs/MySQL自动选主与客户端恢复.md)
+- **支付与对账。** 本地模拟渠道独立提交扣款或退款，订单服务处理通知，按订单核对渠道与商户两份账本。真实商户联调和多主机灾难恢复需要相应的外部环境。[模拟支付与退款](docs/模拟支付与退款.md)
+- **工程验证。** 本地默认执行零容器门禁，包括 Java 单测、架构与静态检查、TLA+ 和前端构建。GitHub Actions 使用 Testcontainers 执行 MySQL、Redis、Kafka 集成用例及分片演练。[CI 工作流](.github/workflows/ci.yml) · [21 项验收清单](docs/面试缺口实施与验收.md)
 
 ### 6.1 启用分库分表
+
+启动前在当前会话配置三个业务服务共享的 `MALL_INTERNAL_KEY` 和用户认证所需的 `JWT_SECRET`。[密钥准备](docs/HA部署与故障转移验证.md)
 
 ```bash
 # 1. 初始化分片库表
@@ -265,6 +248,8 @@ java -jar mall-order-service.jar --spring.profiles.active=sharding
 
 # 分片规则见各服务的 sharding.yaml（ds${0..1}.table_${0..3}）
 ```
+
+订单列表默认每页 20 条，响应中的 `nextCursor` 用于继续读取同一筛选条件下的下一页。已有的非 Flyway 订单库和分片表可执行 `sql/migration-v5.sql` 补齐全站订单查询索引。由 Flyway 管理的单库会自动执行订单服务的 V3 迁移。游标分页谓词在 MySQL 8.0 二级索引主键扩展下的执行计划实测对比见 `docs/游标分页SQL执行计划对比.md`。
 
 ### 6.2 可观测性
 

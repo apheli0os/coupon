@@ -8,6 +8,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
+import com.mall.coupon.service.CouponClaimReservations;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -41,6 +42,7 @@ public class CouponClaimConsumer {
     private final LuaScriptExecutor luaExecutor;
     private final StringRedisTemplate stringRedisTemplate;
     private final UserCouponCacheService userCouponCacheService;
+    private final CouponClaimReservations reservations;
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_CLAIM,
             groupId = CommonConstant.MQ_GROUP_COUPON_CLAIM)
@@ -52,6 +54,12 @@ public class CouponClaimConsumer {
 
         List<CouponClaimMessage> validMessages = new ArrayList<>(messages.size());
         for (CouponClaimMessage msg : messages) {
+            if (Boolean.TRUE.equals(msg.getReservationTracked())) {
+                if (reservations.claim(msg)) {
+                    validMessages.add(msg);
+                }
+                continue;
+            }
             String tokenKey = RedisKey.couponClaimToken(msg.getTemplateId(), msg.getId());
             long[] claimRes = luaExecutor.parse(luaExecutor.execute(
                     LuaScriptExecutor.SCRIPT_TOKEN_CLAIM,
@@ -117,6 +125,10 @@ public class CouponClaimConsumer {
         Duration ttl = Duration.ofSeconds(RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
         for (CouponClaimMessage msg : messages) {
             try {
+                if (Boolean.TRUE.equals(msg.getReservationTracked())) {
+                    reservations.complete(msg);
+                    continue;
+                }
                 String tokenKey = RedisKey.couponClaimToken(msg.getTemplateId(), msg.getId());
                 stringRedisTemplate.opsForValue().set(tokenKey, "CONSUMED:" + msg.getId(), ttl);
             } catch (Exception e) {
@@ -134,6 +146,7 @@ public class CouponClaimConsumer {
         coupon.setId(m.getId());
         coupon.setUserId(m.getUserId());
         coupon.setTemplateId(m.getTemplateId());
+        coupon.setMerchantId(m.getMerchantId());
         coupon.setCouponName(m.getCouponName());
         coupon.setType(m.getType());
         coupon.setDiscountValue(m.getDiscountValue());

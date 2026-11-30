@@ -18,6 +18,11 @@ public class KafkaTopicConfig {
     private int replicas;
 
     @Bean
+    public NewTopic durableCancelTopic() {
+        return TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_CANCEL).partitions(partitions).replicas(replicas).build();
+    }
+
+    @Bean
     public NewTopic couponClaimTopic() {
         return TopicBuilder.name(CommonConstant.MQ_TOPIC_COUPON_CLAIM)
                 .partitions(partitions)
@@ -31,6 +36,11 @@ public class KafkaTopicConfig {
                 .partitions(partitions)
                 .replicas(replicas)
                 .build();
+    }
+
+    @Bean
+    public NewTopic orderRefundedTopic() {
+        return TopicBuilder.name(CommonConstant.MQ_TOPIC_ORDER_REFUNDED).partitions(partitions).replicas(replicas).build();
     }
 
     @Bean

@@ -1,6 +1,7 @@
 package com.mall.common.interceptor;
 
 import com.mall.common.ResultCode;
+import com.mall.common.config.InternalServiceKey;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
@@ -20,6 +22,7 @@ import java.util.Date;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -29,8 +32,9 @@ import static org.mockito.Mockito.when;
 class UserContextInterceptorTest {
 
     private final JwtUtil jwtUtil = new JwtUtil("mall-coupon-platform-test-secret-key-2026", 3600L);
+    private final InternalServiceKey internalKey = new InternalServiceKey("service-test-key", new MockEnvironment());
     private final UserContextInterceptor interceptor =
-            new UserContextInterceptor(jwtUtil, CommonConstant.DEFAULT_INTERNAL_KEY);
+            new UserContextInterceptor(jwtUtil, internalKey, null);
 
     @AfterEach
     void tearDown() {
@@ -57,7 +61,7 @@ class UserContextInterceptorTest {
     void preHandle_shouldAllowInternalPathWithMatchingInternalKey() {
         MockHttpServletRequest request = new MockHttpServletRequest(
                 "POST", "/api/coupon/internal/settlement/lock");
-        request.addHeader(CommonConstant.INTERNAL_AUTH_HEADER, CommonConstant.DEFAULT_INTERNAL_KEY);
+        request.addHeader(CommonConstant.INTERNAL_AUTH_HEADER, internalKey.value());
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         assertTrue(interceptor.preHandle(request, response, new Object()));
@@ -77,12 +81,45 @@ class UserContextInterceptorTest {
     }
 
     @Test
+    void preHandle_shouldIgnoreSpoofedIdentityHeadersWithoutJwt() {
+        UserContext.set(9999L, "ADMIN");
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/orders/admin");
+        request.addHeader(CommonConstant.USER_ID_HEADER, "1001");
+        request.addHeader(CommonConstant.USER_ROLE_HEADER, "ADMIN");
+        MockHttpServletResponse response = new MockHttpServletResponse();
+
+        assertTrue(interceptor.preHandle(request, response, new Object()));
+        assertNull(UserContext.get());
+        assertFalse(UserContext.isAdmin());
+        BizException ex = assertThrows(BizException.class, UserContext::getRequired);
+        assertEquals(ResultCode.UNAUTHORIZED.getCode(), ex.getCode());
+    }
+
+    @Test
+    void preHandle_shouldTreatNonNumericJwtUserIdAsUnauthenticated() {
+        String badClaimToken = Jwts.builder()
+                .subject("abc")
+                .claim("userId", "not-a-number")
+                .claim("role", "ADMIN")
+                .issuedAt(new Date())
+                .expiration(new Date(System.currentTimeMillis() + 60_000L))
+                .signWith(Keys.hmacShaKeyFor(
+                        "mall-coupon-platform-test-secret-key-2026".getBytes(StandardCharsets.UTF_8)))
+                .compact();
+        MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/orders");
+        request.addHeader(JwtUtil.HEADER, JwtUtil.PREFIX + badClaimToken);
+
+        assertTrue(interceptor.preHandle(request, new MockHttpServletResponse(), new Object()));
+        assertNull(UserContext.get());
+    }
+
+    @Test
     void preHandle_shouldEnforceRedisBlacklistAndFailClosedOnRedisError() {
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         ObjectProvider<StringRedisTemplate> provider = mock();
         when(provider.getIfAvailable()).thenReturn(redis);
         UserContextInterceptor guarded = new UserContextInterceptor(
-                jwtUtil, CommonConstant.DEFAULT_INTERNAL_KEY, provider);
+                jwtUtil, internalKey, provider);
 
         String token = jwtUtil.generateToken(3001L, "bob", "USER");
         String jti = jwtUtil.parseJti(token);

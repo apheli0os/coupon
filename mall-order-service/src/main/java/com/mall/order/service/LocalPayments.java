@@ -1,0 +1,98 @@
+package com.mall.order.service;
+
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
+import com.mall.order.domain.dto.LocalPayment.Charge;
+import com.mall.order.domain.dto.LocalPayment.Comparison;
+import com.mall.order.domain.dto.LocalPayment.Event;
+import com.mall.order.domain.dto.LocalPayment.Ledger;
+import com.mall.order.domain.dto.LocalPayment.State;
+import com.mall.order.domain.dto.LocalPayment.Statement;
+import com.mall.order.mapper.LocalPaymentMapper;
+import com.mall.order.mapper.SeckillOrderMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.util.HashMap;
+import java.util.TreeSet;
+
+@Service
+@RequiredArgsConstructor
+public class LocalPayments {
+
+    private final LocalPaymentTransactions transactions;
+    private final LocalPaymentMapper payments;
+    private final SeckillOrderMapper orders;
+
+    public void pay(String orderId, long userId) {
+        transactions.capture(userId, orderId, null);
+        Ledger result = deliver(userId, orderId);
+        if (result.state() != State.PAID) {
+            throw new BizException(ResultCode.ORDER_STATUS_INVALID, "该笔渠道交易已退款，请查看订单支付记录");
+        }
+    }
+
+    public Ledger refund(String orderId, long userId) {
+        transactions.requestRefund(userId, orderId);
+        return deliver(userId, orderId);
+    }
+
+    public Ledger deliver(long userId, String orderId) {
+        Ledger ledger = transactions.apply(userId, orderId, Event.CAPTURE, null);
+        if (ledger.state() != State.REFUND_PENDING) {
+            return ledger;
+        }
+        transactions.refundAtChannel(userId, orderId, null);
+        return transactions.apply(userId, orderId, Event.REFUND, null);
+    }
+
+    @Transactional(readOnly = true)
+    public Ledger detail(String orderId, long userId) {
+        if (orders.findOwned(orderId, userId) == null) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
+        return payments.ledger(userId, orderId);
+    }
+
+    @Transactional(readOnly = true)
+    public Statement statement(long userId, String after, int limit) {
+        if (limit < 1 || limit > 100 || after.length() > 64) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        var charges = new HashMap<String, Charge>();
+        var ledgers = new HashMap<String, Ledger>();
+        payments.channelPage(userId, after, limit + 1).forEach(charge -> charges.put(charge.orderId(), charge));
+        payments.merchantPage(userId, after, limit + 1).forEach(ledger -> ledgers.put(ledger.orderId(), ledger));
+        var ids = new TreeSet<>(charges.keySet());
+        ids.addAll(ledgers.keySet());
+        var rows = ids.stream().limit(limit).map(id -> {
+            Charge charge = charges.get(id);
+            Ledger ledger = ledgers.get(id);
+            return new Comparison(id, charge, ledger, compare(charge, ledger));
+        }).toList();
+        return new Statement(rows, ids.size() > limit ? rows.get(rows.size() - 1).orderId() : null);
+    }
+
+    static String compare(Charge charge, Ledger ledger) {
+        if (charge == null) {
+            return "MISSING_CHANNEL";
+        }
+        if (ledger == null) {
+            return "MISSING_MERCHANT";
+        }
+        if (charge.capturedAmount().compareTo(ledger.capturedAmount()) != 0) {
+            return "CAPTURE_AMOUNT_DIFFERENCE";
+        }
+        if (ledger.state() == State.REFUND_PENDING) {
+            return "PENDING_REFUND";
+        }
+        boolean returned = charge.refundedAt() != null;
+        BigDecimal channelRefund = returned ? charge.capturedAmount() : BigDecimal.ZERO;
+        if (returned != (ledger.state() == State.REFUNDED) || channelRefund.compareTo(ledger.refundedAmount()) != 0) {
+            return "REFUND_DIFFERENCE";
+        }
+        return "MATCH";
+    }
+}

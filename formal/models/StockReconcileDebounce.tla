@@ -15,19 +15,21 @@ VARIABLES
   lastAction,
   lastHadInFlight,
   lastHadPendingSameDir,
-  lastDriftAbs
+  lastDriftAbs,
+  claimDrift
 
-vars == <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount, lastAction, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs>>
+vars == <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount, lastAction, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
 
 ExpectedStock == Total - dbCount
 
 DriftDir ==
   IF ExpectedStock > redisStock THEN "UNDER"
   ELSE IF ExpectedStock < redisStock THEN "OVER"
-  ELSE "NONE"
+  ELSE IF claimDrift THEN "CLAIMS" ELSE "NONE"
 
 AbsDiff ==
-  IF ExpectedStock >= redisStock THEN ExpectedStock - redisStock
+  IF ExpectedStock = redisStock THEN (IF claimDrift THEN 1 ELSE 0)
+  ELSE IF ExpectedStock > redisStock THEN ExpectedStock - redisStock
   ELSE redisStock - ExpectedStock
 
 Init ==
@@ -42,6 +44,7 @@ Init ==
   /\ lastAction = "INIT"
   /\ lastHadInFlight = FALSE
   /\ lastHadPendingSameDir = FALSE
+  /\ claimDrift = FALSE
   /\ lastDriftAbs = 0
 
 ClaimPreDeduct ==
@@ -53,7 +56,8 @@ ClaimPreDeduct ==
   /\ lastHadInFlight' = (inFlightToken > 0)
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, pendingDir, phase, observedStock, autoFixCount, alertCount>>
+  /\ phase' = IF phase = "OBSERVED" THEN "INVALID" ELSE phase
+  /\ UNCHANGED <<claimDrift, dbCount, pendingDir, observedStock, autoFixCount, alertCount>>
 
 ConsumerCommit ==
   /\ inFlightToken > 0
@@ -64,7 +68,7 @@ ConsumerCommit ==
   /\ lastHadInFlight' = TRUE
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<redisStock, pendingDir, phase, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, redisStock, pendingDir, phase, observedStock, autoFixCount, alertCount>>
 
 SimulateUnderDrift ==
   /\ phase = "IDLE"
@@ -75,7 +79,7 @@ SimulateUnderDrift ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount>>
 
 SimulateOverDrift ==
   /\ phase = "IDLE"
@@ -86,7 +90,16 @@ SimulateOverDrift ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount>>
+
+SimulateUserDrift ==
+  /\ phase = "IDLE"
+  /\ inFlightToken = 0
+  /\ ~claimDrift
+  /\ claimDrift' = TRUE
+  /\ lastAction' = "USER_DRIFT"
+  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock,
+                 autoFixCount, alertCount, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs>>
 
 ReconcileMatched ==
   /\ phase = "IDLE"
@@ -97,7 +110,7 @@ ReconcileMatched ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = 0
-  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount, alertCount>>
 
 ReconcileRound1 ==
   /\ phase = "IDLE"
@@ -109,7 +122,7 @@ ReconcileRound1 ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = FALSE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount, alertCount>>
 
 ObserveRound2 ==
   /\ phase = "IDLE"
@@ -124,7 +137,7 @@ ObserveRound2 ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = TRUE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, pendingDir, autoFixCount, alertCount>>
 
 CommitRound2AutoFix ==
   /\ phase = "OBSERVED"
@@ -138,17 +151,18 @@ CommitRound2AutoFix ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = TRUE
   /\ lastDriftAbs' = AbsDiff
+  /\ claimDrift' = FALSE
   /\ UNCHANGED <<dbCount, inFlightToken, observedStock, alertCount>>
 
 AbortRound2OnCasMismatch ==
-  /\ phase = "OBSERVED"
-  /\ (redisStock # observedStock \/ inFlightToken > 0)
+  /\ phase \in {"OBSERVED", "INVALID"}
+  /\ (phase = "INVALID" \/ redisStock # observedStock \/ inFlightToken > 0)
   /\ phase' = "IDLE"
   /\ lastAction' = "CAS_ABORT"
   /\ lastHadInFlight' = (inFlightToken > 0)
   /\ lastHadPendingSameDir' = TRUE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, observedStock, autoFixCount, alertCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, pendingDir, observedStock, autoFixCount, alertCount>>
 
 ReconcileRound2Alert ==
   /\ phase = "IDLE"
@@ -163,13 +177,14 @@ ReconcileRound2Alert ==
   /\ lastHadInFlight' = FALSE
   /\ lastHadPendingSameDir' = TRUE
   /\ lastDriftAbs' = AbsDiff
-  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount>>
+  /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount>>
 
 Next ==
   \/ ClaimPreDeduct
   \/ ConsumerCommit
   \/ SimulateUnderDrift
   \/ SimulateOverDrift
+  \/ SimulateUserDrift
   \/ ReconcileMatched
   \/ ReconcileRound1
   \/ ObserveRound2
@@ -187,6 +202,6 @@ LargeDriftRaisesAlertWithoutAutoFix ==
   (lastAction = "ALERT") => (lastHadPendingSameDir /\ lastDriftAbs > MaxAutoFix)
 
 CasPreventsOverwritingConcurrentClaim ==
-  (lastAction = "AUTOFIX") => (redisStock = ExpectedStock /\ inFlightToken = 0)
+  (lastAction = "AUTOFIX") => (redisStock = ExpectedStock /\ inFlightToken = 0 /\ ~claimDrift)
 
 ====

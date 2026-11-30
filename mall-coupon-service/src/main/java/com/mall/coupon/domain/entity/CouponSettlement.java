@@ -18,6 +18,9 @@ public class CouponSettlement {
     private String orderId;
     private Long userCouponId;
     private Long templateId;
+    private Long issuerMerchantId;
+    private Long orderMerchantId;
+    private String refundId;
     private Integer status;
     private BigDecimal orderAmount;
     private BigDecimal discountAmount;

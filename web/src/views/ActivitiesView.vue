@@ -34,6 +34,7 @@
           </template>
         </el-table-column>
       </el-table>
+      <el-button v-if="nextActivity" :loading="loading" @click="loadMore">加载更多活动</el-button>
     </div>
 
     <el-dialog v-model="createVisible" title="新建秒杀活动（需管理员角色）" width="540px">
@@ -60,7 +61,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { listActivities, createActivity, publishActivity } from '@/api'
+import { getActivityPage, createActivity, publishActivity } from '@/api'
 import { ACTIVITY_STATUS } from '@/types'
 import type { SeckillActivity, SeckillActivityCreate } from '@/types'
 
@@ -78,6 +79,8 @@ function defaultWindow(): [string, string] {
 const router = useRouter()
 const loading = ref(false)
 const activities = ref<SeckillActivity[]>([])
+const nextActivity = ref<string | null>(null)
+let pageRequest = 0
 const createVisible = ref(false)
 const saving = ref(false)
 const [initStart, initEnd] = defaultWindow()
@@ -94,8 +97,22 @@ const form = reactive<SeckillActivityCreate>({
 
 function fmt(v?: string) { return v ? v.replace('T', ' ').slice(0, 16) : '-' }
 async function load() {
+  await fetchPage()
+}
+async function loadMore() {
+  if (!loading.value && nextActivity.value) await fetchPage(nextActivity.value)
+}
+async function fetchPage(cursor?: string) {
+  const request = ++pageRequest
   loading.value = true
-  try { activities.value = await listActivities() || [] } finally { loading.value = false }
+  try {
+    const page = await getActivityPage(false, cursor)
+    if (pageRequest !== request) return
+    activities.value = cursor ? [...activities.value, ...page.records] : page.records
+    nextActivity.value = page.nextCursor
+  } finally {
+    if (pageRequest === request) loading.value = false
+  }
 }
 function openCreate() {
   const [s, e] = defaultWindow()

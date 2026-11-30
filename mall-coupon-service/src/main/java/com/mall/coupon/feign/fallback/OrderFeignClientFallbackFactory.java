@@ -26,7 +26,7 @@ public class OrderFeignClientFallbackFactory implements FallbackFactory<OrderFei
             }
 
             @Override
-            public R<OrderQueryResult> getOrder(String orderId) {
+            public R<OrderQueryResult> getOrder(String orderId, Long userId) {
                 log.error("订单服务 getOrder 调用失败，拒绝放行 orderId={} cause={}", orderId, cause.getMessage());
                 return R.fail(ResultCode.SYSTEM_ERROR);
             }

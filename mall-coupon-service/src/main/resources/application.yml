@@ -80,7 +80,7 @@ mall:
   worker-id: ${WORKER_ID:1}
   datacenter-id: ${DATACENTER_ID:1}
   jwt:
-    secret: ${JWT_SECRET:mall-coupon-platform-default-secret-key-2026}
+    secret: ${JWT_SECRET:}
     expire-seconds: 86400
 
 management:

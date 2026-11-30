@@ -1,0 +1,14 @@
+spring:
+  cloud:
+    loadbalancer:
+      configurations: health-check
+      health-check:
+        interval: ${MALL_LB_HEALTH_INTERVAL:2s}
+        refetch-instances: true
+        refetch-instances-interval: ${MALL_LB_DISCOVERY_INTERVAL:5s}
+
+mall:
+  gateway:
+    adaptive:
+      kafka:
+        bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094}

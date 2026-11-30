@@ -81,15 +81,27 @@ try {
     if ($ghCmd) {
         & gh auth status *> $null
         if ($LASTEXITCODE -eq 0) {
-            $prUrl = (& gh pr create --base main --head $Branch --title $title --body $body)
+            $prJson = & gh pr list --state open --base main --head $Branch --json url,isCrossRepository,autoMergeRequest
             if ($LASTEXITCODE -ne 0) {
-                throw "gh pr create failed"
+                throw "gh pr list failed"
+            }
+            $existing = @(($prJson | ConvertFrom-Json) | Where-Object { !$_.isCrossRepository })
+            if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
+            if ($existing.Count -eq 1) {
+                $prUrl = $existing[0].url
+                if ($existing[0].autoMergeRequest.mergeMethod -eq 'SQUASH') {
+                    Write-Output "Updated PR with squash auto-merge enabled: $prUrl"
+                    return
+                }
+            } else {
+                $prUrl = (& gh pr create --base main --head $Branch --title $title --body $body)
+                if ($LASTEXITCODE -ne 0) { throw "gh pr create failed" }
             }
             & gh pr merge $prUrl --auto --squash
             if ($LASTEXITCODE -ne 0) {
-                Write-Warning "PR created ($prUrl), but enabling auto-merge failed; check repository branch protection settings."
+                Write-Warning "Enabling auto-merge for $prUrl failed; check repository branch protection settings."
             } else {
-                Write-Output "PR created with auto-merge enabled: $prUrl"
+                Write-Output "PR ready with squash auto-merge enabled: $prUrl"
             }
             return
         }

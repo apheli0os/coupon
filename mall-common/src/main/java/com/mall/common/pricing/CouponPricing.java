@@ -16,6 +16,12 @@ public final class CouponPricing {
     private CouponPricing() {
     }
 
+    public static void requireMerchant(Long issuer, Long orderMerchant) {
+        if (issuer != null && !issuer.equals(orderMerchant)) {
+            throw new BizException(ResultCode.COUPON_MERCHANT_MISMATCH);
+        }
+    }
+
     public static CouponPricingResult calculate(
             CouponPricingRule rule,
             BigDecimal orderAmount,

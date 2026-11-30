@@ -17,6 +17,7 @@ public class UserCoupon {
     private Long id;
     private Long userId;
     private Long templateId;
+    private Long merchantId;
     private String couponName;
     /** 1=满减 2=折扣 */
     private Integer type;

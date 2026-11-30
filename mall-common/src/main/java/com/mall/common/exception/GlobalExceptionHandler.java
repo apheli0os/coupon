@@ -3,6 +3,7 @@ package com.mall.common.exception;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.FieldError;
@@ -21,17 +22,21 @@ import java.util.stream.Collectors;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
+
     @ExceptionHandler(BizException.class)
-    public R<Void> handleBizException(BizException e, HttpServletRequest request) {
+    public R<Void> handleBizException(BizException e, HttpServletRequest request, HttpServletResponse response) {
         log.warn("业务异常 uri={} code={} msg={}", request.getRequestURI(), e.getCode(), e.getMessage());
+        response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(e.getCode()));
         return R.fail(e.getCode(), e.getMessage());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public R<Void> handleValidException(MethodArgumentNotValidException e) {
+    public R<Void> handleValidException(MethodArgumentNotValidException e, HttpServletResponse response) {
         String msg = e.getBindingResult().getFieldErrors().stream()
                 .map(FieldError::getDefaultMessage)
                 .collect(Collectors.joining("; "));
+        response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.PARAM_ERROR.getCode()));
         return R.fail(ResultCode.PARAM_ERROR.getCode(), msg);
     }
 
@@ -39,13 +44,15 @@ public class GlobalExceptionHandler {
             MethodArgumentTypeMismatchException.class,
             HttpMessageNotReadableException.class,
             IllegalArgumentException.class})
-    public R<Void> handleParamException(Exception e) {
+    public R<Void> handleParamException(Exception e, HttpServletResponse response) {
+        response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.PARAM_ERROR.getCode()));
         return R.fail(ResultCode.PARAM_ERROR.getCode(), e.getMessage());
     }
 
     @ExceptionHandler(Exception.class)
-    public R<Void> handleException(Exception e, HttpServletRequest request) {
+    public R<Void> handleException(Exception e, HttpServletRequest request, HttpServletResponse response) {
         log.error("系统异常 uri={}", request.getRequestURI(), e);
+        response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.SYSTEM_ERROR.getCode()));
         return R.fail(ResultCode.SYSTEM_ERROR);
     }
 }

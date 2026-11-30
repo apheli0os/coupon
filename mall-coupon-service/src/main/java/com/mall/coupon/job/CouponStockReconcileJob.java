@@ -1,7 +1,9 @@
 package com.mall.coupon.job;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.mall.common.ResultCode;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.entity.CouponTemplate;
@@ -22,6 +24,8 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -32,6 +36,7 @@ public class CouponStockReconcileJob {
 
     private static final Duration PENDING_TTL = Duration.ofMinutes(15);
     private static final String MISSING_MARKER = "__MISSING__";
+    private static final int SCAN_BATCH_SIZE = 256;
 
     private final CouponTemplateMapper templateMapper;
     private final UserCouponMapper userCouponMapper;
@@ -101,6 +106,7 @@ public class CouponStockReconcileJob {
             if (latest == null || !Integer.valueOf(CouponEnums.TEMPLATE_ACTIVE).equals(latest.getStatus())) {
                 return;
             }
+            String revision = stringRedisTemplate.opsForValue().get(RedisKey.couponClaimRevision(templateId));
             if (hasInFlightTokens(templateId)) {
                 log.debug("优惠券模板存在在途落库凭证，跳过本轮对账 templateId={}", templateId);
                 return;
@@ -121,13 +127,14 @@ public class CouponStockReconcileJob {
             String observedMarker = currentRaw == null ? MISSING_MARKER : currentRaw.trim();
             long currentStock = parsedStock == null ? -1L : parsedStock;
 
-            if (currentStock == expectedStock) {
+            long diff = expectedStock - currentStock;
+            Map<String, String> corrections = new HashMap<>();
+            boolean repairableClaims = findClaimCorrections(templateId, dbCount, corrections);
+            if (diff == 0 && repairableClaims && corrections.isEmpty()) {
                 stringRedisTemplate.delete(pendingKey);
                 return;
             }
-
-            long diff = expectedStock - currentStock;
-            String direction = diff > 0 ? "UNDER" : "OVER";
+            String direction = diff == 0 ? "CLAIMS" : (diff > 0 ? "UNDER" : "OVER");
             String pending = stringRedisTemplate.opsForValue().get(pendingKey);
             if (!direction.equals(pending)) {
                 stringRedisTemplate.opsForValue().set(pendingKey, direction, PENDING_TTL);
@@ -136,7 +143,7 @@ public class CouponStockReconcileJob {
                 return;
             }
 
-            if (Math.abs(diff) > maxAutoFixDiff) {
+            if (Math.abs(diff) > maxAutoFixDiff || !repairableClaims) {
                 stringRedisTemplate.delete(pendingKey);
                 businessMetrics.recordCouponReconcileAlert();
                 log.error("[RECONCILE-ALERT] 优惠券库存偏差超过自动修复阈值，拒绝覆盖库存 "
@@ -152,11 +159,16 @@ public class CouponStockReconcileJob {
 
             Duration ttl = RedisKey.activityKeyTtl(now, latest.getEndTime());
             long ttlSeconds = Math.max(1L, ttl.toSeconds());
-            List<String> argv = buildReconcileArgs(
-                    observedMarker, expectedStock, ttlSeconds, userCouponMapper.countGroupedByUser(templateId));
+            List<String> argv = new ArrayList<>(List.of(observedMarker, String.valueOf(expectedStock),
+                    String.valueOf(ttlSeconds), revision == null ? MISSING_MARKER : revision));
+            corrections.forEach((user, count) -> {
+                argv.add(user);
+                argv.add(count);
+            });
             long[] res = luaExecutor.parse(luaExecutor.execute(
                     LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK,
-                    List.of(stockKey, RedisKey.couponClaimHash(templateId), pendingKey),
+                    List.of(stockKey, RedisKey.couponClaimHash(templateId), pendingKey,
+                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimRevision(templateId)),
                     argv.toArray()));
             if (res[0] == 1L) {
                 businessMetrics.recordCouponReconcileAutoFix();
@@ -185,33 +197,165 @@ public class CouponStockReconcileJob {
         }
     }
 
-    private List<String> buildReconcileArgs(
-            String observedMarker,
-            long expectedStock,
-            long ttlSeconds,
-            List<Map<String, Object>> grouped) {
-        List<String> argv = new ArrayList<>();
-        argv.add(observedMarker);
-        argv.add(String.valueOf(expectedStock));
-        argv.add(String.valueOf(ttlSeconds));
-        if (grouped != null) {
-            for (Map<String, Object> row : grouped) {
-                Object uid = row.get("userId");
-                Object cnt = row.get("cnt");
-                if (uid != null && cnt != null) {
-                    argv.add(String.valueOf(uid));
-                    argv.add(String.valueOf(cnt));
+    public long prepareReviewedStock(long templateId) {
+        RLock lock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
+        boolean locked = false;
+        try {
+            locked = lock.tryLock(3, TimeUnit.SECONDS);
+            if (!locked) {
+                throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
+            }
+            CouponTemplate template = templateMapper.selectById(templateId);
+            LocalDateTime now = LocalDateTime.now();
+            if (template == null) {
+                throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+            }
+            if (template.getStatus() == CouponEnums.TEMPLATE_ENDED || !now.isBefore(template.getEndTime())) {
+                throw new BizException(ResultCode.COUPON_ENDED);
+            }
+            String statusKey = RedisKey.couponStatus(templateId);
+            String revisionKey = RedisKey.couponClaimRevision(templateId);
+            String revision = stringRedisTemplate.opsForValue().get(revisionKey);
+            if (!RedisKey.STATUS_RECONCILE.equals(stringRedisTemplate.opsForValue().get(statusKey))
+                    || hasInFlightTokens(templateId)) {
+                throw new BizException(ResultCode.PARAM_ERROR, "仅能恢复已冻结且无在途领取的模板");
+            }
+            long persisted = userCouponMapper.countByTemplate(templateId);
+            Map<String, String> corrections = new HashMap<>();
+            if (persisted != template.getReceived() || persisted > template.getTotal()
+                    || !findClaimCorrections(templateId, persisted, corrections) || !corrections.isEmpty()) {
+                throw new BizException(ResultCode.PARAM_ERROR, "模板已领数、用户券与 Redis 限领数须先核对一致");
+            }
+            long stock = template.getTotal() - persisted;
+            long ttl = Math.max(1L, RedisKey.activityKeyTtl(now, template.getEndTime()).toSeconds());
+            long[] restored = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH,
+                    List.of(RedisKey.couponStock(templateId), statusKey, RedisKey.couponClaimHash(templateId),
+                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimsDue(templateId), revisionKey),
+                    "restore", 0, stock, ttl, revision == null ? MISSING_MARKER : revision));
+            if (restored[0] != 1) {
+                throw new BizException(ResultCode.SYSTEM_ERROR, "核对期间领券状态有变化，请重新检查");
+            }
+            return stock;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+
+    private boolean findClaimCorrections(long templateId, long dbCount, Map<String, String> corrections) {
+        long total = 0;
+        long foundUsers = 0;
+        long remaining = maxAutoFixDiff;
+        Long after = null;
+        String key = RedisKey.couponClaimHash(templateId);
+        var hash = stringRedisTemplate.<String, String>opsForHash();
+        while (true) {
+            var page = userCouponMapper.pageClaimCounts(templateId, after, SCAN_BATCH_SIZE);
+            if (page.isEmpty()) {
+                break;
+            }
+            List<String> users = page.stream().map(row -> row.get("userId").toString()).toList();
+            List<String> counts = hash.multiGet(key, users);
+            if (counts == null || counts.size() != page.size()) {
+                return false;
+            }
+            for (int i = 0; i < page.size(); i++) {
+                long expected = ((Number) page.get(i).get("cnt")).longValue();
+                String value = counts.get(i);
+                Long current = value == null ? Long.valueOf(0) : parseObservedStock(value);
+                if (current == null || current < 0) {
+                    return false;
+                }
+                total += expected;
+                if (value != null) {
+                    foundUsers++;
+                }
+                if (current != expected) {
+                    remaining -= Math.abs(current - expected);
+                    if (remaining < 0) {
+                        return false;
+                    }
+                    corrections.put(users.get(i), String.valueOf(expected));
+                }
+            }
+            if (page.size() < SCAN_BATCH_SIZE) {
+                break;
+            }
+            after = Long.valueOf(users.get(users.size() - 1));
+        }
+        if (total != dbCount) {
+            return false;
+        }
+        Long redisUsers = hash.size(key);
+        if (redisUsers == null || redisUsers < foundUsers || redisUsers - foundUsers > remaining) {
+            return false;
+        }
+        if (redisUsers == foundUsers) {
+            return true;
+        }
+        try (var cursor = hash.scan(key, ScanOptions.scanOptions().count(SCAN_BATCH_SIZE).build())) {
+            Map<Long, Long> batch = new HashMap<>();
+            while (cursor.hasNext()) {
+                var entry = cursor.next();
+                Long user = parseObservedStock(entry.getKey());
+                Long count = parseObservedStock(entry.getValue());
+                if (user == null || !user.toString().equals(entry.getKey()) || count == null || count < 0) {
+                    return false;
+                }
+                batch.put(user, count);
+                if (batch.size() == SCAN_BATCH_SIZE) {
+                    remaining = removeUnexpectedUsers(templateId, batch, corrections, remaining);
+                    if (remaining < 0) {
+                        return false;
+                    }
+                    batch.clear();
+                }
+            }
+            return batch.isEmpty() || removeUnexpectedUsers(templateId, batch, corrections, remaining) >= 0;
+        }
+    }
+
+    private long removeUnexpectedUsers(long templateId, Map<Long, Long> batch,
+                                       Map<String, String> corrections, long remaining) {
+        var existing = new HashSet<>(userCouponMapper.existingClaimUsers(templateId, new ArrayList<>(batch.keySet())));
+        for (var entry : batch.entrySet()) {
+            if (!existing.contains(entry.getKey()) && corrections.put(entry.getKey().toString(), "0") == null) {
+                remaining -= Math.max(1, entry.getValue());
+                if (remaining < 0) {
+                    break;
                 }
             }
         }
-        return argv;
+        return remaining;
     }
 
     boolean hasInFlightTokens(Long templateId) {
+        if (Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimPayloads(templateId)))) {
+            return true;
+        }
         String pattern = "coupon:{" + templateId + "}:token:*";
         try (Cursor<String> cursor = stringRedisTemplate.scan(
-                ScanOptions.scanOptions().match(pattern).count(10).build())) {
-            return cursor != null && cursor.hasNext();
+                ScanOptions.scanOptions().match(pattern).count(SCAN_BATCH_SIZE).build())) {
+            List<String> keys = new ArrayList<>(SCAN_BATCH_SIZE);
+            while (cursor.hasNext()) {
+                keys.add(cursor.next());
+                if (keys.size() == SCAN_BATCH_SIZE) {
+                    if (containsUnfinishedToken(keys)) {
+                        return true;
+                    }
+                    keys.clear();
+                }
+            }
+            return !keys.isEmpty() && containsUnfinishedToken(keys);
         }
+    }
+
+    private boolean containsUnfinishedToken(List<String> keys) {
+        List<String> states = stringRedisTemplate.opsForValue().multiGet(keys);
+        return states == null || states.stream().anyMatch(state -> state != null && !state.startsWith("CONSUMED:"));
     }
 }

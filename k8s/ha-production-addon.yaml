@@ -107,14 +107,25 @@ spec:
                     values:
                       - seckill-service-ha
               topologyKey: kubernetes.io/hostname
+      volumes:
+        - name: activity-list-scratch
+          emptyDir:
+            sizeLimit: 2Gi
       containers:
         - name: seckill-service
           image: registry.example.com/mall/seckill-service:1.0.0
+          volumeMounts:
+            - name: activity-list-scratch
+              mountPath: /var/lib/mall-activity-lists
           ports:
             - containerPort: 8082
           envFrom:
             - configMapRef:
                 name: mall-common-config
+            - secretRef:
+                name: mall-jwt-signing
+            - secretRef:
+                name: mall-service-auth
           env:
             - name: WORKER_ID
               value: "auto"
@@ -122,6 +133,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: MALL_SECKILL_LEGACY_LIST_DIRECTORY
+              value: /var/lib/mall-activity-lists
             - name: DB_URL
               value: "jdbc:mysql://mysql.mall.svc.cluster.local:3306/mall_seckill?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
             - name: DB_USER
@@ -138,6 +151,8 @@ spec:
             requests:
               cpu: 500m
               memory: 1Gi
+              ephemeral-storage: 2Gi
             limits:
               cpu: "2"
               memory: 2Gi
+              ephemeral-storage: 3Gi

@@ -1,0 +1,653 @@
+{
+  "date": "2026-11-29",
+  "environment": "Local isolated single broker, tmpfs database, one gateway, one seckill and one order JVM for the throughput runs. Separate order peer only for failover.",
+  "app_heap_mib": 224,
+  "protected_memory_gib": 4.5,
+  "client_inflight_limit": 768,
+  "sentinel_inflight_limit": 256,
+  "warmup_rate": 301,
+  "warmup_seconds": 12,
+  "evidence_relative_to": "target/chain-benchmark",
+  "runs": [
+    {
+      "dir": "knee-ladder-observe",
+      "resources": {
+        "mode": "observe",
+        "before": {
+          "c_free_bytes": 36525371392,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 910700544,
+          "free_gib": 10.584224700927734
+        },
+        "after": {
+          "c_free_bytes": 36536901632,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 910983168,
+          "free_gib": 8.77853012084961
+        }
+      },
+      "stages": [
+        {
+          "file": "rate-301.json",
+          "started_at": "2026-11-29T09:59:30.938Z",
+          "rate": 301,
+          "warmup": true,
+          "duration_s": 12.029,
+          "planned": 3612,
+          "outcomes": {
+            "accepted": 3612
+          },
+          "max_client_inflight": 66,
+          "accepted_rps": 300.29,
+          "committed_by_cutoff": 3612,
+          "measured_db_rps": 298.02,
+          "admission_p99_ms": 123.84,
+          "visible_p99_ms_among_observed": 727.17,
+          "probe_count": 120,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 9.77,
+          "memory_interrupted": false,
+          "peak_lag": 24,
+          "last_lag": 13,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 3612,
+            "users": 3612,
+            "ids": 3612,
+            "sold": 3612
+          },
+          "initial_stock": 3912,
+          "stock_left": 300,
+          "passes": false
+        },
+        {
+          "file": "rate-500.json",
+          "started_at": "2026-11-29T10:00:05.993Z",
+          "rate": 500,
+          "warmup": false,
+          "duration_s": 45.023,
+          "planned": 22500,
+          "outcomes": {
+            "accepted": 22500
+          },
+          "max_client_inflight": 37,
+          "accepted_rps": 499.74,
+          "committed_by_cutoff": 22499,
+          "measured_db_rps": 498.59,
+          "admission_p99_ms": 35.72,
+          "visible_p99_ms_among_observed": 158.84,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.9,
+          "memory_interrupted": false,
+          "peak_lag": 70,
+          "last_lag": 26,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 22500,
+            "users": 22500,
+            "ids": 22500,
+            "sold": 22500
+          },
+          "initial_stock": 22800,
+          "stock_left": 300,
+          "passes": true
+        },
+        {
+          "file": "rate-650.json",
+          "started_at": "2026-11-29T10:00:54.329Z",
+          "rate": 650,
+          "warmup": false,
+          "duration_s": 45.027,
+          "planned": 29250,
+          "outcomes": {
+            "accepted": 29250
+          },
+          "max_client_inflight": 46,
+          "accepted_rps": 649.61,
+          "committed_by_cutoff": 29250,
+          "measured_db_rps": 647.83,
+          "admission_p99_ms": 35.59,
+          "visible_p99_ms_among_observed": 207.32,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.82,
+          "memory_interrupted": false,
+          "peak_lag": 73,
+          "last_lag": 34,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 29250,
+            "users": 29250,
+            "ids": 29250,
+            "sold": 29250
+          },
+          "initial_stock": 29550,
+          "stock_left": 300,
+          "passes": true
+        },
+        {
+          "file": "rate-800.json",
+          "started_at": "2026-11-29T10:01:40.552Z",
+          "rate": 800,
+          "warmup": false,
+          "duration_s": 45.031,
+          "planned": 36000,
+          "outcomes": {
+            "accepted": 36000
+          },
+          "max_client_inflight": 55,
+          "accepted_rps": 799.46,
+          "committed_by_cutoff": 35995,
+          "measured_db_rps": 796.26,
+          "admission_p99_ms": 38.42,
+          "visible_p99_ms_among_observed": 1132.79,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.67,
+          "memory_interrupted": false,
+          "peak_lag": 1020,
+          "last_lag": 62,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 36000,
+            "users": 36000,
+            "ids": 36000,
+            "sold": 36000
+          },
+          "initial_stock": 36300,
+          "stock_left": 300,
+          "passes": true
+        },
+        {
+          "file": "rate-1000.json",
+          "started_at": "2026-11-29T10:02:26.786Z",
+          "rate": 1000,
+          "warmup": false,
+          "duration_s": 45.043,
+          "planned": 45000,
+          "outcomes": {
+            "accepted": 45000
+          },
+          "max_client_inflight": 83,
+          "accepted_rps": 999.05,
+          "committed_by_cutoff": 44543,
+          "measured_db_rps": 981.69,
+          "admission_p99_ms": 39.76,
+          "visible_p99_ms_among_observed": 1068.78,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.3,
+          "memory_interrupted": false,
+          "peak_lag": 921,
+          "last_lag": 108,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 45000,
+            "users": 45000,
+            "ids": 45000,
+            "sold": 45000
+          },
+          "initial_stock": 45300,
+          "stock_left": 300,
+          "passes": false
+        }
+      ]
+    },
+    {
+      "dir": "knee-recovery-protect",
+      "resources": {
+        "mode": "protect",
+        "before": {
+          "c_free_bytes": 36499636224,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911192064,
+          "free_gib": 8.271713256835938
+        },
+        "after": {
+          "c_free_bytes": 40041086976,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911192064,
+          "free_gib": 7.4183349609375
+        }
+      },
+      "stages": [],
+      "failover_outcome": "deferred by memory guard before peer startup"
+    },
+    {
+      "dir": "knee-upper-observe",
+      "resources": {
+        "mode": "observe",
+        "before": {
+          "c_free_bytes": 36538957824,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911069184,
+          "free_gib": 10.949405670166016
+        },
+        "after": {
+          "c_free_bytes": 36497629184,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911069184,
+          "free_gib": 7.5554962158203125
+        }
+      },
+      "stages": [
+        {
+          "file": "rate-301.json",
+          "started_at": "2026-11-29T10:04:14.104Z",
+          "rate": 301,
+          "warmup": true,
+          "duration_s": 12.027,
+          "planned": 3612,
+          "outcomes": {
+            "accepted": 3612
+          },
+          "max_client_inflight": 78,
+          "accepted_rps": 300.33,
+          "committed_by_cutoff": 3612,
+          "measured_db_rps": 298.14,
+          "admission_p99_ms": 225.62,
+          "visible_p99_ms_among_observed": 975.98,
+          "probe_count": 120,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.62,
+          "memory_interrupted": false,
+          "peak_lag": 167,
+          "last_lag": 27,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 3612,
+            "users": 3612,
+            "ids": 3612,
+            "sold": 3612
+          },
+          "initial_stock": 3912,
+          "stock_left": 300,
+          "passes": false
+        },
+        {
+          "file": "rate-900.json",
+          "started_at": "2026-11-29T10:04:44.141Z",
+          "rate": 900,
+          "warmup": false,
+          "duration_s": 45.024,
+          "planned": 40500,
+          "outcomes": {
+            "accepted": 40500
+          },
+          "max_client_inflight": 115,
+          "accepted_rps": 899.51,
+          "committed_by_cutoff": 40407,
+          "measured_db_rps": 894.51,
+          "admission_p99_ms": 47.05,
+          "visible_p99_ms_among_observed": 550.58,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 6.74,
+          "memory_interrupted": false,
+          "peak_lag": 477,
+          "last_lag": 81,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 40500,
+            "users": 40500,
+            "ids": 40500,
+            "sold": 40500
+          },
+          "initial_stock": 40800,
+          "stock_left": 300,
+          "passes": true
+        },
+        {
+          "file": "rate-1100.json",
+          "started_at": "2026-11-29T10:05:31.519Z",
+          "rate": 1100,
+          "warmup": false,
+          "duration_s": 45.041,
+          "planned": 49500,
+          "outcomes": {
+            "accepted": 49500
+          },
+          "max_client_inflight": 81,
+          "accepted_rps": 1098.99,
+          "committed_by_cutoff": 48412,
+          "measured_db_rps": 1060.43,
+          "admission_p99_ms": 34.97,
+          "visible_p99_ms_among_observed": 1405.45,
+          "probe_count": 450,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 0,
+          "minimum_free_gib": 7.04,
+          "memory_interrupted": false,
+          "peak_lag": 1451,
+          "last_lag": 1293,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 49500,
+            "users": 49500,
+            "ids": 49500,
+            "sold": 49500
+          },
+          "initial_stock": 49800,
+          "stock_left": 300,
+          "passes": false
+        },
+        {
+          "file": "rate-1250.json",
+          "started_at": "2026-11-29T10:06:19.134Z",
+          "rate": 1250,
+          "warmup": false,
+          "duration_s": 45.039,
+          "planned": 56250,
+          "outcomes": {
+            "accepted": 56250
+          },
+          "max_client_inflight": 164,
+          "accepted_rps": 1248.93,
+          "committed_by_cutoff": 49544,
+          "measured_db_rps": 1084.61,
+          "admission_p99_ms": 72.52,
+          "visible_p99_ms_among_observed": 5765.4,
+          "probe_count": 450,
+          "missing_probes": 4,
+          "probes_observed_over_2s": 180,
+          "minimum_free_gib": 5.72,
+          "memory_interrupted": false,
+          "peak_lag": 6561,
+          "last_lag": 6561,
+          "gateway_rejections": {
+            "concurrency": 0,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 56250,
+            "users": 56250,
+            "ids": 56250,
+            "sold": 56250
+          },
+          "initial_stock": 56550,
+          "stock_left": 300,
+          "passes": false
+        }
+      ]
+    },
+    {
+      "dir": "knee-upper-protect",
+      "resources": {
+        "mode": "protect",
+        "before": {
+          "c_free_bytes": 36497629184,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911069184,
+          "free_gib": 7.640979766845703
+        },
+        "after": {
+          "c_free_bytes": 36455620608,
+          "swap_bytes": 1044381696,
+          "codex_history_bytes": 911192064,
+          "free_gib": 6.898929595947266
+        }
+      },
+      "stages": [
+        {
+          "file": "rate-301.json",
+          "started_at": "2026-11-29T10:07:28.868Z",
+          "rate": 301,
+          "warmup": true,
+          "duration_s": 12.03,
+          "planned": 3612,
+          "outcomes": {
+            "http_429_biz_429": 40,
+            "accepted": 3572
+          },
+          "max_client_inflight": 122,
+          "accepted_rps": 296.92,
+          "committed_by_cutoff": 3566,
+          "measured_db_rps": 294.47,
+          "admission_p99_ms": 556.98,
+          "visible_p99_ms_among_observed": 2547.31,
+          "probe_count": 119,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 5,
+          "minimum_free_gib": 6.47,
+          "memory_interrupted": false,
+          "peak_lag": 482,
+          "last_lag": 38,
+          "gateway_rejections": {
+            "concurrency": 40,
+            "backlog": 0
+          },
+          "sampled_limit_range": [
+            64,
+            64
+          ],
+          "first_closed_guard_sample_s": null,
+          "settled": {
+            "rows": 3572,
+            "users": 3572,
+            "ids": 3572,
+            "sold": 3572
+          },
+          "initial_stock": 3912,
+          "stock_left": 340,
+          "passes": false
+        },
+        {
+          "file": "rate-900.json",
+          "started_at": "2026-11-29T10:08:03.865Z",
+          "rate": 900,
+          "warmup": false,
+          "duration_s": 45.039,
+          "planned": 40500,
+          "outcomes": {
+            "accepted": 30014,
+            "http_429_biz_429": 1320,
+            "http_503_biz_503": 9166
+          },
+          "max_client_inflight": 256,
+          "accepted_rps": 666.41,
+          "committed_by_cutoff": 29148,
+          "measured_db_rps": 642.32,
+          "admission_p99_ms": 221.94,
+          "visible_p99_ms_among_observed": 5009.05,
+          "probe_count": 333,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 170,
+          "minimum_free_gib": 5.35,
+          "memory_interrupted": false,
+          "peak_lag": 4218,
+          "last_lag": 1009,
+          "gateway_rejections": {
+            "concurrency": 1320,
+            "backlog": 9166
+          },
+          "sampled_limit_range": [
+            51,
+            64
+          ],
+          "first_closed_guard_sample_s": 8.597,
+          "settled": {
+            "rows": 30014,
+            "users": 30014,
+            "ids": 30014,
+            "sold": 30014
+          },
+          "initial_stock": 40800,
+          "stock_left": 10786,
+          "passes": false
+        },
+        {
+          "file": "rate-1100.json",
+          "started_at": "2026-11-29T10:08:51.418Z",
+          "rate": 1100,
+          "warmup": false,
+          "duration_s": 45.063,
+          "planned": 49500,
+          "outcomes": {
+            "accepted": 37894,
+            "http_429_biz_429": 421,
+            "http_503_biz_503": 11185
+          },
+          "max_client_inflight": 119,
+          "accepted_rps": 840.9,
+          "committed_by_cutoff": 34303,
+          "measured_db_rps": 753.53,
+          "admission_p99_ms": 66.81,
+          "visible_p99_ms_among_observed": 5682.48,
+          "probe_count": 344,
+          "missing_probes": 0,
+          "probes_observed_over_2s": 211,
+          "minimum_free_gib": 5.33,
+          "memory_interrupted": false,
+          "peak_lag": 5447,
+          "last_lag": 3900,
+          "gateway_rejections": {
+            "concurrency": 421,
+            "backlog": 11185
+          },
+          "sampled_limit_range": [
+            51,
+            52
+          ],
+          "first_closed_guard_sample_s": 12.024,
+          "settled": {
+            "rows": 37894,
+            "users": 37894,
+            "ids": 37894,
+            "sold": 37894
+          },
+          "initial_stock": 49800,
+          "stock_left": 11906,
+          "passes": false
+        },
+        {
+          "file": "rate-1250.json",
+          "started_at": "2026-11-29T10:09:40.889Z",
+          "rate": 1250,
+          "warmup": false,
+          "duration_s": 45.016,
+          "planned": 56250,
+          "outcomes": {
+            "http_429_biz_429": 469,
+            "accepted": 38235,
+            "http_503_biz_503": 17546
+          },
+          "max_client_inflight": 110,
+          "accepted_rps": 849.36,
+          "committed_by_cutoff": 35460,
+          "measured_db_rps": 780.54,
+          "admission_p99_ms": 63.32,
+          "visible_p99_ms_among_observed": 5927.62,
+          "probe_count": 305,
+          "missing_probes": 1,
+          "probes_observed_over_2s": 227,
+          "minimum_free_gib": 5.43,
+          "memory_interrupted": false,
+          "peak_lag": 6694,
+          "last_lag": 5955,
+          "gateway_rejections": {
+            "concurrency": 469,
+            "backlog": 17546
+          },
+          "sampled_limit_range": [
+            52,
+            54
+          ],
+          "first_closed_guard_sample_s": 11.525,
+          "settled": {
+            "rows": 38235,
+            "users": 38235,
+            "ids": 38235,
+            "sold": 38235
+          },
+          "initial_stock": 56550,
+          "stock_left": 18315,
+          "passes": false
+        }
+      ],
+      "failover_outcome": "deferred by memory guard before peer startup"
+    }
+  ],
+  "failover_attempt": {
+    "status": "deferred before starting second order JVM",
+    "reason": "host RAM reserve",
+    "final_idle_check_gib": 7.71,
+    "minimum_idle_before_another_fresh_stack_gib": 9.1
+  }
+}

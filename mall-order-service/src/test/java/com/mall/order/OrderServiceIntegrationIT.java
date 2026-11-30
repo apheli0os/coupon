@@ -1,31 +1,59 @@
 package com.mall.order;
 
 import com.mall.common.constants.RedisKey;
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.order.domain.dto.OrderListItem;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.mapper.ReleasedReservationMapper;
+import com.mall.common.seckill.ReleaseReason;
+import com.mall.order.service.OrderListService;
+import com.mall.order.service.LocalPayments;
+import com.mall.order.service.LocalPaymentTransactions;
+import com.mall.order.domain.dto.LocalPayment.Event;
+import com.mall.order.domain.dto.LocalPayment.State;
+import com.mall.order.service.OrderSnapshotWriter;
 import com.mall.order.service.OrderService;
+import com.mysql.cj.jdbc.MysqlDataSource;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.session.Configuration;
+import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.apache.shardingsphere.driver.api.yaml.YamlShardingSphereDataSourceFactory;
+import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(classes = OrderServiceApplication.class)
@@ -62,7 +90,12 @@ class OrderServiceIntegrationIT {
 
     @DynamicPropertySource
     static void registerProps(DynamicPropertyRegistry registry) {
+        String jwtKey = java.util.UUID.randomUUID().toString();
+        registry.add("mall.jwt.secret", () -> jwtKey);
+        String internalKey = java.util.UUID.randomUUID().toString();
+        registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("mall.local-payments.retry-ms", () -> "3600000");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
@@ -82,13 +115,219 @@ class OrderServiceIntegrationIT {
     private OrderService orderService;
 
     @Autowired
+    private TransactionTemplate transactions;
+
+    @org.springframework.boot.test.mock.mockito.MockBean
+    private com.mall.order.feign.AdmissionFeignClient admissions;
+
+    @Autowired
     private SeckillOrderMapper orderMapper;
+
+    @Autowired
+    private ReleasedReservationMapper receipts;
 
     @Autowired
     private StringRedisTemplate redisTemplate;
 
     @Autowired
     private SeckillReservationStore reservations;
+
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private OrderSnapshotWriter snapshotWriter;
+
+    @Autowired
+    private LocalPayments localPayments;
+
+    @Autowired
+    private LocalPaymentTransactions channel;
+
+    @Test
+    void localChannelReconcilesIndependentCommitsAndResumesRefundAfterProviderCredit() {
+        String orderId = "channel-delay-77";
+        long user = 900077L;
+        BigDecimal price = new BigDecimal("17.00");
+        jdbcTemplate.update("""
+                INSERT INTO seckill_order(order_id,user_id,activity_id,seckill_price,total_amount,status,create_time)
+                VALUES(?,?,77,17,17,0,NOW())
+                """, orderId, user);
+        try {
+            channel.capture(user, orderId, price);
+            assertEquals("MISSING_MERCHANT", localPayments.statement(user, "", 1).records().get(0).result());
+            assertThrows(BizException.class, () -> channel.apply(user, orderId, Event.CAPTURE, BigDecimal.ONE));
+            assertEquals(State.PAID, channel.apply(user, orderId, Event.CAPTURE, price).state());
+            assertEquals(State.PAID, channel.apply(user, orderId, Event.CAPTURE, price).state());
+            channel.requestRefund(user, orderId);
+            channel.refundAtChannel(user, orderId, null);
+            assertEquals("PENDING_REFUND", localPayments.statement(user, "", 1).records().get(0).result());
+            assertEquals(State.REFUNDED, localPayments.deliver(user, orderId).state());
+            assertEquals(State.REFUNDED, localPayments.refund(orderId, user).state());
+            assertEquals(price, localPayments.detail(orderId, user).refundedAmount());
+            assertEquals("MATCH", localPayments.statement(user, "", 1).records().get(0).result());
+            assertEquals(1, orderMapper.findOwned(orderId, user).getStatus());
+            assertEquals(1, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM local_channel_charge WHERE user_id = ?", Integer.class, user));
+        } finally {
+            jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id = ? AND order_id = ?", user, orderId);
+            jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id = ? AND order_id = ?", user, orderId);
+            jdbcTemplate.update("DELETE FROM seckill_order WHERE user_id = ? AND order_id = ?", user, orderId);
+        }
+    }
+
+    @Test
+    void lateIncorrectAndReversedChargesCannotPayAnOrderOrPublishAPostSaleRefund() {
+        long user = 900078L;
+        BigDecimal price = new BigDecimal("17.00");
+        for (String name : List.of("wrong", "late", "reversed")) {
+            String id = "channel-matrix-" + name;
+            jdbcTemplate.update("""
+                    INSERT INTO seckill_order(order_id,user_id,activity_id,seckill_price,total_amount,status,create_time)
+                    VALUES(?,?,?,17,17,0,NOW())
+                    """, id, user, (long) name.hashCode());
+            try {
+                BigDecimal actual = name.equals("wrong") ? new BigDecimal("18.00") : price;
+                channel.capture(user, id, actual);
+                if (name.equals("late")) {
+                    jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW()-INTERVAL 16 MINUTE WHERE order_id=?", id);
+                }
+                if (name.equals("reversed")) {
+                    channel.refundAtChannel(user, id, actual);
+                    channel.apply(user, id, Event.REFUND, actual);
+                }
+                var result = localPayments.deliver(user, id);
+                assertEquals(State.REFUNDED, result.state());
+                assertNull(result.paidAt());
+                assertEquals(actual, result.refundedAmount());
+                assertEquals(2, orderMapper.findOwned(id, user).getStatus());
+                assertNull(jdbcTemplate.queryForObject("SELECT refund_notify_at FROM order_payment_ledger WHERE user_id=? AND order_id=?",
+                        LocalDateTime.class, user, id));
+                assertEquals(State.REFUNDED, channel.apply(user, id, Event.CAPTURE, actual).state());
+            } finally {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", user, id);
+                jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id=?", user, id);
+                jdbcTemplate.update("DELETE FROM seckill_order WHERE user_id=? AND order_id=?", user, id);
+            }
+        }
+    }
+
+    @Test
+    void snapshotKeepsFilteredRowsFromTheFirstReadThroughConcurrentCommits() throws Exception {
+        String insert = """
+                INSERT INTO seckill_order (order_id, user_id, activity_id, product_name, seckill_price, total_amount, status, create_time)
+                VALUES (?, ?, 880090, 'snapshot', 20, 20, 1, '2090-01-01 00:00:00')
+                """;
+        try {
+            List<Object[]> rows = new java.util.ArrayList<>();
+            for (int i = 0; i <= 256; i++) {
+                rows.add(new Object[]{"export-test-%03d".formatted(i), 880000 + i});
+            }
+            jdbcTemplate.batchUpdate(insert, rows);
+            jdbcTemplate.update(insert, "export-test-end", 883000);
+            jdbcTemplate.update("UPDATE seckill_order SET create_time='2090-01-02 00:00:00' WHERE order_id='export-test-end'");
+            ByteArrayOutputStream output = new ByteArrayOutputStream() {
+                private boolean committed;
+
+                @Override
+                public void write(byte[] bytes) throws java.io.IOException {
+                    if (!committed) {
+                        CompletableFuture.runAsync(() -> {
+                            jdbcTemplate.update("UPDATE seckill_order SET status=2 WHERE order_id='export-test-000'");
+                            jdbcTemplate.update(insert, "export-test-000-new", 881000);
+                        }).orTimeout(10, TimeUnit.SECONDS).join();
+                        committed = true;
+                    }
+                    super.write(bytes);
+                }
+            };
+            LocalDateTime from = LocalDateTime.of(2090, 1, 1, 0, 0);
+            snapshotWriter.write(1, from, from.plusDays(1), output);
+            String contents = output.toString(StandardCharsets.UTF_8);
+            assertEquals(257, contents.lines().filter(line -> line.contains("export-test-")).count());
+            assertTrue(contents.contains("\"export-test-000\""));
+            assertFalse(contents.contains("export-test-000-new"));
+        } finally {
+            jdbcTemplate.update("DELETE FROM seckill_order WHERE activity_id=880090");
+        }
+    }
+
+    @Test
+    void orderListMergesShardsAndContinuesAfterLastReturnedOrder() throws Exception {
+        jdbcTemplate.execute("CREATE TABLE seckill_order_page_0 LIKE seckill_order");
+        jdbcTemplate.execute("CREATE TABLE seckill_order_page_1 LIKE seckill_order");
+        try {
+            LocalDateTime createdAt = jdbcTemplate.queryForObject("SELECT NOW()", LocalDateTime.class);
+            jdbcTemplate.update("""
+                    INSERT INTO seckill_order_page_0
+                      (order_id, user_id, activity_id, seckill_price, total_amount, status, create_time)
+                    VALUES ('104', 1000, 501, 25, 25, 0, ?), ('101', 1000, 502, 25, 25, 1, ?)
+                    """, createdAt, createdAt);
+            jdbcTemplate.update("""
+                    INSERT INTO seckill_order_page_1
+                      (order_id, user_id, activity_id, seckill_price, total_amount, status, create_time)
+                    VALUES ('103', 1001, 501, 25, 25, 0, ?), ('102', 1001, 502, 25, 25, 1, ?)
+                    """, createdAt, createdAt);
+            MysqlDataSource mysql = new MysqlDataSource();
+            mysql.setURL(MYSQL.getJdbcUrl());
+            mysql.setUser(MYSQL.getUsername());
+            mysql.setPassword(MYSQL.getPassword());
+            byte[] rules = """
+                    rules:
+                      - !SHARDING
+                        tables:
+                          seckill_order:
+                            actualDataNodes: ds.seckill_order_page_${0..1}
+                            tableStrategy:
+                              standard:
+                                shardingColumn: user_id
+                                shardingAlgorithmName: orders
+                        shardingAlgorithms:
+                          orders:
+                            type: INLINE
+                            props:
+                              algorithm-expression: seckill_order_page_${user_id % 2}
+                    """.getBytes(StandardCharsets.UTF_8);
+            try (var sharded = (ShardingSphereDataSource)
+                    YamlShardingSphereDataSourceFactory.createDataSource(Map.of("ds", mysql), rules)) {
+                Configuration configuration = new Configuration(new Environment("sharded", new JdbcTransactionFactory(), sharded));
+                configuration.setMapUnderscoreToCamelCase(true);
+                configuration.addMapper(SeckillOrderMapper.class);
+                try (var session = new SqlSessionFactoryBuilder().build(configuration).openSession()) {
+                    var mapper = session.getMapper(SeckillOrderMapper.class);
+                    assertNull(mapper.findOwned("104", 1001L));
+                    assertNull(mapper.lockOwnedForPayment("104", 1001L));
+                    assertEquals("104", mapper.findOwned("104", 1000L).getOrderId());
+                    assertEquals("104", mapper.lockOwnedForPayment("104", 1000L));
+                    assertEquals(0, mapper.pay("104", 1001L));
+                    assertEquals(0, mapper.cancel("103", 1000L));
+                    assertEquals(0, mapper.cancelExpired("104", 1000L));
+                    assertEquals(1, mapper.pay("104", 1000L));
+                    assertEquals(1, mapper.cancel("103", 1001L));
+                    var paidEvents = mapper.pendingEvents(2, null, null, 10);
+                    var cancelledEvents = mapper.pendingEvents(4, null, null, 10);
+                    assertEquals(List.of("104"), paidEvents.stream().map(SeckillOrder::getOrderId).toList());
+                    assertEquals(List.of("103"), cancelledEvents.stream().map(SeckillOrder::getOrderId).toList());
+                    assertEquals(1, mapper.acknowledgeEvents(2, paidEvents));
+                    assertEquals(0, mapper.acknowledgeEvents(2, paidEvents));
+                    assertEquals(1, mapper.acknowledgeEvents(4, cancelledEvents));
+                    session.rollback();
+                    OrderListService queries = new OrderListService(mapper);
+                    var first = queries.pageAll(null, 2, null);
+                    assertEquals(List.of("104", "103"), first.records().stream().map(OrderListItem::orderId).toList());
+                    assertNotNull(first.nextCursor());
+
+                    var second = queries.pageAll(null, 2, first.nextCursor());
+                    assertEquals(List.of("102", "101"), second.records().stream().map(OrderListItem::orderId).toList());
+                    assertNull(second.nextCursor());
+
+                    var mine = queries.pageForUser(1001L, 1, 2, null);
+                    assertEquals(List.of("102"), mine.records().stream().map(OrderListItem::orderId).toList());
+                }
+            }
+        } finally {
+            jdbcTemplate.execute("DROP TABLE seckill_order_page_0, seckill_order_page_1");
+        }
+    }
 
     @Test
     void createCancelAndRebuy_shouldKeepPerOrderTokenIsolatedInRealMysqlAndRedis() {
@@ -117,10 +356,21 @@ class OrderServiceIntegrationIT {
         assertEquals(0, new BigDecimal("200.00").compareTo(discounted1.getDiscountAmount()));
         assertEquals(0, new BigDecimal("5799.00").compareTo(discounted1.getPayAmount()));
 
+        long outstanding = orderMapper.outstandingStockCountForCutover(actId);
+        org.mockito.Mockito.when(admissions.releaseLegacy(actId, userId, "ORD-IT-1", 0))
+                .thenReturn(com.mall.common.R.ok(false));
         orderService.cancel("ORD-IT-1", userId, false);
         SeckillOrder cancelled1 = orderMapper.selectById("ORD-IT-1");
         assertEquals(2, cancelled1.getStatus());
-        assertEquals(1, cancelled1.getStockRestored());
+        assertEquals(0, cancelled1.getStockRestored());
+        assertEquals(outstanding, orderMapper.outstandingStockCountForCutover(actId));
+        org.mockito.Mockito.when(admissions.releaseLegacy(actId, userId, "ORD-IT-1", 0))
+                .thenReturn(com.mall.common.R.ok(true));
+        orderService.restoreStockForCancelledOrder(cancelled1);
+        assertEquals(1, orderMapper.selectById("ORD-IT-1").getStockRestored());
+        assertEquals(outstanding - 1, orderMapper.outstandingStockCountForCutover(actId));
+        assertEquals("ORD-IT-1", orderService.queryResult(actId, userId, null).getOrderId());
+        assertNull(orderService.queryResult(actId, userId, "ORD-IT-2"));
 
         redisTemplate.opsForValue().set(RedisKey.seckillOrderToken(actId, "ORD-IT-2"), "ORD-IT-2", Duration.ofMinutes(10));
         orderService.createSeckillOrder(m1);
@@ -129,6 +379,9 @@ class OrderServiceIntegrationIT {
         SeckillOrder created2 = orderMapper.selectById("ORD-IT-2");
         assertNotNull(created2);
         assertEquals(0, created2.getStatus());
+        assertEquals("ORD-IT-2", orderService.queryResult(actId, userId, "ORD-IT-2").getOrderId());
+        assertNull(orderService.queryResult(actId, userId + 1, "ORD-IT-2"));
+        assertNull(orderService.queryResult(actId + 1, userId, "ORD-IT-2"));
         assertEquals(2, orderMapper.selectById("ORD-IT-1").getStatus());
     }
 
@@ -146,7 +399,7 @@ class OrderServiceIntegrationIT {
         assertNull(orderMapper.selectById(message.getOrderId()));
         redisTemplate.opsForZSet().add(dueKey, message.getOrderId(), 1);
 
-        orderService.createSeckillOrder(reservations.recover(activityId, message.getOrderId()).orElseThrow());
+        orderService.createSeckillOrder(reservations.recover(activityId, message.getOrderId(), receipts::archive).orElseThrow());
         orderService.createSeckillOrder(message);
 
         SeckillOrder committed = orderMapper.selectById(message.getOrderId());
@@ -155,6 +408,132 @@ class OrderServiceIntegrationIT {
         assertEquals("SKU-2026-001", committed.getProductCode());
         assertEquals("0", redisTemplate.opsForValue().get(stockKey));
         assertFalse(redisTemplate.hasKey(dueKey));
+    }
+
+    @Test
+    void paymentAndUserCancellationCanOnlyWinOnce() throws Exception {
+        long activityId = 2097L;
+        long userId = 31007L;
+        String orderId = "ORD-PAY-CLOSE";
+        String stock = RedisKey.seckillStockBucket(activityId, 0);
+        redisTemplate.opsForValue().set(stock, "1");
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activityId), RedisKey.STATUS_ACTIVE);
+        SeckillOrderMessage message = msg(orderId, activityId, userId);
+        message.setReservationTracked(true);
+        assertEquals(0L, reservations.reserve(message)[0]);
+        orderService.createSeckillOrder(message);
+        org.mockito.Mockito.when(admissions.releaseLegacy(activityId, userId, orderId, 0))
+                .thenReturn(com.mall.common.R.ok(true));
+        var start = new CyclicBarrier(2);
+        var threads = Executors.newFixedThreadPool(2);
+        try {
+            var pay = threads.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                try {
+                    orderService.pay(orderId, userId);
+                    return true;
+                } catch (BizException e) {
+                    assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(), e.getCode());
+                    return false;
+                }
+            });
+            var close = threads.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                try {
+                    orderService.cancel(orderId, userId, false);
+                    return true;
+                } catch (BizException e) {
+                    assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(), e.getCode());
+                    return false;
+                }
+            });
+            boolean paid = pay.get(10, TimeUnit.SECONDS);
+            assertEquals(!paid, close.get(10, TimeUnit.SECONDS));
+            var persisted = orderMapper.selectById(orderId);
+            assertEquals(paid ? 1 : 2, persisted.getStatus());
+            assertEquals(paid ? 0 : 1, persisted.getStockRestored());
+            org.mockito.Mockito.verify(admissions, paid ? org.mockito.Mockito.never() : org.mockito.Mockito.atLeastOnce())
+                    .releaseLegacy(activityId, userId, orderId, 0);
+        } finally {
+            threads.shutdownNow();
+        }
+    }
+
+    @Test
+    void paymentDeadlineBelongsToTheDatabaseEvenBeforeTheTimeoutWorkerRuns() {
+        long userId = 9007199254740993L;
+        transactions.executeWithoutResult(tx -> {
+            jdbcTemplate.execute("SET timestamp = 1900000000");
+            try {
+                jdbcTemplate.update("""
+                        INSERT INTO seckill_order (order_id,user_id,activity_id,seckill_price,total_amount,status,create_time)
+                        VALUES ('BEFORE-DEADLINE', ?, 3001, 5, 5, 0, NOW() - INTERVAL 899 SECOND),
+                               ('AT-DEADLINE', ?, 3002, 5, 5, 0, NOW() - INTERVAL 900 SECOND)
+                        """, userId, userId);
+                assertEquals(0, orderMapper.cancelExpired("BEFORE-DEADLINE", userId));
+                assertEquals(1, orderMapper.pay("BEFORE-DEADLINE", userId));
+                assertEquals(0, orderMapper.pay("AT-DEADLINE", userId));
+                assertEquals(0, orderMapper.applyCoupon("AT-DEADLINE", userId, 1L, BigDecimal.ONE, BigDecimal.TEN));
+                assertEquals(0, orderMapper.findOwned("AT-DEADLINE", userId).getStatus());
+                assertTrue(orderMapper.findExpiredUnpaid(1000).stream()
+                        .anyMatch(order -> "AT-DEADLINE".equals(order.getOrderId())));
+                assertEquals(1, orderMapper.cancelExpired("AT-DEADLINE", userId));
+                assertEquals(0, orderMapper.cancelExpired("AT-DEADLINE", userId));
+                assertEquals(4, orderMapper.findOwned("AT-DEADLINE", userId).getEventFlags());
+            } finally {
+                jdbcTemplate.execute("SET timestamp = 0");
+                tx.setRollbackOnly();
+            }
+        });
+    }
+
+    @Test
+    void releaseIsArchivedOnceEvenIfTheWorkerLosesItsFirstAcknowledgement() {
+        long activityId = 2098L;
+        long userId = 9007199254740993L;
+        String orderId = "ORD-RELEASE";
+        String key = RedisKey.seckillStockBucket(activityId, 0);
+        redisTemplate.opsForValue().set(key, "1");
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activityId), RedisKey.STATUS_ACTIVE);
+        SeckillOrderMessage message = msg(orderId, activityId, userId);
+        message.setReservationTracked(true);
+        assertEquals(0L, reservations.reserve(message)[0]);
+        assertFalse(reservations.confirmClaimOrRelease(activityId, orderId));
+        assertThrows(IllegalStateException.class, () -> reservations.recover(activityId, orderId, receipt -> {
+            receipts.archive(receipt);
+            throw new IllegalStateException("lost acknowledgement");
+        }));
+        assertTrue(reservations.recover(activityId, orderId, receipts::archive).isEmpty());
+        assertFalse(redisTemplate.hasKey(RedisKey.seckillReservation(activityId, orderId)));
+        assertFalse(reservations.claim(message));
+        assertEquals("1", redisTemplate.opsForValue().get(key));
+        assertEquals(ReleaseReason.DISPATCH_UNCONFIRMED, orderService.queryResult(activityId, userId, orderId).getReleaseReason());
+        assertNull(orderService.queryResult(activityId, userId + 1, orderId));
+    }
+
+    @Test
+    void rolledBackOrderCanBeRedeliveredWithItsReservationIntact() {
+        long activityId = 2003L;
+        SeckillOrderMessage message = msg("ORD-IT-OUTER-ROLLBACK", activityId, 30016L);
+        message.setReservationTracked(true);
+        String reservation = RedisKey.seckillReservation(activityId, message.getOrderId());
+        redisTemplate.opsForValue().set(RedisKey.seckillStockBucket(activityId, 0), "1", Duration.ofMinutes(10));
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activityId), RedisKey.STATUS_ACTIVE, Duration.ofMinutes(10));
+        assertEquals(0L, reservations.reserve(message)[0]);
+
+        transactions.executeWithoutResult(status -> {
+            orderService.createSeckillOrder(message);
+            orderService.createSeckillOrder(message);
+            assertEquals("PROCESSING", redisTemplate.opsForHash().get(reservation, "state"));
+            status.setRollbackOnly();
+        });
+
+        assertNull(orderMapper.selectById(message.getOrderId()));
+        assertEquals("PROCESSING", redisTemplate.opsForHash().get(reservation, "state"));
+        orderService.createSeckillOrder(message);
+        orderService.createSeckillOrder(message);
+        assertNotNull(orderMapper.selectById(message.getOrderId()));
+        assertEquals("COMMITTED", redisTemplate.opsForHash().get(reservation, "state"));
     }
 
     private SeckillOrderMessage msg(String orderId, long activityId, long userId) {
@@ -167,7 +546,7 @@ class OrderServiceIntegrationIT {
         m.setSeckillPrice(new BigDecimal("5999.00"));
         m.setQuantity(1);
         m.setStockBucket(0);
-        m.setCreateTime(LocalDateTime.now());
+        m.setCreateTime(jdbcTemplate.queryForObject("SELECT NOW()", LocalDateTime.class));
         return m;
     }
 }
