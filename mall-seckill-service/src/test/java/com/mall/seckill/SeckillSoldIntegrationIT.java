@@ -1,5 +1,8 @@
 package com.mall.seckill;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.seckill.drill.ActivityCursorProbe;
+import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -13,8 +16,10 @@ import com.mall.seckill.service.SkuSales;
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterAll;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -22,14 +27,33 @@ import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-@SpringBootTest(classes = SeckillServiceApplication.class)
+@SpringBootTest(classes = {SeckillServiceApplication.class, ActivityCursorProbe.class},
+        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
 class SeckillSoldIntegrationIT {
+
+    private static final Path TARGET = Path.of(URI.create(SeckillSoldIntegrationIT.class.getProtectionDomain()
+            .getCodeSource().getLocation().toExternalForm())).getParent();
+    private static final Path ACTIVITY_SPOOL = TARGET.resolve("legacy-list-it-" + UUID.randomUUID());
 
     private static final MySQLContainer<?> MYSQL =
             new MySQLContainer<>(DockerImageName.parse("mysql:8.0"))
@@ -82,7 +106,18 @@ class SeckillSoldIntegrationIT {
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
         registry.add("spring.data.redis.password", () -> "");
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        registry.add("mall.seckill.legacy-list.directory", ACTIVITY_SPOOL::toString);
     }
+
+    @AfterAll
+    static void removeEmptyActivitySpool() throws IOException {
+        Files.deleteIfExists(ACTIVITY_SPOOL);
+    }
+
+    @LocalServerPort
+    private int port;
+    @Autowired
+    private ObjectMapper json;
 
     @Autowired
     private org.springframework.jdbc.core.JdbcTemplate jdbc;
@@ -105,6 +140,68 @@ class SeckillSoldIntegrationIT {
     private StringRedisTemplate redis;
     @Autowired
     private SkuSales skus;
+
+    @Test
+    void legacyActivityHttpListStreamsMysqlAndReleasesTheConnectionBeforeDownload() throws Exception {
+        long first = 9_100_000_000_000_002_000L;
+        int sampleSize = 256;
+        var sameTime = LocalDateTime.of(2061, 1, 1, 0, 0);
+        List<Object[]> fixture = new ArrayList<>();
+        for (int i = 0; i < sampleSize; i++) {
+            fixture.add(new Object[]{first + i, "旧版\"列表\n" + i, sameTime.plusSeconds(i % 3)});
+        }
+        try {
+            jdbc.batchUpdate("""
+                    INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,
+                    total_stock,sold_count,start_time,end_time,status,create_time,update_time)
+                    VALUES (?,?,'legacy-http-it','活动',1.25,19.90,4,0,'2061-01-02','2061-01-03',0,?,'2061-01-01')
+                    """, fixture);
+            var expected = new HashMap<String, SeckillActivity>();
+            activityMapper.selectList(null).forEach(row -> expected.put(row.getId().toString(), row));
+            var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/seckill/activities"))
+                    .timeout(Duration.ofSeconds(20)).build();
+            var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, response.statusCode());
+            assertEquals("streamed-and-released", response.headers().firstValue("X-Test-MySQL-Cursor").orElseThrow());
+            assertEquals(response.body().length, response.headers().firstValueAsLong("Content-Length").orElseThrow());
+            assertTrue(response.headers().firstValue("Link").orElseThrow().contains("/activities/page"));
+            var body = json.readTree(response.body());
+            assertEquals(0, body.required("code").intValue());
+            assertTrue(body.required("success").booleanValue());
+            assertTrue(body.required("data").isArray());
+            assertEquals(expected.size(), body.get("data").size());
+            var previous = LocalDateTime.MAX;
+            int matched = 0;
+            var creationTimes = new HashSet<LocalDateTime>();
+            for (var item : body.get("data")) {
+                assertTrue(item.required("id").isTextual());
+                var original = expected.remove(item.get("id").textValue());
+                assertNotNull(original);
+                assertTrue(previous.compareTo(original.getCreateTime()) >= 0);
+                previous = original.getCreateTime();
+                if (original.getId() >= first && original.getId() < first + sampleSize) {
+                    matched++;
+                    creationTimes.add(original.getCreateTime());
+                    assertEquals(json.readTree(json.writeValueAsBytes(original)), item);
+                }
+            }
+            assertTrue(expected.isEmpty());
+            assertEquals(sampleSize, matched);
+            assertEquals(3, creationTimes.size());
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(3)).until(() -> {
+                try (var files = Files.list(ACTIVITY_SPOOL)) { return files.findAny().isEmpty(); }
+            });
+            String plan = jdbc.queryForObject("EXPLAIN ANALYZE SELECT * FROM seckill_activity ORDER BY create_time DESC", String.class);
+            assertNotNull(plan);
+            assertTrue(plan.contains("actual time="));
+            Path report = Files.createDirectories(TARGET.resolve("failsafe-reports")).resolve("legacy-activity-list-plan.txt");
+            Files.writeString(report, "MySQL " + jdbc.queryForObject("SELECT VERSION()", String.class)
+                    + "\nFixture rows: " + sampleSize + "\nHTTP rows: " + body.get("data").size() + "\n" + plan + "\n");
+            org.slf4j.LoggerFactory.getLogger(getClass()).info("Legacy activity list EXPLAIN ANALYZE: {}", plan);
+        } finally {
+            jdbc.update("DELETE FROM seckill_activity WHERE product_code='legacy-http-it' AND id BETWEEN ? AND ?", first, first + sampleSize - 1);
+        }
+    }
 
     @Test
     @org.springframework.transaction.annotation.Transactional

@@ -1,0 +1,53 @@
+function readHistogram(lines, name, stage) {
+  const family = name + '_seconds';
+  const buckets = new Map();
+  let sum;
+  for (const line of lines) {
+    const bucket = line.startsWith(family + '_bucket{');
+    const total = line.startsWith(family + '_sum{') || line.startsWith(family + '_sum ');
+    if (!bucket && !total) continue;
+    if (stage && !line.includes('stage="' + stage + '"')) continue;
+    const value = Number(line.trim().split(/\s+/)[1]);
+    if (!Number.isFinite(value) || value < 0) throw new Error('Invalid histogram sample: ' + name);
+    if (total) {
+      if (sum !== undefined) throw new Error('Duplicate histogram sum: ' + name);
+      sum = value;
+    } else {
+      const label = line.match(/\ble="([^"]+)"/)?.[1];
+      const upper = label === '+Inf' ? Infinity : Number(label);
+      if (!(upper > 0) || !Number.isSafeInteger(value) || buckets.has(upper)) {
+        throw new Error('Invalid or duplicate histogram bucket: ' + name);
+      }
+      buckets.set(upper, value);
+    }
+  }
+  if (!buckets.has(Infinity) || sum === undefined) throw new Error('Missing histogram: ' + name + (stage ? '/' + stage : ''));
+  return { buckets, sum };
+}
+
+function histogramDelta(before, after) {
+  const count = after.buckets.get(Infinity) - before.buckets.get(Infinity);
+  const sum = after.sum - before.sum;
+  if (before.buckets.size !== after.buckets.size || !Number.isSafeInteger(count) || count < 0 || sum < 0) {
+    throw new Error('Histogram changed or reset during stage');
+  }
+  const result = { count, mean_ms: count ? +(1000 * sum / count).toFixed(3) : null,
+    p99_ms: null, bucket_upper_ms: null };
+  let lower = 0;
+  let previous = 0;
+  for (const [upper, end] of [...after.buckets].sort((a, b) => a[0] - b[0])) {
+    const n = end - before.buckets.get(upper);
+    if (!Number.isSafeInteger(n) || n < previous || n > count) {
+      throw new Error('Invalid histogram bucket delta during stage');
+    }
+    if (result.p99_ms == null && count > 0 && n >= count * 0.99 && Number.isFinite(upper)) {
+      result.p99_ms = +(1000 * (lower + (upper - lower) * (count * 0.99 - previous) / (n - previous))).toFixed(3);
+      result.bucket_upper_ms = 1000 * upper;
+    }
+    previous = n;
+    lower = upper;
+  }
+  return result;
+}
+
+module.exports = { readHistogram, histogramDelta };

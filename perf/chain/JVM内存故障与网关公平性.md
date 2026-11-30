@@ -20,7 +20,7 @@
 
 按部署配置，抢购路由先使用 Redis 令牌桶。登录用户 ID 是键的一部分，两个网关访问同一 Redis，一个用户共享每秒 30 个新令牌、最多 60 个突发令牌。同一出口 IP 上的不同登录用户各自计数。自适应并发控制器则在每个网关自己的 JVM 内保存在途数和上限，两台实例可以拥有不同的瞬时上限。[限流键](../../mall-gateway/src/main/java/com/mall/gateway/config/GatewayRateLimitConfig.java) · [路由过滤器](../../mall-gateway/src/main/java/com/mall/gateway/filter/LatencyAdmissionGatewayFilterFactory.java)
 
-隔离环境中，先将两份网关指向同一业务后端和 Redis，端口分别为 33180 和 33188，再运行 `node perf/chain/gateway-fairness.cjs`。所有请求都经 127.0.0.1 发出，不伪造客户端 IP。每个阶段使用新活动，避免上一个阶段的售罄或订单影响比较。
+用 `./perf/chain/run-drill.ps1 -Mode fairness` 启动隔离环境。两份网关使用同一业务后端和 Redis，监听 33180 和 33188。两边连续两次健康检查通过且 Kafka 积压门禁开放后才发出负载。所有请求使用 127.0.0.1，每个阶段单独建活动。
 
 | 阶段 | 输入与检查 |
 | --- | --- |
@@ -30,4 +30,6 @@
 
 读报告时，`sent` 是成功发出的请求数，客户端来不及发出的机会另计。`accepted` 包含同一幂等回执的重复成功，每个请求标识的历次成功必须返回相同订单号。每组的 `response_p99_ms` 汇总该组所有收到 HTTP 响应的请求，含被限流的请求，传输错误另记。最终交易笔数要看 `unique_positive_receipts`。脚本逐个比较受理订单的订单号、活动、用户与数据库记录，并检查每个活动的独立库存余量加订单数等于初始化数量。HTTP 429 中，带剩余令牌头且缺少业务错误体的是 Redis 令牌桶拒绝，有业务错误体的 429 单独保留。若发出量不足以击穿共享令牌预算，报告会显示未观察到该边界。
 
-两个网关的在途峰值采用同一轮采样的合计，上限是实际配置的局部上限。采样间隔内的更高峰值可能错过。八个同等机会用户组的 Jain 指数按各组实际受理率计算；接近 1 表示组间通过率相近，所有组都低通过时指数也可能很高，因此要和受理率、客户端丢弃、售罄、拥塞拒绝一起看。原始报告位于本次隔离运行的 `target/chain-benchmark/<runKey>/gateway-fairness.json`。[测量脚本](gateway-fairness.cjs)
+两个网关的在途峰值采用同一轮采样的合计，上限是实际配置的局部上限。采样间隔内的更高峰值可能错过。八个同等机会用户组的 Jain 指数按各组实际受理率计算；接近 1 表示组间通过率相近，所有组都低通过时指数也可能很高，因此要和受理率、客户端丢弃、售罄、拥塞拒绝一起看。
+
+启动脚本在清理临时环境前，将公平性报告归档到 `perf/chain/runs/fairness-<runKey>.json` 的 `fairness` 字段。失败时查看 `failure` 和 `interrupted_phase`，已结束的阶段仍保留在 `phases`。如果第二份网关未启动，外层报告会保留对应应用日志摘要。[测量脚本](gateway-fairness.cjs)

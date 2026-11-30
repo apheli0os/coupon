@@ -8,6 +8,8 @@ const { promisify } = require('node:util');
 const { join } = require('node:path');
 const state = require('./state-path.cjs');
 const { auditStage, receiptId } = require('./capacity-audit.cjs');
+const { startClientMetrics } = require('./capacity-client-metrics.cjs');
+const { readHistogram, histogramDelta } = require('./capacity-histograms.cjs');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const runCommand = promisify(execFile);
@@ -200,21 +202,23 @@ async function visible(orderId, jwt, sentAt) {
 }
 
 const commitTimers = ['mall_order_send_to_commit', 'mall_order_send_to_consumer', 'mall_order_consumer_to_commit'];
+const admissionStages = ['transaction_begin', 'inventory_lock', 'purchase_context', 'sql_writes',
+  'redis_projection', 'transaction_end', 'inventory_hold_proxy'];
+
+async function admissionHistogramSnapshot() {
+  const name = 'mall_seckill_admission_path';
+  const included = [name + '_seconds_bucket', name + '_seconds_sum'].join(',');
+  const response = await request(33182, '/actuator/prometheus?includedNames=' + included, null, null, probeAgent);
+  if (response.http !== 200) throw new Error('Missing seckill admission metrics');
+  const lines = response.text.split('\n');
+  return Object.fromEntries(admissionStages.map(stage => [stage, readHistogram(lines, name, stage)]));
+}
+
 async function timingSnapshot() {
   const response = await request(orderPort, '/actuator/prometheus', null, null, probeAgent);
   if (response.http !== 200) throw new Error('Missing order metrics');
   const lines = response.text.split('\n');
-  const timers = Object.fromEntries(commitTimers.map((name) => {
-    const buckets = new Map();
-    for (const line of lines) {
-      if (!line.startsWith(name + '_seconds_bucket{')) continue;
-      const upper = line.match(/\ble="([^"]+)"/)?.[1];
-      const count = Number(line.trim().split(/\s+/)[1]);
-      buckets.set(upper === '+Inf' ? Infinity : Number(upper), count);
-    }
-    if (!buckets.has(Infinity)) throw new Error('Missing histogram ' + name);
-    return [name, buckets];
-  }));
+  const timers = Object.fromEntries(commitTimers.map(name => [name, readHistogram(lines, name)]));
   const clients = {};
   const topicClients = {};
   const values = {};
@@ -274,23 +278,6 @@ function counterDelta(before, after) {
   }));
 }
 
-function percentileFromBuckets(before, after) {
-  const count = after.get(Infinity) - before.get(Infinity);
-  let lower = 0;
-  let previous = 0;
-  for (const [upper, end] of [...after].sort((a, b) => a[0] - b[0])) {
-    const n = end - before.get(upper);
-    if (count > 0 && n >= count * 0.99) {
-      return { count, p99_ms: Number.isFinite(upper)
-        ? Math.round(1000 * (lower + (upper - lower) * (count * 0.99 - previous) / (n - previous))) : null,
-        bucket_upper_ms: Number.isFinite(upper) ? 1000 * upper : null };
-    }
-    previous = n;
-    lower = upper;
-  }
-  return { count, p99_ms: null, bucket_upper_ms: null };
-}
-
 async function stage(rate, seconds, phase, sampleVisibility = true) {
   if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM to start stage');
   const planned = rate * seconds;
@@ -330,6 +317,7 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   let memoryStopped = false;
   let minFreeGiB = freeGiB();
   const timingBefore = await timingSnapshot();
+  const admissionBefore = diagnose ? await admissionHistogramSnapshot() : null;
   const rejectedBefore = diagnose ? await admissionRejections() : null;
   const receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
   if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
@@ -341,7 +329,10 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
       + until + "', SLEEP(" + insertDelay / 1000 + '), 0)');
     injected = { insert_delay_ms: insertDelay, from_utc: from, until_utc: until };
   }
-  const start = performance.now();
+  const clientMeter = startClientMetrics(rate, planned, () => ({
+    scheduled, skipped: counters.client_skipped ?? 0, active,
+  }));
+  const start = clientMeter.start;
 
   async function sample() {
     const [lag, admitting, limit, database, consumer, partitions] = await Promise.all([
@@ -374,7 +365,7 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   const windowEnd = new AbortController();
   const windowSnapshot = delay(seconds * 1000, undefined, { signal: windowEnd.signal })
     .catch(error => { if (error.name !== 'AbortError') throw error; }).then(sample);
-  const finish = await new Promise((resolve) => {
+  const { finish, clientMetrics } = await new Promise((resolve) => {
     const increment = (label) => { counters[label] = (counters[label] ?? 0) + 1; };
     const finished = () => {
       active--;
@@ -396,7 +387,6 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
           continue;
         }
         active++;
-        maxActive = Math.max(maxActive, active);
         const sentAt = performance.now();
         request(gateway, buyPath, jwt, null, agent, 'POST', 'cap-' + activityId + '-' + requestNumber).then(({ http: status, json }) => {
           if (status === 200 && json.code === 0 && receiptId(json.data)) {
@@ -422,6 +412,8 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
           increment('transport_' + (error.code ?? error.message));
         }).finally(finished);
       }
+      maxActive = Math.max(maxActive, active);
+      clientMeter.markInflight(active);
       if (memoryStopped || scheduled === planned) {
         if (memoryStopped) windowEnd.abort();
         clearInterval(pulses);
@@ -429,7 +421,7 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
         if (active === 0) resolve(performance.now());
       }
     }, 5);
-  });
+  }).then(finish => ({ finish, clientMetrics: clientMeter.finish(finish) })).finally(clientMeter.close);
 
   monitor.abort();
   await monitorRun;
@@ -448,9 +440,10 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   const visibilityP99 = percentile(visibleTimes.filter(Number.isFinite), 99);
   const admissionP99 = percentile(latencies, 99);
   const timingAfter = await timingSnapshot();
+  const admissionAfter = diagnose ? await admissionHistogramSnapshot() : null;
   const receiptAudit = await auditStage(query, activityId, firstUser, acknowledged, unknown, settled);
   const components = Object.fromEntries(commitTimers.map((name) =>
-    [name, percentileFromBuckets(timingBefore.timers[name], timingAfter.timers[name])]));
+    [name, histogramDelta(timingBefore.timers[name], timingAfter.timers[name])]));
   const row = {
     consumer_counters: counterDelta(timingBefore.values, timingAfter.values),
     mysql_lock_counters: counterDelta(timingBefore.locks, timingAfter.locks),
@@ -462,10 +455,13 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
     admission_p99_ms: admissionP99, visible_sample: visibleTimes.length,
     visible_p99_ms: visibilityP99, visible_missing: visibleTimes.filter((value) => value == null).length,
     settled, receipt_audit: receiptAudit, stock_left: left, initial_stock: initialStock, max_client_inflight: maxActive,
+    client_metrics: clientMetrics,
     max_lag: lagPoints.length ? Math.max(...lagPoints.map((point) => point.lag)) : null,
     final_sampled_lag: atFinish.lag, timeline,
   };
   if (diagnose) {
+    row.admission_path = Object.fromEntries(admissionStages.map(stage =>
+      [stage, histogramDelta(admissionBefore[stage], admissionAfter[stage])]));
     const rejectedAfter = await admissionRejections();
     const receiptRejectedAfter = await metric('mall.seckill.admission.backlog.rejected', '', 33182);
     row.receipt_backlog_rejections = receiptRejectedAfter == null || receiptRejectedBefore == null ? null

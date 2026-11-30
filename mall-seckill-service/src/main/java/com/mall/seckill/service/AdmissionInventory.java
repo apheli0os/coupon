@@ -30,15 +30,17 @@ public class AdmissionInventory {
     private final TransactionTemplate transactions;
     private final SkuSales skus;
     private final AdmissionBacklog backlog;
+    private final AdmissionPathMetrics metrics;
 
     public String receipt(long id, long user, String key) {
         return key == null ? null : admissions.receipt(id, user, key);
     }
 
     public String accept(SeckillOrderMessage message, String key) {
+        var timing = metrics.start();
         String result;
         try {
-            result = transactions.execute(tx -> acceptLocked(message, key));
+            result = transactions.execute(tx -> acceptLocked(message, key, timing));
         } catch (ProjectionChanged changed) {
             admissions.freezeAt(message.getActivityId(), changed.revision);
             throw busy();
@@ -46,14 +48,18 @@ public class AdmissionInventory {
         if (result == null) {
             throw busy();
         }
+        timing.recordCommit();
         return result;
     }
 
-    private String acceptLocked(SeckillOrderMessage message, String key) {
+    private String acceptLocked(SeckillOrderMessage message, String key, AdmissionPathMetrics.Sample timing) {
+        timing.transactionBegun();
         long id = message.getActivityId();
         long user = message.getUserId();
         AdmissionMapper.Inventory inventory = admissions.lock(id);
+        timing.inventoryLocked();
         AdmissionMapper.PurchaseContext purchase = admissions.purchaseContext(id, user, key, message.getProductCode());
+        timing.contextRead();
         if (purchase != null && purchase.previousOrder() != null) {
             return purchase.previousOrder();
         }
@@ -77,11 +83,15 @@ public class AdmissionInventory {
             return null;
         }
         message.setMerchantId(purchase.merchantId());
-        admissions.accept(id, user, key, message.getOrderId(), encode(message));
+        String payload = encode(message);
+        timing.writing();
+        admissions.accept(id, user, key, message.getOrderId(), payload);
         admissions.advance(id, next, false);
+        timing.projecting();
         if (!project(purchase.endTime(), inventory, "change", inventory.revision() + 1, next)) {
             throw new ProjectionChanged(inventory.revision());
         }
+        timing.readyToCommit();
         return message.getOrderId();
     }
 

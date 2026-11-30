@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('capacity','raw','mixed','ha','smoke','mysql','fairness','sku')][string]$Mode = 'capacity',
+    [ValidateSet('capacity','raw','mixed','ha','smoke','mysql','fairness','sku','rolling')][string]$Mode = 'capacity',
     [ValidateRange(5,120)][int]$Seconds = 45,
     [ValidateRange(1,1250)][int]$Rate = 500,
     [ValidateRange(256,4096)][int]$RawClientInFlight = 768
@@ -22,7 +22,7 @@ $env:BENCH_SMALL_MIXED=if ($Mode -in 'mixed','sku') { '1' } else { '0' }
 if ($env:BENCH_SMALL_MIXED -eq '1') {
     $env:_JAVA_OPTIONS = '-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2'
 }
-$reserveAtStart = if ($Mode -in 'ha','fairness','mixed','sku') { 3.5 } else { 2.6 }
+$reserveAtStart = if ($Mode -in 'ha','fairness','mixed','sku','rolling') { 3.5 } else { 2.6 }
 if ($Mode -eq 'raw' -and $RawClientInFlight -gt 768) {
     $reserveAtStart += [math]::Ceiling(($RawClientInFlight - 768) / 512) * 0.25
 }
@@ -104,8 +104,12 @@ function Invoke-Mixed([int]$Requests,[int]$Duration,[int]$Cancel,[int]$Settle,[s
 }
 Push-Location $root
 try {
+    if ($Mode -eq 'rolling') {
+        & (Join-Path $PSScriptRoot 'build-rolling-baseline.ps1')
+        Wait-TrainingHeadroom
+    }
     & (Join-Path $PSScriptRoot 'environment.ps1') up -RunId $runId
-    if ($Mode -notin 'mixed','sku') {
+    if ($Mode -notin 'mixed','sku','rolling') {
         $smokeLog=@(& node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke)
         $smokeCode=$LASTEXITCODE
         $smokeFile=Join-Path $dir 'smoke.json'
@@ -168,8 +172,22 @@ try {
         & node (Join-Path $PSScriptRoot 'gateway-fairness.cjs')
         $code=$LASTEXITCODE
         $file=Join-Path $dir 'gateway-fairness.json'
-        if (Test-Path -LiteralPath $file) { $report.fairness=Get-Content -Raw -LiteralPath $file | ConvertFrom-Json }
-        if ($code -ne 0) { throw 'Fairness verification failed' }
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Fairness evidence was not recorded (exit $code)" }
+        $report.fairness=Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
+        if ($code -ne 0 -or $report.fairness.receipt_and_inventory_verified -ne $true) {
+            throw "Fairness verification failed (exit $code): $($report.fairness.failure)"
+        }
+    } elseif ($Mode -eq 'rolling') {
+        & node (Join-Path $PSScriptRoot 'rolling.cjs')
+        $code=$LASTEXITCODE
+        $file=Join-Path $dir 'rolling-result.json'
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Rolling evidence was not recorded' }
+        $report.rolling=Get-Content -Raw -LiteralPath $file | ConvertFrom-Json
+        if ($code -ne 0 -or $report.rolling.passed -ne $true -or
+            !$report.rolling.legacy_producer.order -or
+            $report.rolling.migrated_legacy_cancellation.order -cne $report.rolling.legacy_producer.order) {
+            throw "Rolling upgrade or original-order cancellation did not reconcile: $($report.rolling.failure)"
+        }
     } elseif ($Mode -eq 'sku') {
         & node (Join-Path $PSScriptRoot 'sku-sales.cjs') | Out-Null
         $code=$LASTEXITCODE
@@ -187,7 +205,9 @@ try {
     $report.status='interrupted'
     $report.error=$_.Exception.Message
     if (Test-Path -LiteralPath $dir) {
-        foreach ($name in 'order','gateway','seckill') {
+        $logNames=@('order','gateway','seckill')
+        if ($Mode -eq 'fairness') { $logNames += 'gateway-peer' }
+        foreach ($name in $logNames) {
             $log=Join-Path $dir "$name.log"
             if (Test-Path -LiteralPath $log) {
                 $report["first_errors_$name"]=@(Select-String -LiteralPath $log -Pattern ' ERROR |Caused by:|Admission projection unavailable' |

@@ -5,15 +5,22 @@ import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.vo.SeckillActivityCounts;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Update;
+import org.apache.ibatis.cursor.Cursor;
+import org.apache.ibatis.mapping.ResultSetType;
 
 import java.time.LocalDateTime;
 import java.util.List;
 
 @Mapper
 public interface SeckillActivityMapper extends BaseMapper<SeckillActivity> {
+
+    @Select("SELECT * FROM seckill_activity ORDER BY create_time DESC")
+    @Options(fetchSize = Integer.MIN_VALUE, resultSetType = ResultSetType.FORWARD_ONLY, useCache = false)
+    Cursor<SeckillActivity> scanByCreationTime();
 
     @Select("SELECT COUNT(*) AS total, COUNT(CASE WHEN status = 1 THEN 1 END) AS running FROM seckill_activity")
     SeckillActivityCounts counts();

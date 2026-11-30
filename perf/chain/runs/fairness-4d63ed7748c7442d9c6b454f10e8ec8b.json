@@ -1,0 +1,315 @@
+{
+  "mode": "fairness",
+  "started_utc": "2026-11-30T05:49:46.4396364Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "floor_gib": 5.0,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "0",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {
+    "mall-gateway": "62FF0E75A1A83D29041D4389B3EC3A1CCC97FAB6E40363E6FF4222C39641CA8D",
+    "mall-order-service": "4D47F02A1032975893C552AD350DBEC4621D3489E4ED0281DADA3C64EE6C5CFA",
+    "mall-seckill-service": "B481323DCAA9AC856CDC667FC3D23B14CE5A582108B1EA3BB51D885EA3FE181B"
+  },
+  "stages": [],
+  "status": "interrupted",
+  "cleanup": true,
+  "smoke": {
+    "consumer_counters": {
+      "kafka_consumer_commit_sync_time_ns_total": 102097600,
+      "hikaricp_connections_acquire_seconds_count": 317,
+      "hikaricp_connections_acquire_seconds_sum": 0.0038417999999999994,
+      "kafka_consumer_coordinator_commit_total": 30,
+      "mall_order_consumer_to_commit_seconds_sum": 0.1439151,
+      "kafka_consumer_fetch_manager_records_consumed_total": 30,
+      "order_schema_explicit_commits": 0,
+      "order_schema_set_autocommit": 1,
+      "order_primary_key_lookups": 95
+    },
+    "mysql_lock_counters": {
+      "innodb_row_lock_time": 34,
+      "innodb_row_lock_waits": 8,
+      "inventory_for_update_count": 30,
+      "inventory_for_update_microseconds": 6449
+    },
+    "fetched_by_client": {
+      "consumer-order-admission-v2-group-10": 3,
+      "consumer-order-admission-v2-group-9": 5,
+      "consumer-order-admission-v2-group-11": 4,
+      "consumer-order-admission-v2-group-14": 2,
+      "consumer-order-admission-v2-group-15": 6,
+      "consumer-order-admission-v2-group-12": 1,
+      "consumer-order-admission-v2-group-13": 4,
+      "consumer-order-admission-v2-group-16": 5
+    },
+    "components": {
+      "mall_order_send_to_commit": {
+        "count": 30,
+        "p99_ms": 227,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_send_to_consumer": {
+        "count": 30,
+        "p99_ms": 227,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_consumer_to_commit": {
+        "count": 30,
+        "p99_ms": 23,
+        "bucket_upper_ms": 25
+      }
+    },
+    "phase": "smoke",
+    "activity_id": "2127279010135285760",
+    "rate": 10,
+    "duration_s": 3.04,
+    "planned": 30,
+    "outcomes": {
+      "accepted": 30
+    },
+    "memory_stopped": false,
+    "scheduled": 30,
+    "minimum_free_gib": 7.64,
+    "accepted_rps": 9.87,
+    "committed_during_window": 29,
+    "committed_window_rps": 9.23,
+    "admission_p99_ms": 64.32,
+    "visible_sample": 30,
+    "visible_p99_ms": 437.36,
+    "visible_missing": 0,
+    "settled": {
+      "rows": 30,
+      "users": 30,
+      "ids": 30,
+      "sold": 30,
+      "receipts": 30,
+      "unsettled_receipts": 0,
+      "remaining": 300,
+      "frozen": 0
+    },
+    "receipt_audit": {
+      "acknowledged": 30,
+      "matched": 30,
+      "missing": 0,
+      "committed_unknown": 0,
+      "persisted": 30,
+      "discrepancies": 0,
+      "examples": [],
+      "passed": true
+    },
+    "stock_left": 300,
+    "initial_stock": 330,
+    "max_client_inflight": 1,
+    "client_metrics": {
+      "window_s": 5,
+      "event_loop_delay_resolution_ms": 20,
+      "launched": 30,
+      "process_cpu_pct": 6.15,
+      "event_loop_delay_samples": 108,
+      "event_loop_delay_p99_ms": 32.36,
+      "event_loop_delay_max_ms": 32.59,
+      "windows": [
+        {
+          "from_s": 0,
+          "to_s": 3.04,
+          "planned": 30,
+          "scheduled": 30,
+          "launched": 30,
+          "max_client_inflight": 1,
+          "process_cpu_pct": 6.15,
+          "event_loop_delay_samples": 108,
+          "event_loop_delay_p99_ms": 32.36,
+          "event_loop_delay_max_ms": 32.59
+        }
+      ]
+    },
+    "max_lag": 1,
+    "final_sampled_lag": 1,
+    "timeline": [
+      {
+        "t_s": 0.114,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 0,
+        "users": 0,
+        "ids": 0,
+        "sold": 0,
+        "receipts": 0,
+        "unsettled_receipts": 0,
+        "remaining": 330,
+        "frozen": 0,
+        "sql": {},
+        "scheduled": 1,
+        "accepted": 0,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 26,
+          "jvm_gc_pause_seconds_sum": 0.086,
+          "mall_order_consumer_to_commit_seconds_count": 0,
+          "mall_order_consumer_to_commit_seconds_sum": 0,
+          "hikaricp_connections_acquire_seconds_count": 183,
+          "hikaricp_connections_acquire_seconds_sum": 0.0401314,
+          "process_cpu_usage": 0.05008126881924461,
+          "kafka_consumer_coordinator_commit_total": 0,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "kafka_consumer_commit_sync_time_ns_total": 0,
+          "system_cpu_usage": 0.42674729693266444
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        }
+      },
+      {
+        "t_s": 1.247,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 10,
+        "users": 10,
+        "ids": 10,
+        "sold": 10,
+        "receipts": 11,
+        "unsettled_receipts": 1,
+        "remaining": 319,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 32,
+            "seconds": 0.00846001
+          },
+          "insert": {
+            "count": 10,
+            "seconds": 0.003726891
+          }
+        },
+        "scheduled": 12,
+        "accepted": 12,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 27,
+          "jvm_gc_pause_seconds_sum": 0.088,
+          "mall_order_consumer_to_commit_seconds_count": 9,
+          "mall_order_consumer_to_commit_seconds_sum": 0.072237,
+          "hikaricp_connections_acquire_seconds_count": 267,
+          "hikaricp_connections_acquire_seconds_sum": 0.0420703,
+          "process_cpu_usage": 0.09176415037457392,
+          "kafka_consumer_coordinator_commit_total": 10,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "kafka_consumer_commit_sync_time_ns_total": 58575300,
+          "system_cpu_usage": 0.4995470440053397
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        }
+      },
+      {
+        "t_s": 2.369,
+        "lag": 1,
+        "admitting": 1,
+        "limit": 64,
+        "rows": 22,
+        "users": 22,
+        "ids": 22,
+        "sold": 21,
+        "receipts": 22,
+        "unsettled_receipts": 1,
+        "remaining": 308,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 68,
+            "seconds": 0.01839281
+          },
+          "insert": {
+            "count": 22,
+            "seconds": 0.00769627
+          }
+        },
+        "scheduled": 23,
+        "accepted": 23,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 27,
+          "jvm_gc_pause_seconds_sum": 0.088,
+          "mall_order_consumer_to_commit_seconds_count": 21,
+          "mall_order_consumer_to_commit_seconds_sum": 0.1161091,
+          "hikaricp_connections_acquire_seconds_count": 372,
+          "hikaricp_connections_acquire_seconds_sum": 0.0427278,
+          "process_cpu_usage": 0.07522133795112855,
+          "kafka_consumer_coordinator_commit_total": 22,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "kafka_consumer_commit_sync_time_ns_total": 83143000,
+          "system_cpu_usage": 0.4313590625443484
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 1,
+          "6": 0,
+          "7": 0
+        }
+      }
+    ],
+    "receipt_backlog_rejections": 0,
+    "gateway_rejections": {
+      "concurrency": 0,
+      "backlog": 0
+    },
+    "visibility_by_send_window": [
+      {
+        "from_s": 0,
+        "probes": 30,
+        "missing": 0,
+        "over_2s": 0,
+        "p99_ms": 437.36
+      }
+    ],
+    "full_windows_within_budget": true,
+    "accounting_passed": true,
+    "passes": false
+  },
+  "error": "Fairness verification failed",
+  "first_errors_order": [],
+  "diagnostics_order": [
+    "2026-11-30T13:50:16.320+08:00  WARN [traceId=cf282d163b014ee3a7ae25914c75cffa] 41060 --- [mall-order-service] [.1-33183-exec-1] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279021422157824 code=3001 msg=����������",
+    "2026-11-30T13:50:16.422+08:00  WARN [traceId=ef9df97eb09b473c972c897acc627d72] 41060 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279021862559744 code=3001 msg=����������",
+    "2026-11-30T13:50:16.516+08:00  WARN [traceId=41e665f7289c4a729124ee57cbd9e48b] 41060 --- [mall-order-service] [.1-33183-exec-9] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279022261018624 code=3001 msg=����������",
+    "2026-11-30T13:50:16.627+08:00  WARN [traceId=857382b4b5054cfd8a12cb810479fc84] 41060 --- [mall-order-service] [.1-33183-exec-3] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279022722392064 code=3001 msg=����������",
+    "2026-11-30T13:50:16.720+08:00  WARN [traceId=2d59a5e8a5154c02b074e12332f21b05] 41060 --- [mall-order-service] [.1-33183-exec-6] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279023104073728 code=3001 msg=����������",
+    "2026-11-30T13:50:16.814+08:00  WARN [traceId=fad1e40d76cc4a8cbb97cd67083712cb] 41060 --- [mall-order-service] [.1-33183-exec-2] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279023498338304 code=3001 msg=����������",
+    "2026-11-30T13:50:16.814+08:00  WARN [traceId=2eb509c828dc4a37be18b10cd459fbf3] 41060 --- [mall-order-service] [.1-33183-exec-8] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279023104073728 code=3001 msg=����������",
+    "2026-11-30T13:50:16.923+08:00  WARN [traceId=5bd6ef87815f4824a30adde242244620] 41060 --- [mall-order-service] [.1-33183-exec-7] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279023963906048 code=3001 msg=����������",
+    "2026-11-30T13:50:17.017+08:00  WARN [traceId=76de7b3d14014e00a656e08b63eb1cfa] 41060 --- [mall-order-service] [.1-33183-exec-9] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279024353976320 code=3001 msg=����������",
+    "2026-11-30T13:50:17.019+08:00  WARN [traceId=2d0afbdf5f144553bc0d7bd4f8cd5d87] 41060 --- [mall-order-service] [1-33183-exec-10] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279023963906048 code=3001 msg=����������",
+    "2026-11-30T13:50:17.110+08:00  WARN [traceId=5142ec68c1f147bbaf76523c4d10552a] 41060 --- [mall-order-service] [.1-33183-exec-6] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279024353976320 code=3001 msg=����������",
+    "2026-11-30T13:50:17.131+08:00  WARN [traceId=36303f21332d45eea937bab07cc8f53c] 41060 --- [mall-order-service] [.1-33183-exec-2] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127279024815349760 code=3001 msg=����������"
+  ],
+  "first_errors_gateway": [],
+  "diagnostics_gateway": [],
+  "first_errors_seckill": [],
+  "diagnostics_seckill": [
+    "2026-11-30T13:50:07.451+08:00  INFO [traceId=] 84608 --- [mall-seckill-service] [ntainer#1-1-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-6, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-11-30T13:50:07.460+08:00  INFO [traceId=] 84608 --- [mall-seckill-service] [ntainer#1-2-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-7, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-11-30T13:50:07.476+08:00  INFO [traceId=] 84608 --- [mall-seckill-service] [ntainer#1-3-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-8, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)"
+  ],
+  "finished_utc": "2026-11-30T05:50:22.9829784Z"
+}

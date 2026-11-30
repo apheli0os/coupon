@@ -25,6 +25,7 @@ import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.job.CouponClaimRecoveryJob;
+import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponService;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.CouponMerchantAccess;
@@ -153,6 +154,9 @@ class CouponServiceIntegrationIT {
 
     @Autowired
     private CouponClaimRecoveryJob recovery;
+
+    @Autowired
+    private CouponClaimReservations reservations;
 
     @Autowired
     private KafkaListenerEndpointRegistry listeners;
@@ -327,19 +331,44 @@ class CouponServiceIntegrationIT {
             listener.stop();
             UserContext.set(user);
             templates.publish(templateId);
+            String due = RedisKey.couponClaimsDue(templateId);
+            String payloads = RedisKey.couponClaimPayloads(templateId);
+            var abandoned = new CouponClaimMessage();
+            abandoned.setId(951091L);
+            abandoned.setUserId(user);
+            abandoned.setTemplateId(templateId);
+            abandoned.setReservationTracked(true);
+            assertEquals(0L, reservations.reserve(abandoned, 1));
+            redis.opsForZSet().add(due, "951091", 0);
+            recovery.recover();
+            assertNull(userCouponMapper.selectById(abandoned.getId()));
+            assertEquals("1", redis.opsForValue().get(RedisKey.couponStock(templateId)));
             coupons.claim(templateId);
             var partition = new TopicPartition(CommonConstant.MQ_TOPIC_COUPON_CLAIM, 0);
             long acknowledged = admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get()
                     .get(partition).offset();
-            String due = RedisKey.couponClaimsDue(templateId);
             var ids = redis.opsForZSet().range(due, 0, -1);
             assertNotNull(ids);
             assertEquals(1, ids.size());
             String id = ids.iterator().next();
+            String payload = redis.<String, String>opsForHash().get(payloads, id);
+            assertNotNull(payload);
             assertNull(userCouponMapper.selectById(Long.valueOf(id)));
-            redis.opsForZSet().add(due, id, 0);
+            redis.opsForHash().put(payloads, "broken-0", "{");
+            for (int n = 0; n < 100; n++) {
+                redis.opsForZSet().add(due, "broken-" + n, 0);
+            }
+            redis.opsForZSet().add(due, id, 1);
+            recovery.recover();
             recovery.recover();
             assertEquals(user, userCouponMapper.selectById(Long.valueOf(id)).getUserId());
+            assertEquals("{", redis.opsForHash().get(payloads, "broken-0"));
+            assertEquals(100L, redis.opsForZSet().zCard(due));
+            redis.opsForHash().put(payloads, id, payload);
+            redis.opsForValue().set(RedisKey.couponClaimToken(templateId, Long.parseLong(id)), "PROCESSING:" + id);
+            redis.opsForZSet().add(due, id, 0);
+            recovery.recover();
+            assertNull(redis.opsForZSet().score(due, id));
             listener.start();
             await().atMost(Duration.ofSeconds(60)).until(() -> {
                 var committed = admin.listConsumerGroupOffsets(CommonConstant.MQ_GROUP_COUPON_CLAIM)
@@ -355,6 +384,7 @@ class CouponServiceIntegrationIT {
             if (!listener.isRunning()) {
                 listener.start();
             }
+            redis.delete(List.of(RedisKey.couponClaimsDue(templateId), RedisKey.couponClaimPayloads(templateId)));
             templateMapper.deleteById(templateId);
         }
     }

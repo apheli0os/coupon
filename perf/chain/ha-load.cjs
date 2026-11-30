@@ -9,6 +9,33 @@ const execute = promisify(execFile);
 
 const ok = response => response.http === 200 && response.json?.code === 0;
 const currentMs = () => performance.timeOrigin + performance.now();
+async function snapshotFingerprint(bytes, order, read) {
+  const length = Number(bytes);
+  if (!Number.isSafeInteger(length) || length <= 0) throw new Error('Invalid export length');
+  const hash = createHash('sha256');
+  const marker = Buffer.from(String(order));
+  let offset = 0, chunks = 0, containsOrder = false, firstChunk;
+  let tail = Buffer.alloc(0);
+  while (offset < length) {
+    const response = await read(offset);
+    const block = response?.bytes;
+    if (response?.http !== 200 || !Buffer.isBuffer(block) || !block.length || block.length > length - offset) {
+      throw new Error('Invalid export content at offset ' + offset);
+    }
+    if (!firstChunk) firstChunk = createHash('sha256').update(block).digest('hex');
+    if (!containsOrder) {
+      const joined = Buffer.concat([tail, block]);
+      containsOrder = joined.includes(marker);
+      tail = Buffer.from(joined.subarray(Math.max(0, joined.length - marker.length + 1)));
+    }
+    hash.update(block);
+    chunks++;
+    offset += block.length;
+  }
+  if (!containsOrder) throw new Error('Missing original order in export');
+  return { bytes: offset, chunks, sha256: hash.digest('hex'), firstChunk };
+}
+
 const peer = (verb, ...flags) => execute('powershell', ['-ExecutionPolicy', 'Bypass', '-File',
   join(__dirname, verb + '-apps.ps1'), 'order-peer', ...flags], { windowsHide: true, timeout: 30000 });
 
@@ -43,7 +70,6 @@ async function haLoad({ rate, state, credential, stockActivity, query, request, 
   let monitor, journal, exportId;
   const exportOwner = credential(87999999, 'ADMIN');
   const exportPath = '/api/orders/admin/exports';
-  const digest = data => createHash('sha256').update(data).digest('hex');
   const scrape = async port => observed((await request(port, '/actuator/prometheus', null)).text);
   try {
     await peer('start');
@@ -82,15 +108,17 @@ async function haLoad({ rate, state, credential, stockActivity, query, request, 
     if (!ok(created) || !/^[a-f\d-]{36}$/.test(created.json.data?.id)) throw new Error('Peer failed to create canary export');
     exportId = created.json.data.id;
     const artifact = exportPath + '/' + exportId;
+    const readSnapshot = (port, bytes) => snapshotFingerprint(bytes, canary.json.data, offset => {
+      verify();
+      return request(port, artifact + '/content?offset=' + offset, exportOwner);
+    });
     const exportDeadline = currentMs() + 15000;
     let reference;
     do {
       verify();
       const status = await request(33183, artifact, exportOwner);
       if (ok(status) && status.json.data?.state === 'READY') {
-        const content = await request(33187, artifact + '/content?offset=0', exportOwner);
-        if (content.http !== 200 || !content.bytes?.includes(String(canary.json.data))) throw new Error('Missing canary in export on its original replica');
-        reference = digest(content.bytes);
+        reference = await readSnapshot(33187, status.json.data.bytes);
         break;
       }
       await pause(200);
@@ -183,8 +211,10 @@ async function haLoad({ rate, state, credential, stockActivity, query, request, 
     const missing = [...receipts].filter(([order, user]) => db.get(order) !== String(user));
     const extra = [...db.keys()].filter(order => !receipts.has(order));
     const after = reads.filter(([at]) => at >= killTime);
-    const recovered = await request(33183, artifact + '/content?offset=0', exportOwner);
-    const crossReplicaExport = recovered.http === 200 && recovered.bytes != null && digest(recovered.bytes) === reference;
+    const status = await request(33180, artifact, exportOwner);
+    const recovered = ok(status) && status.json.data?.state === 'READY'
+      ? await readSnapshot(33180, status.json.data.bytes) : null;
+    const crossReplicaExport = recovered?.sha256 === reference.sha256 && recovered.bytes === reference.bytes;
     const lastBad = after.reduce((i, [, good], j) => good ? i : j, -1);
     const stable = after.length >= lastBad + 11 ? after[lastBad + 1][0] : null;
     const firstHttp = after.find(([, good]) => good)?.[0];
@@ -197,7 +227,8 @@ async function haLoad({ rate, state, credential, stockActivity, query, request, 
     const [durable, pendingDelivery, discrepancies, authoritativeStock, frozen] = admission;
     const relative = t => t == null ? null : Math.round(t - killTime);
     return { rate, activity_id: id, baseline, scheduled, launched, client_skipped: dropped, outcomes,
-      export_read_after_writer_exit: crossReplicaExport, export_chunk_sha256: reference,
+      export_read_after_writer_exit: crossReplicaExport, export_chunk_sha256: reference.firstChunk,
+      export_snapshot: { writer: reference, gateway_after_exit: recovered },
       first_http_success_ms: relative(firstHttp), stable_http_reads_ms: relative(stable), failed_canary_reads: after.filter(([, good]) => !good).length,
       all_partitions_ms: relative(fullOwnership), first_buy_ack_ms: relative(firstOrder), first_buy_refusal_ms: relative(firstRefusal),
       next_buy_ack_after_refusal_ms: relative(resumedOrder), healthy_empty_kafka_ms: relative(backlogRecovered), all_orders_reconciled_ms: relative(lastProgress),
@@ -219,4 +250,4 @@ async function haLoad({ rate, state, credential, stockActivity, query, request, 
   }
 }
 
-module.exports = { haLoad, observed };
+module.exports = { haLoad, observed, snapshotFingerprint };

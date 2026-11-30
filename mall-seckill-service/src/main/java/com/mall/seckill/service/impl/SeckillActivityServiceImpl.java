@@ -1,6 +1,5 @@
 package com.mall.seckill.service.impl;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.mall.common.ResultCode;
@@ -184,12 +183,6 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             activeFirstPage.invalidate(true);
             multiLevelCache.invalidate(RedisKey.seckillActivityCache(id));
         }
-    }
-
-    @Override
-    public List<SeckillActivity> listAll() {
-        return activityMapper.selectList(new LambdaQueryWrapper<SeckillActivity>()
-                .orderByDesc(SeckillActivity::getCreateTime));
     }
 
     @Override

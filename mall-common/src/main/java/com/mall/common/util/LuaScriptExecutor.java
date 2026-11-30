@@ -23,6 +23,7 @@ public class LuaScriptExecutor {
 
     public static final String SCRIPT_COUPON_CLAIM = "lua/coupon_claim.lua";
     public static final String SCRIPT_COUPON_CLAIM_RESOLVE = "lua/coupon_claim_resolve.lua";
+    public static final String SCRIPT_COUPON_CLAIM_RETRY = "lua/coupon_claim_retry.lua";
     public static final String SCRIPT_COUPON_PUBLISH = "lua/coupon_publish.lua";
     public static final String SCRIPT_COUPON_ROLLBACK = "lua/coupon_rollback.lua";
     public static final String SCRIPT_COUPON_EXPIRE_COMPENSATE = "lua/coupon_expire_compensate.lua";

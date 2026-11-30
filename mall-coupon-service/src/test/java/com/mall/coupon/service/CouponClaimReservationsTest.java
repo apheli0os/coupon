@@ -7,20 +7,19 @@ import com.mall.common.util.LuaScriptExecutor;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.data.redis.core.ZSetOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import java.util.List;
-import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class CouponClaimReservationsTest {
@@ -56,12 +55,12 @@ class CouponClaimReservationsTest {
         assertTrue(reservations.claim(message));
         assertTrue(reservations.releaseOrConfirmClaim(message));
         reservations.complete(message);
-        ZSetOperations<String, String> due = mock(ZSetOperations.class);
-        when(redis.opsForZSet()).thenReturn(due);
-        when(due.rangeByScore(eq(RedisKey.couponClaimsDue(99L)), eq(0.0), anyDouble(), eq(0L), eq(10L)))
-                .thenReturn(Set.of(id), (Set<String>) null);
-        assertEquals(Set.of(id), reservations.due(99, 10));
+        when(redis.<List<String>>execute(any(RedisScript.class), eq(List.of(RedisKey.couponClaimsDue(99L))), eq("10")))
+                .thenReturn(List.of(id, "9100000000000002000")).thenReturn(null);
+        assertEquals(List.of(id, "9100000000000002000"), reservations.due(99, 10));
         assertTrue(reservations.due(99, 10).isEmpty());
+        reservations.deferIfDue(99, id);
+        verify(scripts).execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RETRY, List.of(RedisKey.couponClaimsDue(99L)), id, 30000L);
         HashOperations<String, String, String> payload = mock(HashOperations.class);
         when(redis.<String, String>opsForHash()).thenReturn(payload);
         when(payload.get(RedisKey.couponClaimPayloads(99L), id)).thenReturn(null, mapper.writeValueAsString(message),

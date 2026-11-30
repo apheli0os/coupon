@@ -8,6 +8,9 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
+import io.micrometer.prometheus.PrometheusConfig;
+import io.micrometer.prometheus.PrometheusMeterRegistry;
+import io.prometheus.client.exporter.common.TextFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -16,6 +19,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -28,6 +32,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
@@ -43,8 +48,9 @@ class AdmissionInventoryTest {
     private final PlatformTransactionManager manager = mock(PlatformTransactionManager.class);
     private final TransactionTemplate tx = new TransactionTemplate(manager);
     private final SkuSales skus = mock(SkuSales.class);
+    private final PrometheusMeterRegistry metrics = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final AdmissionInventory service = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
-            skus, mock(AdmissionBacklog.class));
+            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics));
     private final SeckillActivity activity = new SeckillActivity();
     private final SeckillOrderMessage message = new SeckillOrderMessage();
     private final AdmissionMapper.Inventory open = new AdmissionMapper.Inventory(10, 1, 3, false);
@@ -122,6 +128,13 @@ class AdmissionInventoryTest {
         when(rows.purchaseContext(10, 20, "key", "sku")).thenReturn(context("first", "first", false));
         when(rows.lock(10)).thenReturn(new AdmissionMapper.Inventory(10, 0, 4, true));
         assertEquals("first", service.accept(message, "key"));
+        var timers = metrics.find(AdmissionPathMetrics.NAME).timers();
+        assertEquals(7, timers.size());
+        assertTrue(timers.stream().allMatch(timer -> timer.count() == 1));
+        String scrape = metrics.scrape(TextFormat.CONTENT_TYPE_004,
+                Set.of("mall_seckill_admission_path_seconds_bucket", "mall_seckill_admission_path_seconds_sum"));
+        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_bucket{stage=\"inventory_lock\",le=\"+Inf\",} 1.0"));
+        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_sum{stage=\"inventory_lock\",}"));
     }
 
     @Test
@@ -144,6 +157,17 @@ class AdmissionInventoryTest {
         verify(manager).rollback(any());
         verifyNoInteractions(lua);
         verify(rows, never()).freezeAt(10, 3);
+        assertTrue(metrics.find(AdmissionPathMetrics.NAME).timers().stream().allMatch(timer -> timer.count() == 0));
+    }
+
+    @Test
+    void recordsTimingOnlyAfterTheTransactionSuccessfullyCommits() {
+        doAnswer(call -> {
+            assertTrue(metrics.find(AdmissionPathMetrics.NAME).timers().stream().allMatch(timer -> timer.count() == 0));
+            throw new IllegalStateException("commit unavailable");
+        }).when(manager).commit(any());
+        assertThrows(IllegalStateException.class, () -> service.accept(message, "key"));
+        assertTrue(metrics.find(AdmissionPathMetrics.NAME).timers().stream().allMatch(timer -> timer.count() == 0));
     }
 
     @Test

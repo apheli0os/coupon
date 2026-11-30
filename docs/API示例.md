@@ -101,6 +101,18 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/seckill/result
 
 用户活动列表可从 `GET /api/seckill/activities/page?activeOnly=true` 开始，每次最多 50 项，续页按响应中的游标传入 `beforeId`。管理界面省略 `activeOnly` 可分页查看全部状态。`GET /api/seckill/activities/counts` 给仪表盘提供汇总。已有库升级时在秒杀库运行 [V3 活动状态索引迁移](../mall-seckill-service/src/main/resources/db/migration/V3__activity_status_id.sql)。
 
+旧客户端访问 `GET /api/seckill/activities` 仍可取得完整的 `data` 数组，按 `create_time DESC` 排列，同一创建时间内的顺序沿用数据库原有语义。活动的 19 位 ID 仍按字符串输出。此接口在 OpenAPI 标记为弃用，响应的 `Link` 头指向分页入口。整表排序、JSON 大小和客户端下载时间都随活动数增长，小程序或管理页面应读取需要的页数。
+
+旧接口用一条 InnoDB 查询取得同一读视图，Connector/J 逐行读取，Jackson 将结果写入秒杀服务工作卷。服务器关闭游标并归还连接后才开始向 HTTP 客户端传送快照。同一实例最多同时处理两份完整列表，慢客户端会持有一个名额和一个文件。分页接口和计数接口均不建立临时文件。[Connector/J 流式结果集说明](https://dev.mysql.com/doc/connector-j/en/connector-j-reference-implementation-notes.html)
+
+部署时用 `MALL_SECKILL_LEGACY_LIST_DIRECTORY` 指定可写工作卷的绝对路径，例如 `D:\mall-data\activity-lists`。省略时使用应用 JAR 的同级目录 `legacy-activity-lists`；从 Maven 的 `target/classes` 启动时使用模块的 `target/legacy-activity-lists`。从其他盘的终端启动同一个 JAR 仍写入 JAR 所在卷。常规和 HA Kubernetes 清单均为每个秒杀 Pod 挂载独立的磁盘 `emptyDir` 到 `/var/lib/mall-activity-lists`，上限 2 GiB，文件只用于本次下载。每个完整响应的文件上限由 `MALL_SECKILL_LEGACY_LIST_MAX_SIZE` 指定，默认 1 GiB，同时最多使用创建快照时文件系统超出预留空间部分的一半。`MALL_SECKILL_LEGACY_LIST_RESERVE_SPACE` 默认预留 1 GiB。达到额度或两个名额都被占用时，客户端收到业务码 2006，可切换到分页入口。成功、读取失败和下载断开都会关闭并删除对应临时文件。
+
+本地隔离 MySQL 8.0.46 对旧查询给出的计划是 `Table scan on seckill_activity` 后按 `create_time DESC` 排序，传统 EXPLAIN 显示 `type=ALL`、`key=NULL`、`Using filesort`。当时优化器估计只有三行，未对大表耗时计时。流式输出解决的是秒杀 JVM 的堆占用，全量查询仍要扫描并排序。CI 集成用例在同一 MySQL 加入 256 条活动、三个相同时间组，经实际 HTTP 检查完整数组、19 位 ID 和连接归还，再记录本次 `EXPLAIN ANALYZE` 的实际行数及耗时。已获准运行 Docker 的串行窗口可执行下列命令，计划写入 `mall-seckill-service/target/failsafe-reports/legacy-activity-list-plan.txt`。
+
+```powershell
+mvn -B -pl mall-seckill-service -am "-Dskip.ut=true" "-Dit.test=SeckillSoldIntegrationIT#legacyActivityHttpListStreamsMysqlAndReleasesTheConnectionBeforeDownload" "-Dfailsafe.failIfNoSpecifiedTests=false" verify
+```
+
 **超卖验证**。给新活动 100 件，500 个不同用户各抢一次。限流可能让合格请求少于 100，单看成功数不能判断守恒。等队列、预占及取消补偿追平，核对实际受理和订单，并确认有效订单件数加所有桶的余量等于 100。
 
 ### 3.3 简单并发脚本

@@ -9,6 +9,7 @@ import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -178,7 +179,7 @@ class LegacyAdmissionCutoverTest {
         var manualCall = new AtomicBoolean(true);
         var tx = new TransactionTemplate(manager);
         var realInventory = new AdmissionInventory(rows,activities,lua,new com.fasterxml.jackson.databind.ObjectMapper(),
-                tx,skus,mock(AdmissionBacklog.class));
+                tx,skus,mock(AdmissionBacklog.class),new AdmissionPathMetrics(new SimpleMeterRegistry()));
         var retry = new LegacyAdmissionCutover(rows,activities,realInventory,orders,lua,redis,skus,tx);
         when(rows.lock(12)).thenReturn(staged);
         when(rows.cutoverPending(12)).thenAnswer(i -> pending.get());

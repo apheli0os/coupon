@@ -25,11 +25,12 @@ const env = { ...process.env, MYSQL_PWD: password, MYSQL_ROOT_PASSWORD: password
 const mysql = process.env.BENCH_MYSQL_CLI || 'mysql';
 const shell = process.env.BENCH_MYSQLSH || 'mysqlsh';
 const router = process.env.BENCH_MYSQLROUTER || 'mysqlrouter';
-const floor = 4.5;
+const floor = Math.max(4.5, Number(process.env.BENCH_FREE_GIB || 4.5));
+assert.ok(Number.isFinite(floor), 'BENCH_FREE_GIB must be a finite number');
 const abort = new AbortController();
 const results = { startedUtc: new Date().toISOString(), passed: false, cluster: 'MySQL Group Replication single primary',
   endpoint: 'MySQL Router metadata-cache PRIMARY', limitsMiB: { eachMysql: 736, networkNamespace: 24 },
-  minimumFreeGiB: 1000, acknowledgedBefore: [], attempts: [], checks: {} };
+  reserveGiB: floor, minimumFreeGiB: 1000, acknowledgedBefore: [], attempts: [], checks: {} };
 const ownedNodes = [0, 1, 2].map(i => id + '-n' + (i + 1));
 let routerProc;
 let poolProc;
@@ -403,7 +404,7 @@ async function main() {
   const timeout = setTimeout(() => abort.abort(new Error('Drill deadline exceeded')), httpMode ? 625000 : 395000);
   try {
     guard();
-    assert.ok(results.minimumFreeGiB >= (httpMode ? 8 : floor + 2), 'Insufficient host memory');
+    assert.ok(results.minimumFreeGiB >= floor + (httpMode ? 3.5 : 2), 'Insufficient host memory');
     phase('provisioning');
     await provision();
     phase('injecting fault');

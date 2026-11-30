@@ -6,14 +6,14 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.util.LuaScriptExecutor;
 import lombok.RequiredArgsConstructor;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 @Component
 @RequiredArgsConstructor
@@ -21,6 +21,8 @@ public class CouponClaimReservations {
 
     private static final long CLAIM_TIMEOUT_MS = Duration.ofSeconds(RedisKey.TOKEN_TTL_SECONDS).toMillis();
     private static final long RETRY_MS = Duration.ofSeconds(30).toMillis();
+    @SuppressWarnings("rawtypes")
+    private static final DefaultRedisScript<List> DUE_CLAIMS = dueScript();
 
     private final LuaScriptExecutor scripts;
     private final StringRedisTemplate redis;
@@ -57,10 +59,22 @@ public class CouponClaimReservations {
         transition(message, "complete");
     }
 
-    public Set<String> due(long templateId, int limit) {
-        Set<String> ids = redis.opsForZSet().rangeByScore(RedisKey.couponClaimsDue(templateId),
-                0, Instant.now().toEpochMilli(), 0, limit);
-        return ids == null ? Set.of() : ids;
+    @SuppressWarnings("rawtypes")
+    private static DefaultRedisScript<List> dueScript() {
+        var script = new DefaultRedisScript<List>();
+        script.setLocation(new ClassPathResource("lua/coupon_claim_due.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
+    public List<String> due(long templateId, int limit) {
+        List<?> ids = redis.execute(DUE_CLAIMS, List.of(RedisKey.couponClaimsDue(templateId)), String.valueOf(limit));
+        return ids == null ? List.of() : ids.stream().map(String.class::cast).toList();
+    }
+
+    public boolean deferIfDue(long templateId, String id) {
+        return scripts.parse(scripts.execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RETRY,
+                List.of(RedisKey.couponClaimsDue(templateId)), id, RETRY_MS))[0] == 1;
     }
 
     public Optional<CouponClaimMessage> recover(long templateId, String id) {

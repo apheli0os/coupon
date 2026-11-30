@@ -82,6 +82,11 @@ mybatis-plus:
       id-type: assign_id
 
 mall:
+  seckill:
+    legacy-list:
+      directory: ${MALL_SECKILL_LEGACY_LIST_DIRECTORY:}
+      max-size: ${MALL_SECKILL_LEGACY_LIST_MAX_SIZE:1GB}
+      reserve-space: ${MALL_SECKILL_LEGACY_LIST_RESERVE_SPACE:1GB}
   worker-id: ${WORKER_ID:2}
   datacenter-id: ${DATACENTER_ID:1}
   jwt:
