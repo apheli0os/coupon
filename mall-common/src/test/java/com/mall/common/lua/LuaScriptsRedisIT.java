@@ -14,6 +14,7 @@ import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
 import org.redisson.spring.data.connection.RedissonConnectionFactory;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
@@ -22,7 +23,9 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -74,6 +77,19 @@ class LuaScriptsRedisIT {
         if (keys != null && !keys.isEmpty()) {
             redisTemplate.delete(keys);
         }
+    }
+
+    @Test
+    void scansLegacyReservationOwnersWithSpringDataCursor() {
+        String key = RedisKey.seckillReservationOwners(72L);
+        var owners = Map.of("7301", "2127310979984396288", "7302", "2127311037626716160");
+        var hashes = redisTemplate.<String, String>opsForHash();
+        hashes.putAll(key, owners);
+        var scanned = new HashMap<String, String>();
+        try (var cursor = hashes.scan(key, ScanOptions.scanOptions().count(128).build())) {
+            cursor.forEachRemaining(entry -> scanned.put(entry.getKey(), entry.getValue()));
+        }
+        assertEquals(owners, scanned);
     }
 
     @Test
