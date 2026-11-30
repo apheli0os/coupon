@@ -6,6 +6,7 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -14,6 +15,7 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.Set;
 
+@Slf4j
 @Component
 public class AdmissionBacklog {
     private final AdmissionMapper rows;
@@ -54,8 +56,14 @@ public class AdmissionBacklog {
             long age = rows.oldestPendingMillis();
             Sample previous = last;
             int streak = started - previous.started() <= staleNanos ? previous.healthy() : 0;
-            last = new Sample(age, started, age >= 0 && age <= maxAgeMs ? Math.min(3, streak + 1) : 0);
+            int nextHealthy = age >= 0 && age <= maxAgeMs ? Math.min(3, streak + 1) : 0;
+            if (previous.healthy() == 3 && nextHealthy < 3) {
+                log.warn("Admission backlog paused ageMs={} elapsedMs={} queryMs={} nextHealthy={}",
+                        age, (started - previous.started()) / 1_000_000, (System.nanoTime() - started) / 1_000_000, nextHealthy);
+            }
+            last = new Sample(age, started, nextHealthy);
         } catch (RuntimeException failure) {
+            log.warn("Admission backlog sample failed elapsedMs={}", (started - last.started()) / 1_000_000, failure);
             sampleErrors.increment();
             last = new Sample(-1, started, 0);
         }
@@ -70,6 +78,10 @@ public class AdmissionBacklog {
 
     boolean permits(long now) {
         return accepting && (!enforcing || healthy(now));
+    }
+
+    boolean enforcesLimits() {
+        return enforcing;
     }
 
     private boolean healthy(long now) {

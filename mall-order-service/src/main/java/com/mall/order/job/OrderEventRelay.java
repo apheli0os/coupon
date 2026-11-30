@@ -44,7 +44,7 @@ public class OrderEventRelay {
         }
     }
 
-    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
+    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:50}")
     public synchronized void publishPending() {
         for (int flags : List.of(1, 2, 3, 4, 5)) {
             var rows = nextPage(flags);

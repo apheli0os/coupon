@@ -5,7 +5,8 @@ param(
     [ValidateRange(256,4096)][int]$RawClientInFlight = 768,
     [ValidateRange(1,1250)][int[]]$RepeatRates,
     [ValidateRange(1,1250)][int[]]$RawRates,
-    [switch]$LowMemory
+    [switch]$LowMemory,
+    [switch]$VerifyAdmissionProcedure
 )
 $ErrorActionPreference = 'Stop'
 if ($RepeatRates -and ($Mode -ne 'capacity' -or @($RepeatRates | Sort-Object -Unique).Count -ne $RepeatRates.Count)) {
@@ -17,6 +18,7 @@ if ($RawRates -and ($Mode -ne 'raw' -or ($RawRates -join ',') -ne (($RawRates | 
 if ($LowMemory -and $Mode -notin 'ha','fairness','rolling','mixed','sku','promotion','merchant') {
     throw 'LowMemory is available for lifecycle, failover and fairness drills'
 }
+if ($VerifyAdmissionProcedure -and $Mode -ne 'capacity') { throw 'VerifyAdmissionProcedure requires capacity mode' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $runId = [guid]::NewGuid()
 $floor = [math]::Max(4.5,[double]$env:BENCH_FREE_GIB)
@@ -260,7 +262,9 @@ try {
                     'http_429_rejected','service_rate_rejected','service_busy_rejected')
                 $rejections=@($classified | Where-Object Name -in $activeRefusalClasses)
                 if ($sample.gateway_rejections.concurrency -ne 0 -or $sample.gateway_rejections.backlog -ne 0 -or
-                        $sample.receipt_backlog_rejections -ne 0 -or $rejections.Count -gt 0) {
+                        $sample.receipt_backlog_rejections -ne 0 -or $sample.activity_admission.enabled -ne 0 -or
+                        $sample.activity_admission.rejected.full -ne 0 -or $sample.activity_admission.rejected.timeout -ne 0 -or
+                        $sample.activity_admission.rejected.interrupted -ne 0 -or $rejections.Count -gt 0) {
                     $report.ladder_stop='admission_controls_not_verified'
                     throw "Admission guards rejected traffic or were unobserved during raw stage at $load QPS"
                 }
@@ -368,6 +372,11 @@ try {
         Invoke-Mixed 5 6 40 65 'mixed_preflight'
         if ($report.mixed_preflight.accepted -ne $report.mixed_preflight.planned) { throw 'Mixed warmup did not accept every user' }
         Invoke-Mixed $Rate 960 20 990 'mixed'
+    }
+    if ($VerifyAdmissionProcedure) {
+        $procedureEvidence = & node (Join-Path $PSScriptRoot 'verify-admission-procedure.cjs') $report.smoke.activity_id
+        if ($LASTEXITCODE -ne 0) { throw 'Admission procedure verification failed' }
+        $report.admission_procedure = $procedureEvidence | ConvertFrom-Json
     }
     $report.status='observed'
 } catch {

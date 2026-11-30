@@ -13,6 +13,7 @@ import com.mall.seckill.mapper.SeckillActivityMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
@@ -31,16 +32,22 @@ public class AdmissionInventory {
     private final SkuSales skus;
     private final AdmissionBacklog backlog;
     private final AdmissionPathMetrics metrics;
+    private final ActivityAdmissionGate activityGate;
 
     public String receipt(long id, long user, String key) {
         return key == null ? null : admissions.receipt(id, user, key);
     }
 
     public String accept(SeckillOrderMessage message, String key) {
+        return activityGate.execute(message.getActivityId(), () -> acceptTransaction(message, key));
+    }
+
+    private String acceptTransaction(SeckillOrderMessage message, String key) {
+        String payload = encode(message);
         var timing = metrics.start();
         String result;
         try {
-            result = transactions.execute(tx -> acceptLocked(message, key, timing));
+            result = transactions.execute(tx -> stagePurchase(message, key, payload, timing, tx));
         } catch (ProjectionChanged changed) {
             admissions.freezeAt(message.getActivityId(), changed.revision);
             throw busy();
@@ -52,44 +59,41 @@ public class AdmissionInventory {
         return result;
     }
 
-    private String acceptLocked(SeckillOrderMessage message, String key, AdmissionPathMetrics.Sample timing) {
+    private String stagePurchase(SeckillOrderMessage message, String key, String payload, AdmissionPathMetrics.Sample timing, TransactionStatus tx) {
         timing.transactionBegun();
         long id = message.getActivityId();
-        long user = message.getUserId();
-        AdmissionMapper.Inventory inventory = admissions.lock(id);
-        timing.inventoryLocked();
-        AdmissionMapper.PurchaseContext purchase = admissions.purchaseContext(id, user, key, message.getProductCode());
-        timing.contextRead();
-        if (purchase != null && purchase.previousOrder() != null) {
+        var purchase = admissions.stage(id, message.getUserId(), key, message.getOrderId(), message.getProductCode(), payload);
+        timing.ledgerReturned();
+        if (purchase == null) {
+            throw busy();
+        }
+        if (purchase.previousOrder() != null) {
+            if (purchase.reserved()) {
+                tx.setRollbackOnly();
+            }
             return purchase.previousOrder();
         }
         backlog.requireCapacity();
-        if (inventory == null || inventory.frozen()) {
-            return null;
+        if (purchase.frozen()) {
+            throw busy();
         }
         LocalDateTime now = LocalDateTime.now();
-        if (purchase == null || purchase.status() != 1
-                || now.isBefore(purchase.startTime()) || !now.isBefore(purchase.endTime())) {
+        if (purchase.status() != 1 || now.isBefore(purchase.startTime()) || !now.isBefore(purchase.endTime())) {
             throw new BizException(ResultCode.SECKILL_NOT_STARTED);
         }
         if (purchase.activeOrder() != null) {
             throw new BizException(ResultCode.SECKILL_DUPLICATE);
         }
-        if (inventory.remaining() <= 0) {
+        if (!purchase.reserved() && purchase.remaining() == 0) {
             throw new BizException(ResultCode.SECKILL_SOLD_OUT);
         }
-        int next = inventory.remaining() - 1;
-        if (!purchase.verified()) {
-            return null;
+        if (!purchase.staged()) {
+            throw busy();
         }
-        message.setMerchantId(purchase.merchantId());
-        String payload = encode(message);
-        timing.writing();
-        admissions.accept(id, user, key, message.getOrderId(), payload);
-        admissions.advance(id, next, false);
+        var previous = new AdmissionMapper.Inventory(id, purchase.remaining() + 1, purchase.revision() - 1, false);
         timing.projecting();
-        if (!project(purchase.endTime(), inventory, "change", inventory.revision() + 1, next)) {
-            throw new ProjectionChanged(inventory.revision());
+        if (!project(purchase.endTime(), previous, "change", purchase.revision(), purchase.remaining())) {
+            throw new ProjectionChanged(previous.revision());
         }
         timing.readyToCommit();
         return message.getOrderId();

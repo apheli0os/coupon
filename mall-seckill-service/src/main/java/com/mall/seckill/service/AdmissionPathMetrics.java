@@ -18,21 +18,17 @@ public class AdmissionPathMetrics {
     };
 
     private final Timer transactionBegin;
-    private final Timer inventoryLock;
-    private final Timer purchaseContext;
-    private final Timer sqlWrites;
+    private final Timer ledgerCall;
     private final Timer redisProjection;
     private final Timer transactionEnd;
-    private final Timer inventoryHoldProxy;
+    private final Timer transactionTotal;
 
     public AdmissionPathMetrics(MeterRegistry registry) {
         transactionBegin = timer(registry, "transaction_begin");
-        inventoryLock = timer(registry, "inventory_lock");
-        purchaseContext = timer(registry, "purchase_context");
-        sqlWrites = timer(registry, "sql_writes");
+        ledgerCall = timer(registry, "ledger_call");
         redisProjection = timer(registry, "redis_projection");
         transactionEnd = timer(registry, "transaction_end");
-        inventoryHoldProxy = timer(registry, "inventory_hold_proxy");
+        transactionTotal = timer(registry, "transaction_total");
     }
 
     private static Timer timer(MeterRegistry registry, String stage) {
@@ -46,9 +42,7 @@ public class AdmissionPathMetrics {
     final class Sample {
         private final long started = System.nanoTime();
         private long begun;
-        private long locked;
-        private long contextRead;
-        private long writing;
+        private long ledgerReturned;
         private long projecting;
         private long ready;
 
@@ -56,16 +50,8 @@ public class AdmissionPathMetrics {
             begun = System.nanoTime();
         }
 
-        void inventoryLocked() {
-            locked = System.nanoTime();
-        }
-
-        void contextRead() {
-            contextRead = System.nanoTime();
-        }
-
-        void writing() {
-            writing = System.nanoTime();
+        void ledgerReturned() {
+            ledgerReturned = System.nanoTime();
         }
 
         void projecting() {
@@ -82,12 +68,10 @@ public class AdmissionPathMetrics {
             }
             long finished = System.nanoTime();
             transactionBegin.record(begun - started, TimeUnit.NANOSECONDS);
-            inventoryLock.record(locked - begun, TimeUnit.NANOSECONDS);
-            purchaseContext.record(contextRead - locked, TimeUnit.NANOSECONDS);
-            sqlWrites.record(projecting - writing, TimeUnit.NANOSECONDS);
+            ledgerCall.record(ledgerReturned - begun, TimeUnit.NANOSECONDS);
             redisProjection.record(ready - projecting, TimeUnit.NANOSECONDS);
             transactionEnd.record(finished - ready, TimeUnit.NANOSECONDS);
-            inventoryHoldProxy.record(finished - locked, TimeUnit.NANOSECONDS);
+            transactionTotal.record(finished - started, TimeUnit.NANOSECONDS);
         }
     }
 }

@@ -217,6 +217,9 @@ test('failed Kafka cutoff still saves both buyer outcomes, the SQL count and ind
     assert.equal(row.planned, 2);
     assert.equal(row.launched, 2);
     assert.equal(row.outcomes.accepted, 1);
+    assert.equal(row.admission_by_send_window.length, 1);
+    assert.equal(row.admission_by_send_window[0].accepted, 1);
+    assert.equal(row.admission_by_send_window[0].p99_ms, row.admission_p99_ms);
     assert.equal(row.outcomes.transport_ETIMEDOUT, 1);
     assert.equal(row.receipt_audit.matched, 1);
     assert.equal(row.receipt_audit.committed_unknown, 1);

@@ -9,7 +9,7 @@ const { join } = require('node:path');
 const state = require('./state-path.cjs');
 const { addCount, auditStage, classifyPurchase, classifyTransport } = require('./capacity-audit.cjs');
 const { startClientMetrics } = require('./capacity-client-metrics.cjs');
-const { readHistogram, histogramDelta } = require('./capacity-histograms.cjs');
+const { readHistogram, histogramDelta, readActivityAdmission, activityMetrics } = require('./capacity-histograms.cjs');
 const { auditQuietLedger, readProbe, readFields, readCutoff, recoveryReceipts } = require('./capacity-observation.cjs');
 const { setTimeout: delay } = require('node:timers/promises');
 
@@ -254,8 +254,10 @@ async function visible(orderId, jwt, sentAt) {
 }
 
 const commitTimers = ['mall_order_send_to_commit', 'mall_order_send_to_consumer', 'mall_order_consumer_to_commit'];
-const admissionStages = ['transaction_begin', 'inventory_lock', 'purchase_context', 'sql_writes',
+const separateSqlStages = ['transaction_begin', 'inventory_lock', 'purchase_context', 'sql_writes',
   'redis_projection', 'transaction_end', 'inventory_hold_proxy'];
+const ledgerCallStages = ['transaction_begin', 'ledger_call', 'redis_projection', 'transaction_end', 'transaction_total'];
+const admissionStageNames = new Set([...separateSqlStages, ...ledgerCallStages]);
 const poolTimer = 'hikaricp_connections_acquire';
 const poolGaugeNames = ['pending', 'active', 'max'];
 const poolGaugeMetrics = poolGaugeNames.map(name => 'hikaricp_connections_' + name);
@@ -298,23 +300,49 @@ function readSeckillPool(lines, includeAcquire) {
 async function seckillDiagnostics(includeAdmission) {
   const name = 'mall_seckill_admission_path';
   const included = includeAdmission
-    ? [name + '_seconds_bucket', name + '_seconds_sum', ...poolCounterMetrics, ...poolGaugeMetrics]
-    : poolGaugeMetrics;
+    ? [name + '_seconds_bucket', name + '_seconds_sum', ...poolCounterMetrics, ...poolGaugeMetrics, ...activityMetrics]
+    : [...poolGaugeMetrics, name + '_seconds_count', name + '_seconds_sum'];
   const scrape = '/actuator/prometheus?includedNames=' + included.join(',');
   if (includeAdmission) {
     const response = await measurementGet(33182, scrape);
     const lines = response.text.split('\n');
-    return { admission: Object.fromEntries(admissionStages.map(stage => [stage, readHistogram(lines, name, stage)])),
-      pools: readSeckillPool(lines, true) };
+    return { admission: readAdmissionPath(lines),
+      pools: readSeckillPool(lines, true), activity: readActivityAdmission(lines) };
   }
   try {
     const response = await request(33182, scrape, null, null, observationAgent, 'GET', undefined, AbortSignal.timeout(800), 800);
     if (response.http !== 200) return null;
-    const pools = Object.entries(readSeckillPool(response.text.split('\n'), false));
-    return pools.length ? Object.fromEntries(pools.map(([pool, data]) => [pool, data.gauges])) : null;
+    const lines = response.text.split('\n');
+    const pools = Object.entries(readSeckillPool(lines, false));
+    return { seckill_pool: pools.length ? Object.fromEntries(pools.map(([pool, data]) => [pool, data.gauges])) : null,
+      admission_totals: readAdmissionTotals(lines) };
   } catch {
     return null;
   }
+}
+
+function readAdmissionPath(lines) {
+  const stages = new Set(lines.filter(line => line.startsWith('mall_seckill_admission_path_seconds_sum{'))
+    .map(line => line.match(/\bstage="([^"]+)"/)?.[1]));
+  const layout = stages.has('ledger_call') ? ledgerCallStages : separateSqlStages;
+  if (stages.size !== layout.length || !layout.every(stage => stages.has(stage))) {
+    throw new Error('Missing or inconsistent admission path stages: ' + [...stages].join(', '));
+  }
+  return Object.fromEntries(layout.map(stage => [stage, readHistogram(lines, 'mall_seckill_admission_path', stage)]));
+}
+
+function readAdmissionTotals(lines) {
+  const totals = {};
+  for (const line of lines) {
+    const sample = line.match(/^mall_seckill_admission_path_seconds_(count|sum)\{([^}]+)\}\s+(\S+)/);
+    if (!sample) continue;
+    const stage = sample[2].match(/(?:^|,)stage="([^"]+)"/)?.[1];
+    const value = Number(sample[3]);
+    if (!admissionStageNames.has(stage) || !Number.isFinite(value) || value < 0) continue;
+    if (sample[1] === 'count' && !Number.isSafeInteger(value)) continue;
+    (totals[stage] ??= {})[sample[1]] = value;
+  }
+  return Object.fromEntries(Object.entries(totals).filter(([, entry]) => entry.sum != null && entry.count != null));
 }
 
 function summarizeSeckillPool(before, after, timeline) {
@@ -402,7 +430,20 @@ async function timingSnapshot() {
     + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%' "
     + "UNION ALL SELECT 'inventory_for_update_microseconds',FLOOR(COALESCE(SUM(SUM_TIMER_WAIT),0)/1000000) "
     + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_seckill' "
-    + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%'"));
+    + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%' "
+    + "UNION ALL SELECT 'inventory_decrement_count',COALESCE(SUM(COUNT_STAR),0) "
+    + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_seckill' "
+    + "AND REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'UPDATE seckill_admission_inventory SET remaining = remaining - %' "
+    + "UNION ALL SELECT 'inventory_decrement_microseconds',FLOOR(COALESCE(SUM(SUM_TIMER_WAIT),0)/1000000) "
+    + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_seckill' "
+    + "AND REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'UPDATE seckill_admission_inventory SET remaining = remaining - %' "
+    + "UNION ALL SELECT 'inventory_call_digest_count',COALESCE(SUM(COUNT_STAR),0) "
+    + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_seckill' "
+    + "AND SUBSTRING_INDEX(LOWER(REPLACE(REPLACE(DIGEST_TEXT,CHAR(96),''),' ','')),'(',1) "
+    + "IN ('callmall_stage_seckill_admission_v1','callmall_seckill.mall_stage_seckill_admission_v1') "
+    + "UNION ALL SELECT 'inventory_procedure_count',COALESCE(SUM(COUNT_STAR),0) "
+    + "FROM performance_schema.events_statements_summary_by_program WHERE OBJECT_SCHEMA='mall_seckill' "
+    + "AND OBJECT_TYPE='PROCEDURE' AND OBJECT_NAME='mall_stage_seckill_admission_v1'"));
   const locks = Object.fromEntries(lockSamples.split(/\r?\n/).map(line => {
     const [name, value] = line.split('\t');
     if (!/^\d+$/.test(value)) throw new Error('Invalid MySQL lock diagnostic ' + name);
@@ -487,6 +528,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
   const sampleEvery = Math.max(1, Math.floor(rate / 10));
   const counters = row.outcomes;
   const latencies = [];
+  const admissionWindows = [];
   const visibility = [];
   const visibleWindows = new Map();
   const timeline = row.timeline = [];
@@ -533,8 +575,8 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
       limit: () => metric('mall.gateway.adaptive.limit', '?tag=route:seckill-buy'),
       database: () => dbActivity(activityId, diagnose),
       ...diagnose && { consumer: consumerSample, partitions: partitionSample, seckill: async () => {
-        const pools = await seckillDiagnostics(false);
-        return { seckill_pool_t_s: +(elapsedMs() / 1000).toFixed(3), seckill_pool: pools };
+        const sample = await seckillDiagnostics(false);
+        return { seckill_pool_t_s: +(elapsedMs() / 1000).toFixed(3), ...sample };
       } } });
     const { database, seckill, ...gauges } = result.values;
     return { t_s: +(elapsedMs() / 1000).toFixed(3), ...gauges, ...database,
@@ -593,6 +635,8 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
             accepted++;
             const elapsed = performance.now() - sentAt;
             latencies.push(elapsed);
+            const window = Math.floor((sentAt - start) / 5000);
+            (admissionWindows[window] ??= []).push(elapsed);
             observe('admission', elapsed);
             increment('accepted');
             if (sampleVisibility && requestNumber % sampleEvery === 0) {
@@ -661,6 +705,11 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
   row.visible_p99_ms = percentile(visibleTimes.filter(Number.isFinite), 99);
   row.visible_sample = visibleTimes.length;
   row.visible_missing = visibleTimes.filter(value => value == null).length;
+  row.admission_by_send_window = Array.from({ length: Math.max(Math.ceil(seconds / 5), admissionWindows.length) }, (_, index) => {
+    const times = admissionWindows[index] ?? [];
+    return { from_s: index * 5, accepted: times.length, over_budget: times.filter(ms => ms > admissionBudget).length,
+      p99_ms: percentile(times, 99) };
+  });
   row.visibility_by_send_window = [];
   const finalSendWindow = Math.max(Math.floor((seconds - 1) / 5) * 5, ...visibleWindows.keys());
   for (let from = 0; from <= finalSendWindow; from += 5) {
@@ -706,8 +755,15 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
   });
   if (diagnose) {
     if (seckill) await observation('admission_delta', () => {
-      row.admission_path = Object.fromEntries(admissionStages.map(stage =>
+      row.admission_path = Object.fromEntries(Object.keys(seckillBefore.admission).map(stage =>
         [stage, histogramDelta(seckillBefore.admission[stage], seckill.admission[stage])]));
+      const policy = seckill.activity;
+      if (policy.enabled !== seckillBefore.activity.enabled ||
+          (process.env.BENCH_RAW != null && policy.enabled !== Number(process.env.BENCH_RAW !== '1'))) {
+        throw new Error('Activity admission policy changed or differs from the requested mode');
+      }
+      row.activity_admission = { enabled: policy.enabled, rejected: counterDelta(seckillBefore.activity.rejected, policy.rejected),
+        wait: histogramDelta(seckillBefore.activity.wait, policy.wait) };
     });
     row.receipt_backlog_rejections = receiptRejected != null && receiptRejectedBefore != null ? receiptRejected - receiptRejectedBefore : null;
     row.gateway_rejections = Object.fromEntries(['concurrency', 'backlog'].map(reason => [reason,
@@ -831,6 +887,7 @@ async function main() {
   if (process.env.BENCH_RAW != null) {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
     const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', 33182),
+      metric('mall.seckill.admission.activity.enabled', '', 33182),
       metric('mall.gateway.adaptive.enforcing', '?tag=route:seckill-buy')]);
     if (values.some(v => v !== expected)) throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
   }
@@ -929,5 +986,5 @@ if (require.main === module) {
 }
 
 module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
-  readSeckillPool, summarizeSeckillPool,
+  readSeckillPool, summarizeSeckillPool, readAdmissionTotals, readAdmissionPath,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };

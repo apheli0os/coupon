@@ -1,6 +1,22 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { readHistogram, histogramDelta } = require('./capacity-histograms.cjs');
+const { readHistogram, histogramDelta, readActivityAdmission } = require('./capacity-histograms.cjs');
+
+test('records the active policy and distinguishes missing counters from zero rejections', () => {
+  const prefix = 'mall_seckill_admission_activity_';
+  const counters = ['full', 'timeout', 'interrupted'].map((reason, i) =>
+    prefix + 'rejected_total{application="seckill",reason="' + reason + '",} ' + i);
+  const wait = [prefix + 'wait_seconds_sum 0.053', prefix + 'wait_seconds_bucket{le="+Inf"} 3'];
+  for (const enabled of [0, 1]) {
+    const lines = [prefix + 'enabled{application="seckill",} ' + enabled, ...counters, ...wait];
+    const snapshot = readActivityAdmission(lines);
+    assert.equal(snapshot.enabled, enabled);
+    assert.deepEqual(snapshot.rejected, { full: 0, timeout: 1, interrupted: 2 });
+    assert.equal(snapshot.wait.sum, 0.053);
+    assert.throws(() => readActivityAdmission(lines.filter(line => !line.includes('reason="timeout"'))), /counter: timeout/);
+  }
+  assert.throws(() => readActivityAdmission([...counters, ...wait]), /mode/);
+});
 
 const name = 'mall_seckill_admission_path';
 const sample = (first, second, all, sum) => readHistogram([

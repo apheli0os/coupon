@@ -1,0 +1,2858 @@
+{
+  "mode": "raw",
+  "queued_utc": "2026-11-30T14:05:24.1252641Z",
+  "started_utc": "2026-11-30T14:05:28.3516739Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "java_version": "17.0.17",
+  "floor_gib": 5.0,
+  "stop_at_free_gib": 5.75,
+  "adaptive": "false",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": false,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 1024,
+  "small_mixed": "0",
+  "compose_memory_profile": "standard",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {
+    "mall-seckill-service": "6570137079FFB0F210FAE9FC8B5E775F1AD34286C827BED9C8380208FA4E8564",
+    "mall-gateway": "58331CCFBA03EA31187D6CE445A8E651D2705CCF737096D4D88B6AB392E35667",
+    "mall-order-service": "D944171B3333A4AB5B68CE8C92FF29C9DBFF67B2DFB36275CD6D25DFE95D2EA1"
+  },
+  "stages": [
+    {
+      "label": "warmup",
+      "result": {
+        "phase": "calibration",
+        "rate": 100,
+        "planned": 1200,
+        "requested_duration_s": 12,
+        "step": "reconcile_and_observe",
+        "scheduled": 404,
+        "outcomes": {
+          "accepted": 404
+        },
+        "measurement_errors": {
+          "deadline": "The operation was aborted",
+          "commit_cutoff": "Deadline count missing or outside recorded timing tolerance",
+          "kafka_cutoff": "Missing or invalid Kafka guard or lag sample",
+          "settled": "Host RAM reserve reached",
+          "stable_ledger": "Settlement or stable SQL totals bracketing the receipt pages and Redis were not observed"
+        },
+        "measurement_complete": false,
+        "accounting_passed": false,
+        "passes": false,
+        "activity_id": "2127403793380417536",
+        "buy_response_classes": {
+          "accepted": 404
+        },
+        "buy_response_examples": {},
+        "buy_socket_evidence": {
+          "response_new_socket": 23,
+          "response_reused_socket": 381,
+          "failure_phases": {},
+          "failure_sockets": {}
+        },
+        "timeline": [
+          {
+            "t_s": 0.14,
+            "lag": 0,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "mall_order_consumer_to_commit_seconds_count": 30,
+              "mall_order_consumer_to_commit_seconds_sum": 0.1839916,
+              "jvm_gc_pause_seconds_count": 17,
+              "jvm_gc_pause_seconds_sum": 0.08,
+              "kafka_consumer_commit_sync_time_ns_total": 154582700,
+              "kafka_consumer_coordinator_commit_total": 30,
+              "system_cpu_usage": 0.5715781493925856,
+              "process_cpu_usage": 0.040716027114373304,
+              "hikaricp_connections_acquire_seconds_count": 610,
+              "hikaricp_connections_acquire_seconds_sum": 0.0209769,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "rows": 0,
+            "users": 0,
+            "ids": 0,
+            "sold": 0,
+            "receipts": 4,
+            "unsettled_receipts": 4,
+            "remaining": 1496,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 94,
+                "seconds": 0.028844709
+              },
+              "insert": {
+                "count": 30,
+                "seconds": 0.01279997
+              }
+            },
+            "seckill_pool_t_s": 0.015,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 0,
+                "max": 20
+              }
+            },
+            "admission_totals": {
+              "inventory_hold_proxy": {
+                "count": 30,
+                "sum": 0.2153368
+              },
+              "transaction_begin": {
+                "count": 30,
+                "sum": 0.019286
+              },
+              "redis_projection": {
+                "count": 30,
+                "sum": 0.0565447
+              },
+              "transaction_end": {
+                "count": 30,
+                "sum": 0.0448876
+              },
+              "inventory_lock": {
+                "count": 30,
+                "sum": 0.0503296
+              },
+              "sql_writes": {
+                "count": 30,
+                "sum": 0.0535573
+              },
+              "purchase_context": {
+                "count": 30,
+                "sum": 0.052658
+              }
+            },
+            "scheduled": 13,
+            "accepted": 10
+          },
+          {
+            "t_s": 1.301,
+            "lag": 6,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "mall_order_consumer_to_commit_seconds_count": 131,
+              "mall_order_consumer_to_commit_seconds_sum": 0.6735937,
+              "jvm_gc_pause_seconds_count": 18,
+              "jvm_gc_pause_seconds_sum": 0.083,
+              "kafka_consumer_commit_sync_time_ns_total": 602834500,
+              "kafka_consumer_coordinator_commit_total": 105,
+              "system_cpu_usage": 0.8963320308271439,
+              "process_cpu_usage": 0.06796299763879589,
+              "hikaricp_connections_acquire_seconds_count": 905,
+              "hikaricp_connections_acquire_seconds_sum": 0.0248171,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 2,
+              "2": 0,
+              "3": 1,
+              "4": 1,
+              "5": 2,
+              "6": 0,
+              "7": 0
+            },
+            "rows": 109,
+            "users": 109,
+            "ids": 109,
+            "sold": 91,
+            "receipts": 118,
+            "unsettled_receipts": 27,
+            "remaining": 1382,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 227,
+                "seconds": 0.073283521
+              },
+              "insert": {
+                "count": 139,
+                "seconds": 0.079226141
+              }
+            },
+            "seckill_pool_t_s": 1.155,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 4,
+                "max": 20
+              }
+            },
+            "admission_totals": {
+              "inventory_hold_proxy": {
+                "count": 141,
+                "sum": 1.0996939
+              },
+              "transaction_begin": {
+                "count": 141,
+                "sum": 0.1198476
+              },
+              "redis_projection": {
+                "count": 141,
+                "sum": 0.2683523
+              },
+              "transaction_end": {
+                "count": 141,
+                "sum": 0.2627162
+              },
+              "inventory_lock": {
+                "count": 141,
+                "sum": 0.535734
+              },
+              "sql_writes": {
+                "count": 141,
+                "sum": 0.3054374
+              },
+              "purchase_context": {
+                "count": 141,
+                "sum": 0.2389579
+              }
+            },
+            "scheduled": 129,
+            "accepted": 125
+          },
+          {
+            "t_s": 2.47,
+            "lag": 7,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "mall_order_consumer_to_commit_seconds_count": 243,
+              "mall_order_consumer_to_commit_seconds_sum": 1.3519523,
+              "jvm_gc_pause_seconds_count": 19,
+              "jvm_gc_pause_seconds_sum": 0.086,
+              "kafka_consumer_commit_sync_time_ns_total": 1143027900,
+              "kafka_consumer_coordinator_commit_total": 179,
+              "system_cpu_usage": 0.9290938422074378,
+              "process_cpu_usage": 0.0765388097076193,
+              "hikaricp_connections_acquire_seconds_count": 1191,
+              "hikaricp_connections_acquire_seconds_sum": 0.025894,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 0,
+              "2": 1,
+              "3": 2,
+              "4": 0,
+              "5": 1,
+              "6": 2,
+              "7": 1
+            },
+            "rows": 220,
+            "users": 220,
+            "ids": 220,
+            "sold": 202,
+            "receipts": 225,
+            "unsettled_receipts": 23,
+            "remaining": 1275,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 364,
+                "seconds": 0.184486867
+              },
+              "insert": {
+                "count": 251,
+                "seconds": 0.193682295
+              }
+            },
+            "seckill_pool_t_s": 2.325,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 1,
+                "active": 12,
+                "max": 20
+              }
+            },
+            "admission_totals": {
+              "inventory_hold_proxy": {
+                "count": 249,
+                "sum": 2.2306863
+              },
+              "transaction_begin": {
+                "count": 249,
+                "sum": 0.2569227
+              },
+              "redis_projection": {
+                "count": 249,
+                "sum": 0.4880414
+              },
+              "transaction_end": {
+                "count": 249,
+                "sum": 0.5707474
+              },
+              "inventory_lock": {
+                "count": 249,
+                "sum": 1.7621785
+              },
+              "sql_writes": {
+                "count": 249,
+                "sum": 0.6687791
+              },
+              "purchase_context": {
+                "count": 249,
+                "sum": 0.4640933
+              }
+            },
+            "scheduled": 245,
+            "accepted": 226
+          },
+          {
+            "t_s": 3.644,
+            "lag": 9,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "mall_order_consumer_to_commit_seconds_count": 354,
+              "mall_order_consumer_to_commit_seconds_sum": 2.1016425,
+              "jvm_gc_pause_seconds_count": 20,
+              "jvm_gc_pause_seconds_sum": 0.09,
+              "kafka_consumer_commit_sync_time_ns_total": 1815545400,
+              "kafka_consumer_coordinator_commit_total": 253,
+              "system_cpu_usage": 0.9684094615979838,
+              "process_cpu_usage": 0.09109321182130456,
+              "hikaricp_connections_acquire_seconds_count": 1516,
+              "hikaricp_connections_acquire_seconds_sum": 0.0280431,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 1,
+              "1": 0,
+              "2": 0,
+              "3": 1,
+              "4": 1,
+              "5": 2,
+              "6": 3,
+              "7": 1
+            },
+            "rows": 336,
+            "users": 336,
+            "ids": 336,
+            "sold": 319,
+            "receipts": 351,
+            "unsettled_receipts": 32,
+            "remaining": 1149,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 521,
+                "seconds": 0.266603381
+              },
+              "insert": {
+                "count": 376,
+                "seconds": 0.390839257
+              }
+            },
+            "seckill_pool_t_s": 3.489,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 8,
+                "max": 20
+              }
+            },
+            "admission_totals": {
+              "inventory_hold_proxy": {
+                "count": 370,
+                "sum": 3.5577943
+              },
+              "transaction_begin": {
+                "count": 370,
+                "sum": 0.8206716
+              },
+              "redis_projection": {
+                "count": 370,
+                "sum": 0.7123245
+              },
+              "transaction_end": {
+                "count": 370,
+                "sum": 0.9431012
+              },
+              "inventory_lock": {
+                "count": 370,
+                "sum": 10.4129709
+              },
+              "sql_writes": {
+                "count": 370,
+                "sum": 1.0709031
+              },
+              "purchase_context": {
+                "count": 370,
+                "sum": 0.7789968
+              }
+            },
+            "scheduled": 363,
+            "accepted": 354
+          }
+        ],
+        "dispatch_started_utc": "2026-11-30T14:06:04.555Z",
+        "buyer_deadline_ms": 3000,
+        "last_buyer_finished_utc": "2026-11-30T14:06:08.618Z",
+        "initial_stock": 1500,
+        "memory_stopped": true,
+        "launched": 404,
+        "accepted": 404,
+        "minimum_free_gib": 5.66,
+        "max_client_inflight": 23,
+        "client_metrics": {
+          "window_s": 5,
+          "event_loop_delay_resolution_ms": 20,
+          "launched": 404,
+          "process_cpu_pct": 13.07,
+          "event_loop_delay_samples": 171,
+          "event_loop_delay_p99_ms": 32.18,
+          "event_loop_delay_max_ms": 33.29,
+          "windows": [
+            {
+              "from_s": 0,
+              "to_s": 4.063,
+              "planned": 406,
+              "scheduled": 404,
+              "launched": 404,
+              "max_client_inflight": 23,
+              "process_cpu_pct": 13.07,
+              "event_loop_delay_samples": 171,
+              "event_loop_delay_p99_ms": 32.18,
+              "event_loop_delay_max_ms": 33.29
+            }
+          ]
+        },
+        "duration_s": 4.063,
+        "accepted_rps": 99.44,
+        "admission_p99_ms": 208.95,
+        "committed_window": null,
+        "kafka_at_cutoff": null,
+        "committed_during_window": null,
+        "committed_window_rps": null,
+        "final_sampled_lag": null,
+        "visible_p99_ms": 356.22,
+        "visible_sample": 41,
+        "visible_missing": 0,
+        "admission_by_send_window": [
+          {
+            "from_s": 0,
+            "accepted": 404,
+            "over_budget": 71,
+            "p99_ms": 208.95
+          },
+          {
+            "from_s": 5,
+            "accepted": 0,
+            "over_budget": 0,
+            "p99_ms": null
+          },
+          {
+            "from_s": 10,
+            "accepted": 0,
+            "over_budget": 0,
+            "p99_ms": null
+          }
+        ],
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 41,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 356.22
+          },
+          {
+            "from_s": 5,
+            "probes": 0,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": null
+          },
+          {
+            "from_s": 10,
+            "probes": 0,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": null
+          }
+        ],
+        "full_windows_within_budget": false,
+        "receipt_audit": {
+          "passed": false
+        },
+        "stock_left": null,
+        "settlement": null,
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 403,
+            "mean_ms": 64.042,
+            "p99_ms": 232.729,
+            "bucket_upper_ms": 250
+          },
+          "mall_order_send_to_consumer": {
+            "count": 403,
+            "mean_ms": 58.283,
+            "p99_ms": 227.611,
+            "bucket_upper_ms": 250
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 403,
+            "mean_ms": 5.743,
+            "p99_ms": 23.835,
+            "bucket_upper_ms": 25
+          }
+        },
+        "consumer_counters": {
+          "mall_order_consumer_to_commit_seconds_sum": 2.3145819999999997,
+          "kafka_consumer_commit_sync_time_ns_total": 1950944800,
+          "kafka_consumer_coordinator_commit_total": 272,
+          "hikaricp_connections_acquire_seconds_count": 1073,
+          "hikaricp_connections_acquire_seconds_sum": 0.0088519,
+          "kafka_consumer_fetch_manager_records_consumed_total": 403,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 0,
+          "order_primary_key_lookups": 499
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 14601,
+          "innodb_row_lock_waits": 520,
+          "inventory_for_update_count": 0,
+          "inventory_for_update_microseconds": 0,
+          "inventory_decrement_count": 404,
+          "inventory_decrement_microseconds": 11322037
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-10": 59,
+          "consumer-order-admission-v2-group-9": 45,
+          "consumer-order-admission-v2-group-11": 58,
+          "consumer-order-admission-v2-group-14": 58,
+          "consumer-order-admission-v2-group-15": 46,
+          "consumer-order-admission-v2-group-12": 39,
+          "consumer-order-admission-v2-group-13": 50,
+          "consumer-order-admission-v2-group-16": 48
+        },
+        "admission_path": {
+          "transaction_begin": {
+            "count": 404,
+            "mean_ms": 2.184,
+            "p99_ms": 24.95,
+            "bucket_upper_ms": 25
+          },
+          "inventory_lock": {
+            "count": 404,
+            "mean_ms": 29.761,
+            "p99_ms": 228.357,
+            "bucket_upper_ms": 250
+          },
+          "purchase_context": {
+            "count": 404,
+            "mean_ms": 2.049,
+            "p99_ms": 12.88,
+            "bucket_upper_ms": 25
+          },
+          "sql_writes": {
+            "count": 404,
+            "mean_ms": 2.907,
+            "p99_ms": 21.6,
+            "bucket_upper_ms": 25
+          },
+          "redis_projection": {
+            "count": 404,
+            "mean_ms": 1.893,
+            "p99_ms": 8.987,
+            "bucket_upper_ms": 10
+          },
+          "transaction_end": {
+            "count": 404,
+            "mean_ms": 2.627,
+            "p99_ms": 18.94,
+            "bucket_upper_ms": 25
+          },
+          "inventory_hold_proxy": {
+            "count": 404,
+            "mean_ms": 9.604,
+            "p99_ms": 39.9,
+            "bucket_upper_ms": 50
+          }
+        },
+        "activity_admission": {
+          "enabled": 0,
+          "rejected": {
+            "full": 0,
+            "timeout": 0,
+            "interrupted": 0
+          },
+          "wait": {
+            "count": 0,
+            "mean_ms": null,
+            "p99_ms": null,
+            "bucket_upper_ms": null
+          }
+        },
+        "receipt_backlog_rejections": 0,
+        "gateway_rejections": {
+          "concurrency": 0,
+          "backlog": 0
+        },
+        "seckill_connection_pool": {
+          "HikariPool-1": {
+            "acquire": {
+              "count": 1101,
+              "mean_ms": 1.024,
+              "p99_ms": null,
+              "bucket_upper_ms": null
+            },
+            "gauge_samples": 4,
+            "pending_peak": {
+              "t_s": 2.325,
+              "pending": 1,
+              "active": 12,
+              "max": 20
+            },
+            "active_peak": {
+              "t_s": 2.325,
+              "pending": 1,
+              "active": 12,
+              "max": 20
+            },
+            "max_peak": {
+              "t_s": 0.015,
+              "pending": 0,
+              "active": 0,
+              "max": 20
+            }
+          }
+        },
+        "max_lag": 9,
+        "failure": "reconcile_and_observe: Host RAM reserve reached",
+        "client_receipts_on_error": {
+          "first_user_id": 89000001,
+          "request_id_prefix": "cap-2127403793380417536-",
+          "confirmed": [
+            [
+              0,
+              "2127403794806480896"
+            ],
+            [
+              1,
+              "2127403794873589760"
+            ],
+            [
+              2,
+              "2127403794881978368"
+            ],
+            [
+              3,
+              "2127403794919727104"
+            ],
+            [
+              4,
+              "2127403794995224576"
+            ],
+            [
+              5,
+              "2127403795003613184"
+            ],
+            [
+              6,
+              "2127403795016196096"
+            ],
+            [
+              7,
+              "2127403795083304960"
+            ],
+            [
+              8,
+              "2127403795104276480"
+            ],
+            [
+              9,
+              "2127403795158802432"
+            ],
+            [
+              10,
+              "2127403795183968256"
+            ],
+            [
+              11,
+              "2127403795246882816"
+            ],
+            [
+              12,
+              "2127403795301408768"
+            ],
+            [
+              13,
+              "2127403795313991680"
+            ],
+            [
+              14,
+              "2127403795364323328"
+            ],
+            [
+              15,
+              "2127403795423043584"
+            ],
+            [
+              16,
+              "2127403795431432192"
+            ],
+            [
+              17,
+              "2127403795485958144"
+            ],
+            [
+              18,
+              "2127403795532095488"
+            ],
+            [
+              19,
+              "2127403795561455616"
+            ],
+            [
+              20,
+              "2127403795611787264"
+            ],
+            [
+              21,
+              "2127403795624370176"
+            ],
+            [
+              22,
+              "2127403795683090432"
+            ],
+            [
+              23,
+              "2127403795758587904"
+            ],
+            [
+              24,
+              "2127403795817308160"
+            ],
+            [
+              25,
+              "2127403795829891072"
+            ],
+            [
+              26,
+              "2127403795855056896"
+            ],
+            [
+              27,
+              "2127403795905388544"
+            ],
+            [
+              28,
+              "2127403795951525888"
+            ],
+            [
+              29,
+              "2127403796043800576"
+            ],
+            [
+              30,
+              "2127403796047994880"
+            ],
+            [
+              31,
+              "2127403796073160704"
+            ],
+            [
+              32,
+              "2127403796140269568"
+            ],
+            [
+              33,
+              "2127403796169629696"
+            ],
+            [
+              34,
+              "2127403796178018304"
+            ],
+            [
+              35,
+              "2127403796236738560"
+            ],
+            [
+              36,
+              "2127403796278681600"
+            ],
+            [
+              37,
+              "2127403796362567680"
+            ],
+            [
+              38,
+              "2127403796366761984"
+            ],
+            [
+              39,
+              "2127403796391927808"
+            ],
+            [
+              40,
+              "2127403796442259456"
+            ],
+            [
+              41,
+              "2127403796480008192"
+            ],
+            [
+              42,
+              "2127403796534534144"
+            ],
+            [
+              43,
+              "2127403796597448704"
+            ],
+            [
+              44,
+              "2127403796618420224"
+            ],
+            [
+              45,
+              "2127403796706500608"
+            ],
+            [
+              46,
+              "2127403796714889216"
+            ],
+            [
+              47,
+              "2127403796731666432"
+            ],
+            [
+              48,
+              "2127403796781998080"
+            ],
+            [
+              49,
+              "2127403796807163904"
+            ],
+            [
+              50,
+              "2127403796874272768"
+            ],
+            [
+              51,
+              "2127403796899438592"
+            ],
+            [
+              52,
+              "2127403796966547456"
+            ],
+            [
+              53,
+              "2127403796995907584"
+            ],
+            [
+              54,
+              "2127403797046239232"
+            ],
+            [
+              55,
+              "2127403797058822144"
+            ],
+            [
+              56,
+              "2127403797146902528"
+            ],
+            [
+              57,
+              "2127403797193039872"
+            ],
+            [
+              58,
+              "2127403797230788608"
+            ],
+            [
+              59,
+              "2127403797239177216"
+            ],
+            [
+              60,
+              "2127403797297897472"
+            ],
+            [
+              61,
+              "2127403797335646208"
+            ],
+            [
+              62,
+              "2127403797369200640"
+            ],
+            [
+              63,
+              "2127403797432115200"
+            ],
+            [
+              64,
+              "2127403797461475328"
+            ],
+            [
+              65,
+              "2127403797495029760"
+            ],
+            [
+              66,
+              "2127403797549555712"
+            ],
+            [
+              67,
+              "2127403797583110144"
+            ],
+            [
+              68,
+              "2127403797608275968"
+            ],
+            [
+              69,
+              "2127403797666996224"
+            ],
+            [
+              70,
+              "2127403797683773440"
+            ],
+            [
+              71,
+              "2127403797750882304"
+            ],
+            [
+              72,
+              "2127403797784436736"
+            ],
+            [
+              73,
+              "2127403797830574080"
+            ],
+            [
+              74,
+              "2127403797864128512"
+            ],
+            [
+              75,
+              "2127403797939625984"
+            ],
+            [
+              76,
+              "2127403797981569024"
+            ],
+            [
+              77,
+              "2127403798015123456"
+            ],
+            [
+              78,
+              "2127403798103203841"
+            ],
+            [
+              79,
+              "2127403798103203840"
+            ],
+            [
+              80,
+              "2127403798149341184"
+            ],
+            [
+              81,
+              "2127403798182895616"
+            ],
+            [
+              82,
+              "2127403798220644352"
+            ],
+            [
+              83,
+              "2127403798623297536"
+            ],
+            [
+              84,
+              "2127403798321307648"
+            ],
+            [
+              85,
+              "2127403798338084864"
+            ],
+            [
+              86,
+              "2127403798405193728"
+            ],
+            [
+              87,
+              "2127403798442942464"
+            ],
+            [
+              88,
+              "2127403798476496896"
+            ],
+            [
+              89,
+              "2127403798531022848"
+            ],
+            [
+              90,
+              "2127403798577160192"
+            ],
+            [
+              91,
+              "2127403798619103232"
+            ],
+            [
+              92,
+              "2127403798648463360"
+            ],
+            [
+              93,
+              "2127403798669434880"
+            ],
+            [
+              94,
+              "2127403798740738048"
+            ],
+            [
+              95,
+              "2127403798765903872"
+            ],
+            [
+              96,
+              "2127403798791069696"
+            ],
+            [
+              97,
+              "2127403798824624128"
+            ],
+            [
+              98,
+              "2127403798874955776"
+            ],
+            [
+              99,
+              "2127403798912704512"
+            ],
+            [
+              100,
+              "2127403798979813376"
+            ],
+            [
+              101,
+              "2127403799009173504"
+            ],
+            [
+              102,
+              "2127403799051116544"
+            ],
+            [
+              103,
+              "2127403799088865280"
+            ],
+            [
+              104,
+              "2127403799135002624"
+            ],
+            [
+              105,
+              "2127403799164362752"
+            ],
+            [
+              106,
+              "2127403799231471616"
+            ],
+            [
+              107,
+              "2127403799260831744"
+            ],
+            [
+              108,
+              "2127403799298580480"
+            ],
+            [
+              109,
+              "2127403799348912128"
+            ],
+            [
+              110,
+              "2127403799369883648"
+            ],
+            [
+              111,
+              "2127403799432798208"
+            ],
+            [
+              112,
+              "2127403799499907072"
+            ],
+            [
+              113,
+              "2127403799546044416"
+            ],
+            [
+              114,
+              "2127403799558627328"
+            ],
+            [
+              115,
+              "2127403799617347584"
+            ],
+            [
+              116,
+              "2127403799638319104"
+            ],
+            [
+              117,
+              "2127403799692845056"
+            ],
+            [
+              118,
+              "2127403799751565312"
+            ],
+            [
+              119,
+              "2127403799751565313"
+            ],
+            [
+              120,
+              "2127403799822868480"
+            ],
+            [
+              121,
+              "2127403799864811520"
+            ],
+            [
+              122,
+              "2127403799894171648"
+            ],
+            [
+              123,
+              "2127403799931920384"
+            ],
+            [
+              124,
+              "2127403799990640640"
+            ],
+            [
+              125,
+              "2127403800020000768"
+            ],
+            [
+              126,
+              "2127403800066138112"
+            ],
+            [
+              127,
+              "2127403800091303936"
+            ],
+            [
+              128,
+              "2127403800150024192"
+            ],
+            [
+              129,
+              "2127403800191967232"
+            ],
+            [
+              130,
+              "2127403800217133056"
+            ],
+            [
+              131,
+              "2127403800292630528"
+            ],
+            [
+              132,
+              "2127403800309407744"
+            ],
+            [
+              133,
+              "2127403800342962176"
+            ],
+            [
+              134,
+              "2127403800405876736"
+            ],
+            [
+              135,
+              "2127403800460402689"
+            ],
+            [
+              136,
+              "2127403800460402688"
+            ],
+            [
+              137,
+              "2127403800531705856"
+            ],
+            [
+              138,
+              "2127403800582037504"
+            ],
+            [
+              139,
+              "2127403800644952064"
+            ],
+            [
+              140,
+              "2127403800665923584"
+            ],
+            [
+              141,
+              "2127403800728838144"
+            ],
+            [
+              142,
+              "2127403800737226752"
+            ],
+            [
+              143,
+              "2127403800816918528"
+            ],
+            [
+              144,
+              "2127403800842084352"
+            ],
+            [
+              145,
+              "2127403800854667264"
+            ],
+            [
+              146,
+              "2127403800921776128"
+            ],
+            [
+              147,
+              "2127403800938553344"
+            ],
+            [
+              148,
+              "2127403800976302080"
+            ],
+            [
+              149,
+              "2127403801039216640"
+            ],
+            [
+              150,
+              "2127403801055993856"
+            ],
+            [
+              151,
+              "2127403801110519808"
+            ],
+            [
+              152,
+              "2127403801177628672"
+            ],
+            [
+              153,
+              "2127403801211183104"
+            ],
+            [
+              154,
+              "2127403801248931840"
+            ],
+            [
+              155,
+              "2127403801307652096"
+            ],
+            [
+              156,
+              "2127403801324429312"
+            ],
+            [
+              157,
+              "2127403801370566656"
+            ],
+            [
+              158,
+              "2127403801395732480"
+            ],
+            [
+              159,
+              "2127403801437675520"
+            ],
+            [
+              160,
+              "2127403801458647040"
+            ],
+            [
+              161,
+              "2127403801513172992"
+            ],
+            [
+              162,
+              "2127403801555116032"
+            ],
+            [
+              163,
+              "2127403801584476160"
+            ],
+            [
+              164,
+              "2127403801685139457"
+            ],
+            [
+              165,
+              "2127403801685139456"
+            ],
+            [
+              166,
+              "2127403801756442624"
+            ],
+            [
+              167,
+              "2127403801785802752"
+            ],
+            [
+              168,
+              "2127403801815162880"
+            ],
+            [
+              169,
+              "2127403801865494528"
+            ],
+            [
+              170,
+              "2127403801890660352"
+            ],
+            [
+              171,
+              "2127403801961963520"
+            ],
+            [
+              172,
+              "2127403801999712256"
+            ],
+            [
+              173,
+              "2127403802033266688"
+            ],
+            [
+              174,
+              "2127403802054238208"
+            ],
+            [
+              175,
+              "2127403802083598336"
+            ],
+            [
+              176,
+              "2127403802159095808"
+            ],
+            [
+              177,
+              "2127403802184261632"
+            ],
+            [
+              178,
+              "2127403802217816064"
+            ],
+            [
+              179,
+              "2127403802255564800"
+            ],
+            [
+              180,
+              "2127403802293313536"
+            ],
+            [
+              181,
+              "2127403802377199616"
+            ],
+            [
+              182,
+              "2127403802423336960"
+            ],
+            [
+              183,
+              "2127403802444308480"
+            ],
+            [
+              184,
+              "2127403802473668608"
+            ],
+            [
+              185,
+              "2127403802528194560"
+            ],
+            [
+              186,
+              "2127403802570137600"
+            ],
+            [
+              187,
+              "2127403802603692032"
+            ],
+            [
+              188,
+              "2127403802654023680"
+            ],
+            [
+              189,
+              "2127403802729521152"
+            ],
+            [
+              190,
+              "2127403802737909760"
+            ],
+            [
+              191,
+              "2127403802813407232"
+            ],
+            [
+              192,
+              "2127403802838573056"
+            ],
+            [
+              193,
+              "2127403802859544576"
+            ],
+            [
+              194,
+              "2127403802918264832"
+            ],
+            [
+              195,
+              "2127403802935042048"
+            ],
+            [
+              196,
+              "2127403802972790784"
+            ],
+            [
+              197,
+              "2127403803035705344"
+            ],
+            [
+              198,
+              "2127403803052482560"
+            ],
+            [
+              199,
+              "2127403803136368640"
+            ],
+            [
+              200,
+              "2127403803153145856"
+            ],
+            [
+              201,
+              "2127403803178311680"
+            ],
+            [
+              202,
+              "2127403803237031936"
+            ],
+            [
+              203,
+              "2127403803283169280"
+            ],
+            [
+              204,
+              "2127403803320918016"
+            ],
+            [
+              205,
+              "2127403803358666752"
+            ],
+            [
+              206,
+              "2127403803413192704"
+            ],
+            [
+              207,
+              "2127403803429969920"
+            ],
+            [
+              208,
+              "2127403803509661696"
+            ],
+            [
+              209,
+              "2127403803526438912"
+            ],
+            [
+              210,
+              "2127403803593547776"
+            ],
+            [
+              211,
+              "2127403803652268032"
+            ],
+            [
+              212,
+              "2127403803681628160"
+            ],
+            [
+              213,
+              "2127403803727765504"
+            ],
+            [
+              214,
+              "2127403803790680064"
+            ],
+            [
+              215,
+              "2127403803815845888"
+            ],
+            [
+              216,
+              "2127403803853594624"
+            ],
+            [
+              217,
+              "2127403803941675008"
+            ],
+            [
+              218,
+              "2127403803983618048"
+            ],
+            [
+              219,
+              "2127403804008783872"
+            ],
+            [
+              220,
+              "2127403804042338304"
+            ],
+            [
+              221,
+              "2127403804109447168"
+            ],
+            [
+              222,
+              "2127403804197527552"
+            ],
+            [
+              223,
+              "2127403804256247808"
+            ],
+            [
+              224,
+              "2127403804281413632"
+            ],
+            [
+              225,
+              "2127403804340133888"
+            ],
+            [
+              226,
+              "2127403804310773760"
+            ],
+            [
+              227,
+              "2127403804348522496"
+            ],
+            [
+              228,
+              "2127403804499517440"
+            ],
+            [
+              229,
+              "2127403804491128832"
+            ],
+            [
+              230,
+              "2127403804533071872"
+            ],
+            [
+              231,
+              "2127403804700844032"
+            ],
+            [
+              232,
+              "2127403804528877568"
+            ],
+            [
+              233,
+              "2127403804730204160"
+            ],
+            [
+              234,
+              "2127403804696649728"
+            ],
+            [
+              235,
+              "2127403804788924416"
+            ],
+            [
+              236,
+              "2127403804797313024"
+            ],
+            [
+              237,
+              "2127403805040582657"
+            ],
+            [
+              238,
+              "2127403804872810496"
+            ],
+            [
+              239,
+              "2127403805040582656"
+            ],
+            [
+              240,
+              "2127403805074137089"
+            ],
+            [
+              241,
+              "2127403805074137088"
+            ],
+            [
+              242,
+              "2127403805078331392"
+            ],
+            [
+              243,
+              "2127403805095108608"
+            ],
+            [
+              244,
+              "2127403805095108609"
+            ],
+            [
+              245,
+              "2127403805153828864"
+            ],
+            [
+              246,
+              "2127403805170606080"
+            ],
+            [
+              247,
+              "2127403805241909248"
+            ],
+            [
+              248,
+              "2127403805300629504"
+            ],
+            [
+              249,
+              "2127403805309018112"
+            ],
+            [
+              250,
+              "2127403805317406720"
+            ],
+            [
+              251,
+              "2127403805380321280"
+            ],
+            [
+              252,
+              "2127403805384515584"
+            ],
+            [
+              253,
+              "2127403805405487104"
+            ],
+            [
+              254,
+              "2127403805422264320"
+            ],
+            [
+              255,
+              "2127403805468401664"
+            ],
+            [
+              256,
+              "2127403805493567488"
+            ],
+            [
+              257,
+              "2127403805539704832"
+            ],
+            [
+              258,
+              "2127403805585842176"
+            ],
+            [
+              259,
+              "2127403805615202304"
+            ],
+            [
+              260,
+              "2127403805665533952"
+            ],
+            [
+              261,
+              "2127403805715865600"
+            ],
+            [
+              262,
+              "2127403805749420032"
+            ],
+            [
+              263,
+              "2127403805791363072"
+            ],
+            [
+              264,
+              "2127403805816528896"
+            ],
+            [
+              265,
+              "2127403805875249152"
+            ],
+            [
+              266,
+              "2127403805921386496"
+            ],
+            [
+              267,
+              "2127403805946552320"
+            ],
+            [
+              268,
+              "2127403806030438400"
+            ],
+            [
+              269,
+              "2127403806068187136"
+            ],
+            [
+              270,
+              "2127403806105935872"
+            ],
+            [
+              271,
+              "2127403806139490304"
+            ],
+            [
+              272,
+              "2127403806219182080"
+            ],
+            [
+              273,
+              "2127403806223376384"
+            ],
+            [
+              274,
+              "2127403806277902336"
+            ],
+            [
+              275,
+              "2127403806303068160"
+            ],
+            [
+              276,
+              "2127403806349205504"
+            ],
+            [
+              277,
+              "2127403806382759936"
+            ],
+            [
+              278,
+              "2127403806420508672"
+            ],
+            [
+              279,
+              "2127403806487617536"
+            ],
+            [
+              280,
+              "2127403806542143488"
+            ],
+            [
+              281,
+              "2127403806571503616"
+            ],
+            [
+              282,
+              "2127403806609252352"
+            ],
+            [
+              283,
+              "2127403806642806784"
+            ],
+            [
+              284,
+              "2127403806684749824"
+            ],
+            [
+              285,
+              "2127403806739275776"
+            ],
+            [
+              286,
+              "2127403806777024512"
+            ],
+            [
+              287,
+              "2127403806797996032"
+            ],
+            [
+              288,
+              "2127403806848327680"
+            ],
+            [
+              289,
+              "2127403806877687808"
+            ],
+            [
+              290,
+              "2127403806944796672"
+            ],
+            [
+              291,
+              "2127403806990934016"
+            ],
+            [
+              292,
+              "2127403807041265664"
+            ],
+            [
+              293,
+              "2127403807058042880"
+            ],
+            [
+              294,
+              "2127403807112568832"
+            ],
+            [
+              295,
+              "2127403807137734656"
+            ],
+            [
+              296,
+              "2127403807154511872"
+            ],
+            [
+              297,
+              "2127403807234203648"
+            ],
+            [
+              298,
+              "2127403807284535296"
+            ],
+            [
+              299,
+              "2127403807297118208"
+            ],
+            [
+              300,
+              "2127403807376809985"
+            ],
+            [
+              301,
+              "2127403807376809984"
+            ],
+            [
+              302,
+              "2127403807427141632"
+            ],
+            [
+              303,
+              "2127403807469084672"
+            ],
+            [
+              304,
+              "2127403807548776448"
+            ],
+            [
+              305,
+              "2127403807565553664"
+            ],
+            [
+              306,
+              "2127403807615885312"
+            ],
+            [
+              307,
+              "2127403807645245440"
+            ],
+            [
+              308,
+              "2127403807708160000"
+            ],
+            [
+              309,
+              "2127403807741714432"
+            ],
+            [
+              310,
+              "2127403807766880256"
+            ],
+            [
+              311,
+              "2127403807817211904"
+            ],
+            [
+              312,
+              "2127403807846572032"
+            ],
+            [
+              313,
+              "2127403807892709376"
+            ],
+            [
+              314,
+              "2127403807913680896"
+            ],
+            [
+              315,
+              "2127403807972401152"
+            ],
+            [
+              316,
+              "2127403808031121408"
+            ],
+            [
+              317,
+              "2127403808052092928"
+            ],
+            [
+              318,
+              "2127403808131784704"
+            ],
+            [
+              319,
+              "2127403808161144832"
+            ],
+            [
+              320,
+              "2127403808177922048"
+            ],
+            [
+              321,
+              "2127403808253419520"
+            ],
+            [
+              322,
+              "2127403808278585344"
+            ],
+            [
+              323,
+              "2127403808324722688"
+            ],
+            [
+              324,
+              "2127403808362471424"
+            ],
+            [
+              325,
+              "2127403808446357504"
+            ],
+            [
+              326,
+              "2127403808471523328"
+            ],
+            [
+              327,
+              "2127403808488300544"
+            ],
+            [
+              328,
+              "2127403808534437888"
+            ],
+            [
+              329,
+              "2127403808609935360"
+            ],
+            [
+              330,
+              "2127403808614129664"
+            ],
+            [
+              331,
+              "2127403808639295488"
+            ],
+            [
+              332,
+              "2127403808677044224"
+            ],
+            [
+              333,
+              "2127403808735764480"
+            ],
+            [
+              334,
+              "2127403808765124608"
+            ],
+            [
+              335,
+              "2127403808836427776"
+            ],
+            [
+              336,
+              "2127403808890953728"
+            ],
+            [
+              337,
+              "2127403808962256897"
+            ],
+            [
+              338,
+              "2127403808962256896"
+            ],
+            [
+              339,
+              "2127403809008394240"
+            ],
+            [
+              340,
+              "2127403809020977152"
+            ],
+            [
+              341,
+              "2127403809088086016"
+            ],
+            [
+              342,
+              "2127403809130029056"
+            ],
+            [
+              343,
+              "2127403809171972096"
+            ],
+            [
+              344,
+              "2127403809213915136"
+            ],
+            [
+              345,
+              "2127403809226498048"
+            ],
+            [
+              346,
+              "2127403809335549952"
+            ],
+            [
+              347,
+              "2127403809356521472"
+            ],
+            [
+              348,
+              "2127403809369104384"
+            ],
+            [
+              349,
+              "2127403809432018944"
+            ],
+            [
+              350,
+              "2127403809461379072"
+            ],
+            [
+              351,
+              "2127403809482350592"
+            ],
+            [
+              352,
+              "2127403809549459456"
+            ],
+            [
+              353,
+              "2127403809574625280"
+            ],
+            [
+              354,
+              "2127403809650122752"
+            ],
+            [
+              355,
+              "2127403809700454400"
+            ],
+            [
+              356,
+              "2127403809713037312"
+            ],
+            [
+              357,
+              "2127403809734008832"
+            ],
+            [
+              358,
+              "2127403809792729088"
+            ],
+            [
+              359,
+              "2127403809830477824"
+            ],
+            [
+              360,
+              "2127403809859837952"
+            ],
+            [
+              361,
+              "2127403809943724032"
+            ],
+            [
+              362,
+              "2127403809973084160"
+            ],
+            [
+              363,
+              "2127403809985667072"
+            ],
+            [
+              364,
+              "2127403810023415808"
+            ],
+            [
+              365,
+              "2127403810065358848"
+            ],
+            [
+              366,
+              "2127403810124079104"
+            ],
+            [
+              367,
+              "2127403810149244928"
+            ],
+            [
+              368,
+              "2127403810249908224"
+            ],
+            [
+              369,
+              "2127403810283462656"
+            ],
+            [
+              370,
+              "2127403810291851264"
+            ],
+            [
+              371,
+              "2127403810358960128"
+            ],
+            [
+              372,
+              "2127403810371543040"
+            ],
+            [
+              373,
+              "2127403810430263296"
+            ],
+            [
+              374,
+              "2127403810459623424"
+            ],
+            [
+              375,
+              "2127403810472206336"
+            ],
+            [
+              376,
+              "2127403810514149376"
+            ],
+            [
+              377,
+              "2127403810572869632"
+            ],
+            [
+              378,
+              "2127403810598035456"
+            ],
+            [
+              379,
+              "2127403810656755712"
+            ],
+            [
+              380,
+              "2127403810673532928"
+            ],
+            [
+              381,
+              "2127403810732253184"
+            ],
+            [
+              382,
+              "2127403810799362048"
+            ],
+            [
+              383,
+              "2127403810879053825"
+            ],
+            [
+              384,
+              "2127403810879053824"
+            ],
+            [
+              385,
+              "2127403810958745600"
+            ],
+            [
+              386,
+              "2127403810954551296"
+            ],
+            [
+              387,
+              "2127403810971328512"
+            ],
+            [
+              388,
+              "2127403811013271552"
+            ],
+            [
+              389,
+              "2127403811055214592"
+            ],
+            [
+              390,
+              "2127403811126517760"
+            ],
+            [
+              391,
+              "2127403811193626624"
+            ],
+            [
+              392,
+              "2127403811193626625"
+            ],
+            [
+              393,
+              "2127403811256541184"
+            ],
+            [
+              394,
+              "2127403811315261441"
+            ],
+            [
+              395,
+              "2127403811315261440"
+            ],
+            [
+              396,
+              "2127403811382370304"
+            ],
+            [
+              397,
+              "2127403811403341824"
+            ],
+            [
+              398,
+              "2127403811457867776"
+            ],
+            [
+              399,
+              "2127403811487227904"
+            ],
+            [
+              400,
+              "2127403811524976640"
+            ],
+            [
+              401,
+              "2127403811575308288"
+            ],
+            [
+              402,
+              "2127403811625639936"
+            ],
+            [
+              403,
+              "2127403811659194368"
+            ]
+          ],
+          "unknown_indices": [],
+          "client_skipped_indices": [],
+          "indices_by_client_outcome": {}
+        }
+      }
+    }
+  ],
+  "status": "interrupted",
+  "cleanup": true,
+  "smoke": {
+    "phase": "smoke",
+    "rate": 10,
+    "planned": 30,
+    "requested_duration_s": 3,
+    "step": "complete",
+    "scheduled": 30,
+    "outcomes": {
+      "accepted": 30
+    },
+    "measurement_errors": {},
+    "measurement_complete": true,
+    "accounting_passed": true,
+    "passes": false,
+    "activity_id": "2127403770320134144",
+    "buy_response_classes": {
+      "accepted": 30
+    },
+    "buy_response_examples": {},
+    "buy_socket_evidence": {
+      "response_new_socket": 1,
+      "response_reused_socket": 29,
+      "failure_phases": {},
+      "failure_sockets": {}
+    },
+    "timeline": [
+      {
+        "t_s": 0.851,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "mall_order_consumer_to_commit_seconds_count": 0,
+          "mall_order_consumer_to_commit_seconds_sum": 0,
+          "jvm_gc_pause_seconds_count": 14,
+          "jvm_gc_pause_seconds_sum": 0.067,
+          "kafka_consumer_commit_sync_time_ns_total": 0,
+          "kafka_consumer_coordinator_commit_total": 0,
+          "system_cpu_usage": 1,
+          "process_cpu_usage": 0.14268246690451644,
+          "hikaricp_connections_acquire_seconds_count": 283,
+          "hikaricp_connections_acquire_seconds_sum": 0.0164241,
+          "kafka_consumer_coordinator_rebalance_total": 9
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 0,
+        "users": 0,
+        "ids": 0,
+        "sold": 0,
+        "receipts": 0,
+        "unsettled_receipts": 0,
+        "remaining": 330,
+        "frozen": 0,
+        "sql": {},
+        "seckill_pool_t_s": 0.016,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "inventory_hold_proxy": {
+            "count": 0,
+            "sum": 0
+          },
+          "transaction_begin": {
+            "count": 0,
+            "sum": 0
+          },
+          "redis_projection": {
+            "count": 0,
+            "sum": 0
+          },
+          "transaction_end": {
+            "count": 0,
+            "sum": 0
+          },
+          "inventory_lock": {
+            "count": 0,
+            "sum": 0
+          },
+          "sql_writes": {
+            "count": 0,
+            "sum": 0
+          },
+          "purchase_context": {
+            "count": 0,
+            "sum": 0
+          }
+        },
+        "scheduled": 8,
+        "accepted": 8
+      },
+      {
+        "t_s": 1.973,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "mall_order_consumer_to_commit_seconds_count": 17,
+          "mall_order_consumer_to_commit_seconds_sum": 0.1355758,
+          "jvm_gc_pause_seconds_count": 16,
+          "jvm_gc_pause_seconds_sum": 0.076,
+          "kafka_consumer_commit_sync_time_ns_total": 123253000,
+          "kafka_consumer_coordinator_commit_total": 17,
+          "system_cpu_usage": 0.633586205504155,
+          "process_cpu_usage": 0.07171434343906054,
+          "hikaricp_connections_acquire_seconds_count": 384,
+          "hikaricp_connections_acquire_seconds_sum": 0.0175985,
+          "kafka_consumer_coordinator_rebalance_total": 9
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 18,
+        "users": 18,
+        "ids": 18,
+        "sold": 17,
+        "receipts": 19,
+        "unsettled_receipts": 2,
+        "remaining": 311,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 55,
+            "seconds": 0.017590933
+          },
+          "insert": {
+            "count": 18,
+            "seconds": 0.008099098
+          }
+        },
+        "seckill_pool_t_s": 1.867,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "inventory_hold_proxy": {
+            "count": 18,
+            "sum": 0.1367301
+          },
+          "transaction_begin": {
+            "count": 18,
+            "sum": 0.0123173
+          },
+          "redis_projection": {
+            "count": 18,
+            "sum": 0.0362862
+          },
+          "transaction_end": {
+            "count": 18,
+            "sum": 0.0286379
+          },
+          "inventory_lock": {
+            "count": 18,
+            "sum": 0.0316156
+          },
+          "sql_writes": {
+            "count": 18,
+            "sum": 0.0330738
+          },
+          "purchase_context": {
+            "count": 18,
+            "sum": 0.0334864
+          }
+        },
+        "scheduled": 19,
+        "accepted": 19
+      },
+      {
+        "t_s": 3.096,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "mall_order_consumer_to_commit_seconds_count": 28,
+          "mall_order_consumer_to_commit_seconds_sum": 0.1758081,
+          "jvm_gc_pause_seconds_count": 17,
+          "jvm_gc_pause_seconds_sum": 0.08,
+          "kafka_consumer_commit_sync_time_ns_total": 149608300,
+          "kafka_consumer_coordinator_commit_total": 28,
+          "system_cpu_usage": 0.6206744886680992,
+          "process_cpu_usage": 0.06186737893991488,
+          "hikaricp_connections_acquire_seconds_count": 485,
+          "hikaricp_connections_acquire_seconds_sum": 0.0188031,
+          "kafka_consumer_coordinator_rebalance_total": 9
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 29,
+        "users": 29,
+        "ids": 29,
+        "sold": 28,
+        "receipts": 30,
+        "unsettled_receipts": 2,
+        "remaining": 300,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 90,
+            "seconds": 0.027673235
+          },
+          "insert": {
+            "count": 29,
+            "seconds": 0.012483687
+          }
+        },
+        "seckill_pool_t_s": 2.991,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "inventory_hold_proxy": {
+            "count": 29,
+            "sum": 0.2092778
+          },
+          "transaction_begin": {
+            "count": 29,
+            "sum": 0.018428
+          },
+          "redis_projection": {
+            "count": 29,
+            "sum": 0.054926
+          },
+          "transaction_end": {
+            "count": 29,
+            "sum": 0.0438232
+          },
+          "inventory_lock": {
+            "count": 29,
+            "sum": 0.0488545
+          },
+          "sql_writes": {
+            "count": 29,
+            "sum": 0.0519756
+          },
+          "purchase_context": {
+            "count": 29,
+            "sum": 0.051079
+          }
+        },
+        "scheduled": 30,
+        "accepted": 30
+      }
+    ],
+    "dispatch_started_utc": "2026-11-30T14:05:59.216Z",
+    "buyer_deadline_ms": 3000,
+    "last_buyer_finished_utc": "2026-11-30T14:06:02.253Z",
+    "initial_stock": 330,
+    "memory_stopped": false,
+    "launched": 30,
+    "accepted": 30,
+    "minimum_free_gib": 6.34,
+    "max_client_inflight": 1,
+    "client_metrics": {
+      "window_s": 5,
+      "event_loop_delay_resolution_ms": 20,
+      "launched": 30,
+      "process_cpu_pct": 4.12,
+      "event_loop_delay_samples": 107,
+      "event_loop_delay_p99_ms": 34.01,
+      "event_loop_delay_max_ms": 34.83,
+      "windows": [
+        {
+          "from_s": 0,
+          "to_s": 3.037,
+          "planned": 30,
+          "scheduled": 30,
+          "launched": 30,
+          "max_client_inflight": 1,
+          "process_cpu_pct": 4.12,
+          "event_loop_delay_samples": 107,
+          "event_loop_delay_p99_ms": 34.01,
+          "event_loop_delay_max_ms": 34.83
+        }
+      ]
+    },
+    "duration_s": 3.037,
+    "accepted_rps": 9.88,
+    "admission_p99_ms": 67.58,
+    "committed_window": {
+      "method": "activity_count_monotonic_v1",
+      "target_ms": 3000,
+      "sent_after_start_ms": 3011.0072,
+      "rows": 29,
+      "returned_after_start_ms": 3086.4625000000015,
+      "allowed_lateness_ms": 250,
+      "within_cutoff_tolerance": true,
+      "rate_lower_rps": 9.39,
+      "rate_upper_rps": 9.64
+    },
+    "kafka_at_cutoff": {
+      "lag": 0,
+      "admitting": 1,
+      "errors": {},
+      "sent_after_start_ms": 3016.7043000000012,
+      "returned_after_start_ms": 3020.271700000001
+    },
+    "committed_during_window": 29,
+    "committed_window_rps": 9.39,
+    "final_sampled_lag": 0,
+    "visible_p99_ms": 464.73,
+    "visible_sample": 30,
+    "visible_missing": 0,
+    "admission_by_send_window": [
+      {
+        "from_s": 0,
+        "accepted": 30,
+        "over_budget": 0,
+        "p99_ms": 67.58
+      }
+    ],
+    "visibility_by_send_window": [
+      {
+        "from_s": 0,
+        "probes": 30,
+        "missing": 0,
+        "over_2s": 0,
+        "p99_ms": 464.73
+      }
+    ],
+    "full_windows_within_budget": true,
+    "receipt_audit": {
+      "complete": true,
+      "pages_verified": 1,
+      "acknowledged": 30,
+      "matched": 30,
+      "missing": 0,
+      "committed_unknown": 0,
+      "persisted": 30,
+      "discrepancies": 0,
+      "discrepancy_reasons": {},
+      "committed_unknown_by_client_outcome": {},
+      "committed_unknown_examples": {},
+      "discrepancies_by_client_outcome": {},
+      "examples": [],
+      "passed": true
+    },
+    "stock_left": 300,
+    "settled": {
+      "rows": 30,
+      "users": 30,
+      "ids": 30,
+      "sold": 30,
+      "receipts": 30,
+      "unsettled_receipts": 0,
+      "remaining": 300,
+      "frozen": 0
+    },
+    "settlement": {
+      "settled": {
+        "rows": 30,
+        "users": 30,
+        "ids": 30,
+        "sold": 30,
+        "receipts": 30,
+        "unsettled_receipts": 0,
+        "remaining": 300,
+        "frozen": 0
+      },
+      "before_audit": {
+        "rows": 30,
+        "users": 30,
+        "ids": 30,
+        "sold": 30,
+        "receipts": 30,
+        "unsettled_receipts": 0,
+        "remaining": 300,
+        "frozen": 0
+      },
+      "quiet_ms_required": 1000,
+      "elapsed_ms": 1542,
+      "polls": 3,
+      "attempts": 1,
+      "quiet_before_audit": true,
+      "unchanged_across_audit": true,
+      "verified": true
+    },
+    "components": {
+      "mall_order_send_to_commit": {
+        "count": 30,
+        "mean_ms": 63.667,
+        "p99_ms": 425,
+        "bucket_upper_ms": 500
+      },
+      "mall_order_send_to_consumer": {
+        "count": 30,
+        "mean_ms": 57.733,
+        "p99_ms": 205,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_consumer_to_commit": {
+        "count": 30,
+        "mean_ms": 6.133,
+        "p99_ms": 46.25,
+        "bucket_upper_ms": 50
+      }
+    },
+    "consumer_counters": {
+      "mall_order_consumer_to_commit_seconds_sum": 0.1839916,
+      "kafka_consumer_commit_sync_time_ns_total": 154582700,
+      "kafka_consumer_coordinator_commit_total": 30,
+      "hikaricp_connections_acquire_seconds_count": 276,
+      "hikaricp_connections_acquire_seconds_sum": 0.005753099999999999,
+      "kafka_consumer_fetch_manager_records_consumed_total": 30,
+      "order_schema_explicit_commits": 0,
+      "order_schema_set_autocommit": 1,
+      "order_primary_key_lookups": 93
+    },
+    "mysql_lock_counters": {
+      "innodb_row_lock_time": 104,
+      "innodb_row_lock_waits": 12,
+      "inventory_for_update_count": 0,
+      "inventory_for_update_microseconds": 0,
+      "inventory_decrement_count": 30,
+      "inventory_decrement_microseconds": 8697
+    },
+    "fetched_by_client": {
+      "consumer-order-admission-v2-group-10": 5,
+      "consumer-order-admission-v2-group-9": 3,
+      "consumer-order-admission-v2-group-11": 5,
+      "consumer-order-admission-v2-group-14": 6,
+      "consumer-order-admission-v2-group-15": 2,
+      "consumer-order-admission-v2-group-12": 3,
+      "consumer-order-admission-v2-group-13": 2,
+      "consumer-order-admission-v2-group-16": 4
+    },
+    "admission_path": {
+      "transaction_begin": {
+        "count": 30,
+        "mean_ms": 0.643,
+        "p99_ms": 1.9,
+        "bucket_upper_ms": 2
+      },
+      "inventory_lock": {
+        "count": 30,
+        "mean_ms": 1.678,
+        "p99_ms": 4.775,
+        "bucket_upper_ms": 5
+      },
+      "purchase_context": {
+        "count": 30,
+        "mean_ms": 1.755,
+        "p99_ms": 4.887,
+        "bucket_upper_ms": 5
+      },
+      "sql_writes": {
+        "count": 30,
+        "mean_ms": 1.785,
+        "p99_ms": 4.887,
+        "bucket_upper_ms": 5
+      },
+      "redis_projection": {
+        "count": 30,
+        "mean_ms": 1.885,
+        "p99_ms": 4.887,
+        "bucket_upper_ms": 5
+      },
+      "transaction_end": {
+        "count": 30,
+        "mean_ms": 1.496,
+        "p99_ms": 8.5,
+        "bucket_upper_ms": 10
+      },
+      "inventory_hold_proxy": {
+        "count": 30,
+        "mean_ms": 7.178,
+        "p99_ms": 22.75,
+        "bucket_upper_ms": 25
+      }
+    },
+    "activity_admission": {
+      "enabled": 0,
+      "rejected": {
+        "full": 0,
+        "timeout": 0,
+        "interrupted": 0
+      },
+      "wait": {
+        "count": 0,
+        "mean_ms": null,
+        "p99_ms": null,
+        "bucket_upper_ms": null
+      }
+    },
+    "receipt_backlog_rejections": 0,
+    "gateway_rejections": {
+      "concurrency": 0,
+      "backlog": 0
+    },
+    "seckill_connection_pool": {
+      "HikariPool-1": {
+        "acquire": {
+          "count": 158,
+          "mean_ms": 0.034,
+          "p99_ms": null,
+          "bucket_upper_ms": null
+        },
+        "gauge_samples": 3,
+        "pending_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "active_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "max_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        }
+      }
+    },
+    "max_lag": 0
+  },
+  "failed_stage": {
+    "label": "warmup",
+    "exit_code": 1,
+    "diagnostics": [
+      "reconcile_and_observe: Host RAM reserve reached"
+    ]
+  },
+  "ladder_stop": "incomplete_stage",
+  "error": "Stage warmup interrupted",
+  "first_errors_order": [],
+  "diagnostics_order": [
+    "2026-11-30T22:06:07.926+08:00  WARN [traceId=782ddaa4154c4375948b7762824a1f9b] 34892 --- [mall-order-service] [.1-33183-exec-1] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403808177922048 code=3001 msg=����������",
+    "2026-11-30T22:06:07.926+08:00  WARN [traceId=1903e2dc138e4f87a23703d05828835a] 34892 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403808614129664 code=3001 msg=����������",
+    "2026-11-30T22:06:08.023+08:00  WARN [traceId=6990efd934124c6d8f3306273c718ef2] 34892 --- [mall-order-service] [.1-33183-exec-6] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403808614129664 code=3001 msg=����������",
+    "2026-11-30T22:06:08.068+08:00  WARN [traceId=b11da2f1840e41dfb7037f1985a1ded5] 34892 --- [mall-order-service] [.1-33183-exec-3] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403809020977152 code=3001 msg=����������",
+    "2026-11-30T22:06:08.166+08:00  WARN [traceId=ca95a062ed0a4471bb86e0ff63803b3e] 34892 --- [mall-order-service] [.1-33183-exec-7] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403809020977152 code=3001 msg=����������",
+    "2026-11-30T22:06:08.169+08:00  WARN [traceId=44bc77bb9c6b47ec8f28a2e60a55c6f8] 34892 --- [mall-order-service] [.1-33183-exec-4] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403809461379072 code=3001 msg=����������",
+    "2026-11-30T22:06:08.254+08:00  WARN [traceId=a819122f4ddf4cb9b887d4254ec69379] 34892 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403809859837952 code=3001 msg=����������",
+    "2026-11-30T22:06:08.331+08:00  WARN [traceId=8fb2fc728cfd426d9fb8fec0515b5357] 34892 --- [mall-order-service] [1-33183-exec-10] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403810291851264 code=3001 msg=����������",
+    "2026-11-30T22:06:08.392+08:00  WARN [traceId=6f05c25b7d6947faad86a6f37ab19b15] 34892 --- [mall-order-service] [.1-33183-exec-3] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403810673532928 code=3001 msg=����������",
+    "2026-11-30T22:06:08.485+08:00  WARN [traceId=7ac6a7a6294f4096a5edf5d580305a18] 34892 --- [mall-order-service] [.1-33183-exec-7] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403810673532928 code=3001 msg=����������",
+    "2026-11-30T22:06:08.501+08:00  WARN [traceId=a2908527502b48c9b8b6be8a5ab93710] 34892 --- [mall-order-service] [.1-33183-exec-4] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403811126517760 code=3001 msg=����������",
+    "2026-11-30T22:06:08.599+08:00  WARN [traceId=7150ad384e6e4ed1845505c6ee950917] 34892 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : ҵ���쳣 uri=/api/orders/2127403811524976640 code=3001 msg=����������"
+  ],
+  "first_errors_gateway": [],
+  "diagnostics_gateway": [],
+  "first_errors_seckill": [],
+  "diagnostics_seckill": [
+    "2026-11-30T22:05:51.606+08:00  INFO [traceId=] 82100 --- [mall-seckill-service] [ntainer#1-2-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-7, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-11-30T22:05:51.622+08:00  INFO [traceId=] 82100 --- [mall-seckill-service] [ntainer#1-3-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-8, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)"
+  ],
+  "finished_utc": "2026-11-30T14:06:14.1057700Z"
+}

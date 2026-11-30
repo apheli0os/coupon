@@ -17,7 +17,7 @@ function Invoke-Stage([int]$Requests,[int]$Duration,[string]$Label) {
   $classes=@{accepted=$Requests}
   $outcomes=@{accepted=$Requests}
   $launched=$Requests
-  if ($Requests -eq 500 -and $case -ne 'healthy') {
+  if ($Requests -eq 500 -and $case -notin 'healthy','activity_enabled','activity_rejection') {
     $classes.accepted=50
     $outcomes.accepted=50
     if ($case -eq 'inflight') { $outcomes.client_skipped=450; $launched=50 }
@@ -32,15 +32,17 @@ function Invoke-Stage([int]$Requests,[int]$Duration,[string]$Label) {
     receipt_audit=@{complete=$true;passed=$true;matched=$classes.accepted}
     buy_response_classes=[pscustomobject]$classes;outcomes=[pscustomobject]$outcomes
     gateway_rejections=@{backlog=0;concurrency=0};receipt_backlog_rejections=0
+    activity_admission=@{enabled=[int]($case -eq 'activity_enabled' -and $Requests -eq 500);
+      rejected=@{full=[int]($case -eq 'activity_rejection' -and $Requests -eq 500);timeout=0;interrupted=0}}
     committed_window=@{within_cutoff_tolerance=($Requests -ne 500 -or $case -ne 'window');rate_lower_rps=49.8;rate_upper_rps=50}
   }}
 }
 $results=@{}
-foreach ($case in 'healthy','inflight','client_unsent_port_exhausted','client_unsent_before_connect','client_unsent_future','accounting','window') {
+foreach ($case in 'healthy','inflight','client_unsent_port_exhausted','client_unsent_before_connect','client_unsent_future','accounting','window','activity_enabled','activity_rejection') {
   $report=@{stages=@();ladder_stop='configured_ceiling'}
   $plateau=0
   $previousWindow=$null
-  try { . $run } catch { if ($case -notin 'accounting','window') { throw } }
+  try { . $run } catch { if ($case -notin 'accounting','window','activity_enabled','activity_rejection') { throw } }
   $results[$case]=@{stop=$report.ladder_stop;classes=$report.client_unsent_classes;stages=$report.stages.Count}
 }
 $results | ConvertTo-Json -Depth 4 -Compress
@@ -63,4 +65,6 @@ $results | ConvertTo-Json -Depth 4 -Compress
   }
   assert.equal(results.accounting.stop, 'unverified_accounting');
   assert.equal(results.window.stop, 'missing_window_measurement');
+  assert.equal(results.activity_enabled.stop, 'admission_controls_not_verified');
+  assert.equal(results.activity_rejection.stop, 'admission_controls_not_verified');
 });

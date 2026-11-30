@@ -50,7 +50,8 @@ class AdmissionInventoryTest {
     private final SkuSales skus = mock(SkuSales.class);
     private final PrometheusMeterRegistry metrics = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final AdmissionInventory service = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
-            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics));
+            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics),
+            new ActivityAdmissionGate(2, 10, java.time.Duration.ofMillis(60), mock(AdmissionBacklog.class), metrics));
     private final SeckillActivity activity = new SeckillActivity();
     private final SeckillOrderMessage message = new SeckillOrderMessage();
     private final AdmissionMapper.Inventory open = new AdmissionMapper.Inventory(10, 1, 3, false);
@@ -71,15 +72,23 @@ class AdmissionInventoryTest {
         when(activities.selectById(10L)).thenReturn(activity);
         when(activities.findForPublish(10L)).thenReturn(activity);
         when(rows.lock(10L)).thenReturn(open);
-        when(rows.purchaseContext(eq(10L), eq(20L), nullable(String.class), eq("sku")))
+        when(rows.stage(eq(10L), eq(20L), nullable(String.class), eq("order"), eq("sku"), anyString()))
                 .thenAnswer(i -> context(null, null, true));
         when(lua.parse(anyList())).thenCallRealMethod();
         when(lua.execute(anyString(), anyList(), any(Object[].class))).thenReturn(List.of(1L, 0L));
     }
 
-    private AdmissionMapper.PurchaseContext context(String previous, String active, boolean verified) {
-        return new AdmissionMapper.PurchaseContext(activity.getStatus(), activity.getStartTime(), activity.getEndTime(),
-                42L, verified, previous, active);
+    private AdmissionMapper.StagedPurchase stage(String key) {
+        return rows.stage(eq(10L), eq(20L), eq(key), eq("order"), eq("sku"), anyString());
+    }
+
+    private AdmissionMapper.StagedPurchase context(String previous, String active, boolean staged) {
+        return context(previous, active, staged, true, false);
+    }
+
+    private AdmissionMapper.StagedPurchase context(String previous, String active, boolean staged, boolean reserved, boolean frozen) {
+        return new AdmissionMapper.StagedPurchase(reserved, activity.getStatus(), activity.getStartTime(), activity.getEndTime(),
+                previous, active, 0, 4, frozen, staged);
     }
 
     @Test
@@ -121,20 +130,29 @@ class AdmissionInventoryTest {
     }
 
     @Test
-    void admissionBindsMerchantAndStockToOriginalReceipt() {
+    void aCommittedPurchaseIsMeasuredOnceAndItsFrozenReplayPreservesTheReceipt() {
         assertEquals("order", service.accept(message, "key"));
-        verify(rows).accept(eq(10L),eq(20L),eq("key"),eq("order"),contains("\"merchantId\":42"));
-        verify(rows).advance(10, 0, false);
-        when(rows.purchaseContext(10, 20, "key", "sku")).thenReturn(context("first", "first", false));
-        when(rows.lock(10)).thenReturn(new AdmissionMapper.Inventory(10, 0, 4, true));
+        verify(rows).stage(eq(10L),eq(20L),eq("key"),eq("order"),eq("sku"),contains("\"orderId\":\"order\""));
+        when(stage("key")).thenReturn(context("first", "first", false, false, true));
         assertEquals("first", service.accept(message, "key"));
         var timers = metrics.find(AdmissionPathMetrics.NAME).timers();
-        assertEquals(7, timers.size());
+        assertEquals(5, timers.size());
         assertTrue(timers.stream().allMatch(timer -> timer.count() == 1));
         String scrape = metrics.scrape(TextFormat.CONTENT_TYPE_004,
                 Set.of("mall_seckill_admission_path_seconds_bucket", "mall_seckill_admission_path_seconds_sum"));
-        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_bucket{stage=\"inventory_lock\",le=\"+Inf\",} 1.0"));
-        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_sum{stage=\"inventory_lock\",}"));
+        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_bucket{stage=\"ledger_call\",le=\"+Inf\",} 1.0"));
+        assertTrue(scrape.contains("mall_seckill_admission_path_seconds_sum{stage=\"transaction_total\",}"));
+    }
+
+    @Test
+    void duplicateWithStockRemainingRollsBackTheTentativeUnit() {
+        var status = new SimpleTransactionStatus();
+        when(manager.getTransaction(any())).thenReturn(status);
+        when(stage("key")).thenReturn(context("original", "original", false));
+        assertEquals("original", service.accept(message, "key"));
+        assertTrue(status.isRollbackOnly());
+        verify(rows).stage(eq(10L), eq(20L), eq("key"), eq("order"), eq("sku"), anyString());
+        verifyNoInteractions(lua);
     }
 
     @Test
@@ -143,8 +161,7 @@ class AdmissionInventoryTest {
         assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, null)).getCode());
         var events = inOrder(rows, lua, manager);
-        events.verify(rows).accept(eq(10L), eq(20L), eq(null), eq("order"), anyString());
-        events.verify(rows).advance(10, 0, false);
+        events.verify(rows).stage(eq(10L), eq(20L), eq(null), eq("order"), eq("sku"), anyString());
         events.verify(lua).execute(anyString(), anyList(), any(Object[].class));
         events.verify(manager).rollback(any());
         events.verify(rows).freezeAt(10, 3);
@@ -152,7 +169,8 @@ class AdmissionInventoryTest {
 
     @Test
     void databaseWriteFailureCannotAdvanceRedis() {
-        doThrow(new IllegalStateException("SQL write failed")).when(rows).advance(10, 0, false);
+        doThrow(new IllegalStateException("SQL write failed")).when(rows)
+                .stage(eq(10L), eq(20L), eq("key"), eq("order"), eq("sku"), anyString());
         assertThrows(IllegalStateException.class, () -> service.accept(message, "key"));
         verify(manager).rollback(any());
         verifyNoInteractions(lua);
@@ -185,23 +203,22 @@ class AdmissionInventoryTest {
 
     @Test
     void unverifiedSkuBlocksNewRequestWhileAllowingOriginalReceipt() {
-        when(rows.purchaseContext(10,20,"new","sku")).thenReturn(context(null, null, false));
+        when(stage("new")).thenReturn(context(null, null, false));
         assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, "new")).getCode());
-        when(rows.purchaseContext(10,20,"original","sku")).thenReturn(context("first", null, false));
+        when(stage("original")).thenReturn(context("first", null, false));
         assertEquals("first", service.accept(message,"original"));
         verifyNoInteractions(lua);
     }
 
     @Test
     void invalidActivityOrEmptyStockCannotBecomeAdmissions() {
-        when(rows.lock(10)).thenReturn(null, new AdmissionMapper.Inventory(10,1,1,true),
-                new AdmissionMapper.Inventory(10,0,1,false), open, open);
+        when(stage(null)).thenReturn(null, context(null, null, false, false, true), context(null, null, false, false, false));
         assertThrows(BizException.class, () -> service.accept(message, null));
         assertThrows(BizException.class, () -> service.accept(message, null));
         assertEquals(ResultCode.SECKILL_SOLD_OUT.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, null)).getCode());
-        when(rows.purchaseContext(10,20,null,"sku")).thenAnswer(i -> context(null, "other", true));
+        when(stage(null)).thenAnswer(i -> context(null, "other", false));
         assertEquals(ResultCode.SECKILL_DUPLICATE.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, null)).getCode());
         activity.setStatus(2);

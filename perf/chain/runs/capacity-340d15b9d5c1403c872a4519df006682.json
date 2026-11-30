@@ -1,0 +1,23 @@
+{
+  "mode": "capacity",
+  "queued_utc": "2026-11-30T14:13:22.2847425Z",
+  "started_utc": "2026-11-30T14:26:04.7481096Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "java_version": "17.0.17",
+  "floor_gib": 5.0,
+  "stop_at_free_gib": 5.75,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "0",
+  "compose_memory_profile": "standard",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {},
+  "stages": [],
+  "status": "interrupted",
+  "cleanup": true,
+  "error": "Cannot build the current benchmark applications",
+  "finished_utc": "2026-11-30T14:26:12.0271189Z"
+}

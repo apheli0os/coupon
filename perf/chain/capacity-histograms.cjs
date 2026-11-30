@@ -54,4 +54,23 @@ function histogramDelta(before, after) {
   return result;
 }
 
-module.exports = { readHistogram, histogramDelta };
+const activityWait = 'mall_seckill_admission_activity_wait';
+const activityEnabled = 'mall_seckill_admission_activity_enabled';
+const activityRejected = 'mall_seckill_admission_activity_rejected_total';
+const activityMetrics = [activityEnabled, activityRejected, activityWait + '_seconds_bucket', activityWait + '_seconds_sum'];
+
+function readActivityAdmission(lines) {
+  const enabledSample = lines.find(line => line.startsWith(activityEnabled + '{') || line.startsWith(activityEnabled + ' '));
+  const enabled = Number(enabledSample?.trim().split(/\s+/)[1]);
+  if (![0, 1].includes(enabled)) throw new Error('Missing activity admission mode');
+  const rejected = {};
+  for (const reason of ['full', 'timeout', 'interrupted']) {
+    const samples = lines.filter(line => line.startsWith(activityRejected + '{') && line.includes('reason="' + reason + '"'));
+    const value = Number(samples[0]?.trim().split(/\s+/)[1]);
+    if (samples.length !== 1 || !Number.isSafeInteger(value) || value < 0) throw new Error('Invalid activity rejection counter: ' + reason);
+    rejected[reason] = value;
+  }
+  return { enabled, rejected, wait: readHistogram(lines, activityWait) };
+}
+
+module.exports = { readHistogram, histogramDelta, readActivityAdmission, activityMetrics };

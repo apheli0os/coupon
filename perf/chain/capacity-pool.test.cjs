@@ -10,7 +10,34 @@ const mod = { exports: {} };
 compileFunction(readFileSync(path, 'utf8'), ['require', 'module', 'process'], { filename: path })(
   name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture' } : localRequire(name),
   mod, { env: {}, argv: [] });
-const { readSeckillPool, summarizeSeckillPool } = mod.exports;
+const { readSeckillPool, summarizeSeckillPool, readAdmissionTotals, readAdmissionPath } = mod.exports;
+
+test('identifies one complete admission layout and preserves unobserved stages', () => {
+  const legacy = ['transaction_begin', 'inventory_lock', 'purchase_context', 'sql_writes',
+    'redis_projection', 'transaction_end', 'inventory_hold_proxy'];
+  const procedure = ['transaction_begin', 'ledger_call', 'redis_projection', 'transaction_end', 'transaction_total'];
+  const samples = stages => stages.flatMap(stage => [
+    'mall_seckill_admission_path_seconds_sum{stage="' + stage + '"} 0.001',
+    'mall_seckill_admission_path_seconds_bucket{stage="' + stage + '",le="+Inf"} 1',
+  ]);
+  for (const stages of [legacy, procedure]) assert.deepEqual(Object.keys(readAdmissionPath(samples(stages))), stages);
+  assert.throws(() => readAdmissionPath(samples(procedure.filter(stage => stage !== 'transaction_total'))), /inconsistent/);
+  assert.throws(() => readAdmissionPath(samples([...procedure, 'inventory_lock'])), /inconsistent/);
+});
+
+test('periodic admission observations retain complete stage counters in seconds', () => {
+  const timer = 'mall_seckill_admission_path_seconds_';
+  const samples = [
+    timer + 'sum{application="seckill",stage="inventory_lock"} 0.75',
+    timer + 'count{stage="inventory_lock"} 25.0',
+    timer + 'sum{stage="sql_writes"} 1.5',
+    timer + 'count{stage="sql_writes"} NaN',
+    timer + 'sum{stage="transaction_begin"} 0',
+    timer + 'count{stage="transaction_begin"} 0',
+  ];
+  assert.deepEqual(readAdmissionTotals(samples), { inventory_lock: { sum: 0.75, count: 25 },
+    transaction_begin: { sum: 0, count: 0 } });
+});
 
 const pool = 'HikariPool-1';
 const otherPool = 'HikariPool-2';
