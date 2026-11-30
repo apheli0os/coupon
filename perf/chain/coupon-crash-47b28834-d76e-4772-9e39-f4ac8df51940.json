@@ -1,0 +1,222 @@
+{
+  "startedUtc": "2026-11-30T07:56:35.723Z",
+  "finishedUtc": "2026-11-30T07:57:52.462Z",
+  "source": {
+    "sourceSha256": "a658503b02b3345f76370fe3db0c9a188a68505ef9c58a87d517c4dd863f86ab",
+    "inputFiles": 130,
+    "baseCommit": "83488c360776a90b3bc4730761559edb8211a335",
+    "javac": "JDK 17",
+    "scope": "all mall-common and mall-coupon-service main Java/resources and the six selected test source/fixture classes"
+  },
+  "java": "java version \"17.0.17\" 2025-10-21 LTS",
+  "dockerClientServer": "28.5.1/28.5.1",
+  "images": {
+    "mysql": "mysql@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b",
+    "redis": "redis@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335",
+    "kafka": "apache/kafka@sha256:8bd63e1bd445e5e19427a4bdbcc3d23bf6efd774b058a41b36ba87fda7623e34"
+  },
+  "testcontainersSession": "47b28834-d76e-4772-9e39-f4ac8df51940",
+  "containers": [
+    {
+      "id": "4733c794d5e6d976c01849f1ba33c00519c882fcc5399b85188e494af360daa2",
+      "image": "mysql:8.0",
+      "memoryLimitMiB": 640,
+      "tmpfs": [
+        "/var/lib/mysql"
+      ]
+    },
+    {
+      "id": "5e871b3624fde3b4de8a300600a6ef03b0580bdeacc6749d63636d2340bf201c",
+      "image": "redis:7.2-alpine",
+      "memoryLimitMiB": 96,
+      "tmpfs": []
+    },
+    {
+      "id": "717df7c86bd7b91585642a94c40beee9fbf70c0a426664596797c56a73b0bc00",
+      "image": "apache/kafka:3.7.2",
+      "memoryLimitMiB": 512,
+      "tmpfs": [
+        "/tmp/kraft-combined-logs"
+      ]
+    }
+  ],
+  "availableHostMemoryGiB": {
+    "start": 10.654,
+    "minimum": 9.114,
+    "stopThreshold": 5.45,
+    "samplingIntervalMs": 250,
+    "samples": 291
+  },
+  "cleanupVerified": {
+    "remainingSessionContainers": 0,
+    "remainingSessionNetworks": 0,
+    "remainingSessionVolumes": 0,
+    "remainingAnonymousVolumes": 0
+  },
+  "junit": [
+    {
+      "method": "hardKillAndRestartPreserveClaimIdentityStockAndKafkaOffsets",
+      "found": 1,
+      "passed": 1,
+      "failed": 0,
+      "elapsedSeconds": 60.2
+    },
+    {
+      "method": "expiredCouponSweepPassesTwoThousandUnavailableOrdersAndWraps",
+      "found": 1,
+      "passed": 1,
+      "failed": 0,
+      "elapsedSeconds": 12.45
+    },
+    {
+      "method": "reconciliationRejectsCompletedClaimsAndRestoredStockWithANewerRevision",
+      "found": 1,
+      "passed": 1,
+      "failed": 0,
+      "elapsedSeconds": 0.24
+    }
+  ],
+  "crashWindows": [
+    {
+      "phase": "RESERVED",
+      "killedPid": 36604,
+      "restartedPid": 85400,
+      "template": 906455818987861,
+      "user": 906455818987862,
+      "couponId": "2127310916818178048",
+      "afterKill": {
+        "token": "RESERVED:2127310916818178048",
+        "rollback": false,
+        "payloadPresent": true,
+        "pending": true,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 0,
+        "issuedId": "0",
+        "received": 0,
+        "logEnd": 0,
+        "committed": -1
+      },
+      "afterRecovery": {
+        "token": null,
+        "rollback": true,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "1",
+        "userClaims": 0,
+        "rows": 0,
+        "issuedId": "0",
+        "received": 0,
+        "logEnd": 1,
+        "committed": -1
+      },
+      "afterReplay": {
+        "token": null,
+        "rollback": true,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "1",
+        "userClaims": 0,
+        "rows": 0,
+        "issuedId": "0",
+        "received": 0,
+        "logEnd": 1,
+        "committed": 1
+      }
+    },
+    {
+      "phase": "CLAIMED",
+      "killedPid": 62416,
+      "restartedPid": 94340,
+      "template": 902787480362314,
+      "user": 902787480362315,
+      "couponId": "2127310979984396288",
+      "afterKill": {
+        "token": "PROCESSING:2127310979984396288",
+        "rollback": false,
+        "payloadPresent": true,
+        "pending": true,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 0,
+        "issuedId": "0",
+        "received": 0,
+        "logEnd": 1,
+        "committed": -1
+      },
+      "afterRecovery": {
+        "token": "CONSUMED:2127310979984396288",
+        "rollback": false,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 1,
+        "issuedId": "2127310979984396288",
+        "received": 1,
+        "logEnd": 2,
+        "committed": -1
+      },
+      "afterReplay": {
+        "token": "CONSUMED:2127310979984396288",
+        "rollback": false,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 1,
+        "issuedId": "2127310979984396288",
+        "received": 1,
+        "logEnd": 2,
+        "committed": 2
+      }
+    },
+    {
+      "phase": "COMMITTED",
+      "killedPid": 53964,
+      "restartedPid": 46140,
+      "template": 901407775644319,
+      "user": 901407775644320,
+      "couponId": "2127311037626716160",
+      "afterKill": {
+        "token": "PROCESSING:2127311037626716160",
+        "rollback": false,
+        "payloadPresent": true,
+        "pending": true,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 1,
+        "issuedId": "2127311037626716160",
+        "received": 1,
+        "logEnd": 1,
+        "committed": -1
+      },
+      "afterRecovery": {
+        "token": "CONSUMED:2127311037626716160",
+        "rollback": false,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 1,
+        "issuedId": "2127311037626716160",
+        "received": 1,
+        "logEnd": 2,
+        "committed": -1
+      },
+      "afterReplay": {
+        "token": "CONSUMED:2127311037626716160",
+        "rollback": false,
+        "payloadPresent": false,
+        "pending": false,
+        "stock": "0",
+        "userClaims": 1,
+        "rows": 1,
+        "issuedId": "2127311037626716160",
+        "received": 1,
+        "logEnd": 2,
+        "committed": 2
+      }
+    }
+  ]
+}

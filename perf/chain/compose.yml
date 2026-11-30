@@ -1,6 +1,11 @@
+x-benchmark-labels: &benchmark-labels
+  io.mall.chain.owner: "${BENCH_COMPOSE_OWNER:?}"
+  io.mall.chain.run: "${BENCH_COMPOSE_RUN:?}"
+
 services:
   mysql:
     image: mysql:8.0
+    labels: *benchmark-labels
     mem_limit: 1700m
     ports:
       - "127.0.0.1:33406:3306"
@@ -13,6 +18,7 @@ services:
     command: ["--skip-log-bin", "--innodb-doublewrite=OFF", "--innodb-buffer-pool-size=128M", "--default-time-zone=+08:00"]
   redis:
     image: redis:7.2-alpine
+    labels: *benchmark-labels
     mem_limit: 750m
     ports:
       - "127.0.0.1:33479:6379"
@@ -21,6 +27,7 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "600mb", "--maxmemory-policy", "noeviction"]
   kafka:
     image: apache/kafka:3.7.2
+    labels: *benchmark-labels
     mem_limit: 1400m
     ports:
       - "127.0.0.1:33492:33492"
@@ -41,6 +48,7 @@ services:
       KAFKA_HEAP_OPTS: -Xms192m -Xmx384m
   prometheus:
     image: prom/prometheus:v2.53.0
+    labels: *benchmark-labels
     mem_limit: 192m
     profiles: ["monitoring"]
     ports: ["127.0.0.1:33185:9090"]
@@ -48,6 +56,7 @@ services:
     command: ["--config.file=/etc/prometheus/chain.yml", "--storage.tsdb.path=/prometheus"]
   grafana:
     image: grafana/grafana:11.2.0
+    labels: *benchmark-labels
     mem_limit: 256m
     profiles: ["monitoring"]
     ports: ["127.0.0.1:33186:3000"]

@@ -1,0 +1,90 @@
+{
+  "mode": "rolling",
+  "queued_utc": "2026-11-30T08:07:08.8437898Z",
+  "started_utc": "2026-11-30T08:56:40.2376619Z",
+  "java_home": "C:\\Program Files\\Java\\jdk-17",
+  "floor_gib": 5.0,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "1",
+  "compose_memory_profile": "compact",
+  "application_jvm_options": "-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2",
+  "artifacts": {
+    "mall-order-service": "906F812E661B180B94857020EBCB0EECF9710230051E6856F4F85349C0CF6A07",
+    "mall-gateway": "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087",
+    "mall-seckill-service": "71A004E120025A118C597908ABFB1A766BB27047F6E41E4DE480A48A7B542FA1"
+  },
+  "stages": [],
+  "status": "observed",
+  "cleanup": true,
+  "rolling": {
+    "started_at": "2026-11-30T08:57:35.916Z",
+    "passed": true,
+    "baseline": {
+      "commit": "83488c360776a90b3bc4730761559edb8211a335",
+      "sha256": {
+        "order": "048e9605a32e0d33e0da84f77deeba54ab520102c9cb6f28279ee8e9ae06c61e",
+        "seckill": "0fe0b04b8d49627165094225477ed71d2251e618ad4f9b767b71d680266f0f2b"
+      }
+    },
+    "minimum_free_gib": 7.6937408447265625,
+    "legacy_producer": {
+      "activity": "2127326218343837696",
+      "order": "2127326219597934592",
+      "current_order_rows": 1,
+      "durable_activity_rejection": 2002
+    },
+    "legacy_consumer": {
+      "legacy": 1,
+      "durable": 0
+    },
+    "duplicate_replay": {
+      "activity": "2127326168901361664",
+      "order": "2127326288220921856",
+      "source_partition": "6",
+      "source_offset": "0",
+      "preview": "preview-only",
+      "first": "seckill-admission-v2/6/1",
+      "second": "seckill-admission-v2/6/2",
+      "final_row_stock_frozen_held_materialized_sold": [
+        1,
+        2,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "rollback": {
+      "old_sale_on_legacy": "2127326386090831872",
+      "old_sale_on_managed_code": 2002,
+      "current_read": "2127326288220921856",
+      "current_sale_after_reopen": "2127326387063889920",
+      "final_remaining_frozen_sold": [
+        1,
+        0,
+        2
+      ]
+    },
+    "migrated_legacy_cancellation": {
+      "activity": "2127326218343837696",
+      "user": 8129057342,
+      "order": "2127326219597934592",
+      "legacy_bucket": 0,
+      "remaining_before": 1,
+      "remaining_after": 2,
+      "active_after": 0,
+      "cancelled_status": 2,
+      "stock_restored": 1,
+      "replay_code": 3003,
+      "final_sold": 1,
+      "other_active_order": "2127326386090831872",
+      "other_user": 8129057344
+    },
+    "finished_at": "2026-11-30T08:58:30.286Z"
+  },
+  "finished_utc": "2026-11-30T08:58:35.1833664Z"
+}

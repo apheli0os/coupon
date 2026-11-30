@@ -79,6 +79,27 @@ test('does not misclassify a timeout as a rejected admission or a released recei
   assert.deepEqual(r.transitions, {});
 });
 
+test('mixed keeps 503 fallback and out-of-range receipt unknown, separates a verified unsent purchase', async () => {
+  const c = config(), r = makeReport(c);
+  r.activity_id = '17';
+  const results = [
+    { http: 503, retryAfter: '1', json: { code: 503, service: 'seckill' } },
+    { http: 503, retryAfter: '1', json: { code: 503, message: '订单处理暂时繁忙' } },
+    { http: 500, json: { code: 2004 } },
+    success('9999999999999999999'),
+  ];
+  const deps = { credential: String, gatewayRequest: async (_path, user) => {
+    if (Number(user) - base === results.length) throw Object.assign(new Error('Could not connect'), {
+      code: 'EADDRINUSE', syscall: 'connect', purchasePhase: 'before_connect' });
+    return results[Number(user) - base];
+  } };
+  const b = { c, r, deps, signal: new AbortController().signal, ids: new BigUint64Array(results.length + 1) };
+  await Promise.all(Array.from(b.ids, (_, i) => journey(i, b)));
+  assert.deepEqual([r.accepted, r.rejected, r.buy_unknown, r.buy_unsent], [0, 1, 3, 1]);
+  assert.deepEqual(r.buy_response_classes, { unknown_gateway_fallback: 1, gateway_backlog_rejected: 1,
+    unknown_http_response: 1, unknown_invalid_receipt: 1, client_unsent_port_exhausted: 1 });
+});
+
 test('counts every missed arrival at the in-flight cap without queuing it', async () => {
   const deps = { freeGiB: () => 10, stockActivity: async () => '23', credential: String,
     redisStock: async () => [25],

@@ -1,0 +1,384 @@
+{
+    "mode":  "merchant",
+    "queued_utc":  "2026-11-30T09:27:26.0445715Z",
+    "started_utc":  "2026-11-30T09:58:18.3778811Z",
+    "java_home":  "D:\\java",
+    "floor_gib":  5,
+    "stop_at_free_gib":  5.75,
+    "adaptive":  "true",
+    "pending_age_limit":  "750ms",
+    "receipt_backpressure_enforced":  true,
+    "client_max_inflight":  768,
+    "sentinel_max_concurrent":  256,
+    "small_mixed":  "1",
+    "compose_memory_profile":  "compact",
+    "application_jvm_options":  "-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2",
+    "artifacts":  {
+                      "mall-seckill-service":  "71A004E120025A118C597908ABFB1A766BB27047F6E41E4DE480A48A7B542FA1",
+                      "mall-coupon-service":  "867EE3C755AB2F7BCC868503CF9675D5747E292BEA8879430D8C11FCD4AE52CB",
+                      "mall-gateway":  "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087",
+                      "mall-order-service":  "906F812E661B180B94857020EBCB0EECF9710230051E6856F4F85349C0CF6A07"
+                  },
+    "stages":  [
+
+               ],
+    "status":  "observed",
+    "cleanup":  true,
+    "start_at_free_gib":  10.25,
+    "merchant":  {
+                     "started_at":  "2026-11-30T09:59:41.489Z",
+                     "local_simulated_channel":  true,
+                     "order_and_coupon_transport":  "gateway-http, service-feign and Kafka",
+                     "buyer":  7657267591,
+                     "steps":  [
+                                   {
+                                       "action":  "managed_issued_and_bought",
+                                       "merchant":  7657267592,
+                                       "template":  "2127341795263254528",
+                                       "sku":  "CUP-A-f9c3eae927",
+                                       "held_coupon":  "2127341798744526848",
+                                       "order":  "2127341802552958976",
+                                       "cross_publish_code":  1001
+                                   },
+                                   {
+                                       "action":  "managed_issued_and_bought",
+                                       "merchant":  7657267594,
+                                       "template":  "2127341797008084992",
+                                       "sku":  "CUP-B-f9c3eae927",
+                                       "held_coupon":  "2127341806625624064",
+                                       "order":  "2127341806797594624",
+                                       "cross_publish_code":  1001
+                                   },
+                                   {
+                                       "action":  "quote_and_cross_apply",
+                                       "merchant":  7657267592,
+                                       "order":  "2127341802552958976",
+                                       "available":  "2127341798744526848",
+                                       "unavailable":  "2127341806625624064",
+                                       "reason":  "璇ュ埜闄愬彂鍒稿晢瀹剁殑璁㈠崟浣跨敤",
+                                       "trusted_pay_cents":  2105,
+                                       "cross_apply_code":  1013
+                                   },
+                                   {
+                                       "action":  "quote_and_cross_apply",
+                                       "merchant":  7657267594,
+                                       "order":  "2127341806797594624",
+                                       "available":  "2127341806625624064",
+                                       "unavailable":  "2127341798744526848",
+                                       "reason":  "璇ュ埜闄愬彂鍒稿晢瀹剁殑璁㈠崟浣跨敤",
+                                       "trusted_pay_cents":  1555,
+                                       "cross_apply_code":  1013
+                                   },
+                                   {
+                                       "action":  "paid_and_settled",
+                                       "merchant":  7657267592,
+                                       "sku":  "CUP-A-f9c3eae927",
+                                       "order":  "2127341802552958976",
+                                       "coupon":  "2127341798744526848",
+                                       "template":  "2127341795263254528",
+                                       "captured_cents":  2105,
+                                       "paid_at":  "2026-11-30T17:59:47.146958",
+                                       "coupon_settlement":  {
+                                                                 "order":  "2127341802552958976",
+                                                                 "coupon":  "2127341798744526848",
+                                                                 "template":  "2127341795263254528",
+                                                                 "issuer_merchant":  "7657267592",
+                                                                 "order_merchant":  "7657267592",
+                                                                 "settlement_status":  1,
+                                                                 "wallet_status":  1,
+                                                                 "gross":  "23.40",
+                                                                 "discount":  "2.35",
+                                                                 "net":  "21.05",
+                                                                 "refund_id":  null
+                                                             }
+                                   },
+                                   {
+                                       "action":  "paid_and_settled",
+                                       "merchant":  7657267594,
+                                       "sku":  "CUP-B-f9c3eae927",
+                                       "order":  "2127341806797594624",
+                                       "coupon":  "2127341806625624064",
+                                       "template":  "2127341797008084992",
+                                       "captured_cents":  1555,
+                                       "paid_at":  "2026-11-30T17:59:47.372808",
+                                       "coupon_settlement":  {
+                                                                 "order":  "2127341806797594624",
+                                                                 "coupon":  "2127341806625624064",
+                                                                 "template":  "2127341797008084992",
+                                                                 "issuer_merchant":  "7657267594",
+                                                                 "order_merchant":  "7657267594",
+                                                                 "settlement_status":  1,
+                                                                 "wallet_status":  1,
+                                                                 "gross":  "18.75",
+                                                                 "discount":  "3.20",
+                                                                 "net":  "15.55",
+                                                                 "refund_id":  null
+                                                             }
+                                   },
+                                   {
+                                       "action":  "refunded_and_coupon_restored",
+                                       "merchant":  7657267592,
+                                       "order":  "2127341802552958976",
+                                       "original_coupon":  "2127341798744526848",
+                                       "refunded_cents":  2105,
+                                       "refunded_at":  "2026-11-30T17:59:47.517151",
+                                       "coupon_settlement":  {
+                                                                 "order":  "2127341802552958976",
+                                                                 "coupon":  "2127341798744526848",
+                                                                 "template":  "2127341795263254528",
+                                                                 "issuer_merchant":  "7657267592",
+                                                                 "order_merchant":  "7657267592",
+                                                                 "settlement_status":  3,
+                                                                 "wallet_status":  0,
+                                                                 "gross":  "23.40",
+                                                                 "discount":  "2.35",
+                                                                 "net":  "21.05",
+                                                                 "refund_id":  "2127341802552958976"
+                                                             }
+                                   },
+                                   {
+                                       "action":  "peer_unchanged_after_first_refund",
+                                       "coupon_settlement":  {
+                                                                 "order":  "2127341806797594624",
+                                                                 "coupon":  "2127341806625624064",
+                                                                 "template":  "2127341797008084992",
+                                                                 "issuer_merchant":  "7657267594",
+                                                                 "order_merchant":  "7657267594",
+                                                                 "settlement_status":  1,
+                                                                 "wallet_status":  1,
+                                                                 "gross":  "18.75",
+                                                                 "discount":  "3.20",
+                                                                 "net":  "15.55",
+                                                                 "refund_id":  null
+                                                             }
+                                   },
+                                   {
+                                       "action":  "refunded_and_coupon_restored",
+                                       "merchant":  7657267594,
+                                       "order":  "2127341806797594624",
+                                       "original_coupon":  "2127341806625624064",
+                                       "refunded_cents":  1555,
+                                       "refunded_at":  "2026-11-30T17:59:47.70808",
+                                       "coupon_settlement":  {
+                                                                 "order":  "2127341806797594624",
+                                                                 "coupon":  "2127341806625624064",
+                                                                 "template":  "2127341797008084992",
+                                                                 "issuer_merchant":  "7657267594",
+                                                                 "order_merchant":  "7657267594",
+                                                                 "settlement_status":  3,
+                                                                 "wallet_status":  0,
+                                                                 "gross":  "18.75",
+                                                                 "discount":  "3.20",
+                                                                 "net":  "15.55",
+                                                                 "refund_id":  "2127341806797594624"
+                                                             }
+                                   }
+                               ],
+                     "passed":  true,
+                     "minimum_free_gib":  8.989776611328125,
+                     "statement":  [
+                                       {
+                                           "orderId":  "2127341802552958976",
+                                           "channel":  {
+                                                           "orderId":  "2127341802552958976",
+                                                           "capturedAmount":  21.05,
+                                                           "capturedAt":  "2026-11-30T17:59:47.135307",
+                                                           "refundedAt":  "2026-11-30T17:59:47.517151"
+                                                       },
+                                           "merchant":  {
+                                                            "orderId":  "2127341802552958976",
+                                                            "capturedAmount":  21.05,
+                                                            "paidAt":  "2026-11-30T17:59:47.146958",
+                                                            "refundedAmount":  21.05,
+                                                            "refundedAt":  "2026-11-30T17:59:47.517151",
+                                                            "state":  "REFUNDED",
+                                                            "reason":  "REQUESTED"
+                                                        },
+                                           "result":  "MATCH"
+                                       },
+                                       {
+                                           "orderId":  "2127341806797594624",
+                                           "channel":  {
+                                                           "orderId":  "2127341806797594624",
+                                                           "capturedAmount":  15.55,
+                                                           "capturedAt":  "2026-11-30T17:59:47.368291",
+                                                           "refundedAt":  "2026-11-30T17:59:47.70808"
+                                                       },
+                                           "merchant":  {
+                                                            "orderId":  "2127341806797594624",
+                                                            "capturedAmount":  15.55,
+                                                            "paidAt":  "2026-11-30T17:59:47.372808",
+                                                            "refundedAmount":  15.55,
+                                                            "refundedAt":  "2026-11-30T17:59:47.70808",
+                                                            "state":  "REFUNDED",
+                                                            "reason":  "REQUESTED"
+                                                        },
+                                           "result":  "MATCH"
+                                       }
+                                   ],
+                     "finished_at":  "2026-11-30T09:59:49.188Z"
+                 },
+    "experiment":  {
+                       "experiment":  "2fa77274-bd0a-4808-b8a6-0f7aea03cd57",
+                       "started_at":  "2026-11-30T09:59:49.304Z",
+                       "simulated_users":  true,
+                       "exposure_transport":  "gateway HTTP",
+                       "payment_channel":  "local simulated channel",
+                       "passed":  true,
+                       "phase":  "completed",
+                       "minimum_free_gib":  8.850090026855469,
+                       "campaign":  {
+                                        "experimentId":  "2fa77274-bd0a-4808-b8a6-0f7aea03cd57",
+                                        "policy":  {
+                                                       "templateId":  "2127341795263254528",
+                                                       "enrollmentHours":  1,
+                                                       "purchaseDays":  1,
+                                                       "refundDays":  1,
+                                                       "costPerPurchase":  1.25,
+                                                       "costPerOffer":  0.5
+                                                   },
+                                        "startedAt":  "2026-11-30T17:59:49.404365",
+                                        "enrollUntil":  "2026-11-30T18:59:49.404365",
+                                        "reportAfter":  "2026-12-02T18:59:49.404365"
+                                    },
+                       "members":  [
+                                       {
+                                           "user":  7657267791,
+                                           "treatment":  true,
+                                           "assigned_at":  "2026-11-30 17:59:49.458739",
+                                           "exposed_at":  "2026-11-30 17:59:49.836115"
+                                       },
+                                       {
+                                           "user":  7657267792,
+                                           "treatment":  true,
+                                           "assigned_at":  "2026-11-30 17:59:49.487889",
+                                           "exposed_at":  "-"
+                                       },
+                                       {
+                                           "user":  7657267793,
+                                           "treatment":  true,
+                                           "assigned_at":  "2026-11-30 17:59:49.511804",
+                                           "exposed_at":  "-"
+                                       },
+                                       {
+                                           "user":  7657267794,
+                                           "treatment":  true,
+                                           "assigned_at":  "2026-11-30 17:59:49.538509",
+                                           "exposed_at":  "-"
+                                       },
+                                       {
+                                           "user":  7657267795,
+                                           "treatment":  true,
+                                           "assigned_at":  "2026-11-30 17:59:49.564401",
+                                           "exposed_at":  "-"
+                                       },
+                                       {
+                                           "user":  7657267796,
+                                           "treatment":  false,
+                                           "assigned_at":  "2026-11-30 17:59:49.589633",
+                                           "exposed_at":  "2026-11-30 17:59:49.823649"
+                                       }
+                                   ],
+                       "repeated_assignment_and_exposure_preserved_timestamps":  true,
+                       "sku":  "EXP-2fa77274-bd0",
+                       "purchases":  [
+                                         {
+                                             "user":  7657267796,
+                                             "treatment":  false,
+                                             "order":  "2127341825642602496",
+                                             "captured_cents":  2000,
+                                             "refunded_cents":  0,
+                                             "ledger":  {
+                                                            "orderId":  "2127341825642602496",
+                                                            "channel":  {
+                                                                            "orderId":  "2127341825642602496",
+                                                                            "capturedAmount":  20,
+                                                                            "capturedAt":  "2026-11-30T17:59:50.555998",
+                                                                            "refundedAt":  null
+                                                                        },
+                                                            "merchant":  {
+                                                                             "orderId":  "2127341825642602496",
+                                                                             "capturedAmount":  20,
+                                                                             "paidAt":  "2026-11-30T17:59:50.562196",
+                                                                             "refundedAmount":  0,
+                                                                             "refundedAt":  null,
+                                                                             "state":  "PAID",
+                                                                             "reason":  "SETTLED"
+                                                                         },
+                                                            "result":  "MATCH"
+                                                        }
+                                         },
+                                         {
+                                             "user":  7657267791,
+                                             "treatment":  true,
+                                             "order":  "2127341828264042496",
+                                             "captured_cents":  1765,
+                                             "refunded_cents":  1765,
+                                             "ledger":  {
+                                                            "orderId":  "2127341828264042496",
+                                                            "channel":  {
+                                                                            "orderId":  "2127341828264042496",
+                                                                            "capturedAmount":  17.65,
+                                                                            "capturedAt":  "2026-11-30T17:59:51.238188",
+                                                                            "refundedAt":  "2026-11-30T17:59:51.285062"
+                                                                        },
+                                                            "merchant":  {
+                                                                             "orderId":  "2127341828264042496",
+                                                                             "capturedAmount":  17.65,
+                                                                             "paidAt":  "2026-11-30T17:59:51.243023",
+                                                                             "refundedAmount":  17.65,
+                                                                             "refundedAt":  "2026-11-30T17:59:51.285062",
+                                                                             "state":  "REFUNDED",
+                                                                             "reason":  "REQUESTED"
+                                                                         },
+                                                            "result":  "MATCH"
+                                                        }
+                                         }
+                                     ],
+                       "report":  {
+                                      "experiment_id":  "2fa77274-bd0a-4808-b8a6-0f7aea03cd57",
+                                      "as_of":  "2026-11-30 17:59:51.727116",
+                                      "mature":  false,
+                                      "report_after":  "2026-12-02 18:59:49.404365",
+                                      "databases":  [
+                                                        "mall_order"
+                                                    ],
+                                      "groups":  {
+                                                     "control":  {
+                                                                     "assigned":  1,
+                                                                     "exposed":  1,
+                                                                     "buyers":  1,
+                                                                     "orders":  1,
+                                                                     "captured":  "20.00",
+                                                                     "refunded":  "0.00",
+                                                                     "net_contribution":  "18.750000000000000000000000000000",
+                                                                     "paid_conversion":  "1",
+                                                                     "net_per_assigned":  "18.750000000000000000000000000000"
+                                                                 },
+                                                     "treatment":  {
+                                                                       "assigned":  5,
+                                                                       "exposed":  1,
+                                                                       "buyers":  1,
+                                                                       "orders":  1,
+                                                                       "captured":  "17.65",
+                                                                       "refunded":  "17.65",
+                                                                       "net_contribution":  "-1.750000000000000000000000000000",
+                                                                       "paid_conversion":  "0.2",
+                                                                       "net_per_assigned":  "-0.350000000000000000000000000000"
+                                                                   }
+                                                 },
+                                      "treatment_minus_control":  {
+                                                                      "paid_conversion":  {
+                                                                                              "difference":  "-0.8",
+                                                                                              "approximate_ci95":  null
+                                                                                          },
+                                                                      "net_per_assigned":  {
+                                                                                               "difference":  "-19.100000000000000000000000000000",
+                                                                                               "approximate_ci95":  null
+                                                                                           }
+                                                                  }
+                                  },
+                       "finished_at":  "2026-11-30T09:59:51.786Z"
+                   },
+    "finished_utc":  "2026-11-30T09:59:57.1345904Z"
+}

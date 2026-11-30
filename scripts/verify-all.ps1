@@ -24,7 +24,7 @@ try {
         throw "TLA+ verification failed with exit code $LASTEXITCODE"
     }
 
-    Write-Output "[3/3] Checking benchmark accounting, frontend types and build..."
+    Write-Output "[3/3] Checking benchmark isolation, accounting, frontend types and build..."
     & python -B -m unittest discover -s perf/experiments
     if ($LASTEXITCODE -ne 0) { throw "Coupon experiment report tests failed" }
     & python -B -m unittest discover -s perf -p test_verify.py
@@ -35,6 +35,10 @@ try {
     & node --test $benchmarkTests
     if ($LASTEXITCODE -ne 0) {
         throw "Benchmark accounting tests failed with exit code $LASTEXITCODE"
+    }
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $repoRoot "perf/chain/environment.test.ps1")
+    if ($LASTEXITCODE -ne 0) {
+        throw "Benchmark environment isolation tests failed with exit code $LASTEXITCODE"
     }
     $webDir = Join-Path $repoRoot "web"
     Push-Location $webDir

@@ -1,0 +1,2426 @@
+{
+  "started_at": "2026-11-30T07:58:57.864Z",
+  "target_qps": 240,
+  "planned_per_phase": 400,
+  "status": "observed",
+  "receipt_and_inventory_verified": true,
+  "fairness_evidence_complete": true,
+  "phases": [
+    {
+      "mode": "single",
+      "activity_ids": [
+        "2127311439357157376"
+      ],
+      "target_qps": 240,
+      "offered": 400,
+      "launched": 400,
+      "client_drops": 0,
+      "peak_client_inflight": 8,
+      "measured_client_qps": 237.5,
+      "shared_source_address": "127.0.0.1",
+      "outcomes": {
+        "33180/repeated_user/hot": {
+          "planned": 300,
+          "sent": 300,
+          "client_drops": 0,
+          "accepted": 111,
+          "http429": 189,
+          "redis_token_rejections": 189,
+          "bucket_responses": 300,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 111,
+            "429/empty": 189
+          },
+          "response_count": 300,
+          "response_p99_ms": 23.03
+        },
+        "33180/independent_users/hot": {
+          "planned": 100,
+          "sent": 100,
+          "client_drops": 0,
+          "accepted": 100,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 100,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 100
+          },
+          "response_count": 100,
+          "response_p99_ms": 31.17
+        }
+      },
+      "unique_positive_receipts": 101,
+      "db_orders": 101,
+      "positive_receipts_missing": 0,
+      "unreported_db_orders": 0,
+      "inventory": [
+        {
+          "activity": "2127311439357157376",
+          "expected_stock": 408,
+          "confirmed_client_receipts": 101,
+          "db_orders": 101,
+          "durable_receipts": 101,
+          "unconfirmed_dispatch": 0,
+          "remaining": 307,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            20,
+            20,
+            20,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19
+          ],
+          "projection": "D:101:307",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 101
+        }
+      ],
+      "gauges": [
+        {
+          "port": 33180,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 3
+        },
+        {
+          "port": 33188,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 0
+        }
+      ],
+      "maximum_sampled_cluster_inflight": 3,
+      "concurrency": {
+        "sample_count": 16,
+        "maximum_scrape_duration_ms": 7,
+        "gateways": [
+          {
+            "port": 33180,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 3
+          },
+          {
+            "port": 33188,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 0
+          }
+        ],
+        "maximum_sampled_cluster_inflight": 3,
+        "maximum_sampled_cluster_limit": 128,
+        "minimum_sampled_routed_limit": 64,
+        "maximum_sampled_routed_limit": 64,
+        "paired_samples": [
+          {
+            "started_ms": 1796025545379,
+            "finished_ms": 1796025545383,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025545484,
+            "finished_ms": 1796025545488,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025545588,
+            "finished_ms": 1796025545593,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 3,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025545694,
+            "finished_ms": 1796025545701,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025545801,
+            "finished_ms": 1796025545806,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025545907,
+            "finished_ms": 1796025545912,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546015,
+            "finished_ms": 1796025546020,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 2,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546122,
+            "finished_ms": 1796025546126,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546228,
+            "finished_ms": 1796025546233,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546335,
+            "finished_ms": 1796025546340,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546444,
+            "finished_ms": 1796025546449,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546551,
+            "finished_ms": 1796025546556,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546659,
+            "finished_ms": 1796025546664,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546765,
+            "finished_ms": 1796025546769,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546870,
+            "finished_ms": 1796025546876,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025546977,
+            "finished_ms": 1796025546983,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 2,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          }
+        ]
+      },
+      "independent_cohorts": [],
+      "independent_cohort_jain": null,
+      "readiness": {
+        "waited_ms": 7451,
+        "gateways": [
+          {
+            "port": 33180,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          },
+          {
+            "port": 33188,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          }
+        ]
+      },
+      "repeated_user": {
+        "attempts": 300,
+        "bucket_responses": 300,
+        "redis_token_rejections": 189,
+        "observed_policy": {
+          "burst": 60,
+          "refill": 30,
+          "cost": 1
+        },
+        "conservative_token_budget": 120,
+        "exceeded_shared_budget": false,
+        "overload_observed_within_budget": true
+      },
+      "evidence": {
+        "accounting_verified": true,
+        "status": "observed",
+        "failed": [],
+        "incomplete": [],
+        "sold_out_responses": 0
+      }
+    },
+    {
+      "mode": "dual",
+      "activity_ids": [
+        "2127311459389153280"
+      ],
+      "target_qps": 240,
+      "offered": 400,
+      "launched": 400,
+      "client_drops": 0,
+      "peak_client_inflight": 7,
+      "measured_client_qps": 238.02,
+      "shared_source_address": "127.0.0.1",
+      "outcomes": {
+        "33180/repeated_user/hot": {
+          "planned": 150,
+          "sent": 150,
+          "client_drops": 0,
+          "accepted": 45,
+          "http429": 105,
+          "redis_token_rejections": 105,
+          "bucket_responses": 150,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 45,
+            "429/empty": 105
+          },
+          "response_count": 150,
+          "response_p99_ms": 24.28
+        },
+        "33180/independent_users/hot": {
+          "planned": 50,
+          "sent": 50,
+          "client_drops": 0,
+          "accepted": 50,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 50,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 50
+          },
+          "response_count": 50,
+          "response_p99_ms": 23.61
+        },
+        "33188/repeated_user/hot": {
+          "planned": 150,
+          "sent": 150,
+          "client_drops": 0,
+          "accepted": 45,
+          "http429": 105,
+          "redis_token_rejections": 105,
+          "bucket_responses": 150,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 45,
+            "429/empty": 105
+          },
+          "response_count": 150,
+          "response_p99_ms": 19.86
+        },
+        "33188/independent_users/hot": {
+          "planned": 50,
+          "sent": 50,
+          "client_drops": 0,
+          "accepted": 50,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 50,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 50
+          },
+          "response_count": 50,
+          "response_p99_ms": 27.31
+        }
+      },
+      "unique_positive_receipts": 101,
+      "db_orders": 101,
+      "positive_receipts_missing": 0,
+      "unreported_db_orders": 0,
+      "inventory": [
+        {
+          "activity": "2127311459389153280",
+          "expected_stock": 408,
+          "confirmed_client_receipts": 101,
+          "db_orders": 101,
+          "durable_receipts": 101,
+          "unconfirmed_dispatch": 0,
+          "remaining": 307,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            20,
+            20,
+            20,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19,
+            19
+          ],
+          "projection": "D:101:307",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 101
+        }
+      ],
+      "gauges": [
+        {
+          "port": 33180,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 1
+        },
+        {
+          "port": 33188,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 1
+        }
+      ],
+      "maximum_sampled_cluster_inflight": 2,
+      "concurrency": {
+        "sample_count": 16,
+        "maximum_scrape_duration_ms": 9,
+        "gateways": [
+          {
+            "port": 33180,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 1
+          },
+          {
+            "port": 33188,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 1
+          }
+        ],
+        "maximum_sampled_cluster_inflight": 2,
+        "maximum_sampled_cluster_limit": 128,
+        "minimum_sampled_routed_limit": 128,
+        "maximum_sampled_routed_limit": 128,
+        "paired_samples": [
+          {
+            "started_ms": 1796025550144,
+            "finished_ms": 1796025550149,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550255,
+            "finished_ms": 1796025550264,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550370,
+            "finished_ms": 1796025550374,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550475,
+            "finished_ms": 1796025550478,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550581,
+            "finished_ms": 1796025550585,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550686,
+            "finished_ms": 1796025550690,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550790,
+            "finished_ms": 1796025550793,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550893,
+            "finished_ms": 1796025550897,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025550999,
+            "finished_ms": 1796025551004,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551105,
+            "finished_ms": 1796025551109,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551209,
+            "finished_ms": 1796025551213,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551314,
+            "finished_ms": 1796025551317,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551418,
+            "finished_ms": 1796025551421,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551523,
+            "finished_ms": 1796025551526,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551625,
+            "finished_ms": 1796025551629,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025551736,
+            "finished_ms": 1796025551741,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 1,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          }
+        ]
+      },
+      "independent_cohorts": [],
+      "independent_cohort_jain": null,
+      "readiness": {
+        "waited_ms": 522,
+        "gateways": [
+          {
+            "port": 33180,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          },
+          {
+            "port": 33188,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          }
+        ]
+      },
+      "shared_debit": {
+        "activity": "2127311453001228288",
+        "witnessed": true,
+        "attempts": [
+          {
+            "first": {
+              "port": 33180,
+              "user": 79000000,
+              "http": 200,
+              "code": 0,
+              "order": "2127311453173194752",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 59
+            },
+            "receipt_read": {
+              "port": 33188,
+              "user": 79000000,
+              "http": 200,
+              "code": 0,
+              "order": "2127311453173194752",
+              "policy": {
+                "burst": 300,
+                "refill": 150,
+                "cost": 1
+              },
+              "remaining": 299
+            },
+            "second": {
+              "port": 33188,
+              "user": 79000000,
+              "http": 200,
+              "code": 0,
+              "order": "2127311453173194752",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 59
+            },
+            "fresh": {
+              "port": 33188,
+              "user": 79000001,
+              "http": 200,
+              "code": 0,
+              "order": "2127311455148711936",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 59
+            },
+            "witnessed": false
+          },
+          {
+            "first": {
+              "port": 33188,
+              "user": 79000002,
+              "http": 200,
+              "code": 0,
+              "order": "2127311455232598016",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 59
+            },
+            "receipt_read": {
+              "port": 33180,
+              "user": 79000002,
+              "http": 200,
+              "code": 0,
+              "order": "2127311455232598016",
+              "policy": {
+                "burst": 300,
+                "refill": 150,
+                "cost": 1
+              },
+              "remaining": 299
+            },
+            "second": {
+              "port": 33180,
+              "user": 79000002,
+              "http": 200,
+              "code": 0,
+              "order": "2127311455232598016",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 58
+            },
+            "fresh": {
+              "port": 33180,
+              "user": 79000003,
+              "http": 200,
+              "code": 0,
+              "order": "2127311455400370176",
+              "policy": {
+                "burst": 60,
+                "refill": 30,
+                "cost": 1
+              },
+              "remaining": 59
+            },
+            "witnessed": true
+          }
+        ],
+        "inventory": {
+          "activity": "2127311453001228288",
+          "expected_stock": 8,
+          "confirmed_client_receipts": 4,
+          "db_orders": 4,
+          "durable_receipts": 4,
+          "unconfirmed_dispatch": 0,
+          "remaining": 4,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "projection": "D:4:4",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 4
+        }
+      },
+      "repeated_user": {
+        "attempts": 300,
+        "bucket_responses": 300,
+        "redis_token_rejections": 210,
+        "observed_policy": {
+          "burst": 60,
+          "refill": 30,
+          "cost": 1
+        },
+        "conservative_token_budget": 120,
+        "exceeded_shared_budget": false,
+        "overload_observed_within_budget": true
+      },
+      "evidence": {
+        "accounting_verified": true,
+        "status": "observed",
+        "failed": [],
+        "incomplete": [],
+        "sold_out_responses": 0
+      }
+    },
+    {
+      "mode": "skew",
+      "activity_ids": [
+        "2127311470344675328",
+        "2127311470495670272"
+      ],
+      "target_qps": 240,
+      "offered": 400,
+      "launched": 400,
+      "client_drops": 0,
+      "peak_client_inflight": 81,
+      "measured_client_qps": 197.1,
+      "shared_source_address": "127.0.0.1",
+      "outcomes": {
+        "33180/independent_users/hot": {
+          "planned": 160,
+          "sent": 160,
+          "client_drops": 0,
+          "accepted": 160,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 160,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 160
+          },
+          "response_count": 160,
+          "response_p99_ms": 444.32
+        },
+        "33188/independent_users/hot": {
+          "planned": 160,
+          "sent": 160,
+          "client_drops": 0,
+          "accepted": 160,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 160,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 160
+          },
+          "response_count": 160,
+          "response_p99_ms": 466.29
+        },
+        "33180/independent_users/cold": {
+          "planned": 40,
+          "sent": 40,
+          "client_drops": 0,
+          "accepted": 40,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 40,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 40
+          },
+          "response_count": 40,
+          "response_p99_ms": 340.39
+        },
+        "33188/independent_users/cold": {
+          "planned": 40,
+          "sent": 40,
+          "client_drops": 0,
+          "accepted": 40,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 40,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 40
+          },
+          "response_count": 40,
+          "response_p99_ms": 381.32
+        }
+      },
+      "unique_positive_receipts": 400,
+      "db_orders": 400,
+      "positive_receipts_missing": 0,
+      "unreported_db_orders": 0,
+      "inventory": [
+        {
+          "activity": "2127311470344675328",
+          "expected_stock": 408,
+          "confirmed_client_receipts": 320,
+          "db_orders": 320,
+          "durable_receipts": 320,
+          "unconfirmed_dispatch": 0,
+          "remaining": 88,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "projection": "D:320:88",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 320
+        },
+        {
+          "activity": "2127311470495670272",
+          "expected_stock": 408,
+          "confirmed_client_receipts": 80,
+          "db_orders": 80,
+          "durable_receipts": 80,
+          "unconfirmed_dispatch": 0,
+          "remaining": 328,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            21,
+            21,
+            21,
+            21,
+            21,
+            21,
+            21,
+            21,
+            20,
+            20,
+            20,
+            20,
+            20,
+            20,
+            20,
+            20
+          ],
+          "projection": "D:80:328",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 80
+        }
+      ],
+      "gauges": [
+        {
+          "port": 33180,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 39
+        },
+        {
+          "port": 33188,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 41
+        }
+      ],
+      "maximum_sampled_cluster_inflight": 80,
+      "concurrency": {
+        "sample_count": 19,
+        "maximum_scrape_duration_ms": 8,
+        "gateways": [
+          {
+            "port": 33180,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 39
+          },
+          {
+            "port": 33188,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 41
+          }
+        ],
+        "maximum_sampled_cluster_inflight": 80,
+        "maximum_sampled_cluster_limit": 128,
+        "minimum_sampled_routed_limit": 128,
+        "maximum_sampled_routed_limit": 128,
+        "paired_samples": [
+          {
+            "started_ms": 1796025552793,
+            "finished_ms": 1796025552796,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025552902,
+            "finished_ms": 1796025552905,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 2,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 2,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553009,
+            "finished_ms": 1796025553013,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 4,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 5,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553113,
+            "finished_ms": 1796025553118,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 6,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 6,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553219,
+            "finished_ms": 1796025553224,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 5,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553327,
+            "finished_ms": 1796025553330,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 5,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553432,
+            "finished_ms": 1796025553438,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553538,
+            "finished_ms": 1796025553542,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 8,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553645,
+            "finished_ms": 1796025553649,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 7,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 8,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553755,
+            "finished_ms": 1796025553759,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 10,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 9,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553860,
+            "finished_ms": 1796025553865,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 13,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 12,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025553966,
+            "finished_ms": 1796025553971,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 16,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 17,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554086,
+            "finished_ms": 1796025554092,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 19,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 19,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554193,
+            "finished_ms": 1796025554201,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 28,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 28,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554308,
+            "finished_ms": 1796025554315,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 35,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 34,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554416,
+            "finished_ms": 1796025554420,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 39,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 41,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554521,
+            "finished_ms": 1796025554524,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 33,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 31,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554626,
+            "finished_ms": 1796025554629,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 19,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 21,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025554733,
+            "finished_ms": 1796025554736,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 6,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 6,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          }
+        ]
+      },
+      "independent_cohorts": [
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        },
+        {
+          "offered": 50,
+          "launched": 50,
+          "accepted": 50,
+          "transport": 0
+        }
+      ],
+      "independent_cohort_jain": 1,
+      "readiness": {
+        "waited_ms": 521,
+        "gateways": [
+          {
+            "port": 33180,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          },
+          {
+            "port": 33188,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          }
+        ]
+      },
+      "repeated_user": null,
+      "evidence": {
+        "accounting_verified": true,
+        "status": "observed",
+        "failed": [],
+        "incomplete": [],
+        "sold_out_responses": 0
+      }
+    },
+    {
+      "mode": "scarce",
+      "activity_ids": [
+        "2127311488413736960"
+      ],
+      "target_qps": 8,
+      "offered": 24,
+      "launched": 24,
+      "client_drops": 0,
+      "peak_client_inflight": 1,
+      "measured_client_qps": 8.27,
+      "shared_source_address": "127.0.0.1",
+      "outcomes": {
+        "33180/independent_users/hot": {
+          "planned": 12,
+          "sent": 12,
+          "client_drops": 0,
+          "accepted": 4,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 12,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 4,
+            "200/2004": 8
+          },
+          "response_count": 12,
+          "response_p99_ms": 21.91
+        },
+        "33188/independent_users/hot": {
+          "planned": 12,
+          "sent": 12,
+          "client_drops": 0,
+          "accepted": 4,
+          "http429": 0,
+          "redis_token_rejections": 0,
+          "bucket_responses": 12,
+          "policies": [
+            {
+              "burst": 60,
+              "refill": 30,
+              "cost": 1
+            }
+          ],
+          "outcomes": {
+            "200/0": 4,
+            "200/2004": 8
+          },
+          "response_count": 12,
+          "response_p99_ms": 20.81
+        }
+      },
+      "unique_positive_receipts": 8,
+      "db_orders": 8,
+      "positive_receipts_missing": 0,
+      "unreported_db_orders": 0,
+      "inventory": [
+        {
+          "activity": "2127311488413736960",
+          "expected_stock": 8,
+          "confirmed_client_receipts": 8,
+          "db_orders": 8,
+          "durable_receipts": 8,
+          "unconfirmed_dispatch": 0,
+          "remaining": 0,
+          "positive_receipts_missing": 0,
+          "unreported_db_orders": 0,
+          "buckets": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "projection": "D:8:0",
+          "frozen": false,
+          "findings": [],
+          "conserved": true,
+          "db_sold_count": 8
+        }
+      ],
+      "gauges": [
+        {
+          "port": 33180,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 0
+        },
+        {
+          "port": 33188,
+          "maximum_observed_limit": 64,
+          "maximum_sampled_inflight": 0
+        }
+      ],
+      "maximum_sampled_cluster_inflight": 0,
+      "concurrency": {
+        "sample_count": 27,
+        "maximum_scrape_duration_ms": 4,
+        "gateways": [
+          {
+            "port": 33180,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 0
+          },
+          {
+            "port": 33188,
+            "maximum_observed_limit": 64,
+            "maximum_sampled_inflight": 0
+          }
+        ],
+        "maximum_sampled_cluster_inflight": 0,
+        "maximum_sampled_cluster_limit": 128,
+        "minimum_sampled_routed_limit": 128,
+        "maximum_sampled_routed_limit": 128,
+        "paired_samples": [
+          {
+            "started_ms": 1796025557069,
+            "finished_ms": 1796025557072,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557187,
+            "finished_ms": 1796025557190,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557294,
+            "finished_ms": 1796025557297,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557403,
+            "finished_ms": 1796025557405,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557511,
+            "finished_ms": 1796025557514,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557619,
+            "finished_ms": 1796025557622,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557728,
+            "finished_ms": 1796025557731,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557835,
+            "finished_ms": 1796025557838,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025557943,
+            "finished_ms": 1796025557946,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558050,
+            "finished_ms": 1796025558054,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558159,
+            "finished_ms": 1796025558162,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558267,
+            "finished_ms": 1796025558270,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558374,
+            "finished_ms": 1796025558377,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558481,
+            "finished_ms": 1796025558484,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558585,
+            "finished_ms": 1796025558588,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558696,
+            "finished_ms": 1796025558699,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558804,
+            "finished_ms": 1796025558807,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025558911,
+            "finished_ms": 1796025558913,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559018,
+            "finished_ms": 1796025559021,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559126,
+            "finished_ms": 1796025559129,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559233,
+            "finished_ms": 1796025559236,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559339,
+            "finished_ms": 1796025559341,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559449,
+            "finished_ms": 1796025559452,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559557,
+            "finished_ms": 1796025559560,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559664,
+            "finished_ms": 1796025559667,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559773,
+            "finished_ms": 1796025559777,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          },
+          {
+            "started_ms": 1796025559881,
+            "finished_ms": 1796025559884,
+            "pair": [
+              {
+                "port": 33180,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              },
+              {
+                "port": 33188,
+                "inflight": 0,
+                "kafka_admitting": 1,
+                "limit": 64
+              }
+            ]
+          }
+        ]
+      },
+      "independent_cohorts": [],
+      "independent_cohort_jain": null,
+      "readiness": {
+        "waited_ms": 522,
+        "gateways": [
+          {
+            "port": 33180,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          },
+          {
+            "port": 33188,
+            "ready": true,
+            "health": "UP",
+            "limit": 64,
+            "kafka_admitting": 1
+          }
+        ]
+      },
+      "repeated_user": null,
+      "evidence": {
+        "accounting_verified": true,
+        "status": "observed",
+        "failed": [],
+        "incomplete": [],
+        "sold_out_responses": 16
+      }
+    }
+  ],
+  "readiness": {
+    "waited_ms": 7451,
+    "gateways": [
+      {
+        "port": 33180,
+        "ready": true,
+        "health": "UP",
+        "limit": 64,
+        "kafka_admitting": 1
+      },
+      {
+        "port": 33188,
+        "ready": true,
+        "health": "UP",
+        "limit": 64,
+        "kafka_admitting": 1
+      }
+    ]
+  },
+  "finished_at": "2026-11-30T07:59:20.282Z",
+  "minimum_available_gib": 7.54
+}

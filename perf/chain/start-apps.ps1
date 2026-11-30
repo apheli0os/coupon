@@ -1,4 +1,4 @@
-param([ValidateSet('all','order','order-peer','seckill','gateway','gateway-peer')][string]$Service = 'all')
+param([ValidateSet('all','coupon','order','order-peer','seckill','gateway','gateway-peer')][string]$Service = 'all')
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -35,6 +35,9 @@ if ($env:BENCH_HTTP_HA -eq '1') {
     $common += '--spring.cloud.loadbalancer.configurations=health-check'
     $common += '--spring.cloud.loadbalancer.health-check.interval=1s'
 }
+if ($env:BENCH_COUPON_APP -eq '1') {
+    $common += '--spring.cloud.discovery.client.simple.instances.mall-coupon-service[0].uri=http://127.0.0.1:33181'
+}
 if ($env:BENCH_ADMISSION_MAX_AGE) { $common += "--mall.seckill.admission.max-age=$env:BENCH_ADMISSION_MAX_AGE" }
 
 function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$options) {
@@ -53,6 +56,9 @@ function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$o
 }
 
 Start-BenchApp 'order' 'mall-order-service' 33183 @('--spring.profiles.active=dev')
+if ($env:BENCH_COUPON_APP -eq '1' -or $Service -eq 'coupon') {
+    Start-BenchApp 'coupon' 'mall-coupon-service' 33181 @('--spring.profiles.active=dev')
+}
 if ($Service -eq 'order-peer') {
     Start-BenchApp 'order-peer' 'mall-order-service' 33187 @('--spring.profiles.active=dev','--mall.worker-id=4')
 }

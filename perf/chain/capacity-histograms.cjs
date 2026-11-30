@@ -22,23 +22,27 @@ function readHistogram(lines, name, stage) {
     }
   }
   if (!buckets.has(Infinity) || sum === undefined) throw new Error('Missing histogram: ' + name + (stage ? '/' + stage : ''));
-  return { buckets, sum };
+  return { name: stage ? name + '/' + stage : name, buckets, sum };
 }
 
 function histogramDelta(before, after) {
   const count = after.buckets.get(Infinity) - before.buckets.get(Infinity);
   const sum = after.sum - before.sum;
   if (before.buckets.size !== after.buckets.size || !Number.isSafeInteger(count) || count < 0 || sum < 0) {
-    throw new Error('Histogram changed or reset during stage');
+    throw new Error('Histogram changed or reset during stage: ' + after.name
+      + ', count=' + count + ', sum_delta_s=' + sum);
   }
   const result = { count, mean_ms: count ? +(1000 * sum / count).toFixed(3) : null,
     p99_ms: null, bucket_upper_ms: null };
   let lower = 0;
   let previous = 0;
   for (const [upper, end] of [...after.buckets].sort((a, b) => a[0] - b[0])) {
-    const n = end - before.buckets.get(upper);
+    const start = before.buckets.get(upper);
+    const n = end - start;
     if (!Number.isSafeInteger(n) || n < previous || n > count) {
-      throw new Error('Invalid histogram bucket delta during stage');
+      throw new Error('Invalid histogram bucket delta during stage: ' + after.name
+        + ', le=' + upper + ', before=' + start + ', after=' + end + ', delta=' + n
+        + ', previous_delta=' + previous + ', count=' + count);
     }
     if (result.p99_ms == null && count > 0 && n >= count * 0.99 && Number.isFinite(upper)) {
       result.p99_ms = +(1000 * (lower + (upper - lower) * (count * 0.99 - previous) / (n - previous))).toFixed(3);

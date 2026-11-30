@@ -4,6 +4,7 @@ const { setMaxListeners } = require('node:events');
 const { performance } = require('node:perf_hooks');
 const { join } = require('node:path');
 const { writeFileSync } = require('node:fs');
+const { classifyPurchase, classifyTransport } = require('./capacity-audit.cjs');
 
 const userBase = 95_000_000;
 const ranges = {
@@ -39,11 +40,6 @@ function ok(response) {
   return response.http === 200 && response.json?.code === 0;
 }
 
-function rejected(response) {
-  return [429, 2001, 2002, 2003, 2004, 2005, 2006].includes(response.json?.code)
-    || (response.http === 503 && response.json?.code === 503 && response.retryAfter === '1');
-}
-
 function transport(error, signal) {
   if (signal.aborted) return 'interrupted';
   return ['ABORT_ERR', 'ETIMEDOUT'].includes(error.code) || error.message === 'timeout' ? 'timeout' : 'network_error';
@@ -62,7 +58,7 @@ function observe(table, ms) {
 function makeReport(config) {
   return { started_at: new Date().toISOString(), config, planned: config.rate * config.seconds, launched: 0,
     dropped_inflight: 0, dropped_late: 0, unscheduled: 0, peak_inflight: 0, minimum_free_gib: null,
-    accepted: 0, rejected: 0, buy_unknown: 0, buy_outcomes: {}, poll_outcomes: {}, poll_requests: 0,
+    accepted: 0, rejected: 0, buy_unknown: 0, buy_unsent: 0, buy_response_classes: {}, buy_outcomes: {}, poll_outcomes: {}, poll_requests: 0,
     visible: 0, released_on_poll: 0, visibility_timeout: 0, flow_errors: 0, actions: {}, transitions: {},
     latency_ms_upper_buckets: { admission: {}, visibility: {} }, timeline: [], phase: 'preflight', status: 'running' };
 }
@@ -79,15 +75,20 @@ async function journey(index, b) {
   try {
     response = await send('/api/seckill/' + r.activity_id + '/buy', 'POST', 'mixed-' + r.activity_id + '-' + index);
   } catch (e) {
-    r.buy_unknown++;
+    const kind = classifyTransport(e);
+    count(r.buy_response_classes, kind);
+    if (kind.startsWith('client_unsent_')) r.buy_unsent++;
+    else r.buy_unknown++;
     count(r.buy_outcomes, transport(e, signal));
     return;
   }
   observe(r.latency_ms_upper_buckets.admission, performance.now() - started);
   count(r.buy_outcomes, response.http + '/' + (response.json?.code ?? 'invalid'));
   const id = response.json?.data;
-  if (!ok(response) || typeof id !== 'string' || !/^[1-9]\d{0,18}$/.test(id)) {
-    if (rejected(response)) r.rejected++;
+  const kind = classifyPurchase(response);
+  count(r.buy_response_classes, kind);
+  if (kind !== 'accepted') {
+    if (kind.endsWith('_rejected')) r.rejected++;
     else r.buy_unknown++;
     return;
   }
@@ -323,7 +324,7 @@ async function run(c, deps, externalSignal) {
     const s = r.aggregate;
     const d = r.database;
     r.completed = d.paid + d.cancelled + d.expired;
-    r.status = r.accepted > 0 && !r.dropped_inflight && !r.dropped_late && !r.unscheduled && !r.buy_unknown && !r.flow_errors && !r.visibility_timeout
+    r.status = r.accepted > 0 && !r.dropped_inflight && !r.dropped_late && !r.unscheduled && !r.buy_unknown && !r.buy_unsent && !r.flow_errors && !r.visibility_timeout
       && !r.released_on_poll && r.accepted === r.visible && !s.unpaid && !s.unrestored && !s.outbox && !d.discrepancies
       && s.rows + s.releases === d.checked && r.settlement?.passed && r.completed === r.accepted ? 'completed' : 'needs_investigation';
   } catch (e) {

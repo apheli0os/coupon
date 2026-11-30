@@ -1,0 +1,5 @@
+networks:
+  default:
+    labels:
+      io.mall.chain.owner: "${BENCH_COMPOSE_OWNER:?}"
+      io.mall.chain.run: "${BENCH_COMPOSE_RUN:?}"
