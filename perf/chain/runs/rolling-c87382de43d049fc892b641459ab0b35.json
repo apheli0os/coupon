@@ -1,0 +1,119 @@
+{
+  "mode": "rolling",
+  "queued_utc": "2026-11-30T08:01:32.7592468Z",
+  "started_utc": "2026-11-30T08:01:36.9548021Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "floor_gib": 5.0,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "0",
+  "compose_memory_profile": "standard",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {
+    "mall-order-service": "7C89F5BCE9018D23856A0D6D6B0D1BCD0BF4F941968D3DF9BD8EC1424ED68E28",
+    "mall-gateway": "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087",
+    "mall-seckill-service": "94454D9BFC69C4545BF2A953165CBAA79B3071F5777BFEFD947E539C2D10FEBA"
+  },
+  "stages": [],
+  "status": "interrupted",
+  "cleanup": true,
+  "rolling": {
+    "started_at": "2026-11-30T08:02:27.71Z",
+    "passed": false,
+    "baseline": {
+      "commit": "83488c360776a90b3bc4730761559edb8211a335",
+      "sha256": {
+        "order": "a9da454445be1ee08e00238a274142ecd7afc6ab762a8cd03ae8aea317d8a843",
+        "seckill": "0ead49aa7ee47ead02cf8a3b9f954744a26db3a554caf33444b9d54b49dde0ad"
+      }
+    },
+    "minimum_free_gib": 6.864444732666016,
+    "legacy_producer": {
+      "activity": "2127312345955987456",
+      "order": "2127312347113615360",
+      "current_order_rows": 1,
+      "durable_activity_rejection": 2002
+    },
+    "legacy_consumer": {
+      "legacy": 1,
+      "durable": 0
+    },
+    "duplicate_replay": {
+      "activity": "2127312293371977728",
+      "order": "2127312413647839232",
+      "source_partition": "1",
+      "source_offset": "0",
+      "preview": "preview-only",
+      "first": "seckill-admission-v2/1/1",
+      "second": "seckill-admission-v2/1/2",
+      "final_row_stock_frozen_held_materialized_sold": [
+        1,
+        2,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "rollback": {
+      "old_sale_on_legacy": "2127312510536282112",
+      "old_sale_on_managed_code": 2002,
+      "current_read": "2127312413647839232",
+      "current_sale_after_reopen": "2127312511563866112",
+      "final_remaining_frozen_sold": [
+        1,
+        0,
+        2
+      ]
+    },
+    "failure": "Original activity owners were not migrated: 500",
+    "finished_at": "2026-11-30T08:03:21.638Z"
+  },
+  "error": "Rolling upgrade or original-order cancellation did not reconcile: Original activity owners were not migrated: 500",
+  "first_errors_order": [
+    "2026-11-30T16:02:57.936+08:00 ERROR [traceId=12bbef5151d3405b93b36050cd6886cc] 19704 --- [mall-order-service] [ntainer#1-1-C-1] c.m.order.consumer.SeckillOrderConsumer  : ��ɱ��������ʧ�ܣ��� Kafka ��Ͷ orderId=2127312413647839232",
+    "### Error updating database.  Cause: java.sql.SQLIntegrityConstraintViolationException: Column 'seckill_price' cannot be null",
+    "### The error may exist in com/mall/order/mapper/SeckillOrderMapper.java (best guess)",
+    "### The error may involve com.mall.order.mapper.SeckillOrderMapper.insert-Inline",
+    "### The error occurred while setting parameters",
+    "Caused by: java.sql.SQLIntegrityConstraintViolationException: Column 'seckill_price' cannot be null",
+    "2026-11-30T16:02:59.044+08:00 ERROR [traceId=] 19704 --- [mall-order-service] [ntainer#1-1-C-1] o.s.k.l.KafkaMessageListenerContainer    : Error handler threw an exception",
+    "Caused by: org.springframework.kafka.listener.ListenerExecutionFailedException: Listener method 'public void com.mall.order.consumer.SeckillOrderConsumer.onDurableMessage(com.mall.common.message.SeckillOrderMessage)' threw exception",
+    "Caused by: org.springframework.dao.DataIntegrityViolationException: ",
+    "### Error updating database.  Cause: java.sql.SQLIntegrityConstraintViolationException: Column 'seckill_price' cannot be null",
+    "### The error may exist in com/mall/order/mapper/SeckillOrderMapper.java (best guess)",
+    "### The error may involve com.mall.order.mapper.SeckillOrderMapper.insert-Inline"
+  ],
+  "diagnostics_order": [
+    "### The error may exist in com/mall/order/mapper/SeckillOrderMapper.java (best guess)",
+    "### The error may involve com.mall.order.mapper.SeckillOrderMapper.insert-Inline",
+    "### The error occurred while setting parameters",
+    "### Cause: java.sql.SQLIntegrityConstraintViolationException: Column 'seckill_price' cannot be null",
+    "\tat org.springframework.jdbc.support.SQLExceptionSubclassTranslator.doTranslate(SQLExceptionSubclassTranslator.java:97) ~[spring-jdbc-6.1.6.jar!/:6.1.6]",
+    "\tat org.springframework.jdbc.support.AbstractFallbackSQLExceptionTranslator.translate(AbstractFallbackSQLExceptionTranslator.java:107) ~[spring-jdbc-6.1.6.jar!/:6.1.6]",
+    "\tat org.springframework.jdbc.support.AbstractFallbackSQLExceptionTranslator.translate(AbstractFallbackSQLExceptionTranslator.java:116) ~[spring-jdbc-6.1.6.jar!/:6.1.6]",
+    "\tat org.mybatis.spring.MyBatisExceptionTranslator.translateExceptionIfPossible(MyBatisExceptionTranslator.java:92) ~[mybatis-spring-3.0.3.jar!/:3.0.3]",
+    "Caused by: java.sql.SQLIntegrityConstraintViolationException: Column 'seckill_price' cannot be null",
+    "\tat com.mysql.cj.jdbc.exceptions.SQLError.createSQLException(SQLError.java:118) ~[mysql-connector-j-8.3.0.jar!/:8.3.0]",
+    "\tat com.mysql.cj.jdbc.exceptions.SQLExceptionsMapping.translateException(SQLExceptionsMapping.java:122) ~[mysql-connector-j-8.3.0.jar!/:8.3.0]",
+    "2026-11-30T16:03:03.819+08:00 ERROR [traceId=12bbef5151d3405b93b36050cd6886cc] 19704 --- [mall-order-service] [ntainer#2-1-C-1] c.m.o.consumer.SeckillOrderDlqConsumer   : [DLQ-ALERT] topic=seckill-admission-v2.DLQ partition=1 offset=0 orderId=2127312413647839232 userId=8125749167 activityId=2127312293371977728 bucket=-1"
+  ],
+  "first_errors_gateway": [],
+  "diagnostics_gateway": [],
+  "first_errors_seckill": [
+    "2026-11-30T16:03:21.494+08:00 ERROR [traceId=fedc4bc58db143df9290903bf8640edb] 62808 --- [mall-seckill-service] [.1-33182-exec-2] c.m.c.exception.GlobalExceptionHandler   : ϵͳ�쳣 uri=/api/seckill/admissions/2127312345955987456/migrate",
+    "Caused by: java.lang.AbstractMethodError: Receiver class org.redisson.spring.data.connection.RedissonConnection$4 does not define or inherit an implementation of the resolved method 'abstract org.springframework.data.redis.core.ScanIteration doScan(byte[], long, org.springframework.data.redis.core.ScanOptions)' of abstract class org.springframework.data.redis.core.KeyBoundCursor."
+  ],
+  "diagnostics_seckill": [
+    "2026-11-30T16:02:22.150+08:00  INFO [traceId=] 62808 --- [mall-seckill-service] [ntainer#1-2-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-7, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-11-30T16:02:22.168+08:00  INFO [traceId=] 62808 --- [mall-seckill-service] [ntainer#1-3-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-8, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-11-30T16:03:21.494+08:00 ERROR [traceId=fedc4bc58db143df9290903bf8640edb] 62808 --- [mall-seckill-service] [.1-33182-exec-2] c.m.c.exception.GlobalExceptionHandler   : ϵͳ�쳣 uri=/api/seckill/admissions/2127312345955987456/migrate",
+    "jakarta.servlet.ServletException: Handler dispatch failed: java.lang.AbstractMethodError: Receiver class org.redisson.spring.data.connection.RedissonConnection$4 does not define or inherit an implementation of the resolved method 'abstract org.springframework.data.redis.core.ScanIteration doScan(byte[], long, org.springframework.data.redis.core.ScanOptions)' of abstract class org.springframework.data.redis.core.KeyBoundCursor.",
+    "\tat org.apache.catalina.valves.ErrorReportValve.invoke(ErrorReportValve.java:93) ~[tomcat-embed-core-10.1.20.jar!/:na]",
+    "Caused by: java.lang.AbstractMethodError: Receiver class org.redisson.spring.data.connection.RedissonConnection$4 does not define or inherit an implementation of the resolved method 'abstract org.springframework.data.redis.core.ScanIteration doScan(byte[], long, org.springframework.data.redis.core.ScanOptions)' of abstract class org.springframework.data.redis.core.KeyBoundCursor."
+  ],
+  "finished_utc": "2026-11-30T08:03:26.0740908Z"
+}

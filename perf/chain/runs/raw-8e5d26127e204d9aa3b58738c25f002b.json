@@ -1,0 +1,1396 @@
+{
+    "mode":  "raw",
+    "queued_utc":  "2026-11-30T10:56:51.8519434Z",
+    "started_utc":  "2026-11-30T10:56:56.0299836Z",
+    "java_home":  "D:\\java",
+    "floor_gib":  5,
+    "stop_at_free_gib":  5.75,
+    "adaptive":  "false",
+    "pending_age_limit":  "750ms",
+    "receipt_backpressure_enforced":  false,
+    "client_max_inflight":  2048,
+    "sentinel_max_concurrent":  2304,
+    "small_mixed":  "0",
+    "compose_memory_profile":  "standard",
+    "application_jvm_options":  "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+    "artifacts":  {
+                      "mall-seckill-service":  "71A004E120025A118C597908ABFB1A766BB27047F6E41E4DE480A48A7B542FA1",
+                      "mall-gateway":  "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087",
+                      "mall-order-service":  "906F812E661B180B94857020EBCB0EECF9710230051E6856F4F85349C0CF6A07"
+                  },
+    "stages":  [
+                   {
+                       "label":  "warmup",
+                       "result":  {
+                                      "phase":  "calibration",
+                                      "rate":  100,
+                                      "planned":  1200,
+                                      "requested_duration_s":  12,
+                                      "step":  "complete",
+                                      "scheduled":  1200,
+                                      "outcomes":  {
+                                                       "accepted":  1200
+                                                   },
+                                      "measurement_errors":  {
+
+                                                             },
+                                      "measurement_complete":  true,
+                                      "accounting_passed":  true,
+                                      "passes":  true,
+                                      "activity_id":  "2127356331965947904",
+                                      "buy_response_classes":  {
+                                                                   "accepted":  1200
+                                                               },
+                                      "buy_response_examples":  {
+
+                                                                },
+                                      "buy_socket_evidence":  {
+                                                                  "response_new_socket":  5,
+                                                                  "response_reused_socket":  1195,
+                                                                  "failure_phases":  {
+
+                                                                                     },
+                                                                  "failure_sockets":  {
+
+                                                                                      }
+                                                              },
+                                      "timeline":  [
+                                                       {
+                                                           "t_s":  0.452,
+                                                           "lag":  0,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  12,
+                                                                            "jvm_gc_pause_seconds_sum":  0.056,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  126118700,
+                                                                            "kafka_consumer_coordinator_commit_total":  30,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  44,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  0.1618189,
+                                                                            "hikaricp_connections_acquire_seconds_count":  656,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0062523,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  0,
+                                                                              "2":  0,
+                                                                              "3":  0,
+                                                                              "4":  0,
+                                                                              "5":  0,
+                                                                              "6":  0,
+                                                                              "7":  0
+                                                                          },
+                                                           "rows":  1,
+                                                           "users":  1,
+                                                           "ids":  1,
+                                                           "sold":  0,
+                                                           "receipts":  5,
+                                                           "unsettled_receipts":  5,
+                                                           "remaining":  1495,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  94,
+                                                                                      "seconds":  0.02499168
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  31,
+                                                                                      "seconds":  0.010625932
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  0.011,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  44,
+                                                           "accepted":  42
+                                                       },
+                                                       {
+                                                           "t_s":  1.967,
+                                                           "lag":  8,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  12,
+                                                                            "jvm_gc_pause_seconds_sum":  0.056,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  435580900,
+                                                                            "kafka_consumer_coordinator_commit_total":  118,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  192,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  0.637786,
+                                                                            "hikaricp_connections_acquire_seconds_count":  1055,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0072802,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  1,
+                                                                              "1":  0,
+                                                                              "2":  0,
+                                                                              "3":  4,
+                                                                              "4":  0,
+                                                                              "5":  1,
+                                                                              "6":  0,
+                                                                              "7":  2
+                                                                          },
+                                                           "rows":  162,
+                                                           "users":  162,
+                                                           "ids":  162,
+                                                           "sold":  144,
+                                                           "receipts":  170,
+                                                           "unsettled_receipts":  26,
+                                                           "remaining":  1330,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  288,
+                                                                                      "seconds":  0.084662711
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  191,
+                                                                                      "seconds":  0.095939243
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  1.467,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  196,
+                                                           "accepted":  194
+                                                       },
+                                                       {
+                                                           "t_s":  3.378,
+                                                           "lag":  5,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  13,
+                                                                            "jvm_gc_pause_seconds_sum":  0.061,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  739982000,
+                                                                            "kafka_consumer_coordinator_commit_total":  218,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  337,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  1.0170208,
+                                                                            "hikaricp_connections_acquire_seconds_count":  1457,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0082685,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  1,
+                                                                              "1":  1,
+                                                                              "2":  0,
+                                                                              "3":  0,
+                                                                              "4":  0,
+                                                                              "5":  1,
+                                                                              "6":  1,
+                                                                              "7":  1
+                                                                          },
+                                                           "rows":  291,
+                                                           "users":  291,
+                                                           "ids":  291,
+                                                           "sold":  283,
+                                                           "receipts":  301,
+                                                           "unsettled_receipts":  18,
+                                                           "remaining":  1199,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  443,
+                                                                                      "seconds":  0.123012242
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  320,
+                                                                                      "seconds":  0.149905346
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  2.983,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  337,
+                                                           "accepted":  335
+                                                       },
+                                                       {
+                                                           "t_s":  4.773,
+                                                           "lag":  3,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  14,
+                                                                            "jvm_gc_pause_seconds_sum":  0.069,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  956791200,
+                                                                            "kafka_consumer_coordinator_commit_total":  314,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  478,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  1.3466402,
+                                                                            "hikaricp_connections_acquire_seconds_count":  1843,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0102479,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  0,
+                                                                              "2":  1,
+                                                                              "3":  1,
+                                                                              "4":  0,
+                                                                              "5":  0,
+                                                                              "6":  1,
+                                                                              "7":  0
+                                                                          },
+                                                           "rows":  434,
+                                                           "users":  434,
+                                                           "ids":  434,
+                                                           "sold":  427,
+                                                           "receipts":  442,
+                                                           "unsettled_receipts":  15,
+                                                           "remaining":  1058,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  622,
+                                                                                      "seconds":  0.160992843
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  465,
+                                                                                      "seconds":  0.209495148
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  4.39,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  476,
+                                                           "accepted":  475
+                                                       },
+                                                       {
+                                                           "t_s":  6.143,
+                                                           "lag":  4,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  14,
+                                                                            "jvm_gc_pause_seconds_sum":  0.069,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  1111833800,
+                                                                            "kafka_consumer_coordinator_commit_total":  416,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  618,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  1.6511086,
+                                                                            "hikaricp_connections_acquire_seconds_count":  2228,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0116341,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  0,
+                                                                              "2":  0,
+                                                                              "3":  1,
+                                                                              "4":  1,
+                                                                              "5":  0,
+                                                                              "6":  2,
+                                                                              "7":  0
+                                                                          },
+                                                           "rows":  575,
+                                                           "users":  575,
+                                                           "ids":  575,
+                                                           "sold":  565,
+                                                           "receipts":  582,
+                                                           "unsettled_receipts":  17,
+                                                           "remaining":  918,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  790,
+                                                                                      "seconds":  0.193709659
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  604,
+                                                                                      "seconds":  0.270897868
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  5.794,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  614,
+                                                           "accepted":  612
+                                                       },
+                                                       {
+                                                           "t_s":  7.552,
+                                                           "lag":  2,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  15,
+                                                                            "jvm_gc_pause_seconds_sum":  0.074,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  1238908400,
+                                                                            "kafka_consumer_coordinator_commit_total":  514,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  754,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  1.9684954,
+                                                                            "hikaricp_connections_acquire_seconds_count":  2607,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0136229,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  0,
+                                                                              "2":  0,
+                                                                              "3":  0,
+                                                                              "4":  0,
+                                                                              "5":  0,
+                                                                              "6":  2,
+                                                                              "7":  0
+                                                                          },
+                                                           "rows":  710,
+                                                           "users":  710,
+                                                           "ids":  710,
+                                                           "sold":  700,
+                                                           "receipts":  719,
+                                                           "unsettled_receipts":  19,
+                                                           "remaining":  781,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  952,
+                                                                                      "seconds":  0.23301704
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  740,
+                                                                                      "seconds":  0.325890433
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  7.152,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  1,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  754,
+                                                           "accepted":  752
+                                                       },
+                                                       {
+                                                           "t_s":  8.938,
+                                                           "lag":  6,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  15,
+                                                                            "jvm_gc_pause_seconds_sum":  0.074,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  1372529600,
+                                                                            "kafka_consumer_coordinator_commit_total":  619,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  894,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  2.3040004,
+                                                                            "hikaricp_connections_acquire_seconds_count":  2991,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0149146,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  1,
+                                                                              "2":  0,
+                                                                              "3":  1,
+                                                                              "4":  0,
+                                                                              "5":  2,
+                                                                              "6":  1,
+                                                                              "7":  1
+                                                                          },
+                                                           "rows":  852,
+                                                           "users":  852,
+                                                           "ids":  852,
+                                                           "sold":  845,
+                                                           "receipts":  860,
+                                                           "unsettled_receipts":  15,
+                                                           "remaining":  640,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  1128,
+                                                                                      "seconds":  0.274079641
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  883,
+                                                                                      "seconds":  0.403826598
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  8.561,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  4,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  892,
+                                                           "accepted":  891
+                                                       },
+                                                       {
+                                                           "t_s":  10.306,
+                                                           "lag":  2,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  16,
+                                                                            "jvm_gc_pause_seconds_sum":  0.077,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  1498657300,
+                                                                            "kafka_consumer_coordinator_commit_total":  720,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  1033,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  2.6038685,
+                                                                            "hikaricp_connections_acquire_seconds_count":  3375,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0156244,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  0,
+                                                                              "2":  0,
+                                                                              "3":  0,
+                                                                              "4":  0,
+                                                                              "5":  0,
+                                                                              "6":  0,
+                                                                              "7":  2
+                                                                          },
+                                                           "rows":  993,
+                                                           "users":  993,
+                                                           "ids":  993,
+                                                           "sold":  982,
+                                                           "receipts":  997,
+                                                           "unsettled_receipts":  15,
+                                                           "remaining":  503,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  1295,
+                                                                                      "seconds":  0.312838612
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  1022,
+                                                                                      "seconds":  0.460563378
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  9.949,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  0,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  1030,
+                                                           "accepted":  1028
+                                                       },
+                                                       {
+                                                           "t_s":  11.689,
+                                                           "lag":  5,
+                                                           "admitting":  1,
+                                                           "limit":  64,
+                                                           "consumer":  {
+                                                                            "jvm_gc_pause_seconds_count":  16,
+                                                                            "jvm_gc_pause_seconds_sum":  0.077,
+                                                                            "kafka_consumer_commit_sync_time_ns_total":  1594956700,
+                                                                            "kafka_consumer_coordinator_commit_total":  814,
+                                                                            "kafka_consumer_coordinator_rebalance_total":  9,
+                                                                            "process_cpu_usage":  -1,
+                                                                            "mall_order_consumer_to_commit_seconds_count":  1173,
+                                                                            "mall_order_consumer_to_commit_seconds_sum":  2.891266,
+                                                                            "hikaricp_connections_acquire_seconds_count":  3763,
+                                                                            "hikaricp_connections_acquire_seconds_sum":  0.0162642,
+                                                                            "system_cpu_usage":  -1
+                                                                        },
+                                                           "partitions":  {
+                                                                              "0":  0,
+                                                                              "1":  1,
+                                                                              "2":  0,
+                                                                              "3":  0,
+                                                                              "4":  0,
+                                                                              "5":  1,
+                                                                              "6":  1,
+                                                                              "7":  2
+                                                                          },
+                                                           "rows":  1130,
+                                                           "users":  1130,
+                                                           "ids":  1130,
+                                                           "sold":  1120,
+                                                           "receipts":  1138,
+                                                           "unsettled_receipts":  18,
+                                                           "remaining":  362,
+                                                           "frozen":  0,
+                                                           "sql":  {
+                                                                       "lookup":  {
+                                                                                      "count":  1464,
+                                                                                      "seconds":  0.346269565
+                                                                                  },
+                                                                       "insert":  {
+                                                                                      "count":  1160,
+                                                                                      "seconds":  0.518641972
+                                                                                  }
+                                                                   },
+                                                           "seckill_pool_t_s":  11.319,
+                                                           "seckill_pool":  {
+                                                                                "HikariPool-1":  {
+                                                                                                     "pending":  0,
+                                                                                                     "active":  1,
+                                                                                                     "max":  20
+                                                                                                 }
+                                                                            },
+                                                           "scheduled":  1168,
+                                                           "accepted":  1167
+                                                       }
+                                                   ],
+                                      "dispatch_started_utc":  "2026-11-30T10:57:28.805Z",
+                                      "buyer_deadline_ms":  3000,
+                                      "last_buyer_finished_utc":  "2026-11-30T10:57:40.824Z",
+                                      "initial_stock":  1500,
+                                      "memory_stopped":  false,
+                                      "launched":  1200,
+                                      "accepted":  1200,
+                                      "minimum_free_gib":  9.56,
+                                      "max_client_inflight":  5,
+                                      "client_metrics":  {
+                                                             "window_s":  5,
+                                                             "event_loop_delay_resolution_ms":  20,
+                                                             "launched":  1200,
+                                                             "process_cpu_pct":  9.48,
+                                                             "event_loop_delay_samples":  517,
+                                                             "event_loop_delay_p99_ms":  31.31,
+                                                             "event_loop_delay_max_ms":  32.59,
+                                                             "windows":  [
+                                                                             {
+                                                                                 "from_s":  0,
+                                                                                 "to_s":  5.009,
+                                                                                 "planned":  500,
+                                                                                 "scheduled":  499,
+                                                                                 "launched":  499,
+                                                                                 "max_client_inflight":  5,
+                                                                                 "process_cpu_pct":  11.84,
+                                                                                 "event_loop_delay_samples":  213,
+                                                                                 "event_loop_delay_p99_ms":  31.52,
+                                                                                 "event_loop_delay_max_ms":  32.42
+                                                                             },
+                                                                             {
+                                                                                 "from_s":  5.009,
+                                                                                 "to_s":  10.01,
+                                                                                 "planned":  501,
+                                                                                 "scheduled":  501,
+                                                                                 "launched":  501,
+                                                                                 "max_client_inflight":  4,
+                                                                                 "process_cpu_pct":  7.18,
+                                                                                 "event_loop_delay_samples":  217,
+                                                                                 "event_loop_delay_p99_ms":  30.95,
+                                                                                 "event_loop_delay_max_ms":  32.59
+                                                                             },
+                                                                             {
+                                                                                 "from_s":  10.01,
+                                                                                 "to_s":  12.019,
+                                                                                 "planned":  199,
+                                                                                 "scheduled":  200,
+                                                                                 "launched":  200,
+                                                                                 "max_client_inflight":  3,
+                                                                                 "process_cpu_pct":  9.36,
+                                                                                 "event_loop_delay_samples":  85,
+                                                                                 "event_loop_delay_p99_ms":  30.43,
+                                                                                 "event_loop_delay_max_ms":  31.31
+                                                                             }
+                                                                         ]
+                                                         },
+                                      "duration_s":  12.019,
+                                      "accepted_rps":  99.84,
+                                      "admission_p99_ms":  33.38,
+                                      "committed_window":  {
+                                                               "method":  "activity_count_monotonic_v1",
+                                                               "target_ms":  12000,
+                                                               "sent_after_start_ms":  12005.6788,
+                                                               "rows":  1196,
+                                                               "returned_after_start_ms":  12053.597899999999,
+                                                               "allowed_lateness_ms":  250,
+                                                               "within_cutoff_tolerance":  true,
+                                                               "rate_lower_rps":  99.22,
+                                                               "rate_upper_rps":  99.62
+                                                           },
+                                      "kafka_at_cutoff":  {
+                                                              "lag":  3,
+                                                              "admitting":  1,
+                                                              "errors":  {
+
+                                                                         },
+                                                              "sent_after_start_ms":  12010.0888,
+                                                              "returned_after_start_ms":  12012.006
+                                                          },
+                                      "committed_during_window":  1196,
+                                      "committed_window_rps":  99.22,
+                                      "final_sampled_lag":  3,
+                                      "visible_p99_ms":  213.28,
+                                      "visible_sample":  120,
+                                      "visible_missing":  0,
+                                      "visibility_by_send_window":  [
+                                                                        {
+                                                                            "from_s":  0,
+                                                                            "probes":  50,
+                                                                            "missing":  0,
+                                                                            "over_2s":  0,
+                                                                            "p99_ms":  226.76
+                                                                        },
+                                                                        {
+                                                                            "from_s":  5,
+                                                                            "probes":  50,
+                                                                            "missing":  0,
+                                                                            "over_2s":  0,
+                                                                            "p99_ms":  210.87
+                                                                        },
+                                                                        {
+                                                                            "from_s":  10,
+                                                                            "probes":  20,
+                                                                            "missing":  0,
+                                                                            "over_2s":  0,
+                                                                            "p99_ms":  205.16
+                                                                        }
+                                                                    ],
+                                      "full_windows_within_budget":  true,
+                                      "receipt_audit":  {
+                                                            "complete":  true,
+                                                            "pages_verified":  2,
+                                                            "acknowledged":  1200,
+                                                            "matched":  1200,
+                                                            "missing":  0,
+                                                            "committed_unknown":  0,
+                                                            "persisted":  1200,
+                                                            "discrepancies":  0,
+                                                            "discrepancy_reasons":  {
+
+                                                                                    },
+                                                            "committed_unknown_by_client_outcome":  {
+
+                                                                                                    },
+                                                            "committed_unknown_examples":  {
+
+                                                                                           },
+                                                            "discrepancies_by_client_outcome":  {
+
+                                                                                                },
+                                                            "examples":  [
+
+                                                                         ],
+                                                            "passed":  true
+                                                        },
+                                      "stock_left":  300,
+                                      "settled":  {
+                                                      "rows":  1200,
+                                                      "users":  1200,
+                                                      "ids":  1200,
+                                                      "sold":  1200,
+                                                      "receipts":  1200,
+                                                      "unsettled_receipts":  0,
+                                                      "remaining":  300,
+                                                      "frozen":  0
+                                                  },
+                                      "settlement":  {
+                                                         "settled":  {
+                                                                         "rows":  1200,
+                                                                         "users":  1200,
+                                                                         "ids":  1200,
+                                                                         "sold":  1200,
+                                                                         "receipts":  1200,
+                                                                         "unsettled_receipts":  0,
+                                                                         "remaining":  300,
+                                                                         "frozen":  0
+                                                                     },
+                                                         "before_audit":  {
+                                                                              "rows":  1200,
+                                                                              "users":  1200,
+                                                                              "ids":  1200,
+                                                                              "sold":  1200,
+                                                                              "receipts":  1200,
+                                                                              "unsettled_receipts":  0,
+                                                                              "remaining":  300,
+                                                                              "frozen":  0
+                                                                          },
+                                                         "quiet_ms_required":  1000,
+                                                         "elapsed_ms":  1415,
+                                                         "polls":  3,
+                                                         "attempts":  1,
+                                                         "quiet_before_audit":  true,
+                                                         "unchanged_across_audit":  true,
+                                                         "verified":  true
+                                                     },
+                                      "components":  {
+                                                         "mall_order_send_to_commit":  {
+                                                                                           "count":  1196,
+                                                                                           "mean_ms":  44.834,
+                                                                                           "p99_ms":  98.741,
+                                                                                           "bucket_upper_ms":  100
+                                                                                       },
+                                                         "mall_order_send_to_consumer":  {
+                                                                                             "count":  1196,
+                                                                                             "mean_ms":  42.377,
+                                                                                             "p99_ms":  98.628,
+                                                                                             "bucket_upper_ms":  100
+                                                                                         },
+                                                         "mall_order_consumer_to_commit":  {
+                                                                                               "count":  1196,
+                                                                                               "mean_ms":  2.432,
+                                                                                               "p99_ms":  8.555,
+                                                                                               "bucket_upper_ms":  10
+                                                                                           }
+                                                     },
+                                      "consumer_counters":  {
+                                                                "kafka_consumer_commit_sync_time_ns_total":  1534871700,
+                                                                "kafka_consumer_coordinator_commit_total":  835,
+                                                                "mall_order_consumer_to_commit_seconds_sum":  2.9090046000000003,
+                                                                "hikaricp_connections_acquire_seconds_count":  3302,
+                                                                "hikaricp_connections_acquire_seconds_sum":  0.012055499999999999,
+                                                                "kafka_consumer_fetch_manager_records_consumed_total":  1196,
+                                                                "order_schema_explicit_commits":  0,
+                                                                "order_schema_set_autocommit":  1,
+                                                                "order_primary_key_lookups":  1455
+                                                            },
+                                      "mysql_lock_counters":  {
+                                                                  "innodb_row_lock_time":  4779,
+                                                                  "innodb_row_lock_waits":  753,
+                                                                  "inventory_for_update_count":  1200,
+                                                                  "inventory_for_update_microseconds":  930952
+                                                              },
+                                      "fetched_by_client":  {
+                                                                "consumer-order-admission-v2-group-21":  147,
+                                                                "consumer-order-admission-v2-group-22":  162,
+                                                                "consumer-order-admission-v2-group-20":  150,
+                                                                "consumer-order-admission-v2-group-23":  148,
+                                                                "consumer-order-admission-v2-group-24":  162,
+                                                                "consumer-order-admission-v2-group-18":  135,
+                                                                "consumer-order-admission-v2-group-19":  142,
+                                                                "consumer-order-admission-v2-group-17":  150
+                                                            },
+                                      "admission_path":  {
+                                                             "transaction_begin":  {
+                                                                                       "count":  1200,
+                                                                                       "mean_ms":  0.452,
+                                                                                       "p99_ms":  1.815,
+                                                                                       "bucket_upper_ms":  2
+                                                                                   },
+                                                             "inventory_lock":  {
+                                                                                    "count":  1200,
+                                                                                    "mean_ms":  1.302,
+                                                                                    "p99_ms":  9.722,
+                                                                                    "bucket_upper_ms":  10
+                                                                                },
+                                                             "purchase_context":  {
+                                                                                      "count":  1200,
+                                                                                      "mean_ms":  0.809,
+                                                                                      "p99_ms":  3.5,
+                                                                                      "bucket_upper_ms":  5
+                                                                                  },
+                                                             "sql_writes":  {
+                                                                                "count":  1200,
+                                                                                "mean_ms":  2.087,
+                                                                                "p99_ms":  7.692,
+                                                                                "bucket_upper_ms":  10
+                                                                            },
+                                                             "redis_projection":  {
+                                                                                      "count":  1200,
+                                                                                      "mean_ms":  1,
+                                                                                      "p99_ms":  3.167,
+                                                                                      "bucket_upper_ms":  5
+                                                                                  },
+                                                             "transaction_end":  {
+                                                                                     "count":  1200,
+                                                                                     "mean_ms":  1.037,
+                                                                                     "p99_ms":  4.845,
+                                                                                     "bucket_upper_ms":  5
+                                                                                 },
+                                                             "inventory_hold_proxy":  {
+                                                                                          "count":  1200,
+                                                                                          "mean_ms":  5.004,
+                                                                                          "p99_ms":  17.8,
+                                                                                          "bucket_upper_ms":  25
+                                                                                      }
+                                                         },
+                                      "receipt_backlog_rejections":  0,
+                                      "gateway_rejections":  {
+                                                                 "concurrency":  0,
+                                                                 "backlog":  0
+                                                             },
+                                      "seckill_connection_pool":  {
+                                                                      "HikariPool-1":  {
+                                                                                           "acquire":  {
+                                                                                                           "count":  3296,
+                                                                                                           "mean_ms":  0.005,
+                                                                                                           "p99_ms":  null,
+                                                                                                           "bucket_upper_ms":  null
+                                                                                                       },
+                                                                                           "gauge_samples":  9,
+                                                                                           "pending_peak":  {
+                                                                                                                "t_s":  0.011,
+                                                                                                                "pending":  0,
+                                                                                                                "active":  0,
+                                                                                                                "max":  20
+                                                                                                            },
+                                                                                           "active_peak":  {
+                                                                                                               "t_s":  8.561,
+                                                                                                               "pending":  0,
+                                                                                                               "active":  4,
+                                                                                                               "max":  20
+                                                                                                           },
+                                                                                           "max_peak":  {
+                                                                                                            "t_s":  0.011,
+                                                                                                            "pending":  0,
+                                                                                                            "active":  0,
+                                                                                                            "max":  20
+                                                                                                        }
+                                                                                       }
+                                                                  },
+                                      "max_lag":  8
+                                  }
+                   }
+               ],
+    "status":  "interrupted",
+    "cleanup":  true,
+    "smoke":  {
+                  "phase":  "smoke",
+                  "rate":  10,
+                  "planned":  30,
+                  "requested_duration_s":  3,
+                  "step":  "complete",
+                  "scheduled":  30,
+                  "outcomes":  {
+                                   "accepted":  30
+                               },
+                  "measurement_errors":  {
+
+                                         },
+                  "measurement_complete":  true,
+                  "accounting_passed":  true,
+                  "passes":  false,
+                  "activity_id":  "2127356310214287360",
+                  "buy_response_classes":  {
+                                               "accepted":  30
+                                           },
+                  "buy_response_examples":  {
+
+                                            },
+                  "buy_socket_evidence":  {
+                                              "response_new_socket":  1,
+                                              "response_reused_socket":  29,
+                                              "failure_phases":  {
+
+                                                                 },
+                                              "failure_sockets":  {
+
+                                                                  }
+                                          },
+                  "timeline":  [
+                                   {
+                                       "t_s":  0.55,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "consumer":  {
+                                                        "jvm_gc_pause_seconds_count":  10,
+                                                        "jvm_gc_pause_seconds_sum":  0.047,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  0,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9,
+                                                        "kafka_consumer_coordinator_commit_total":  0,
+                                                        "process_cpu_usage":  -1,
+                                                        "mall_order_consumer_to_commit_seconds_count":  0,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0,
+                                                        "hikaricp_connections_acquire_seconds_count":  265,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.0019671,
+                                                        "system_cpu_usage":  -1
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      },
+                                       "rows":  0,
+                                       "users":  0,
+                                       "ids":  0,
+                                       "sold":  0,
+                                       "receipts":  0,
+                                       "unsettled_receipts":  0,
+                                       "remaining":  330,
+                                       "frozen":  0,
+                                       "sql":  {
+
+                                               },
+                                       "seckill_pool_t_s":  0.01,
+                                       "seckill_pool":  {
+                                                            "HikariPool-1":  {
+                                                                                 "pending":  0,
+                                                                                 "active":  0,
+                                                                                 "max":  20
+                                                                             }
+                                                        },
+                                       "scheduled":  5,
+                                       "accepted":  5
+                                   },
+                                   {
+                                       "t_s":  1.89,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "consumer":  {
+                                                        "jvm_gc_pause_seconds_count":  11,
+                                                        "jvm_gc_pause_seconds_sum":  0.053,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  91394100,
+                                                        "kafka_consumer_coordinator_commit_total":  14,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9,
+                                                        "process_cpu_usage":  -1,
+                                                        "mall_order_consumer_to_commit_seconds_count":  16,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0.0680538,
+                                                        "hikaricp_connections_acquire_seconds_count":  387,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.0028655,
+                                                        "system_cpu_usage":  -1
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      },
+                                       "rows":  14,
+                                       "users":  14,
+                                       "ids":  14,
+                                       "sold":  14,
+                                       "receipts":  15,
+                                       "unsettled_receipts":  1,
+                                       "remaining":  315,
+                                       "frozen":  0,
+                                       "sql":  {
+                                                   "lookup":  {
+                                                                  "count":  44,
+                                                                  "seconds":  0.012071759
+                                                              },
+                                                   "insert":  {
+                                                                  "count":  14,
+                                                                  "seconds":  0.005636022
+                                                              }
+                                               },
+                                       "seckill_pool_t_s":  1.569,
+                                       "seckill_pool":  {
+                                                            "HikariPool-1":  {
+                                                                                 "pending":  0,
+                                                                                 "active":  1,
+                                                                                 "max":  20
+                                                                             }
+                                                        },
+                                       "scheduled":  18,
+                                       "accepted":  18
+                                   },
+                                   {
+                                       "t_s":  3.277,
+                                       "lag":  0,
+                                       "admitting":  1,
+                                       "limit":  64,
+                                       "consumer":  {
+                                                        "jvm_gc_pause_seconds_count":  11,
+                                                        "jvm_gc_pause_seconds_sum":  0.053,
+                                                        "kafka_consumer_commit_sync_time_ns_total":  120167100,
+                                                        "kafka_consumer_coordinator_commit_total":  27,
+                                                        "kafka_consumer_coordinator_rebalance_total":  9,
+                                                        "process_cpu_usage":  -1,
+                                                        "mall_order_consumer_to_commit_seconds_count":  29,
+                                                        "mall_order_consumer_to_commit_seconds_sum":  0.1025458,
+                                                        "hikaricp_connections_acquire_seconds_count":  519,
+                                                        "hikaricp_connections_acquire_seconds_sum":  0.0036896,
+                                                        "system_cpu_usage":  -1
+                                                    },
+                                       "partitions":  {
+                                                          "0":  0,
+                                                          "1":  0,
+                                                          "2":  0,
+                                                          "3":  0,
+                                                          "4":  0,
+                                                          "5":  0,
+                                                          "6":  0,
+                                                          "7":  0
+                                                      },
+                                       "rows":  28,
+                                       "users":  28,
+                                       "ids":  28,
+                                       "sold":  27,
+                                       "receipts":  29,
+                                       "unsettled_receipts":  2,
+                                       "remaining":  301,
+                                       "frozen":  0,
+                                       "sql":  {
+                                                   "lookup":  {
+                                                                  "count":  88,
+                                                                  "seconds":  0.023286222
+                                                              },
+                                                   "insert":  {
+                                                                  "count":  29,
+                                                                  "seconds":  0.010096638
+                                                              }
+                                               },
+                                       "seckill_pool_t_s":  2.91,
+                                       "seckill_pool":  {
+                                                            "HikariPool-1":  {
+                                                                                 "pending":  0,
+                                                                                 "active":  0,
+                                                                                 "max":  20
+                                                                             }
+                                                        },
+                                       "scheduled":  30,
+                                       "accepted":  30
+                                   }
+                               ],
+                  "dispatch_started_utc":  "2026-11-30T10:57:23.779Z",
+                  "buyer_deadline_ms":  3000,
+                  "last_buyer_finished_utc":  "2026-11-30T10:57:26.810Z",
+                  "initial_stock":  330,
+                  "memory_stopped":  false,
+                  "launched":  30,
+                  "accepted":  30,
+                  "minimum_free_gib":  9.59,
+                  "max_client_inflight":  1,
+                  "client_metrics":  {
+                                         "window_s":  5,
+                                         "event_loop_delay_resolution_ms":  20,
+                                         "launched":  30,
+                                         "process_cpu_pct":  2.04,
+                                         "event_loop_delay_samples":  107,
+                                         "event_loop_delay_p99_ms":  34.08,
+                                         "event_loop_delay_max_ms":  34.9,
+                                         "windows":  [
+                                                         {
+                                                             "from_s":  0,
+                                                             "to_s":  3.032,
+                                                             "planned":  30,
+                                                             "scheduled":  30,
+                                                             "launched":  30,
+                                                             "max_client_inflight":  1,
+                                                             "process_cpu_pct":  2.04,
+                                                             "event_loop_delay_samples":  107,
+                                                             "event_loop_delay_p99_ms":  34.08,
+                                                             "event_loop_delay_max_ms":  34.9
+                                                         }
+                                                     ]
+                                     },
+                  "duration_s":  3.032,
+                  "accepted_rps":  9.9,
+                  "admission_p99_ms":  45.31,
+                  "committed_window":  {
+                                           "method":  "activity_count_monotonic_v1",
+                                           "target_ms":  3000,
+                                           "sent_after_start_ms":  3009.637200000001,
+                                           "rows":  29,
+                                           "returned_after_start_ms":  3088.4509,
+                                           "allowed_lateness_ms":  250,
+                                           "within_cutoff_tolerance":  true,
+                                           "rate_lower_rps":  9.38,
+                                           "rate_upper_rps":  9.64
+                                       },
+                  "kafka_at_cutoff":  {
+                                          "lag":  0,
+                                          "admitting":  1,
+                                          "errors":  {
+
+                                                     },
+                                          "sent_after_start_ms":  3014.7374999999993,
+                                          "returned_after_start_ms":  3019.356599999999
+                                      },
+                  "committed_during_window":  29,
+                  "committed_window_rps":  9.38,
+                  "final_sampled_lag":  0,
+                  "visible_p99_ms":  349.92,
+                  "visible_sample":  30,
+                  "visible_missing":  0,
+                  "visibility_by_send_window":  [
+                                                    {
+                                                        "from_s":  0,
+                                                        "probes":  30,
+                                                        "missing":  0,
+                                                        "over_2s":  0,
+                                                        "p99_ms":  349.92
+                                                    }
+                                                ],
+                  "full_windows_within_budget":  true,
+                  "receipt_audit":  {
+                                        "complete":  true,
+                                        "pages_verified":  1,
+                                        "acknowledged":  30,
+                                        "matched":  30,
+                                        "missing":  0,
+                                        "committed_unknown":  0,
+                                        "persisted":  30,
+                                        "discrepancies":  0,
+                                        "discrepancy_reasons":  {
+
+                                                                },
+                                        "committed_unknown_by_client_outcome":  {
+
+                                                                                },
+                                        "committed_unknown_examples":  {
+
+                                                                       },
+                                        "discrepancies_by_client_outcome":  {
+
+                                                                            },
+                                        "examples":  [
+
+                                                     ],
+                                        "passed":  true
+                                    },
+                  "stock_left":  300,
+                  "settled":  {
+                                  "rows":  30,
+                                  "users":  30,
+                                  "ids":  30,
+                                  "sold":  30,
+                                  "receipts":  30,
+                                  "unsettled_receipts":  0,
+                                  "remaining":  300,
+                                  "frozen":  0
+                              },
+                  "settlement":  {
+                                     "settled":  {
+                                                     "rows":  30,
+                                                     "users":  30,
+                                                     "ids":  30,
+                                                     "sold":  30,
+                                                     "receipts":  30,
+                                                     "unsettled_receipts":  0,
+                                                     "remaining":  300,
+                                                     "frozen":  0
+                                                 },
+                                     "before_audit":  {
+                                                          "rows":  30,
+                                                          "users":  30,
+                                                          "ids":  30,
+                                                          "sold":  30,
+                                                          "receipts":  30,
+                                                          "unsettled_receipts":  0,
+                                                          "remaining":  300,
+                                                          "frozen":  0
+                                                      },
+                                     "quiet_ms_required":  1000,
+                                     "elapsed_ms":  1375,
+                                     "polls":  3,
+                                     "attempts":  1,
+                                     "quiet_before_audit":  true,
+                                     "unchanged_across_audit":  true,
+                                     "verified":  true
+                                 },
+                  "components":  {
+                                     "mall_order_send_to_commit":  {
+                                                                       "count":  30,
+                                                                       "mean_ms":  52.567,
+                                                                       "p99_ms":  205,
+                                                                       "bucket_upper_ms":  250
+                                                                   },
+                                     "mall_order_send_to_consumer":  {
+                                                                         "count":  30,
+                                                                         "mean_ms":  49.1,
+                                                                         "p99_ms":  205,
+                                                                         "bucket_upper_ms":  250
+                                                                     },
+                                     "mall_order_consumer_to_commit":  {
+                                                                           "count":  30,
+                                                                           "mean_ms":  3.517,
+                                                                           "p99_ms":  20.5,
+                                                                           "bucket_upper_ms":  25
+                                                                       }
+                                 },
+                  "consumer_counters":  {
+                                            "kafka_consumer_commit_sync_time_ns_total":  126118700,
+                                            "kafka_consumer_coordinator_commit_total":  30,
+                                            "mall_order_consumer_to_commit_seconds_sum":  0.1055137,
+                                            "hikaricp_connections_acquire_seconds_count":  287,
+                                            "hikaricp_connections_acquire_seconds_sum":  0.0025105,
+                                            "kafka_consumer_fetch_manager_records_consumed_total":  30,
+                                            "order_schema_explicit_commits":  0,
+                                            "order_schema_set_autocommit":  0,
+                                            "order_primary_key_lookups":  92
+                                        },
+                  "mysql_lock_counters":  {
+                                              "innodb_row_lock_time":  62,
+                                              "innodb_row_lock_waits":  8,
+                                              "inventory_for_update_count":  30,
+                                              "inventory_for_update_microseconds":  5739
+                                          },
+                  "fetched_by_client":  {
+                                            "consumer-order-admission-v2-group-21":  4,
+                                            "consumer-order-admission-v2-group-22":  4,
+                                            "consumer-order-admission-v2-group-20":  4,
+                                            "consumer-order-admission-v2-group-23":  2,
+                                            "consumer-order-admission-v2-group-24":  7,
+                                            "consumer-order-admission-v2-group-18":  0,
+                                            "consumer-order-admission-v2-group-19":  4,
+                                            "consumer-order-admission-v2-group-17":  5
+                                        },
+                  "admission_path":  {
+                                         "transaction_begin":  {
+                                                                   "count":  30,
+                                                                   "mean_ms":  0.493,
+                                                                   "p99_ms":  0.99,
+                                                                   "bucket_upper_ms":  1
+                                                               },
+                                         "inventory_lock":  {
+                                                                "count":  30,
+                                                                "mean_ms":  1.153,
+                                                                "p99_ms":  4.1,
+                                                                "bucket_upper_ms":  5
+                                                            },
+                                         "purchase_context":  {
+                                                                  "count":  30,
+                                                                  "mean_ms":  1.313,
+                                                                  "p99_ms":  4.7,
+                                                                  "bucket_upper_ms":  5
+                                                              },
+                                         "sql_writes":  {
+                                                            "count":  30,
+                                                            "mean_ms":  2.766,
+                                                            "p99_ms":  8.5,
+                                                            "bucket_upper_ms":  10
+                                                        },
+                                         "redis_projection":  {
+                                                                  "count":  30,
+                                                                  "mean_ms":  1.448,
+                                                                  "p99_ms":  4.55,
+                                                                  "bucket_upper_ms":  5
+                                                              },
+                                         "transaction_end":  {
+                                                                 "count":  30,
+                                                                 "mean_ms":  1.122,
+                                                                 "p99_ms":  4.55,
+                                                                 "bucket_upper_ms":  5
+                                                             },
+                                         "inventory_hold_proxy":  {
+                                                                      "count":  30,
+                                                                      "mean_ms":  6.834,
+                                                                      "p99_ms":  22.75,
+                                                                      "bucket_upper_ms":  25
+                                                                  }
+                                     },
+                  "receipt_backlog_rejections":  0,
+                  "gateway_rejections":  {
+                                             "concurrency":  0,
+                                             "backlog":  0
+                                         },
+                  "seckill_connection_pool":  {
+                                                  "HikariPool-1":  {
+                                                                       "acquire":  {
+                                                                                       "count":  159,
+                                                                                       "mean_ms":  0.019,
+                                                                                       "p99_ms":  null,
+                                                                                       "bucket_upper_ms":  null
+                                                                                   },
+                                                                       "gauge_samples":  3,
+                                                                       "pending_peak":  {
+                                                                                            "t_s":  0.01,
+                                                                                            "pending":  0,
+                                                                                            "active":  0,
+                                                                                            "max":  20
+                                                                                        },
+                                                                       "active_peak":  {
+                                                                                           "t_s":  1.569,
+                                                                                           "pending":  0,
+                                                                                           "active":  1,
+                                                                                           "max":  20
+                                                                                       },
+                                                                       "max_peak":  {
+                                                                                        "t_s":  0.01,
+                                                                                        "pending":  0,
+                                                                                        "active":  0,
+                                                                                        "max":  20
+                                                                                    }
+                                                                   }
+                                              },
+                  "max_lag":  0
+              },
+    "ladder_stop":  "configured_ceiling",
+    "ladder_rates":  [
+                         315,
+                         340,
+                         365,
+                         390,
+                         415
+                     ],
+    "error":  "reconcile_and_observe: Incomplete measurement: commit_cutoff: Deadline count missing or outside recorded timing tolerance; seckill: GET 33182/actuator/prometheus?includedNames=mall_seckill_admission_path_seconds_bucket,mall_seckill_admission_path_seconds_sum,hikaricp_connections_acquire_seconds_count,hikaricp_connections_acquire_seconds_sum,hikaricp_connections_acquire_seconds_bucket,hikaricp_connections_pending,hikaricp_connections_active,hikaricp_connections_max [6000ms] (2 attempts): The operation was aborted | The operation was aborted; receiptRejected: GET 33182/actuator/metrics/mall.seckill.admission.backlog.rejected [6000ms] (2 attempts): The operation was aborted | The operation was aborted; guard_counters: Missing or reset admission rejection counters",
+    "first_errors_order":  [
+
+                           ],
+    "diagnostics_order":  [
+                              "2026-11-30T18:57:52.047+08:00  WARN [traceId=69c92661a0034bddb99fe119255bbc03] 57664 --- [mall-order-service] [.1-33183-exec-4] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428409774080 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.076+08:00  WARN [traceId=ec5c9582754d4fe6aaa3bd80c0367761] 57664 --- [mall-order-service] [.1-33183-exec-2] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356426987905024 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.087+08:00  WARN [traceId=39727388f2d2499bb0119db92846db9b] 57664 --- [mall-order-service] [.1-33183-exec-9] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.099+08:00  WARN [traceId=19eaffc699dd419abbe6fd7627cb1d65] 57664 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356427742879745 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.176+08:00  WARN [traceId=8fcd733fbc944e77a5b4b214dd8339b1] 57664 --- [mall-order-service] [1-33183-exec-10] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.242+08:00  WARN [traceId=5d95e4ccad434ad8ae1ba6eec680ed7e] 57664 --- [mall-order-service] [.1-33183-exec-1] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356429265412097 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.262+08:00  WARN [traceId=3a77402ca37d4b1c918bd8a03b5c3b34] 57664 --- [mall-order-service] [.1-33183-exec-7] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.334+08:00  WARN [traceId=083761c8e4b24ff6b2175aa9d3fe11c6] 57664 --- [mall-order-service] [.1-33183-exec-4] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356429265412097 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.350+08:00  WARN [traceId=5112d24b30164944af5adb93abf78793] 57664 --- [mall-order-service] [.1-33183-exec-2] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.422+08:00  WARN [traceId=b139685fa5af46f69e04e46cbf63a458] 57664 --- [mall-order-service] [.1-33183-exec-9] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356429265412097 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.437+08:00  WARN [traceId=d43beb7628dd4b1290eb64a0f3af4ee7] 57664 --- [mall-order-service] [.1-33183-exec-5] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?",
+                              "2026-11-30T18:57:52.525+08:00  WARN [traceId=9a766dc711c64da29a99d269f3fdcbfd] 57664 --- [mall-order-service] [.1-33183-exec-8] c.m.c.exception.GlobalExceptionHandler   : 涓氬姟寮傚父 uri=/api/orders/2127356428799844352 code=3001 msg=璁㈠崟涓嶅瓨鍦?"
+                          ],
+    "first_errors_gateway":  [
+
+                             ],
+    "diagnostics_gateway":  [
+
+                            ],
+    "first_errors_seckill":  [
+                                 "2026-11-30T18:58:39.183+08:00 ERROR [traceId=182a1fca8f554e86892e7c035b3c61e7] 38076 --- [mall-seckill-service] [1-33182-exec-62] c.m.c.exception.GlobalExceptionHandler   : 系统异常 uri=/actuator/prometheus",
+                                 "Caused by: org.apache.catalina.connector.ClientAbortException: java.io.IOException: 你的主机中的软件中止了一个已建立的连接。",
+                                 "Caused by: java.io.IOException: 你的主机中的软件中止了一个已建立的连接。",
+                                 "2026-11-30T18:58:39.183+08:00 ERROR [traceId=502b80ea9d0e4703a9e1deeac5228a9a] 38076 --- [mall-seckill-service] [-33182-exec-179] c.m.c.exception.GlobalExceptionHandler   : 系统异常 uri=/actuator/prometheus",
+                                 "Caused by: org.apache.catalina.connector.ClientAbortException: java.io.IOException: 你的主机中的软件中止了一个已建立的连接。",
+                                 "Caused by: java.io.IOException: 你的主机中的软件中止了一个已建立的连接。"
+                             ],
+    "diagnostics_seckill":  [
+                                "\tat org.springframework.web.servlet.DispatcherServlet.processHandlerException(DispatcherServlet.java:1357) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.apache.catalina.valves.ErrorReportValve.invoke(ErrorReportValve.java:93) ~[tomcat-embed-core-10.1.20.jar!/:na]",
+                                "2026-11-30T18:58:39.193+08:00  WARN [traceId=182a1fca8f554e86892e7c035b3c61e7] 38076 --- [mall-seckill-service] [1-33182-exec-62] .m.m.a.ExceptionHandlerExceptionResolver : Failure in @ExceptionHandler com.mall.common.exception.GlobalExceptionHandler#handleException(Exception, HttpServletRequest, HttpServletResponse)",
+                                "org.springframework.http.converter.HttpMessageNotWritableException: No converter for [class com.mall.common.R] with preset Content-Type \u0027text/plain;version=0.0.4;charset=utf-8\u0027",
+                                "\tat org.springframework.web.servlet.mvc.method.annotation.ExceptionHandlerExceptionResolver.doResolveHandlerMethodException(ExceptionHandlerExceptionResolver.java:432) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.springframework.web.servlet.handler.AbstractHandlerMethodExceptionResolver.doResolveException(AbstractHandlerMethodExceptionResolver.java:74) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.springframework.web.servlet.handler.AbstractHandlerExceptionResolver.resolveException(AbstractHandlerExceptionResolver.java:175) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.springframework.web.servlet.handler.HandlerExceptionResolverComposite.resolveException(HandlerExceptionResolverComposite.java:80) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.springframework.web.servlet.DispatcherServlet.processHandlerException(DispatcherServlet.java:1357) ~[spring-webmvc-6.1.6.jar!/:6.1.6]",
+                                "\tat org.apache.catalina.valves.ErrorReportValve.invoke(ErrorReportValve.java:93) ~[tomcat-embed-core-10.1.20.jar!/:na]",
+                                "2026-11-30T18:58:39.196+08:00  WARN [traceId=182a1fca8f554e86892e7c035b3c61e7] 38076 --- [mall-seckill-service] [1-33182-exec-62] .w.s.m.s.DefaultHandlerExceptionResolver : Resolved [org.springframework.web.context.request.async.AsyncRequestNotUsableException: ServletOutputStream failed to flush: java.io.IOException: 浣犵殑涓绘満涓殑杞欢涓浜嗕竴涓凡寤虹珛鐨勮繛鎺ャ€俔",
+                                "2026-11-30T18:58:39.196+08:00  WARN [traceId=502b80ea9d0e4703a9e1deeac5228a9a] 38076 --- [mall-seckill-service] [-33182-exec-179] .w.s.m.s.DefaultHandlerExceptionResolver : Resolved [org.springframework.web.context.request.async.AsyncRequestNotUsableException: ServletOutputStream failed to flush: java.io.IOException: 浣犵殑涓绘満涓殑杞欢涓浜嗕竴涓凡寤虹珛鐨勮繛鎺ャ€俔"
+                            ],
+    "finished_utc":  "2026-11-30T10:58:50.6876720Z"
+}

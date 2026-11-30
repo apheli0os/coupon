@@ -1,0 +1,220 @@
+{
+  "startedUtc": "2026-11-30T07:59:31.346Z",
+  "passed": true,
+  "cluster": "MySQL Group Replication single primary",
+  "endpoint": "MySQL Router metadata-cache PRIMARY",
+  "limitsMiB": {
+    "eachMysql": 736,
+    "networkNamespace": 24
+  },
+  "reserveGiB": 5,
+  "minimumFreeGiB": 7.416,
+  "acknowledgedBefore": [
+    "before-0",
+    "before-1",
+    "before-2",
+    "before-3",
+    "before-4",
+    "before-5",
+    "before-6",
+    "before-7"
+  ],
+  "attempts": [
+    {
+      "ms": 1817,
+      "error": "mysql exit=null  "
+    },
+    {
+      "ms": 3740,
+      "error": "mysql exit=null  "
+    },
+    {
+      "ms": 5676,
+      "error": "mysql exit=null  "
+    },
+    {
+      "ms": 7608,
+      "error": "mysql exit=null  "
+    },
+    {
+      "ms": 9238,
+      "error": "mysql exit=1 ERROR 2013 (HY000): Lost connection to MySQL server at 'reading initial communication packet', system error: 0\r\n "
+    }
+  ],
+  "checks": {
+    "confirmedGtidSubset": true,
+    "matchedAfterPromotion": 10,
+    "formerWriterRejected": true,
+    "rejoinedMemberMatched": 10,
+    "minority": {
+      "observedMs": 9608,
+      "survivingNodes": 1,
+      "readOnly": true,
+      "acknowledged": 0,
+      "endpointFailures": [
+        "mysql exit=1 ERROR 2013 (HY000): Lost connection to MySQL server at 'waiting for initial communication packet', system error: 10060\r\n ",
+        "mysql exit=1 ERROR 2013 (HY000): Lost connection to MySQL server at 'waiting for initial communication packet', system error: 10060\r\n ",
+        "mysql exit=1 ERROR 2013 (HY000): Lost connection to MySQL server at 'reading initial communication packet', system error: 0\r\n "
+      ]
+    }
+  },
+  "stage": "completed",
+  "mysqlImageId": "sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b",
+  "routerVersion": "MySQL Router  Ver 8.0.40 for Win64 on x86_64 (MySQL Community - GPL)",
+  "shellVersion": "mysqlsh   Ver 8.0.40 for Win64 on x86_64 - for MySQL 8.0.40 (MySQL Community Server (GPL))",
+  "redisImageId": "sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335",
+  "http": {
+    "route": "POST /api/orders/{orderId}/pay then GET detail/payment via the original gateway",
+    "owner": 734121,
+    "backend": "MySQL Router read-write endpoint",
+    "kafkaConsumersEnabled": false,
+    "attempts": [
+      {
+        "ms": 3318,
+        "result": "The operation was aborted due to timeout"
+      },
+      {
+        "ms": 3575,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 3816,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 4066,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 4312,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 4559,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 4809,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 5054,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 8489,
+        "result": "The operation was aborted due to timeout"
+      },
+      {
+        "ms": 8739,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 8987,
+        "result": "POST HTTP=200 business=9003"
+      },
+      {
+        "ms": 9232,
+        "result": "POST HTTP=200 business=9003"
+      }
+    ],
+    "rows": [
+      {
+        "id": "ha-http-before-a",
+        "amount": "19.27",
+        "orderState": "PAID",
+        "channelRows": 1,
+        "ledgerRows": 1
+      },
+      {
+        "id": "ha-http-before-b",
+        "amount": "24.81",
+        "orderState": "PAID",
+        "channelRows": 1,
+        "ledgerRows": 1
+      },
+      {
+        "id": "ha-http-retry",
+        "amount": "37.45",
+        "orderState": "PAID",
+        "channelRows": 1,
+        "ledgerRows": 1
+      }
+    ],
+    "artifacts": {
+      "mall-order-service": "7c89f5bce9018d23856a0d6d6b0d1bcd0bf4f941968d3df9bd8ec1424ed68e28",
+      "mall-gateway": "fe078817dff57d95ebefdcd92e9b921383301c6e2925699feb96aba6c5749087"
+    },
+    "jvmMaxHeapMiB": {
+      "order": 160,
+      "gateway": 144
+    },
+    "preFaultConfirmed": 2,
+    "firstAcknowledgedPostMs": 9488,
+    "verifiedAttemptPostMs": 9488,
+    "verifiedHttpReadMs": 9512,
+    "firstVerifiedBusinessMs": 9612,
+    "recoveredUuid": "046e66e2-ec94-11f1-8d48-3638f6805e64",
+    "repeatedPostMatched": true,
+    "orderChannelLedgerCounts": [
+      3,
+      3,
+      3
+    ]
+  },
+  "initialTopology": [
+    "fb3ffe3a-ec93-11f1-817c-3638f6805e64|PRIMARY|ONLINE|0|BEFORE_ON_PRIMARY_FAILOVER",
+    "ffce897b-ec93-11f1-91a7-3638f6805e64|SECONDARY|ONLINE|1|BEFORE_ON_PRIMARY_FAILOVER",
+    "046e66e2-ec94-11f1-8d48-3638f6805e64|SECONDARY|ONLINE|1|BEFORE_ON_PRIMARY_FAILOVER"
+  ],
+  "originalView": "17960255998086069:3",
+  "confirmedGtidSet": "0a3e2ed4-ec94-11f1-a9f0-3638f6805e64:1-116,0a3e3ce1-ec94-11f1-a9f0-3638f6805e64:1-3",
+  "jdbc": {
+    "warmConnections": 2,
+    "maxPool": 2,
+    "acquireMs": 1600,
+    "validationMs": 750,
+    "socketMs": 1200,
+    "attemptedKey": "after-pool",
+    "driver": "Connector/J 8.3.0",
+    "pool": "HikariCP 5.0.1",
+    "attempts": [
+      {
+        "ms": 1328,
+        "sqlStateAndCode": "08S01 0"
+      },
+      {
+        "ms": 3102,
+        "sqlStateAndCode": "08S01 0"
+      },
+      {
+        "ms": 4867,
+        "sqlStateAndCode": "08S01 0"
+      },
+      {
+        "ms": 6629,
+        "sqlStateAndCode": "08S01 0"
+      },
+      {
+        "ms": 8396,
+        "sqlStateAndCode": "08S01 0"
+      }
+    ],
+    "firstConfirmedMs": 9894
+  },
+  "pauseConfirmedMs": 104,
+  "firstNewWriteMs": 9505,
+  "newView": "17960255998086069:4",
+  "laggedCandidate": {
+    "staleCandidates": 2,
+    "electedCandidate": 0,
+    "electionObservedMs": 6956,
+    "staleReadWithheld": true,
+    "staleWriteUnconfirmed": true,
+    "applierReleasedMs": 9435,
+    "firstConfirmedMs": 11058,
+    "confirmedSubsetAfterCatchup": true
+  },
+  "cleanupVerified": true,
+  "completedUtc": "2026-11-30T08:01:17.935Z"
+}

@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 const assert = require('node:assert/strict');
 const { performance } = require('node:perf_hooks');
-const { businessClient } = require('./mysql-ha-http.cjs');
+const { businessClient, javaExecutable, javaScratchOptions, isolatedJavaEnvironment, stopChild } = require('./mysql-ha-http.cjs');
 
 const argumentsReceived = process.argv.slice(2);
 if (argumentsReceived.some(a => a !== '--business-http') || argumentsReceived.length > 1) {
@@ -214,9 +214,10 @@ async function openPool(oldUuid) {
   const settings = { warmConnections: 2, maxPool: 2, acquireMs: 1600, validationMs: 750, socketMs: 1200,
     attemptedKey: 'after-pool', driver: 'Connector/J 8.3.0', pool: 'HikariCP 5.0.1', attempts: [] };
   results.jdbc = settings;
-  poolProc = spawn(process.env.BENCH_JAVA || 'java', ['-Xmx48m', '-XX:MaxMetaspaceSize=80m', '-XX:ActiveProcessorCount=1',
+  poolProc = spawn(javaExecutable(env), ['-Xmx48m', '-XX:MaxMetaspaceSize=80m', '-XX:ActiveProcessorCount=1',
+    ...javaScratchOptions(scratch),
     '-cp', classpath, '--source', '17', join(__dirname, 'MysqlHaPoolProbe.java'), String(routerPort), oldUuid],
-    { windowsHide: true, env, cwd: scratch, signal: abort.signal });
+    { windowsHide: true, env: isolatedJavaEnvironment(env, scratch, { keepMysqlPassword: true }), cwd: scratch, signal: abort.signal });
   const lines = createInterface({ input: poolProc.stdout });
   let ready = false, failure = '', stderr = '', confirmed, start = 0;
   poolProc.stderr.setEncoding('utf8').on('data', s => { stderr = (stderr + s).slice(-1500); });
@@ -413,32 +414,34 @@ async function main() {
     results.passed = true;
   } catch (error) {
     results.error = (abort.signal.aborted ? abort.signal.reason.message : error.message).replaceAll(password, '[redacted]');
+    if (!abort.signal.aborted) abort.abort(error);
     if (business) results.httpDiagnostics = business.diagnostics();
     results.diagnostics = await failureDiagnostics();
   } finally {
     clearTimeout(timeout);
     clearInterval(clock);
-    if (business) await business.stop();
-    for (const child of [poolProc, routerProc]) {
-      if (!child || child.exitCode !== null || child.signalCode !== null) continue;
-      const stopped = new Promise(done => child.once('close', done));
-      child.kill();
-      await stopped;
-    }
+    const stopped = await Promise.allSettled([business?.stop(), stopChild(poolProc), stopChild(routerProc)]);
+    const cleanupErrors = stopped.filter(result => result.status === 'rejected').map(result => result.reason.message);
     try {
       const cleanupNodes = [...ownedNodes].reverse().concat(id + '-net');
       if (httpMode) cleanupNodes.unshift(id + '-redis');
       for (const name of cleanupNodes) {
-        const row = await docker(['ps', '-aq', '--filter', 'label=' + label, '--filter', 'name=^/' + name + '$'], { cleanup: true });
-        if (!row) continue;
-        assert.match(row, /^[a-f0-9]{12,64}$/);
-        const paused = await docker(['inspect', '-f', '{{.State.Paused}}', row], { cleanup: true });
-        if (paused === 'true') await docker(['unpause', row], { cleanup: true });
-        await docker(['rm', '-fv', row], { cleanup: true });
+        try {
+          const row = await docker(['ps', '-aq', '--filter', 'label=' + label, '--filter', 'name=^/' + name + '$'], { cleanup: true });
+          if (!row) continue;
+          assert.match(row, /^[a-f0-9]{12,64}$/);
+          const paused = await docker(['inspect', '-f', '{{.State.Paused}}', row], { cleanup: true });
+          if (paused === 'true') await docker(['unpause', row], { cleanup: true });
+          await docker(['rm', '-fv', row], { cleanup: true });
+        } catch (cleanup) { cleanupErrors.push(name + ' ' + cleanup.message); }
       }
       assert.equal(await docker(['ps', '-aq', '--filter', 'label=' + label], { cleanup: true }), '');
-      results.cleanupVerified = true;
-    } catch (cleanup) { results.passed = false; results.cleanupError = cleanup.message; }
+    } catch (cleanup) { cleanupErrors.push(cleanup.message); }
+    results.cleanupVerified = cleanupErrors.length === 0;
+    if (cleanupErrors.length) {
+      results.passed = false;
+      results.cleanupError = cleanupErrors.join(' | ');
+    }
     results.minimumFreeGiB = +results.minimumFreeGiB.toFixed(3);
     results.completedUtc = new Date().toISOString();
     const actual = fs.realpathSync(scratch);

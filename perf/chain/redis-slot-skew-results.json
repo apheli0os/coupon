@@ -1,0 +1,243 @@
+{
+  "started_utc": "2026-11-30T07:54:04.433Z",
+  "image": "redis:7.2-alpine",
+  "lua_sha1": "068ab360ca8b5b0641c47468c806a46c2c54f833",
+  "memory_limit_mib_per_node": 48,
+  "reserve_gib": 5,
+  "phases": [
+    {
+      "name": "one_hot_activity",
+      "confirmed_projection_changes": 96,
+      "evalsha_calls_by_primary": [
+        96,
+        0,
+        0
+      ],
+      "activities": [
+        {
+          "activity": 710001,
+          "slot": 3033,
+          "primary": 0,
+          "changes": 96,
+          "remaining": 4,
+          "buckets": [
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "status": "D:96:4"
+        }
+      ]
+    },
+    {
+      "name": "three_activities_skewed",
+      "confirmed_projection_changes": 96,
+      "evalsha_calls_by_primary": [
+        76,
+        10,
+        10
+      ],
+      "activities": [
+        {
+          "activity": 711002,
+          "slot": 3342,
+          "primary": 0,
+          "changes": 76,
+          "remaining": 24,
+          "buckets": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            2,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "status": "D:76:24"
+        },
+        {
+          "activity": 711003,
+          "slot": 7471,
+          "primary": 1,
+          "changes": 10,
+          "remaining": 90,
+          "buckets": [
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "status": "D:10:90"
+        },
+        {
+          "activity": 711000,
+          "slot": 11596,
+          "primary": 2,
+          "changes": 10,
+          "remaining": 90,
+          "buckets": [
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            6,
+            5,
+            5,
+            5,
+            5,
+            5,
+            5
+          ],
+          "status": "D:10:90"
+        }
+      ]
+    },
+    {
+      "name": "three_activities_balanced",
+      "confirmed_projection_changes": 96,
+      "evalsha_calls_by_primary": [
+        32,
+        32,
+        32
+      ],
+      "activities": [
+        {
+          "activity": 712003,
+          "slot": 1779,
+          "primary": 0,
+          "changes": 32,
+          "remaining": 68,
+          "buckets": [
+            5,
+            5,
+            5,
+            5,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ],
+          "status": "D:32:68"
+        },
+        {
+          "activity": 712001,
+          "slot": 9905,
+          "primary": 1,
+          "changes": 32,
+          "remaining": 68,
+          "buckets": [
+            5,
+            5,
+            5,
+            5,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ],
+          "status": "D:32:68"
+        },
+        {
+          "activity": 712000,
+          "slot": 13968,
+          "primary": 2,
+          "changes": 32,
+          "remaining": 68,
+          "buckets": [
+            5,
+            5,
+            5,
+            5,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4,
+            4
+          ],
+          "status": "D:32:68"
+        }
+      ]
+    }
+  ],
+  "passed": true,
+  "cleanup": true,
+  "image_id": "sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335",
+  "primaries": [
+    {
+      "from": 0,
+      "to": 5460
+    },
+    {
+      "from": 5461,
+      "to": 10922
+    },
+    {
+      "from": 10923,
+      "to": 16383
+    }
+  ],
+  "minimum_free_gib": 6.348,
+  "finished_utc": "2026-11-30T07:54:17.688Z"
+}

@@ -22,7 +22,7 @@ Docker Compose 单机编排用于本地 demo，HA 验证用 `docker-compose-ha.y
 | 流量治理 | Sentinel + Gateway RateLimiter | 网关与服务双层限流 |
 | 远程调用 | OpenFeign + Resilience4j | 服务间调用与降级 |
 | 数据层 | MySQL 8、MyBatis-Plus、Flyway、ShardingSphere 5.5 | 持久化、数据库版本管理、2 库×4 表分片 |
-| 缓存/并发 | Redis 7、Redisson、Lua、Caffeine | 多级缓存、库存分桶预扣、分布式锁 |
+| 缓存/并发 | Redis 7、Redisson、Lua、Caffeine | 多级缓存、领券预占、秒杀库存投影、分布式锁 |
 | 消息队列 | Kafka 3.7（KRaft） | 削峰、异步落库、Token 幂等、死信队列、定时关单 |
 | 可观测性 | Actuator + Prometheus + Grafana + Alertmanager | 业务指标、health/liveness/readiness、Dashboard、告警分级路由 |
 | 前端 | Vue 3 + TypeScript + Vite + Element Plus | 运营管理台（券模板/领券/秒杀/订单/监控中心） |
@@ -36,7 +36,7 @@ mall-coupon-platform
 ├── mall-gateway             网关        :8080  JWT 鉴权、限流、路由、跨域
 ├── mall-common              公共模块          统一响应/异常、JWT、上下文、多级缓存、Lua、雪花ID、指标、MQ 消息体
 ├── mall-coupon-service      优惠券服务  :8081  券模板、领券（Kafka 异步落库）、核销、过期
-├── mall-seckill-service     秒杀服务    :8082  活动发布、库存分桶预热、抢购预扣、Kafka 投递
+├── mall-seckill-service     秒杀服务    :8082  活动发布、MySQL 抢购回执与库存、Redis 库存投影、Kafka 投递
 └── mall-order-service       订单服务    :8083  Kafka 消费落单、幂等、定时关单、死信兜底
 ```
 

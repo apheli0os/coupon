@@ -145,6 +145,6 @@ docker inspect coupon-bench-broker  →  OOMKilled=true, ExitCode=137
 
 1. 压测为本机单机 Docker，QPS 受压测机网卡/文件描述符/JVM 堆限制；报告测的是「本机 X 并发下的表现」，不是服务绝对容量上限。
 2. Kafka 为单副本 KRaft，未验证多副本 ISR 选举与分区重平衡下的行为；生产应配 ≥3 副本 + min.insync.replicas=2。
-3. 分桶库存（16 桶）在单 Redis 实例上无法体现 Cluster 打散效果，仅验证分桶逻辑正确性；真实热点打散需 Redis Cluster 多主节点。
+3. 同一场活动的 16 个库存桶共享 `{activityId}` 哈希槽。在三主 Redis Cluster 的后续对照中，单场的 96 次投影更新都由同一个主节点执行。将三场活动分别放在三个主节点、各更新 32 次，每个节点才各自执行 32 次。[物理节点计数](chain/redis-slot-skew-results.json)
 4. MQ 异步化带来秒级最终一致性延迟：用户领券/秒杀接口返回成功后，DB 落库由消费者异步追赶，存在短暂窗口；已通过 token + 唯一索引 + DLQ + 定时对账保证最终一致与不超卖。
 5. 削峰依赖 Kafka 分区数（当前 8）与消费者并发；突发流量超过消费能力会产生 lag，需监控 consumer lag 并动态扩分区/消费者。

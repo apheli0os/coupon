@@ -1,0 +1,6076 @@
+{
+  "mode": "ha",
+  "queued_utc": "2026-11-30T08:03:26.4549593Z",
+  "started_utc": "2026-11-30T08:03:32.7247938Z",
+  "java_home": "C:\\Program Files\\Java\\jdk-17",
+  "floor_gib": 5.0,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "1",
+  "compose_memory_profile": "compact",
+  "application_jvm_options": "-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2",
+  "artifacts": {
+    "mall-seckill-service": "94454D9BFC69C4545BF2A953165CBAA79B3071F5777BFEFD947E539C2D10FEBA",
+    "mall-gateway": "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087",
+    "mall-order-service": "7C89F5BCE9018D23856A0D6D6B0D1BCD0BF4F941968D3DF9BD8EC1424ED68E28"
+  },
+  "stages": [
+    {
+      "label": "warmup",
+      "result": {
+        "phase": "calibration",
+        "rate": 100,
+        "planned": 1200,
+        "requested_duration_s": 12,
+        "step": "complete",
+        "scheduled": 1200,
+        "outcomes": {
+          "accepted": 1200
+        },
+        "measurement_errors": {},
+        "measurement_complete": true,
+        "accounting_passed": true,
+        "passes": true,
+        "activity_id": "2127312705646895104",
+        "timeline": [
+          {
+            "t_s": 0.133,
+            "lag": 0,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 20,
+              "jvm_gc_pause_seconds_sum": 0.254,
+              "process_cpu_usage": 0.045031582496492396,
+              "hikaricp_connections_acquire_seconds_count": 544,
+              "hikaricp_connections_acquire_seconds_sum": 0.0079312,
+              "kafka_consumer_commit_sync_time_ns_total": 137631100,
+              "mall_order_consumer_to_commit_seconds_count": 34,
+              "mall_order_consumer_to_commit_seconds_sum": 0.1628047,
+              "system_cpu_usage": 0.3660066888503556,
+              "kafka_consumer_coordinator_commit_total": 34,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "rows": 0,
+            "users": 0,
+            "ids": 0,
+            "sold": 0,
+            "receipts": 4,
+            "unsettled_receipts": 4,
+            "remaining": 1496,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 92,
+                "seconds": 0.023162019
+              },
+              "insert": {
+                "count": 30,
+                "seconds": 0.009925257
+              }
+            },
+            "seckill_pool_t_s": 0.011,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 0,
+                "max": 20
+              }
+            },
+            "scheduled": 12,
+            "accepted": 10
+          },
+          {
+            "t_s": 1.263,
+            "lag": 5,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 21,
+              "jvm_gc_pause_seconds_sum": 0.259,
+              "process_cpu_usage": 0.0745296022747097,
+              "hikaricp_connections_acquire_seconds_count": 844,
+              "hikaricp_connections_acquire_seconds_sum": 0.00912,
+              "kafka_consumer_commit_sync_time_ns_total": 369824600,
+              "mall_order_consumer_to_commit_seconds_count": 142,
+              "mall_order_consumer_to_commit_seconds_sum": 0.4614533,
+              "system_cpu_usage": 0.5658793877511357,
+              "kafka_consumer_coordinator_commit_total": 109,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 2,
+              "1": 2,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 1
+            },
+            "rows": 107,
+            "users": 107,
+            "ids": 107,
+            "sold": 98,
+            "receipts": 116,
+            "unsettled_receipts": 18,
+            "remaining": 1383,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 221,
+                "seconds": 0.051048292
+              },
+              "insert": {
+                "count": 137,
+                "seconds": 0.046438076
+              }
+            },
+            "seckill_pool_t_s": 1.145,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 0,
+                "max": 20
+              }
+            },
+            "scheduled": 125,
+            "accepted": 124
+          },
+          {
+            "t_s": 2.401,
+            "lag": 2,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 21,
+              "jvm_gc_pause_seconds_sum": 0.259,
+              "process_cpu_usage": 0.06875478203259992,
+              "hikaricp_connections_acquire_seconds_count": 1161,
+              "hikaricp_connections_acquire_seconds_sum": 0.0099239,
+              "kafka_consumer_commit_sync_time_ns_total": 558462300,
+              "mall_order_consumer_to_commit_seconds_count": 260,
+              "mall_order_consumer_to_commit_seconds_sum": 0.7525019,
+              "system_cpu_usage": 0.551531416110582,
+              "kafka_consumer_coordinator_commit_total": 187,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 1,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 1
+            },
+            "rows": 220,
+            "users": 220,
+            "ids": 220,
+            "sold": 213,
+            "receipts": 228,
+            "unsettled_receipts": 13,
+            "remaining": 1271,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 361,
+                "seconds": 0.081533997
+              },
+              "insert": {
+                "count": 252,
+                "seconds": 0.08743428
+              }
+            },
+            "seckill_pool_t_s": 2.275,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 1,
+                "max": 20
+              }
+            },
+            "scheduled": 239,
+            "accepted": 237
+          },
+          {
+            "t_s": 3.533,
+            "lag": 2,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 22,
+              "jvm_gc_pause_seconds_sum": 0.267,
+              "process_cpu_usage": 0.07377818906015358,
+              "hikaricp_connections_acquire_seconds_count": 1477,
+              "hikaricp_connections_acquire_seconds_sum": 0.010779,
+              "kafka_consumer_commit_sync_time_ns_total": 722368400,
+              "mall_order_consumer_to_commit_seconds_count": 374,
+              "mall_order_consumer_to_commit_seconds_sum": 1.0112474,
+              "system_cpu_usage": 0.5247851719535016,
+              "kafka_consumer_coordinator_commit_total": 270,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 2,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "rows": 338,
+            "users": 338,
+            "ids": 338,
+            "sold": 330,
+            "receipts": 345,
+            "unsettled_receipts": 15,
+            "remaining": 1155,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 503,
+                "seconds": 0.10897438
+              },
+              "insert": {
+                "count": 368,
+                "seconds": 0.139698211
+              }
+            },
+            "seckill_pool_t_s": 3.413,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 1,
+                "max": 20
+              }
+            },
+            "scheduled": 352,
+            "accepted": 351
+          },
+          {
+            "t_s": 4.664,
+            "lag": 5,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 23,
+              "jvm_gc_pause_seconds_sum": 0.273,
+              "process_cpu_usage": 0.0580541932908726,
+              "hikaricp_connections_acquire_seconds_count": 1789,
+              "hikaricp_connections_acquire_seconds_sum": 0.0115783,
+              "kafka_consumer_commit_sync_time_ns_total": 867925200,
+              "mall_order_consumer_to_commit_seconds_count": 487,
+              "mall_order_consumer_to_commit_seconds_sum": 1.2670493,
+              "system_cpu_usage": 0.5040548256421438,
+              "kafka_consumer_coordinator_commit_total": 359,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 1,
+              "2": 1,
+              "3": 0,
+              "4": 2,
+              "5": 0,
+              "6": 0,
+              "7": 1
+            },
+            "rows": 449,
+            "users": 449,
+            "ids": 449,
+            "sold": 437,
+            "receipts": 457,
+            "unsettled_receipts": 20,
+            "remaining": 1043,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 639,
+                "seconds": 0.135212794
+              },
+              "insert": {
+                "count": 479,
+                "seconds": 0.172088366
+              }
+            },
+            "seckill_pool_t_s": 4.543,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 2,
+                "max": 20
+              }
+            },
+            "scheduled": 465,
+            "accepted": 464
+          },
+          {
+            "t_s": 5.804,
+            "lag": 3,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 24,
+              "jvm_gc_pause_seconds_sum": 0.279,
+              "process_cpu_usage": 0.04720757118146413,
+              "hikaricp_connections_acquire_seconds_count": 2095,
+              "hikaricp_connections_acquire_seconds_sum": 0.012363,
+              "kafka_consumer_commit_sync_time_ns_total": 982631500,
+              "mall_order_consumer_to_commit_seconds_count": 600,
+              "mall_order_consumer_to_commit_seconds_sum": 1.5126362,
+              "system_cpu_usage": 0.44499337872989664,
+              "kafka_consumer_coordinator_commit_total": 439,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 3,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 0,
+              "5": 0,
+              "6": 0,
+              "7": 0
+            },
+            "rows": 563,
+            "users": 563,
+            "ids": 563,
+            "sold": 560,
+            "receipts": 571,
+            "unsettled_receipts": 11,
+            "remaining": 929,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 777,
+                "seconds": 0.159723774
+              },
+              "insert": {
+                "count": 593,
+                "seconds": 0.209012784
+              }
+            },
+            "seckill_pool_t_s": 5.675,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 1,
+                "max": 20
+              }
+            },
+            "scheduled": 580,
+            "accepted": 578
+          },
+          {
+            "t_s": 6.943,
+            "lag": 7,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 24,
+              "jvm_gc_pause_seconds_sum": 0.279,
+              "process_cpu_usage": 0.04666358650396849,
+              "hikaricp_connections_acquire_seconds_count": 2410,
+              "hikaricp_connections_acquire_seconds_sum": 0.0132517,
+              "kafka_consumer_commit_sync_time_ns_total": 1087722200,
+              "mall_order_consumer_to_commit_seconds_count": 714,
+              "mall_order_consumer_to_commit_seconds_sum": 1.7719181,
+              "system_cpu_usage": 0.4763327803188333,
+              "kafka_consumer_coordinator_commit_total": 528,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 2,
+              "4": 1,
+              "5": 1,
+              "6": 2,
+              "7": 1
+            },
+            "rows": 679,
+            "users": 679,
+            "ids": 679,
+            "sold": 671,
+            "receipts": 686,
+            "unsettled_receipts": 15,
+            "remaining": 814,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 921,
+                "seconds": 0.187496197
+              },
+              "insert": {
+                "count": 710,
+                "seconds": 0.246179612
+              }
+            },
+            "seckill_pool_t_s": 6.818,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 5,
+                "max": 20
+              }
+            },
+            "scheduled": 693,
+            "accepted": 691
+          },
+          {
+            "t_s": 8.098,
+            "lag": 2,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 25,
+              "jvm_gc_pause_seconds_sum": 0.284,
+              "process_cpu_usage": 0.03806537081413606,
+              "hikaricp_connections_acquire_seconds_count": 2713,
+              "hikaricp_connections_acquire_seconds_sum": 0.0141134,
+              "kafka_consumer_commit_sync_time_ns_total": 1245572700,
+              "mall_order_consumer_to_commit_seconds_count": 823,
+              "mall_order_consumer_to_commit_seconds_sum": 2.1560483,
+              "system_cpu_usage": 0.6896013410565616,
+              "kafka_consumer_coordinator_commit_total": 609,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 0,
+              "2": 0,
+              "3": 0,
+              "4": 1,
+              "5": 0,
+              "6": 0,
+              "7": 1
+            },
+            "rows": 788,
+            "users": 788,
+            "ids": 788,
+            "sold": 778,
+            "receipts": 797,
+            "unsettled_receipts": 19,
+            "remaining": 703,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 1055,
+                "seconds": 0.225406987
+              },
+              "insert": {
+                "count": 818,
+                "seconds": 0.327524336
+              }
+            },
+            "seckill_pool_t_s": 7.955,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 4,
+                "max": 20
+              }
+            },
+            "scheduled": 809,
+            "accepted": 804
+          },
+          {
+            "t_s": 9.275,
+            "lag": 4,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 26,
+              "jvm_gc_pause_seconds_sum": 0.291,
+              "process_cpu_usage": 0.05575096830405597,
+              "hikaricp_connections_acquire_seconds_count": 3043,
+              "hikaricp_connections_acquire_seconds_sum": 0.0161143,
+              "kafka_consumer_commit_sync_time_ns_total": 1406085100,
+              "mall_order_consumer_to_commit_seconds_count": 944,
+              "mall_order_consumer_to_commit_seconds_sum": 2.6423706,
+              "system_cpu_usage": 0.8526582928861322,
+              "kafka_consumer_coordinator_commit_total": 690,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 0,
+              "1": 1,
+              "2": 0,
+              "3": 1,
+              "4": 0,
+              "5": 0,
+              "6": 1,
+              "7": 1
+            },
+            "rows": 904,
+            "users": 904,
+            "ids": 904,
+            "sold": 894,
+            "receipts": 913,
+            "unsettled_receipts": 19,
+            "remaining": 587,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 1200,
+                "seconds": 0.284080319
+              },
+              "insert": {
+                "count": 936,
+                "seconds": 0.425261831
+              }
+            },
+            "seckill_pool_t_s": 9.109,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 1,
+                "max": 20
+              }
+            },
+            "scheduled": 926,
+            "accepted": 924
+          },
+          {
+            "t_s": 10.424,
+            "lag": 6,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 26,
+              "jvm_gc_pause_seconds_sum": 0.291,
+              "process_cpu_usage": 0.04200334743373964,
+              "hikaricp_connections_acquire_seconds_count": 3361,
+              "hikaricp_connections_acquire_seconds_sum": 0.017394,
+              "kafka_consumer_commit_sync_time_ns_total": 1633774800,
+              "mall_order_consumer_to_commit_seconds_count": 1065,
+              "mall_order_consumer_to_commit_seconds_sum": 3.1083266,
+              "system_cpu_usage": 0.7615969026066661,
+              "kafka_consumer_coordinator_commit_total": 774,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 1,
+              "1": 1,
+              "2": 0,
+              "3": 2,
+              "4": 0,
+              "5": 0,
+              "6": 1,
+              "7": 1
+            },
+            "rows": 1023,
+            "users": 1023,
+            "ids": 1023,
+            "sold": 1017,
+            "receipts": 1035,
+            "unsettled_receipts": 18,
+            "remaining": 465,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 1346,
+                "seconds": 0.340840674
+              },
+              "insert": {
+                "count": 1054,
+                "seconds": 0.546598591
+              }
+            },
+            "seckill_pool_t_s": 10.293,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 0,
+                "max": 20
+              }
+            },
+            "scheduled": 1041,
+            "accepted": 1040
+          },
+          {
+            "t_s": 11.558,
+            "lag": 5,
+            "admitting": 1,
+            "limit": 64,
+            "consumer": {
+              "jvm_gc_pause_seconds_count": 27,
+              "jvm_gc_pause_seconds_sum": 0.298,
+              "process_cpu_usage": 0.04188239717286514,
+              "hikaricp_connections_acquire_seconds_count": 3673,
+              "hikaricp_connections_acquire_seconds_sum": 0.0183296,
+              "kafka_consumer_commit_sync_time_ns_total": 1731964400,
+              "mall_order_consumer_to_commit_seconds_count": 1176,
+              "mall_order_consumer_to_commit_seconds_sum": 3.3717602,
+              "system_cpu_usage": 0.5273325375836503,
+              "kafka_consumer_coordinator_commit_total": 858,
+              "kafka_consumer_coordinator_rebalance_total": 9
+            },
+            "partitions": {
+              "0": 2,
+              "1": 0,
+              "2": 0,
+              "3": 2,
+              "4": 0,
+              "5": 0,
+              "6": 1,
+              "7": 0
+            },
+            "rows": 1141,
+            "users": 1141,
+            "ids": 1141,
+            "sold": 1132,
+            "receipts": 1148,
+            "unsettled_receipts": 16,
+            "remaining": 352,
+            "frozen": 0,
+            "sql": {
+              "lookup": {
+                "count": 1490,
+                "seconds": 0.372173477
+              },
+              "insert": {
+                "count": 1174,
+                "seconds": 0.596988184
+              }
+            },
+            "seckill_pool_t_s": 11.439,
+            "seckill_pool": {
+              "HikariPool-1": {
+                "pending": 0,
+                "active": 4,
+                "max": 20
+              }
+            },
+            "scheduled": 1155,
+            "accepted": 1154
+          }
+        ],
+        "initial_stock": 1500,
+        "memory_stopped": false,
+        "launched": 1200,
+        "accepted": 1200,
+        "minimum_free_gib": 7.18,
+        "max_client_inflight": 11,
+        "client_metrics": {
+          "window_s": 5,
+          "event_loop_delay_resolution_ms": 20,
+          "launched": 1200,
+          "process_cpu_pct": 10.92,
+          "event_loop_delay_samples": 512,
+          "event_loop_delay_p99_ms": 31.46,
+          "event_loop_delay_max_ms": 33.1,
+          "windows": [
+            {
+              "from_s": 0,
+              "to_s": 5,
+              "planned": 499,
+              "scheduled": 499,
+              "launched": 499,
+              "max_client_inflight": 4,
+              "process_cpu_pct": 11.56,
+              "event_loop_delay_samples": 211,
+              "event_loop_delay_p99_ms": 30.97,
+              "event_loop_delay_max_ms": 33.1
+            },
+            {
+              "from_s": 5,
+              "to_s": 10.009,
+              "planned": 501,
+              "scheduled": 501,
+              "launched": 501,
+              "max_client_inflight": 11,
+              "process_cpu_pct": 11.84,
+              "event_loop_delay_samples": 214,
+              "event_loop_delay_p99_ms": 31.46,
+              "event_loop_delay_max_ms": 33.1
+            },
+            {
+              "from_s": 10.009,
+              "to_s": 12.019,
+              "planned": 200,
+              "scheduled": 200,
+              "launched": 200,
+              "max_client_inflight": 4,
+              "process_cpu_pct": 7.06,
+              "event_loop_delay_samples": 85,
+              "event_loop_delay_p99_ms": 30.59,
+              "event_loop_delay_max_ms": 31.7
+            }
+          ]
+        },
+        "duration_s": 12.019,
+        "accepted_rps": 99.84,
+        "admission_p99_ms": 83.84,
+        "committed_window": {
+          "method": "activity_count_monotonic_v1",
+          "target_ms": 12000,
+          "sent_after_start_ms": 12001.8141,
+          "rows": 1197,
+          "returned_after_start_ms": 12076.6166,
+          "allowed_lateness_ms": 250,
+          "within_cutoff_tolerance": true,
+          "rate_lower_rps": 99.11,
+          "rate_upper_rps": 99.74
+        },
+        "kafka_at_cutoff": {
+          "lag": 3,
+          "admitting": 1,
+          "errors": {},
+          "sent_after_start_ms": 12009.009,
+          "returned_after_start_ms": 12011.7893
+        },
+        "committed_during_window": 1197,
+        "committed_window_rps": 99.11,
+        "final_sampled_lag": 3,
+        "visible_p99_ms": 258.79,
+        "visible_sample": 120,
+        "visible_missing": 0,
+        "visibility_by_send_window": [
+          {
+            "from_s": 0,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 229.41
+          },
+          {
+            "from_s": 5,
+            "probes": 50,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 261.38
+          },
+          {
+            "from_s": 10,
+            "probes": 20,
+            "missing": 0,
+            "over_2s": 0,
+            "p99_ms": 220.59
+          }
+        ],
+        "full_windows_within_budget": true,
+        "settled": {
+          "rows": 1200,
+          "users": 1200,
+          "ids": 1200,
+          "sold": 1200,
+          "receipts": 1200,
+          "unsettled_receipts": 0,
+          "remaining": 300,
+          "frozen": 0
+        },
+        "stock_left": 300,
+        "receipt_audit": {
+          "complete": true,
+          "pages_verified": 2,
+          "acknowledged": 1200,
+          "matched": 1200,
+          "missing": 0,
+          "committed_unknown": 0,
+          "persisted": 1200,
+          "discrepancies": 0,
+          "examples": [],
+          "passed": true
+        },
+        "components": {
+          "mall_order_send_to_commit": {
+            "count": 1200,
+            "mean_ms": 46.42,
+            "p99_ms": 98.898,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_send_to_consumer": {
+            "count": 1200,
+            "mean_ms": 43.651,
+            "p99_ms": 98.69,
+            "bucket_upper_ms": 100
+          },
+          "mall_order_consumer_to_commit": {
+            "count": 1200,
+            "mean_ms": 2.778,
+            "p99_ms": 15.526,
+            "bucket_upper_ms": 25
+          }
+        },
+        "consumer_counters": {
+          "hikaricp_connections_acquire_seconds_count": 3320,
+          "hikaricp_connections_acquire_seconds_sum": 0.011219799999999999,
+          "kafka_consumer_commit_sync_time_ns_total": 1650396700,
+          "mall_order_consumer_to_commit_seconds_sum": 3.3339271,
+          "kafka_consumer_coordinator_commit_total": 871,
+          "kafka_consumer_fetch_manager_records_consumed_total": 1200,
+          "order_schema_explicit_commits": 0,
+          "order_schema_set_autocommit": 2,
+          "order_primary_key_lookups": 1467
+        },
+        "mysql_lock_counters": {
+          "innodb_row_lock_time": 10052,
+          "innodb_row_lock_waits": 938,
+          "inventory_for_update_count": 1200,
+          "inventory_for_update_microseconds": 5467430
+        },
+        "fetched_by_client": {
+          "consumer-order-admission-v2-group-21": 169,
+          "consumer-order-admission-v2-group-22": 162,
+          "consumer-order-admission-v2-group-20": 156,
+          "consumer-order-admission-v2-group-23": 142,
+          "consumer-order-admission-v2-group-24": 154,
+          "consumer-order-admission-v2-group-18": 149,
+          "consumer-order-admission-v2-group-19": 130,
+          "consumer-order-admission-v2-group-17": 138
+        },
+        "admission_path": {
+          "transaction_begin": {
+            "count": 1200,
+            "mean_ms": 0.573,
+            "p99_ms": 4.76,
+            "bucket_upper_ms": 5
+          },
+          "inventory_lock": {
+            "count": 1200,
+            "mean_ms": 5.163,
+            "p99_ms": 72.727,
+            "bucket_upper_ms": 100
+          },
+          "purchase_context": {
+            "count": 1200,
+            "mean_ms": 0.993,
+            "p99_ms": 5.417,
+            "bucket_upper_ms": 10
+          },
+          "sql_writes": {
+            "count": 1200,
+            "mean_ms": 2.506,
+            "p99_ms": 15.833,
+            "bucket_upper_ms": 25
+          },
+          "redis_projection": {
+            "count": 1200,
+            "mean_ms": 1.138,
+            "p99_ms": 4.379,
+            "bucket_upper_ms": 5
+          },
+          "transaction_end": {
+            "count": 1200,
+            "mean_ms": 1.226,
+            "p99_ms": 7.917,
+            "bucket_upper_ms": 10
+          },
+          "inventory_hold_proxy": {
+            "count": 1200,
+            "mean_ms": 5.944,
+            "p99_ms": 23.483,
+            "bucket_upper_ms": 25
+          }
+        },
+        "receipt_backlog_rejections": 0,
+        "gateway_rejections": {
+          "concurrency": 0,
+          "backlog": 0
+        },
+        "seckill_connection_pool": {
+          "HikariPool-1": {
+            "acquire": {
+              "count": 3333,
+              "mean_ms": 0.004,
+              "p99_ms": null,
+              "bucket_upper_ms": null
+            },
+            "gauge_samples": 11,
+            "pending_peak": {
+              "t_s": 0.011,
+              "pending": 0,
+              "active": 0,
+              "max": 20
+            },
+            "active_peak": {
+              "t_s": 6.818,
+              "pending": 0,
+              "active": 5,
+              "max": 20
+            },
+            "max_peak": {
+              "t_s": 0.011,
+              "pending": 0,
+              "active": 0,
+              "max": 20
+            }
+          }
+        },
+        "max_lag": 7
+      }
+    }
+  ],
+  "status": "observed",
+  "cleanup": true,
+  "smoke": {
+    "phase": "smoke",
+    "rate": 10,
+    "planned": 30,
+    "requested_duration_s": 3,
+    "step": "complete",
+    "scheduled": 30,
+    "outcomes": {
+      "accepted": 30
+    },
+    "measurement_errors": {},
+    "measurement_complete": true,
+    "accounting_passed": true,
+    "passes": false,
+    "activity_id": "2127312688550912000",
+    "timeline": [
+      {
+        "t_s": 1.076,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 17,
+          "jvm_gc_pause_seconds_sum": 0.22699999999999998,
+          "process_cpu_usage": 0.12044832133076377,
+          "hikaricp_connections_acquire_seconds_count": 301,
+          "hikaricp_connections_acquire_seconds_sum": 0.0060467,
+          "kafka_consumer_commit_sync_time_ns_total": 83511700,
+          "system_cpu_usage": 0.5707974988263262,
+          "mall_order_consumer_to_commit_seconds_count": 9,
+          "mall_order_consumer_to_commit_seconds_sum": 0.0831441,
+          "kafka_consumer_coordinator_commit_total": 9,
+          "kafka_consumer_coordinator_rebalance_total": 9
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 0,
+        "users": 0,
+        "ids": 0,
+        "sold": 0,
+        "receipts": 0,
+        "unsettled_receipts": 0,
+        "remaining": 330,
+        "frozen": 0,
+        "sql": {},
+        "seckill_pool_t_s": 0.016,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "scheduled": 10,
+        "accepted": 10
+      },
+      {
+        "t_s": 2.22,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "jvm_gc_pause_seconds_count": 20,
+          "jvm_gc_pause_seconds_sum": 0.254,
+          "process_cpu_usage": 0.060776982117395975,
+          "hikaricp_connections_acquire_seconds_count": 411,
+          "hikaricp_connections_acquire_seconds_sum": 0.0068042,
+          "kafka_consumer_commit_sync_time_ns_total": 107751100,
+          "mall_order_consumer_to_commit_seconds_count": 20,
+          "mall_order_consumer_to_commit_seconds_sum": 0.1206828,
+          "system_cpu_usage": 0.36491686001209145,
+          "kafka_consumer_coordinator_commit_total": 20,
+          "kafka_consumer_coordinator_rebalance_total": 9
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 20,
+        "users": 20,
+        "ids": 20,
+        "sold": 19,
+        "receipts": 21,
+        "unsettled_receipts": 2,
+        "remaining": 309,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 60,
+            "seconds": 0.015869354
+          },
+          "insert": {
+            "count": 20,
+            "seconds": 0.006920722
+          }
+        },
+        "seckill_pool_t_s": 2.097,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "scheduled": 22,
+        "accepted": 21
+      }
+    ],
+    "initial_stock": 330,
+    "memory_stopped": false,
+    "launched": 30,
+    "accepted": 30,
+    "minimum_free_gib": 7.32,
+    "max_client_inflight": 1,
+    "client_metrics": {
+      "window_s": 5,
+      "event_loop_delay_resolution_ms": 20,
+      "launched": 30,
+      "process_cpu_pct": 4.64,
+      "event_loop_delay_samples": 110,
+      "event_loop_delay_p99_ms": 34.44,
+      "event_loop_delay_max_ms": 36.83,
+      "windows": [
+        {
+          "from_s": 0,
+          "to_s": 3.04,
+          "planned": 30,
+          "scheduled": 30,
+          "launched": 30,
+          "max_client_inflight": 1,
+          "process_cpu_pct": 4.64,
+          "event_loop_delay_samples": 110,
+          "event_loop_delay_p99_ms": 34.44,
+          "event_loop_delay_max_ms": 36.83
+        }
+      ]
+    },
+    "duration_s": 3.04,
+    "accepted_rps": 9.87,
+    "admission_p99_ms": 73.54,
+    "committed_window": {
+      "method": "activity_count_monotonic_v1",
+      "target_ms": 3000,
+      "sent_after_start_ms": 3014.0455,
+      "rows": 29,
+      "returned_after_start_ms": 3060.8439,
+      "allowed_lateness_ms": 250,
+      "within_cutoff_tolerance": true,
+      "rate_lower_rps": 9.47,
+      "rate_upper_rps": 9.63
+    },
+    "kafka_at_cutoff": {
+      "lag": 0,
+      "admitting": 1,
+      "errors": {},
+      "sent_after_start_ms": 3019.4586000000018,
+      "returned_after_start_ms": 3023.154699999999
+    },
+    "committed_during_window": 29,
+    "committed_window_rps": 9.47,
+    "final_sampled_lag": 0,
+    "visible_p99_ms": 497.03,
+    "visible_sample": 30,
+    "visible_missing": 0,
+    "visibility_by_send_window": [
+      {
+        "from_s": 0,
+        "probes": 30,
+        "missing": 0,
+        "over_2s": 0,
+        "p99_ms": 497.03
+      }
+    ],
+    "full_windows_within_budget": true,
+    "settled": {
+      "rows": 30,
+      "users": 30,
+      "ids": 30,
+      "sold": 30,
+      "receipts": 30,
+      "unsettled_receipts": 0,
+      "remaining": 300,
+      "frozen": 0
+    },
+    "stock_left": 300,
+    "receipt_audit": {
+      "complete": true,
+      "pages_verified": 1,
+      "acknowledged": 30,
+      "matched": 30,
+      "missing": 0,
+      "committed_unknown": 0,
+      "persisted": 30,
+      "discrepancies": 0,
+      "examples": [],
+      "passed": true
+    },
+    "components": {
+      "mall_order_send_to_commit": {
+        "count": 30,
+        "mean_ms": 62.5,
+        "p99_ms": 425,
+        "bucket_upper_ms": 500
+      },
+      "mall_order_send_to_consumer": {
+        "count": 30,
+        "mean_ms": 57.433,
+        "p99_ms": 227.5,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_consumer_to_commit": {
+        "count": 30,
+        "mean_ms": 5.023,
+        "p99_ms": 23.5,
+        "bucket_upper_ms": 25
+      }
+    },
+    "consumer_counters": {
+      "hikaricp_connections_acquire_seconds_count": 283,
+      "hikaricp_connections_acquire_seconds_sum": 0.0042813,
+      "kafka_consumer_commit_sync_time_ns_total": 124800000,
+      "mall_order_consumer_to_commit_seconds_sum": 0.1506826,
+      "kafka_consumer_coordinator_commit_total": 30,
+      "kafka_consumer_fetch_manager_records_consumed_total": 30,
+      "order_schema_explicit_commits": 0,
+      "order_schema_set_autocommit": 1,
+      "order_primary_key_lookups": 91
+    },
+    "mysql_lock_counters": {
+      "innodb_row_lock_time": 52,
+      "innodb_row_lock_waits": 10,
+      "inventory_for_update_count": 30,
+      "inventory_for_update_microseconds": 6097
+    },
+    "fetched_by_client": {
+      "consumer-order-admission-v2-group-21": 4,
+      "consumer-order-admission-v2-group-22": 3,
+      "consumer-order-admission-v2-group-20": 3,
+      "consumer-order-admission-v2-group-23": 4,
+      "consumer-order-admission-v2-group-24": 2,
+      "consumer-order-admission-v2-group-18": 5,
+      "consumer-order-admission-v2-group-19": 3,
+      "consumer-order-admission-v2-group-17": 6
+    },
+    "admission_path": {
+      "transaction_begin": {
+        "count": 30,
+        "mean_ms": 0.662,
+        "p99_ms": 1.925,
+        "bucket_upper_ms": 2
+      },
+      "inventory_lock": {
+        "count": 30,
+        "mean_ms": 1.245,
+        "p99_ms": 4.55,
+        "bucket_upper_ms": 5
+      },
+      "purchase_context": {
+        "count": 30,
+        "mean_ms": 1.302,
+        "p99_ms": 4.55,
+        "bucket_upper_ms": 5
+      },
+      "sql_writes": {
+        "count": 30,
+        "mean_ms": 2.991,
+        "p99_ms": 4.967,
+        "bucket_upper_ms": 5
+      },
+      "redis_projection": {
+        "count": 30,
+        "mean_ms": 1.691,
+        "p99_ms": 4.55,
+        "bucket_upper_ms": 5
+      },
+      "transaction_end": {
+        "count": 30,
+        "mean_ms": 1.203,
+        "p99_ms": 4.55,
+        "bucket_upper_ms": 5
+      },
+      "inventory_hold_proxy": {
+        "count": 30,
+        "mean_ms": 7.427,
+        "p99_ms": 22.75,
+        "bucket_upper_ms": 25
+      }
+    },
+    "receipt_backlog_rejections": 0,
+    "gateway_rejections": {
+      "concurrency": 0,
+      "backlog": 0
+    },
+    "seckill_connection_pool": {
+      "HikariPool-1": {
+        "acquire": {
+          "count": 163,
+          "mean_ms": 0.015,
+          "p99_ms": null,
+          "bucket_upper_ms": null
+        },
+        "gauge_samples": 2,
+        "pending_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "active_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "max_peak": {
+          "t_s": 0.016,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        }
+      }
+    },
+    "max_lag": 0
+  },
+  "failover": {
+    "rate": 200,
+    "activity_id": "2127312887105069056",
+    "baseline": [
+      {
+        "partitions": 4,
+        "reads": 330
+      },
+      {
+        "partitions": 4,
+        "reads": 1
+      }
+    ],
+    "scheduled": 16400,
+    "launched": 16400,
+    "client_skipped": 0,
+    "outcomes": {
+      "200/0": 7260,
+      "429/429": 119,
+      "200/2006": 79,
+      "503/503": 8942
+    },
+    "export_read_after_writer_exit": true,
+    "export_chunk_sha256": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78",
+    "export_snapshot": {
+      "writer": {
+        "bytes": 182188,
+        "chunks": 1,
+        "sha256": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78",
+        "firstChunk": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78"
+      },
+      "gateway_during_purchases": {
+        "bytes": 182188,
+        "chunks": 1,
+        "sha256": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78",
+        "firstChunk": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78"
+      },
+      "gateway_after_exit": {
+        "bytes": 182188,
+        "chunks": 1,
+        "sha256": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78",
+        "firstChunk": "63d5c04944d04edef504fc7775f0b16a46650d88880131b916e5668747d56c78"
+      }
+    },
+    "live_export_attempts": [
+      {
+        "started_at_ms": 1796025904141,
+        "launched_before": 2619,
+        "finished_at_ms": 1796025904155,
+        "launched_after": 2622
+      }
+    ],
+    "first_http_success_ms": 540,
+    "stable_http_reads_ms": 540,
+    "failed_canary_reads": 2,
+    "first_fresh_http_success_ms": 540,
+    "first_fresh_buy_ack_ms": 105,
+    "first_buy_ack_sent_after_refusal_ms": 45815,
+    "all_partitions_ms": 45104,
+    "first_buy_ack_ms": 105,
+    "first_buy_refusal_ms": 714,
+    "next_buy_ack_after_refusal_ms": 45815,
+    "healthy_empty_kafka_ms": 45753,
+    "all_orders_reconciled_ms": 70993,
+    "accepted_including_canary": 7261,
+    "db_orders": 7261,
+    "missing_count": 0,
+    "unexpected_count": 0,
+    "durable_receipts": 7261,
+    "pending_delivery": 0,
+    "receipt_order_mismatches": 0,
+    "authoritative_stock": 12742,
+    "receipt_audit": {
+      "complete": true,
+      "pages_verified": 17,
+      "acknowledged": 7261,
+      "matched": 7261,
+      "missing": 0,
+      "committed_unknown": 0,
+      "persisted": 7261,
+      "discrepancies": 0,
+      "examples": [],
+      "passed": true
+    },
+    "unknown_responses": 0,
+    "unknown_without_order_at_reconciliation": 0,
+    "remaining_stock": 12742,
+    "initial_stock": 20003,
+    "kill_confirmed_at": "2026-11-30T08:05:04.038Z",
+    "minimum_headroom_gib": 1.953,
+    "samples": [
+      {
+        "at": 1796025891052,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 1
+      },
+      {
+        "at": 1796025891269,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 42
+      },
+      {
+        "at": 1796025891483,
+        "partitions": 4,
+        "lag": 24,
+        "admitting": 1,
+        "accepted": 84
+      },
+      {
+        "at": 1796025891699,
+        "partitions": 4,
+        "lag": 9,
+        "admitting": 1,
+        "accepted": 126
+      },
+      {
+        "at": 1796025891917,
+        "partitions": 4,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 165
+      },
+      {
+        "at": 1796025892139,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 204
+      },
+      {
+        "at": 1796025892351,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 234
+      },
+      {
+        "at": 1796025892570,
+        "partitions": 4,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 271
+      },
+      {
+        "at": 1796025892788,
+        "partitions": 4,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 307
+      },
+      {
+        "at": 1796025893002,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 343
+      },
+      {
+        "at": 1796025893219,
+        "partitions": 4,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 387
+      },
+      {
+        "at": 1796025893435,
+        "partitions": 4,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 430
+      },
+      {
+        "at": 1796025893652,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 453
+      },
+      {
+        "at": 1796025893869,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 473
+      },
+      {
+        "at": 1796025894082,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 510
+      },
+      {
+        "at": 1796025894299,
+        "partitions": 4,
+        "lag": 29,
+        "admitting": 1,
+        "accepted": 543
+      },
+      {
+        "at": 1796025894510,
+        "partitions": 4,
+        "lag": 29,
+        "admitting": 1,
+        "accepted": 585
+      },
+      {
+        "at": 1796025894726,
+        "partitions": 4,
+        "lag": 9,
+        "admitting": 1,
+        "accepted": 626
+      },
+      {
+        "at": 1796025894937,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 664
+      },
+      {
+        "at": 1796025895155,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 706
+      },
+      {
+        "at": 1796025895370,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 736
+      },
+      {
+        "at": 1796025895584,
+        "partitions": 4,
+        "lag": 32,
+        "admitting": 1,
+        "accepted": 769
+      },
+      {
+        "at": 1796025895800,
+        "partitions": 4,
+        "lag": 21,
+        "admitting": 1,
+        "accepted": 810
+      },
+      {
+        "at": 1796025896018,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 847
+      },
+      {
+        "at": 1796025896233,
+        "partitions": 4,
+        "lag": 27,
+        "admitting": 1,
+        "accepted": 882
+      },
+      {
+        "at": 1796025896452,
+        "partitions": 4,
+        "lag": 27,
+        "admitting": 1,
+        "accepted": 921
+      },
+      {
+        "at": 1796025896664,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 957
+      },
+      {
+        "at": 1796025896884,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 995
+      },
+      {
+        "at": 1796025897098,
+        "partitions": 4,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 1035
+      },
+      {
+        "at": 1796025897311,
+        "partitions": 4,
+        "lag": 29,
+        "admitting": 1,
+        "accepted": 1076
+      },
+      {
+        "at": 1796025897521,
+        "partitions": 4,
+        "lag": 29,
+        "admitting": 1,
+        "accepted": 1115
+      },
+      {
+        "at": 1796025897734,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 1160
+      },
+      {
+        "at": 1796025897945,
+        "partitions": 4,
+        "lag": 34,
+        "admitting": 1,
+        "accepted": 1207
+      },
+      {
+        "at": 1796025898160,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 1250
+      },
+      {
+        "at": 1796025898372,
+        "partitions": 4,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 1299
+      },
+      {
+        "at": 1796025898586,
+        "partitions": 4,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 1347
+      },
+      {
+        "at": 1796025898798,
+        "partitions": 4,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 1397
+      },
+      {
+        "at": 1796025899011,
+        "partitions": 4,
+        "lag": 22,
+        "admitting": 1,
+        "accepted": 1445
+      },
+      {
+        "at": 1796025899221,
+        "partitions": 4,
+        "lag": 16,
+        "admitting": 1,
+        "accepted": 1494
+      },
+      {
+        "at": 1796025899435,
+        "partitions": 4,
+        "lag": 15,
+        "admitting": 1,
+        "accepted": 1545
+      },
+      {
+        "at": 1796025899647,
+        "partitions": 4,
+        "lag": 15,
+        "admitting": 1,
+        "accepted": 1593
+      },
+      {
+        "at": 1796025899860,
+        "partitions": 4,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 1639
+      },
+      {
+        "at": 1796025900069,
+        "partitions": 4,
+        "lag": 5,
+        "admitting": 1,
+        "accepted": 1678
+      },
+      {
+        "at": 1796025900283,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 1726
+      },
+      {
+        "at": 1796025900495,
+        "partitions": 4,
+        "lag": 3,
+        "admitting": 1,
+        "accepted": 1767
+      },
+      {
+        "at": 1796025900711,
+        "partitions": 4,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 1812
+      },
+      {
+        "at": 1796025900920,
+        "partitions": 4,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 1854
+      },
+      {
+        "at": 1796025901131,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 1897
+      },
+      {
+        "at": 1796025901341,
+        "partitions": 4,
+        "lag": 6,
+        "admitting": 1,
+        "accepted": 1938
+      },
+      {
+        "at": 1796025901558,
+        "partitions": 4,
+        "lag": 6,
+        "admitting": 1,
+        "accepted": 1981
+      },
+      {
+        "at": 1796025901768,
+        "partitions": 4,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 2024
+      },
+      {
+        "at": 1796025901981,
+        "partitions": 4,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 2067
+      },
+      {
+        "at": 1796025902200,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 2107
+      },
+      {
+        "at": 1796025902415,
+        "partitions": 4,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 2153
+      },
+      {
+        "at": 1796025902628,
+        "partitions": 4,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 2195
+      },
+      {
+        "at": 1796025902844,
+        "partitions": 4,
+        "lag": 11,
+        "admitting": 1,
+        "accepted": 2239
+      },
+      {
+        "at": 1796025903083,
+        "partitions": 4,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 2280
+      },
+      {
+        "at": 1796025903294,
+        "partitions": 4,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 2324
+      },
+      {
+        "at": 1796025903504,
+        "partitions": 4,
+        "lag": 3,
+        "admitting": 1,
+        "accepted": 2370
+      },
+      {
+        "at": 1796025903717,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 2414
+      },
+      {
+        "at": 1796025903929,
+        "partitions": 4,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 2456
+      },
+      {
+        "at": 1796025904157,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 2500
+      },
+      {
+        "at": 1796025904372,
+        "partitions": 4,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 2543
+      },
+      {
+        "at": 1796025904586,
+        "partitions": 4,
+        "lag": 42,
+        "admitting": 1,
+        "accepted": 2588
+      },
+      {
+        "at": 1796025904796,
+        "partitions": 4,
+        "lag": 73,
+        "admitting": 1,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025905007,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025905223,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025905441,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025905658,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025905874,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025906091,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025906305,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025906523,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025906740,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025906957,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025907172,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025907387,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025907604,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025907818,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025908035,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025908250,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025908466,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025908683,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025908902,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025909117,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025909332,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025909546,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025909764,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025909977,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025910191,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025910405,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025910622,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025910842,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025911059,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025911272,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025911488,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025911704,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025911920,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025912135,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025912353,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025912568,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025912788,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025913003,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025913218,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025913435,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025913650,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025913865,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025914080,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025914297,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025914516,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025914736,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025914949,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025915166,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025915383,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025915598,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025915817,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025916033,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025916249,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025916465,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025916689,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025916899,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025917113,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025917331,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025917546,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025917760,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025917977,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025918194,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025918408,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025918627,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025918842,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025919057,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025919274,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025919492,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025919708,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025919925,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025920142,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025920358,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025920574,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025920791,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025921007,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025921223,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025921439,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025921657,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025921872,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025922087,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025922308,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025922522,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025922740,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025922954,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025923172,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025923389,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025923606,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025923818,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025924035,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025924252,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025924471,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025924687,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025924904,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025925119,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025925335,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025925551,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025925768,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025925985,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025926202,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025926421,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025926637,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025926853,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025927068,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025927283,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025927500,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025927717,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025927935,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025928152,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025928368,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025928586,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025928800,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025929017,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025929233,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025929449,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025929668,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025929882,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025930096,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025930313,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025930527,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025930746,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025930963,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025931179,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025931396,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025931615,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025931831,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025932047,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025932264,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025932483,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025932697,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025932913,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025933129,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025933348,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025933564,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025933779,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025933995,
+        "partitions": 4,
+        "lag": 78,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025934215,
+        "partitions": 4,
+        "lag": 82,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025934430,
+        "partitions": 4,
+        "lag": 105,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025934647,
+        "partitions": 4,
+        "lag": 132,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025934866,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025935082,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025935300,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025935515,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025935733,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025935950,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025936172,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025936383,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025936599,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025936818,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025937036,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025937253,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025937467,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025937683,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025937900,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025938116,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025938333,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025938551,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025938768,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025938982,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025939197,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025939414,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025939630,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025939847,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025940064,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025940284,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025940501,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025940717,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025940936,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025941154,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025941371,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025941591,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025941806,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025942021,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025942238,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025942452,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025942667,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025942882,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025943098,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025943312,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025943528,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025943743,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025943958,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025944172,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025944385,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025944602,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025944818,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025945034,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025945247,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025945462,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025945679,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025945897,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025946112,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025946328,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025946543,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025946762,
+        "partitions": 4,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025946979,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025947197,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025947413,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025947630,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025947845,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025948060,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025948277,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025948494,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025948708,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025948927,
+        "partitions": 0,
+        "lag": 156,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025949142,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025949357,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025949574,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 0,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025949791,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 2618
+      },
+      {
+        "at": 1796025950006,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 2651
+      },
+      {
+        "at": 1796025950217,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 2693
+      },
+      {
+        "at": 1796025950427,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 2735
+      },
+      {
+        "at": 1796025950636,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 2776
+      },
+      {
+        "at": 1796025950846,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 2819
+      },
+      {
+        "at": 1796025951058,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 2857
+      },
+      {
+        "at": 1796025951267,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 2900
+      },
+      {
+        "at": 1796025951476,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 2938
+      },
+      {
+        "at": 1796025951687,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 2975
+      },
+      {
+        "at": 1796025951895,
+        "partitions": 8,
+        "lag": 5,
+        "admitting": 1,
+        "accepted": 3027
+      },
+      {
+        "at": 1796025952105,
+        "partitions": 8,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 3069
+      },
+      {
+        "at": 1796025952314,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 3111
+      },
+      {
+        "at": 1796025952527,
+        "partitions": 8,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 3148
+      },
+      {
+        "at": 1796025952740,
+        "partitions": 8,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 3197
+      },
+      {
+        "at": 1796025952950,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 3239
+      },
+      {
+        "at": 1796025953159,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 3282
+      },
+      {
+        "at": 1796025953369,
+        "partitions": 8,
+        "lag": 16,
+        "admitting": 1,
+        "accepted": 3322
+      },
+      {
+        "at": 1796025953577,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 3363
+      },
+      {
+        "at": 1796025953784,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 3407
+      },
+      {
+        "at": 1796025953998,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 3449
+      },
+      {
+        "at": 1796025954206,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 3491
+      },
+      {
+        "at": 1796025954415,
+        "partitions": 8,
+        "lag": 9,
+        "admitting": 1,
+        "accepted": 3533
+      },
+      {
+        "at": 1796025954627,
+        "partitions": 8,
+        "lag": 11,
+        "admitting": 1,
+        "accepted": 3574
+      },
+      {
+        "at": 1796025954836,
+        "partitions": 8,
+        "lag": 11,
+        "admitting": 1,
+        "accepted": 3617
+      },
+      {
+        "at": 1796025955048,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 3660
+      },
+      {
+        "at": 1796025955260,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 3701
+      },
+      {
+        "at": 1796025955482,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 3745
+      },
+      {
+        "at": 1796025955693,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 3788
+      },
+      {
+        "at": 1796025955905,
+        "partitions": 8,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 3831
+      },
+      {
+        "at": 1796025956117,
+        "partitions": 8,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 3873
+      },
+      {
+        "at": 1796025956329,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 3916
+      },
+      {
+        "at": 1796025956538,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 3957
+      },
+      {
+        "at": 1796025956748,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 3998
+      },
+      {
+        "at": 1796025956956,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4041
+      },
+      {
+        "at": 1796025957163,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4082
+      },
+      {
+        "at": 1796025957374,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 4123
+      },
+      {
+        "at": 1796025957580,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 4166
+      },
+      {
+        "at": 1796025957788,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 4207
+      },
+      {
+        "at": 1796025957996,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4248
+      },
+      {
+        "at": 1796025958205,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4289
+      },
+      {
+        "at": 1796025958414,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 4332
+      },
+      {
+        "at": 1796025958622,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4374
+      },
+      {
+        "at": 1796025958831,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4417
+      },
+      {
+        "at": 1796025959038,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4457
+      },
+      {
+        "at": 1796025959245,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 4498
+      },
+      {
+        "at": 1796025959457,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 4541
+      },
+      {
+        "at": 1796025959665,
+        "partitions": 8,
+        "lag": 11,
+        "admitting": 1,
+        "accepted": 4582
+      },
+      {
+        "at": 1796025959874,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4623
+      },
+      {
+        "at": 1796025960084,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4665
+      },
+      {
+        "at": 1796025960291,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4708
+      },
+      {
+        "at": 1796025960499,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 4749
+      },
+      {
+        "at": 1796025960707,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 4791
+      },
+      {
+        "at": 1796025960916,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4832
+      },
+      {
+        "at": 1796025961124,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 4874
+      },
+      {
+        "at": 1796025961333,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 4915
+      },
+      {
+        "at": 1796025961541,
+        "partitions": 8,
+        "lag": 21,
+        "admitting": 1,
+        "accepted": 4957
+      },
+      {
+        "at": 1796025961752,
+        "partitions": 8,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 4998
+      },
+      {
+        "at": 1796025961961,
+        "partitions": 8,
+        "lag": 6,
+        "admitting": 1,
+        "accepted": 5037
+      },
+      {
+        "at": 1796025962172,
+        "partitions": 8,
+        "lag": 6,
+        "admitting": 1,
+        "accepted": 5077
+      },
+      {
+        "at": 1796025962381,
+        "partitions": 8,
+        "lag": 5,
+        "admitting": 1,
+        "accepted": 5113
+      },
+      {
+        "at": 1796025962590,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 5147
+      },
+      {
+        "at": 1796025962798,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 5187
+      },
+      {
+        "at": 1796025963005,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 5231
+      },
+      {
+        "at": 1796025963214,
+        "partitions": 8,
+        "lag": 17,
+        "admitting": 1,
+        "accepted": 5279
+      },
+      {
+        "at": 1796025963429,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 5326
+      },
+      {
+        "at": 1796025963636,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 5372
+      },
+      {
+        "at": 1796025963847,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 5418
+      },
+      {
+        "at": 1796025964055,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 5461
+      },
+      {
+        "at": 1796025964261,
+        "partitions": 8,
+        "lag": 9,
+        "admitting": 1,
+        "accepted": 5501
+      },
+      {
+        "at": 1796025964468,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 5544
+      },
+      {
+        "at": 1796025964677,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 5584
+      },
+      {
+        "at": 1796025964887,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 5626
+      },
+      {
+        "at": 1796025965097,
+        "partitions": 8,
+        "lag": 1,
+        "admitting": 1,
+        "accepted": 5669
+      },
+      {
+        "at": 1796025965306,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 5711
+      },
+      {
+        "at": 1796025965513,
+        "partitions": 8,
+        "lag": 11,
+        "admitting": 1,
+        "accepted": 5748
+      },
+      {
+        "at": 1796025965720,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 5794
+      },
+      {
+        "at": 1796025965929,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 5836
+      },
+      {
+        "at": 1796025966136,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 5876
+      },
+      {
+        "at": 1796025966347,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 5919
+      },
+      {
+        "at": 1796025966553,
+        "partitions": 8,
+        "lag": 3,
+        "admitting": 1,
+        "accepted": 5960
+      },
+      {
+        "at": 1796025966763,
+        "partitions": 8,
+        "lag": 5,
+        "admitting": 1,
+        "accepted": 6002
+      },
+      {
+        "at": 1796025966971,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6042
+      },
+      {
+        "at": 1796025967183,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6085
+      },
+      {
+        "at": 1796025967389,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6127
+      },
+      {
+        "at": 1796025967596,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 6169
+      },
+      {
+        "at": 1796025967807,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6211
+      },
+      {
+        "at": 1796025968020,
+        "partitions": 8,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 6251
+      },
+      {
+        "at": 1796025968230,
+        "partitions": 8,
+        "lag": 7,
+        "admitting": 1,
+        "accepted": 6296
+      },
+      {
+        "at": 1796025968438,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 6338
+      },
+      {
+        "at": 1796025968646,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 6379
+      },
+      {
+        "at": 1796025968859,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 6420
+      },
+      {
+        "at": 1796025969065,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 6463
+      },
+      {
+        "at": 1796025969279,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 6505
+      },
+      {
+        "at": 1796025969487,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6545
+      },
+      {
+        "at": 1796025969695,
+        "partitions": 8,
+        "lag": 9,
+        "admitting": 1,
+        "accepted": 6588
+      },
+      {
+        "at": 1796025969903,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 6630
+      },
+      {
+        "at": 1796025970110,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 6672
+      },
+      {
+        "at": 1796025970321,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 6713
+      },
+      {
+        "at": 1796025970531,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 6753
+      },
+      {
+        "at": 1796025970747,
+        "partitions": 8,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 6799
+      },
+      {
+        "at": 1796025970958,
+        "partitions": 8,
+        "lag": 10,
+        "admitting": 1,
+        "accepted": 6841
+      },
+      {
+        "at": 1796025971169,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 6884
+      },
+      {
+        "at": 1796025971378,
+        "partitions": 8,
+        "lag": 2,
+        "admitting": 1,
+        "accepted": 6925
+      },
+      {
+        "at": 1796025971589,
+        "partitions": 8,
+        "lag": 14,
+        "admitting": 1,
+        "accepted": 6967
+      },
+      {
+        "at": 1796025971802,
+        "partitions": 8,
+        "lag": 8,
+        "admitting": 1,
+        "accepted": 7010
+      },
+      {
+        "at": 1796025972010,
+        "partitions": 8,
+        "lag": 3,
+        "admitting": 1,
+        "accepted": 7052
+      },
+      {
+        "at": 1796025972221,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 7094
+      },
+      {
+        "at": 1796025972431,
+        "partitions": 8,
+        "lag": 4,
+        "admitting": 1,
+        "accepted": 7135
+      },
+      {
+        "at": 1796025972638,
+        "partitions": 8,
+        "lag": 12,
+        "admitting": 1,
+        "accepted": 7177
+      },
+      {
+        "at": 1796025972846,
+        "partitions": 8,
+        "lag": 13,
+        "admitting": 1,
+        "accepted": 7219
+      },
+      {
+        "at": 1796025973052,
+        "partitions": 8,
+        "lag": 3,
+        "admitting": 1,
+        "accepted": 7260
+      },
+      {
+        "at": 1796025973261,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025973480,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025973698,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025973913,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025974132,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025974348,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025974561,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025974780,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      },
+      {
+        "at": 1796025974989,
+        "partitions": 8,
+        "lag": 0,
+        "admitting": 1,
+        "accepted": 7261
+      }
+    ],
+    "canary_reads": [
+      [
+        1796025891046,
+        true,
+        1796025891037
+      ],
+      [
+        1796025891266,
+        true,
+        1796025891253
+      ],
+      [
+        1796025891480,
+        true,
+        1796025891472
+      ],
+      [
+        1796025891696,
+        true,
+        1796025891686
+      ],
+      [
+        1796025891914,
+        true,
+        1796025891905
+      ],
+      [
+        1796025892136,
+        true,
+        1796025892121
+      ],
+      [
+        1796025892347,
+        true,
+        1796025892339
+      ],
+      [
+        1796025892565,
+        true,
+        1796025892553
+      ],
+      [
+        1796025892783,
+        true,
+        1796025892774
+      ],
+      [
+        1796025892999,
+        true,
+        1796025892989
+      ],
+      [
+        1796025893214,
+        true,
+        1796025893207
+      ],
+      [
+        1796025893432,
+        true,
+        1796025893422
+      ],
+      [
+        1796025893648,
+        true,
+        1796025893634
+      ],
+      [
+        1796025893866,
+        true,
+        1796025893855
+      ],
+      [
+        1796025894078,
+        true,
+        1796025894070
+      ],
+      [
+        1796025894297,
+        true,
+        1796025894285
+      ],
+      [
+        1796025894507,
+        true,
+        1796025894499
+      ],
+      [
+        1796025894722,
+        true,
+        1796025894713
+      ],
+      [
+        1796025894934,
+        true,
+        1796025894926
+      ],
+      [
+        1796025895151,
+        true,
+        1796025895140
+      ],
+      [
+        1796025895367,
+        true,
+        1796025895357
+      ],
+      [
+        1796025895581,
+        true,
+        1796025895571
+      ],
+      [
+        1796025895797,
+        true,
+        1796025895789
+      ],
+      [
+        1796025896014,
+        true,
+        1796025896003
+      ],
+      [
+        1796025896229,
+        true,
+        1796025896222
+      ],
+      [
+        1796025896448,
+        true,
+        1796025896437
+      ],
+      [
+        1796025896661,
+        true,
+        1796025896652
+      ],
+      [
+        1796025896882,
+        true,
+        1796025896864
+      ],
+      [
+        1796025897095,
+        true,
+        1796025897087
+      ],
+      [
+        1796025897308,
+        true,
+        1796025897299
+      ],
+      [
+        1796025897518,
+        true,
+        1796025897511
+      ],
+      [
+        1796025897731,
+        true,
+        1796025897722
+      ],
+      [
+        1796025897942,
+        true,
+        1796025897935
+      ],
+      [
+        1796025898157,
+        true,
+        1796025898147
+      ],
+      [
+        1796025898370,
+        true,
+        1796025898363
+      ],
+      [
+        1796025898582,
+        true,
+        1796025898573
+      ],
+      [
+        1796025898796,
+        true,
+        1796025898790
+      ],
+      [
+        1796025899008,
+        true,
+        1796025899000
+      ],
+      [
+        1796025899218,
+        true,
+        1796025899211
+      ],
+      [
+        1796025899432,
+        true,
+        1796025899424
+      ],
+      [
+        1796025899644,
+        true,
+        1796025899638
+      ],
+      [
+        1796025899858,
+        true,
+        1796025899849
+      ],
+      [
+        1796025900066,
+        true,
+        1796025900060
+      ],
+      [
+        1796025900280,
+        true,
+        1796025900271
+      ],
+      [
+        1796025900492,
+        true,
+        1796025900484
+      ],
+      [
+        1796025900707,
+        true,
+        1796025900699
+      ],
+      [
+        1796025900918,
+        true,
+        1796025900911
+      ],
+      [
+        1796025901127,
+        true,
+        1796025901120
+      ],
+      [
+        1796025901338,
+        true,
+        1796025901331
+      ],
+      [
+        1796025901555,
+        true,
+        1796025901546
+      ],
+      [
+        1796025901765,
+        true,
+        1796025901760
+      ],
+      [
+        1796025901978,
+        true,
+        1796025901970
+      ],
+      [
+        1796025902197,
+        true,
+        1796025902189
+      ],
+      [
+        1796025902412,
+        true,
+        1796025902403
+      ],
+      [
+        1796025902625,
+        true,
+        1796025902617
+      ],
+      [
+        1796025902842,
+        true,
+        1796025902835
+      ],
+      [
+        1796025903080,
+        true,
+        1796025903071
+      ],
+      [
+        1796025903290,
+        true,
+        1796025903283
+      ],
+      [
+        1796025903501,
+        true,
+        1796025903493
+      ],
+      [
+        1796025903714,
+        true,
+        1796025903706
+      ],
+      [
+        1796025903927,
+        true,
+        1796025903921
+      ],
+      [
+        1796025904154,
+        false,
+        1796025904130
+      ],
+      [
+        1796025904368,
+        false,
+        1796025904359
+      ],
+      [
+        1796025904578,
+        true,
+        1796025904572
+      ],
+      [
+        1796025904794,
+        true,
+        1796025904787
+      ],
+      [
+        1796025905004,
+        true,
+        1796025904998
+      ],
+      [
+        1796025905220,
+        true,
+        1796025905215
+      ],
+      [
+        1796025905439,
+        true,
+        1796025905433
+      ],
+      [
+        1796025905656,
+        true,
+        1796025905649
+      ],
+      [
+        1796025905871,
+        true,
+        1796025905864
+      ],
+      [
+        1796025906088,
+        true,
+        1796025906081
+      ],
+      [
+        1796025906303,
+        true,
+        1796025906297
+      ],
+      [
+        1796025906521,
+        true,
+        1796025906514
+      ],
+      [
+        1796025906737,
+        true,
+        1796025906731
+      ],
+      [
+        1796025906955,
+        true,
+        1796025906948
+      ],
+      [
+        1796025907170,
+        true,
+        1796025907163
+      ],
+      [
+        1796025907385,
+        true,
+        1796025907378
+      ],
+      [
+        1796025907601,
+        true,
+        1796025907595
+      ],
+      [
+        1796025907816,
+        true,
+        1796025907810
+      ],
+      [
+        1796025908032,
+        true,
+        1796025908026
+      ],
+      [
+        1796025908247,
+        true,
+        1796025908241
+      ],
+      [
+        1796025908463,
+        true,
+        1796025908457
+      ],
+      [
+        1796025908681,
+        true,
+        1796025908675
+      ],
+      [
+        1796025908900,
+        true,
+        1796025908893
+      ],
+      [
+        1796025909115,
+        true,
+        1796025909108
+      ],
+      [
+        1796025909330,
+        true,
+        1796025909323
+      ],
+      [
+        1796025909544,
+        true,
+        1796025909537
+      ],
+      [
+        1796025909762,
+        true,
+        1796025909754
+      ],
+      [
+        1796025909975,
+        true,
+        1796025909968
+      ],
+      [
+        1796025910189,
+        true,
+        1796025910181
+      ],
+      [
+        1796025910403,
+        true,
+        1796025910396
+      ],
+      [
+        1796025910620,
+        true,
+        1796025910613
+      ],
+      [
+        1796025910840,
+        true,
+        1796025910833
+      ],
+      [
+        1796025911057,
+        true,
+        1796025911049
+      ],
+      [
+        1796025911270,
+        true,
+        1796025911264
+      ],
+      [
+        1796025911485,
+        true,
+        1796025911479
+      ],
+      [
+        1796025911702,
+        true,
+        1796025911696
+      ],
+      [
+        1796025911917,
+        true,
+        1796025911910
+      ],
+      [
+        1796025912133,
+        true,
+        1796025912126
+      ],
+      [
+        1796025912350,
+        true,
+        1796025912344
+      ],
+      [
+        1796025912566,
+        true,
+        1796025912560
+      ],
+      [
+        1796025912785,
+        true,
+        1796025912777
+      ],
+      [
+        1796025913001,
+        true,
+        1796025912994
+      ],
+      [
+        1796025913216,
+        true,
+        1796025913211
+      ],
+      [
+        1796025913433,
+        true,
+        1796025913427
+      ],
+      [
+        1796025913647,
+        true,
+        1796025913641
+      ],
+      [
+        1796025913863,
+        true,
+        1796025913857
+      ],
+      [
+        1796025914078,
+        true,
+        1796025914074
+      ],
+      [
+        1796025914295,
+        true,
+        1796025914289
+      ],
+      [
+        1796025914514,
+        true,
+        1796025914508
+      ],
+      [
+        1796025914732,
+        true,
+        1796025914725
+      ],
+      [
+        1796025914947,
+        true,
+        1796025914942
+      ],
+      [
+        1796025915163,
+        true,
+        1796025915157
+      ],
+      [
+        1796025915381,
+        true,
+        1796025915375
+      ],
+      [
+        1796025915596,
+        true,
+        1796025915589
+      ],
+      [
+        1796025915815,
+        true,
+        1796025915809
+      ],
+      [
+        1796025916031,
+        true,
+        1796025916025
+      ],
+      [
+        1796025916247,
+        true,
+        1796025916240
+      ],
+      [
+        1796025916462,
+        true,
+        1796025916456
+      ],
+      [
+        1796025916686,
+        true,
+        1796025916673
+      ],
+      [
+        1796025916897,
+        true,
+        1796025916890
+      ],
+      [
+        1796025917111,
+        true,
+        1796025917104
+      ],
+      [
+        1796025917328,
+        true,
+        1796025917322
+      ],
+      [
+        1796025917543,
+        true,
+        1796025917537
+      ],
+      [
+        1796025917758,
+        true,
+        1796025917752
+      ],
+      [
+        1796025917975,
+        true,
+        1796025917967
+      ],
+      [
+        1796025918191,
+        true,
+        1796025918184
+      ],
+      [
+        1796025918406,
+        true,
+        1796025918400
+      ],
+      [
+        1796025918626,
+        true,
+        1796025918619
+      ],
+      [
+        1796025918840,
+        true,
+        1796025918834
+      ],
+      [
+        1796025919055,
+        true,
+        1796025919049
+      ],
+      [
+        1796025919272,
+        true,
+        1796025919265
+      ],
+      [
+        1796025919490,
+        true,
+        1796025919483
+      ],
+      [
+        1796025919706,
+        true,
+        1796025919700
+      ],
+      [
+        1796025919923,
+        true,
+        1796025919917
+      ],
+      [
+        1796025920140,
+        true,
+        1796025920133
+      ],
+      [
+        1796025920356,
+        true,
+        1796025920350
+      ],
+      [
+        1796025920572,
+        true,
+        1796025920566
+      ],
+      [
+        1796025920789,
+        true,
+        1796025920783
+      ],
+      [
+        1796025921004,
+        true,
+        1796025920999
+      ],
+      [
+        1796025921221,
+        true,
+        1796025921215
+      ],
+      [
+        1796025921437,
+        true,
+        1796025921430
+      ],
+      [
+        1796025921655,
+        true,
+        1796025921648
+      ],
+      [
+        1796025921870,
+        true,
+        1796025921863
+      ],
+      [
+        1796025922085,
+        true,
+        1796025922079
+      ],
+      [
+        1796025922306,
+        true,
+        1796025922299
+      ],
+      [
+        1796025922520,
+        true,
+        1796025922514
+      ],
+      [
+        1796025922738,
+        true,
+        1796025922730
+      ],
+      [
+        1796025922952,
+        true,
+        1796025922946
+      ],
+      [
+        1796025923170,
+        true,
+        1796025923164
+      ],
+      [
+        1796025923386,
+        true,
+        1796025923380
+      ],
+      [
+        1796025923603,
+        true,
+        1796025923595
+      ],
+      [
+        1796025923815,
+        true,
+        1796025923810
+      ],
+      [
+        1796025924033,
+        true,
+        1796025924027
+      ],
+      [
+        1796025924250,
+        true,
+        1796025924244
+      ],
+      [
+        1796025924469,
+        true,
+        1796025924463
+      ],
+      [
+        1796025924685,
+        true,
+        1796025924680
+      ],
+      [
+        1796025924902,
+        true,
+        1796025924896
+      ],
+      [
+        1796025925117,
+        true,
+        1796025925111
+      ],
+      [
+        1796025925333,
+        true,
+        1796025925327
+      ],
+      [
+        1796025925549,
+        true,
+        1796025925543
+      ],
+      [
+        1796025925766,
+        true,
+        1796025925760
+      ],
+      [
+        1796025925983,
+        true,
+        1796025925977
+      ],
+      [
+        1796025926200,
+        true,
+        1796025926195
+      ],
+      [
+        1796025926419,
+        true,
+        1796025926413
+      ],
+      [
+        1796025926635,
+        true,
+        1796025926629
+      ],
+      [
+        1796025926851,
+        true,
+        1796025926845
+      ],
+      [
+        1796025927066,
+        true,
+        1796025927060
+      ],
+      [
+        1796025927281,
+        true,
+        1796025927275
+      ],
+      [
+        1796025927498,
+        true,
+        1796025927492
+      ],
+      [
+        1796025927715,
+        true,
+        1796025927709
+      ],
+      [
+        1796025927933,
+        true,
+        1796025927927
+      ],
+      [
+        1796025928150,
+        true,
+        1796025928144
+      ],
+      [
+        1796025928366,
+        true,
+        1796025928361
+      ],
+      [
+        1796025928584,
+        true,
+        1796025928578
+      ],
+      [
+        1796025928798,
+        true,
+        1796025928793
+      ],
+      [
+        1796025929015,
+        true,
+        1796025929009
+      ],
+      [
+        1796025929231,
+        true,
+        1796025929225
+      ],
+      [
+        1796025929447,
+        true,
+        1796025929441
+      ],
+      [
+        1796025929666,
+        true,
+        1796025929660
+      ],
+      [
+        1796025929880,
+        true,
+        1796025929874
+      ],
+      [
+        1796025930095,
+        true,
+        1796025930089
+      ],
+      [
+        1796025930311,
+        true,
+        1796025930305
+      ],
+      [
+        1796025930526,
+        true,
+        1796025930520
+      ],
+      [
+        1796025930744,
+        true,
+        1796025930738
+      ],
+      [
+        1796025930961,
+        true,
+        1796025930955
+      ],
+      [
+        1796025931177,
+        true,
+        1796025931171
+      ],
+      [
+        1796025931395,
+        true,
+        1796025931389
+      ],
+      [
+        1796025931613,
+        true,
+        1796025931607
+      ],
+      [
+        1796025931828,
+        true,
+        1796025931822
+      ],
+      [
+        1796025932045,
+        true,
+        1796025932039
+      ],
+      [
+        1796025932262,
+        true,
+        1796025932256
+      ],
+      [
+        1796025932481,
+        true,
+        1796025932474
+      ],
+      [
+        1796025932695,
+        true,
+        1796025932689
+      ],
+      [
+        1796025932911,
+        true,
+        1796025932905
+      ],
+      [
+        1796025933127,
+        true,
+        1796025933121
+      ],
+      [
+        1796025933346,
+        true,
+        1796025933337
+      ],
+      [
+        1796025933561,
+        true,
+        1796025933556
+      ],
+      [
+        1796025933777,
+        true,
+        1796025933772
+      ],
+      [
+        1796025933993,
+        true,
+        1796025933987
+      ],
+      [
+        1796025934213,
+        true,
+        1796025934205
+      ],
+      [
+        1796025934428,
+        true,
+        1796025934421
+      ],
+      [
+        1796025934646,
+        true,
+        1796025934640
+      ],
+      [
+        1796025934864,
+        true,
+        1796025934858
+      ],
+      [
+        1796025935079,
+        true,
+        1796025935073
+      ],
+      [
+        1796025935298,
+        true,
+        1796025935291
+      ],
+      [
+        1796025935513,
+        true,
+        1796025935507
+      ],
+      [
+        1796025935731,
+        true,
+        1796025935725
+      ],
+      [
+        1796025935948,
+        true,
+        1796025935942
+      ],
+      [
+        1796025936170,
+        true,
+        1796025936158
+      ],
+      [
+        1796025936382,
+        true,
+        1796025936375
+      ],
+      [
+        1796025936597,
+        true,
+        1796025936592
+      ],
+      [
+        1796025936816,
+        true,
+        1796025936810
+      ],
+      [
+        1796025937034,
+        true,
+        1796025937028
+      ],
+      [
+        1796025937251,
+        true,
+        1796025937245
+      ],
+      [
+        1796025937465,
+        true,
+        1796025937459
+      ],
+      [
+        1796025937682,
+        true,
+        1796025937675
+      ],
+      [
+        1796025937897,
+        true,
+        1796025937893
+      ],
+      [
+        1796025938114,
+        true,
+        1796025938108
+      ],
+      [
+        1796025938331,
+        true,
+        1796025938325
+      ],
+      [
+        1796025938550,
+        true,
+        1796025938544
+      ],
+      [
+        1796025938766,
+        true,
+        1796025938760
+      ],
+      [
+        1796025938980,
+        true,
+        1796025938974
+      ],
+      [
+        1796025939195,
+        true,
+        1796025939189
+      ],
+      [
+        1796025939412,
+        true,
+        1796025939405
+      ],
+      [
+        1796025939628,
+        true,
+        1796025939622
+      ],
+      [
+        1796025939845,
+        true,
+        1796025939839
+      ],
+      [
+        1796025940063,
+        true,
+        1796025940057
+      ],
+      [
+        1796025940282,
+        true,
+        1796025940275
+      ],
+      [
+        1796025940499,
+        true,
+        1796025940493
+      ],
+      [
+        1796025940715,
+        true,
+        1796025940710
+      ],
+      [
+        1796025940934,
+        true,
+        1796025940929
+      ],
+      [
+        1796025941152,
+        true,
+        1796025941146
+      ],
+      [
+        1796025941370,
+        true,
+        1796025941364
+      ],
+      [
+        1796025941589,
+        true,
+        1796025941583
+      ],
+      [
+        1796025941804,
+        true,
+        1796025941799
+      ],
+      [
+        1796025942019,
+        true,
+        1796025942013
+      ],
+      [
+        1796025942236,
+        true,
+        1796025942228
+      ],
+      [
+        1796025942450,
+        true,
+        1796025942444
+      ],
+      [
+        1796025942665,
+        true,
+        1796025942658
+      ],
+      [
+        1796025942880,
+        true,
+        1796025942874
+      ],
+      [
+        1796025943096,
+        true,
+        1796025943091
+      ],
+      [
+        1796025943310,
+        true,
+        1796025943304
+      ],
+      [
+        1796025943527,
+        true,
+        1796025943520
+      ],
+      [
+        1796025943741,
+        true,
+        1796025943735
+      ],
+      [
+        1796025943956,
+        true,
+        1796025943950
+      ],
+      [
+        1796025944170,
+        true,
+        1796025944164
+      ],
+      [
+        1796025944384,
+        true,
+        1796025944378
+      ],
+      [
+        1796025944601,
+        true,
+        1796025944595
+      ],
+      [
+        1796025944816,
+        true,
+        1796025944810
+      ],
+      [
+        1796025945032,
+        true,
+        1796025945026
+      ],
+      [
+        1796025945246,
+        true,
+        1796025945240
+      ],
+      [
+        1796025945460,
+        true,
+        1796025945455
+      ],
+      [
+        1796025945677,
+        true,
+        1796025945672
+      ],
+      [
+        1796025945895,
+        true,
+        1796025945890
+      ],
+      [
+        1796025946111,
+        true,
+        1796025946105
+      ],
+      [
+        1796025946327,
+        true,
+        1796025946321
+      ],
+      [
+        1796025946541,
+        true,
+        1796025946535
+      ],
+      [
+        1796025946760,
+        true,
+        1796025946754
+      ],
+      [
+        1796025946978,
+        true,
+        1796025946971
+      ],
+      [
+        1796025947195,
+        true,
+        1796025947189
+      ],
+      [
+        1796025947411,
+        true,
+        1796025947402
+      ],
+      [
+        1796025947628,
+        true,
+        1796025947622
+      ],
+      [
+        1796025947844,
+        true,
+        1796025947838
+      ],
+      [
+        1796025948059,
+        true,
+        1796025948053
+      ],
+      [
+        1796025948275,
+        true,
+        1796025948270
+      ],
+      [
+        1796025948492,
+        true,
+        1796025948487
+      ],
+      [
+        1796025948706,
+        true,
+        1796025948701
+      ],
+      [
+        1796025948925,
+        true,
+        1796025948919
+      ],
+      [
+        1796025949140,
+        true,
+        1796025949135
+      ],
+      [
+        1796025949355,
+        true,
+        1796025949350
+      ],
+      [
+        1796025949572,
+        true,
+        1796025949566
+      ],
+      [
+        1796025949789,
+        true,
+        1796025949782
+      ],
+      [
+        1796025950004,
+        true,
+        1796025949996
+      ],
+      [
+        1796025950215,
+        true,
+        1796025950210
+      ],
+      [
+        1796025950425,
+        true,
+        1796025950420
+      ],
+      [
+        1796025950634,
+        true,
+        1796025950629
+      ],
+      [
+        1796025950844,
+        true,
+        1796025950838
+      ],
+      [
+        1796025951056,
+        true,
+        1796025951048
+      ],
+      [
+        1796025951265,
+        true,
+        1796025951260
+      ],
+      [
+        1796025951474,
+        true,
+        1796025951467
+      ],
+      [
+        1796025951685,
+        true,
+        1796025951679
+      ],
+      [
+        1796025951893,
+        true,
+        1796025951888
+      ],
+      [
+        1796025952103,
+        true,
+        1796025952097
+      ],
+      [
+        1796025952312,
+        true,
+        1796025952307
+      ],
+      [
+        1796025952525,
+        true,
+        1796025952517
+      ],
+      [
+        1796025952738,
+        true,
+        1796025952728
+      ],
+      [
+        1796025952947,
+        true,
+        1796025952943
+      ],
+      [
+        1796025953158,
+        true,
+        1796025953153
+      ],
+      [
+        1796025953366,
+        true,
+        1796025953359
+      ],
+      [
+        1796025953575,
+        true,
+        1796025953568
+      ],
+      [
+        1796025953782,
+        true,
+        1796025953777
+      ],
+      [
+        1796025953996,
+        true,
+        1796025953989
+      ],
+      [
+        1796025954204,
+        true,
+        1796025954199
+      ],
+      [
+        1796025954413,
+        true,
+        1796025954408
+      ],
+      [
+        1796025954626,
+        true,
+        1796025954619
+      ],
+      [
+        1796025954834,
+        true,
+        1796025954829
+      ],
+      [
+        1796025955045,
+        true,
+        1796025955040
+      ],
+      [
+        1796025955258,
+        true,
+        1796025955248
+      ],
+      [
+        1796025955480,
+        true,
+        1796025955461
+      ],
+      [
+        1796025955691,
+        true,
+        1796025955686
+      ],
+      [
+        1796025955903,
+        true,
+        1796025955897
+      ],
+      [
+        1796025956115,
+        true,
+        1796025956109
+      ],
+      [
+        1796025956327,
+        true,
+        1796025956318
+      ],
+      [
+        1796025956536,
+        true,
+        1796025956529
+      ],
+      [
+        1796025956746,
+        true,
+        1796025956739
+      ],
+      [
+        1796025956954,
+        true,
+        1796025956949
+      ],
+      [
+        1796025957160,
+        true,
+        1796025957156
+      ],
+      [
+        1796025957372,
+        true,
+        1796025957365
+      ],
+      [
+        1796025957578,
+        true,
+        1796025957574
+      ],
+      [
+        1796025957786,
+        true,
+        1796025957781
+      ],
+      [
+        1796025957994,
+        true,
+        1796025957988
+      ],
+      [
+        1796025958202,
+        true,
+        1796025958197
+      ],
+      [
+        1796025958411,
+        true,
+        1796025958406
+      ],
+      [
+        1796025958620,
+        true,
+        1796025958615
+      ],
+      [
+        1796025958829,
+        true,
+        1796025958825
+      ],
+      [
+        1796025959036,
+        true,
+        1796025959031
+      ],
+      [
+        1796025959244,
+        true,
+        1796025959239
+      ],
+      [
+        1796025959455,
+        true,
+        1796025959448
+      ],
+      [
+        1796025959663,
+        true,
+        1796025959658
+      ],
+      [
+        1796025959873,
+        true,
+        1796025959868
+      ],
+      [
+        1796025960082,
+        true,
+        1796025960076
+      ],
+      [
+        1796025960290,
+        true,
+        1796025960285
+      ],
+      [
+        1796025960497,
+        true,
+        1796025960492
+      ],
+      [
+        1796025960705,
+        true,
+        1796025960700
+      ],
+      [
+        1796025960914,
+        true,
+        1796025960908
+      ],
+      [
+        1796025961122,
+        true,
+        1796025961117
+      ],
+      [
+        1796025961331,
+        true,
+        1796025961325
+      ],
+      [
+        1796025961539,
+        true,
+        1796025961534
+      ],
+      [
+        1796025961750,
+        true,
+        1796025961745
+      ],
+      [
+        1796025961959,
+        true,
+        1796025961953
+      ],
+      [
+        1796025962170,
+        true,
+        1796025962164
+      ],
+      [
+        1796025962379,
+        true,
+        1796025962374
+      ],
+      [
+        1796025962588,
+        true,
+        1796025962582
+      ],
+      [
+        1796025962796,
+        true,
+        1796025962790
+      ],
+      [
+        1796025963003,
+        true,
+        1796025962997
+      ],
+      [
+        1796025963212,
+        true,
+        1796025963205
+      ],
+      [
+        1796025963426,
+        true,
+        1796025963421
+      ],
+      [
+        1796025963634,
+        true,
+        1796025963629
+      ],
+      [
+        1796025963845,
+        true,
+        1796025963839
+      ],
+      [
+        1796025964052,
+        true,
+        1796025964048
+      ],
+      [
+        1796025964260,
+        true,
+        1796025964255
+      ],
+      [
+        1796025964467,
+        true,
+        1796025964462
+      ],
+      [
+        1796025964676,
+        true,
+        1796025964670
+      ],
+      [
+        1796025964885,
+        true,
+        1796025964881
+      ],
+      [
+        1796025965095,
+        true,
+        1796025965090
+      ],
+      [
+        1796025965304,
+        true,
+        1796025965298
+      ],
+      [
+        1796025965511,
+        true,
+        1796025965506
+      ],
+      [
+        1796025965718,
+        true,
+        1796025965713
+      ],
+      [
+        1796025965927,
+        true,
+        1796025965922
+      ],
+      [
+        1796025966134,
+        true,
+        1796025966128
+      ],
+      [
+        1796025966345,
+        true,
+        1796025966340
+      ],
+      [
+        1796025966551,
+        true,
+        1796025966546
+      ],
+      [
+        1796025966760,
+        true,
+        1796025966755
+      ],
+      [
+        1796025966969,
+        true,
+        1796025966964
+      ],
+      [
+        1796025967180,
+        true,
+        1796025967174
+      ],
+      [
+        1796025967387,
+        true,
+        1796025967382
+      ],
+      [
+        1796025967594,
+        true,
+        1796025967590
+      ],
+      [
+        1796025967803,
+        true,
+        1796025967798
+      ],
+      [
+        1796025968018,
+        true,
+        1796025968011
+      ],
+      [
+        1796025968228,
+        true,
+        1796025968223
+      ],
+      [
+        1796025968437,
+        true,
+        1796025968432
+      ],
+      [
+        1796025968644,
+        true,
+        1796025968638
+      ],
+      [
+        1796025968857,
+        true,
+        1796025968850
+      ],
+      [
+        1796025969063,
+        true,
+        1796025969059
+      ],
+      [
+        1796025969277,
+        true,
+        1796025969272
+      ],
+      [
+        1796025969484,
+        true,
+        1796025969479
+      ],
+      [
+        1796025969693,
+        true,
+        1796025969688
+      ],
+      [
+        1796025969901,
+        true,
+        1796025969896
+      ],
+      [
+        1796025970108,
+        true,
+        1796025970104
+      ],
+      [
+        1796025970319,
+        true,
+        1796025970314
+      ],
+      [
+        1796025970529,
+        true,
+        1796025970524
+      ],
+      [
+        1796025970745,
+        true,
+        1796025970738
+      ],
+      [
+        1796025970956,
+        true,
+        1796025970950
+      ],
+      [
+        1796025971167,
+        true,
+        1796025971162
+      ],
+      [
+        1796025971376,
+        true,
+        1796025971369
+      ],
+      [
+        1796025971587,
+        true,
+        1796025971582
+      ],
+      [
+        1796025971800,
+        true,
+        1796025971795
+      ],
+      [
+        1796025972008,
+        true,
+        1796025972003
+      ],
+      [
+        1796025972219,
+        true,
+        1796025972214
+      ],
+      [
+        1796025972429,
+        true,
+        1796025972423
+      ],
+      [
+        1796025972636,
+        true,
+        1796025972631
+      ],
+      [
+        1796025972844,
+        true,
+        1796025972839
+      ],
+      [
+        1796025973050,
+        true,
+        1796025973045
+      ],
+      [
+        1796025973260,
+        true,
+        1796025973255
+      ],
+      [
+        1796025973478,
+        true,
+        1796025973474
+      ],
+      [
+        1796025973696,
+        true,
+        1796025973691
+      ],
+      [
+        1796025973911,
+        true,
+        1796025973906
+      ],
+      [
+        1796025974130,
+        true,
+        1796025974125
+      ],
+      [
+        1796025974346,
+        true,
+        1796025974341
+      ],
+      [
+        1796025974559,
+        true,
+        1796025974554
+      ],
+      [
+        1796025974778,
+        true,
+        1796025974773
+      ],
+      [
+        1796025974987,
+        true,
+        1796025974981
+      ]
+    ],
+    "passed": true
+  },
+  "finished_utc": "2026-11-30T08:06:21.2155627Z"
+}
