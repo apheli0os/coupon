@@ -447,6 +447,7 @@ public class OrderServiceImpl implements OrderService {
         result.setOrderId(order.getOrderId());
         result.setUserId(order.getUserId());
         result.setStatus(order.getStatus());
+        result.setStockRestored(order.getStockRestored());
         result.setStatusDesc(statusDesc(order.getStatus()));
         result.setProductCode(order.getProductCode());
         result.setMerchantId(order.getMerchantId());

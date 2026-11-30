@@ -12,6 +12,7 @@ test('the template toolbar exposes the actions for each signed-in role', async (
   const root = fileURLToPath(new URL('..', import.meta.url))
   const server = await createServer({
     root, configFile: false, plugins: [vue()], appType: 'custom',
+    optimizeDeps: { noDiscovery: true, include: [] },
     resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
     server: { middlewareMode: true, hmr: false, watch: null },
   })

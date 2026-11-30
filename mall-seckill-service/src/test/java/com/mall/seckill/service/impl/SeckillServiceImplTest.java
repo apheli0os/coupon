@@ -140,6 +140,11 @@ class SeckillServiceImplTest {
         var result = seckillService.result(2001L, null);
         assertEquals("previous", result.getOrderId());
         assertEquals("订单已取消", result.getMessage());
+        assertNull(result.getStockRestored());
+        previous.setStockRestored(0);
+        assertEquals(0, seckillService.result(2001L, null).getStockRestored());
+        previous.setStockRestored(1);
+        assertEquals(1, seckillService.result(2001L, null).getStockRestored());
     }
 
     @Test

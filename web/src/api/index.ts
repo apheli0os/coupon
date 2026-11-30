@@ -1,4 +1,4 @@
-import { request, getToken } from './request'
+import { request, getToken, type PurchaseSession } from './request'
 import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
   UserCoupon, CouponQuoteResponse,
@@ -22,7 +22,8 @@ export function health(port = 8080): Promise<unknown> {
 }
 
 export const listTemplates = () => request<CouponTemplate[]>({ url: '/api/coupon/templates', method: 'get' })
-export const getTemplate = (id: string) => request<CouponTemplate>({ url: `/api/coupon/templates/${id}`, method: 'get' })
+export const getTemplate = (id: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
+  request<CouponTemplate>({ url: `/api/coupon/templates/${id}`, method: 'get', signal, purchaseSession })
 export const pageTemplates = (params: CouponTemplatePageQuery) => request<PageResult<CouponTemplate>>({ url: '/api/coupon/templates/page', method: 'get', params })
 export const createTemplate = (data: CouponTemplateCreate) => request<string>({ url: '/api/coupon/templates', method: 'post', data })
 export const publishTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/publish`, method: 'post' })
@@ -32,7 +33,8 @@ export const bindMerchantAccount = (user: string, merchant: string) => request<s
 export const increaseTemplateStock = (id: string, delta: number) => request<void>({ url: `/api/coupon/templates/${id}/increase-stock`, method: 'post', data: { delta } })
 export const terminateTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/terminate`, method: 'post' })
 
-export const claimCoupon = (templateId: string) => request<void>({ url: `/api/coupon/claim/${templateId}`, method: 'post' })
+export const claimCoupon = (templateId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
+  request<void>({ url: `/api/coupon/claim/${templateId}`, method: 'post', signal, purchaseSession })
 export const listMyCoupons = (status?: number) => request<UserCoupon[]>({
   url: '/api/coupon/my', method: 'get', params: status === undefined ? {} : { status },
 })
@@ -49,14 +51,17 @@ export const getActivityPage = (activeOnly: boolean, beforeId?: string) =>
 export const getActivity = (id: string) => request<SeckillActivity>({ url: `/api/seckill/activities/${id}`, method: 'get' })
 export const createActivity = (data: SeckillActivityCreate) => request<string>({ url: '/api/seckill/activities', method: 'post', data })
 export const publishActivity = (id: string) => request<void>({ url: `/api/seckill/activities/${id}/publish`, method: 'post' })
-export const seckillBuy = (activityId: string, requestId?: string) => request<string>({
+export const seckillBuy = (activityId: string, requestId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<string>({
   url: `/api/seckill/${activityId}/buy`, method: 'post', headers: { 'Idempotency-Key': requestId },
+  signal, purchaseSession, suppressErrorToast: true,
 })
-export const seckillResult = (activityId: string, orderId?: string) => request<SeckillResult>({
+export const seckillResult = (activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<SeckillResult>({
   url: '/api/seckill/result', method: 'get', params: { activityId, orderId },
+  signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
 })
-export const seckillReceipt = (activityId: string, requestId: string) => request<string | null>({
+export const seckillReceipt = (activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<string | null>({
   url: `/api/seckill/${activityId}/receipt`, method: 'get', headers: { 'Idempotency-Key': requestId },
+  signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
 })
 
 export const listOrders = (params: OrderListQuery, allOrders: boolean) => request<OrderListPage>({

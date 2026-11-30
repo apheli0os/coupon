@@ -131,6 +131,7 @@ export interface SeckillResult {
   releaseReason?: 'RESERVATION_EXPIRED' | 'DISPATCH_UNCONFIRMED'
   orderId?: string
   orderStatus?: number
+  stockRestored?: 0 | 1 | null
   statusDesc?: string
   productName?: string
   seckillPrice?: number
