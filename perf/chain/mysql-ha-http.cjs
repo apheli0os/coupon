@@ -42,6 +42,38 @@ function businessResponse(method, status, body) {
   return body.data;
 }
 
+function javaExecutable(env) {
+  return env.BENCH_JAVA || (env.JAVA_HOME ? path.join(env.JAVA_HOME, 'bin', 'java') : 'java');
+}
+
+function isolatedJavaEnvironment(env, scratch, { keepMysqlPassword = false } = {}) {
+  return { ...Object.fromEntries(Object.entries(env).filter(([name]) =>
+    !/^SPRING_|^(JDK_JAVA_OPTIONS|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|MYSQL_ROOT_PASSWORD)$/i.test(name)
+    && (keepMysqlPassword || name.toUpperCase() !== 'MYSQL_PWD'))),
+    TMP: scratch, TEMP: scratch, TMPDIR: scratch };
+}
+
+function javaScratchOptions(scratch) {
+  return ['-Duser.home=' + scratch, '-Djava.io.tmpdir=' + scratch];
+}
+
+function stopChild(child, graceMs = 1000) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const finish = error => {
+      clearTimeout(force);
+      clearTimeout(deadline);
+      child.removeListener('close', closed);
+      if (error) reject(error); else resolve();
+    };
+    const closed = () => finish();
+    const force = setTimeout(() => child.kill('SIGKILL'), graceMs);
+    const deadline = setTimeout(() => finish(new Error('Child ' + child.pid + ' did not stop')), graceMs * 3);
+    child.once('close', closed);
+    child.kill();
+  });
+}
+
 function verifyBusiness(order, ledger, fixture) {
   assert.equal(order.orderId, fixture.id);
   assert.equal(Number(order.userId), user);
@@ -73,18 +105,15 @@ function businessClient(options) {
     const log = fs.openSync(path.join(home, 'service.log'), 'w');
     const jar = path.join(repo, module, 'target', module + '-1.0.0-SNAPSHOT.jar');
     const heap = module === 'mall-order-service' ? state.jvmMaxHeapMiB.order : state.jvmMaxHeapMiB.gateway;
-    const java = process.env.BENCH_JAVA || (process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java');
-    const appEnv = { ...env, TMP: home, TEMP: home, SERVER_ADDRESS: '127.0.0.1', MYSQL_HOST: '127.0.0.1',
+    const appEnv = { ...isolatedJavaEnvironment(env, home), SERVER_ADDRESS: '127.0.0.1', MYSQL_HOST: '127.0.0.1',
       DB_URL: 'jdbc:mysql://127.0.0.1:' + routerPort + '/mall_order?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false',
       DB_USER: 'ha_order_app', DB_PASSWORD: dbPassword, JWT_SECRET: secret, MALL_INTERNAL_KEY: internalKey,
       REDIS_HOST: '127.0.0.1', REDIS_PORT: String(redisPort), KAFKA_BOOTSTRAP: '127.0.0.1:' + kafkaPort,
       MALL_ORDER_EXPORT_DIRECTORY: path.join(home, 'exports'), GATEWAY_ADAPTIVE_KAFKA_ENABLED: 'false', FLYWAY_ENABLED: 'false' };
-    delete appEnv.MYSQL_PWD;
-    delete appEnv.MYSQL_ROOT_PASSWORD;
     try {
-      const child = spawn(java, ['-Xms24m', '-Xmx' + heap + 'm', '-XX:MaxMetaspaceSize=136m', '-XX:ActiveProcessorCount=2',
+      const child = spawn(javaExecutable(env), ['-Xms24m', '-Xmx' + heap + 'm', '-XX:MaxMetaspaceSize=136m', '-XX:ActiveProcessorCount=2',
         '-Dio.netty.eventLoopThreads=2', '-Dreactor.netty.ioWorkerCount=2', '-Duser.timezone=Asia/Shanghai',
-        '-Duser.home=' + home, '-Djava.io.tmpdir=' + home, '-Dcsp.sentinel.log.dir=' + home, '-jar', jar, '--server.port=' + port,
+        ...javaScratchOptions(home), '-Dcsp.sentinel.log.dir=' + home, '-jar', jar, '--server.port=' + port,
         '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
         '--spring.cloud.service-registry.auto-registration.enabled=false', '--spring.main.banner-mode=off',
         '--spring.cloud.discovery.client.simple.instances.mall-order-service[0].uri=http://127.0.0.1:' + orderPort,
@@ -208,12 +237,9 @@ function businessClient(options) {
   }
 
   async function stop() {
-    for (const { child } of [...children].reverse()) {
-      if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
-      const gone = new Promise(done => child.once('close', done));
-      child.kill();
-      await gone;
-    }
+    const stopped = await Promise.allSettled(children.map(({ child }) => stopChild(child)));
+    const failures = stopped.filter(result => result.status === 'rejected').map(result => result.reason.message);
+    if (failures.length) throw new Error(failures.join(' | '));
   }
 
   function diagnostics() {
@@ -238,4 +264,5 @@ function businessClient(options) {
   return { prepare, recover, verify, stop, diagnostics, state };
 }
 
-module.exports = { businessClient, businessResponse, orderSchema, verifyBusiness, fixtures };
+module.exports = { businessClient, businessResponse, orderSchema, verifyBusiness, javaExecutable, javaScratchOptions,
+  isolatedJavaEnvironment, stopChild, fixtures };

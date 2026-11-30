@@ -30,6 +30,7 @@ test('distinguishes empty intervals and p99 beyond the finite buckets', () => {
 test('rejects counter resets, inconsistent deltas and missing samples', () => {
   const initial = sample(100, 100, 100, 0.05);
   assert.throws(() => histogramDelta(initial, sample(12, 18, 20, 0.07)), /reset/);
-  assert.throws(() => histogramDelta(initial, sample(104, 102, 105, 0.06)), /bucket delta/);
+  assert.throws(() => histogramDelta(initial, sample(104, 102, 105, 0.06)),
+    /bucket delta.*mall_seckill_admission_path\/inventory_lock, le=0\.005, before=100, after=102, delta=2, previous_delta=4, count=5/);
   assert.throws(() => readHistogram([], name, 'inventory_lock'), /Missing histogram/);
 });

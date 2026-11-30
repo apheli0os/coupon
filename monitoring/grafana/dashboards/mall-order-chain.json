@@ -181,6 +181,52 @@
           "legendFormat": "分区 {{partition}}"
         }
       ]
+    },
+    {
+      "id": 6,
+      "title": "秒杀数据库连接池 · 等待与占用",
+      "description": "等待量、活跃连接和上限来自同一次 Prometheus 抓取。等待量持续上升且活跃连接贴近上限时，结合获取连接耗时和库存锁等待排查。",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 26 },
+      "fieldConfig": {
+        "defaults": { "unit": "short", "min": 0 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "hikaricp_connections_pending{application=\"mall-seckill-service\"}",
+          "legendFormat": "等待 · {{instance}} · {{pool}}"
+        },
+        {
+          "refId": "B",
+          "expr": "hikaricp_connections_active{application=\"mall-seckill-service\"}",
+          "legendFormat": "活跃 · {{instance}} · {{pool}}"
+        },
+        {
+          "refId": "C",
+          "expr": "hikaricp_connections_max{application=\"mall-seckill-service\"}",
+          "legendFormat": "上限 · {{instance}} · {{pool}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "秒杀数据库连接池 · 获取耗时均值",
+      "description": "覆盖连接池的全部成功获取操作，包括受理事务外的数据库访问。",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 26 },
+      "fieldConfig": {
+        "defaults": { "unit": "ms", "min": 0 },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "1000 * rate(hikaricp_connections_acquire_seconds_sum{application=\"mall-seckill-service\"}[$__rate_interval]) / rate(hikaricp_connections_acquire_seconds_count{application=\"mall-seckill-service\"}[$__rate_interval])",
+          "legendFormat": "{{instance}} · {{pool}}"
+        }
+      ]
     }
   ]
 }

@@ -1,9 +1,9 @@
-param([ValidateSet('all','order','order-peer','seckill','gateway','gateway-peer')][string]$Service = 'all', [switch]$MeasureExit)
+param([ValidateSet('all','coupon','order','order-peer','seckill','gateway','gateway-peer')][string]$Service = 'all', [switch]$MeasureExit)
 
 $ErrorActionPreference = 'Stop'
-$ports = @{ gateway = 33180; 'gateway-peer' = 33188; order = 33183; 'order-peer' = 33187; seckill = 33182 }
+$ports = @{ gateway = 33180; 'gateway-peer' = 33188; order = 33183; 'order-peer' = 33187; seckill = 33182; coupon = 33181 }
 $benchDir = & (Join-Path $PSScriptRoot 'state-path.ps1')
-foreach ($name in 'gateway-peer','gateway','order-peer','order','seckill') {
+foreach ($name in 'gateway-peer','gateway','order-peer','order','seckill','coupon') {
     if ($Service -ne 'all' -and $Service -ne $name) { continue }
     $benchPidFile = Join-Path $benchDir "$name.pid"
     if (!(Test-Path -LiteralPath $benchPidFile)) { continue }

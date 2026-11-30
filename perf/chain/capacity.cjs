@@ -7,9 +7,10 @@ const { freemem } = require('node:os');
 const { promisify } = require('node:util');
 const { join } = require('node:path');
 const state = require('./state-path.cjs');
-const { auditStage, receiptId } = require('./capacity-audit.cjs');
+const { addCount, auditStage, classifyPurchase, classifyTransport } = require('./capacity-audit.cjs');
 const { startClientMetrics } = require('./capacity-client-metrics.cjs');
 const { readHistogram, histogramDelta } = require('./capacity-histograms.cjs');
+const { auditQuietLedger, readProbe, readFields, readCutoff, recoveryReceipts } = require('./capacity-observation.cjs');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const runCommand = promisify(execFile);
@@ -18,9 +19,11 @@ const secrets = Object.fromEntries(readFileSync(join(state, 'local.env'), 'ascii
 const gateway = 33180;
 const orderPort = 33183;
 const maxClientInFlight = Number(process.env.BENCH_CLIENT_INFLIGHT || 768);
+const buyerDeadlineMs = 3000;
 if (!Number.isInteger(maxClientInFlight) || maxClientInFlight < 256 || maxClientInFlight > 4096) throw new Error('Invalid client in-flight limit');
 const agent = new http.Agent({ keepAlive: true, maxSockets: maxClientInFlight });
 const probeAgent = new http.Agent({ keepAlive: true, maxSockets: 80 });
+const observationAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
 const mysql = process.env.BENCH_MYSQL_CLI || 'mysql';
 const admissionBudget = 100;
 const visibilityBudget = 2000;
@@ -42,8 +45,25 @@ function credential(userId, role = 'USER') {
   return unsigned + '.' + createHmac('sha512', secrets.BENCH_JWT_SECRET).update(unsigned).digest('base64url');
 }
 
-function request(port, path, jwt, body, pool = agent, method = 'GET', requestId, signal) {
+function request(port, path, jwt, body, pool = agent, method = 'GET', requestId, signal, timeout = buyerDeadlineMs) {
   return new Promise((resolve, reject) => {
+    const purchase = method === 'POST' && path.endsWith('/buy');
+    const started = purchase ? performance.now() : 0;
+    let connected = false, flushed = false, responseStarted = false, deadline;
+    function finish(result) {
+      clearTimeout(deadline);
+      if (purchase && performance.now() - started >= timeout) fail(new Error('timeout'));
+      else resolve(result);
+    }
+    function fail(error) {
+      clearTimeout(deadline);
+      if (purchase) {
+        error.purchasePhase = responseStarted ? 'response_started' : flushed ? 'flushed'
+          : connected || req.reusedSocket ? 'connected' : 'before_connect';
+        error.purchaseSocket = req.reusedSocket ? 'reused' : req.socket ? 'new' : 'unassigned';
+      }
+      reject(error);
+    }
     const payload = body == null ? null : Buffer.from(JSON.stringify(body));
     const headers = jwt ? { Authorization: 'Bearer ' + jwt } : {};
     if (requestId) headers['Idempotency-Key'] = requestId;
@@ -52,26 +72,47 @@ function request(port, path, jwt, body, pool = agent, method = 'GET', requestId,
       headers['Content-Length'] = payload.length;
     }
     const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent: pool, signal }, (res) => {
+      responseStarted = true;
       if (res.headers['content-type']?.startsWith('application/octet-stream')) {
         const blocks = [];
         res.on('data', block => blocks.push(block));
-        res.on('error', reject);
-        res.on('end', () => resolve({ http: res.statusCode, bytes: Buffer.concat(blocks) }));
+        res.on('error', fail);
+        res.on('end', () => finish({ http: res.statusCode, bytes: Buffer.concat(blocks) }));
         return;
       }
       let text = '';
       res.setEncoding('utf8');
       res.on('data', (chunk) => { text += chunk; });
-      res.on('error', reject);
+      res.on('error', fail);
       res.on('end', () => {
         let json;
-        try { json = JSON.parse(text); } catch { json = {}; }
-        resolve({ http: res.statusCode, json, text, traceId: res.headers['x-trace-id'], retryAfter: res.headers['retry-after'] });
+        try { json = JSON.parse(text) ?? {}; } catch { json = {}; }
+        finish({ http: res.statusCode, json, text, traceId: res.headers['x-trace-id'], retryAfter: res.headers['retry-after'],
+          rateLimitRemaining: res.headers['x-ratelimit-remaining'], reusedSocket: req.reusedSocket });
       });
     });
-    req.setTimeout(3000, () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
+    if (purchase) {
+      deadline = setTimeout(() => req.destroy(new Error('timeout')), timeout);
+      req.once('socket', socket => {
+        if (socket.connecting) socket.once('connect', () => { connected = true; });
+        else if (socket.remoteAddress) connected = true;
+      });
+      req.once('finish', () => { flushed = true; });
+    } else {
+      req.setTimeout(timeout, () => req.destroy(new Error('timeout')));
+    }
+    req.on('error', fail);
     req.end(payload);
+  });
+}
+
+function measurementGet(port, path) {
+  const timeout = 6000;
+  return readProbe('GET ' + port + path + ' [' + timeout + 'ms]', async () => {
+    const response = await request(port, path, null, null, observationAgent, 'GET', undefined,
+      AbortSignal.timeout(timeout), timeout);
+    if (response.http !== 200) throw new Error('HTTP ' + response.http);
+    return response;
   });
 }
 
@@ -82,8 +123,9 @@ function percentile(values, percent) {
 }
 
 async function metric(name, tags = '', port = gateway) {
-  const { json } = await request(port, '/actuator/metrics/' + name + tags, null, null, probeAgent);
-  return json.measurements?.[0]?.value ?? null;
+  const { json } = await measurementGet(port, '/actuator/metrics/' + name + tags);
+  const value = json.measurements?.[0]?.value;
+  return Number.isFinite(value) ? value : null;
 }
 
 async function admissionRejections() {
@@ -101,12 +143,13 @@ async function stockActivity(stock, signal) {
   const created = await request(gateway, '/api/seckill/activities', token, {
     name: 'Capacity ' + stamp, productCode: 'BENCH-' + stamp, productName: 'Benchmark item',
     seckillPrice: 1, originalPrice: 10, totalStock: stock, startTime: time(-60), endTime: time(7200),
-  }, probeAgent, 'POST', undefined, signal);
+  }, probeAgent, 'POST', undefined, signal).catch(error => { throw new Error('Create activity via gateway ' + gateway + ': ' + error.message); });
   const id = String(created.json.data);
   if (created.json.code !== 0 || !/^\d+$/.test(id)) {
     throw new Error('Activity creation failed: HTTP ' + created.http + ', code ' + created.json.code);
   }
-  const published = await request(gateway, '/api/seckill/activities/' + id + '/publish', token, {}, probeAgent, 'POST', undefined, signal);
+  const published = await request(gateway, '/api/seckill/activities/' + id + '/publish', token, {}, probeAgent, 'POST', undefined, signal)
+    .catch(error => { throw new Error('Publish activity ' + id + ' via gateway ' + gateway + ': ' + error.message); });
   if (published.json.code !== 0) {
     throw new Error('Activity publish failed: ' + JSON.stringify(published));
   }
@@ -130,11 +173,16 @@ async function dbActivity(id, withTimings = false) {
     + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_order' AND "
     + "(REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'INSERT INTO seckill_order (%' OR "
     + "REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'SELECT %FROM seckill_order WHERE order_id = %') GROUP BY 1";
-  const [orderRow, sales, receiptRow, inventoryRow, ...digests] = (await query(withTimings ? sql + statements : sql)).split(/\r?\n/);
+  const snapshot = 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT; '
+    + sql + '; COMMIT';
+  const [orderRow, sales, receiptRow, inventoryRow, ...digests] = (await query(withTimings ? snapshot + statements : snapshot)).split(/\r?\n/);
   const [rows, users, ids] = orderRow.split(/\s+/).map(Number);
   const [receipts, unsettled_receipts] = receiptRow.split(/\s+/).map(Number);
   const [remaining, frozen] = (inventoryRow || '').split(/\s+/).map(Number);
   const database = { rows, users, ids, sold: Number(sales), receipts, unsettled_receipts, remaining, frozen };
+  if (!sales || !inventoryRow || Object.values(database).some(number => !Number.isSafeInteger(number) || number < 0)) {
+    throw new Error('Invalid or missing SQL totals for activity ' + id);
+  }
   if (withTimings) database.sql = Object.fromEntries(digests.map(row => {
     const [name, count, seconds] = row.split('\t');
     return [name, { count: Number(count), seconds: Number(seconds) }];
@@ -147,7 +195,7 @@ async function consumerSample() {
   const families = [...timers.flatMap(name => [name + '_count', name + '_sum']),
     'kafka_consumer_commit_sync_time_ns_total', 'kafka_consumer_coordinator_rebalance_total',
     'kafka_consumer_coordinator_commit_total', 'process_cpu_usage', 'system_cpu_usage'];
-  const response = await request(orderPort, '/actuator/prometheus?includedNames=' + families.join(','), null, null, probeAgent);
+  const response = await measurementGet(orderPort, '/actuator/prometheus?includedNames=' + families.join(','));
   if (response.http !== 200) throw new Error('Missing diagnostic metrics');
   const sums = {};
   for (const line of response.text.split('\n')) {
@@ -164,10 +212,14 @@ async function consumerSample() {
 
 async function partitionSample() {
   const name = 'mall_gateway_adaptive_kafka_partition_lag';
-  const response = await request(gateway, '/actuator/prometheus?includedNames=' + name, null, null, probeAgent);
+  const response = await measurementGet(gateway, '/actuator/prometheus?includedNames=' + name);
   if (response.http !== 200) throw new Error('Missing partition metrics');
-  return Object.fromEntries(response.text.split('\n').filter(line => line.startsWith(name + '{')).map(line =>
+  const partitions = Object.fromEntries(response.text.split('\n').filter(line => line.startsWith(name + '{')).map(line =>
     [line.match(/\bpartition="(\d+)"/)[1], Number(line.slice(line.lastIndexOf(' ') + 1))]));
+  if (!Object.keys(partitions).length || Object.values(partitions).some(n => !Number.isSafeInteger(n) || n < 0)) {
+    throw new Error('Missing or invalid Kafka partition lag samples from gateway ' + gateway);
+  }
+  return partitions;
 }
 
 async function redisStock(id) {
@@ -204,27 +256,117 @@ async function visible(orderId, jwt, sentAt) {
 const commitTimers = ['mall_order_send_to_commit', 'mall_order_send_to_consumer', 'mall_order_consumer_to_commit'];
 const admissionStages = ['transaction_begin', 'inventory_lock', 'purchase_context', 'sql_writes',
   'redis_projection', 'transaction_end', 'inventory_hold_proxy'];
+const poolTimer = 'hikaricp_connections_acquire';
+const poolGaugeNames = ['pending', 'active', 'max'];
+const poolGaugeMetrics = poolGaugeNames.map(name => 'hikaricp_connections_' + name);
+const poolCounterMetrics = ['count', 'sum', 'bucket'].map(name => poolTimer + '_seconds_' + name);
 
-async function admissionHistogramSnapshot() {
+function readSeckillPool(lines, includeAcquire) {
+  const pools = new Map();
+  for (const line of lines) {
+    const sample = line.match(/^([a-z_]+)\{(.*)\}\s+(\S+)/);
+    if (!sample) continue;
+    const [, metricName, labels, rawValue] = sample;
+    const gaugeIndex = poolGaugeMetrics.indexOf(metricName);
+    const counterIndex = includeAcquire ? poolCounterMetrics.indexOf(metricName) : -1;
+    if (gaugeIndex < 0 && counterIndex < 0) continue;
+    const pool = labels.match(/(?:^|,)pool="((?:[^"\\]|\\.)*)"(?:,|$)/)?.[1];
+    if (!pool) continue;
+    if (!pools.has(pool)) pools.set(pool, {
+      gauges: { pending: null, active: null, max: null }, count: null, sum: null, histogram: null, timerLines: [],
+    });
+    const data = pools.get(pool);
+    const value = Number(rawValue);
+    if (gaugeIndex >= 0 && Number.isSafeInteger(value) && value >= 0) data.gauges[poolGaugeNames[gaugeIndex]] = value;
+    if (counterIndex === 0 && Number.isSafeInteger(value) && value >= 0) data.count = value;
+    if (counterIndex === 1 && Number.isFinite(value) && value >= 0) data.sum = value;
+    if (counterIndex === 1 || counterIndex === 2) data.timerLines.push(line);
+  }
+  return Object.fromEntries([...pools].map(([pool, { timerLines, ...data }]) => {
+    if (timerLines.some(line => line.startsWith(poolCounterMetrics[2] + '{'))) {
+      try {
+        const histogram = readHistogram(timerLines, poolTimer);
+        if (histogram.buckets.get(Infinity) === data.count) data.histogram = histogram;
+      } catch {
+        data.histogram = null;
+      }
+    }
+    return [pool, data];
+  }));
+}
+
+async function seckillDiagnostics(includeAdmission) {
   const name = 'mall_seckill_admission_path';
-  const included = [name + '_seconds_bucket', name + '_seconds_sum'].join(',');
-  const response = await request(33182, '/actuator/prometheus?includedNames=' + included, null, null, probeAgent);
-  if (response.http !== 200) throw new Error('Missing seckill admission metrics');
-  const lines = response.text.split('\n');
-  return Object.fromEntries(admissionStages.map(stage => [stage, readHistogram(lines, name, stage)]));
+  const included = includeAdmission
+    ? [name + '_seconds_bucket', name + '_seconds_sum', ...poolCounterMetrics, ...poolGaugeMetrics]
+    : poolGaugeMetrics;
+  const scrape = '/actuator/prometheus?includedNames=' + included.join(',');
+  if (includeAdmission) {
+    const response = await measurementGet(33182, scrape);
+    const lines = response.text.split('\n');
+    return { admission: Object.fromEntries(admissionStages.map(stage => [stage, readHistogram(lines, name, stage)])),
+      pools: readSeckillPool(lines, true) };
+  }
+  try {
+    const response = await request(33182, scrape, null, null, observationAgent, 'GET', undefined, AbortSignal.timeout(800), 800);
+    if (response.http !== 200) return null;
+    const pools = Object.entries(readSeckillPool(response.text.split('\n'), false));
+    return pools.length ? Object.fromEntries(pools.map(([pool, data]) => [pool, data.gauges])) : null;
+  } catch {
+    return null;
+  }
+}
+
+function summarizeSeckillPool(before, after, timeline) {
+  const names = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {}),
+    ...timeline.flatMap(point => Object.keys(point.seckill_pool ?? {}))]);
+  if (!names.size) return null;
+  return Object.fromEntries([...names].map(pool => {
+    const start = before?.[pool];
+    const end = after?.[pool];
+    const countDelta = end?.count != null && start?.count != null ? end.count - start.count : -1;
+    const sumDelta = end?.sum != null && start?.sum != null ? end.sum - start.sum : -1;
+    const count = countDelta >= 0 ? countDelta : null;
+    const acquire = { count, mean_ms: count > 0 && sumDelta >= 0 ? +(1000 * sumDelta / count).toFixed(3) : null,
+      p99_ms: null, bucket_upper_ms: null };
+    if (start?.histogram && end?.histogram) {
+      try {
+        const { p99_ms, bucket_upper_ms } = histogramDelta(start.histogram, end.histogram);
+        Object.assign(acquire, { p99_ms, bucket_upper_ms });
+      } catch {
+        acquire.p99_ms = null;
+      }
+    }
+    const peaks = Object.fromEntries(poolGaugeNames.map(name => [name + '_peak', null]));
+    let gauge_samples = 0;
+    for (const point of timeline) {
+      const gauges = point.seckill_pool?.[pool];
+      if (!gauges || !poolGaugeNames.some(name => gauges[name] != null)) continue;
+      gauge_samples++;
+      for (const name of poolGaugeNames) {
+        const peak = name + '_peak';
+        if (gauges[name] != null && (peaks[peak] == null || gauges[name] > peaks[peak][name])) {
+          peaks[peak] = { t_s: point.seckill_pool_t_s, ...gauges };
+        }
+      }
+    }
+    return [pool, { acquire, gauge_samples, ...peaks }];
+  }));
 }
 
 async function timingSnapshot() {
-  const response = await request(orderPort, '/actuator/prometheus', null, null, probeAgent);
+  const counterNames = ['kafka_consumer_commit_sync_time_ns_total', 'kafka_consumer_coordinator_commit_total',
+    'kafka_consumer_fetch_manager_records_consumed_total', 'hikaricp_connections_acquire_seconds_sum',
+    'hikaricp_connections_acquire_seconds_count', 'mall_order_consumer_to_commit_seconds_sum'];
+  const included = [...new Set([...commitTimers.flatMap(name => [name + '_seconds_bucket', name + '_seconds_sum']), ...counterNames])];
+  const response = await measurementGet(orderPort, '/actuator/prometheus?includedNames=' + included.join(','));
   if (response.http !== 200) throw new Error('Missing order metrics');
   const lines = response.text.split('\n');
   const timers = Object.fromEntries(commitTimers.map(name => [name, readHistogram(lines, name)]));
   const clients = {};
   const topicClients = {};
   const values = {};
-  const metrics = new Set(['kafka_consumer_commit_sync_time_ns_total', 'kafka_consumer_coordinator_commit_total',
-    'kafka_consumer_fetch_manager_records_consumed_total', 'hikaricp_connections_acquire_seconds_sum',
-    'hikaricp_connections_acquire_seconds_count', 'mall_order_consumer_to_commit_seconds_sum']);
+  const metrics = new Set(counterNames);
   for (const line of lines) {
     const name = line.slice(0, line.indexOf('{'));
     if (!metrics.has(name)) continue;
@@ -240,17 +382,19 @@ async function timingSnapshot() {
     values[name] = (values[name] || 0) + value;
   }
   const fetched = { ...clients, ...topicClients };
+  if (Object.keys(fetched).length !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
   values.kafka_consumer_fetch_manager_records_consumed_total = Object.values(fetched)
     .reduce((total, records) => total + records, 0);
-  const [commits, autoCommitChanges, lookups] = (await query("SELECT COALESCE(SUM(IF(DIGEST_TEXT='COMMIT',COUNT_STAR,0)),0),"
+  const [commits, autoCommitChanges, lookups] = (await readProbe('order SQL digests', () => query("SELECT COALESCE(SUM(IF(DIGEST_TEXT='COMMIT',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(DIGEST_TEXT LIKE 'SET %autocommit%',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'SELECT %FROM seckill_order WHERE order_id = %',COUNT_STAR,0)),0) "
-    + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_order'"))
+    + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_order'")))
     .split(/\s+/).map(Number);
+  if (![commits, autoCommitChanges, lookups].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error('Incomplete order SQL digests');
   values.order_schema_explicit_commits = commits;
   values.order_schema_set_autocommit = autoCommitChanges;
   values.order_primary_key_lookups = lookups;
-  const lockSamples = await query(
+  const lockSamples = await readProbe('inventory lock SQL digests', () => query(
     "SELECT LOWER(VARIABLE_NAME),VARIABLE_VALUE FROM performance_schema.global_status "
     + "WHERE VARIABLE_NAME IN ('Innodb_row_lock_time','Innodb_row_lock_waits') "
     + "UNION ALL SELECT 'inventory_for_update_count',COALESCE(SUM(COUNT_STAR),0) "
@@ -258,7 +402,7 @@ async function timingSnapshot() {
     + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%' "
     + "UNION ALL SELECT 'inventory_for_update_microseconds',FLOOR(COALESCE(SUM(SUM_TIMER_WAIT),0)/1000000) "
     + "FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME='mall_seckill' "
-    + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%'");
+    + "AND DIGEST_TEXT LIKE 'SELECT%seckill_admission_inventory%FOR UPDATE%'"));
   const locks = Object.fromEntries(lockSamples.split(/\r?\n/).map(line => {
     const [name, value] = line.split('\t');
     if (!/^\d+$/.test(value)) throw new Error('Invalid MySQL lock diagnostic ' + name);
@@ -279,35 +423,73 @@ function counterDelta(before, after) {
 }
 
 async function stage(rate, seconds, phase, sampleVisibility = true) {
-  if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM to start stage');
   const planned = rate * seconds;
+  const row = { phase, rate, planned, requested_duration_s: seconds, step: 'prepare', scheduled: 0,
+    outcomes: {}, measurement_errors: {}, measurement_complete: false, accounting_passed: false, passes: false };
   const initialStock = planned + 300;
   const delayArg = process.argv.find(arg => arg.startsWith('--insert-delay-ms='));
   const insertDelay = delayArg ? Number(delayArg.split('=')[1]) : 0;
   if (!Number.isInteger(insertDelay) || insertDelay < 0 || insertDelay > 25 || (insertDelay && phase !== 'calibration')) {
     throw new Error('Insert delay requires calibration mode and an integer from 0 to 25 ms');
   }
-  const activityId = await stockActivity(initialStock);
+  const context = {};
   try {
-    return await measureActivity(rate, seconds, phase, sampleVisibility, activityId, initialStock, insertDelay);
+    if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM to start stage');
+    row.step = 'create_publish_activity';
+    row.activity_id = await stockActivity(initialStock);
+    await measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context);
+    if (row.memory_stopped) throw new Error('Host RAM reserve reached');
+    if (!row.measurement_complete) {
+      const errors = Object.entries(row.measurement_errors).map(([field, cause]) => field + ': ' + cause);
+      throw new Error('Incomplete measurement: ' + errors.join('; '));
+    }
+    if (!row.accounting_passed || Object.keys(row.buy_response_classes).some(kind => kind !== 'accepted')) {
+      row.client_receipts_on_error = context.recovery();
+    }
+    row.step = 'complete';
+    const { timeline: omittedSamples, client_receipts_on_error: omittedReceipts, ...summary } = row;
+    console.log(JSON.stringify(summary));
+    return row;
+  } catch (error) {
+    row.failure = row.step + ': ' + error.message;
+    row.passes = false;
+    if (context.recovery) row.client_receipts_on_error = context.recovery();
+    throw new Error(row.failure, { cause: error });
   } finally {
-    if (insertDelay) await query('DROP TRIGGER IF EXISTS mall_order.bench_delay_' + activityId);
+    try { saveStage(row); }
+    finally { if (insertDelay && row.activity_id) await query('DROP TRIGGER IF EXISTS mall_order.bench_delay_' + row.activity_id); }
   }
 }
 
-async function measureActivity(rate, seconds, phase, sampleVisibility, activityId, initialStock, insertDelay) {
+function saveStage(row) {
+  report.stages.push(row);
+  const file = row.phase === 'calibration' ? 'calibration-' + row.rate + '.json'
+    : row.phase === 'smoke' ? 'smoke.json' : 'capacity.json';
+  const directory = row.phase === 'calibration' && process.env.BENCH_CALIBRATION_DIR
+    ? process.env.BENCH_CALIBRATION_DIR : state;
+  writeFileSync(join(directory, file), JSON.stringify(report, null, 2) + '\n');
+}
+
+async function measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context) {
+  const activityId = row.activity_id;
+  row.step = 'baseline';
   const planned = rate * seconds;
   const buyPath = '/api/seckill/' + activityId + '/buy';
   const firstUser = userBase;
   const acknowledged = new BigUint64Array(planned);
   const unknown = new Uint8Array(planned);
+  const origins = new Array(planned);
+  const classes = row.buy_response_classes = {};
+  const responseSamples = row.buy_response_examples = {};
+  const socketEvidence = row.buy_socket_evidence = { response_new_socket: 0, response_reused_socket: 0, failure_phases: {}, failure_sockets: {} };
+  const skipped = [];
   const identities = Array.from({ length: planned }, () => credential(userBase++));
   const sampleEvery = Math.max(1, Math.floor(rate / 10));
-  const counters = {};
+  const counters = row.outcomes;
   const latencies = [];
   const visibility = [];
   const visibleWindows = new Map();
-  const timeline = [];
+  const timeline = row.timeline = [];
   let accepted = 0;
   let scheduled = 0;
   let active = 0;
@@ -316,8 +498,15 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   let nextMemoryCheck = 0;
   let memoryStopped = false;
   let minFreeGiB = freeGiB();
+  context.recovery = () => {
+    Object.assign(row, { scheduled, launched: scheduled - skipped.length, accepted, max_client_inflight: maxActive,
+      minimum_free_gib: +minFreeGiB.toFixed(2), memory_stopped: memoryStopped });
+    return recoveryReceipts(firstUser, activityId, acknowledged, unknown, skipped, origins);
+  };
+  const countOrders = () => query('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
+  if (await readProbe('baseline activity order count', countOrders) !== '0') throw new Error('Activity has pre-existing orders');
   const timingBefore = await timingSnapshot();
-  const admissionBefore = diagnose ? await admissionHistogramSnapshot() : null;
+  const seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
   const rejectedBefore = diagnose ? await admissionRejections() : null;
   const receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
   if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
@@ -333,18 +522,23 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
     scheduled, skipped: counters.client_skipped ?? 0, active,
   }));
   const start = clientMeter.start;
+  row.dispatch_started_utc = new Date(performance.timeOrigin + start).toISOString();
+  row.buyer_deadline_ms = buyerDeadlineMs;
 
+  const elapsedMs = () => performance.now() - start;
+  const kafkaReads = { lag: () => metric('mall.gateway.adaptive.kafka.lag'),
+    admitting: () => metric('mall.gateway.adaptive.kafka.admitting') };
   async function sample() {
-    const [lag, admitting, limit, database, consumer, partitions] = await Promise.all([
-      metric('mall.gateway.adaptive.kafka.lag'),
-      metric('mall.gateway.adaptive.kafka.admitting'),
-      metric('mall.gateway.adaptive.limit', '?tag=route:seckill-buy'),
-      dbActivity(activityId, diagnose),
-      diagnose ? consumerSample() : undefined,
-      diagnose ? partitionSample() : undefined,
-    ]);
-    return { t_s: +((performance.now() - start) / 1000).toFixed(3), lag, admitting, limit, ...database,
-      scheduled, accepted, consumer, partitions };
+    const result = await readFields({ ...kafkaReads,
+      limit: () => metric('mall.gateway.adaptive.limit', '?tag=route:seckill-buy'),
+      database: () => dbActivity(activityId, diagnose),
+      ...diagnose && { consumer: consumerSample, partitions: partitionSample, seckill: async () => {
+        const pools = await seckillDiagnostics(false);
+        return { seckill_pool_t_s: +(elapsedMs() / 1000).toFixed(3), seckill_pool: pools };
+      } } });
+    const { database, seckill, ...gauges } = result.values;
+    return { t_s: +(elapsedMs() / 1000).toFixed(3), ...gauges, ...database,
+      ...seckill, scheduled, accepted, ...(Object.keys(result.errors).length && { errors: result.errors }) };
   }
 
   const monitor = new AbortController();
@@ -363,8 +557,8 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   })();
 
   const windowEnd = new AbortController();
-  const windowSnapshot = delay(seconds * 1000, undefined, { signal: windowEnd.signal })
-    .catch(error => { if (error.name !== 'AbortError') throw error; }).then(sample);
+  const windowSnapshot = readCutoff(start, seconds * 1000, windowEnd.signal, countOrders, kafkaReads);
+  row.step = 'dispatch';
   const { finish, clientMetrics } = await new Promise((resolve) => {
     const increment = (label) => { counters[label] = (counters[label] ?? 0) + 1; };
     const finished = () => {
@@ -384,12 +578,17 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
         const jwt = identities[requestNumber];
         if (active >= maxClientInFlight) {
           increment('client_skipped');
+          skipped.push(requestNumber);
           continue;
         }
         active++;
         const sentAt = performance.now();
-        request(gateway, buyPath, jwt, null, agent, 'POST', 'cap-' + activityId + '-' + requestNumber).then(({ http: status, json }) => {
-          if (status === 200 && json.code === 0 && receiptId(json.data)) {
+        request(gateway, buyPath, jwt, null, agent, 'POST', 'cap-' + activityId + '-' + requestNumber).then(response => {
+          const { http: status, json = {} } = response;
+          const kind = origins[requestNumber] = classifyPurchase(response);
+          addCount(classes, kind);
+          addCount(socketEvidence, response.reusedSocket ? 'response_reused_socket' : 'response_new_socket');
+          if (kind === 'accepted') {
             acknowledged[requestNumber] = BigInt(json.data);
             accepted++;
             const elapsed = performance.now() - sentAt;
@@ -404,11 +603,19 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
               visibleWindows.get(from).push(probe);
             }
           } else {
-            if (status >= 500 || json.code === 500 || (status === 200 && json.code == null)) unknown[requestNumber] = 1;
+            if (kind.startsWith('unknown_')) unknown[requestNumber] = 1;
+            const examples = responseSamples[kind] ??= [];
+            if (examples.length < 3) examples.push({ index: requestNumber, http: status, code: json.code ?? null,
+              retry_after: response.retryAfter ?? null, service: json.service === 'seckill' ? 'seckill' : null,
+              rate_limit_remaining: response.rateLimitRemaining ?? null, trace_id: response.traceId ?? null });
             increment(status === 200 && json.code === 0 ? 'invalid_positive_receipt' : 'http_' + status + '_biz_' + (json.code ?? 'none'));
           }
         }, (error) => {
-          unknown[requestNumber] = 1;
+          const kind = origins[requestNumber] = classifyTransport(error);
+          addCount(classes, kind);
+          addCount(socketEvidence.failure_phases, (error.code ?? error.message) + '/' + (error.purchasePhase ?? 'unobserved'));
+          addCount(socketEvidence.failure_sockets, error.purchaseSocket ?? 'unobserved');
+          if (kind.startsWith('unknown_')) unknown[requestNumber] = 1;
           increment('transport_' + (error.code ?? error.message));
         }).finally(finished);
       }
@@ -424,53 +631,36 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   }).then(finish => ({ finish, clientMetrics: clientMeter.finish(finish) })).finally(clientMeter.close);
 
   monitor.abort();
-  await monitorRun;
-  const atFinish = await windowSnapshot;
-  const visibleTimes = await Promise.all(visibility);
-  let settled = await dbActivity(activityId);
-  const settleDeadline = performance.now() + 15000;
-  while ((settled.rows < accepted || settled.sold < accepted || settled.unsettled_receipts > 0) && performance.now() < settleDeadline) {
-    await delay(400);
-    settled = await dbActivity(activityId);
-  }
-  const buckets = await redisStock(activityId);
-  const left = buckets.reduce((sum, current) => sum + current, 0);
+  row.step = 'reconcile_and_observe';
   const elapsed = (finish - start) / 1000;
-  const lagPoints = [...timeline, atFinish].filter((point) => point.lag != null);
-  const visibilityP99 = percentile(visibleTimes.filter(Number.isFinite), 99);
-  const admissionP99 = percentile(latencies, 99);
-  const timingAfter = await timingSnapshot();
-  const admissionAfter = diagnose ? await admissionHistogramSnapshot() : null;
-  const receiptAudit = await auditStage(query, activityId, firstUser, acknowledged, unknown, settled);
-  const components = Object.fromEntries(commitTimers.map((name) =>
-    [name, histogramDelta(timingBefore.timers[name], timingAfter.timers[name])]));
-  const row = {
-    consumer_counters: counterDelta(timingBefore.values, timingAfter.values),
-    mysql_lock_counters: counterDelta(timingBefore.locks, timingAfter.locks),
-    fetched_by_client: counterDelta(timingBefore.clients, timingAfter.clients),
-    components, phase, activity_id: activityId, rate, duration_s: +elapsed.toFixed(3), planned, outcomes: counters, injected,
-    memory_stopped: memoryStopped, scheduled, minimum_free_gib: +minFreeGiB.toFixed(2),
-    accepted_rps: +(accepted / elapsed).toFixed(2), committed_during_window: atFinish.rows,
-    committed_window_rps: +(atFinish.rows / atFinish.t_s).toFixed(2),
-    admission_p99_ms: admissionP99, visible_sample: visibleTimes.length,
-    visible_p99_ms: visibilityP99, visible_missing: visibleTimes.filter((value) => value == null).length,
-    settled, receipt_audit: receiptAudit, stock_left: left, initial_stock: initialStock, max_client_inflight: maxActive,
-    client_metrics: clientMetrics,
-    max_lag: lagPoints.length ? Math.max(...lagPoints.map((point) => point.lag)) : null,
-    final_sampled_lag: atFinish.lag, timeline,
-  };
-  if (diagnose) {
-    row.admission_path = Object.fromEntries(admissionStages.map(stage =>
-      [stage, histogramDelta(admissionBefore[stage], admissionAfter[stage])]));
-    const rejectedAfter = await admissionRejections();
-    const receiptRejectedAfter = await metric('mall.seckill.admission.backlog.rejected', '', 33182);
-    row.receipt_backlog_rejections = receiptRejectedAfter == null || receiptRejectedBefore == null ? null
-      : receiptRejectedAfter - receiptRejectedBefore;
-    row.gateway_rejections = Object.fromEntries(Object.keys(rejectedAfter).map(reason => [
-      reason, rejectedBefore[reason] == null || rejectedAfter[reason] == null ? null
-        : rejectedAfter[reason] - rejectedBefore[reason]
-    ]));
+  row.last_buyer_finished_utc = new Date(performance.timeOrigin + finish).toISOString();
+  Object.assign(row, { initial_stock: initialStock, injected, memory_stopped: memoryStopped,
+    scheduled, launched: scheduled - skipped.length, accepted, minimum_free_gib: +minFreeGiB.toFixed(2),
+    max_client_inflight: maxActive, client_metrics: clientMetrics, duration_s: +elapsed.toFixed(3),
+    accepted_rps: +(accepted / elapsed).toFixed(2), admission_p99_ms: percentile(latencies, 99) });
+  async function observation(label, read) {
+    try { return await read(); }
+    catch (error) { row.measurement_errors[label] = error.message; return null; }
   }
+  const deadline = await windowSnapshot;
+  Object.assign(row.measurement_errors, deadline.errors);
+  row.committed_window = deadline.values.commit ?? null;
+  row.kafka_at_cutoff = deadline.values.kafka ?? null;
+  const cutoff = row.committed_window;
+  const kafka = row.kafka_at_cutoff;
+  if (!cutoff?.within_cutoff_tolerance) row.measurement_errors.commit_cutoff = cutoff?.error
+    ?? 'Deadline count missing or outside recorded timing tolerance';
+  if (kafka) Object.assign(row.measurement_errors, kafka.errors);
+  if (!Number.isSafeInteger(kafka?.lag) || kafka.lag < 0 || ![0, 1].includes(kafka.admitting)) {
+    row.measurement_errors.kafka_cutoff = 'Missing or invalid Kafka guard or lag sample';
+  }
+  row.committed_during_window = cutoff?.rows ?? null;
+  row.committed_window_rps = cutoff?.rate_lower_rps ?? null;
+  row.final_sampled_lag = kafka?.lag ?? null;
+  const visibleTimes = await Promise.all(visibility);
+  row.visible_p99_ms = percentile(visibleTimes.filter(Number.isFinite), 99);
+  row.visible_sample = visibleTimes.length;
+  row.visible_missing = visibleTimes.filter(value => value == null).length;
   row.visibility_by_send_window = [];
   const finalSendWindow = Math.max(Math.floor((seconds - 1) / 5) * 5, ...visibleWindows.keys());
   for (let from = 0; from <= finalSendWindow; from += 5) {
@@ -481,24 +671,67 @@ async function measureActivity(rate, seconds, phase, sampleVisibility, activityI
   }
   row.full_windows_within_budget = row.visibility_by_send_window.filter(w => w.from_s + 5 <= seconds)
     .every(w => w.probes > 0 && w.missing === 0 && w.p99_ms != null && w.p99_ms <= visibilityBudget);
-  row.accounting_passed = receiptAudit.passed && !counters.invalid_positive_receipt && settled.unsettled_receipts === 0
+  const after = await readFields({ timing: timingSnapshot,
+    ...diagnose && { seckill: () => seckillDiagnostics(true), rejected: admissionRejections,
+      receiptRejected: () => metric('mall.seckill.admission.backlog.rejected', '', 33182) } });
+  Object.assign(row.measurement_errors, after.errors);
+  const { timing, seckill, rejected, receiptRejected } = after.values;
+  row.receipt_audit = {};
+  row.stock_left = null;
+  row.settlement = await observation('settled', () => auditQuietLedger({ accepted, quietMs: unknown.some(Boolean) ? 3000 : 1000,
+    totals: async () => {
+      minFreeGiB = Math.min(minFreeGiB, freeGiB());
+      if (minFreeGiB < reserveGiB) { memoryStopped = row.memory_stopped = true; throw new Error('Host RAM reserve reached'); }
+      row.settled = await readProbe('settled activity SQL totals', () => dbActivity(activityId));
+      return row.settled;
+    },
+    audit: async before => {
+      row.receipt_audit = {};
+      await observation('receipt_audit', () => auditStage(sql => readProbe('receipt/order page SQL', () => query(sql)),
+        activityId, firstUser, acknowledged, unknown, before, row.receipt_audit, origins));
+      const buckets = await observation('buckets', () => readProbe('Redis stock projection', () => redisStock(activityId)));
+      row.stock_left = buckets ? buckets.reduce((a, b) => a + b, 0) : null;
+    } }));
+  if (!row.settlement?.verified) {
+    row.receipt_audit.passed = false;
+    row.measurement_errors.stable_ledger = 'Settlement or stable SQL totals bracketing the receipt pages and Redis were not observed';
+  }
+  const settled = row.settled, left = row.stock_left;
+  row.minimum_free_gib = +minFreeGiB.toFixed(2);
+  if (timing) await observation('timing_delta', () => {
+    row.components = Object.fromEntries(commitTimers.map(name => [name, histogramDelta(timingBefore.timers[name], timing.timers[name])]));
+    row.consumer_counters = counterDelta(timingBefore.values, timing.values);
+    row.mysql_lock_counters = counterDelta(timingBefore.locks, timing.locks);
+    row.fetched_by_client = counterDelta(timingBefore.clients, timing.clients);
+  });
+  if (diagnose) {
+    if (seckill) await observation('admission_delta', () => {
+      row.admission_path = Object.fromEntries(admissionStages.map(stage =>
+        [stage, histogramDelta(seckillBefore.admission[stage], seckill.admission[stage])]));
+    });
+    row.receipt_backlog_rejections = receiptRejected != null && receiptRejectedBefore != null ? receiptRejected - receiptRejectedBefore : null;
+    row.gateway_rejections = Object.fromEntries(['concurrency', 'backlog'].map(reason => [reason,
+      rejected?.[reason] != null && rejectedBefore[reason] != null ? rejected[reason] - rejectedBefore[reason] : null]));
+    if ([row.receipt_backlog_rejections, ...Object.values(row.gateway_rejections)].some(n => n == null || n < 0)) {
+      row.measurement_errors.guard_counters = 'Missing or reset admission rejection counters';
+    }
+  }
+  await monitorRun;
+  if (diagnose) row.seckill_connection_pool = summarizeSeckillPool(seckillBefore.pools, seckill?.pools, timeline);
+  const lags = [row.final_sampled_lag, ...timeline.map(point => point.lag)].filter(Number.isFinite);
+  row.max_lag = lags.length ? Math.max(...lags) : null;
+  row.measurement_complete = Object.keys(row.measurement_errors).length === 0;
+  row.accounting_passed = Boolean(row.receipt_audit.passed && !row.measurement_errors.settled && left != null
+    && !counters.invalid_positive_receipt && settled.unsettled_receipts === 0
     && settled.rows === settled.sold && settled.ids === settled.rows && settled.users === settled.rows
-    && settled.frozen === 0 && settled.remaining === left && settled.rows + left === initialStock;
-  row.passes = row.accounting_passed && !memoryStopped && accepted >= planned * 0.99 && !counters.client_skipped && admissionP99 != null
-    && admissionP99 <= admissionBudget && visibilityP99 != null && visibilityP99 <= visibilityBudget
-    && row.visible_missing === 0 && row.full_windows_within_budget && atFinish.rows >= accepted * 0.99
+    && settled.frozen === 0 && settled.remaining === left && settled.rows + left === initialStock);
+  row.passes = row.measurement_complete && row.accounting_passed && !memoryStopped && accepted >= planned * 0.99
+    && !counters.client_skipped && !classes.client_unsent_before_connect && !classes.client_unsent_port_exhausted
+    && row.admission_p99_ms != null && row.admission_p99_ms <= admissionBudget
+    && row.visible_p99_ms != null && row.visible_p99_ms <= visibilityBudget
+    && row.visible_missing === 0 && row.full_windows_within_budget && cutoff.rows >= accepted * 0.99
     && settled.rows === accepted
-    && atFinish.admitting === 1 && atFinish.lag != null && atFinish.lag <= rate * 2;
-  report.stages.push(row);
-  const reportFile = phase === 'calibration' ? 'calibration-' + rate + '.json'
-    : phase === 'smoke' ? 'smoke.json' : 'capacity.json';
-  const reportDirectory = phase === 'calibration' && process.env.BENCH_CALIBRATION_DIR
-    ? process.env.BENCH_CALIBRATION_DIR : state;
-  writeFileSync(join(reportDirectory, reportFile), JSON.stringify(report, null, 2) + '\n');
-  const { timeline: omitted, ...summary } = row;
-  console.log(JSON.stringify(summary));
-  if (memoryStopped) throw new Error('Host RAM reserve reached; completed rounds can be resumed');
-  return row;
+    && kafka.admitting === 1 && kafka.lag <= rate * 2 && kafka.returned_after_start_ms <= seconds * 1000 + cutoff.allowed_lateness_ms;
 }
 
 const bounds = [0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 16];
@@ -573,24 +806,25 @@ async function lifecycle() {
 
 async function main() {
   const readyDeadline = Date.now() + 90000;
+  let readiness;
   for (;;) {
     if (freeGiB() < reserveGiB) throw new Error('Host RAM reserve reached during service startup');
-    const ready = await Promise.all([
-      metric('mall.gateway.adaptive.kafka.admitting'),
-      request(33182, '/actuator/health', null, null, probeAgent),
-      request(orderPort, '/actuator/health', null, null, probeAgent),
-      metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', 33182),
-    ]).catch(() => null);
-    if (ready && ready[0] === 1 && ready[1].json.status === 'UP' && ready[2].json.status === 'UP' && ready[3] === 1) {
-      const orderMetrics = await request(orderPort, '/actuator/prometheus', null, null, probeAgent);
-      const assigned = orderMetrics.text.split('\n').filter(line =>
-        line.startsWith('kafka_consumer_coordinator_assigned_partitions{')
-        && /\bclient_id="consumer-order-admission-v2-group-\d+"/.test(line)
-        && Number(line.slice(line.lastIndexOf(' ') + 1)) === 1);
-      const lag = await metric('mall.gateway.adaptive.kafka.lag');
-      if (assigned.length === 8 && lag === 0) break;
+    const health = async port => (await measurementGet(port, '/actuator/health')).json.status;
+    readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
+      seckill: () => health(33182), order: () => health(orderPort),
+      backlog: () => metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', 33182) });
+    const ready = readiness.values;
+    if (ready.guard === 1 && ready.seckill === 'UP' && ready.order === 'UP' && ready.backlog === 1) {
+      const kafka = await readFields({ assigned: async () => {
+        const metrics = await measurementGet(orderPort, '/actuator/prometheus?includedNames=kafka_consumer_coordinator_assigned_partitions');
+        return metrics.text.split('\n').filter(line => line.startsWith('kafka_consumer_coordinator_assigned_partitions{')
+          && /\bclient_id="consumer-order-admission-v2-group-\d+"/.test(line)
+          && Number(line.slice(line.lastIndexOf(' ') + 1)) === 1).length;
+      }, lag: () => metric('mall.gateway.adaptive.kafka.lag') });
+      if (kafka.values.assigned === 8 && kafka.values.lag === 0) break;
+      readiness.kafka = kafka;
     }
-    if (Date.now() > readyDeadline) throw new Error('Benchmark services or Kafka backlog guard did not become ready');
+    if (Date.now() > readyDeadline) throw new Error('Benchmark services or Kafka guard not ready: ' + JSON.stringify(readiness));
     await delay(1000);
   }
 
@@ -607,7 +841,7 @@ async function main() {
       headroom: () => freeGiB() - reserveGiB,
       request: (port, path, jwt, method = 'GET', key) => request(port, path, jwt, null, method === 'GET' ? probeAgent : agent, method, key) });
     writeFileSync(join(state, 'ha-load-' + result.activity_id + '.json'), JSON.stringify(result, null, 2));
-    if (!result.passed) throw new Error('HA drill did not reconcile');
+    if (!result.passed) throw new Error(result.failure ? 'HA ' + result.phase + ': ' + result.failure : 'HA drill did not reconcile');
     return;
   }
   if (process.argv.includes('--faults')) {
@@ -660,7 +894,8 @@ async function main() {
   if (!resume) await stage(100, 8, 'warmup');
   for (let round = 1; round <= 3; round++) {
     for (const rate of round % 2 ? [500, 525] : [525, 500]) {
-      if (report.stages.some(row => !row.memory_stopped && row.phase === 'round-' + round && row.rate === rate)) continue;
+      if (report.stages.some(row => !row.failure && row.measurement_complete !== false && !row.memory_stopped
+        && row.phase === 'round-' + round && row.rate === rate)) continue;
       await stage(rate, 60, 'round-' + round);
       await delay(4000);
     }
@@ -670,11 +905,20 @@ async function main() {
 function closeClients() {
   agent.destroy();
   probeAgent.destroy();
+  observationAgent.destroy();
 }
 
 if (require.main === module) {
   metricsServer.listen(33184, process.env.BENCH_METRICS_BIND || '127.0.0.1');
   main().catch((error) => {
+    const rate = Number(process.argv.find(arg => arg.startsWith('--rate='))?.slice(7));
+    const seconds = Number(process.argv.find(arg => arg.startsWith('--seconds='))?.slice(10) ?? 60);
+    if (!report.stages.length && Number.isInteger(rate) && rate >= 1 && rate <= 1500
+        && Number.isInteger(seconds) && seconds >= 1 && seconds <= 180 && !process.argv.includes('--ha-load')) {
+      saveStage({ phase: 'calibration', step: 'service_readiness_or_configuration', rate, planned: rate * seconds,
+        requested_duration_s: seconds, scheduled: 0, launched: 0, accepted: 0, outcomes: {},
+        failure: error.message, measurement_complete: false, accounting_passed: false, passes: false });
+    }
     if (process.argv.includes('--ready') || process.argv.includes('--smoke')) console.log(error.message);
     else console.error(error.message);
     process.exitCode = 1;
@@ -684,5 +928,6 @@ if (require.main === module) {
   });
 }
 
-module.exports = { stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
+module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
+  readSeckillPool, summarizeSeckillPool,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };

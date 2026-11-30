@@ -25,6 +25,7 @@ import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.job.CouponClaimRecoveryJob;
+import com.mall.coupon.job.CouponReconcileRaceFixture;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponService;
 import com.mall.coupon.service.CouponTemplateService;
@@ -37,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -178,6 +180,19 @@ class CouponServiceIntegrationIT {
 
     @Autowired
     private ObjectMapper json;
+
+    @Autowired
+    private ApplicationContext context;
+
+    @Test
+    void expiredCouponSweepPassesTwoThousandUnavailableOrdersAndWraps() throws Exception {
+        CouponSettlementSweepFixture.verify(context);
+    }
+
+    @Test
+    void reconciliationRejectsCompletedClaimsAndRestoredStockWithANewerRevision() throws Exception {
+        CouponReconcileRaceFixture.verify(context);
+    }
 
     @Test
     void managementEndpointsRequireCurrentMerchantCredentialAndIgnoreClientRoleHeaders() throws Exception {

@@ -1,0 +1,65 @@
+{
+  "finishedAt": "2026-11-30T06:25:12.907Z",
+  "activity": "2127287812251328512",
+  "users": [
+    87981001,
+    87981002
+  ],
+  "stock": 4,
+  "idempotencyKeys": {
+    "sharedAcrossUsers": "retry-87057b65-3f76-464c-9821-95c668656a39",
+    "repurchase": "again-2cba19fb-cb48-498d-8c81-11d1b789afb2"
+  },
+  "simultaneousAttemptsForFirstBuyer": 4,
+  "concurrentSuccesses": 4,
+  "concurrentCodes": [
+    [
+      200,
+      0
+    ],
+    [
+      200,
+      0
+    ],
+    [
+      200,
+      0
+    ],
+    [
+      200,
+      0
+    ]
+  ],
+  "first": "2127287812381351936",
+  "otherUserSameKey": "2127287812477820928",
+  "originalAfterCancellation": "2127287812381351936",
+  "newKeyAfterCancellation": "2127287813580922880",
+  "crossUserReadBeforePurchase": null,
+  "counts": {
+    "receipts": 3,
+    "activeReceipts": 2,
+    "orders": 3,
+    "sold": 2,
+    "remaining": 2
+  },
+  "buckets": [
+    1,
+    1,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "minimumAvailableGiB": 7.42,
+  "passed": true
+}
