@@ -1,5 +1,9 @@
 # 秒杀建单全链路复测
 
+旧版对照组可在基线检出的目录构建三个 JAR，再从当前工作树运行 `./perf/chain/run-drill.ps1 -Mode capacity -LegacyBaselineRoot <基线工作树> -RepeatRates 225 -Seconds 60`。驱动加载指定目录内的网关、秒杀和订单 JAR，记录文件哈希，校验旧版七段 SQL 计时、网关和回执保护。旧版报告的 `activity_admission` 为 `null`。候选版本省略该参数，驱动会校验活动保护开关。新版的 `activity_admission.wait` 包含取得许可、超时和中断的所有入队请求，各类耗时见 `wait_by_outcome`。队满立即返回的请求只进入拒绝计数。历史无 outcome 标签的直方图只包含取得许可的请求。
+
+[225 QPS 热点库存排查](225qps-investigation.md)保存了同一负载下的原实现、条件扣减、回切和活动级保护结果，以及每轮的受理率、回执延迟和库存核账。
+
 ### 按场景复测
 
 在项目根目录用 JDK 17 构建当前版本的服务 JAR，再从下列命令中选择一条。每次演练保存 JAR 的 SHA-256、参数和结果，独占实验端口；按顺序运行。下表的速率是每秒计划发出的新购买请求。详情查询、支付与超时处理另计。
@@ -9,6 +13,7 @@
 | 确认单笔流程和终态对账可用 | `./perf/chain/run-drill.ps1 -Mode smoke` |
 | 500 QPS 三轮复测，再逐档测量 | `./perf/chain/run-drill.ps1 -Mode capacity -Rate 500 -Seconds 30` |
 | 找出能连续达标的到达速率，保留动态并发和积压保护 | `./perf/chain/run-drill.ps1 -Mode capacity -RepeatRates 200,225,250 -Seconds 60` |
+| 复测 225 QPS，并在计时结束后检查受理存储过程、权限与回滚 | `./perf/chain/run-drill.ps1 -Mode capacity -RepeatRates 225 -Seconds 60 -VerifyAdmissionProcedure` |
 | 观察回执积压，关闭网关动态并发拒绝，寻找饱和区间 | `./perf/chain/run-drill.ps1 -Mode raw -Seconds 30` |
 | 在独立环境预热后只测一个速率 | `./perf/chain/run-drill.ps1 -Mode raw -Seconds 30 -RawClientInFlight 2048 -RawRates 320` |
 | 在首次通过的 100 QPS 档位停止订单副本 | `./perf/chain/run-drill.ps1 -Mode ha -Rate 100` |

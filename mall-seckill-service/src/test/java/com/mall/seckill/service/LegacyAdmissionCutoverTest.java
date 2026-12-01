@@ -178,8 +178,11 @@ class LegacyAdmissionCutoverTest {
         var pending = new AtomicBoolean(true);
         var manualCall = new AtomicBoolean(true);
         var tx = new TransactionTemplate(manager);
+        var metrics = new SimpleMeterRegistry();
+        var backlog = mock(AdmissionBacklog.class);
         var realInventory = new AdmissionInventory(rows,activities,lua,new com.fasterxml.jackson.databind.ObjectMapper(),
-                tx,skus,mock(AdmissionBacklog.class),new AdmissionPathMetrics(new SimpleMeterRegistry()));
+                tx,skus,backlog,new AdmissionPathMetrics(metrics),
+                new ActivityAdmissionGate(2,10,java.time.Duration.ofMillis(60),backlog,metrics));
         var retry = new LegacyAdmissionCutover(rows,activities,realInventory,orders,lua,redis,skus,tx);
         when(rows.lock(12)).thenReturn(staged);
         when(rows.cutoverPending(12)).thenAnswer(i -> pending.get());

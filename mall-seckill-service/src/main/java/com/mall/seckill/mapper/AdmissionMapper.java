@@ -2,6 +2,7 @@ package com.mall.seckill.mapper;
 
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -12,12 +13,12 @@ import java.util.List;
 @Mapper
 public interface AdmissionMapper {
     record Inventory(long activityId, int remaining, long revision, boolean frozen) { }
-    record PurchaseContext(int status, LocalDateTime startTime, LocalDateTime endTime, Long merchantId,
-                           boolean verified, String previousOrder, String activeOrder) { }
+    record StagedPurchase(boolean reserved, int status, LocalDateTime startTime, LocalDateTime endTime,
+                          String previousOrder, String activeOrder, int remaining, long revision, boolean frozen, boolean staged) { }
     record Dispatch(String orderId, String payload) { }
 
     @Select("""
-            SELECT COALESCE(TIMESTAMPDIFF(MICROSECOND, MIN(accepted_at), CURRENT_TIMESTAMP(3)) DIV 1000, 0)
+            SELECT GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, MIN(accepted_at), CURRENT_TIMESTAMP(3)) DIV 1000, 0))
             FROM seckill_admission_receipt WHERE delivery_pending=TRUE
             """)
     long oldestPendingMillis();
@@ -25,17 +26,10 @@ public interface AdmissionMapper {
     @Select("SELECT activity_id,remaining,revision,frozen FROM seckill_admission_inventory WHERE activity_id=#{id} FOR UPDATE")
     Inventory lock(long id);
 
-    @Select("""
-            SELECT a.status,a.start_time,a.end_time,s.merchant_id,COALESCE(s.verified,FALSE) AS verified,
-                   prior_receipt.order_id AS previous_order,current_hold.order_id AS active_order
-            FROM seckill_activity a
-            LEFT JOIN sku_inventory s ON s.product_code=#{code} AND a.product_code=#{code}
-            LEFT JOIN seckill_admission_receipt prior_receipt
-              ON prior_receipt.activity_id=a.id AND prior_receipt.user_id=#{user} AND prior_receipt.request_key=#{key}
-            LEFT JOIN seckill_admission_receipt current_hold ON current_hold.activity_id=a.id AND current_hold.active_user=#{user}
-            WHERE a.id=#{id}
-            """)
-    PurchaseContext purchaseContext(@Param("id") long id, @Param("user") long user, @Param("key") String key, @Param("code") String code);
+    @Select(value = "CALL mall_stage_seckill_admission_v1(#{id},#{user},#{key},#{order},#{code},#{payload})", affectData = true)
+    @Options(flushCache = Options.FlushCachePolicy.TRUE, useCache = false)
+    StagedPurchase stage(@Param("id") long id, @Param("user") long user, @Param("key") String key,
+                         @Param("order") String order, @Param("code") String code, @Param("payload") String payload);
 
     @Insert("INSERT INTO seckill_admission_inventory(activity_id,remaining) VALUES(#{id},#{stock})")
     void initialize(@Param("id") long id, @Param("stock") int stock);

@@ -44,7 +44,8 @@ function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$o
     if ($Service -ne 'all' -and $Service -ne $name) { return }
     $pidPath = Join-Path $benchDir "$name.pid"
     if (Test-Path -LiteralPath $pidPath) { throw "$name already has a PID file." }
-    $jar = Join-Path $repo "$module/target/$module-1.0.0-SNAPSHOT.jar"
+    $artifactRoot = if ($env:BENCH_ARTIFACT_ROOT) { $env:BENCH_ARTIFACT_ROOT } else { $repo }
+    $jar = Join-Path $artifactRoot "$module/target/$module-1.0.0-SNAPSHOT.jar"
     $appHome = (New-Item -ItemType Directory -Force -Path (Join-Path $benchDir "runtime-$name")).FullName
     $vm = @('-Xms128m', '-Xmx384m', '-XX:ActiveProcessorCount=4', '-Duser.timezone=Asia/Shanghai',
         ('"-Duser.home=' + $appHome + '"'), ('"-Djava.io.tmpdir=' + $appHome + '"'),

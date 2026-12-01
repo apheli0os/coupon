@@ -26,6 +26,9 @@ public class OrderEventRelay {
     private final SeckillOrderMapper orders;
     private final KafkaTemplate<String, Object> kafka;
     private static final int PAGE_SIZE = 256;
+    private static final int MAX_IDLE_SKIPS = 3;
+    private int idleSkips;
+    private int ticksUntilScan;
     private final Map<Integer, Cursor> cursors = new HashMap<>();
 
     private record Cursor(String after, String through) { }
@@ -44,16 +47,24 @@ public class OrderEventRelay {
         }
     }
 
-    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
+    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:50}")
     public synchronized void publishPending() {
+        if (ticksUntilScan > 0) {
+            ticksUntilScan--;
+            return;
+        }
+        boolean foundEvents = false;
         for (int flags : List.of(1, 2, 3, 4, 5)) {
             var rows = nextPage(flags);
+            foundEvents |= !rows.isEmpty();
             for (Event event : Event.values()) {
                 if ((flags & event.flag) != 0) {
                     publish(rows, event);
                 }
             }
         }
+        idleSkips = foundEvents ? 0 : Math.min(MAX_IDLE_SKIPS, 2 * idleSkips + 1);
+        ticksUntilScan = idleSkips;
     }
 
     private List<SeckillOrder> nextPage(int flags) {

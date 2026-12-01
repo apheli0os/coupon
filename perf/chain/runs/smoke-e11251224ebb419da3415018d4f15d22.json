@@ -1,0 +1,575 @@
+{
+  "mode": "smoke",
+  "queued_utc": "2026-12-01T04:25:41.4285146Z",
+  "started_utc": "2026-12-01T04:25:45.5740673Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "java_version": "17.0.17",
+  "floor_gib": 5.0,
+  "stop_at_free_gib": 5.75,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "0",
+  "compose_memory_profile": "standard",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {
+    "mall-seckill-service": "A989F528053D53315B43E850E6FA4C5B6D90DBD1DA5F02777A4F394B33A7E280",
+    "mall-gateway": "DF5B5D6C9F694683D1CB25DF3021982BC70B963F683FCFC7814EF41F45132A15",
+    "mall-order-service": "5738385D095F2D1AC47DD969EC0103EDAA4095CA28C47F57507AC6CCB857765B"
+  },
+  "stages": [],
+  "status": "observed",
+  "cleanup": true,
+  "legacy_admission_baseline": false,
+  "smoke": {
+    "phase": "smoke",
+    "rate": 10,
+    "planned": 30,
+    "requested_duration_s": 3,
+    "step": "complete",
+    "scheduled": 30,
+    "outcomes": {
+      "accepted": 30
+    },
+    "measurement_errors": {},
+    "measurement_complete": true,
+    "accounting_passed": true,
+    "passes": false,
+    "slow_visibility_examples": [],
+    "idle_order_relay": {
+      "elapsed_s": 4.15,
+      "reads": 85,
+      "reads_per_s": 20.48
+    },
+    "activity_id": "2127620255487500288",
+    "buy_response_classes": {
+      "accepted": 30
+    },
+    "buy_response_examples": {},
+    "buy_socket_evidence": {
+      "response_new_socket": 1,
+      "response_reused_socket": 29,
+      "failure_phases": {},
+      "failure_sockets": {}
+    },
+    "timeline": [
+      {
+        "t_s": 0.484,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "kafka_consumer_coordinator_commit_total": 0,
+          "jvm_gc_pause_seconds_count": 9,
+          "jvm_gc_pause_seconds_sum": 0.039,
+          "kafka_consumer_commit_sync_time_ns_total": 0,
+          "system_cpu_usage": 1,
+          "hikaricp_connections_acquire_seconds_count": 209,
+          "hikaricp_connections_acquire_seconds_sum": 0.0350083,
+          "process_cpu_usage": 0.10382991165320477,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "mall_order_consumer_to_commit_seconds_count": 3,
+          "mall_order_consumer_to_commit_seconds_sum": 0.0304673
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 0,
+        "users": 0,
+        "ids": 0,
+        "sold": 0,
+        "receipts": 0,
+        "unsettled_receipts": 0,
+        "remaining": 330,
+        "frozen": 0,
+        "sql": {},
+        "seckill_pool_t_s": 0.012,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "transaction_begin": {
+            "count": 0,
+            "sum": 0
+          },
+          "redis_projection": {
+            "count": 0,
+            "sum": 0
+          },
+          "transaction_end": {
+            "count": 0,
+            "sum": 0
+          },
+          "transaction_total": {
+            "count": 0,
+            "sum": 0
+          },
+          "ledger_call": {
+            "count": 0,
+            "sum": 0
+          }
+        },
+        "scheduled": 4,
+        "accepted": 4
+      },
+      {
+        "t_s": 1.571,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "kafka_consumer_coordinator_commit_total": 14,
+          "jvm_gc_pause_seconds_count": 10,
+          "jvm_gc_pause_seconds_sum": 0.043,
+          "kafka_consumer_commit_sync_time_ns_total": 43576400,
+          "system_cpu_usage": 0.4083100801868545,
+          "hikaricp_connections_acquire_seconds_count": 319,
+          "hikaricp_connections_acquire_seconds_sum": 0.0356645,
+          "process_cpu_usage": 0.0571415517115593,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "mall_order_consumer_to_commit_seconds_count": 14,
+          "mall_order_consumer_to_commit_seconds_sum": 0.0622368
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 14,
+        "users": 14,
+        "ids": 14,
+        "sold": 14,
+        "receipts": 15,
+        "unsettled_receipts": 1,
+        "remaining": 315,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 44,
+            "seconds": 0.010844911
+          },
+          "insert": {
+            "count": 14,
+            "seconds": 0.004246412
+          }
+        },
+        "seckill_pool_t_s": 1.505,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "transaction_begin": {
+            "count": 14,
+            "sum": 0.0070559
+          },
+          "redis_projection": {
+            "count": 14,
+            "sum": 0.0203554
+          },
+          "transaction_end": {
+            "count": 14,
+            "sum": 0.0141366
+          },
+          "transaction_total": {
+            "count": 14,
+            "sum": 0.0641526
+          },
+          "ledger_call": {
+            "count": 14,
+            "sum": 0.0222677
+          }
+        },
+        "scheduled": 15,
+        "accepted": 15
+      },
+      {
+        "t_s": 2.652,
+        "lag": 0,
+        "admitting": 1,
+        "limit": 64,
+        "consumer": {
+          "kafka_consumer_coordinator_commit_total": 25,
+          "jvm_gc_pause_seconds_count": 11,
+          "jvm_gc_pause_seconds_sum": 0.047,
+          "kafka_consumer_commit_sync_time_ns_total": 60917200,
+          "system_cpu_usage": 0.3182984322158019,
+          "hikaricp_connections_acquire_seconds_count": 440,
+          "hikaricp_connections_acquire_seconds_sum": 0.0362206,
+          "process_cpu_usage": 0.04186053386557607,
+          "kafka_consumer_coordinator_rebalance_total": 9,
+          "mall_order_consumer_to_commit_seconds_count": 25,
+          "mall_order_consumer_to_commit_seconds_sum": 0.0890137
+        },
+        "partitions": {
+          "0": 0,
+          "1": 0,
+          "2": 0,
+          "3": 0,
+          "4": 0,
+          "5": 0,
+          "6": 0,
+          "7": 0
+        },
+        "rows": 25,
+        "users": 25,
+        "ids": 25,
+        "sold": 25,
+        "receipts": 26,
+        "unsettled_receipts": 1,
+        "remaining": 304,
+        "frozen": 0,
+        "sql": {
+          "lookup": {
+            "count": 79,
+            "seconds": 0.019109568
+          },
+          "insert": {
+            "count": 25,
+            "seconds": 0.007705845
+          }
+        },
+        "seckill_pool_t_s": 2.586,
+        "seckill_pool": {
+          "HikariPool-1": {
+            "pending": 0,
+            "active": 0,
+            "max": 20
+          }
+        },
+        "admission_totals": {
+          "transaction_begin": {
+            "count": 25,
+            "sum": 0.0116343
+          },
+          "redis_projection": {
+            "count": 25,
+            "sum": 0.0326292
+          },
+          "transaction_end": {
+            "count": 25,
+            "sum": 0.0227459
+          },
+          "transaction_total": {
+            "count": 25,
+            "sum": 0.1047533
+          },
+          "ledger_call": {
+            "count": 25,
+            "sum": 0.0371877
+          }
+        },
+        "scheduled": 26,
+        "accepted": 26
+      }
+    ],
+    "dispatch_started_utc": "2026-12-01T04:26:13.183Z",
+    "buyer_deadline_ms": 3000,
+    "last_buyer_finished_utc": "2026-12-01T04:26:16.217Z",
+    "initial_stock": 330,
+    "memory_stopped": false,
+    "launched": 30,
+    "accepted": 30,
+    "minimum_free_gib": 9.48,
+    "max_client_inflight": 1,
+    "client_metrics": {
+      "window_s": 5,
+      "event_loop_delay_resolution_ms": 20,
+      "launched": 30,
+      "process_cpu_pct": 6.69,
+      "event_loop_delay_samples": 104,
+      "event_loop_delay_p99_ms": 35.55,
+      "event_loop_delay_max_ms": 37.19,
+      "windows": [
+        {
+          "from_s": 0,
+          "to_s": 3.034,
+          "planned": 30,
+          "scheduled": 30,
+          "launched": 30,
+          "max_client_inflight": 1,
+          "process_cpu_pct": 6.69,
+          "event_loop_delay_samples": 104,
+          "event_loop_delay_p99_ms": 35.55,
+          "event_loop_delay_max_ms": 37.19
+        }
+      ]
+    },
+    "duration_s": 3.034,
+    "accepted_rps": 9.89,
+    "admission_p99_ms": 41.38,
+    "committed_window": {
+      "method": "activity_count_monotonic_v1",
+      "target_ms": 3000,
+      "sent_after_start_ms": 3012.7689999999966,
+      "rows": 29,
+      "returned_after_start_ms": 3087.4677999999985,
+      "allowed_lateness_ms": 250,
+      "within_cutoff_tolerance": true,
+      "rate_lower_rps": 9.39,
+      "rate_upper_rps": 9.63
+    },
+    "kafka_at_cutoff": {
+      "lag": 0,
+      "admitting": 1,
+      "errors": {},
+      "sent_after_start_ms": 3017.287999999997,
+      "returned_after_start_ms": 3020.0328999999983
+    },
+    "committed_during_window": 29,
+    "committed_window_rps": 9.39,
+    "final_sampled_lag": 0,
+    "visible_p99_ms": 318.63,
+    "visible_sample": 30,
+    "visible_missing": 0,
+    "admission_by_send_window": [
+      {
+        "from_s": 0,
+        "accepted": 30,
+        "over_budget": 0,
+        "p99_ms": 41.38
+      }
+    ],
+    "visibility_by_send_window": [
+      {
+        "from_s": 0,
+        "probes": 30,
+        "missing": 0,
+        "over_2s": 0,
+        "p99_ms": 318.63
+      }
+    ],
+    "full_windows_within_budget": true,
+    "receipt_audit": {
+      "complete": true,
+      "pages_verified": 1,
+      "acknowledged": 30,
+      "matched": 30,
+      "missing": 0,
+      "committed_unknown": 0,
+      "persisted": 30,
+      "discrepancies": 0,
+      "discrepancy_reasons": {},
+      "committed_unknown_by_client_outcome": {},
+      "committed_unknown_examples": {},
+      "discrepancies_by_client_outcome": {},
+      "examples": [],
+      "passed": true
+    },
+    "stock_left": 300,
+    "settled": {
+      "rows": 30,
+      "users": 30,
+      "ids": 30,
+      "sold": 30,
+      "receipts": 30,
+      "unsettled_receipts": 0,
+      "remaining": 300,
+      "frozen": 0
+    },
+    "settlement": {
+      "settled": {
+        "rows": 30,
+        "users": 30,
+        "ids": 30,
+        "sold": 30,
+        "receipts": 30,
+        "unsettled_receipts": 0,
+        "remaining": 300,
+        "frozen": 0
+      },
+      "before_audit": {
+        "rows": 30,
+        "users": 30,
+        "ids": 30,
+        "sold": 30,
+        "receipts": 30,
+        "unsettled_receipts": 0,
+        "remaining": 300,
+        "frozen": 0
+      },
+      "quiet_ms_required": 1000,
+      "elapsed_ms": 1339,
+      "polls": 3,
+      "attempts": 1,
+      "quiet_before_audit": true,
+      "unchanged_across_audit": true,
+      "verified": true
+    },
+    "components": {
+      "mall_order_send_to_commit": {
+        "count": 30,
+        "mean_ms": 50.267,
+        "p99_ms": 205,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_send_to_consumer": {
+        "count": 30,
+        "mean_ms": 46.867,
+        "p99_ms": 205,
+        "bucket_upper_ms": 250
+      },
+      "mall_order_consumer_to_commit": {
+        "count": 30,
+        "mean_ms": 3.28,
+        "p99_ms": 22.75,
+        "bucket_upper_ms": 25
+      }
+    },
+    "consumer_counters": {
+      "kafka_consumer_coordinator_commit_total": 30,
+      "kafka_consumer_commit_sync_time_ns_total": 67749500,
+      "hikaricp_connections_acquire_seconds_count": 327,
+      "hikaricp_connections_acquire_seconds_sum": 0.0016011000000000011,
+      "mall_order_consumer_to_commit_seconds_sum": 0.0984121,
+      "kafka_consumer_fetch_manager_records_consumed_total": 30,
+      "order_schema_explicit_commits": 0,
+      "order_schema_set_autocommit": 0,
+      "order_primary_key_lookups": 95
+    },
+    "mysql_lock_counters": {
+      "innodb_row_lock_time": 22,
+      "innodb_row_lock_waits": 4,
+      "inventory_for_update_count": 0,
+      "inventory_for_update_microseconds": 0,
+      "inventory_decrement_count": 0,
+      "inventory_decrement_microseconds": 0,
+      "inventory_call_digest_count": 30,
+      "inventory_procedure_count": 30
+    },
+    "fetched_by_client": {
+      "consumer-order-admission-v2-group-21": 5,
+      "consumer-order-admission-v2-group-22": 4,
+      "consumer-order-admission-v2-group-20": 6,
+      "consumer-order-admission-v2-group-23": 1,
+      "consumer-order-admission-v2-group-24": 3,
+      "consumer-order-admission-v2-group-18": 6,
+      "consumer-order-admission-v2-group-19": 3,
+      "consumer-order-admission-v2-group-17": 2
+    },
+    "admission_path": {
+      "transaction_begin": {
+        "count": 30,
+        "mean_ms": 0.459,
+        "p99_ms": 0.99,
+        "bucket_upper_ms": 1
+      },
+      "ledger_call": {
+        "count": 30,
+        "mean_ms": 1.443,
+        "p99_ms": 4.82,
+        "bucket_upper_ms": 5
+      },
+      "redis_projection": {
+        "count": 30,
+        "mean_ms": 1.278,
+        "p99_ms": 4.55,
+        "bucket_upper_ms": 5
+      },
+      "transaction_end": {
+        "count": 30,
+        "mean_ms": 0.902,
+        "p99_ms": 1.97,
+        "bucket_upper_ms": 2
+      },
+      "transaction_total": {
+        "count": 30,
+        "mean_ms": 4.105,
+        "p99_ms": 9.813,
+        "bucket_upper_ms": 10
+      }
+    },
+    "activity_admission": {
+      "enabled": 1,
+      "rejected": {
+        "full": 0,
+        "timeout": 0,
+        "interrupted": 0
+      },
+      "wait_population": "entered_queue",
+      "wait": {
+        "count": 30,
+        "mean_ms": 0.019,
+        "p99_ms": 0.99,
+        "bucket_upper_ms": 1
+      },
+      "wait_by_outcome": {
+        "acquired": {
+          "count": 30,
+          "mean_ms": 0.019,
+          "p99_ms": 0.99,
+          "bucket_upper_ms": 1
+        },
+        "timeout": {
+          "count": 0,
+          "mean_ms": null,
+          "p99_ms": null,
+          "bucket_upper_ms": null
+        },
+        "interrupted": {
+          "count": 0,
+          "mean_ms": null,
+          "p99_ms": null,
+          "bucket_upper_ms": null
+        }
+      }
+    },
+    "receipt_backlog_rejections": 0,
+    "gateway_rejections": {
+      "concurrency": 0,
+      "backlog": 0
+    },
+    "seckill_connection_pool": {
+      "HikariPool-1": {
+        "acquire": {
+          "count": 157,
+          "mean_ms": 0.008,
+          "p99_ms": null,
+          "bucket_upper_ms": null
+        },
+        "gauge_samples": 3,
+        "pending_peak": {
+          "t_s": 0.012,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "active_peak": {
+          "t_s": 0.012,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        },
+        "max_peak": {
+          "t_s": 0.012,
+          "pending": 0,
+          "active": 0,
+          "max": 20
+        }
+      }
+    },
+    "max_lag": 0
+  },
+  "finished_utc": "2026-12-01T04:26:22.2060554Z"
+}

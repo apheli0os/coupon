@@ -108,4 +108,23 @@ class OrderEventRelayTest {
         row.setEventFlags(flags);
         return row;
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void emptyScansBackOffAndTheFirstEventRestoresFastPolling() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka);
+        var row = order(1, 1);
+        when(mapper.pendingEvents(1, null, null, 256)).thenReturn(List.of(), List.of(), List.of(row), List.of());
+        when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+        for (int tick = 0; tick < 6; tick++) {
+            relay.publishPending();
+        }
+        verify(mapper, times(2)).pendingEvents(1, null, null, 256);
+        relay.publishPending();
+        verify(mapper).acknowledgeEvents(1, List.of(row));
+        relay.publishPending();
+        verify(mapper, times(4)).pendingEvents(1, null, null, 256);
+    }
 }

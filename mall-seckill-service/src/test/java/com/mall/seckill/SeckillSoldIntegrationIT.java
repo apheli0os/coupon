@@ -44,6 +44,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -273,8 +276,9 @@ class SeckillSoldIntegrationIT {
             UserContext.set(42L);
             String sale = purchaseWithCreatedEvent(first, "first");
             purchaseWithCreatedEvent(second, "second");
-            assertEquals("77", jdbc.queryForObject("""
-                    SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.merchantId')) FROM seckill_admission_receipt WHERE order_id=?
+            assertEquals("STRING:77", jdbc.queryForObject("""
+                    SELECT CONCAT(JSON_TYPE(JSON_EXTRACT(payload,'$.merchantId')),':',JSON_UNQUOTE(JSON_EXTRACT(payload,'$.merchantId')))
+                    FROM seckill_admission_receipt WHERE order_id=?
                     """, String.class, sale));
             jdbc.update("UPDATE seckill_activity SET end_time=? WHERE id=?", java.time.LocalDateTime.now().minusSeconds(1), first);
             activities.end(first);
@@ -372,7 +376,7 @@ class SeckillSoldIntegrationIT {
     }
 
     @Test
-    void staleRedisCannotReplaceACommittedReceiptOrSellTheSameUnitTwice() {
+    void staleRedisCannotReplaceACommittedReceiptOrSellTheSameUnitTwice() throws Exception {
         var candidate = new SeckillActivityCreateDTO();
         candidate.setName("Durable");
         candidate.setProductCode("durable-it");
@@ -385,13 +389,34 @@ class SeckillSoldIntegrationIT {
         activities.publish(id);
         try {
             UserContext.set(91L);
-            String accepted = purchaseWithCreatedEvent(id, "same-request");
+            awaitHealthyAdmission();
+            jdbc.update("UPDATE seckill_activity SET start_time=? WHERE id=?", LocalDateTime.now().plusHours(1), id);
+            try {
+                assertEquals(ResultCode.SECKILL_NOT_STARTED.getCode(), org.junit.jupiter.api.Assertions.assertThrows(BizException.class,
+                        () -> inventory.accept(admissionMessage(id, "durable-it", 92L, "early-attempt"), "early")).getCode());
+            } finally {
+                jdbc.update("UPDATE seckill_activity SET start_time=? WHERE id=?", candidate.getStartTime(), id);
+            }
+            assertEquals("2:0", jdbc.queryForObject("SELECT CONCAT(remaining,':',revision) FROM seckill_admission_inventory WHERE activity_id=?",
+                    String.class, id));
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=?", Integer.class, id));
+            String accepted = concurrentDirectReplay(id, "durable-it", 91L, "same-request");
+            soldConsumer.onSoldBatch(List.of(msg(id, accepted)));
+            assertEquals("NULL", jdbc.queryForObject(
+                    "SELECT JSON_TYPE(JSON_EXTRACT(payload,'$.merchantId')) FROM seckill_admission_receipt WHERE order_id=?",
+                    String.class, accepted));
+            assertEquals("D:1:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            assertEquals("1:1", jdbc.queryForObject(
+                    "SELECT CONCAT(remaining,':',revision) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
             redis.opsForValue().set(RedisKey.seckillStatus(id), "D:0:2");
             redis.opsForValue().set(RedisKey.seckillStockBucket(id, 1), "1");
             assertEquals(accepted, purchasing.seckill(id, "same-request"));
             UserContext.set(92L);
             org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> purchasing.seckill(id, "next"));
-            assertEquals(1, jdbc.queryForObject("SELECT frozen FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            assertEquals("1:1:1", jdbc.queryForObject(
+                    "SELECT CONCAT(remaining,':',revision,':',frozen) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
+            assertEquals(accepted, inventory.accept(admissionMessage(id, "durable-it", 91L, "frozen-replay"), "same-request"));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=?", Integer.class, id));
             jdbc.update("UPDATE seckill_admission_inventory SET cutover_pending=TRUE WHERE activity_id=?",id);
             redis.delete(RedisKey.seckillStatus(id));
             redis.opsForList().rightPush(RedisKey.seckillStatus(id),"unreadable");
@@ -405,6 +430,7 @@ class SeckillSoldIntegrationIT {
                     "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
             String second = purchaseWithCreatedEvent(id, "next");
             assertEquals(0, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            assertEquals(accepted, inventory.accept(admissionMessage(id, "durable-it", 91L, "sold-out-replay"), "same-request"));
             assertEquals(true, inventory.release(id, 91L, accepted));
             assertEquals(true, inventory.release(id, 91L, accepted));
             confirmCancellation(id, 91L, accepted);
@@ -419,6 +445,42 @@ class SeckillSoldIntegrationIT {
         } finally {
             UserContext.clear();
         }
+    }
+
+    private String concurrentDirectReplay(long id, String product, long user, String key) throws Exception {
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try {
+            var results = new ArrayList<java.util.concurrent.Future<String>>();
+            for (String order : List.of("direct-replay-1", "direct-replay-2")) {
+                results.add(pool.submit(() -> {
+                    ready.countDown();
+                    if (!start.await(10, TimeUnit.SECONDS)) {
+                        throw new IllegalStateException("Concurrent admission did not start");
+                    }
+                    return inventory.accept(admissionMessage(id, product, user, order), key);
+                }));
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            start.countDown();
+            String first = results.get(0).get(10, TimeUnit.SECONDS);
+            assertEquals(first, results.get(1).get(10, TimeUnit.SECONDS));
+            return first;
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private SeckillOrderMessage admissionMessage(long id, String product, long user, String order) {
+        var message = msg(id, order);
+        message.setUserId(user);
+        message.setProductCode(product);
+        message.setMerchantId(Long.MAX_VALUE);
+        message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        message.setDurableAdmission(true);
+        return message;
     }
 
     @Test

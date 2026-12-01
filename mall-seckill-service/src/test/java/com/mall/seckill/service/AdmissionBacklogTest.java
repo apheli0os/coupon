@@ -1,9 +1,14 @@
 package com.mall.seckill.service;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.mall.common.exception.BizException;
 import com.mall.seckill.mapper.AdmissionMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.mock.env.MockEnvironment;
 
 import java.time.Duration;
@@ -17,6 +22,37 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class AdmissionBacklogTest {
+    @Test
+    void continuousSamplingFailuresAreCountedIndividuallyAndLoggedOncePerMinute() {
+        var mapper = mock(AdmissionMapper.class);
+        var failure = new IllegalStateException("sampling unavailable");
+        when(mapper.oldestPendingMillis()).thenThrow(failure, failure, failure).thenReturn(0L).thenThrow(failure);
+        var logger = (Logger) LoggerFactory.getLogger(AdmissionBacklog.class);
+        var originalLevel = logger.getLevel();
+        var events = new ListAppender<ILoggingEvent>();
+        events.start();
+        logger.setLevel(Level.INFO);
+        logger.addAppender(events);
+        var registry = new SimpleMeterRegistry();
+        try {
+            var guard = new AdmissionBacklog(mapper, registry, Duration.ofSeconds(1), Duration.ofSeconds(1), true, new MockEnvironment());
+            long start = System.nanoTime();
+            guard.sample(start);
+            guard.sample(start + Duration.ofMillis(250).toNanos());
+            guard.sample(start + Duration.ofMinutes(1).toNanos());
+            guard.sample(start + Duration.ofSeconds(61).toNanos());
+            guard.sample(start + Duration.ofSeconds(62).toNanos());
+            assertEquals(4, registry.get("mall.seckill.admission.backlog.sample.errors").counter().count());
+            assertEquals(3, events.list.stream().filter(event -> event.getThrowableProxy() != null).count());
+            assertEquals(1, events.list.stream().filter(event -> event.getFormattedMessage().contains("recovered")).count());
+        } finally {
+            registry.close();
+            logger.detachAppender(events);
+            logger.setLevel(originalLevel);
+            events.stop();
+        }
+    }
+
     @Test
     void blocksBeforeKafkaSeesOverdueReceiptsAndRequiresFreshRecoverySamples() {
         var mapper = mock(AdmissionMapper.class);

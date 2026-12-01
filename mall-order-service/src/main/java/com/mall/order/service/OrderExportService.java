@@ -132,11 +132,15 @@ public class OrderExportService {
                 throw missing();
             }
         }
-        if (Files.isRegularFile(artifact(owner, id, "failed"), LinkOption.NOFOLLOW_LINKS)) {
+        Path failed = artifact(owner, id, "failed");
+        if (Files.isRegularFile(failed, LinkOption.NOFOLLOW_LINKS)) {
             return new Snapshot(id, "FAILED", 0, originScope(data));
         }
         if (Files.isRegularFile(data, LinkOption.NOFOLLOW_LINKS)) {
             return new Snapshot(id, "RUNNING", 0, originScope(data));
+        }
+        if (Files.isRegularFile(failed, LinkOption.NOFOLLOW_LINKS)) {
+            return new Snapshot(id, "FAILED", 0, originScope(data));
         }
         throw missing();
     }

@@ -37,7 +37,11 @@ def static_contract():
     require("cutover_pending BOOLEAN NOT NULL DEFAULT FALSE" in definitions["seckill_admission_inventory"]
             and "'seckill_admission_inventory','cutover_pending','BOOLEAN NOT NULL DEFAULT FALSE'" in MIGRATION,
             "Existing admission inventory must retain its original cutover state")
-    print("Static checks passed: 11 table definitions match the fresh installation.")
+    migration_dir = ROOT / "mall-seckill-service/src/main/resources/db/migration"
+    procedure = (migration_dir / "V8__stage_seckill_admission_v1.sql").read_text(encoding="utf-8").strip()
+    require(FRESH.count("USE mall_seckill;\n" + procedure) == 1,
+            "Fresh installation must install the V8 admission procedure in mall_seckill")
+    print("Fresh installation matches 11 migrated tables and the V8 admission procedure.")
 
 
 def legacy(service, versions):
