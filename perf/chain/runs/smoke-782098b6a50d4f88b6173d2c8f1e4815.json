@@ -1,0 +1,47 @@
+{
+  "mode": "smoke",
+  "queued_utc": "2026-12-01T04:07:50.6499272Z",
+  "started_utc": "2026-12-01T04:08:09.4346872Z",
+  "java_home": "C:/Program Files/Java/jdk-17",
+  "java_version": "17.0.17",
+  "floor_gib": 5.0,
+  "stop_at_free_gib": 5.75,
+  "adaptive": "true",
+  "pending_age_limit": "750ms",
+  "receipt_backpressure_enforced": true,
+  "client_max_inflight": 768,
+  "sentinel_max_concurrent": 256,
+  "small_mixed": "0",
+  "compose_memory_profile": "standard",
+  "application_jvm_options": "-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3",
+  "artifacts": {
+    "mall-seckill-service": "71A004E120025A118C597908ABFB1A766BB27047F6E41E4DE480A48A7B542FA1",
+    "mall-order-service": "906F812E661B180B94857020EBCB0EECF9710230051E6856F4F85349C0CF6A07",
+    "mall-gateway": "FE078817DFF57D95EBEFDCD92E9B921383301C6E2925699FEB96ABA6C5749087"
+  },
+  "stages": [],
+  "status": "interrupted",
+  "cleanup": true,
+  "legacy_admission_baseline": true,
+  "error": "Smoke did not settle. Host RAM reserve reached during service startup",
+  "first_errors_order": [],
+  "diagnostics_order": [
+    "2026-12-01T12:08:34.808+08:00  INFO [traceId=] 5700 --- [mall-order-service] [ntainer#1-4-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-seckill-consumer-group-21, groupId=order-seckill-consumer-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:34.817+08:00  INFO [traceId=] 5700 --- [mall-order-service] [ntainer#1-5-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-seckill-consumer-group-22, groupId=order-seckill-consumer-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:34.831+08:00  INFO [traceId=] 5700 --- [mall-order-service] [ntainer#1-6-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-seckill-consumer-group-23, groupId=order-seckill-consumer-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:34.839+08:00  INFO [traceId=] 5700 --- [mall-order-service] [ntainer#1-7-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-order-seckill-consumer-group-24, groupId=order-seckill-consumer-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)"
+  ],
+  "first_errors_gateway": [],
+  "diagnostics_gateway": [],
+  "first_errors_seckill": [],
+  "diagnostics_seckill": [
+    "2026-12-01T12:08:32.631+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#0-2-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-3, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group is rebalancing, so a rejoin is needed.' (RebalanceInProgressException)",
+    "2026-12-01T12:08:32.632+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#0-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-1, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group is rebalancing, so a rejoin is needed.' (RebalanceInProgressException)",
+    "2026-12-01T12:08:32.636+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#0-1-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-sold-counter-group-2, groupId=seckill-sold-counter-group] Request joining group due to: rebalance failed due to 'The group is rebalancing, so a rejoin is needed.' (RebalanceInProgressException)",
+    "2026-12-01T12:08:32.643+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#1-0-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-cancel-counter-group-5, groupId=seckill-cancel-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:32.682+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#1-1-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-cancel-counter-group-6, groupId=seckill-cancel-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:32.705+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#1-3-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-cancel-counter-group-8, groupId=seckill-cancel-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)",
+    "2026-12-01T12:08:32.709+08:00  INFO [traceId=] 28952 --- [mall-seckill-service] [ntainer#1-2-C-1] o.a.k.c.c.internals.ConsumerCoordinator  : [Consumer clientId=consumer-seckill-cancel-counter-group-7, groupId=seckill-cancel-counter-group] Request joining group due to: rebalance failed due to 'The group member needs to have a valid member id before actually entering a consumer group.' (MemberIdRequiredException)"
+  ],
+  "finished_utc": "2026-12-01T04:08:43.9652227Z"
+}

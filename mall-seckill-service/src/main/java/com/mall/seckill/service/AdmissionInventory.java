@@ -39,7 +39,18 @@ public class AdmissionInventory {
     }
 
     public String accept(SeckillOrderMessage message, String key) {
+        if (backlog.closed()) {
+            return replayOrReject(message, key);
+        }
         return activityGate.execute(message.getActivityId(), () -> acceptTransaction(message, key));
+    }
+
+    private String replayOrReject(SeckillOrderMessage message, String key) {
+        String previous = receipt(message.getActivityId(), message.getUserId(), key);
+        if (previous != null) {
+            return previous;
+        }
+        throw backlog.rejection();
     }
 
     private String acceptTransaction(SeckillOrderMessage message, String key) {
@@ -62,6 +73,9 @@ public class AdmissionInventory {
     private String stagePurchase(SeckillOrderMessage message, String key, String payload, AdmissionPathMetrics.Sample timing, TransactionStatus tx) {
         timing.transactionBegun();
         long id = message.getActivityId();
+        if (backlog.closed()) {
+            return replayOrReject(message, key);
+        }
         var purchase = admissions.stage(id, message.getUserId(), key, message.getOrderId(), message.getProductCode(), payload);
         timing.ledgerReturned();
         if (purchase == null) {

@@ -234,22 +234,55 @@ async function redisStock(id) {
   return values.map(Number);
 }
 
-async function visible(orderId, jwt, sentAt) {
+async function measureIdleOrderRelay() {
+  const sql = "SELECT COALESCE(SUM(COUNT_STAR),0) FROM performance_schema.events_statements_summary_by_digest "
+    + "WHERE SCHEMA_NAME='mall_order' AND REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'SELECT %FROM seckill_order WHERE event_flags = %ORDER BY order_id LIMIT %'";
+  const before = Number(await query(sql));
+  const started = performance.now();
+  for (let i = 0; i < 8; i++) {
+    await delay(500);
+    if (freeGiB() < reserveGiB) throw new Error('Host RAM reserve reached while observing the idle relay');
+  }
+  const after = Number(await query(sql));
+  const seconds = (performance.now() - started) / 1000;
+  const reads = after - before;
+  if (!Number.isSafeInteger(reads) || reads <= 0) throw new Error('Idle relay SQL was not observed');
+  return { elapsed_s: +seconds.toFixed(3), reads, reads_per_s: +(reads / seconds).toFixed(2) };
+}
+
+async function visible(orderId, jwt, sentAt, slowExamples) {
+  const firstRead = performance.now();
+  const results = {};
+  let longestRead = 0;
+  function recordSlow(elapsed) {
+    if (slowExamples && slowExamples.length < 12 && elapsed > visibilityBudget) {
+      slowExamples.push({ order_id: orderId, sent_utc: new Date(performance.timeOrigin + sentAt).toISOString(),
+        first_read_after_ms: +(firstRead - sentAt).toFixed(2), elapsed_ms: +elapsed.toFixed(2),
+        longest_read_ms: +longestRead.toFixed(2), read_outcomes: results });
+    }
+  }
   while (performance.now() - sentAt < 6000) {
+    const readStarted = performance.now();
     try {
-      const { json } = await request(gateway, '/api/orders/' + encodeURIComponent(orderId), jwt, null, probeAgent);
+      const { http, json } = await request(gateway, '/api/orders/' + encodeURIComponent(orderId), jwt, null, probeAgent);
+      longestRead = Math.max(longestRead, performance.now() - readStarted);
+      addCount(results, 'http_' + http + '_biz_' + (json.code ?? 'none'));
       if (json.code === 0 && json.data.orderId === orderId) {
         const elapsed = performance.now() - sentAt;
         observe('visible', elapsed);
+        recordSlow(elapsed);
         return elapsed;
       }
-    } catch {
+    } catch (error) {
+      longestRead = Math.max(longestRead, performance.now() - readStarted);
+      addCount(results, error.code ?? 'read_error');
       await delay(100);
       continue;
     }
     await delay(80);
   }
   missingVisible++;
+  recordSlow(performance.now() - sentAt);
   return null;
 }
 
@@ -306,8 +339,10 @@ async function seckillDiagnostics(includeAdmission) {
   if (includeAdmission) {
     const response = await measurementGet(33182, scrape);
     const lines = response.text.split('\n');
-    return { admission: readAdmissionPath(lines),
-      pools: readSeckillPool(lines, true), activity: readActivityAdmission(lines) };
+    const admission = readAdmissionPath(lines);
+    const legacy = process.env.BENCH_LEGACY_ADMISSION === '1';
+    if (legacy && !admission.inventory_lock) throw new Error('Expected the pre-gate baseline SQL stages');
+    return { admission, pools: readSeckillPool(lines, true), activity: readActivityAdmission(lines, legacy) };
   }
   try {
     const response = await request(33182, scrape, null, null, observationAgent, 'GET', undefined, AbortSignal.timeout(800), 800);
@@ -468,6 +503,7 @@ async function stage(rate, seconds, phase, sampleVisibility = true) {
   const row = { phase, rate, planned, requested_duration_s: seconds, step: 'prepare', scheduled: 0,
     outcomes: {}, measurement_errors: {}, measurement_complete: false, accounting_passed: false, passes: false };
   const initialStock = planned + 300;
+  row.slow_visibility_examples = [];
   const delayArg = process.argv.find(arg => arg.startsWith('--insert-delay-ms='));
   const insertDelay = delayArg ? Number(delayArg.split('=')[1]) : 0;
   if (!Number.isInteger(insertDelay) || insertDelay < 0 || insertDelay > 25 || (insertDelay && phase !== 'calibration')) {
@@ -476,6 +512,9 @@ async function stage(rate, seconds, phase, sampleVisibility = true) {
   const context = {};
   try {
     if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM to start stage');
+    if (phase === 'smoke' && process.argv.includes('--observe-idle-relay')) {
+      row.idle_order_relay = await measureIdleOrderRelay();
+    }
     row.step = 'create_publish_activity';
     row.activity_id = await stockActivity(initialStock);
     await measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context);
@@ -640,7 +679,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
             observe('admission', elapsed);
             increment('accepted');
             if (sampleVisibility && requestNumber % sampleEvery === 0) {
-              const probe = visible(String(json.data), jwt, sentAt);
+              const probe = visible(String(json.data), jwt, sentAt, row.slow_visibility_examples);
               visibility.push(probe);
               const from = Math.floor((sentAt - start) / 5000) * 5;
               if (!visibleWindows.has(from)) visibleWindows.set(from, []);
@@ -758,12 +797,21 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
       row.admission_path = Object.fromEntries(Object.keys(seckillBefore.admission).map(stage =>
         [stage, histogramDelta(seckillBefore.admission[stage], seckill.admission[stage])]));
       const policy = seckill.activity;
+      if (process.env.BENCH_LEGACY_ADMISSION === '1') {
+        row.activity_admission = null;
+        return;
+      }
+      if (policy.waitPopulation !== seckillBefore.activity.waitPopulation) throw new Error('Activity wait layout changed');
       if (policy.enabled !== seckillBefore.activity.enabled ||
           (process.env.BENCH_RAW != null && policy.enabled !== Number(process.env.BENCH_RAW !== '1'))) {
         throw new Error('Activity admission policy changed or differs from the requested mode');
       }
       row.activity_admission = { enabled: policy.enabled, rejected: counterDelta(seckillBefore.activity.rejected, policy.rejected),
-        wait: histogramDelta(seckillBefore.activity.wait, policy.wait) };
+        wait_population: policy.waitPopulation, wait: histogramDelta(seckillBefore.activity.wait, policy.wait) };
+      if (policy.byOutcome) {
+        row.activity_admission.wait_by_outcome = Object.fromEntries(Object.entries(policy.byOutcome)
+          .map(([outcome, hist]) => [outcome, histogramDelta(seckillBefore.activity.byOutcome[outcome], hist)]));
+      }
     });
     row.receipt_backlog_rejections = receiptRejected != null && receiptRejectedBefore != null ? receiptRejected - receiptRejectedBefore : null;
     row.gateway_rejections = Object.fromEntries(['concurrency', 'backlog'].map(reason => [reason,
@@ -887,10 +935,11 @@ async function main() {
   if (process.env.BENCH_RAW != null) {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
     const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', 33182),
-      metric('mall.seckill.admission.activity.enabled', '', 33182),
+      ...(process.env.BENCH_LEGACY_ADMISSION === '1' ? [] : [metric('mall.seckill.admission.activity.enabled', '', 33182)]),
       metric('mall.gateway.adaptive.enforcing', '?tag=route:seckill-buy')]);
     if (values.some(v => v !== expected)) throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
   }
+  if (process.env.BENCH_LEGACY_ADMISSION === '1') await seckillDiagnostics(true);
   if (process.argv.includes('--ready')) return;
   if (process.argv.includes('--ha-load')) {
     const rate = Number(process.argv.find(v => v.startsWith('--rate='))?.slice(7) || 500);

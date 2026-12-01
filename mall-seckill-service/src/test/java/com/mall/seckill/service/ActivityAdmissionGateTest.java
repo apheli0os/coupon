@@ -47,7 +47,7 @@ class ActivityAdmissionGateTest {
             assertEquals("second", queued.get(5, TimeUnit.SECONDS));
             assertEquals(0, gauge("tracked"));
             assertEquals(0, gauge("waiting"));
-            assertEquals(3, metrics.get("mall.seckill.admission.activity.wait").timer().count());
+            assertEquals(3, waitCount("acquired"));
         } finally {
             release.countDown();
             workers.shutdownNow();
@@ -69,6 +69,9 @@ class ActivityAdmissionGateTest {
         });
         assertEquals(1, rejected("timeout"));
         assertEquals(1, rejected("interrupted"));
+        assertEquals(1, waitCount("acquired"));
+        assertEquals(1, waitCount("timeout"));
+        assertEquals(1, waitCount("interrupted"));
         assertThrows(IllegalStateException.class, () -> gate.execute(1, () -> {
             throw new IllegalStateException("transaction failed");
         }));
@@ -82,7 +85,7 @@ class ActivityAdmissionGateTest {
         var raw = gate(1, 0, Duration.ZERO, "dev", "bench-raw");
         assertEquals(0, gauge("enabled"));
         assertEquals("nested", raw.execute(1, () -> raw.execute(1, () -> "nested")));
-        assertEquals(0, metrics.get("mall.seckill.admission.activity.wait").timer().count());
+        assertEquals(0, waitCount("acquired"));
         for (String[] profiles : new String[][] {{"bench-raw"}, {"prod", "bench-raw"}, {"dev", "bench-raw", "cluster"}}) {
             metrics.clear();
             var protectedGate = gate(1, 0, Duration.ZERO, profiles);
@@ -101,6 +104,10 @@ class ActivityAdmissionGateTest {
 
     private double gauge(String name) {
         return metrics.get("mall.seckill.admission.activity." + name).gauge().value();
+    }
+
+    private long waitCount(String outcome) {
+        return metrics.get("mall.seckill.admission.activity.wait").tag("outcome", outcome).timer().count();
     }
 
     private double rejected(String reason) {

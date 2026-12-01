@@ -25,6 +25,9 @@ public class AdmissionBacklog {
     private final boolean enforcing;
     private final Counter rejections;
     private final Counter sampleErrors;
+    private static final long FAILURE_LOG_INTERVAL = Duration.ofMinutes(1).toNanos();
+    private Long failureSince;
+    private long lastFailureLog;
     private volatile Sample last = new Sample(-1, 0, 0);
 
     private record Sample(long age, long started, int healthy) { }
@@ -54,6 +57,10 @@ public class AdmissionBacklog {
     void sample(long started) {
         try {
             long age = rows.oldestPendingMillis();
+            if (failureSince != null) {
+                log.info("Admission backlog sampling recovered after {} ms", (started - failureSince) / 1_000_000);
+                failureSince = null;
+            }
             Sample previous = last;
             int streak = started - previous.started() <= staleNanos ? previous.healthy() : 0;
             int nextHealthy = age >= 0 && age <= maxAgeMs ? Math.min(3, streak + 1) : 0;
@@ -63,17 +70,31 @@ public class AdmissionBacklog {
             }
             last = new Sample(age, started, nextHealthy);
         } catch (RuntimeException failure) {
-            log.warn("Admission backlog sample failed elapsedMs={}", (started - last.started()) / 1_000_000, failure);
             sampleErrors.increment();
             last = new Sample(-1, started, 0);
+            if (failureSince == null || started - lastFailureLog >= FAILURE_LOG_INTERVAL) {
+                if (failureSince == null) {
+                    failureSince = started;
+                }
+                lastFailureLog = started;
+                log.warn("Admission backlog sampling unavailable for {} ms", (started - failureSince) / 1_000_000, failure);
+            }
         }
     }
 
     public void requireCapacity() {
-        if (!permits(System.nanoTime())) {
-            rejections.increment();
-            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "建单积压或采样过期，请保留请求标识稍后重试");
+        if (closed()) {
+            throw rejection();
         }
+    }
+
+    boolean closed() {
+        return !permits(System.nanoTime());
+    }
+
+    BizException rejection() {
+        rejections.increment();
+        return new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "建单积压或采样过期，请保留请求标识稍后重试");
     }
 
     boolean permits(long now) {

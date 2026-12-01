@@ -2,16 +2,17 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Requests, Total
 VARIABLES accepted, active, pending, orders, released, receipt, frozen,
-          revision, mirror, remaining, mirrorRemaining, candidate, ledgerDraft, staged, lastReply
-vars == <<accepted, active, pending, orders, released, receipt, frozen,
+          revision, mirror, remaining, mirrorRemaining, candidate, ledgerDraft, staged, lastReply, admitting
+ledger == <<accepted, active, pending, orders, released, receipt, frozen,
           revision, mirror, remaining, mirrorRemaining, candidate, ledgerDraft, staged, lastReply>>
+vars == <<ledger, admitting>>
 Init ==
-  /\ accepted = {} /\ active = {} /\ pending = {} /\ orders = {} /\ released = {}
+  /\ admitting \in BOOLEAN /\ accepted = {} /\ active = {} /\ pending = {} /\ orders = {} /\ released = {}
   /\ receipt = [k \in Requests |-> 0] /\ remaining = Total
   /\ revision = 0 /\ mirror = 0 /\ mirrorRemaining = Total
   /\ frozen = FALSE /\ candidate = 0 /\ ledgerDraft = 0 /\ staged = 0 /\ lastReply = 0
 Reserve(k) ==
-  /\ candidate = 0 /\ ~frozen /\ remaining > 0
+  /\ admitting /\ candidate = 0 /\ ~frozen /\ remaining > 0
   /\ candidate' = k /\ ledgerDraft' \in (IF k \in accepted THEN {0} ELSE {0, k})
   /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, staged, lastReply>>
 Project(k) ==
@@ -58,9 +59,12 @@ Replay(k) ==
   /\ IF candidate = k THEN candidate' = 0 ELSE UNCHANGED candidate
   /\ UNCHANGED ledgerDraft
   /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, staged>>
-Next ==
+LedgerStep ==
   \/ \E k \in Requests : Reserve(k) \/ Project(k) \/ Replay(k) \/ Create(k) \/ Confirm(k) \/ Release(k)
   \/ Commit \/ Abort \/ Promote \/ Freeze \/ Repair
+Next == (LedgerStep /\ UNCHANGED admitting) \/ (admitting' = ~admitting /\ UNCHANGED ledger)
+ClosedBackpressure == ~admitting => \A k \in Requests : ~ENABLED Reserve(k)
+ClosedReplay == ~admitting => \A k \in accepted : ENABLED Replay(k)
 Conservation == remaining + Cardinality(active) = Total /\ remaining \in 0..Total
 DurableReceipt == \A k \in accepted : receipt[k] = k
 Recoverable == accepted = active \cup released /\ active \cap released = {} /\ accepted \subseteq pending \cup orders

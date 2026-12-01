@@ -59,7 +59,13 @@ const activityEnabled = 'mall_seckill_admission_activity_enabled';
 const activityRejected = 'mall_seckill_admission_activity_rejected_total';
 const activityMetrics = [activityEnabled, activityRejected, activityWait + '_seconds_bucket', activityWait + '_seconds_sum'];
 
-function readActivityAdmission(lines) {
+function readActivityAdmission(lines, legacyBaseline = false) {
+  if (legacyBaseline) {
+    if (lines.some(line => line.startsWith('mall_seckill_admission_activity_'))) {
+      throw new Error('Legacy baseline unexpectedly exports activity admission metrics');
+    }
+    return null;
+  }
   const enabledSample = lines.find(line => line.startsWith(activityEnabled + '{') || line.startsWith(activityEnabled + ' '));
   const enabled = Number(enabledSample?.trim().split(/\s+/)[1]);
   if (![0, 1].includes(enabled)) throw new Error('Missing activity admission mode');
@@ -70,7 +76,26 @@ function readActivityAdmission(lines) {
     if (samples.length !== 1 || !Number.isSafeInteger(value) || value < 0) throw new Error('Invalid activity rejection counter: ' + reason);
     rejected[reason] = value;
   }
-  return { enabled, rejected, wait: readHistogram(lines, activityWait) };
+  const waitLines = lines.filter(line => line.startsWith(activityWait + '_seconds_'));
+  if (!waitLines.some(line => line.includes('outcome="'))) {
+    return { enabled, rejected, wait: readHistogram(waitLines, activityWait), waitPopulation: 'acquired' };
+  }
+  const outcomes = ['acquired', 'timeout', 'interrupted'];
+  if (waitLines.some(line => !outcomes.includes(line.match(/\boutcome="([^"]+)"/)?.[1]))) {
+    throw new Error('Unexpected activity wait outcome');
+  }
+  const byOutcome = Object.fromEntries(outcomes.map(outcome =>
+    [outcome, readHistogram(waitLines.filter(line => line.includes('outcome="' + outcome + '"')), activityWait)]));
+  const wait = { name: activityWait, buckets: new Map(), sum: 0 };
+  for (const hist of Object.values(byOutcome)) {
+    if (hist.buckets.size !== byOutcome.acquired.buckets.size) throw new Error('Inconsistent activity wait buckets');
+    for (const [upper, count] of hist.buckets) {
+      if (!byOutcome.acquired.buckets.has(upper)) throw new Error('Inconsistent activity wait bounds');
+      wait.buckets.set(upper, (wait.buckets.get(upper) ?? 0) + count);
+    }
+    wait.sum += hist.sum;
+  }
+  return { enabled, rejected, wait, byOutcome, waitPopulation: 'entered_queue' };
 }
 
 module.exports = { readHistogram, histogramDelta, readActivityAdmission, activityMetrics };

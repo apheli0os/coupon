@@ -6,6 +6,7 @@ param(
     [ValidateRange(1,1250)][int[]]$RepeatRates,
     [ValidateRange(1,1250)][int[]]$RawRates,
     [switch]$LowMemory,
+    [string]$LegacyBaselineRoot,
     [switch]$VerifyAdmissionProcedure
 )
 $ErrorActionPreference = 'Stop'
@@ -19,7 +20,11 @@ if ($LowMemory -and $Mode -notin 'ha','fairness','rolling','mixed','sku','promot
     throw 'LowMemory is available for lifecycle, failover and fairness drills'
 }
 if ($VerifyAdmissionProcedure -and $Mode -ne 'capacity') { throw 'VerifyAdmissionProcedure requires capacity mode' }
+if ($LegacyBaselineRoot -and ($Mode -notin 'capacity','smoke' -or $VerifyAdmissionProcedure)) {
+    throw 'LegacyBaselineRoot requires capacity or smoke mode without V8 procedure verification'
+}
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$artifactRoot = if ($LegacyBaselineRoot) { (Resolve-Path -LiteralPath $LegacyBaselineRoot).Path } else { $root }
 $runId = [guid]::NewGuid()
 $floor = [math]::Max(4.5,[double]$env:BENCH_FREE_GIB)
 $stopAtFreeGiB = $floor + 0.75
@@ -28,6 +33,8 @@ $settings = @{
     BENCH_FREE_GIB = $stopAtFreeGiB.ToString([Globalization.CultureInfo]::InvariantCulture)
     BENCH_COUPON_APP = if ($Mode -eq 'merchant') { '1' } else { '0' }
     BENCH_DIAGNOSTICS = '1'
+    BENCH_LEGACY_ADMISSION = if ($LegacyBaselineRoot) { '1' } else { '0' }
+    BENCH_ARTIFACT_ROOT = $artifactRoot
     BENCH_HTTP_HA = if ($Mode -eq 'ha') { '1' } else { '0' }
     BENCH_RAW = if ($Mode -eq 'raw') { '1' } else { '0' }
     BENCH_CLIENT_INFLIGHT = if ($Mode -eq 'raw') { [string]$RawClientInFlight } else { '768' }
@@ -189,11 +196,12 @@ try {
     Push-Location $root
     $enteredRoot=$true
     $report.started_utc=[datetime]::UtcNow.ToString('o')
-    Build-BenchApplications
+    if (!$LegacyBaselineRoot) { Build-BenchApplications }
+    $report.legacy_admission_baseline = [bool]$LegacyBaselineRoot
     $servicesToRecord = @('mall-gateway','mall-order-service','mall-seckill-service')
     if ($env:BENCH_COUPON_APP -eq '1') { $servicesToRecord += 'mall-coupon-service' }
     foreach ($module in $servicesToRecord) {
-        $report.artifacts[$module]=(Get-FileHash -LiteralPath (Join-Path $root "$module/target/$module-1.0.0-SNAPSHOT.jar")).Hash
+        $report.artifacts[$module]=(Get-FileHash -LiteralPath (Join-Path $artifactRoot "$module/target/$module-1.0.0-SNAPSHOT.jar")).Hash
     }
     if ($Mode -eq 'rolling') {
         & (Join-Path $PSScriptRoot 'build-rolling-baseline.ps1')
@@ -201,7 +209,9 @@ try {
     }
     & (Join-Path $PSScriptRoot 'environment.ps1') up -RunId $runId
     if ($Mode -notin 'mixed','sku','rolling','promotion','merchant') {
-        $smokeLog=@(& node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke)
+        $smokeArgs=@('--smoke')
+        if ($Mode -eq 'smoke') { $smokeArgs += '--observe-idle-relay' }
+        $smokeLog=@(& node (Join-Path $PSScriptRoot 'capacity.cjs') @smokeArgs)
         $smokeCode=$LASTEXITCODE
         $smokeFile=Join-Path $dir 'smoke.json'
         if (Test-Path -LiteralPath $smokeFile) {

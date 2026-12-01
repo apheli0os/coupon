@@ -24,7 +24,9 @@ public final class ActivityAdmissionGate {
     private final int outstandingLimit;
     private final long waitNanos;
     private final boolean enabled;
-    private final Timer wait;
+    private final Timer acquiredWait;
+    private final Timer timeoutWait;
+    private final Timer interruptedWait;
     private final Counter full;
     private final Counter timedOut;
     private final Counter interrupted;
@@ -43,13 +45,19 @@ public final class ActivityAdmissionGate {
         Gauge.builder("mall.seckill.admission.activity.enabled", this, gate -> gate.enabled ? 1 : 0).register(metrics);
         Gauge.builder("mall.seckill.admission.activity.tracked", activities, map -> map.size()).register(metrics);
         Gauge.builder("mall.seckill.admission.activity.waiting", this.waiting, LongAdder::sum).register(metrics);
-        wait = Timer.builder("mall.seckill.admission.activity.wait")
-                .serviceLevelObjectives(Duration.ofMillis(1), Duration.ofMillis(5), Duration.ofMillis(10),
-                        Duration.ofMillis(25), Duration.ofMillis(50), Duration.ofMillis(60), Duration.ofMillis(100),
-                        Duration.ofMillis(250), Duration.ofMillis(500)).register(metrics);
+        acquiredWait = waitTimer(metrics, "acquired");
+        timeoutWait = waitTimer(metrics, "timeout");
+        interruptedWait = waitTimer(metrics, "interrupted");
         full = metrics.counter("mall.seckill.admission.activity.rejected", "reason", "full");
         timedOut = metrics.counter("mall.seckill.admission.activity.rejected", "reason", "timeout");
         interrupted = metrics.counter("mall.seckill.admission.activity.rejected", "reason", "interrupted");
+    }
+
+    private static Timer waitTimer(MeterRegistry metrics, String outcome) {
+        return Timer.builder("mall.seckill.admission.activity.wait").tag("outcome", outcome)
+                .serviceLevelObjectives(Duration.ofMillis(1), Duration.ofMillis(5), Duration.ofMillis(10),
+                        Duration.ofMillis(25), Duration.ofMillis(50), Duration.ofMillis(60), Duration.ofMillis(100),
+                        Duration.ofMillis(250), Duration.ofMillis(500)).register(metrics);
     }
 
     <T> T execute(long id, Supplier<T> transaction) {
@@ -68,7 +76,6 @@ public final class ActivityAdmissionGate {
         try {
             acquire(activity, started);
             try {
-                wait.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
                 return transaction.get();
             } finally {
                 activity.slots.release();
@@ -80,16 +87,20 @@ public final class ActivityAdmissionGate {
 
     private void acquire(Activity activity, long started) {
         waiting.increment();
+        Timer outcome = acquiredWait;
         try {
             long remaining = Math.max(0, waitNanos - (System.nanoTime() - started));
             if (!activity.slots.tryAcquire(remaining, TimeUnit.NANOSECONDS)) {
+                outcome = timeoutWait;
                 throw reject(timedOut);
             }
         } catch (InterruptedException e) {
+            outcome = interruptedWait;
             Thread.currentThread().interrupt();
             throw reject(interrupted);
         } finally {
             waiting.decrement();
+            outcome.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
         }
     }
 

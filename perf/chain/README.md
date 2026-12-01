@@ -1,5 +1,7 @@
 # 秒杀建单全链路复测
 
+旧版对照组可在基线检出的目录构建三个 JAR，再从当前工作树运行 `./perf/chain/run-drill.ps1 -Mode capacity -LegacyBaselineRoot <基线工作树> -RepeatRates 225 -Seconds 60`。驱动加载指定目录内的网关、秒杀和订单 JAR，记录文件哈希，校验旧版七段 SQL 计时、网关和回执保护。旧版报告的 `activity_admission` 为 `null`。候选版本省略该参数，驱动会校验活动保护开关。新版的 `activity_admission.wait` 包含取得许可、超时和中断的所有入队请求，各类耗时见 `wait_by_outcome`。队满立即返回的请求只进入拒绝计数。历史无 outcome 标签的直方图只包含取得许可的请求。
+
 [225 QPS 热点库存排查](225qps-investigation.md)保存了同一负载下的原实现、条件扣减、回切和活动级保护结果，以及每轮的受理率、回执延迟和库存核账。
 
 ### 按场景复测

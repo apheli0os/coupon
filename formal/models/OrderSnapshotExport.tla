@@ -4,12 +4,13 @@ EXTENDS Naturals, Sequences
 Rows == {1, 2}
 Readers == {1, 2}
 Owner == 1
-VARIABLES db, view, state, file, received, leased
-vars == <<db, view, state, file, received, leased>>
+VARIABLES db, view, state, file, received, leased, probe
+storage == <<db, view, state, file, received, leased>>
+vars == <<storage, probe>>
 
 Init == /\ db = [r \in Rows |-> 0]
         /\ view = db
-        /\ state = "new"
+        /\ state = "new" /\ probe = "idle"
         /\ file = <<>>
         /\ received = [r \in Readers |-> <<>>] /\ leased = FALSE
 
@@ -33,17 +34,26 @@ Publish == /\ state = "writing" /\ leased
            /\ UNCHANGED <<db, view, file, received>>
 
 Fail == /\ state = "writing" /\ leased
-        /\ state' = "failed" /\ leased' = FALSE
-        /\ file' = <<>>
-        /\ UNCHANGED <<db, view, received>>
+        /\ state' = "failing" /\ leased' = FALSE
+        /\ UNCHANGED <<db, view, received, file>>
 
 Interrupt == /\ state = "writing" /\ leased
              /\ leased' = FALSE
              /\ UNCHANGED <<db, view, state, file, received>>
 
 Reap == /\ state = "writing" /\ ~leased
-        /\ state' = "failed" /\ file' = <<>>
-        /\ UNCHANGED <<db, view, received, leased>>
+        /\ state' = "failing"
+        /\ UNCHANGED <<db, view, file, received, leased>>
+
+RemovePart == /\ state = "failing" /\ state' = "failed" /\ file' = <<>>
+              /\ UNCHANGED <<db, view, received, leased>>
+
+Poll == /\ UNCHANGED storage
+        /\ \/ /\ probe = "idle" /\ state = "writing" /\ probe' = "checkPart"
+           \/ /\ probe = "checkPart"
+              /\ probe' = IF state \in {"writing", "ready", "failing"} THEN "idle" ELSE "recheckFailed"
+           \/ /\ probe = "recheckFailed"
+              /\ probe' = IF state = "failed" THEN "idle" ELSE "missing"
 
 ReadChunk == /\ state = "ready"
              /\ \E r \in Readers: /\ r = Owner /\ Len(received[r]) < 2
@@ -55,8 +65,10 @@ Expire == /\ state \in {"ready", "failed"}
           /\ file' = <<>>
           /\ UNCHANGED <<db, view, received, leased>>
 
-Next == Mutate \/ Begin \/ Write \/ Publish \/ Fail \/ Interrupt \/ Reap \/ ReadChunk \/ Expire
-Spec == Init /\ [][Next]_vars /\ WF_vars(Reap)
+Maintain == Mutate \/ Begin \/ Write \/ Publish \/ Fail \/ Interrupt \/ Reap \/ RemovePart \/ ReadChunk \/ Expire
+Next == (Maintain /\ UNCHANGED probe) \/ Poll
+Spec == Init /\ [][Next]_vars /\ WF_vars(Reap /\ UNCHANGED probe) /\ WF_vars(RemovePart /\ UNCHANGED probe)
+KnownExportVisible == probe = "missing" => state = "expired"
 CompleteOnPublish == state = "ready" => file = <<view[1], view[2]>>
 NoPartialDownload == Len(received[Owner]) > 0 => state \in {"ready", "expired"}
 ConsistentDownload == \A i \in 1..Len(received[Owner]) : received[Owner][i] = view[i]

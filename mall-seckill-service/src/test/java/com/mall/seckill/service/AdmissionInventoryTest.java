@@ -48,9 +48,10 @@ class AdmissionInventoryTest {
     private final PlatformTransactionManager manager = mock(PlatformTransactionManager.class);
     private final TransactionTemplate tx = new TransactionTemplate(manager);
     private final SkuSales skus = mock(SkuSales.class);
+    private final AdmissionBacklog backlog = mock(AdmissionBacklog.class);
     private final PrometheusMeterRegistry metrics = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final AdmissionInventory service = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
-            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics),
+            skus, backlog, new AdmissionPathMetrics(metrics),
             new ActivityAdmissionGate(2, 10, java.time.Duration.ofMillis(60), mock(AdmissionBacklog.class), metrics));
     private final SeckillActivity activity = new SeckillActivity();
     private final SeckillOrderMessage message = new SeckillOrderMessage();
@@ -80,6 +81,28 @@ class AdmissionInventoryTest {
 
     private AdmissionMapper.StagedPurchase stage(String key) {
         return rows.stage(eq(10L), eq(20L), eq(key), eq("order"), eq("sku"), anyString());
+    }
+
+    @Test
+    void closedBacklogReplaysOnlyPersistedReceiptsWithoutEnteringTheTransaction() {
+        when(backlog.closed()).thenReturn(true);
+        when(backlog.rejection()).thenReturn(new BizException(ResultCode.SECKILL_SYSTEM_BUSY));
+        when(rows.receipt(10, 20, "old")).thenReturn("first");
+        assertEquals("first", service.accept(message, "old"));
+        assertThrows(BizException.class, () -> service.accept(message, "new"));
+        assertThrows(BizException.class, () -> service.accept(message, null));
+        verify(rows, never()).stage(eq(10L), eq(20L), nullable(String.class), anyString(), anyString(), anyString());
+        verifyNoInteractions(manager, lua);
+    }
+
+    @Test
+    void closureWhileWaitingForATransactionPreventsStaging() {
+        when(backlog.closed()).thenReturn(false, true);
+        when(backlog.rejection()).thenReturn(new BizException(ResultCode.SECKILL_SYSTEM_BUSY));
+        assertThrows(BizException.class, () -> service.accept(message, "new"));
+        verify(rows).receipt(10, 20, "new");
+        verify(rows, never()).stage(eq(10L), eq(20L), anyString(), anyString(), anyString(), anyString());
+        verifyNoInteractions(lua);
     }
 
     private AdmissionMapper.StagedPurchase context(String previous, String active, boolean staged) {
