@@ -5,26 +5,30 @@ CONSTANTS TotalStock, MaxOrders
 
 VARIABLES
   stock,          \* Redis stock bucket (0..TotalStock)
-  inUsers,        \* BOOLEAN: userId in seckill:{id}:users Set
+  inUsers, buyers,
   tokens,         \* [1..MaxOrders -> "none" | "raw" | "proc" | "cons"] (per-orderId key!)
   rollbackGuard,  \* subset of 1..MaxOrders: seckill:{id}:rollback:{oid}
   orders,         \* [1..MaxOrders -> "none" | "unpaid" | "paid" | "cancelled"]
   restored,       \* [1..MaxOrders -> BOOLEAN]
-  pendingSend,    \* 0..MaxOrders (producer in-flight after Lua deduct)
+  pendingSend, brokerReceived, localSoldOut,
   mqOrder, fetched,
   redeliver,      \* subset of 1..MaxOrders: already-committed order redelivered by Kafka
   mqSold,
   mqCancel,       \* subset of 1..MaxOrders: pending in seckill-cancel-topic for SoldConsumer
   soldState,
   soldCount,      \* 0..3: DB seckill_activity.sold_count
-  createdOutbox, cancelOutbox, paidOutbox, paidDelivered, requestReceipts, lastReply,
+  createdOutbox, cancelOutbox, paidOutbox, paidDelivered, requestReceipts,
   nextId          \* 1..MaxOrders+1
 
-protocolVars == <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend,
+protocolVars == <<stock, inUsers, buyers, tokens, rollbackGuard, orders, restored, pendingSend, brokerReceived, localSoldOut,
           mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
+vars == <<protocolVars, fetched, requestReceipts>>
 
+OrderIds == 1..MaxOrders
+Users == 1..2
+RequestKeys == Users \X OrderIds
 ActiveOrders == Cardinality({o \in 1..MaxOrders : orders[o] \in {"unpaid", "paid"}})
-HasActiveOrder == \E o \in 1..MaxOrders : orders[o] \in {"unpaid", "paid"}
+ActiveUsers == {buyers[o] : o \in {i \in OrderIds : orders[i] \in {"unpaid", "paid"}}}
 HasOpenReservation == \E o \in 1..MaxOrders : tokens[o] \in {"raw", "proc"}
 ReservedStock ==
   Cardinality({o \in 1..MaxOrders :
@@ -33,12 +37,15 @@ ReservedStock ==
 
 Init ==
   /\ stock = TotalStock
-  /\ inUsers = FALSE
+  /\ inUsers = {}
+  /\ buyers = [o \in OrderIds |-> 0]
   /\ tokens = [o \in 1..MaxOrders |-> "none"]
   /\ rollbackGuard = {}
   /\ orders = [o \in 1..MaxOrders |-> "none"]
   /\ restored = [o \in 1..MaxOrders |-> FALSE]
-  /\ pendingSend = 0
+  /\ pendingSend = {}
+  /\ brokerReceived = {}
+  /\ localSoldOut = FALSE
   /\ mqOrder = {}
   /\ fetched = {}
   /\ redeliver = {}
@@ -48,56 +55,103 @@ Init ==
   /\ createdOutbox = {} /\ cancelOutbox = {} /\ paidOutbox = {} /\ paidDelivered = {}
   /\ soldCount = 0
   /\ nextId = 1
-  /\ requestReceipts = [k \in 1..MaxOrders |-> 0]
-  /\ lastReply = <<0, 0>>
+  /\ requestReceipts = [k \in RequestKeys |-> 0]
 
 \* 1. User calls seckill(): seckill.lua deducts stock + SADD users + set per-orderId token
-UserBuy ==
-  /\ pendingSend = 0
+UserBuy(user) ==
   /\ nextId <= MaxOrders
-  /\ ~inUsers
+  /\ ~localSoldOut
+  /\ user \notin inUsers
   /\ stock > 0
   /\ stock' = stock - 1
-  /\ inUsers' = TRUE
+  /\ inUsers' = inUsers \cup {user}
+  /\ buyers' = [buyers EXCEPT ![nextId] = user]
   /\ tokens' = [tokens EXCEPT ![nextId] = "raw"]
-  /\ pendingSend' = nextId
+  /\ pendingSend' = pendingSend \cup {nextId}
   /\ nextId' = nextId + 1
   /\ UNCHANGED <<rollbackGuard, orders, restored, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-KafkaSendAck ==
-  /\ pendingSend # 0
-  /\ mqOrder' = mqOrder \cup {pendingSend}
-  /\ pendingSend' = 0
-  /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
+MarkLocalSoldOut ==
+  /\ stock = 0
+  /\ ~localSoldOut
+  /\ localSoldOut' = TRUE
+  /\ UNCHANGED <<stock, inUsers, buyers, tokens, rollbackGuard, orders, restored, pendingSend, brokerReceived,
+                 mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox,
+                 cancelOutbox, paidOutbox, paidDelivered>>
 
-\* 2b. Kafka send times out AFTER broker already received message -> producer runs seckill_rollback.lua (with rollbackGuard)
-KafkaTimeoutAfterBroker ==
-  /\ pendingSend # 0
-  /\ LET oid == pendingSend IN
-     /\ mqOrder' = mqOrder \cup {oid}
-     /\ pendingSend' = 0
-     /\ IF tokens[oid] = "raw"
-        THEN /\ tokens' = [tokens EXCEPT ![oid] = "sendFailed"]
-             /\ IF oid \notin rollbackGuard
-                THEN /\ rollbackGuard' = rollbackGuard \cup {oid}
-                     /\ IF inUsers
-                        THEN /\ inUsers' = FALSE
-                             /\ stock' = stock + 1
-                        ELSE UNCHANGED <<inUsers, stock>>
-                ELSE UNCHANGED <<rollbackGuard, inUsers, stock>>
-        ELSE UNCHANGED <<stock, inUsers, tokens, rollbackGuard>>
+ReplyFor(k) ==
+  IF requestReceipts[k] # 0 THEN requestReceipts[k]
+  ELSE IF localSoldOut THEN 0 ELSE MaxOrders + 1
+
+FastFailSoldOut(k) ==
+  /\ ReplyFor(k) = 0
+  /\ UNCHANGED vars
+
+ReplayRequest(k) ==
+  /\ ReplyFor(k) \in OrderIds
+  /\ UNCHANGED vars
+
+NextRequestKey(k) ==
+  /\ requestReceipts[k] = 0
+  /\ \A prior \in 1..(k[2] - 1) : requestReceipts[<<k[1], prior>>] # 0
+  /\ nextId = 1 => k[1] = 1
+
+InvalidateLocalSoldOut ==
+  /\ localSoldOut
+  /\ localSoldOut' = FALSE
+  /\ UNCHANGED <<stock, inUsers, buyers, tokens, rollbackGuard, orders, restored, pendingSend, brokerReceived,
+                 mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox,
+                 cancelOutbox, paidOutbox, paidDelivered>>
+
+ReceiveAtBroker(oid) ==
+  mqOrder' = IF oid \in brokerReceived THEN mqOrder ELSE mqOrder \cup {oid}
+
+BrokerReceivesBeforeCallback(oid) ==
+  /\ oid \in pendingSend \ brokerReceived
+  /\ ReceiveAtBroker(oid)
+  /\ brokerReceived' = brokerReceived \cup {oid}
+  /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, redeliver, mqSold, mqCancel,
+                 soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
+
+KafkaSendAck(oid) ==
+  /\ oid \in pendingSend
+  /\ ReceiveAtBroker(oid)
+  /\ brokerReceived' = brokerReceived \ {oid}
+  /\ pendingSend' = pendingSend \ {oid}
+  /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, redeliver, mqSold, mqCancel,
+                 soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
+
+FailPendingSend(oid) ==
+  /\ oid \in pendingSend
+  /\ pendingSend' = pendingSend \ {oid}
+  /\ IF tokens[oid] = "raw"
+     THEN /\ tokens' = [tokens EXCEPT ![oid] = "sendFailed"]
+          /\ rollbackGuard' = rollbackGuard \cup {oid}
+          /\ inUsers' = inUsers \ {buyers[oid]}
+          /\ stock' = stock + 1
+     ELSE UNCHANGED <<stock, inUsers, tokens, rollbackGuard>>
   /\ UNCHANGED <<orders, restored, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-ProducerCrashBeforeSend ==
-  /\ pendingSend # 0
-  /\ pendingSend' = 0
+KafkaTimeoutAfterBroker(oid) ==
+  /\ ReceiveAtBroker(oid)
+  /\ brokerReceived' = brokerReceived \ {oid}
+  /\ FailPendingSend(oid)
+
+KafkaFailureBeforeBroker(oid) ==
+  /\ oid \notin brokerReceived
+  /\ FailPendingSend(oid)
+  /\ UNCHANGED <<mqOrder, brokerReceived>>
+
+ProducerCrashBeforeSend(oid) ==
+  /\ oid \in pendingSend \ brokerReceived
+  /\ pendingSend' = pendingSend \ {oid}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
 ReleaseDueReservation(oid) ==
   /\ tokens[oid] = "raw"
   /\ tokens' = [tokens EXCEPT ![oid] = "expired"]
   /\ stock' = stock + 1
-  /\ inUsers' = FALSE
+  /\ inUsers' = inUsers \ {buyers[oid]}
   /\ rollbackGuard' = rollbackGuard \cup {oid}
   /\ UNCHANGED <<orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
@@ -111,7 +165,7 @@ OrderConsumeCommit(oid) ==
   /\ orders[oid] = "none"
   /\ tokens[oid] # "raw"
   /\ IF tokens[oid] = "proc"
-     THEN /\ ~HasActiveOrder
+     THEN /\ buyers[oid] \notin ActiveUsers
           /\ UNCHANGED mqOrder
           /\ orders' = [orders EXCEPT ![oid] = "unpaid"]
           /\ createdOutbox' = createdOutbox \cup {oid}
@@ -154,6 +208,7 @@ CompleteReservation(oid) ==
 \* 3c. Kafka at-least-once redelivery of an already-inserted order
 KafkaRedeliver(oid) ==
   /\ orders[oid] # "none"
+  /\ tokens[oid] = "proc"
   /\ oid \notin redeliver
   /\ redeliver' = redeliver \cup {oid}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, mqOrder, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
@@ -188,8 +243,8 @@ RestoreStockSuccess(oid) ==
   /\ IF oid \notin rollbackGuard
      THEN /\ rollbackGuard' = rollbackGuard \cup {oid}
           /\ tokens' = [tokens EXCEPT ![oid] = "none"]
-          /\ IF inUsers
-             THEN /\ inUsers' = FALSE
+          /\ IF buyers[oid] \in inUsers
+             THEN /\ inUsers' = inUsers \ {buyers[oid]}
                   /\ stock' = stock + 1
              ELSE UNCHANGED <<inUsers, stock>>
      ELSE UNCHANGED <<rollbackGuard, tokens, inUsers, stock>>
@@ -204,8 +259,8 @@ RestoreStockCrashBeforeDb ==
     /\ oid \notin rollbackGuard
     /\ rollbackGuard' = rollbackGuard \cup {oid}
     /\ tokens' = [tokens EXCEPT ![oid] = "none"]
-    /\ IF inUsers
-       THEN /\ inUsers' = FALSE
+    /\ IF buyers[oid] \in inUsers
+       THEN /\ inUsers' = inUsers \ {buyers[oid]}
             /\ stock' = stock + 1
        ELSE UNCHANGED <<inUsers, stock>>
     /\ UNCHANGED <<orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
@@ -233,13 +288,13 @@ CancelSoldConsume(oid) ==
 
 RelayCreated(oid) ==
   /\ oid \in createdOutbox
-  /\ mqSold' = mqSold \cup {oid}
+  /\ mqSold' = IF soldState[oid] = "none" THEN mqSold \cup {oid} ELSE mqSold
   /\ createdOutbox' \in {createdOutbox, createdOutbox \ {oid}}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqCancel, soldState, soldCount, nextId, cancelOutbox, paidOutbox, paidDelivered>>
 
 RelayCancel(oid) ==
   /\ oid \in cancelOutbox
-  /\ mqCancel' = mqCancel \cup {oid}
+  /\ mqCancel' = IF soldState[oid] # "cancelled" THEN mqCancel \cup {oid} ELSE mqCancel
   /\ cancelOutbox' \in {cancelOutbox, cancelOutbox \ {oid}}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, soldState, soldCount, nextId, createdOutbox, paidOutbox, paidDelivered>>
 
@@ -251,19 +306,19 @@ RelayPaid(oid) ==
 
 Done ==
   /\ createdOutbox = {} /\ cancelOutbox = {} /\ paidOutbox = {}
-  /\ pendingSend = 0
+  /\ pendingSend = {}
   /\ ~HasOpenReservation
   /\ mqOrder = {}
   /\ redeliver = {}
   /\ mqSold = {}
   /\ mqCancel = {}
   /\ ~\E oid \in 1..MaxOrders : orders[oid] = "cancelled" /\ ~restored[oid]
-  /\ UNCHANGED protocolVars
+  /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold,
+                 mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-ProtocolStep ==
-  \/ KafkaSendAck
-  \/ KafkaTimeoutAfterBroker
-  \/ ProducerCrashBeforeSend
+ProtocolStepWithoutBroker ==
+  \/ \E oid \in OrderIds : KafkaFailureBeforeBroker(oid)
+  \/ \E oid \in OrderIds : ProducerCrashBeforeSend(oid)
   \/ \E oid \in 1..MaxOrders : ReleaseDueReservation(oid)
   \/ \E oid \in 1..MaxOrders : ArchiveRelease(oid)
   \/ \E oid \in 1..MaxOrders : OrderConsumeClaim(oid)
@@ -283,33 +338,64 @@ ProtocolStep ==
   \/ \E oid \in 1..MaxOrders : RelayCreated(oid) \/ RelayCancel(oid) \/ RelayPaid(oid)
   \/ Done
 
+ProtocolStep ==
+  \/ \E oid \in OrderIds : BrokerReceivesBeforeCallback(oid) \/ KafkaSendAck(oid) \/ KafkaTimeoutAfterBroker(oid)
+  \/ /\ ProtocolStepWithoutBroker
+     /\ UNCHANGED brokerReceived
+
 Next ==
-  \/ \E k \in 1..MaxOrders :
-       /\ requestReceipts[k] = 0
-       /\ UserBuy
+  \/ \E k \in RequestKeys :
+       /\ NextRequestKey(k)
+       /\ UserBuy(k[1])
        /\ requestReceipts' = [requestReceipts EXCEPT ![k] = nextId]
-       /\ UNCHANGED <<fetched, lastReply>>
-  \/ \E k \in 1..MaxOrders :
-       /\ requestReceipts[k] # 0
-       /\ lastReply' = <<k, requestReceipts[k]>>
-       /\ UNCHANGED <<protocolVars, fetched, requestReceipts>>
+       /\ UNCHANGED <<fetched, brokerReceived, localSoldOut>>
+  \/ \E k \in RequestKeys : ReplayRequest(k) \/ FastFailSoldOut(k)
+  \/ /\ MarkLocalSoldOut \/ InvalidateLocalSoldOut
+     /\ UNCHANGED <<fetched, requestReceipts>>
   \/ /\ ProtocolStep
      /\ fetched' = fetched \cap mqOrder'
-     /\ UNCHANGED <<requestReceipts, lastReply>>
+     /\ UNCHANGED <<buyers, requestReceipts>>
+     /\ IF \E oid \in OrderIds : (oid \in pendingSend \ pendingSend' /\ tokens'[oid] = "sendFailed"
+                                 /\ tokens[oid] = "raw")
+            \/ (orders[oid] = "cancelled" /\ oid \in rollbackGuard' \ rollbackGuard)
+        THEN localSoldOut' = FALSE
+        ELSE UNCHANGED localSoldOut
   \/ /\ fetched = {}
      /\ fetched' \in (SUBSET mqOrder) \ {{}}
-     /\ UNCHANGED <<protocolVars, requestReceipts, lastReply>>
+     /\ UNCHANGED <<protocolVars, requestReceipts>>
   \/ /\ fetched # {}
      /\ fetched' = {}
-     /\ UNCHANGED <<protocolVars, requestReceipts, lastReply>>
+     /\ UNCHANGED <<protocolVars, requestReceipts>>
 
 DistinctRequestReceipts ==
-  LET booked == {k \in 1..MaxOrders : requestReceipts[k] # 0}
+  LET booked == {k \in RequestKeys : requestReceipts[k] # 0}
   IN /\ Cardinality(booked) = nextId - 1
      /\ {requestReceipts[k] : k \in booked} = 1..(nextId - 1)
+     /\ \A k \in booked : buyers[requestReceipts[k]] = k[1]
 ReplayReturnsOriginalReceipt ==
-  IF lastReply[1] = 0 THEN lastReply[2] = 0
-  ELSE lastReply[2] = requestReceipts[lastReply[1]]
+  \A k \in RequestKeys :
+    /\ requestReceipts[k] # 0 => ReplyFor(k) = requestReceipts[k]
+    /\ ReplyFor(k) = 0 => localSoldOut /\ requestReceipts[k] = 0
+
+TypeOK ==
+  /\ stock \in 0..TotalStock
+  /\ inUsers \subseteq Users
+  /\ buyers \in [OrderIds -> Users \cup {0}]
+  /\ tokens \in [OrderIds -> {"none", "raw", "proc", "cons", "sendFailed", "expired", "archivedExpired", "archivedSendFailed"}]
+  /\ orders \in [OrderIds -> {"none", "unpaid", "paid", "cancelled"}]
+  /\ restored \in [OrderIds -> BOOLEAN]
+  /\ soldState \in [OrderIds -> {"none", "sold", "cancelled"}]
+  /\ soldCount \in 0..MaxOrders
+  /\ nextId \in 1..(MaxOrders + 1)
+  /\ pendingSend \subseteq 1..(nextId - 1)
+  /\ brokerReceived \subseteq pendingSend
+  /\ localSoldOut \in BOOLEAN
+  /\ requestReceipts \in [RequestKeys -> 0..MaxOrders]
+  /\ \A s \in {rollbackGuard, mqOrder, fetched, redeliver, mqSold, mqCancel, createdOutbox,
+                cancelOutbox, paidOutbox, paidDelivered} : s \subseteq OrderIds
+
+SoldOutCacheConsistent ==
+  localSoldOut /\ stock > 0 => \E oid \in OrderIds : tokens[oid] \in {"expired", "archivedExpired"}
 
 FetchedOffsetsRetained == fetched \subseteq mqOrder
 PendingReservationHasNoOrder == \A o \in 1..MaxOrders : tokens[o] = "raw" => orders[o] = "none"
@@ -324,18 +410,18 @@ StockConservedWithReservations == stock + ActiveOrders + ReservedStock = TotalSt
 
 \* 2. When system reaches quiescent state, Redis stock + active orders == TotalStock (no phantom stock leak!)
 StockConservedAtRest ==
-  (pendingSend = 0 /\ mqOrder = {} /\ ~HasOpenReservation /\ ~\E o \in 1..MaxOrders : orders[o] = "cancelled" /\ ~restored[o])
-    => (stock + ActiveOrders = TotalStock /\ (inUsers <=> ActiveOrders > 0))
+  (pendingSend = {} /\ mqOrder = {} /\ ~HasOpenReservation /\ ~\E o \in 1..MaxOrders : orders[o] = "cancelled" /\ ~restored[o])
+    => (stock + ActiveOrders = TotalStock /\ inUsers = ActiveUsers)
 
 \* 3. At rest, DB sold_count equals actual active (unpaid + paid) orders
 SoldCountAccurateAtRest ==
-  (createdOutbox = {} /\ cancelOutbox = {} /\ pendingSend = 0 /\ mqOrder = {} /\ mqSold = {} /\ mqCancel = {} /\ ~\E o \in 1..MaxOrders : orders[o] = "cancelled" /\ ~restored[o])
+  (createdOutbox = {} /\ cancelOutbox = {} /\ pendingSend = {} /\ mqOrder = {} /\ mqSold = {} /\ mqCancel = {} /\ ~\E o \in 1..MaxOrders : orders[o] = "cancelled" /\ ~restored[o])
     => (soldCount = ActiveOrders)
 
 SoldProjectionAtomic == soldCount = Cardinality({o \in 1..MaxOrders : soldState[o] = "sold"})
 ReservationCommittedAfterInsert == \A o \in 1..MaxOrders : tokens[o] = "cons" => orders[o] # "none"
 ConflictingReceiptRemainsUnconsumed == \A o \in 1..MaxOrders :
-  orders[o] = "none" /\ ActiveOrders > 0 => tokens[o] # "cons"
+  orders[o] = "none" /\ buyers[o] \in ActiveUsers => tokens[o] # "cons"
 CreatedEventDurable == \A o \in 1..MaxOrders : orders[o] # "none" =>
   o \in createdOutbox \cup mqSold \/ soldState[o] # "none"
 PaidEventDurable == \A o \in 1..MaxOrders : orders[o] = "paid" => o \in paidOutbox \cup paidDelivered

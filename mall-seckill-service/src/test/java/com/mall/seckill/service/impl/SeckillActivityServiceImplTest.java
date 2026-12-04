@@ -1,5 +1,8 @@
 package com.mall.seckill.service.impl;
 
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
+
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
@@ -36,6 +39,8 @@ import static org.mockito.Mockito.when;
 
 class SeckillActivityServiceImplTest {
 
+    private static final SeckillAdmissionProperties DURABLE = new SeckillAdmissionProperties(Mode.SQL_DURABLE);
+
     private final AdmissionMapper admissions = mock(AdmissionMapper.class);
     private final SkuSales skus = mock(SkuSales.class);
     private final AdmissionInventory inventory = mock(AdmissionInventory.class);
@@ -51,7 +56,8 @@ class SeckillActivityServiceImplTest {
         when(mapper.findPage(true, null, 51)).thenReturn(rows);
         when(mapper.findPage(true, 51L, 51)).thenReturn(List.of(rows.get(50)));
         var service = new SeckillActivityServiceImpl(mapper, mock(LuaScriptExecutor.class), mock(RedissonClient.class),
-                mock(IdGenerator.class), mock(MultiLevelCache.class), mock(TransactionTemplate.class), admissions, inventory, skus);
+                mock(IdGenerator.class), mock(MultiLevelCache.class), mock(TransactionTemplate.class),
+                admissions, inventory, skus, DURABLE, mock());
         var first = service.page(true, null);
         org.junit.jupiter.api.Assertions.assertEquals(50, first.records().size());
         org.junit.jupiter.api.Assertions.assertEquals(51L, first.nextCursor());
@@ -89,7 +95,8 @@ class SeckillActivityServiceImplTest {
             return null;
         }).when(tx).executeWithoutResult(any());
         SeckillActivityServiceImpl service = new SeckillActivityServiceImpl(
-                mapper, lua, redisson, mock(IdGenerator.class), mock(MultiLevelCache.class), tx, admissions, inventory, skus);
+                mapper, lua, redisson, mock(IdGenerator.class), mock(MultiLevelCache.class), tx, admissions, inventory, skus,
+                DURABLE, mock());
         if (changedRows == 0) {
             assertThrows(BizException.class, () -> service.publish(7L));
             verify(inventory, never()).open(any(), any());
@@ -130,9 +137,10 @@ class SeckillActivityServiceImplTest {
         act.setEndTime(LocalDateTime.now().plusHours(2));
         when(mapper.findForPublish(2001L)).thenReturn(act);
         var current = new AdmissionMapper.Inventory(2001L, 80, 20, false);
-        when(admissions.lock(2001L)).thenReturn(current, null);
+        when(admissions.lock(2001L)).thenReturn(current).thenReturn(null);
         SeckillActivityServiceImpl service = new SeckillActivityServiceImpl(
-                mapper, lua, redisson, mock(IdGenerator.class), cache, txTemplate, admissions, inventory, skus);
+                mapper, lua, redisson, mock(IdGenerator.class), cache, txTemplate, admissions, inventory, skus,
+                DURABLE, mock());
         service.publish(2001L);
         verify(inventory).open(act, current);
         verify(mapper, never()).updateById(act);

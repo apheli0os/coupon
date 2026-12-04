@@ -1,5 +1,8 @@
 package com.mall.seckill.job;
 
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
+
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -37,7 +40,8 @@ class SeckillActivityActivationJobTest {
     private final RedissonClient redisson = mock(RedissonClient.class);
     private final RLock lock = mock(RLock.class);
     private final SeckillActivityService service = mock(SeckillActivityService.class);
-    private final SeckillActivityActivationJob job = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service);
+    private final SeckillActivityActivationJob job = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service,
+            new SeckillAdmissionProperties(Mode.SQL_DURABLE));
     private final LocalDateTime ended = LocalDateTime.now().minusHours(1);
 
     @BeforeEach
@@ -46,6 +50,21 @@ class SeckillActivityActivationJobTest {
         when(lock.tryLock(0, TimeUnit.SECONDS)).thenReturn(true);
         when(lock.isHeldByCurrentThread()).thenReturn(true);
         when(redis.opsForValue()).thenReturn(values);
+    }
+
+    @Test
+    void shardedSchedulerInspectsNativeDraftsForRedisPreheat() {
+        var sharded = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service,
+                new SeckillAdmissionProperties(Mode.REDIS_SHARDED));
+        when(mapper.dueShardedPreheats(any())).thenReturn(List.of(250L));
+        when(mapper.highestActivityId()).thenReturn(250L);
+        when(mapper.dueExpiries(any(), eq(0L), eq(250L), eq(PAGE_SIZE)))
+                .thenReturn(List.of(new ExpiryCandidate(200, ended, false)));
+        when(values.get(RedisKey.seckillStatus(200L))).thenReturn(RedisKey.STATUS_ACTIVE);
+        sharded.syncActivityStatus();
+        verify(service).activatePreheated(250L);
+        verify(service).end(200L);
+        verify(mapper, never()).duePreheats(any());
     }
 
     @Test

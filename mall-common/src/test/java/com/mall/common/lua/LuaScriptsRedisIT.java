@@ -488,6 +488,10 @@ class LuaScriptsRedisIT {
     }
 
     private long[] cancelReservation(long activityId, long userId, String orderId, int bucket) {
+        return cancelReservation(activityId, userId, orderId, bucket, "open");
+    }
+
+    private long[] cancelReservation(long activityId, long userId, String orderId, int bucket, String activityState) {
         return luaExecutor.parse(luaExecutor.execute(
                 LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK,
                 List.of(RedisKey.seckillStockBucket(activityId, bucket),
@@ -498,7 +502,40 @@ class LuaScriptsRedisIT {
                         RedisKey.seckillReservationsDue(activityId),
                         RedisKey.seckillReservation(activityId, orderId),
                         RedisKey.seckillStatus(activityId)),
-                userId, orderId, 3600));
+                userId, orderId, 3600, activityState));
+    }
+
+    @Test
+    void shardedExpiryClosesAdmissionBeforeTakingAStableQuotaSnapshot() {
+        long id = 2282L;
+        long user = 6102L;
+        List<String> keys = new ArrayList<>();
+        for (int bucket = 0; bucket < RedisKey.SECKILL_STOCK_BUCKETS; bucket++) {
+            keys.add(RedisKey.seckillStockBucket(id, bucket));
+        }
+        keys.addAll(List.of(RedisKey.seckillStatus(id), RedisKey.seckillStock(id), RedisKey.seckillUsers(id),
+                RedisKey.seckillReservationOwners(id), RedisKey.seckillReservationsDue(id)));
+        String publish = LuaScriptExecutor.SCRIPT_SECKILL_PUBLISH;
+        assertEquals(1L, luaExecutor.execute(publish, keys, "prepare", 1, 3, 3600).get(0));
+        assertEquals(1L, luaExecutor.execute(publish, keys, "preheated", 0, 3, 3600).get(0));
+        assertEquals(1L, luaExecutor.execute(publish, keys, "activate", 0, 3, 3600).get(0));
+        var store = reservations();
+        var order = reservation("ORD-BEFORE-CLOSE", id, user);
+        long[] reserved = store.reserve(order);
+        assertEquals(0L, reserved[0]);
+        order.setStockBucket((int) reserved[1]);
+
+        assertEquals(List.of(0L, 0L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
+        assertEquals(-1L, store.reserve(reservation("ORD-AFTER-CLOSE", id, user + 1))[0]);
+        assertTrue(store.claim(order));
+        store.complete(id, order.getOrderId());
+        assertEquals(List.of(1L, 2L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
+
+        long[] restored = cancelReservation(id, user, order.getOrderId(), order.getStockBucket(), "closed");
+        assertEquals(2L, restored[0]);
+        long[] replayed = cancelReservation(id, user, order.getOrderId(), order.getStockBucket(), "closed");
+        assertEquals(2L, replayed[0]);
+        assertEquals(restored[1], replayed[1]);
     }
 
     @Test

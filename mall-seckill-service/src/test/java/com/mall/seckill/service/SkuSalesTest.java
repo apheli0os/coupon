@@ -13,6 +13,7 @@ import java.math.BigDecimal;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.contains;
@@ -28,6 +29,19 @@ class SkuSalesTest {
     private final IdGenerator ids = mock(IdGenerator.class);
     private final SkuSales shop = new SkuSales(rows, admissions, ids, new ObjectMapper().findAndRegisterModules(), mock(AdmissionBacklog.class));
     private final CatalogSku sku = new CatalogSku("S","Product",7L,BigDecimal.TEN,10,10,true);
+
+    @Test
+    void merchantLookupsCacheBothRegisteredAndMerchantlessSkus() {
+        when(rows.find("S")).thenReturn(sku);
+        when(rows.find("U")).thenReturn(new CatalogSku("U", "Merchantless", null, BigDecimal.ONE, 1, 1, true));
+
+        assertEquals(7L, shop.merchantId("S"));
+        assertEquals(7L, shop.merchantId("S"));
+        assertNull(shop.merchantId("U"));
+        assertNull(shop.merchantId("U"));
+        verify(rows).find("S");
+        verify(rows).find("U");
+    }
 
     @Test
     void ordinaryPurchaseChecksPayloadAndReturnsSameReceiptAfterRelease() {

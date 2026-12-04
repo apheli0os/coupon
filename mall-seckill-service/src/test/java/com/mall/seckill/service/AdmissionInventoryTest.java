@@ -1,5 +1,8 @@
 package com.mall.seckill.service;
 
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
@@ -37,6 +40,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -50,10 +54,32 @@ class AdmissionInventoryTest {
     private final SkuSales skus = mock(SkuSales.class);
     private final PrometheusMeterRegistry metrics = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final AdmissionInventory service = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
-            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics));
+            skus, mock(AdmissionBacklog.class), new AdmissionPathMetrics(metrics),
+            new SeckillAdmissionProperties(Mode.SQL_DURABLE), mock());
     private final SeckillActivity activity = new SeckillActivity();
     private final SeckillOrderMessage message = new SeckillOrderMessage();
     private final AdmissionMapper.Inventory open = new AdmissionMapper.Inventory(10, 1, 3, false);
+
+    @Test
+    void shardedRestorationClearsTheGateAndLateCreditsAreTransactionalAndIdempotent() {
+        SeckillSoldOutGate gate = mock();
+        var sharded = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx, skus,
+                mock(), new AdmissionPathMetrics(metrics), new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate);
+        when(rows.lock(10)).thenReturn((AdmissionMapper.Inventory) null);
+        when(lua.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(Object[].class)))
+                .thenReturn(List.of(0L, 1L), List.of(2L, 2L), List.of(2L, 2L));
+        when(rows.owns(10, 20, "late")).thenReturn(null, false);
+        when(skus.returnAfterClose(10)).thenReturn(true);
+
+        assertTrue(sharded.releaseLegacy(10, 20, "early", 3));
+        verify(skus, never()).returnAfterClose(10);
+        activity.setStatus(2);
+        assertTrue(sharded.releaseLegacy(10, 20, "late", 3));
+        assertTrue(sharded.releaseLegacy(10, 20, "late", 3));
+        verify(skus).returnAfterClose(10);
+        verify(rows).recordClosedStockReturn(10, 20, "late");
+        verify(gate, times(3)).clear(10);
+    }
 
     @BeforeEach
     void setup() {

@@ -8,6 +8,7 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
+import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.vo.SeckillActivityPage;
@@ -17,6 +18,7 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.SkuSales;
 import com.mall.seckill.service.SeckillActivityService;
+import com.mall.seckill.service.SeckillSoldOutGate;
 import lombok.RequiredArgsConstructor;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -49,6 +51,8 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     private final AdmissionMapper admissions;
     private final AdmissionInventory inventory;
     private final SkuSales skus;
+    private final SeckillAdmissionProperties admissionMode;
+    private final SeckillSoldOutGate soldOutGate;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -95,6 +99,10 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                     throw new BizException(ResultCode.PARAM_ERROR, "活动已结束，无法发布");
                 }
                 AdmissionMapper.Inventory current = admissions.lock(activityId);
+                if (admissionMode.redisSharded()) {
+                    publishSharded(activity, now, current);
+                    return;
+                }
                 if (current == null) {
                     if (previous != 0 || !Integer.valueOf(0).equals(activity.getSoldCount())) {
                         throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "旧活动须先排空在途订单并迁移库存");
@@ -112,8 +120,7 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                     inventory.open(activity, current);
                 }
             });
-            activeFirstPage.invalidate(true);
-            multiLevelCache.invalidate(RedisKey.seckillActivityCache(activityId));
+            invalidateActivity(activityId);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
@@ -122,6 +129,27 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                 lock.unlock();
             }
         }
+    }
+
+    private void publishSharded(SeckillActivity activity, LocalDateTime now, AdmissionMapper.Inventory current) {
+        long id = activity.getId();
+        int previous = activity.getStatus();
+        if (current != null) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        }
+        if (previous == 0) {
+            skus.requireNativeAllocation(activity);
+        }
+        List<String> keys = publishKeys(id);
+        long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
+        publishInventory(keys, "prepare", previous == 0, activity.getTotalStock(), ttl);
+        if (now.isBefore(activity.getStartTime())) {
+            return;
+        }
+        if (previous == 0 && activityMapper.changeStatus(id, 0, 1) != 1) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        }
+        publishInventory(keys, "activate", false, activity.getTotalStock(), ttl);
     }
 
     @Override
@@ -142,14 +170,17 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     }
 
     private boolean finishExpired(long id, boolean preserveDraft) {
-        return Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
+        boolean ended = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
             var activity = activityMapper.findForPublish(id);
-            if (activity == null || activity.getStatus() == 2 || LocalDateTime.now().isBefore(activity.getEndTime())) {
+            LocalDateTime now = LocalDateTime.now();
+            if (activity == null || activity.getStatus() == 2 || now.isBefore(activity.getEndTime())) {
                 return false;
             }
             var current = admissions.lock(id);
             if (current != null) {
                 skus.close(id, current.remaining());
+            } else if (admissionMode.redisSharded() && (!preserveDraft || activity.getStatus() == 1)) {
+                return closeSharded(activity, now, preserveDraft);
             } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
                 skus.closeUnpublished(id);
             }
@@ -158,6 +189,29 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             }
             return activityMapper.changeStatus(id, activity.getStatus(), 2) == 1;
         }));
+        if (ended && admissionMode.redisSharded()) {
+            invalidateActivity(id);
+        }
+        return ended;
+    }
+
+    private boolean closeSharded(SeckillActivity activity, LocalDateTime now, boolean preserveDraft) {
+        long id = activity.getId();
+        long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
+        long[] result = executePublish(publishKeys(id), "close", false, activity.getTotalStock(), ttl);
+        if (result[0] == 0) {
+            soldOutGate.clear(id);
+            return false;
+        }
+        requirePublishSuccess(result);
+        if (activityMapper.changeStatus(id, activity.getStatus(), 2) != 1) {
+            return false;
+        }
+        if (!preserveDraft) {
+            int remaining = (int) Math.max(0, Math.min(activity.getTotalStock(), result[1]));
+            skus.close(id, remaining);
+        }
+        return true;
     }
 
     @Override
@@ -169,6 +223,9 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                 return false;
             }
             var current = admissions.lock(id);
+            if (admissionMode.redisSharded()) {
+                return current == null && activateSharded(activity, now);
+            }
             if (current == null || current.frozen() || current.revision() != 0 || current.remaining() != activity.getTotalStock()
                     || activity.getSoldCount() != 0 || admissions.activeCount(id) != 0) {
                 return false;
@@ -180,9 +237,29 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             return true;
         }));
         if (activated) {
-            activeFirstPage.invalidate(true);
-            multiLevelCache.invalidate(RedisKey.seckillActivityCache(id));
+            invalidateActivity(id);
         }
+    }
+
+    private boolean activateSharded(SeckillActivity activity, LocalDateTime now) {
+        long id = activity.getId();
+        if (activity.getSoldCount() != 0) {
+            return false;
+        }
+        List<String> keys = publishKeys(id);
+        long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
+        if (executePublish(keys, "preheated", false, activity.getTotalStock(), ttl)[0] != 1
+                || activityMapper.changeStatus(id, 0, 1) != 1) {
+            return false;
+        }
+        publishInventory(keys, "activate", false, activity.getTotalStock(), ttl);
+        return true;
+    }
+
+    private void invalidateActivity(long id) {
+        soldOutGate.clear(id);
+        activeFirstPage.invalidate(true);
+        multiLevelCache.invalidate(RedisKey.seckillActivityCache(id));
     }
 
     @Override
@@ -223,8 +300,15 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     }
 
     private void publishInventory(List<String> keys, String phase, boolean fresh, int stock, long ttl) {
-        long[] result = lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_PUBLISH,
+        requirePublishSuccess(executePublish(keys, phase, fresh, stock, ttl));
+    }
+
+    private long[] executePublish(List<String> keys, String phase, boolean fresh, int stock, long ttl) {
+        return lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_PUBLISH,
                 keys, phase, fresh ? 1 : 0, stock, ttl));
+    }
+
+    private void requirePublishSuccess(long[] result) {
         if (result[0] != 1) {
             throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动库存状态异常，需核对库存和在途订单后恢复");
         }

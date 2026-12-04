@@ -1,5 +1,7 @@
 package com.mall.seckill.service;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
@@ -15,13 +17,17 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.Optional;
 import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 public class SkuSales {
     private static final Pattern REQUEST_KEY = Pattern.compile("[a-zA-Z0-9._-]{1,64}");
+    private final Cache<String, Optional<Long>> merchants = Caffeine.newBuilder()
+            .maximumSize(10000).expireAfterWrite(Duration.ofMinutes(30)).build();
     private final SkuInventoryMapper skus;
     private final AdmissionMapper receipts;
     private final IdGenerator ids;
@@ -34,6 +40,10 @@ public class SkuSales {
             throw new BizException(ResultCode.NOT_FOUND);
         }
         return sku;
+    }
+
+    public Long merchantId(String code) {
+        return merchants.get(code, key -> Optional.ofNullable(get(key).merchantId())).orElse(null);
     }
 
     @Transactional
@@ -108,11 +118,13 @@ public class SkuSales {
         }
     }
 
-    public void returnAfterClose(long id) {
+    public boolean returnAfterClose(long id) {
         var allocation = skus.allocation(id);
-        if (allocation != null && allocation.closed()) {
-            skus.giveBack(allocation.productCode(), 1);
+        if (allocation == null || !allocation.closed()) {
+            return false;
         }
+        skus.giveBack(allocation.productCode(), 1);
+        return true;
     }
 
     public void importLegacyAllocation(SeckillActivity activity) {

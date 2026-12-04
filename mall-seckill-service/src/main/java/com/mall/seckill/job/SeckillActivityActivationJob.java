@@ -2,6 +2,7 @@ package com.mall.seckill.job;
 
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
+import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper.ExpiryCandidate;
 import com.mall.seckill.service.SeckillActivityService;
@@ -29,6 +30,7 @@ public class SeckillActivityActivationJob {
     private final MultiLevelCache multiLevelCache;
     private final RedissonClient redissonClient;
     private final SeckillActivityService activityService;
+    private final SeckillAdmissionProperties admissionMode;
     private final ScanWindow due = new ScanWindow();
     private final ScanWindow legacy = new ScanWindow();
 
@@ -68,7 +70,9 @@ public class SeckillActivityActivationJob {
     }
 
     private void activatePreheated(LocalDateTime now) {
-        for (long id : activityMapper.duePreheats(now)) {
+        List<Long> candidates = admissionMode.redisSharded()
+                ? activityMapper.dueShardedPreheats(now) : activityMapper.duePreheats(now);
+        for (long id : candidates) {
             try {
                 activityService.activatePreheated(id);
             } catch (RuntimeException e) {
@@ -106,7 +110,8 @@ public class SeckillActivityActivationJob {
     private void endCandidate(LocalDateTime now, ExpiryCandidate row, boolean probeOnly) {
         String statusKey = RedisKey.seckillStatus(row.id());
         String state = row.published() ? null : stringRedisTemplate.opsForValue().get(statusKey);
-        boolean published = row.published() || RedisKey.STATUS_PREHEATED.equals(state) || RedisKey.STATUS_RECONCILE.equals(state);
+        boolean published = row.published() || RedisKey.STATUS_PREHEATED.equals(state) || RedisKey.STATUS_RECONCILE.equals(state)
+                || admissionMode.redisSharded() && RedisKey.STATUS_ACTIVE.equals(state);
         boolean ended = published ? activityService.end(row.id()) : !probeOnly && activityService.reclaimExpiredDraft(row.id());
         if (!ended) {
             return;

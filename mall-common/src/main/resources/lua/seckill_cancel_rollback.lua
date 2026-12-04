@@ -6,16 +6,17 @@ if owner and owner ~= ARGV[2] then
   return {1, tonumber(redis.call('GET', KEYS[1]) or '0')}
 end
 
-if redis.call('EXISTS', KEYS[3]) == 1 then
-  return {1, tonumber(redis.call('GET', KEYS[1]) or '0')}
+local guard = redis.call('GET', KEYS[3])
+if guard then
+  return {tonumber(guard) == 2 and 2 or 1, tonumber(redis.call('GET', KEYS[1]) or '0')}
 end
 local stock = tonumber(redis.call('GET', KEYS[1]))
 if not stock or (not owner and redis.call('SISMEMBER', KEYS[2], ARGV[1]) == 0) then
   return {-1, 0}
 end
 
-if redis.call('SET', KEYS[3], '1', 'EX', tonumber(ARGV[3]), 'NX') == false then
-  local stock = tonumber(redis.call('GET', KEYS[1]) or '0')
+local restoreCode = ARGV[4] == 'closed' and 2 or 0
+if redis.call('SET', KEYS[3], restoreCode == 2 and '2' or '1', 'EX', tonumber(ARGV[3]), 'NX') == false then
   return {1, stock}
 end
 
@@ -30,7 +31,7 @@ redis.call('DEL', KEYS[7])
 local removed = redis.call('SREM', KEYS[2], ARGV[1])
 if (owner or removed == 1) and redis.call('EXISTS', KEYS[1]) == 1 then
   local stock = redis.call('INCR', KEYS[1])
-  return {0, stock}
+  return {restoreCode, stock}
 end
 local stock = tonumber(redis.call('GET', KEYS[1]) or '0')
 return {1, stock}

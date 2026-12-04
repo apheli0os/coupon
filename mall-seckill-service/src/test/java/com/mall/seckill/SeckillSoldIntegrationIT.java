@@ -93,6 +93,7 @@ class SeckillSoldIntegrationIT {
         String internalKey = java.util.UUID.randomUUID().toString();
         registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("mall.seckill.admission.mode", () -> "sql-durable");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");

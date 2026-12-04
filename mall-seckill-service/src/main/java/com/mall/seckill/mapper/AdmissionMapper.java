@@ -90,6 +90,12 @@ public interface AdmissionMapper {
     @Update("UPDATE seckill_admission_receipt SET active=FALSE,retry_at=NULL WHERE order_id=#{order}")
     void release(String order);
 
+    @Insert("""
+            INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,payload,active,retry_at)
+            VALUES(#{order},#{id},#{user},JSON_OBJECT(),FALSE,NULL)
+            """)
+    void recordClosedStockReturn(@Param("id") long id, @Param("user") long user, @Param("order") String order);
+
     @Select("""
             SELECT order_id,payload FROM seckill_admission_receipt WHERE retry_at <= CURRENT_TIMESTAMP(3)
             ORDER BY retry_at,order_id LIMIT 128 FOR UPDATE SKIP LOCKED

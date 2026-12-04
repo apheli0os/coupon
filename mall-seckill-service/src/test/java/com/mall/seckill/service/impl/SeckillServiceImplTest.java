@@ -10,6 +10,8 @@ import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.util.IdGenerator;
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.feign.fallback.OrderFeignClientFallbackFactory;
@@ -55,7 +57,8 @@ class SeckillServiceImplTest {
         metrics = mock(BusinessMetrics.class);
         seckillService = new SeckillServiceImpl(
                 activityService, reservations, admissions,
-                idGenerator, orderFeignClient, metrics);
+                idGenerator, orderFeignClient, metrics, new SeckillAdmissionProperties(Mode.SQL_DURABLE),
+                mock(), mock(), mock());
         UserContext.set(1001L);
     }
 

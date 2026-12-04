@@ -52,8 +52,11 @@ spring:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
       properties:
-        linger.ms: 8
-        batch.size: 32768
+        linger.ms: 5
+        batch.size: 65536
+        buffer.memory: 67108864
+        compression.type: lz4
+        max.in.flight.requests.per.connection: 1
         request.timeout.ms: 5000
         delivery.timeout.ms: 15000
         interceptor.classes: com.mall.common.trace.TraceKafkaProducerInterceptor
@@ -83,6 +86,9 @@ mybatis-plus:
 
 mall:
   seckill:
+    admission:
+      mode: ${SECKILL_ADMISSION_MODE:redis-sharded}
+    sold-out-cache-ttl: ${SECKILL_SOLD_OUT_CACHE_TTL:1s}
     legacy-list:
       directory: ${MALL_SECKILL_LEGACY_LIST_DIRECTORY:}
       max-size: ${MALL_SECKILL_LEGACY_LIST_MAX_SIZE:1GB}
