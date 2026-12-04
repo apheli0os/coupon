@@ -2,12 +2,16 @@ package com.mall.gateway.filter;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
 import org.springframework.mock.web.server.MockServerWebExchange;
 import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
+import reactor.core.publisher.SignalType;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -63,6 +67,38 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         } finally {
             registry.close();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "ON_COMPLETE, 200, , SUCCESS",
+        "ON_COMPLETE, 201, 0, SUCCESS",
+        "ON_COMPLETE, , , SUCCESS",
+        "ON_COMPLETE, 200, 500, FAILURE",
+        "ON_COMPLETE, 200, 9002, FAILURE",
+        "ON_COMPLETE, 200, 2004, NEUTRAL",
+        "ON_COMPLETE, 200, 2005, NEUTRAL",
+        "ON_COMPLETE, 200, 2006, NEUTRAL",
+        "ON_COMPLETE, 200, 9001, NEUTRAL",
+        "ON_COMPLETE, 200, 9003, NEUTRAL",
+        "ON_COMPLETE, 302, , NEUTRAL",
+        "ON_COMPLETE, 400, 500, NEUTRAL",
+        "ON_COMPLETE, 429, , NEUTRAL",
+        "ON_COMPLETE, 503, 2004, FAILURE",
+        "ON_ERROR, 200, 0, FAILURE",
+        "CANCEL, , , NEUTRAL",
+        "CANCEL, 503, 9002, NEUTRAL"
+    })
+    void classifiesTerminalOutcomes(SignalType signal, Integer status, String businessCode,
+                                   AdaptiveConcurrencyLimiter.Outcome expected) {
+        var exchange = get("/api/orders/admin");
+        if (status != null) {
+            exchange.getResponse().setStatusCode(HttpStatusCode.valueOf(status));
+        }
+        if (businessCode != null) {
+            exchange.getResponse().getHeaders().set("X-Mall-Business-Code", businessCode);
+        }
+        assertEquals(expected, LatencyAdmissionGatewayFilterFactory.outcome(exchange, signal));
     }
 
     private static MockServerWebExchange get(String path) {

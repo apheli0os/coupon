@@ -92,23 +92,27 @@ public class LatencyAdmissionGatewayFilterFactory
                 .tag("route", config.metricTag).tag("reason", reason).register(metrics);
     }
 
-    private static AdaptiveConcurrencyLimiter.Outcome outcome(ServerWebExchange exchange, SignalType signal) {
+    static AdaptiveConcurrencyLimiter.Outcome outcome(ServerWebExchange exchange, SignalType signal) {
+        if (signal == SignalType.CANCEL) {
+            return AdaptiveConcurrencyLimiter.Outcome.NEUTRAL;
+        }
         HttpStatusCode status = exchange.getResponse().getStatusCode();
-        String businessCode = exchange.getResponse().getHeaders().getFirst(BUSINESS_CODE_HEADER);
         boolean httpFailure = status != null && status.is5xxServerError();
-        if (signal != SignalType.ON_COMPLETE || httpFailure) {
+        if (signal == SignalType.ON_ERROR || httpFailure) {
             return AdaptiveConcurrencyLimiter.Outcome.FAILURE;
         }
-        if (businessCode != null) {
-            return switch (businessCode) {
-                case "500", "2006", "9002" -> AdaptiveConcurrencyLimiter.Outcome.FAILURE;
-                default -> AdaptiveConcurrencyLimiter.Outcome.NEUTRAL;
-            };
+        if (status != null && status.is4xxClientError()) {
+            return AdaptiveConcurrencyLimiter.Outcome.NEUTRAL;
+        }
+        String businessCode = exchange.getResponse().getHeaders().getFirst(BUSINESS_CODE_HEADER);
+        if ("500".equals(businessCode) || "9002".equals(businessCode)) {
+            return AdaptiveConcurrencyLimiter.Outcome.FAILURE;
         }
         if (status != null && !status.is2xxSuccessful()) {
             return AdaptiveConcurrencyLimiter.Outcome.NEUTRAL;
         }
-        return AdaptiveConcurrencyLimiter.Outcome.SUCCESS;
+        return businessCode == null || "0".equals(businessCode)
+                ? AdaptiveConcurrencyLimiter.Outcome.SUCCESS : AdaptiveConcurrencyLimiter.Outcome.NEUTRAL;
     }
 
     private static Mono<Void> reject(ServerWebExchange exchange, HttpStatus status, String message) {
