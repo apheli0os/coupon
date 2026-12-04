@@ -103,28 +103,29 @@ public class OrderServiceImpl implements OrderService {
         }
         long startedNanos = System.nanoTime();
         long receivedMillis = System.currentTimeMillis();
-        Map<Long, List<SeckillOrderMessage>> byActivity = new LinkedHashMap<>();
-        Set<String> trackedOrderIds = new HashSet<>();
+        Map<Long, List<IndexedMessage>> byActivity = new LinkedHashMap<>();
+        Set<ReservationIdentity> trackedOrders = new HashSet<>();
         List<IndexedMessage> pending = new ArrayList<>(messages.size());
         int index = 0;
         for (SeckillOrderMessage message : messages) {
+            IndexedMessage item = new IndexedMessage(index, message);
             if (!isBatchReservation(message)) {
-                pending.add(new IndexedMessage(index, message));
-            } else if (trackedOrderIds.add(message.getOrderId())) {
-                pending.add(new IndexedMessage(index, message));
-                byActivity.computeIfAbsent(message.getActivityId(), activity -> new ArrayList<>()).add(message);
+                pending.add(item);
+            } else if (trackedOrders.add(ReservationIdentity.of(message))) {
+                pending.add(item);
+                byActivity.computeIfAbsent(message.getActivityId(), activity -> new ArrayList<>()).add(item);
             }
             index++;
         }
 
-        Map<String, Claim> claims = claimReservations(byActivity);
+        Map<Integer, Claim> claims = claimReservations(byActivity);
         List<BatchOrder> orders = new ArrayList<>();
         SeckillOrderBatchFailure failure = null;
         for (IndexedMessage item : pending) {
-            Claim claim = isBatchReservation(item.message()) ? claims.get(item.message().getOrderId()) : null;
-            if (claim != null) {
-                orders.add(new BatchOrder(item, newOrder(item.message()), claim != Claim.REJECTED));
-            } else if (failure == null) {
+            Claim claim = claims.get(item.index());
+            if (claim == Claim.FIRST || claim == Claim.RESUMED) {
+                orders.add(new BatchOrder(item, newOrder(item.message())));
+            } else if (claim == null && failure == null) {
                 try {
                     createSeckillOrder(item.message());
                 } catch (RuntimeException e) {
@@ -145,11 +146,15 @@ public class OrderServiceImpl implements OrderService {
         return !Boolean.TRUE.equals(message.getDurableAdmission()) && Boolean.TRUE.equals(message.getReservationTracked());
     }
 
-    private Map<String, Claim> claimReservations(Map<Long, List<SeckillOrderMessage>> byActivity) {
-        Map<String, Claim> claims = new HashMap<>();
-        byActivity.forEach((activityId, messages) -> {
+    private Map<Integer, Claim> claimReservations(Map<Long, List<IndexedMessage>> byActivity) {
+        Map<Integer, Claim> claims = new HashMap<>();
+        byActivity.forEach((activityId, items) -> {
             try {
-                claims.putAll(reservations.claimBatchForCreation(activityId, messages));
+                List<Claim> activityClaims = reservations.claimBatchForCreation(
+                        activityId, items.stream().map(IndexedMessage::message).toList());
+                for (int index = 0; index < items.size(); index++) {
+                    claims.put(items.get(index).index(), activityClaims.get(index));
+                }
             } catch (RuntimeException e) {
                 log.warn("批量认领预占失败，逐单重试 activityId={}", activityId, e);
             }
@@ -161,13 +166,10 @@ public class OrderServiceImpl implements OrderService {
         if (orders.isEmpty()) {
             return null;
         }
-        List<SeckillOrder> candidates = orders.stream().filter(BatchOrder::insert).map(BatchOrder::order).toList();
-        List<SeckillOrder> lookups = orders.stream().map(BatchOrder::order).toList();
-        Set<OrderOwner> owned = Objects.requireNonNull(transactionTemplate.execute(status -> {
-            if (!candidates.isEmpty()) {
-                orderMapper.insertBatchIgnore(candidates);
-            }
-            return orderMapper.findOwnedBatch(lookups).stream().map(OrderOwner::of).collect(Collectors.toSet());
+        List<SeckillOrder> candidates = orders.stream().map(BatchOrder::order).toList();
+        Set<ReservationIdentity> owned = Objects.requireNonNull(transactionTemplate.execute(status -> {
+            orderMapper.insertBatchIgnore(candidates);
+            return orderMapper.findOwnedBatch(candidates).stream().map(ReservationIdentity::of).collect(Collectors.toSet());
         }));
 
         Map<Long, List<String>> confirmedByActivity = new LinkedHashMap<>();
@@ -175,18 +177,12 @@ public class OrderServiceImpl implements OrderService {
         SeckillOrderBatchFailure conflict = null;
         for (BatchOrder entry : orders) {
             SeckillOrder order = entry.order();
-            if (owned.contains(OrderOwner.of(order))) {
+            if (owned.contains(ReservationIdentity.of(order))) {
                 confirmedByActivity.computeIfAbsent(order.getActivityId(), activity -> new ArrayList<>()).add(order.getOrderId());
-                if (entry.insert()) {
-                    confirmedCandidates.add(entry.item().message());
-                }
-            } else if (entry.insert()) {
-                if (conflict == null) {
-                    conflict = new SeckillOrderBatchFailure(entry.item().index(),
-                            new DuplicateKeyException("Claimed order was not inserted: " + order.getOrderId()));
-                }
-            } else {
-                log.debug("预占未获认领，跳过建单 orderId={} activityId={}", order.getOrderId(), order.getActivityId());
+                confirmedCandidates.add(entry.item().message());
+            } else if (conflict == null) {
+                conflict = new SeckillOrderBatchFailure(entry.item().index(),
+                        new DuplicateKeyException("Claimed order was not inserted: " + order.getOrderId()));
             }
         }
         runAfterCommit(() -> {
@@ -206,11 +202,15 @@ public class OrderServiceImpl implements OrderService {
 
     private record IndexedMessage(int index, SeckillOrderMessage message) { }
 
-    private record BatchOrder(IndexedMessage item, SeckillOrder order, boolean insert) { }
+    private record BatchOrder(IndexedMessage item, SeckillOrder order) { }
 
-    private record OrderOwner(String orderId, Long userId) {
-        private static OrderOwner of(SeckillOrder order) {
-            return new OrderOwner(order.getOrderId(), order.getUserId());
+    private record ReservationIdentity(String orderId, Long userId, Long activityId, Integer stockBucket) {
+        private static ReservationIdentity of(SeckillOrder order) {
+            return new ReservationIdentity(order.getOrderId(), order.getUserId(), order.getActivityId(), order.getStockBucket());
+        }
+
+        private static ReservationIdentity of(SeckillOrderMessage message) {
+            return new ReservationIdentity(message.getOrderId(), message.getUserId(), message.getActivityId(), message.getStockBucket());
         }
     }
 
@@ -257,18 +257,16 @@ public class OrderServiceImpl implements OrderService {
         if (claim == Claim.FIRST) {
             return true;
         }
-        if (completeExisting(message, tokenKey, true)) {
-            return false;
-        }
         if (claim == Claim.REJECTED) {
             log.warn("预占未获认领，跳过建单 orderId={} activityId={}", message.getOrderId(), message.getActivityId());
+            return false;
         }
-        return claim == Claim.RESUMED;
+        return !completeExisting(message, tokenKey, true);
     }
 
     private boolean completeExisting(SeckillOrderMessage message, String tokenKey, boolean tracked) {
         SeckillOrder existing = orderMapper.findOwned(message.getOrderId(), message.getUserId());
-        if (existing == null) {
+        if (existing == null || tracked && !ReservationIdentity.of(existing).equals(ReservationIdentity.of(message))) {
             return false;
         }
         if (tracked || !Integer.valueOf(2).equals(existing.getStatus())) {

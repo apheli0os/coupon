@@ -85,6 +85,16 @@ class SkuSalesTest {
     }
 
     @Test
+    void shardedCloseKeepsLegacyQuotaQuarantined() {
+        when(rows.allocation(11)).thenReturn(new SkuInventoryMapper.Allocation("S",3,false,true));
+
+        shop.closeSharded(11, 2);
+
+        verify(rows, never()).close(11);
+        verify(rows, never()).giveBack("S", 2);
+    }
+
+    @Test
     void expiredUnpublishedQuotaRequiresProofOfANativeDraftAllocation() {
         var campaign = new SeckillActivity();
         campaign.setId(11L);

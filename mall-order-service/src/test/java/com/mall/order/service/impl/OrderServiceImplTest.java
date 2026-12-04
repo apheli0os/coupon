@@ -115,19 +115,19 @@ class OrderServiceImplTest {
     void batchesTrackedOrdersAcrossActivitiesAndReportsFirstConflictAfterCompletingVerifiedOwners() {
         var winner = trackedMessage("winner", 10L, 11L);
         var conflict = trackedMessage("conflict", 10L, 11L);
-        var duplicate = trackedMessage("winner", 20L, 22L);
+        var duplicate = trackedMessage("winner", 10L, 11L);
         var replay = trackedMessage("replay", 20L, 22L);
-        var missing = trackedMessage("missing", 20L, 23L);
+        var wrongActivity = trackedMessage("winner", 20L, 11L);
         var secondWinner = trackedMessage("second-winner", 20L, 24L);
         when(reservations.claimBatchForCreation(10L, List.of(winner, conflict)))
-                .thenReturn(Map.of("winner", Claim.FIRST, "conflict", Claim.RESUMED));
-        when(reservations.claimBatchForCreation(20L, List.of(replay, missing, secondWinner)))
-                .thenReturn(Map.of("replay", Claim.REJECTED, "missing", Claim.REJECTED, "second-winner", Claim.RESUMED));
+                .thenReturn(List.of(Claim.FIRST, Claim.RESUMED));
+        when(reservations.claimBatchForCreation(20L, List.of(replay, wrongActivity, secondWinner)))
+                .thenReturn(List.of(Claim.REJECTED, Claim.RESUMED, Claim.RESUMED));
         when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("winner", 10L, 11L),
                 sampleOrder("conflict", 20L, 22L), sampleOrder("replay", 20L, 22L), sampleOrder("second-winner", 20L, 24L)));
 
         var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createSeckillOrders(
-                List.of(winner, duplicate, conflict, replay, missing, secondWinner)));
+                List.of(winner, duplicate, conflict, replay, wrongActivity, secondWinner)));
         assertEquals(2, failure.index());
         assertTrue(failure.getCause() instanceof DuplicateKeyException);
 
@@ -137,10 +137,10 @@ class OrderServiceImplTest {
         calls.verify(orderMapper).insertBatchIgnore(insert.capture());
         calls.verify(orderMapper).findOwnedBatch(lookup.capture());
         calls.verify(reservations).completeBatch(10L, List.of("winner"));
-        calls.verify(reservations).completeBatch(20L, List.of("replay", "second-winner"));
-        assertEquals(List.of("winner", "conflict", "second-winner"),
+        calls.verify(reservations).completeBatch(20L, List.of("second-winner"));
+        assertEquals(List.of("winner", "conflict", "winner", "second-winner"),
                 insert.getValue().stream().map(SeckillOrder::getOrderId).toList());
-        assertEquals(List.of("winner", "conflict", "replay", "missing", "second-winner"),
+        assertEquals(List.of("winner", "conflict", "winner", "second-winner"),
                 lookup.getValue().stream().map(SeckillOrder::getOrderId).toList());
         assertEquals(1, insert.getValue().get(0).getEventFlags());
         verify(transactionTemplate).execute(any());
@@ -169,23 +169,42 @@ class OrderServiceImplTest {
     }
 
     @Test
-    void onlyQueriesRejectedClaimsAndToleratesFailedRedisCleanup() {
-        var replay = trackedMessage("replay", 10L, 11L);
-        when(reservations.claimBatchForCreation(10L, List.of(replay))).thenReturn(Map.of("replay", Claim.REJECTED));
+    void acceptsALaterMatchingRecordWithTheSameOrderIdAndToleratesFailedRedisCleanup() {
+        var wrongUser = trackedMessage("replay", 10L, 12L);
+        var valid = trackedMessage("replay", 10L, 11L);
+        when(reservations.claimBatchForCreation(10L, List.of(wrongUser, valid))).thenReturn(List.of(Claim.REJECTED, Claim.RESUMED));
         when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("replay", 10L, 11L)));
         doThrow(new IllegalStateException("Redis unavailable")).when(reservations).completeBatch(10L, List.of("replay"));
 
-        orderService.createSeckillOrders(List.of(replay));
+        orderService.createSeckillOrders(List.of(wrongUser, valid));
 
-        verify(orderMapper, never()).insertBatchIgnore(anyList());
+        var inserted = ArgumentCaptor.<List<SeckillOrder>>captor();
+        verify(orderMapper).insertBatchIgnore(inserted.capture());
+        assertEquals(List.of(11L), inserted.getValue().stream().map(SeckillOrder::getUserId).toList());
         verify(reservations).completeBatch(10L, List.of("replay"));
+        verify(commitMetrics).record(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void doesNotCompleteARejectedClaimOrAnOrderWithTheWrongBucket() {
+        var rejected = trackedMessage("rejected", 10L, 11L);
+        var conflict = trackedMessage("conflict", 10L, 12L);
+        var existing = sampleOrder("conflict", 10L, 12L);
+        existing.setStockBucket(4);
+        when(reservations.claimBatchForCreation(10L, List.of(rejected, conflict))).thenReturn(List.of(Claim.REJECTED, Claim.FIRST));
+        when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(existing));
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createSeckillOrders(List.of(rejected, conflict)));
+
+        assertEquals(1, failure.index());
+        verify(reservations, never()).completeBatch(anyLong(), anyList());
         verifyNoInteractions(commitMetrics);
     }
 
     @Test
     void leavesClaimsRecoverableIfTheTransactionFails() {
         var message = trackedMessage("winner", 10L, 11L);
-        when(reservations.claimBatchForCreation(10L, List.of(message))).thenReturn(Map.of("winner", Claim.FIRST));
+        when(reservations.claimBatchForCreation(10L, List.of(message))).thenReturn(List.of(Claim.FIRST));
         when(orderMapper.findOwnedBatch(anyList())).thenThrow(new DataAccessResourceFailureException("lookup failed"));
 
         assertThrows(DataAccessResourceFailureException.class, () -> orderService.createSeckillOrders(List.of(message)));
@@ -199,7 +218,7 @@ class OrderServiceImplTest {
     void aFallbackFailureDoesNotDiscardEarlierBatchRecords() {
         var tracked = trackedMessage("winner", 10L, 11L);
         var legacy = sampleMessage("legacy", 20L, 22L);
-        when(reservations.claimBatchForCreation(10L, List.of(tracked))).thenReturn(Map.of("winner", Claim.FIRST));
+        when(reservations.claimBatchForCreation(10L, List.of(tracked))).thenReturn(List.of(Claim.FIRST));
         when(orderMapper.findOwned("legacy", 22L)).thenThrow(new DataAccessResourceFailureException("lookup failed"));
         when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("winner", 10L, 11L)));
 

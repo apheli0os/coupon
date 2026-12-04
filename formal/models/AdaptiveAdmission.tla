@@ -2,9 +2,9 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Nodes, Requests, MinLimit, MaxLimit
-VARIABLES inFlight, limit, healthySamples, windowOutcomes, lastEvent
+VARIABLES inFlight, limit, healthySamples, windowOutcomes, streak, lastEvent
 
-vars == <<inFlight, limit, healthySamples, windowOutcomes, lastEvent>>
+vars == <<inFlight, limit, healthySamples, windowOutcomes, streak, lastEvent>>
 
 CountedOutcomes == {"Success", "Failure"}
 Outcomes == CountedOutcomes \cup {"Neutral"}
@@ -14,6 +14,7 @@ Init ==
     /\ limit = [n \in Nodes |-> MaxLimit]
     /\ healthySamples = [n \in Nodes |-> 0]
     /\ windowOutcomes = [n \in Nodes |-> {}]
+    /\ streak = [n \in Nodes |-> "None"]
     /\ lastEvent = "None"
 
 Admit(n, r) ==
@@ -22,7 +23,7 @@ Admit(n, r) ==
     /\ r \notin UNION {inFlight[m] : m \in Nodes}
     /\ inFlight' = [inFlight EXCEPT ![n] = @ \cup {r}]
     /\ lastEvent' = "Admit"
-    /\ UNCHANGED <<limit, healthySamples, windowOutcomes>>
+    /\ UNCHANGED <<limit, healthySamples, windowOutcomes, streak>>
 
 Complete(n, r, result) ==
     /\ r \in inFlight[n]
@@ -31,33 +32,57 @@ Complete(n, r, result) ==
     /\ windowOutcomes' = IF result \in CountedOutcomes
                          THEN [windowOutcomes EXCEPT ![n] = @ \cup {result}]
                          ELSE windowOutcomes
-    /\ UNCHANGED <<limit, healthySamples>>
+    /\ UNCHANGED <<limit, healthySamples, streak>>
 
-CloseWindow(n, value) ==
-    /\ windowOutcomes[n] # {}
-    /\ windowOutcomes' = [windowOutcomes EXCEPT ![n] = {}]
-    /\ limit' = [limit EXCEPT ![n] = value]
-    /\ lastEvent' = "Control"
-    /\ UNCHANGED <<inFlight, healthySamples>>
+Samples ==
+    {<<0,0,0,0>>, <<99,0,0,0>>, <<100,0,0,0>>, <<99,1,0,0>>,
+     <<98,2,0,0>>, <<98,0,2,0>>, <<0,0,0,100>>, <<90,0,0,10>>,
+     <<99,0,0,1>>, <<198,1,0,1>>, <<0,0,0,99>>}
 
-AdjustDecrease(n) ==
-    LET reduced == (limit[n] * 4) \div 5
-    IN CloseWindow(n, IF reduced < MinLimit THEN MinLimit ELSE reduced)
+Classify(sample) ==
+    LET fast == sample[1]
+        moderate == sample[2]
+        slow == sample[3]
+        failed == sample[4]
+        success == fast + moderate + slow
+        total == success + failed
+    IN IF total < 100 THEN "Low"
+       ELSE IF failed * 10 >= total THEN "Failure"
+       ELSE IF slow * 100 > success THEN "Slow"
+       ELSE IF failed * 100 >= total \/ (moderate + slow) * 100 > success THEN "Mixed"
+       ELSE IF slow = 0 /\ failed = 0 THEN "Clean" ELSE "Healthy"
 
-AdjustRecover(n) ==
-    LET raised == limit[n] + ((limit[n] + 9) \div 10)
-    IN /\ "Success" \in windowOutcomes[n]
-       /\ CloseWindow(n, IF raised > MaxLimit THEN MaxLimit ELSE raised)
+Recorded(sample) ==
+    {kind \in CountedOutcomes :
+        IF kind = "Success" THEN sample[1] + sample[2] + sample[3] > 0 ELSE sample[4] > 0}
+
+Rotate(n, sample, consecutive) ==
+    LET kind == Classify(sample)
+        previous == IF consecutive THEN streak[n] ELSE "None"
+        reduced == (limit[n] * 4) \div 5
+        raised == limit[n] + ((limit[n] + 9) \div 10)
+    IN /\ windowOutcomes[n] = Recorded(sample)
+       /\ windowOutcomes' = [windowOutcomes EXCEPT ![n] = {}]
+       /\ limit' = [limit EXCEPT ![n] =
+            IF kind = "Failure" \/ (kind = "Slow" /\ previous = "Slow")
+            THEN IF reduced < MinLimit THEN MinLimit ELSE reduced
+            ELSE IF kind = "Clean" \/ (kind = "Healthy" /\ previous = "Healthy")
+                 THEN IF raised > MaxLimit THEN MaxLimit ELSE raised
+                 ELSE @]
+       /\ streak' = [streak EXCEPT ![n] =
+            IF consecutive /\ kind \in {"Healthy", "Slow"} /\ previous # kind THEN kind ELSE "None"]
+       /\ lastEvent' = "Control"
+       /\ UNCHANGED <<inFlight, healthySamples>>
 
 Observe(n, healthy) ==
     /\ healthySamples' = [healthySamples EXCEPT ![n] = IF ~healthy THEN 0 ELSE IF @ < 3 THEN @ + 1 ELSE 3]
     /\ lastEvent' = "Control"
-    /\ UNCHANGED <<inFlight, limit, windowOutcomes>>
+    /\ UNCHANGED <<inFlight, limit, windowOutcomes, streak>>
 
 Next ==
     \/ \E n \in Nodes, r \in Requests : Admit(n, r)
     \/ \E n \in Nodes, r \in Requests, result \in Outcomes : Complete(n, r, result)
-    \/ \E n \in Nodes : AdjustDecrease(n) \/ AdjustRecover(n) \/ CloseWindow(n, limit[n])
+    \/ \E n \in Nodes, sample \in Samples, consecutive \in BOOLEAN : Rotate(n, sample, consecutive)
     \/ \E n \in Nodes, healthy \in BOOLEAN : Observe(n, healthy)
 
 Spec == Init /\ [][Next]_vars
@@ -67,6 +92,7 @@ TypeOK ==
     /\ limit \in [Nodes -> MinLimit..MaxLimit]
     /\ healthySamples \in [Nodes -> 0..3]
     /\ windowOutcomes \in [Nodes -> SUBSET CountedOutcomes]
+    /\ streak \in [Nodes -> {"None", "Healthy", "Slow"}]
     /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control"}
 
 CapacityBound == \A n \in Nodes : Cardinality(inFlight[n]) <= MaxLimit
@@ -82,7 +108,7 @@ ControlPreservesInFlight ==
 
 NeutralReleasesOnly ==
     lastEvent' = "Neutral" =>
-        /\ UNCHANGED <<limit, healthySamples, windowOutcomes>>
+        /\ UNCHANGED <<limit, healthySamples, windowOutcomes, streak>>
         /\ \E n \in Nodes : \E r \in inFlight[n] : inFlight' = [inFlight EXCEPT ![n] = @ \ {r}]
 
 AdmitOnlyWithinBudget == [][AuthorizedAdmission]_vars

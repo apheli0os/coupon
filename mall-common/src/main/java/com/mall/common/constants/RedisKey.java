@@ -196,6 +196,7 @@ public final class RedisKey {
     public static final String STATUS_PREHEATED = "0";
     public static final String STATUS_ACTIVE = "1";
     public static final String STATUS_ENDED = "2";
+    public static final String STATUS_CLOSING = "CLOSING";
     public static final String STATUS_RECONCILE = "RECONCILE";
     public static final long TEMPLATE_CACHE_TTL_SECONDS = 60 * 30;
     public static final long TOKEN_TTL_SECONDS = 60 * 30;

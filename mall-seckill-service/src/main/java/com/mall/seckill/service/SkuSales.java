@@ -104,6 +104,14 @@ public class SkuSales {
     }
 
     @Transactional
+    public void closeSharded(long id, int unused) {
+        var allocation = skus.allocation(id);
+        if (allocation != null && !allocation.legacyQuota()) {
+            returnQuota(id, allocation, unused);
+        }
+    }
+
+    @Transactional
     public void closeUnpublished(long id) {
         var allocation = skus.allocation(id);
         if (allocation != null && !allocation.legacyQuota()) {

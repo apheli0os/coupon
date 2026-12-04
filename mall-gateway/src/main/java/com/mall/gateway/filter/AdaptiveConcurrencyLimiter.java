@@ -3,6 +3,7 @@ package com.mall.gateway.filter;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 final class AdaptiveConcurrencyLimiter {
@@ -26,13 +27,9 @@ final class AdaptiveConcurrencyLimiter {
     private final long targetNanos;
     private final long windowNanos;
     private final long recoveryNanos;
-    private final AtomicLong windowStart;
     private final AtomicLong admissionState;
     private final AtomicBoolean rotating = new AtomicBoolean();
-    private final AtomicLong fastSuccesses = new AtomicLong();
-    private final AtomicLong moderateSuccesses = new AtomicLong();
-    private final AtomicLong slowSuccesses = new AtomicLong();
-    private final AtomicLong failures = new AtomicLong();
+    private final AtomicReference<Window> window;
     private volatile int healthyWindows;
     private volatile int slowWindows;
 
@@ -40,7 +37,7 @@ final class AdaptiveConcurrencyLimiter {
         this.policy = policy;
         this.clock = clock;
         this.admissionState = new AtomicLong(packAdmissionState(policy.initial(), 0));
-        this.windowStart = new AtomicLong(clock.getAsLong());
+        this.window = new AtomicReference<>(Window.empty(clock.getAsLong()));
         this.targetNanos = policy.target().toNanos();
         this.windowNanos = policy.window().toNanos();
         this.recoveryNanos = targetNanos / 10 * 7 + targetNanos % 10 * 7 / 10;
@@ -67,11 +64,7 @@ final class AdaptiveConcurrencyLimiter {
             return;
         }
         rotate(clock.getAsLong());
-        if (outcome == Outcome.FAILURE) {
-            failures.incrementAndGet();
-        } else {
-            recordSuccess(elapsedNanos);
-        }
+        window.updateAndGet(current -> current.record(outcome, elapsedNanos, recoveryNanos, targetNanos));
     }
 
     int limit() {
@@ -108,37 +101,26 @@ final class AdaptiveConcurrencyLimiter {
         return (int) state;
     }
 
-    private void recordSuccess(long elapsedNanos) {
-        if (elapsedNanos > targetNanos) {
-            slowSuccesses.incrementAndGet();
-        } else if (elapsedNanos > recoveryNanos) {
-            moderateSuccesses.incrementAndGet();
-        } else {
-            fastSuccesses.incrementAndGet();
-        }
-    }
-
     private void rotate(long now) {
-        if (now - windowStart.get() < windowNanos || !rotating.compareAndSet(false, true)) {
+        if (now - window.get().start() < windowNanos || !rotating.compareAndSet(false, true)) {
             return;
         }
         try {
-            long elapsed = now - windowStart.get();
+            long elapsed = now - window.get().start();
             if (elapsed < windowNanos) {
                 return;
             }
-            adjustLimit(elapsed - windowNanos < windowNanos);
-            windowStart.set(now);
+            adjustLimit(window.getAndSet(Window.empty(now)), elapsed - windowNanos < windowNanos);
         } finally {
             rotating.set(false);
         }
     }
 
-    private void adjustLimit(boolean consecutive) {
-        long overTarget = slowSuccesses.getAndSet(0);
-        long overRecovery = overTarget + moderateSuccesses.getAndSet(0);
-        long success = overRecovery + fastSuccesses.getAndSet(0);
-        long failed = failures.getAndSet(0);
+    private void adjustLimit(Window sample, boolean consecutive) {
+        long overTarget = sample.slow();
+        long overRecovery = overTarget + sample.moderate();
+        long success = overRecovery + sample.fast();
+        long failed = sample.failed();
         long samples = success + failed;
         if (samples < policy.minSamples()) {
             slowWindows = 0;
@@ -183,5 +165,24 @@ final class AdaptiveConcurrencyLimiter {
 
     private void setLimit(int limit) {
         admissionState.getAndUpdate(current -> packAdmissionState(limit, inFlight(current)));
+    }
+
+    private record Window(long start, long fast, long moderate, long slow, long failed) {
+        private static Window empty(long start) {
+            return new Window(start, 0, 0, 0, 0);
+        }
+
+        private Window record(Outcome outcome, long elapsed, long recovery, long target) {
+            if (outcome == Outcome.FAILURE) {
+                return new Window(start, fast, moderate, slow, failed + 1);
+            }
+            if (elapsed > target) {
+                return new Window(start, fast, moderate, slow + 1, failed);
+            }
+            if (elapsed > recovery) {
+                return new Window(start, fast, moderate + 1, slow, failed);
+            }
+            return new Window(start, fast + 1, moderate, slow, failed);
+        }
     }
 }

@@ -201,9 +201,11 @@ ReplayProcessing(oid) ==
   /\ mqOrder' = mqOrder \cup {oid}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
+PersistedReceipts == {<<o, buyers[o]>> : o \in {oid \in OrderIds : orders[oid] # "none"}}
+
 BatchCompleteReservations(batch) ==
   /\ batch # {}
-  /\ \A o \in batch : tokens[o] = "proc" /\ orders[o] # "none"
+  /\ \A o \in batch : tokens[o] = "proc" /\ <<o, buyers[o]>> \in PersistedReceipts
   /\ tokens' = [o \in OrderIds |-> IF o \in batch THEN "cons" ELSE tokens[o]]
   /\ UNCHANGED <<stock, inUsers, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 

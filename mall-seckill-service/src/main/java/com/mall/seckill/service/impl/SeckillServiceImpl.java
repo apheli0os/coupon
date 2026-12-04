@@ -182,6 +182,9 @@ public class SeckillServiceImpl implements SeckillService {
         CompletableFuture<SendResult<String, Object>> send;
         try {
             send = kafkaTemplate.send(CommonConstant.MQ_TOPIC_SECKILL, message.getUserId().toString(), message);
+            if (send.isCompletedExceptionally()) {
+                send.join();
+            }
         } catch (RuntimeException failure) {
             if (!resolveDispatchFailure(message, failure)) {
                 metrics.recordRejected();

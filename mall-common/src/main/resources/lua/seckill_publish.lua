@@ -9,7 +9,7 @@ if phase == 'close' then
   if status and string.sub(status, 1, 2) == 'D:' then
     return {-1, 0}
   end
-  redis.call('SET', statusKey, '2', 'EX', ttl)
+  redis.call('SET', statusKey, 'CLOSING', 'EX', ttl)
   if redis.call('ZCARD', KEYS[count + 5]) > 0 then
     return {0, 0}
   end
@@ -17,9 +17,12 @@ if phase == 'close' then
   for i = 1, count do
     local value = tonumber(redis.call('GET', KEYS[i]))
     if not value or value < 0 then
-      return {1, 0}
+      return {-1, 0}
     end
     remaining = remaining + value
+  end
+  if remaining > total then
+    return {-1, 0}
   end
   return {1, remaining}
 end
@@ -29,7 +32,7 @@ end
 if phase ~= 'admissionPrepare' and status and string.sub(status, 1, 2) == 'D:' then
   return {-1, 0}
 end
-if status == '2' or status == 'RECONCILE' then
+if status == '2' or status == 'CLOSING' or status == 'RECONCILE' then
   return {-1, 0}
 end
 local buckets = 0

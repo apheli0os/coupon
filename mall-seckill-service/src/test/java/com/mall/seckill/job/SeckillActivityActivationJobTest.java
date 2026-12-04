@@ -59,11 +59,13 @@ class SeckillActivityActivationJobTest {
         when(mapper.dueShardedPreheats(any())).thenReturn(List.of(250L));
         when(mapper.highestActivityId()).thenReturn(250L);
         when(mapper.dueExpiries(any(), eq(0L), eq(250L), eq(PAGE_SIZE)))
-                .thenReturn(List.of(new ExpiryCandidate(200, ended, false)));
+                .thenReturn(List.of(new ExpiryCandidate(200, ended, false), new ExpiryCandidate(201, ended, false)));
         when(values.get(RedisKey.seckillStatus(200L))).thenReturn(RedisKey.STATUS_ACTIVE);
+        when(values.get(RedisKey.seckillStatus(201L))).thenReturn(RedisKey.STATUS_CLOSING);
         sharded.syncActivityStatus();
         verify(service).activatePreheated(250L);
         verify(service).end(200L);
+        verify(service).end(201L);
         verify(mapper, never()).duePreheats(any());
     }
 

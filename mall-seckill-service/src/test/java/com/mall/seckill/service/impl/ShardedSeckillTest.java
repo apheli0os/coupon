@@ -196,6 +196,18 @@ class ShardedSeckillTest {
     }
 
     @Test
+    void alreadyFailedFutureReportsFailureBeforeAcceptingTheReceipt() {
+        reserve(0, 1);
+        send.completeExceptionally(new IllegalStateException("Producer unavailable"));
+        when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL), eq(Long.toString(USER)), any())).thenReturn(send);
+
+        assertCode(ResultCode.MQ_SEND_FAILED, REQUEST);
+        verify(reservations).confirmClaimOrRelease(ACTIVITY, ORDER);
+        verify(gate).clear(ACTIVITY);
+        verify(metrics, never()).recordSuccess();
+    }
+
+    @Test
     void synchronousSendFailureReturnsAClaimedReceiptAndOtherwiseReportsFailure() {
         reserve(0, 1);
         when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL), eq(Long.toString(USER)), any()))

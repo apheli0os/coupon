@@ -137,9 +137,7 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         if (current != null) {
             throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
         }
-        if (previous == 0) {
-            skus.requireNativeAllocation(activity);
-        }
+        skus.requireNativeAllocation(activity);
         List<String> keys = publishKeys(id);
         long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
         publishInventory(keys, "prepare", previous == 0, activity.getTotalStock(), ttl);
@@ -180,7 +178,7 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             if (current != null) {
                 skus.close(id, current.remaining());
             } else if (admissionMode.redisSharded() && (!preserveDraft || activity.getStatus() == 1)) {
-                return closeSharded(activity, now, preserveDraft);
+                return closeSharded(activity, now);
             } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
                 skus.closeUnpublished(id);
             }
@@ -195,7 +193,7 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         return ended;
     }
 
-    private boolean closeSharded(SeckillActivity activity, LocalDateTime now, boolean preserveDraft) {
+    private boolean closeSharded(SeckillActivity activity, LocalDateTime now) {
         long id = activity.getId();
         long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
         long[] result = executePublish(publishKeys(id), "close", false, activity.getTotalStock(), ttl);
@@ -204,13 +202,13 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             return false;
         }
         requirePublishSuccess(result);
+        if (result[1] < 0 || result[1] > activity.getTotalStock()) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        }
         if (activityMapper.changeStatus(id, activity.getStatus(), 2) != 1) {
             return false;
         }
-        if (!preserveDraft) {
-            int remaining = (int) Math.max(0, Math.min(activity.getTotalStock(), result[1]));
-            skus.close(id, remaining);
-        }
+        skus.closeSharded(id, Math.toIntExact(result[1]));
         return true;
     }
 

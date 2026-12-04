@@ -36,19 +36,26 @@ Buy ==
   /\ phase = "active" /\ clock = 1 /\ marker = "open" /\ stock > 0
   /\ stock' = stock-1 /\ sold' = sold+1
   /\ UNCHANGED <<origin, phase, clock, published, marker, free, closed>>
+BeginShardedClose ==
+  /\ mode = "sharded" /\ clock = 2 /\ published /\ ~closed
+  /\ marker' = "closing"
+  /\ UNCHANGED <<origin, phase, clock, published, stock, sold, free, closed>>
 End ==
   /\ clock = 2 /\ ~closed /\ (published \/ origin = "native")
+  /\ (mode = "sharded" /\ published => marker = "closing")
   /\ closed' = TRUE /\ free' = free + stock /\ stock' = 0
   /\ phase' = IF published THEN "ended" ELSE "draft"
   /\ UNCHANGED <<origin, clock, published, marker, sold>>
-Next == /\ Publish \/ LoseMarker \/ Contaminate \/ Advance \/ OpenShardedBeforeCommit \/ Activate \/ Buy \/ End \/ UNCHANGED vars
+Next == /\ Publish \/ LoseMarker \/ Contaminate \/ Advance \/ OpenShardedBeforeCommit \/ Activate \/ Buy
+           \/ BeginShardedClose \/ End \/ UNCHANGED vars
         /\ UNCHANGED mode
 ProvenActivation == phase = "active" => published /\ origin = "native"
 DraftCannotAdmit == phase = "draft" => ~ENABLED Buy
 LegacyHeld == origin = "legacy" => ~closed /\ free = 0 /\ sold = 0 /\ phase = "draft"
 Conservation == free + stock + sold = Total
 ReclaimedExactlyOnce == closed => clock = 2 /\ stock = 0 /\ free = Total - sold
-ExpiredQuotaCanClose == clock = 2 /\ ~closed /\ (published \/ origin = "native") => ENABLED End
+ExpiredQuotaCanClose == clock = 2 /\ ~closed /\ (published \/ origin = "native") =>
+  ENABLED (BeginShardedClose \/ End)
 MissingPreheatCanOpen == clock = 1 /\ phase = "draft" /\ published /\ marker = "missing" =>
   (ENABLED Activate) <=> mode = "durable"
 ====

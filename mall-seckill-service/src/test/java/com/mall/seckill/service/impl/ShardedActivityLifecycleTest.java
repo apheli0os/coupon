@@ -150,9 +150,8 @@ class ShardedActivityLifecycleTest {
         verifyNoInteractions(cache, gate);
     }
 
-    @ParameterizedTest
-    @CsvSource({"6,6", "-1,0", "100,19"})
-    void expiryWaitsForReservationsAndReturnsOnlyTheClampedBucketSum(long bucketSum, int remaining) {
+    @Test
+    void expiryWaitsForReservationsAndReturnsTheBucketSum() {
         activity.setStatus(1);
         activity.setEndTime(LocalDateTime.now().minusMinutes(1));
         when(activities.changeStatus(ID, 1, 2)).thenReturn(1);
@@ -161,10 +160,23 @@ class ShardedActivityLifecycleTest {
         verifyNoInteractions(skus, cache);
         verify(activities, never()).changeStatus(ID, 1, 2);
 
-        reply("close", 1, bucketSum);
+        reply("close", 1, 6);
         assertTrue(service.end(ID));
-        verify(skus).close(ID, remaining);
+        verify(skus).closeSharded(ID, 6);
         verify(cache).invalidate(RedisKey.seckillActivityCache(ID));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1,0", "1,-1", "1,100"})
+    void failedInventoryReconciliationLeavesQuotaAllocated(long code, long bucketSum) {
+        activity.setStatus(1);
+        activity.setEndTime(LocalDateTime.now().minusMinutes(1));
+        reply("close", code, bucketSum);
+
+        assertThrows(BizException.class, () -> service.end(ID));
+
+        verifyNoInteractions(skus, cache);
+        verify(activities, never()).changeStatus(ID, 1, 2);
     }
 
     private void reply(String phase, long code, long value) {

@@ -17,7 +17,6 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
@@ -109,8 +108,8 @@ class SeckillReservationStoreTest {
                 RETRY_MS, ORDER, USER_ID, 4, "second", USER_ID + 1, 5, "third", USER_ID, 4))
                 .thenReturn(List.of(1L, 2L, 0L));
 
-        assertEquals(Map.of(ORDER, SeckillReservationStore.Claim.FIRST,
-                "second", SeckillReservationStore.Claim.RESUMED, "third", SeckillReservationStore.Claim.REJECTED),
+        assertEquals(List.of(SeckillReservationStore.Claim.FIRST,
+                SeckillReservationStore.Claim.RESUMED, SeckillReservationStore.Claim.REJECTED),
                 store.claimBatchForCreation(ACTIVITY, List.of(message(), second, third)));
         store.completeBatch(ACTIVITY, ids);
         verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH, keys,
@@ -123,6 +122,17 @@ class SeckillReservationStoreTest {
         store.completeBatch(ACTIVITY, List.of());
         assertThrows(IllegalArgumentException.class, () -> store.claimBatchForCreation(ACTIVITY + 1, List.of(message())));
         verifyNoInteractions(lua);
+    }
+
+    @Test
+    void retainsSeparateClaimResultsForRecordsSharingAnOrderId() {
+        var wrongUser = message();
+        wrongUser.setUserId(USER_ID + 1);
+        when(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH, List.of(DUE_KEY, RECORD_KEY, RECORD_KEY),
+                RETRY_MS, ORDER, USER_ID + 1, 4, ORDER, USER_ID, 4)).thenReturn(List.of(0L, 1L));
+
+        assertEquals(List.of(SeckillReservationStore.Claim.REJECTED, SeckillReservationStore.Claim.FIRST),
+                store.claimBatchForCreation(ACTIVITY, List.of(wrongUser, message())));
     }
 
     @Test
@@ -142,8 +152,8 @@ class SeckillReservationStoreTest {
 
         var claims = store.claimBatchForCreation(ACTIVITY, messages);
         assertEquals(257, claims.size());
-        assertEquals(SeckillReservationStore.Claim.FIRST, claims.get("order-255"));
-        assertEquals(SeckillReservationStore.Claim.RESUMED, claims.get("order-256"));
+        assertEquals(SeckillReservationStore.Claim.FIRST, claims.get(255));
+        assertEquals(SeckillReservationStore.Claim.RESUMED, claims.get(256));
         store.completeBatch(ACTIVITY, messages.stream().map(SeckillOrderMessage::getOrderId).toList());
         verify(lua).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH), eq(firstKeys), any(Object[].class));
         verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH, lastKeys,

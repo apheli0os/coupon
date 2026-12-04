@@ -105,7 +105,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
 
     @Select("""
             <script>
-            SELECT order_id, user_id, status FROM seckill_order
+            SELECT order_id, user_id, activity_id, stock_bucket FROM seckill_order
             WHERE order_id IN
             <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
             AND user_id IN

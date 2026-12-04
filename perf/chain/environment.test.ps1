@@ -82,6 +82,38 @@ function Assert-Failure([string]$Action, [string]$Expected) {
     if (!(Test-Path -LiteralPath $envFile)) { throw 'Ownership failure removed local state' }
 }
 
+function Assert-LaunchAdmissionMode {
+    $launch = Join-Path $chain 'start-apps.ps1'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'start-apps.ps1') -Destination $launch
+    'BENCH_DB_PASSWORD=fixture' | Set-Content -LiteralPath $envFile
+    $started = [Collections.Generic.List[object]]::new()
+    function Start-Process {
+        param($FilePath,$ArgumentList,$WorkingDirectory,$WindowStyle,[switch]$PassThru,$RedirectStandardOutput,$RedirectStandardError)
+        $started.Add($ArgumentList)
+        [pscustomobject]@{ Id = $started.Count }
+    }
+    $keys = 'SECKILL_ADMISSION_MODE','GATEWAY_ADAPTIVE_KAFKA_TOPIC','GATEWAY_ADAPTIVE_KAFKA_GROUP'
+    $previous = @{}
+    foreach ($key in $keys) {
+        $previous[$key] = [Environment]::GetEnvironmentVariable($key)
+        [Environment]::SetEnvironmentVariable($key,$null)
+    }
+    try {
+        & $launch seckill | Out-Null
+        & $launch gateway | Out-Null
+        $env:SECKILL_ADMISSION_MODE = 'redis-sharded'
+        & $launch gateway-peer | Out-Null
+        if ($started[0] -cnotcontains '--mall.seckill.admission.mode=sql-durable' -or
+            $started[1] -cnotcontains '--mall.gateway.adaptive.kafka.topic=seckill-admission-v2' -or
+            $started[1] -cnotcontains '--mall.gateway.adaptive.kafka.group=order-admission-v2-group' -or
+            $started[2] -match '^--mall\.gateway\.adaptive\.kafka\.(topic|group)=') {
+            throw 'Benchmark launcher chose inconsistent admission or Kafka settings'
+        }
+    } finally {
+        foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }
+    }
+}
+
 New-Item -ItemType Directory -Path $state -Force | Out-Null
 try {
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'environment.ps1'))
@@ -124,6 +156,7 @@ try {
     if (!($fixture.calls -match '^compose .* create prometheus grafana$')) { throw 'Owned monitor was not created' }
     & $scriptFile down
     if ((Test-Path -LiteralPath $envFile) -or $fixture.containerLabels -or $fixture.network) { throw 'Direct cleanup left owned state' }
+    Assert-LaunchAdmissionMode
     Write-Output 'Verified cross-process mutex and direct up/down/monitor, legacy cleanup, and cross-checkout/run refusal with mocked Docker.'
 } finally {
     $resolved = (Resolve-Path -LiteralPath $scratch).Path

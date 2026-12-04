@@ -12,9 +12,7 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -86,11 +84,11 @@ public class SeckillReservationStore {
                 reservationKeys(activityId, orderId), orderId, RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
     }
 
-    public Map<String, Claim> claimBatchForCreation(Long activityId, List<SeckillOrderMessage> messages) {
+    public List<Claim> claimBatchForCreation(Long activityId, List<SeckillOrderMessage> messages) {
         if (messages.stream().anyMatch(message -> !Objects.equals(activityId, message.getActivityId()))) {
             throw new IllegalArgumentException("Reservation batch must belong to one activity");
         }
-        Map<String, Claim> claims = new LinkedHashMap<>();
+        List<Claim> claims = new ArrayList<>(messages.size());
         for (int start = 0; start < messages.size(); start += RESERVATION_BATCH_SIZE) {
             int end = Math.min(start + RESERVATION_BATCH_SIZE, messages.size());
             claimChunk(activityId, messages.subList(start, end), claims);
@@ -98,7 +96,7 @@ public class SeckillReservationStore {
         return claims;
     }
 
-    private void claimChunk(Long activityId, List<SeckillOrderMessage> messages, Map<String, Claim> claims) {
+    private void claimChunk(Long activityId, List<SeckillOrderMessage> messages, List<Claim> claims) {
         List<String> orderIds = messages.stream().map(SeckillOrderMessage::getOrderId).toList();
         List<Object> args = new ArrayList<>(1 + messages.size() * 3);
         args.add(PROCESSING_RETRY_MILLIS);
@@ -112,14 +110,14 @@ public class SeckillReservationStore {
         if (result.size() != messages.size()) {
             throw new IllegalStateException("Unexpected reservation batch claim result size");
         }
-        for (int index = 0; index < result.size(); index++) {
-            Claim claim = switch (Math.toIntExact(result.get(index))) {
+        for (long code : result) {
+            Claim claim = switch (Math.toIntExact(code)) {
                 case 0 -> Claim.REJECTED;
                 case 1 -> Claim.FIRST;
                 case 2 -> Claim.RESUMED;
                 default -> throw new IllegalStateException("Unexpected reservation batch claim result");
             };
-            claims.putIfAbsent(orderIds.get(index), claim);
+            claims.add(claim);
         }
     }
 

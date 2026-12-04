@@ -572,6 +572,7 @@ class LuaScriptsRedisIT {
         order.setStockBucket((int) reserved[1]);
 
         assertEquals(List.of(0L, 0L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
+        assertEquals(RedisKey.STATUS_CLOSING, redisTemplate.opsForValue().get(RedisKey.seckillStatus(id)));
         assertEquals(-1L, store.reserve(reservation("ORD-AFTER-CLOSE", id, user + 1))[0]);
         assertTrue(store.claim(order));
         store.complete(id, order.getOrderId());
@@ -582,6 +583,8 @@ class LuaScriptsRedisIT {
         long[] replayed = cancelReservation(id, user, order.getOrderId(), order.getStockBucket(), "closed");
         assertEquals(2L, replayed[0]);
         assertEquals(restored[1], replayed[1]);
+        redisTemplate.delete(keys.get(0));
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
     }
 
     @Test

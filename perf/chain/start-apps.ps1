@@ -15,6 +15,12 @@ $env:KAFKA_BOOTSTRAP = '127.0.0.1:33492'
 $env:SERVER_ADDRESS = '127.0.0.1'
 $env:MALL_SENTINEL_SECKILL_MAX_CONCURRENT = if ($env:BENCH_RAW -eq '1') { [string]([int]$env:BENCH_CLIENT_INFLIGHT + 256) } else { '256' }
 $env:GATEWAY_ADAPTIVE_KAFKA_ENABLED = 'true'
+$admissionMode = if ($env:SECKILL_ADMISSION_MODE) { $env:SECKILL_ADMISSION_MODE } else { 'sql-durable' }
+$gatewaySettings = @()
+if ($admissionMode -eq 'sql-durable') {
+    if (!$env:GATEWAY_ADAPTIVE_KAFKA_TOPIC) { $gatewaySettings += '--mall.gateway.adaptive.kafka.topic=seckill-admission-v2' }
+    if (!$env:GATEWAY_ADAPTIVE_KAFKA_GROUP) { $gatewaySettings += '--mall.gateway.adaptive.kafka.group=order-admission-v2-group' }
+}
 
 if (!(Test-Path Env:GATEWAY_ADAPTIVE_SECKILL_INITIAL)) {
     $env:GATEWAY_ADAPTIVE_SECKILL_INITIAL = '64'
@@ -63,13 +69,14 @@ if ($Service -eq 'order-peer') {
     Start-BenchApp 'order-peer' 'mall-order-service' 33187 @('--spring.profiles.active=dev','--mall.worker-id=4')
 }
 $seckillSettings = @(if ($env:BENCH_RAW -eq '1') { '--spring.profiles.active=dev,bench-raw' } else { '--spring.profiles.active=dev' })
+$seckillSettings += "--mall.seckill.admission.mode=$admissionMode"
 if ($env:BENCH_SECKILL_REDIS_PORT) {
     $seckillRedisPort = [int]$env:BENCH_SECKILL_REDIS_PORT
     if ($seckillRedisPort -lt 1024 -or $seckillRedisPort -gt 65535) { throw 'Invalid benchmark Redis port' }
     $seckillSettings += "--spring.data.redis.port=$seckillRedisPort"
 }
 Start-BenchApp 'seckill' 'mall-seckill-service' 33182 $seckillSettings
-Start-BenchApp 'gateway' 'mall-gateway' 33180 @()
+Start-BenchApp 'gateway' 'mall-gateway' 33180 $gatewaySettings
 if ($Service -eq 'gateway-peer') {
-    Start-BenchApp 'gateway-peer' 'mall-gateway' 33188 @()
+    Start-BenchApp 'gateway-peer' 'mall-gateway' 33188 $gatewaySettings
 }

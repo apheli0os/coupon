@@ -61,4 +61,5 @@ Conserved == free + Cardinality(QuotaUnits) + Cardinality(pending) + Cardinality
                 + Cardinality(ordinary) + Cardinality(lateReturns) = Total
 NoResurrection == sales \cap returned = {} /\ \A u \in ordinary : <<0,u>> \notin returned
 ClosedHasNoPending == \A c \in closed : \A u \in Customers : <<c,u>> \notin pending
+ClosingRetainsQuota == closing \subseteq open /\ closing \cap closed = {}
 ====

@@ -111,7 +111,7 @@ public class SeckillActivityActivationJob {
         String statusKey = RedisKey.seckillStatus(row.id());
         String state = row.published() ? null : stringRedisTemplate.opsForValue().get(statusKey);
         boolean published = row.published() || RedisKey.STATUS_PREHEATED.equals(state) || RedisKey.STATUS_RECONCILE.equals(state)
-                || admissionMode.redisSharded() && RedisKey.STATUS_ACTIVE.equals(state);
+                || admissionMode.redisSharded() && (RedisKey.STATUS_ACTIVE.equals(state) || RedisKey.STATUS_CLOSING.equals(state));
         boolean ended = published ? activityService.end(row.id()) : !probeOnly && activityService.reclaimExpiredDraft(row.id());
         if (!ended) {
             return;

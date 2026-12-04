@@ -165,6 +165,31 @@ class AdaptiveConcurrencyLimiterTest {
     }
 
     @Test
+    void concurrentCompletionsDuringRotationReleasePermitsAndAllowRecovery() throws Exception {
+        record(limiter, 100, 0, FAILURE);
+        for (int i = 0; i < 8; i++) {
+            assertTrue(limiter.tryAcquire());
+        }
+        time.addAndGet(WINDOW.toNanos());
+        var workers = Executors.newFixedThreadPool(8);
+        try {
+            Callable<Void> complete = () -> {
+                limiter.complete(Duration.ofMillis(20).toNanos(), SUCCESS);
+                return null;
+            };
+            for (var completion : workers.invokeAll(Collections.nCopies(8, complete))) {
+                completion.get();
+            }
+        } finally {
+            workers.shutdownNow();
+        }
+        assertEquals(8, limiter.limit());
+        assertEquals(0, limiter.inFlight());
+        record(limiter, 100, 20, SUCCESS);
+        assertEquals(9, endWindow());
+    }
+
+    @Test
     void detectsUnreadRecordsBeforeTheKafkaCutoff() {
         assertTrue(KafkaBacklogGuard.isOverdue(4, 8, 5));
         assertTrue(KafkaBacklogGuard.isOverdue(4, 8, -1));
