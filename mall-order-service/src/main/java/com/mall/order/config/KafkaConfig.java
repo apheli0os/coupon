@@ -87,10 +87,28 @@ public class KafkaConfig {
             ConsumerFactory<Object, Object> consumerFactory,
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
             KafkaTemplate<String, Object> kafkaTemplate) {
+        return orderListenerFactory(consumerFactory, configurer, kafkaTemplate);
+    }
+
+    @Bean("seckillBatchListenerContainerFactory")
+    public ConcurrentKafkaListenerContainerFactory<Object, Object> seckillBatchListenerContainerFactory(
+            ConsumerFactory<Object, Object> consumerFactory,
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            KafkaTemplate<String, Object> kafkaTemplate) {
+        ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
+                orderListenerFactory(consumerFactory, configurer, kafkaTemplate);
+        factory.setBatchListener(true);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.BATCH);
+        return factory;
+    }
+
+    private ConcurrentKafkaListenerContainerFactory<Object, Object> orderListenerFactory(
+            ConsumerFactory<Object, Object> consumerFactory,
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer,
+            KafkaTemplate<String, Object> kafkaTemplate) {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
-
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 kafkaTemplate,
                 (record, ex) -> new TopicPartition(record.topic() + ".DLQ", record.partition()));

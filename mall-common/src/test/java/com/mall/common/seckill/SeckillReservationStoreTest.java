@@ -17,6 +17,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
@@ -27,12 +28,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyDouble;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class SeckillReservationStoreTest {
@@ -89,6 +92,70 @@ class SeckillReservationStoreTest {
 
         verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE,
                 keys, ORDER, RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
+    }
+
+    @Test
+    void batchesReservationKeysAndArgumentsInOrder() {
+        SeckillOrderMessage second = message();
+        second.setOrderId("second");
+        second.setUserId(USER_ID + 1);
+        second.setStockBucket(5);
+        SeckillOrderMessage third = message();
+        third.setOrderId("third");
+        List<String> ids = List.of(ORDER, "second", "third");
+        List<String> keys = List.of(DUE_KEY, RECORD_KEY, RedisKey.seckillReservation(ACTIVITY, "second"),
+                RedisKey.seckillReservation(ACTIVITY, "third"));
+        when(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH, keys,
+                RETRY_MS, ORDER, USER_ID, 4, "second", USER_ID + 1, 5, "third", USER_ID, 4))
+                .thenReturn(List.of(1L, 2L, 0L));
+
+        assertEquals(Map.of(ORDER, SeckillReservationStore.Claim.FIRST,
+                "second", SeckillReservationStore.Claim.RESUMED, "third", SeckillReservationStore.Claim.REJECTED),
+                store.claimBatchForCreation(ACTIVITY, List.of(message(), second, third)));
+        store.completeBatch(ACTIVITY, ids);
+        verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH, keys,
+                RedisKey.CONSUMED_TOKEN_TTL_SECONDS, ORDER, "second", "third");
+    }
+
+    @Test
+    void skipsEmptyBatchesAndRejectsMixedActivities() {
+        assertTrue(store.claimBatchForCreation(ACTIVITY, List.of()).isEmpty());
+        store.completeBatch(ACTIVITY, List.of());
+        assertThrows(IllegalArgumentException.class, () -> store.claimBatchForCreation(ACTIVITY + 1, List.of(message())));
+        verifyNoInteractions(lua);
+    }
+
+    @Test
+    void splitsLargeBatchesAtTheSameBoundaryForClaimAndCompletion() {
+        List<SeckillOrderMessage> messages = IntStream.range(0, 257).mapToObj(index -> {
+            SeckillOrderMessage item = message();
+            item.setOrderId("order-" + index);
+            return item;
+        }).toList();
+        List<String> firstKeys = new ArrayList<>(List.of(DUE_KEY));
+        messages.subList(0, 256).forEach(item -> firstKeys.add(RedisKey.seckillReservation(ACTIVITY, item.getOrderId())));
+        List<String> lastKeys = List.of(DUE_KEY, RedisKey.seckillReservation(ACTIVITY, "order-256"));
+        when(lua.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH), eq(firstKeys), any(Object[].class)))
+                .thenReturn(java.util.Collections.nCopies(256, 1L));
+        when(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH, lastKeys, RETRY_MS, "order-256", USER_ID, 4))
+                .thenReturn(List.of(2L));
+
+        var claims = store.claimBatchForCreation(ACTIVITY, messages);
+        assertEquals(257, claims.size());
+        assertEquals(SeckillReservationStore.Claim.FIRST, claims.get("order-255"));
+        assertEquals(SeckillReservationStore.Claim.RESUMED, claims.get("order-256"));
+        store.completeBatch(ACTIVITY, messages.stream().map(SeckillOrderMessage::getOrderId).toList());
+        verify(lua).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH), eq(firstKeys), any(Object[].class));
+        verify(lua).execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH, lastKeys,
+                RedisKey.CONSUMED_TOKEN_TTL_SECONDS, "order-256");
+    }
+
+    @Test
+    void throwsWhenTheClaimReplyCannotBeMatchedToTheBatch() {
+        when(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH, List.of(DUE_KEY, RECORD_KEY),
+                RETRY_MS, ORDER, USER_ID, 4)).thenReturn(List.of(), List.of(3L));
+        assertThrows(IllegalStateException.class, () -> store.claimBatchForCreation(ACTIVITY, List.of(message())));
+        assertThrows(IllegalStateException.class, () -> store.claimBatchForCreation(ACTIVITY, List.of(message())));
     }
 
     @Test

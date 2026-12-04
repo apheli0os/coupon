@@ -159,8 +159,8 @@ mall:
       kafka:
         enabled: ${GATEWAY_ADAPTIVE_KAFKA_ENABLED:true}
         bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
-        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-admission-v2}
-        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-admission-v2-group}
+        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-topic}
+        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-seckill-consumer-group}
         max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
         stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:750ms}
         poll-ms: ${GATEWAY_ADAPTIVE_KAFKA_POLL_MS:250}

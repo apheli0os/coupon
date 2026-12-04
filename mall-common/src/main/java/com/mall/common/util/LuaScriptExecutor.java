@@ -32,8 +32,10 @@ public class LuaScriptExecutor {
     public static final String SCRIPT_SECKILL = "lua/seckill.lua";
     public static final String SCRIPT_SECKILL_PUBLISH = "lua/seckill_publish.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM = "lua/seckill_reservation_claim.lua";
+    public static final String SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH = "lua/seckill_reservation_claim_batch.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_RESOLVE = "lua/seckill_reservation_resolve.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_COMPLETE = "lua/seckill_reservation_complete.lua";
+    public static final String SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH = "lua/seckill_reservation_complete_batch.lua";
     public static final String SCRIPT_SECKILL_RECEIPT_ARCHIVED = "lua/seckill_receipt_archived.lua";
     public static final String SCRIPT_SECKILL_ROLLBACK = "lua/seckill_rollback.lua";
     public static final String SCRIPT_SECKILL_EXPIRE_COMPENSATE = "lua/seckill_expire_compensate.lua";

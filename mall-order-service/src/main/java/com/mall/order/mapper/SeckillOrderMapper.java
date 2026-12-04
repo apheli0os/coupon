@@ -2,6 +2,7 @@ package com.mall.order.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mall.order.domain.entity.SeckillOrder;
+import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
@@ -84,6 +85,34 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
 
     @Select("SELECT * FROM seckill_order WHERE order_id = #{orderId} AND user_id = #{userId}")
     SeckillOrder findOwned(@Param("orderId") String orderId, @Param("userId") long userId);
+
+    @Insert("""
+            <script>
+            INSERT IGNORE INTO seckill_order (
+              order_id, user_id, activity_id, product_code, merchant_id, product_name, seckill_price,
+              quantity, total_amount, discount_amount, pay_amount, stock_bucket, status, stock_restored,
+              event_flags, create_time
+            ) VALUES
+            <foreach collection="orders" item="order" separator=",">
+              (#{order.orderId}, #{order.userId}, #{order.activityId}, #{order.productCode}, #{order.merchantId},
+               #{order.productName}, #{order.seckillPrice}, #{order.quantity}, #{order.totalAmount},
+               #{order.discountAmount}, #{order.payAmount}, #{order.stockBucket}, #{order.status},
+               #{order.stockRestored}, #{order.eventFlags}, #{order.createTime})
+            </foreach>
+            </script>
+            """)
+    int insertBatchIgnore(@Param("orders") List<SeckillOrder> orders);
+
+    @Select("""
+            <script>
+            SELECT order_id, user_id, status FROM seckill_order
+            WHERE order_id IN
+            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
+            AND user_id IN
+            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.userId}</foreach>
+            </script>
+            """)
+    List<SeckillOrder> findOwnedBatch(@Param("orders") List<SeckillOrder> orders);
 
     @Select("SELECT order_id FROM seckill_order WHERE order_id = #{orderId} AND user_id = #{userId} FOR UPDATE")
     String lockOwnedForPayment(@Param("orderId") String orderId, @Param("userId") long userId);

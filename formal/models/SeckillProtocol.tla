@@ -160,17 +160,18 @@ ArchiveRelease(oid) ==
   /\ tokens' = [tokens EXCEPT ![oid] = IF @ = "expired" THEN "archivedExpired" ELSE "archivedSendFailed"]
   /\ UNCHANGED <<stock, inUsers, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-OrderConsumeCommit(oid) ==
-  /\ oid \in fetched
-  /\ orders[oid] = "none"
-  /\ tokens[oid] # "raw"
-  /\ IF tokens[oid] = "proc"
-     THEN /\ buyers[oid] \notin ActiveUsers
-          /\ UNCHANGED mqOrder
-          /\ orders' = [orders EXCEPT ![oid] = "unpaid"]
-          /\ createdOutbox' = createdOutbox \cup {oid}
-     ELSE /\ mqOrder' = mqOrder \ {oid}
-          /\ UNCHANGED <<orders, createdOutbox>>
+BatchConsumeInsertIgnore(batch) ==
+  /\ batch # {}
+  /\ batch \subseteq fetched
+  /\ \A o \in batch : orders[o] = "none" /\ tokens[o] # "raw"
+  /\ LET claimed == {o \in batch : tokens[o] = "proc"}
+         eligible == {o \in claimed : buyers[o] \notin ActiveUsers}
+     IN /\ mqOrder' = mqOrder \ (batch \ claimed)
+        /\ \E winners \in SUBSET eligible :
+             /\ \A buyer \in {buyers[o] : o \in eligible} :
+                  Cardinality({o \in winners : buyers[o] = buyer}) = 1
+             /\ orders' = [o \in OrderIds |-> IF o \in winners THEN "unpaid" ELSE orders[o]]
+             /\ createdOutbox' = createdOutbox \cup winners
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, restored, pendingSend, redeliver, mqCancel, soldState, soldCount, nextId, mqSold, cancelOutbox, paidOutbox, paidDelivered>>
 
 CommitHandledOffsets(batch) ==
@@ -179,10 +180,11 @@ CommitHandledOffsets(batch) ==
   /\ mqOrder' = mqOrder \ batch
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-OrderConsumeClaim(oid) ==
-  /\ oid \in fetched
-  /\ tokens[oid] = "raw"
-  /\ tokens' = [tokens EXCEPT ![oid] = "proc"]
+BatchConsumeClaim(batch) ==
+  /\ batch # {}
+  /\ batch \subseteq fetched
+  /\ \A o \in batch : tokens[o] = "raw"
+  /\ tokens' = [o \in OrderIds |-> IF o \in batch THEN "proc" ELSE tokens[o]]
   /\ UNCHANGED <<stock, inUsers, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
 DropProcessingDelivery(oid) ==
@@ -199,10 +201,10 @@ ReplayProcessing(oid) ==
   /\ mqOrder' = mqOrder \cup {oid}
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, orders, restored, pendingSend, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
-CompleteReservation(oid) ==
-  /\ tokens[oid] = "proc"
-  /\ orders[oid] # "none"
-  /\ tokens' = [tokens EXCEPT ![oid] = "cons"]
+BatchCompleteReservations(batch) ==
+  /\ batch # {}
+  /\ \A o \in batch : tokens[o] = "proc" /\ orders[o] # "none"
+  /\ tokens' = [o \in OrderIds |-> IF o \in batch THEN "cons" ELSE tokens[o]]
   /\ UNCHANGED <<stock, inUsers, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
 \* 3c. Kafka at-least-once redelivery of an already-inserted order
@@ -321,12 +323,12 @@ ProtocolStepWithoutBroker ==
   \/ \E oid \in OrderIds : ProducerCrashBeforeSend(oid)
   \/ \E oid \in 1..MaxOrders : ReleaseDueReservation(oid)
   \/ \E oid \in 1..MaxOrders : ArchiveRelease(oid)
-  \/ \E oid \in 1..MaxOrders : OrderConsumeClaim(oid)
-  \/ \E oid \in 1..MaxOrders : OrderConsumeCommit(oid)
+  \/ \E batch \in SUBSET fetched : BatchConsumeClaim(batch) \/ BatchConsumeInsertIgnore(batch)
   \/ \E batch \in SUBSET mqOrder : CommitHandledOffsets(batch)
   \/ \E oid \in 1..MaxOrders : DropProcessingDelivery(oid)
   \/ \E oid \in 1..MaxOrders : ReplayProcessing(oid)
-  \/ \E oid \in 1..MaxOrders : CompleteReservation(oid)
+  \/ \E batch \in SUBSET {o \in OrderIds : tokens[o] = "proc" /\ orders[o] # "none"} :
+       BatchCompleteReservations(batch)
   \/ \E oid \in 1..MaxOrders : KafkaRedeliver(oid)
   \/ \E oid \in 1..MaxOrders : OrderConsumeRedeliver(oid)
   \/ \E oid \in 1..MaxOrders : PayOrder(oid)

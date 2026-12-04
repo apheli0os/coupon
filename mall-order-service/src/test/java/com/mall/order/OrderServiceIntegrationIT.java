@@ -322,11 +322,40 @@ class OrderServiceIntegrationIT {
 
                     var mine = queries.pageForUser(1001L, 1, 2, null);
                     assertEquals(List.of("102"), mine.records().stream().map(OrderListItem::orderId).toList());
+
+                    var conflict = batchOrder("105", 1000L, 501L, createdAt);
+                    var even = batchOrder("106", 1000L, 503L, createdAt);
+                    var odd = batchOrder("107", 1001L, 503L, createdAt);
+                    var batch = List.of(conflict, even, odd);
+                    assertEquals(2, mapper.insertBatchIgnore(batch));
+                    assertEquals(List.of("106", "107"), mapper.findOwnedBatch(batch).stream()
+                            .map(SeckillOrder::getOrderId).sorted().toList());
+                    assertEquals(1000L, mapper.findOwned("106", 1000L).getUserId());
+                    assertEquals(1001L, mapper.findOwned("107", 1001L).getUserId());
+                    session.rollback();
                 }
             }
         } finally {
             jdbcTemplate.execute("DROP TABLE seckill_order_page_0, seckill_order_page_1");
         }
+    }
+
+    private SeckillOrder batchOrder(String id, long userId, long activityId, LocalDateTime createdAt) {
+        var order = new SeckillOrder();
+        order.setOrderId(id);
+        order.setUserId(userId);
+        order.setActivityId(activityId);
+        order.setSeckillPrice(BigDecimal.TEN);
+        order.setQuantity(1);
+        order.setTotalAmount(BigDecimal.TEN);
+        order.setDiscountAmount(BigDecimal.ZERO);
+        order.setPayAmount(BigDecimal.TEN);
+        order.setStockBucket(0);
+        order.setStatus(0);
+        order.setStockRestored(0);
+        order.setEventFlags(1);
+        order.setCreateTime(createdAt);
+        return order;
     }
 
     @Test

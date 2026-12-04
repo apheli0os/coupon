@@ -12,7 +12,10 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -27,6 +30,7 @@ public class SeckillReservationStore {
 
     private static final long PENDING_MILLIS = Duration.ofSeconds(RedisKey.TOKEN_TTL_SECONDS).toMillis();
     private static final long PROCESSING_RETRY_MILLIS = Duration.ofSeconds(30).toMillis();
+    private static final int RESERVATION_BATCH_SIZE = 256;
 
     private final LuaScriptExecutor luaExecutor;
     private final StringRedisTemplate redis;
@@ -80,6 +84,64 @@ public class SeckillReservationStore {
     public void complete(Long activityId, String orderId) {
         luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE,
                 reservationKeys(activityId, orderId), orderId, RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
+    }
+
+    public Map<String, Claim> claimBatchForCreation(Long activityId, List<SeckillOrderMessage> messages) {
+        if (messages.stream().anyMatch(message -> !Objects.equals(activityId, message.getActivityId()))) {
+            throw new IllegalArgumentException("Reservation batch must belong to one activity");
+        }
+        Map<String, Claim> claims = new LinkedHashMap<>();
+        for (int start = 0; start < messages.size(); start += RESERVATION_BATCH_SIZE) {
+            int end = Math.min(start + RESERVATION_BATCH_SIZE, messages.size());
+            claimChunk(activityId, messages.subList(start, end), claims);
+        }
+        return claims;
+    }
+
+    private void claimChunk(Long activityId, List<SeckillOrderMessage> messages, Map<String, Claim> claims) {
+        List<String> orderIds = messages.stream().map(SeckillOrderMessage::getOrderId).toList();
+        List<Object> args = new ArrayList<>(1 + messages.size() * 3);
+        args.add(PROCESSING_RETRY_MILLIS);
+        for (SeckillOrderMessage message : messages) {
+            args.add(message.getOrderId());
+            args.add(message.getUserId());
+            args.add(message.getStockBucket());
+        }
+        List<Long> result = luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH,
+                batchReservationKeys(activityId, orderIds), args.toArray());
+        if (result.size() != messages.size()) {
+            throw new IllegalStateException("Unexpected reservation batch claim result size");
+        }
+        for (int index = 0; index < result.size(); index++) {
+            Claim claim = switch (Math.toIntExact(result.get(index))) {
+                case 0 -> Claim.REJECTED;
+                case 1 -> Claim.FIRST;
+                case 2 -> Claim.RESUMED;
+                default -> throw new IllegalStateException("Unexpected reservation batch claim result");
+            };
+            claims.putIfAbsent(orderIds.get(index), claim);
+        }
+    }
+
+    public void completeBatch(Long activityId, List<String> orderIds) {
+        for (int start = 0; start < orderIds.size(); start += RESERVATION_BATCH_SIZE) {
+            int end = Math.min(start + RESERVATION_BATCH_SIZE, orderIds.size());
+            List<String> chunk = orderIds.subList(start, end);
+            List<Object> args = new ArrayList<>(1 + chunk.size());
+            args.add(RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
+            args.addAll(chunk);
+            luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH,
+                    batchReservationKeys(activityId, chunk), args.toArray());
+        }
+    }
+
+    private List<String> batchReservationKeys(Long activityId, List<String> orderIds) {
+        List<String> keys = new ArrayList<>(1 + orderIds.size());
+        keys.add(RedisKey.seckillReservationsDue(activityId));
+        for (String orderId : orderIds) {
+            keys.add(RedisKey.seckillReservation(activityId, orderId));
+        }
+        return keys;
     }
 
     public boolean confirmClaimOrRelease(Long activityId, String orderId) {

@@ -3,7 +3,12 @@ package com.mall.order.consumer;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.service.OrderService;
 import org.junit.jupiter.api.Test;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -19,12 +24,13 @@ class SeckillOrderConsumerTest {
         var durable = new SeckillOrderMessage();
         durable.setDurableAdmission(true);
         var legacy = new SeckillOrderMessage();
-        assertThrows(IllegalArgumentException.class, () -> consumer.onMessage(durable));
+        var rejected = assertThrows(BatchListenerFailedException.class, () -> consumer.onMessages(List.of(durable)));
+        assertEquals(0, rejected.getIndex());
         assertThrows(IllegalArgumentException.class, () -> consumer.onDurableMessage(legacy));
         verifyNoInteractions(orders);
-        consumer.onMessage(legacy);
+        consumer.onMessages(List.of(legacy));
         consumer.onDurableMessage(durable);
-        verify(orders).createSeckillOrder(legacy);
+        verify(orders).createSeckillOrders(List.of(legacy));
         verify(orders).createSeckillOrder(durable);
     }
 
@@ -35,5 +41,28 @@ class SeckillOrderConsumerTest {
         durable.setDurableAdmission(true);
         doThrow(new IllegalStateException("database unavailable")).when(orders).createSeckillOrder(durable);
         assertThrows(IllegalStateException.class, () -> consumer.onDurableMessage(durable));
+    }
+
+    @Test
+    void processesTheValidPrefixBeforeReportingAnInvalidRecord() {
+        var valid = new SeckillOrderMessage();
+        var invalid = new SeckillOrderMessage();
+        invalid.setDurableAdmission(true);
+        var failure = assertThrows(BatchListenerFailedException.class, () -> consumer.onMessages(List.of(valid, invalid)));
+
+        assertEquals(1, failure.getIndex());
+        verify(orders).createSeckillOrders(List.of(valid));
+    }
+
+    @Test
+    void translatesConflictWithItsOriginalIndexAndCause() {
+        var messages = List.of(new SeckillOrderMessage(), new SeckillOrderMessage());
+        var cause = new IllegalStateException("order conflict");
+        doThrow(new com.mall.order.service.SeckillOrderBatchFailure(1, cause)).when(orders).createSeckillOrders(messages);
+
+        var failure = assertThrows(BatchListenerFailedException.class, () -> consumer.onMessages(messages));
+
+        assertEquals(1, failure.getIndex());
+        assertSame(cause, failure.getCause());
     }
 }

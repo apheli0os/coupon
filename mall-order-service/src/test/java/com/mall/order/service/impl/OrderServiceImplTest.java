@@ -3,6 +3,7 @@ package com.mall.order.service.impl;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.order.service.OrderCommitMetrics;
+import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.common.exception.BizException;
@@ -46,7 +47,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -105,6 +109,112 @@ class OrderServiceImplTest {
         assertEquals(new BigDecimal("17997.00"),inserted.getValue().getPayAmount());
         assertEquals(1,inserted.getValue().getEventFlags());
         verifyNoInteractions(luaExecutor,reservations);
+    }
+
+    @Test
+    void batchesTrackedOrdersAcrossActivitiesAndReportsFirstConflictAfterCompletingVerifiedOwners() {
+        var winner = trackedMessage("winner", 10L, 11L);
+        var conflict = trackedMessage("conflict", 10L, 11L);
+        var duplicate = trackedMessage("winner", 20L, 22L);
+        var replay = trackedMessage("replay", 20L, 22L);
+        var missing = trackedMessage("missing", 20L, 23L);
+        var secondWinner = trackedMessage("second-winner", 20L, 24L);
+        when(reservations.claimBatchForCreation(10L, List.of(winner, conflict)))
+                .thenReturn(Map.of("winner", Claim.FIRST, "conflict", Claim.RESUMED));
+        when(reservations.claimBatchForCreation(20L, List.of(replay, missing, secondWinner)))
+                .thenReturn(Map.of("replay", Claim.REJECTED, "missing", Claim.REJECTED, "second-winner", Claim.RESUMED));
+        when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("winner", 10L, 11L),
+                sampleOrder("conflict", 20L, 22L), sampleOrder("replay", 20L, 22L), sampleOrder("second-winner", 20L, 24L)));
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createSeckillOrders(
+                List.of(winner, duplicate, conflict, replay, missing, secondWinner)));
+        assertEquals(2, failure.index());
+        assertTrue(failure.getCause() instanceof DuplicateKeyException);
+
+        var insert = ArgumentCaptor.<List<SeckillOrder>>captor();
+        var lookup = ArgumentCaptor.<List<SeckillOrder>>captor();
+        var calls = inOrder(orderMapper, reservations);
+        calls.verify(orderMapper).insertBatchIgnore(insert.capture());
+        calls.verify(orderMapper).findOwnedBatch(lookup.capture());
+        calls.verify(reservations).completeBatch(10L, List.of("winner"));
+        calls.verify(reservations).completeBatch(20L, List.of("replay", "second-winner"));
+        assertEquals(List.of("winner", "conflict", "second-winner"),
+                insert.getValue().stream().map(SeckillOrder::getOrderId).toList());
+        assertEquals(List.of("winner", "conflict", "replay", "missing", "second-winner"),
+                lookup.getValue().stream().map(SeckillOrder::getOrderId).toList());
+        assertEquals(1, insert.getValue().get(0).getEventFlags());
+        verify(transactionTemplate).execute(any());
+    }
+
+    @Test
+    void fallsBackToSingleOrderRecoveryForClaimFailureAndOtherAdmissionProtocols() {
+        var replay = trackedMessage("replay", 10L, 11L);
+        var legacy = sampleMessage("legacy", 20L, 22L);
+        var durable = trackedMessage("durable", 30L, 33L);
+        durable.setDurableAdmission(true);
+        var unavailable = new IllegalStateException("Redis unavailable");
+        when(reservations.claimBatchForCreation(10L, List.of(replay))).thenThrow(unavailable);
+        when(reservations.claimForCreation(replay)).thenThrow(unavailable);
+        when(orderMapper.findOwned("replay", 11L)).thenReturn(sampleOrder("replay", 10L, 11L));
+        when(orderMapper.findOwned("legacy", 22L)).thenReturn(sampleOrder("legacy", 20L, 22L));
+
+        orderService.createSeckillOrders(List.of(replay, legacy, durable));
+
+        verify(reservations).complete(10L, "replay");
+        verify(orderMapper).findOwned("legacy", 22L);
+        verify(orderMapper).findOwned("durable", 33L);
+        verify(orderMapper).insert(any(SeckillOrder.class));
+        verify(orderMapper, never()).insertBatchIgnore(anyList());
+        verifyNoInteractions(transactionTemplate);
+    }
+
+    @Test
+    void onlyQueriesRejectedClaimsAndToleratesFailedRedisCleanup() {
+        var replay = trackedMessage("replay", 10L, 11L);
+        when(reservations.claimBatchForCreation(10L, List.of(replay))).thenReturn(Map.of("replay", Claim.REJECTED));
+        when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("replay", 10L, 11L)));
+        doThrow(new IllegalStateException("Redis unavailable")).when(reservations).completeBatch(10L, List.of("replay"));
+
+        orderService.createSeckillOrders(List.of(replay));
+
+        verify(orderMapper, never()).insertBatchIgnore(anyList());
+        verify(reservations).completeBatch(10L, List.of("replay"));
+        verifyNoInteractions(commitMetrics);
+    }
+
+    @Test
+    void leavesClaimsRecoverableIfTheTransactionFails() {
+        var message = trackedMessage("winner", 10L, 11L);
+        when(reservations.claimBatchForCreation(10L, List.of(message))).thenReturn(Map.of("winner", Claim.FIRST));
+        when(orderMapper.findOwnedBatch(anyList())).thenThrow(new DataAccessResourceFailureException("lookup failed"));
+
+        assertThrows(DataAccessResourceFailureException.class, () -> orderService.createSeckillOrders(List.of(message)));
+
+        verify(orderMapper).insertBatchIgnore(anyList());
+        verify(reservations, never()).completeBatch(anyLong(), anyList());
+        verifyNoInteractions(commitMetrics);
+    }
+
+    @Test
+    void aFallbackFailureDoesNotDiscardEarlierBatchRecords() {
+        var tracked = trackedMessage("winner", 10L, 11L);
+        var legacy = sampleMessage("legacy", 20L, 22L);
+        when(reservations.claimBatchForCreation(10L, List.of(tracked))).thenReturn(Map.of("winner", Claim.FIRST));
+        when(orderMapper.findOwned("legacy", 22L)).thenThrow(new DataAccessResourceFailureException("lookup failed"));
+        when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("winner", 10L, 11L)));
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createSeckillOrders(List.of(tracked, legacy)));
+
+        assertEquals(1, failure.index());
+        verify(reservations).completeBatch(10L, List.of("winner"));
+    }
+
+    @Test
+    void skipsEmptyBatches() {
+        orderService.createSeckillOrders(null);
+        orderService.createSeckillOrders(List.of());
+
+        verifyNoInteractions(reservations, orderMapper, transactionTemplate);
     }
 
     @Test
@@ -477,6 +587,12 @@ class OrderServiceImplTest {
         res.setThreshold(BigDecimal.ZERO);
         res.setTarget(CouponPricing.TARGET_ALL);
         return res;
+    }
+
+    private SeckillOrderMessage trackedMessage(String orderId, long activityId, long userId) {
+        SeckillOrderMessage message = sampleMessage(orderId, activityId, userId);
+        message.setReservationTracked(true);
+        return message;
     }
 
     private SeckillOrderMessage sampleMessage(String orderId, long activityId, long userId) {
