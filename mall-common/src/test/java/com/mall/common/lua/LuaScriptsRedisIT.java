@@ -41,7 +41,10 @@ class LuaScriptsRedisIT {
     private static final GenericContainer<?> REDIS =
             new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
                     .withExposedPorts(6379)
-                    .withCommand("redis-server", "--save", "", "--appendonly", "no");
+                    .withTmpFs(Map.of("/data", "rw,nosuid,nodev,size=32m,mode=1777"))
+                    .withCommand("redis-server", "--save", "300 100", "--appendonly", "yes",
+                            "--appendfsync", "everysec", "--auto-aof-rewrite-min-size", "16mb",
+                            "--auto-aof-rewrite-percentage", "100");
 
     private static RedissonClient redissonClient;
     private static RedissonConnectionFactory connectionFactory;
@@ -90,6 +93,44 @@ class LuaScriptsRedisIT {
             cursor.forEachRemaining(entry -> scanned.put(entry.getKey(), entry.getValue()));
         }
         assertEquals(owners, scanned);
+    }
+
+    @Test
+    void durableProjectionRebuildsFromTheLockedSqlRowWithoutTakingLegacyStock() {
+        long activity = 179L;
+        String first = RedisKey.seckillStockBucket(activity, 0);
+        String second = RedisKey.seckillStockBucket(activity, 1);
+        String status = RedisKey.seckillStatus(activity);
+        var keys = List.of(first, second, status);
+        String projection = "lua/seckill_admission_projection.lua";
+
+        redisTemplate.opsForValue().multiSet(Map.of(first, "0", second, "9", status, "D:4:0"));
+        assertEquals(List.of(1L, 0L), luaExecutor.execute(projection, keys, "change", 3, 1, 4, 0, 120));
+        assertEquals(List.of("0", "0", "D:4:0"), redisTemplate.opsForValue().multiGet(keys));
+        redisTemplate.delete(status);
+        assertEquals(List.of(1L, 1L), luaExecutor.execute(projection, keys, "change", 4, 0, 5, 1, 120));
+        assertEquals(List.of("1", "0", "D:5:1"), redisTemplate.opsForValue().multiGet(keys));
+
+        redisTemplate.opsForValue().set(status, RedisKey.STATUS_ACTIVE);
+        assertEquals(List.of(0L, 0L), luaExecutor.execute(projection, keys, "change", 5, 1, 6, 0, 120));
+        assertEquals(List.of("1", "0", RedisKey.STATUS_ACTIVE), redisTemplate.opsForValue().multiGet(keys));
+    }
+
+    @Test
+    void redisBuyRefusesDurableStockAndCanStillReplayAnExistingLegacyReceipt() {
+        long activity = 180L;
+        long user = 6001L;
+        var values = redisTemplate.opsForValue();
+        values.set(RedisKey.seckillStatus(activity), "D:5:1");
+        values.set(RedisKey.seckillStockBucket(activity, 0), "1");
+        values.set(RedisKey.seckillRequestReceipt(activity, user, "old"), "legacy-order");
+        var store = reservations();
+        var message = reservation("candidate", activity, user);
+
+        assertEquals(1L, store.reserve(message, "old", Duration.ofMinutes(1))[0]);
+        assertEquals(-5L, store.reserve(message, "new", Duration.ofMinutes(1))[0]);
+        assertEquals("1", values.get(RedisKey.seckillStockBucket(activity, 0)));
+        assertNull(store.findRequestReceipt(activity, user, "new"));
     }
 
     @Test

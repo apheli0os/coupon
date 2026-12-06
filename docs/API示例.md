@@ -99,7 +99,26 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/seckill/result
 
 抢购结果中 `orderStatus=2` 表示订单已经取消。`stockRestored=0` 表示库存归还仍待确认，此时页面保留原回执，继续查询同一订单。`stockRestored=1` 后，用户可以主动发起一笔新购买。查询只返回释放原因、或旧版本服务缺少归还字段时，客户端分别处理释放凭证与未知的归还状态。
 
-如果首次响应丢失，重发 POST 时沿用刚保存的 `BUY_KEY`。键允许 1～64 个英文字母、数字、点、下划线或连字符，作用域是当前用户和活动。服务先查 MySQL 受理回执，命中就返回原订单号，包括已经取消的原单。新协议的 SQL 回执当前没有定时删除任务。对旧协议的请求，服务还会查询 Redis 映射，其保留期约为活动结束后七天。取消并确认归还后，再次购买要用新键。原购买仍有效时，用新键抢购会收到 `code=2005`。旧客户端也可以省略该头。[并发重试与取消后重购实测](../perf/chain/receipt-identity-results.json)
+如果首次响应丢失，用刚保存的 `BUY_KEY` 查回执或主动重发 POST。键允许 1～64 个英文字母、数字、点、下划线或连字符，作用域是当前用户和活动。保留期内同键命中返回原号，包括已取消订单。SQL 持久回执当前没有定时删除任务，Redis 暂扣的回执映射通常保留到活动结束后七天。取消并确认归还或收到该回执的释放结果后，再次购买要用新键。原购买仍有效时，用新键抢购会收到 `code=2005`。旧客户端可以省略该头。 [并发重试与取消后重购实测](../perf/chain/receipt-identity-results.json)
+
+需要读取回执状态时，抢购和查回执都加 `receiptVersion=2`。省略该参数或传入 `1` 时返回字符串回执，其他版本返回 `code=400`。查回执必须携带 `Idempotency-Key`。
+
+```bash
+curl -i -X POST -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $BUY_KEY" \
+  "http://localhost:8080/api/seckill/{activityId}/buy?receiptVersion=2"
+curl -i -H "Authorization: Bearer $TOKEN" -H "Idempotency-Key: $BUY_KEY" \
+  "http://localhost:8080/api/seckill/{activityId}/receipt?receiptVersion=2"
+```
+
+| 回执 | POST /buy | GET /receipt |
+| --- | --- | --- |
+| `data: {"orderId":"9007199254740993","state":"PROVISIONAL"}` | HTTP 202，库存已暂扣，仍可能释放 | HTTP 200，原键已有暂扣回执，继续按精确订单号查结果 |
+| `data: {"orderId":"9007199254740993","state":"DURABLY_ACCEPTED"}` | HTTP 200，SQL 权威受理记录已提交，订单由后台生成 | HTTP 200，从持久受理记录返回原号 |
+| `code=0`，响应没有 `data` |  | HTTP 200，查询时两处均无可见的原键回执 |
+
+旧版接口仍返回字符串回执号。滚动升级期间收到字符串时，客户端可以查询该回执对应的精确订单或释放结果，回执的持久状态仍未知。存储不可用又未从另一处取到原回执时，查询失败并继续保留原请求键。默认部署模式为 `redis-sharded`。使用 `sql-durable` 需为活动配置相应持久账本，并依据实际 MySQL 复制与接管能力判断故障恢复承诺。
+
+`mall.seckill.success.total`（Prometheus 为 `mall_seckill_success_total`）是历史应用回执路径指标，覆盖 Redis 暂扣和 SQL 受理。持久受理数按权威账本的业务键独立去重计算。HTTP 200、202、历史指标和同键重试次数都不能替代账本计数。
 
 用户活动列表可从 `GET /api/seckill/activities/page?activeOnly=true` 开始，每次最多 50 项，续页按响应中的游标传入 `beforeId`。管理界面省略 `activeOnly` 可分页查看全部状态。`GET /api/seckill/activities/counts` 给仪表盘提供汇总。已有库升级时在秒杀库运行 [V3 活动状态索引迁移](../mall-seckill-service/src/main/resources/db/migration/V3__activity_status_id.sql)。
 

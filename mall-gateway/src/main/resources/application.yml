@@ -74,13 +74,38 @@ spring:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
                 metricTag: seckill-buy
                 checkBacklog: true
+                perActivity: ${GATEWAY_ADAPTIVE_SECKILL_PER_ACTIVITY:true}
                 minimum: 4
                 initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:64}
                 maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:256}
                 target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
               args:
-                name: seckillServiceCb
+                name: seckillBuyCb
+                fallbackUri: forward:/fallback/seckill
+                statusCodes:
+                  - 500
+                  - 502
+                  - 503
+                  - 504
+        - id: seckill-read-route
+          uri: lb://mall-seckill-service
+          predicates:
+            - Path=/api/seckill/*/receipt, /api/seckill/result
+            - Method=GET
+          filters:
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
+                metricTag: seckill-read
+                checkBacklog: false
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_READ_INITIAL:128}
+                maximum: ${GATEWAY_ADAPTIVE_READ_MAX:512}
+                target: ${GATEWAY_ADAPTIVE_READ_TARGET:100ms}
+            - name: CircuitBreaker
+              args:
+                name: seckillReadCb
                 fallbackUri: forward:/fallback/seckill
                 statusCodes:
                   - 500

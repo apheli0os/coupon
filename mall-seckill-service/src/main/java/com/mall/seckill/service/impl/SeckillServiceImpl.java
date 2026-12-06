@@ -15,6 +15,7 @@ import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.util.IdGenerator;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.domain.vo.SeckillResultVO;
 import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.service.AdmissionInventory;
@@ -24,6 +25,9 @@ import com.mall.seckill.service.SeckillSoldOutGate;
 import com.mall.seckill.service.SkuSales;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
@@ -32,6 +36,9 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.concurrent.CompletableFuture;
 import java.util.regex.Pattern;
+
+import static com.mall.seckill.domain.vo.SeckillReceipt.State.DURABLY_ACCEPTED;
+import static com.mall.seckill.domain.vo.SeckillReceipt.State.PROVISIONAL;
 
 @Slf4j
 @Service
@@ -54,37 +61,51 @@ public class SeckillServiceImpl implements SeckillService {
     @Override
     @SentinelResource(value = "seckill", blockHandler = "seckillBlockHandler")
     public String seckill(Long activityId) {
-        return seckill(activityId, null);
+        return purchase(activityId, null).orderId();
     }
 
     @Override
     @SentinelResource(value = "seckill", blockHandler = "keyedSeckillBlockHandler")
     public String seckill(Long activityId, String requestId) {
+        return purchase(activityId, requestId).orderId();
+    }
+
+    @Override
+    @SentinelResource(value = "seckill", blockHandler = "purchaseBlockHandler")
+    public SeckillReceipt purchase(Long activityId, String requestId) {
         long start = System.nanoTime();
         long userId = UserContext.getRequired();
         boolean redisSharded = admissionMode.redisSharded();
         if (requestId != null) {
             validateRequestId(requestId);
             if (!redisSharded) {
-                String previous = durableReceipt(activityId, userId, requestId);
+                SeckillReceipt previous = durableFirstReceipt(activityId, userId, requestId);
                 if (previous != null) {
                     return previous;
                 }
             }
         }
         if (redisSharded && soldOutGate.isSoldOut(activityId)) {
-            String previous = redisReceipt(activityId, userId, requestId);
+            SeckillReceipt previous = soldOutReceipt(activityId, userId, requestId);
             if (previous != null) {
                 return previous;
             }
             throw soldOut();
         }
-        SeckillActivity activity = activityService.getDetail(activityId);
+        SeckillActivity activity;
+        try {
+            activity = activityService.getDetail(activityId);
+        } catch (RedisConnectionFailureException | RedisSystemException unavailable) {
+            if (!redisSharded) {
+                throw unavailable;
+            }
+            return recoverAfterRedisFailure(activityId, userId, requestId, unavailable);
+        }
         LocalDateTime now = LocalDateTime.now();
         ResultCode unavailable = availability(activity, now, redisSharded);
         if (unavailable != null) {
             if (redisSharded) {
-                String previous = redisReceipt(activityId, userId, requestId);
+                SeckillReceipt previous = redisFirstReceipt(activityId, userId, requestId, unavailable == ResultCode.SECKILL_ENDED);
                 if (previous != null) {
                     return previous;
                 }
@@ -125,7 +146,7 @@ public class SeckillServiceImpl implements SeckillService {
         return message;
     }
 
-    private String acceptDurably(SeckillOrderMessage message, String requestId, long start) {
+    private SeckillReceipt acceptDurably(SeckillOrderMessage message, String requestId, long start) {
         message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
         message.setDurableAdmission(true);
         String receipt;
@@ -140,26 +161,38 @@ public class SeckillServiceImpl implements SeckillService {
             throw failure;
         }
         recordSuccess(message, receipt, start);
-        return receipt;
+        return new SeckillReceipt(receipt, DURABLY_ACCEPTED);
     }
 
-    private String reserveAndDispatch(SeckillOrderMessage message, String requestId, Duration receiptTtl, long start) {
+    private SeckillReceipt reserveAndDispatch(SeckillOrderMessage message, String requestId, Duration receiptTtl, long start) {
         message.setMerchantId(skus.merchantId(message.getProductCode()));
         message.setProducerSendMillis(System.currentTimeMillis());
         message.setReservationTracked(true);
         message.setDurableAdmission(false);
         message.setStockBucket(0);
         long activityId = message.getActivityId();
-        long[] result = reservations.reserve(message, requestId, receiptTtl);
+        long userId = message.getUserId();
+        long[] result;
+        try {
+            result = reservations.reserve(message, requestId, receiptTtl);
+        } catch (DataAccessException unavailable) {
+            return recoverAfterRedisFailure(activityId, userId, requestId, unavailable);
+        }
         long code = result[0];
         if (code == 0) {
             message.setStockBucket((int) result[1]);
             dispatch(message);
             recordSuccess(message, message.getOrderId(), start);
-            return message.getOrderId();
+            return new SeckillReceipt(message.getOrderId(), PROVISIONAL);
         }
         if (code == 1) {
-            String previous = redisReceipt(activityId, message.getUserId(), requestId);
+            SeckillReceipt previous = redisFirstReceipt(activityId, userId, requestId, false);
+            if (previous != null) {
+                return previous;
+            }
+        }
+        if (code == -5 || code == -1 || code == -4) {
+            SeckillReceipt previous = sqlReceipt(activityId, userId, requestId);
             if (previous != null) {
                 return previous;
             }
@@ -230,13 +263,62 @@ public class SeckillServiceImpl implements SeckillService {
 
     @Override
     public String findReceipt(Long activityId, String requestId) {
+        SeckillReceipt receipt = lookupReceipt(activityId, requestId);
+        return receipt != null ? receipt.orderId() : null;
+    }
+
+    @Override
+    public SeckillReceipt lookupReceipt(Long activityId, String requestId) {
         validateRequestId(requestId);
         long userId = UserContext.getRequired();
         if (admissionMode.redisSharded()) {
-            String receipt = redisReceipt(activityId, userId, requestId);
-            return receipt != null ? receipt : admissions.receipt(activityId, userId, requestId);
+            return redisFirstReceipt(activityId, userId, requestId, true);
         }
-        return durableReceipt(activityId, userId, requestId);
+        SeckillReceipt receipt;
+        try {
+            receipt = sqlReceipt(activityId, userId, requestId);
+        } catch (DataAccessException unavailable) {
+            SeckillReceipt legacy = redisReceipt(activityId, userId, requestId);
+            if (legacy == null) {
+                throw unavailable;
+            }
+            return legacy;
+        }
+        return receipt != null ? receipt : redisReceipt(activityId, userId, requestId);
+    }
+
+    private SeckillReceipt redisFirstReceipt(long activityId, long userId, String requestId, boolean fallbackIfMissing) {
+        SeckillReceipt receipt;
+        try {
+            receipt = redisReceipt(activityId, userId, requestId);
+        } catch (DataAccessException unavailable) {
+            return recoverAfterRedisFailure(activityId, userId, requestId, unavailable);
+        }
+        return receipt != null || !fallbackIfMissing ? receipt : sqlReceipt(activityId, userId, requestId);
+    }
+
+    private SeckillReceipt recoverAfterRedisFailure(long activityId, long userId, String requestId, DataAccessException failure) {
+        SeckillReceipt receipt = sqlReceipt(activityId, userId, requestId);
+        if (receipt == null) {
+            throw failure;
+        }
+        return receipt;
+    }
+
+    private SeckillReceipt soldOutReceipt(long activityId, long userId, String requestId) {
+        if (requestId == null) {
+            return null;
+        }
+        SeckillReservationStore.RequestReceipt previous;
+        try {
+            previous = reservations.findRequestReceiptWithStatus(activityId, userId, requestId);
+        } catch (DataAccessException unavailable) {
+            return recoverAfterRedisFailure(activityId, userId, requestId, unavailable);
+        }
+        if (previous.orderId() != null) {
+            return new SeckillReceipt(previous.orderId(), PROVISIONAL);
+        }
+        return RedisKey.STATUS_ACTIVE.equals(previous.activityStatus()) ? null : sqlReceipt(activityId, userId, requestId);
     }
 
     private void validateRequestId(String requestId) {
@@ -245,13 +327,19 @@ public class SeckillServiceImpl implements SeckillService {
         }
     }
 
-    private String durableReceipt(long activityId, long userId, String requestId) {
-        String receipt = admissions.receipt(activityId, userId, requestId);
+    private SeckillReceipt durableFirstReceipt(long activityId, long userId, String requestId) {
+        SeckillReceipt receipt = sqlReceipt(activityId, userId, requestId);
         return receipt != null ? receipt : redisReceipt(activityId, userId, requestId);
     }
 
-    private String redisReceipt(long activityId, long userId, String requestId) {
-        return requestId == null ? null : reservations.findRequestReceipt(activityId, userId, requestId);
+    private SeckillReceipt sqlReceipt(long activityId, long userId, String requestId) {
+        String receipt = requestId == null ? null : admissions.receipt(activityId, userId, requestId);
+        return receipt == null ? null : new SeckillReceipt(receipt, DURABLY_ACCEPTED);
+    }
+
+    private SeckillReceipt redisReceipt(long activityId, long userId, String requestId) {
+        String receipt = requestId == null ? null : reservations.findRequestReceipt(activityId, userId, requestId);
+        return receipt == null ? null : new SeckillReceipt(receipt, PROVISIONAL);
     }
 
     /**
@@ -266,6 +354,11 @@ public class SeckillServiceImpl implements SeckillService {
 
     public String keyedSeckillBlockHandler(Long activityId, String requestId, BlockException e) {
         return seckillBlockHandler(activityId, e);
+    }
+
+    public SeckillReceipt purchaseBlockHandler(Long activityId, String requestId, BlockException e) {
+        metrics.recordRejected();
+        throw new BizException(ResultCode.TOO_MANY_REQUESTS);
     }
 
     @Override

@@ -3,7 +3,11 @@ import { ElMessage } from 'element-plus'
 import type { R } from '@/types'
 
 export type PurchaseSession = { userId: string; token: string }
-type RequestConfig = Parameters<AxiosInstance['request']>[0] & { suppressErrorToast?: boolean; purchaseSession?: PurchaseSession }
+type RequestConfig = Parameters<AxiosInstance['request']>[0] & {
+  suppressErrorToast?: boolean
+  purchaseSession?: PurchaseSession
+  rawResponse?: boolean
+}
 
 export class RequestFailure extends Error {
   constructor(message: string, readonly status?: number, readonly code?: number, readonly retryAfter?: string,
@@ -58,14 +62,15 @@ http.interceptors.request.use((config) => {
 })
 
 http.interceptors.response.use(
-  (response: AxiosResponse<R<unknown>>) => {
+  (response: AxiosResponse<unknown>) => {
     checkedPurchaseSession(response.config)
-    const body = response.data
-    // 网关/服务错误通常是非 2xx，走 error 分支；业务码非 0 在这里统一提示
-    if (body && typeof body === 'object' && 'code' in body && body.code !== 0) {
-      const message = body.message || '请求失败'
-      if (!(response.config as RequestConfig).suppressErrorToast && !response.config.signal?.aborted) ElMessage.error(message)
-      return Promise.reject(new RequestFailure(message, response.status, body.code))
+    const config = response.config as RequestConfig
+    if (config.rawResponse) return response
+    const body = isEnvelope(response.data) ? response.data : undefined
+    if (!body || body.code !== 0) {
+      const message = body?.message || (body ? '请求失败' : '服务响应格式无效')
+      if (!config.suppressErrorToast && !config.signal?.aborted) ElMessage.error(message)
+      return Promise.reject(new RequestFailure(message, response.status, body?.code))
     }
     return response
   },
@@ -94,9 +99,18 @@ http.interceptors.response.use(
   },
 )
 
-/** 取出业务 data */
+function isEnvelope(body: unknown): body is R<unknown> {
+  return body != null && typeof body === 'object' && 'code' in body
+    && typeof body.code === 'number' && Number.isInteger(body.code)
+}
+
+export function requestEnvelope<T>(config: RequestConfig): Promise<AxiosResponse<R<T>>> {
+  return http.request<R<T>>(config)
+}
+
 export async function request<T>(config: RequestConfig): Promise<T> {
-  const res = await http.request<R<T>>(config)
+  if (config.rawResponse) return (await http.request<T>(config)).data
+  const res = await requestEnvelope<T>(config)
   return res.data.data
 }
 

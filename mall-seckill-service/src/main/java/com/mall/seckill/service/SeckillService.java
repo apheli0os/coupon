@@ -1,6 +1,7 @@
 package com.mall.seckill.service;
 
 import com.mall.seckill.domain.vo.SeckillResultVO;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 
 public interface SeckillService {
 
@@ -9,7 +10,11 @@ public interface SeckillService {
 
     String seckill(Long activityId, String requestId);
 
+    SeckillReceipt purchase(Long activityId, String requestId);
+
     String findReceipt(Long activityId, String requestId);
+
+    SeckillReceipt lookupReceipt(Long activityId, String requestId);
 
     /** 轮询抢购结果 */
     SeckillResultVO result(Long activityId, String orderId);

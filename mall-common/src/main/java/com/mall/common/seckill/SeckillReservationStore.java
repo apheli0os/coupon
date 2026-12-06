@@ -26,6 +26,8 @@ public class SeckillReservationStore {
 
     public record ReleasedReservation(long activityId, String orderId, long userId, ReleaseReason reason) { }
 
+    public record RequestReceipt(String orderId, String activityStatus) { }
+
     private static final long PENDING_MILLIS = Duration.ofSeconds(RedisKey.TOKEN_TTL_SECONDS).toMillis();
     private static final long PROCESSING_RETRY_MILLIS = Duration.ofSeconds(30).toMillis();
     private static final int RESERVATION_BATCH_SIZE = 256;
@@ -40,6 +42,15 @@ public class SeckillReservationStore {
 
     public String findRequestReceipt(Long activityId, long userId, String requestId) {
         return redis.opsForValue().get(RedisKey.seckillRequestReceipt(activityId, userId, requestId));
+    }
+
+    public RequestReceipt findRequestReceiptWithStatus(long activityId, long userId, String requestId) {
+        List<String> values = redis.opsForValue().multiGet(List.of(
+                RedisKey.seckillRequestReceipt(activityId, userId, requestId), RedisKey.seckillStatus(activityId)));
+        if (values == null || values.size() != 2) {
+            throw new IllegalStateException("Missing Redis receipt and admission status response");
+        }
+        return new RequestReceipt(values.get(0), values.get(1));
     }
 
     public long[] reserve(SeckillOrderMessage message, String requestId, Duration receiptTtl) {

@@ -17,12 +17,14 @@ import io.prometheus.client.exporter.common.TextFormat;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -164,7 +166,7 @@ class AdmissionInventoryTest {
     }
 
     @Test
-    void mirrorRollbackCommitsTheFreezeAndWithholdsTheReceipt() {
+    void anUnsafeProjectionRollsBackWithoutFreezingTheLedger() {
         when(lua.execute(anyString(), anyList(), any(Object[].class))).thenReturn(List.of(0L, 0L));
         assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, null)).getCode());
@@ -173,7 +175,59 @@ class AdmissionInventoryTest {
         events.verify(rows).advance(10, 0, false);
         events.verify(lua).execute(anyString(), anyList(), any(Object[].class));
         events.verify(manager).rollback(any());
-        events.verify(rows).freezeAt(10, 3);
+        verify(rows, never()).freeze(10);
+    }
+
+    @Test
+    void postProjectionPrimaryFailureAllowsSameKeyPurchaseAndConservesCommittedStock() {
+        var sql = new AtomicReference<>(open);
+        var mirror = new AtomicReference<>(open);
+        var next = new AtomicReference<AdmissionMapper.Inventory>();
+        var uncommittedReceipt = new AtomicReference<String>();
+        var committedReceipt = new AtomicReference<String>();
+        when(rows.lock(10)).thenAnswer(call -> sql.get());
+        when(rows.purchaseContext(10, 20, "key", "sku"))
+                .thenAnswer(call -> context(committedReceipt.get(), committedReceipt.get(), true));
+        doAnswer(call -> {
+            uncommittedReceipt.set(call.getArgument(3));
+            return null;
+        }).when(rows).accept(eq(10L), eq(20L), eq("key"), anyString(), anyString());
+        doAnswer(call -> {
+            next.set(new AdmissionMapper.Inventory(10, call.getArgument(1), sql.get().revision() + 1, call.getArgument(2)));
+            return null;
+        }).when(rows).advance(eq(10L), eq(0), eq(false));
+        when(lua.execute(eq("lua/seckill_admission_projection.lua"), anyList(),
+                eq("change"), eq(3L), eq(1), eq(4L), eq(0), any(Long.class))).thenAnswer(call -> {
+            mirror.set(next.get());
+            return List.of(1L, 0L);
+        });
+        doAnswer(call -> {
+            assertEquals(4, mirror.get().revision());
+            assertEquals(0, mirror.get().remaining());
+            next.set(null);
+            uncommittedReceipt.set(null);
+            throw new TransactionSystemException("primary lost before SQL commit");
+        }).doAnswer(call -> {
+            sql.set(next.getAndSet(null));
+            committedReceipt.set(uncommittedReceipt.getAndSet(null));
+            return null;
+        }).doNothing().when(manager).commit(any());
+
+        assertThrows(TransactionSystemException.class, () -> service.accept(message, "key"));
+        assertEquals(open, sql.get());
+        assertEquals(4, mirror.get().revision());
+        assertNull(committedReceipt.get());
+
+        message.setOrderId("failover-order");
+        assertEquals("failover-order", service.accept(message, "key"));
+        message.setOrderId("replay-candidate");
+        assertEquals("failover-order", service.accept(message, "key"));
+        assertEquals(sql.get(), mirror.get());
+        assertFalse(sql.get().frozen());
+        int committedActiveOrders = 1 + (committedReceipt.get() == null ? 0 : 1);
+        assertEquals(activity.getTotalStock(), sql.get().remaining() + committedActiveOrders);
+        verify(rows, never()).freeze(10);
+        verify(rows, times(2)).advance(10, 0, false);
     }
 
     @Test
@@ -182,7 +236,7 @@ class AdmissionInventoryTest {
         assertThrows(IllegalStateException.class, () -> service.accept(message, "key"));
         verify(manager).rollback(any());
         verifyNoInteractions(lua);
-        verify(rows, never()).freezeAt(10, 3);
+        verify(rows, never()).freeze(10);
         assertTrue(metrics.find(AdmissionPathMetrics.NAME).timers().stream().allMatch(timer -> timer.count() == 0));
     }
 
@@ -244,7 +298,7 @@ class AdmissionInventoryTest {
         assertFalse(service.release(10,20,"order"));
         verify(rows).release("order");
         verify(rows).advance(10,2,false);
-        verify(rows).freeze(10);
+        verify(rows, never()).freeze(10);
         verify(skus).returnAfterClose(10);
     }
 

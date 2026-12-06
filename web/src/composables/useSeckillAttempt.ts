@@ -1,15 +1,17 @@
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { seckillBuy, seckillReceipt, seckillResult } from '@/api'
 import { RequestFailure, PurchaseSessionChanged, matchesPurchaseSession, isPurchaseSessionStorageKey } from '@/api/request'
-import type { SeckillResult } from '@/types'
+import type { SeckillReceipt, SeckillReceiptState, SeckillResult } from '@/types'
 
 type Scope = { userId: string; activityId: string; token: string }
-type Attempt = { requestId: string; orderId?: string; rejectionConfirmed?: true }
+type Receipt = { orderId: string; state?: SeckillReceiptState }
+type Attempt = { requestId: string; orderId?: string; state?: SeckillReceiptState; rejectionConfirmed?: true }
 type Run = { scope: Scope; controller: AbortController; deadline: number }
 type Operations = { buy: typeof seckillBuy; receipt: typeof seckillReceipt; result: typeof seckillResult }
 const liveOperations = { buy: seckillBuy, receipt: seckillReceipt, result: seckillResult }
 const maxAutoQueries = 14
 const readWindowMs = 65_000
+const receiptUnavailable = '暂时无法查询本次回执，请重新登录或稍后重试。'
 
 export function isConfirmedRejection(error: unknown) {
   if (!(error instanceof RequestFailure)) return false
@@ -34,6 +36,17 @@ function unknownStock(order: SeckillResult | null) {
   return order?.orderStatus === 2 && order.stockRestored == null
 }
 
+function knownReceiptState(value: unknown): SeckillReceiptState | undefined {
+  if (value === 'PROVISIONAL' || value === 'DURABLY_ACCEPTED') return value
+  return undefined
+}
+
+function readReceipt(value: SeckillReceipt | string | null): Receipt | undefined {
+  const orderId = typeof value === 'string' ? value : value?.orderId
+  if (typeof orderId !== 'string' || !orderId) return undefined
+  return { orderId, state: typeof value === 'string' ? undefined : knownReceiptState(value?.state) }
+}
+
 export function useSeckillAttempt(
   getScope: () => Scope,
   operations: Operations = liveOperations,
@@ -50,7 +63,7 @@ export function useSeckillAttempt(
     try {
       const stored = JSON.parse(getStorage().getItem(attemptKey.value) ?? 'null')
       if (typeof stored?.requestId === 'string' && (stored.orderId === undefined || typeof stored.orderId === 'string')) {
-        return { requestId: stored.requestId, orderId: stored.orderId,
+        return { requestId: stored.requestId, orderId: stored.orderId, state: knownReceiptState(stored.state),
           rejectionConfirmed: stored.rejectionConfirmed === true ? true : undefined }
       }
     } catch { }
@@ -61,6 +74,7 @@ export function useSeckillAttempt(
     try { return getStorage().getItem('mall:seckill:receipt:' + suffix.value) ?? undefined }
     catch { return undefined }
   })
+  const receiptState = computed(() => receipt.value ? attempt.value?.state : undefined)
   const result = ref<SeckillResult | null>(null)
   const notice = ref('')
   const buying = ref(false)
@@ -151,34 +165,38 @@ export function useSeckillAttempt(
       retry(run, nextRound, () => void pollOrder(run, expected, nextRound + 1), '订单已取消，等待归还库存…',
         '订单已取消，库存尚未确认归还，可以稍后重新查询。')
     } else {
-      retry(run, round, () => void pollOrder(run, expected, round + 1), '等待订单生成…',
-        expected ? '暂未查到本次订单，可以稍后重新查询。' : '暂未查到此活动的订单。')
+      const state = receiptState.value
+      const waiting = state === 'DURABLY_ACCEPTED' ? '请求已持久受理，等待订单生成…'
+        : state === 'PROVISIONAL' ? '库存暂扣处理中，正在查询订单…' : '正在确认订单状态…'
+      const stopped = state === 'DURABLY_ACCEPTED' ? '请求已持久受理，订单尚未生成。可以稍后重新查询。'
+        : expected ? '暂未查到本次订单，可以稍后重新查询。' : '暂未查到此活动的订单。'
+      retry(run, round, () => void pollOrder(run, expected, round + 1), waiting, stopped)
     }
   }
 
-  function followOrder(run: Run, requestId: string, orderId: string) {
-    saveAttempt({ requestId, orderId })
-    notice.value = '已取得抢购回执，正在查询订单。'
+  function followOrder(run: Run, requestId: string, found: Receipt) {
+    saveAttempt({ requestId, ...found })
+    notice.value = '正在查询本次订单。'
     run.deadline = Date.now() + readWindowMs
-    void pollOrder(run, orderId)
+    void pollOrder(run, found.orderId)
   }
 
   async function pollReceipt(run: Run, requestId: string, round = 1) {
     checking.value = true
-    let found: string | null = null
+    let found: Receipt | undefined
     try {
-      found = await operations.receipt(run.scope.activityId, requestId, run.controller.signal, run.scope)
+      found = readReceipt(await operations.receipt(run.scope.activityId, requestId, run.controller.signal, run.scope))
     } catch (failure) {
       if (!current(run, failure)) return
       if (stopReading(failure)) {
-        notice.value = '暂时无法查询本次回执，请重新登录或稍后重试。'
+        notice.value = receiptUnavailable
         return
       }
     } finally {
       if (current(run)) checking.value = false
     }
     if (!current(run)) return
-    if (typeof found === 'string' && found) {
+    if (found) {
       followOrder(run, requestId, found)
       return
     }
@@ -190,7 +208,7 @@ export function useSeckillAttempt(
     if (!enabled.value || buying.value) return
     if (!sessionMatches(scope.value)) { invalidateSession(); return }
     const run = start()
-    if (attempt.value && !receipt.value) return pollReceipt(run, attempt.value.requestId)
+    if (attempt.value && !receipt.value && !attempt.value.rejectionConfirmed) return pollReceipt(run, attempt.value.requestId)
     const expected = receipt.value ?? (awaitingStock(result.value) ? result.value?.orderId : undefined)
     return pollOrder(run, expected, expected ? 1 : 0)
   }
@@ -217,16 +235,17 @@ export function useSeckillAttempt(
       const signal = run.controller.signal
       const original = existing ? await operations.receipt(run.scope.activityId, requestId, signal, run.scope) : null
       if (!current(run)) return
-      if (typeof original === 'string' && original) {
-        followOrder(run, requestId, original)
+      const priorReceipt = readReceipt(original)
+      if (priorReceipt) {
+        followOrder(run, requestId, priorReceipt)
         return
       }
       if (original !== null) throw new Error('无法确认原请求回执')
       submitted = true
-      const orderId = await operations.buy(run.scope.activityId, requestId, signal, run.scope)
+      const found = readReceipt(await operations.buy(run.scope.activityId, requestId, signal, run.scope))
       if (!current(run)) return
-      if (typeof orderId !== 'string' || !orderId) throw new Error('未收到有效回执')
-      followOrder(run, requestId, orderId)
+      if (!found) throw new Error('未收到有效回执')
+      followOrder(run, requestId, found)
     } catch (failure) {
       if (!current(run, failure)) return
       if ((!submitted && existing?.rejectionConfirmed)
@@ -240,9 +259,13 @@ export function useSeckillAttempt(
         notice.value = failure instanceof Error ? failure.message : '本次请求未受理，可使用原请求重试。'
         return
       }
+      if (stopReading(failure)) {
+        notice.value = receiptUnavailable
+        return
+      }
       notice.value = '暂未收到回执，正在查询原请求…'
       run.deadline = Date.now() + readWindowMs
-      if (!stopReading(failure)) void pollReceipt(run, requestId)
+      void pollReceipt(run, requestId)
     } finally {
       if (current(run)) buying.value = false
     }
@@ -273,5 +296,5 @@ export function useSeckillAttempt(
     stop()
   })
 
-  return { attempt, receipt, result, notice, buying, checking, canRebuy, query, buy }
+  return { attempt, receipt, receiptState, result, notice, buying, checking, canRebuy, query, buy }
 }

@@ -5,14 +5,22 @@ import com.mall.common.ResultCode;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.TransactionSystemException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.MissingRequestHeaderException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.HandlerMapping;
 
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -23,12 +31,25 @@ import java.util.stream.Collectors;
 public class GlobalExceptionHandler {
 
     private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
+    private static final String SECKILL_BUY_PATTERN = "/api/seckill/{activityId}/buy";
+    private static final Set<Integer> COUNTED_SECKILL_REJECTIONS = Set.of(
+            ResultCode.SECKILL_SOLD_OUT.getCode(),
+            ResultCode.SECKILL_DUPLICATE.getCode(),
+            ResultCode.TOO_MANY_REQUESTS.getCode());
 
     @ExceptionHandler(BizException.class)
     public R<Void> handleBizException(BizException e, HttpServletRequest request, HttpServletResponse response) {
-        log.warn("业务异常 uri={} code={} msg={}", request.getRequestURI(), e.getCode(), e.getMessage());
+        if (e.getCause() != null || !isCountedRejection(e.getCode(), request)) {
+            log.warn("业务异常 uri={} code={} msg={}", request.getRequestURI(), e.getCode(), e.getMessage(), e.getCause());
+        }
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(e.getCode()));
         return R.fail(e.getCode(), e.getMessage());
+    }
+
+    private static boolean isCountedRejection(int code, HttpServletRequest request) {
+        return code == ResultCode.DUPLICATE_SUBMIT.getCode()
+                || COUNTED_SECKILL_REJECTIONS.contains(code)
+                && SECKILL_BUY_PATTERN.equals(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
@@ -41,12 +62,21 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler({MissingServletRequestParameterException.class,
+            MissingRequestHeaderException.class,
             MethodArgumentTypeMismatchException.class,
             HttpMessageNotReadableException.class,
             IllegalArgumentException.class})
     public R<Void> handleParamException(Exception e, HttpServletResponse response) {
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.PARAM_ERROR.getCode()));
         return R.fail(ResultCode.PARAM_ERROR.getCode(), e.getMessage());
+    }
+
+    @ExceptionHandler({DataAccessException.class, CannotCreateTransactionException.class, TransactionSystemException.class})
+    public ResponseEntity<R<Void>> handleDataAccessException(RuntimeException e, HttpServletRequest request) {
+        log.error("存储异常 uri={}", request.getRequestURI(), e);
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .header(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.SYSTEM_ERROR.getCode()))
+                .body(R.fail(ResultCode.SYSTEM_ERROR));
     }
 
     @ExceptionHandler(Exception.class)

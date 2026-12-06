@@ -2,15 +2,18 @@ package com.mall.seckill.service.impl;
 
 import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.seckill.SeckillReservationStore.RequestReceipt;
 import com.mall.common.util.IdGenerator;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.SeckillSoldOutGate;
@@ -20,6 +23,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.RedisSystemException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 
@@ -30,6 +36,7 @@ import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -107,7 +114,7 @@ class ShardedSeckillTest {
             return send;
         });
 
-        assertEquals(ORDER, service.seckill(ACTIVITY, REQUEST));
+        assertEquals(new SeckillReceipt(ORDER, SeckillReceipt.State.PROVISIONAL), service.purchase(ACTIVITY, REQUEST));
         assertFalse(send.isDone());
         send.complete(null);
         verify(reservations, never()).confirmClaimOrRelease(ACTIVITY, ORDER);
@@ -134,7 +141,8 @@ class ShardedSeckillTest {
                 assertThrows(BizException.class, () -> service.seckill(ACTIVITY)).getCode());
         verifyNoInteractions(activities, reservations, admissions, ids, skus, kafka);
 
-        when(reservations.findRequestReceipt(ACTIVITY, USER, REQUEST)).thenReturn("original").thenReturn(null);
+        when(reservations.findRequestReceiptWithStatus(ACTIVITY, USER, REQUEST))
+                .thenReturn(new RequestReceipt("original", RedisKey.STATUS_ACTIVE), new RequestReceipt(null, RedisKey.STATUS_ACTIVE));
         assertEquals("original", service.seckill(ACTIVITY, REQUEST));
         assertCode(ResultCode.SECKILL_SOLD_OUT, REQUEST);
         assertCode(ResultCode.PARAM_ERROR, "invalid key");
@@ -152,6 +160,52 @@ class ShardedSeckillTest {
     }
 
     @Test
+    void soldOutGateCanReplayAnOriginalDurableReceiptAfterCutover() {
+        when(gate.isSoldOut(ACTIVITY)).thenReturn(true);
+        when(reservations.findRequestReceiptWithStatus(ACTIVITY, USER, REQUEST)).thenReturn(new RequestReceipt(null, "D:3:1"));
+        when(admissions.receipt(ACTIVITY, USER, REQUEST)).thenReturn("durable");
+        assertEquals(new SeckillReceipt("durable", SeckillReceipt.State.DURABLY_ACCEPTED), service.purchase(ACTIVITY, REQUEST));
+        verifyNoInteractions(activities, ids, skus, kafka);
+    }
+
+    @Test
+    void durableRedisStatusCanOnlyReplaySqlAndCannotDispatchAnotherOrder() {
+        reserve(-5, -1);
+        when(admissions.receipt(ACTIVITY, USER, REQUEST)).thenReturn("durable", (String) null);
+        assertEquals(new SeckillReceipt("durable", SeckillReceipt.State.DURABLY_ACCEPTED), service.purchase(ACTIVITY, REQUEST));
+        assertCode(ResultCode.SECKILL_SYSTEM_BUSY, REQUEST);
+        verifyNoInteractions(kafka);
+    }
+
+    @Test
+    void redisReadOrReserveFailureCanRecoverFromSqlWithoutSubmittingAgain() {
+        var unavailable = new RedisConnectionFailureException("Redis offline");
+        when(admissions.receipt(ACTIVITY, USER, REQUEST)).thenReturn("durable", "durable", null);
+        when(reservations.findRequestReceipt(ACTIVITY, USER, REQUEST)).thenThrow(unavailable);
+        when(reservations.reserve(any(), eq(REQUEST), any())).thenThrow(unavailable);
+
+        var expected = new SeckillReceipt("durable", SeckillReceipt.State.DURABLY_ACCEPTED);
+        assertEquals(expected, service.lookupReceipt(ACTIVITY, REQUEST));
+        assertEquals(expected, service.purchase(ACTIVITY, REQUEST));
+        assertSame(unavailable, assertThrows(RedisConnectionFailureException.class,
+                () -> service.purchase(ACTIVITY, REQUEST)));
+        verifyNoInteractions(kafka);
+    }
+
+    @Test
+    void cacheRedisFailureCanReplayButSqlActivityFailureDoesNotTryAnotherSqlOperation() {
+        var unavailable = new DataAccessResourceFailureException("SQL offline");
+        when(activities.getDetail(ACTIVITY)).thenThrow(new RedisSystemException("Redis cache offline", null))
+                .thenThrow(unavailable);
+        when(admissions.receipt(ACTIVITY, USER, REQUEST)).thenReturn("durable");
+        assertEquals("durable", service.seckill(ACTIVITY, REQUEST));
+        assertSame(unavailable, assertThrows(DataAccessResourceFailureException.class,
+                () -> service.purchase(ACTIVITY, REQUEST)));
+        verify(admissions).receipt(ACTIVITY, USER, REQUEST);
+        verifyNoInteractions(kafka);
+    }
+
+    @Test
     void aRedisActivationCannotAdmitWhileTheDatabaseStillShowsADraft() {
         activity.setStatus(0);
         assertCode(ResultCode.SECKILL_NOT_STARTED, REQUEST);
@@ -166,7 +220,8 @@ class ShardedSeckillTest {
         when(reservations.findRequestReceipt(ACTIVITY, USER, REQUEST)).thenReturn("original").thenReturn(null);
         assertEquals("original", service.seckill(ACTIVITY, REQUEST));
         assertCode(ResultCode.SECKILL_ENDED, REQUEST);
-        verifyNoInteractions(admissions, ids, skus, kafka);
+        verify(admissions).receipt(ACTIVITY, USER, REQUEST);
+        verifyNoInteractions(ids, skus, kafka);
     }
 
     @ParameterizedTest
@@ -175,7 +230,12 @@ class ShardedSeckillTest {
     void rejectionCodesDoNotSendAndOnlySoldOutInstallsAGate(long code, ResultCode result) {
         reserve(code, -1);
         assertCode(result, REQUEST);
-        verifyNoInteractions(admissions, kafka);
+        if (code == -1 || code == -4) {
+            verify(admissions).receipt(ACTIVITY, USER, REQUEST);
+        } else {
+            verifyNoInteractions(admissions);
+        }
+        verifyNoInteractions(kafka);
         if (result == ResultCode.SECKILL_SOLD_OUT) {
             verify(gate).markSoldOut(ACTIVITY);
             verify(metrics).recordSoldOut();

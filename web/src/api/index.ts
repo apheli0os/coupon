@@ -1,8 +1,8 @@
-import { request, getToken, type PurchaseSession } from './request'
+import { request, requestEnvelope, RequestFailure, getToken, type PurchaseSession } from './request'
 import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
   UserCoupon, CouponQuoteResponse,
-  SeckillActivity, SeckillActivityCreate, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
+  SeckillActivity, SeckillActivityCreate, SeckillReceipt, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
 } from '@/types'
 
 export async function demoLogin(userId: string | number, role = 'USER', secret = ''): Promise<string> {
@@ -18,7 +18,7 @@ export async function demoLogin(userId: string | number, role = 'USER', secret =
 }
 
 export function health(port = 8080): Promise<unknown> {
-  return request({ url: `http://localhost:${port}/actuator/health`, method: 'get' })
+  return request({ url: `http://localhost:${port}/actuator/health`, method: 'get', rawResponse: true })
 }
 
 export const listTemplates = () => request<CouponTemplate[]>({ url: '/api/coupon/templates', method: 'get' })
@@ -51,18 +51,38 @@ export const getActivityPage = (activeOnly: boolean, beforeId?: string) =>
 export const getActivity = (id: string) => request<SeckillActivity>({ url: `/api/seckill/activities/${id}`, method: 'get' })
 export const createActivity = (data: SeckillActivityCreate) => request<string>({ url: '/api/seckill/activities', method: 'post', data })
 export const publishActivity = (id: string) => request<void>({ url: `/api/seckill/activities/${id}/publish`, method: 'post' })
-export const seckillBuy = (activityId: string, requestId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<string>({
-  url: `/api/seckill/${activityId}/buy`, method: 'post', headers: { 'Idempotency-Key': requestId },
-  signal, purchaseSession, suppressErrorToast: true,
-})
+function isSeckillReceipt(data: unknown): data is SeckillReceipt {
+  return data != null && typeof data === 'object' && 'orderId' in data && 'state' in data
+    && typeof data.orderId === 'string' && !!data.orderId
+    && (data.state === 'PROVISIONAL' || data.state === 'DURABLY_ACCEPTED')
+}
+
+export async function seckillBuy(activityId: string, requestId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {
+  const response = await requestEnvelope<unknown>({
+    url: `/api/seckill/${activityId}/buy`, method: 'post', params: { receiptVersion: 2 }, headers: { 'Idempotency-Key': requestId },
+    signal, purchaseSession, suppressErrorToast: true,
+  })
+  const receipt = response.data.data
+  if (response.status === 200 && typeof receipt === 'string' && receipt) return receipt
+  if (isSeckillReceipt(receipt) && response.status === (receipt.state === 'PROVISIONAL' ? 202 : 200)) return receipt
+  throw new RequestFailure('抢购回执格式或状态无效', response.status)
+}
 export const seckillResult = (activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<SeckillResult>({
   url: '/api/seckill/result', method: 'get', params: { activityId, orderId },
   signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
 })
-export const seckillReceipt = (activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<string | null>({
-  url: `/api/seckill/${activityId}/receipt`, method: 'get', headers: { 'Idempotency-Key': requestId },
-  signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
-})
+export async function seckillReceipt(activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {
+  const response = await requestEnvelope<unknown>({
+    url: `/api/seckill/${activityId}/receipt`, method: 'get', params: { receiptVersion: 2 }, headers: { 'Idempotency-Key': requestId },
+    signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
+  })
+  const receipt = response.data.data
+  if (response.status === 200) {
+    if (receipt == null) return null
+    if ((typeof receipt === 'string' && receipt) || isSeckillReceipt(receipt)) return receipt
+  }
+  throw new RequestFailure('查询回执格式或状态无效', response.status)
+}
 
 export const listOrders = (params: OrderListQuery, allOrders: boolean) => request<OrderListPage>({
   url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,

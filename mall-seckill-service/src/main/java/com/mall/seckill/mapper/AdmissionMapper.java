@@ -62,9 +62,6 @@ public interface AdmissionMapper {
     @Update("UPDATE seckill_admission_inventory SET frozen=TRUE WHERE activity_id=#{id}")
     void freeze(long id);
 
-    @Update("UPDATE seckill_admission_inventory SET frozen=TRUE WHERE activity_id=#{id} AND revision=#{revision}")
-    int freezeAt(@Param("id") long id, @Param("revision") long revision);
-
     @Update("UPDATE seckill_admission_inventory SET remaining=#{remaining},revision=revision+1,frozen=#{frozen} WHERE activity_id=#{id}")
     void advance(@Param("id") long id, @Param("remaining") int remaining, @Param("frozen") boolean frozen);
 

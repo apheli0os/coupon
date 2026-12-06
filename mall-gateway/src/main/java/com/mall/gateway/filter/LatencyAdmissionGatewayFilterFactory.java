@@ -1,5 +1,7 @@
 package com.mall.gateway.filter;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -20,19 +22,23 @@ import reactor.core.publisher.SignalType;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Pattern;
 
 @Component
 public class LatencyAdmissionGatewayFilterFactory
         extends AbstractGatewayFilterFactory<LatencyAdmissionGatewayFilterFactory.Config> {
 
     private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
+    private static final Pattern ACTIVITY_BUY_PATH = Pattern.compile("^/api/seckill/([0-9]{1,19})/buy/?$");
 
     private final MeterRegistry metrics;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
-    private final ConcurrentMap<String, AdaptiveConcurrencyLimiter> routes = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, RouteLimiters> routes = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, AtomicInteger> enforcement = new ConcurrentHashMap<>();
 
     public LatencyAdmissionGatewayFilterFactory(MeterRegistry metrics, ObjectProvider<KafkaBacklogGuard> backlogGuard) {
@@ -45,16 +51,21 @@ public class LatencyAdmissionGatewayFilterFactory
     public GatewayFilter apply(Config config) {
         AdaptiveConcurrencyLimiter.Policy policy = new AdaptiveConcurrencyLimiter.Policy(
                 config.minimum, config.initial, config.maximum, config.window, config.minSamples, config.target);
-        AdaptiveConcurrencyLimiter limiter = routes.computeIfAbsent(config.metricTag,
-                route -> new AdaptiveConcurrencyLimiter(policy, System::nanoTime));
+        RouteLimiters route = routes.computeIfAbsent(config.metricTag, tag -> RouteLimiters.create(policy, config.perActivity));
+        AdaptiveConcurrencyLimiter limiter = route.admission();
+        ActivityLimiters activities = route.activities();
         Gauge.builder("mall.gateway.adaptive.limit", limiter, AdaptiveConcurrencyLimiter::limit)
                 .tag("route", config.metricTag).register(metrics);
         Gauge.builder("mall.gateway.adaptive.inflight", limiter, AdaptiveConcurrencyLimiter::inFlight)
                 .tag("route", config.metricTag).register(metrics);
-        enforcement.computeIfAbsent(config.metricTag, route -> {
+        if (activities != null) {
+            Gauge.builder("mall.gateway.adaptive.activities", activities, ActivityLimiters::tracked)
+                    .tag("route", config.metricTag).register(metrics);
+        }
+        enforcement.computeIfAbsent(config.metricTag, tag -> {
             AtomicInteger value = new AtomicInteger();
             Gauge.builder("mall.gateway.adaptive.enforcing", value, AtomicInteger::get)
-                    .tag("route", route).register(metrics);
+                    .tag("route", tag).register(metrics);
             return value;
         }).set(config.enabled ? 1 : 0);
         Counter concurrencyRejected = rejectionCounter(config, "concurrency");
@@ -69,14 +80,43 @@ public class LatencyAdmissionGatewayFilterFactory
                 backlogRejected.increment();
                 return reject(exchange, HttpStatus.SERVICE_UNAVAILABLE, "订单处理暂时繁忙");
             }
+            Long activityId = activities == null ? null : activityId(exchange);
+            if (activities != null && activityId == null) {
+                return reject(exchange, HttpStatus.BAD_REQUEST, "无效的活动编号");
+            }
             if (!limiter.tryAcquire()) {
                 concurrencyRejected.increment();
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
+            if (activities != null && !activities.tryAcquire(activityId)) {
+                limiter.complete(0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+                concurrencyRejected.increment();
+                return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
+            }
             long start = System.nanoTime();
-            return Mono.defer(() -> chain.filter(exchange)).doFinally(signal ->
-                    limiter.complete(System.nanoTime() - start, outcome(exchange, signal)));
+            return Mono.defer(() -> chain.filter(exchange)).doFinally(signal -> {
+                long elapsed = System.nanoTime() - start;
+                var outcome = outcome(exchange, signal);
+                if (activities == null) {
+                    limiter.complete(elapsed, outcome);
+                } else {
+                    activities.complete(activityId, elapsed, outcome);
+                    limiter.complete(elapsed, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+                }
+            });
         });
+    }
+
+    private static Long activityId(ServerWebExchange exchange) {
+        var match = ACTIVITY_BUY_PATH.matcher(exchange.getRequest().getURI().getPath());
+        if (!match.matches()) {
+            return null;
+        }
+        try {
+            return Long.valueOf(match.group(1));
+        } catch (NumberFormatException outOfRange) {
+            return null;
+        }
     }
 
     private static boolean matches(Config config, ServerWebExchange exchange) {
@@ -119,10 +159,76 @@ public class LatencyAdmissionGatewayFilterFactory
         var response = exchange.getResponse();
         response.setStatusCode(status);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
-        response.getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
+        if (status != HttpStatus.BAD_REQUEST) {
+            response.getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
+        }
         byte[] body = ("{\"code\":" + status.value() + ",\"message\":\"" + message + "\"}")
                 .getBytes(StandardCharsets.UTF_8);
         return response.writeWith(Mono.just(response.bufferFactory().wrap(body)));
+    }
+
+    private record RouteLimiters(AdaptiveConcurrencyLimiter admission, ActivityLimiters activities) {
+        static RouteLimiters create(AdaptiveConcurrencyLimiter.Policy policy, boolean perActivity) {
+            if (!perActivity) {
+                return new RouteLimiters(new AdaptiveConcurrencyLimiter(policy, System::nanoTime), null);
+            }
+            int ceiling = policy.maximum();
+            var routePolicy = new AdaptiveConcurrencyLimiter.Policy(ceiling, ceiling, ceiling,
+                    policy.window(), policy.minSamples(), policy.target());
+            return new RouteLimiters(new AdaptiveConcurrencyLimiter(routePolicy, System::nanoTime), new ActivityLimiters(policy));
+        }
+    }
+
+    private static final class ActivityLimiters {
+        private final AdaptiveConcurrencyLimiter.Policy policy;
+        private final Map<Long, AdaptiveConcurrencyLimiter> active = new HashMap<>();
+        private final Cache<Long, AdaptiveConcurrencyLimiter> idle = Caffeine.newBuilder()
+                .maximumSize(1024)
+                .expireAfterAccess(Duration.ofMinutes(10))
+                .build();
+
+        private ActivityLimiters(AdaptiveConcurrencyLimiter.Policy route) {
+            if (route.maximum() < 2) {
+                throw new IllegalArgumentException("Per-activity limiting requires a route maximum of at least two");
+            }
+            this.policy = new AdaptiveConcurrencyLimiter.Policy(activityShare(route.minimum()),
+                    activityShare(route.initial()), activityShare(route.maximum()),
+                    route.window(), route.minSamples(), route.target());
+        }
+
+        private static int activityShare(int limit) {
+            return Math.max(1, limit / 4);
+        }
+
+        synchronized boolean tryAcquire(long id) {
+            var limiter = active.get(id);
+            if (limiter != null) {
+                return limiter.tryAcquire();
+            }
+            limiter = idle.asMap().remove(id);
+            if (limiter == null) {
+                limiter = new AdaptiveConcurrencyLimiter(policy, System::nanoTime);
+            }
+            if (limiter.tryAcquire()) {
+                active.put(id, limiter);
+                return true;
+            }
+            return false;
+        }
+
+        synchronized void complete(long id, long elapsed, AdaptiveConcurrencyLimiter.Outcome outcome) {
+            var limiter = active.get(id);
+            limiter.complete(elapsed, outcome);
+            if (limiter.inFlight() == 0) {
+                idle.put(id, limiter);
+                active.remove(id);
+            }
+        }
+
+        synchronized long tracked() {
+            idle.cleanUp();
+            return active.size() + idle.estimatedSize();
+        }
     }
 
     @Getter
@@ -130,6 +236,7 @@ public class LatencyAdmissionGatewayFilterFactory
     public static class Config {
         private boolean enabled = true;
         private boolean checkBacklog;
+        private boolean perActivity;
         private String onlyGetPath;
         private String metricTag = "default";
         private int minimum = 4;

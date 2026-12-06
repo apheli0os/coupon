@@ -1,62 +1,119 @@
 ---- MODULE SeckillAdmission ----
 EXTENDS Naturals, FiniteSets
-CONSTANTS Requests, Total
-VARIABLES accepted, active, pending, orders, released, receipt, frozen,
-          revision, mirror, remaining, mirrorRemaining, staged, lastReply
-vars == <<accepted, active, pending, orders, released, receipt, frozen,
-          revision, mirror, remaining, mirrorRemaining, staged, lastReply>>
+CONSTANTS Requests, OrderIds, Total
+VARIABLES mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply
+vars == <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply>>
+
+None == [id |-> 0, state |-> "NONE"]
+NoStage == [key |-> 0, id |-> 0, op |-> "NONE"]
+Reply(key, value) == [key |-> key, id |-> value.id, state |-> value.state]
+Projection(sequence, stock) == [kind |-> "SQL", revision |-> sequence, remaining |-> stock]
+Issued == {k \in Requests : receipt[k] # None}
+Unused(id) == \A k \in Issued : receipt[k].id # id
+CanReserve(k, id) == k \notin Issued /\ Unused(id) /\ remaining > 0
+SafeProjection == mirror.kind \in {"SQL", "MISSING"}
+
 Init ==
-  /\ accepted = {} /\ active = {} /\ pending = {} /\ orders = {} /\ released = {}
-  /\ receipt = [k \in Requests |-> 0] /\ remaining = Total
-  /\ revision = 0 /\ mirror = 0 /\ mirrorRemaining = Total
-  /\ frozen = FALSE /\ staged = 0 /\ lastReply = 0
-Project(k) ==
-  /\ k \notin accepted /\ staged = 0 /\ ~frozen /\ remaining > 0
-  /\ mirror = revision /\ mirrorRemaining = remaining
-  /\ staged' = k /\ mirror' = revision + 1 /\ mirrorRemaining' = remaining - 1
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, remaining, lastReply>>
-Commit ==
-  /\ staged # 0 /\ accepted' = accepted \cup {staged} /\ active' = active \cup {staged}
-  /\ pending' = pending \cup {staged}
-  /\ receipt' = [receipt EXCEPT ![staged] = staged]
-  /\ remaining' = remaining - 1 /\ revision' = revision + 1 /\ staged' = 0
-  /\ UNCHANGED <<orders, released, frozen, mirror, mirrorRemaining, lastReply>>
+  /\ mode \in {"REDIS", "SQL"}
+  /\ receipt = [k \in Requests |-> None]
+  /\ active = {} /\ pending = {} /\ orders = {} /\ released = {}
+  /\ remaining = Total /\ revision = 0
+  /\ mirror = Projection(0, Total)
+  /\ staged = NoStage /\ lastReply = Reply(0, None)
+
+Reserve(k, id) ==
+  /\ mode = "REDIS" /\ CanReserve(k, id)
+  /\ receipt' = [receipt EXCEPT ![k] = [id |-> id, state |-> "PROVISIONAL"]]
+  /\ active' = active \cup {k} /\ pending' = pending \cup {k}
+  /\ remaining' = remaining - 1 /\ lastReply' = Reply(k, receipt'[k])
+  /\ UNCHANGED <<mode, orders, released, revision, mirror, staged>>
+
+ReturnStock(k) ==
+  /\ active' = active \ {k} /\ released' = released \cup {k}
+  /\ pending' = pending \ {k} /\ remaining' = remaining + 1
+
+Expire(k) ==
+  /\ mode = "REDIS" /\ k \in active \ orders
+  /\ ReturnStock(k)
+  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply>>
+
+StagePurchase(k, id) ==
+  /\ mode = "SQL" /\ staged = NoStage /\ CanReserve(k, id) /\ SafeProjection
+  /\ staged' = [key |-> k, id |-> id, op |-> "PURCHASE"]
+  /\ mirror' = Projection(revision + 1, remaining - 1)
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply>>
+
+CommitPurchase ==
+  /\ staged.op = "PURCHASE"
+  /\ LET k == staged.key IN
+       /\ active' = active \cup {k} /\ pending' = pending \cup {k}
+       /\ receipt' = [receipt EXCEPT ![k] = [id |-> staged.id, state |-> "DURABLY_ACCEPTED"]]
+       /\ lastReply' = Reply(k, receipt'[k])
+  /\ remaining' = remaining - 1 /\ revision' = revision + 1 /\ staged' = NoStage
+  /\ UNCHANGED <<mode, orders, released, mirror>>
+
+StageRelease(k) ==
+  /\ mode = "SQL" /\ staged = NoStage /\ k \in active \cap orders
+  /\ staged' = [key |-> k, id |-> receipt[k].id, op |-> "RELEASE"]
+  /\ mirror' = IF SafeProjection THEN Projection(revision + 1, remaining + 1) ELSE mirror
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply>>
+
+CommitRelease ==
+  /\ staged.op = "RELEASE"
+  /\ ReturnStock(staged.key)
+  /\ revision' = revision + 1 /\ staged' = NoStage
+  /\ UNCHANGED <<mode, receipt, orders, mirror, lastReply>>
+
 Abort ==
-  /\ staged # 0 /\ staged' = 0
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, lastReply>>
+  /\ staged # NoStage /\ staged' = NoStage
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, lastReply>>
+
 Promote ==
-  /\ mirror' \in 0..mirror /\ mirrorRemaining' \in 0..Total
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, remaining, staged, lastReply>>
-Freeze ==
-  /\ staged = 0 /\ (mirror # revision \/ remaining # mirrorRemaining)
-  /\ frozen' = TRUE
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, revision, mirror, remaining, mirrorRemaining, staged, lastReply>>
-Repair ==
-  /\ staged = 0 /\ frozen /\ remaining + Cardinality(active) = Total
-  /\ frozen' = FALSE /\ mirror' = revision /\ mirrorRemaining' = remaining
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, revision, remaining, staged, lastReply>>
+  /\ mode = "SQL"
+  /\ \E sequence \in 0..revision, stock \in 0..Total :
+       mirror' \in {Projection(sequence, stock),
+                     [kind |-> "MISSING", revision |-> 0, remaining |-> 0],
+                     [kind |-> "BLOCKED", revision |-> 0, remaining |-> 0]}
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply>>
+
 Create(k) ==
-  /\ k \in pending /\ orders' = orders \cup {receipt[k]}
-  /\ UNCHANGED <<accepted, active, pending, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, staged, lastReply>>
+  /\ k \in pending \cap active
+  /\ orders' = orders \cup {k}
+  /\ UNCHANGED <<mode, receipt, active, pending, released, remaining, revision, mirror, staged, lastReply>>
+
 Confirm(k) ==
   /\ k \in orders /\ pending' = pending \ {k}
-  /\ UNCHANGED <<accepted, active, orders, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, staged, lastReply>>
-Release(k) ==
-  /\ k \in active \cap orders /\ staged = 0 /\ active' = active \ {k}
-  /\ released' = released \cup {k} /\ pending' = pending \ {k}
-  /\ revision' = revision + 1 /\ remaining' = remaining + 1
-  /\ IF ~frozen /\ mirror = revision /\ mirrorRemaining = remaining
-     THEN /\ mirror' = revision' /\ mirrorRemaining' = remaining' /\ UNCHANGED frozen
-     ELSE /\ frozen' = TRUE /\ UNCHANGED <<mirror, mirrorRemaining>>
-  /\ UNCHANGED <<accepted, orders, receipt, staged, lastReply>>
+  /\ UNCHANGED <<mode, receipt, active, orders, released, remaining, revision, mirror, staged, lastReply>>
+
+CancelLegacy(k) ==
+  /\ mode = "REDIS" /\ k \in active \cap orders
+  /\ ReturnStock(k)
+  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply>>
+
 Replay(k) ==
-  /\ k \in accepted /\ lastReply' = receipt[k]
-  /\ UNCHANGED <<accepted, active, pending, orders, released, receipt, frozen, revision, mirror, remaining, mirrorRemaining, staged>>
+  /\ k \in Issued /\ lastReply' = Reply(k, receipt[k])
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged>>
+
 Next ==
-  \/ \E k \in Requests : Project(k) \/ Replay(k) \/ Create(k) \/ Confirm(k) \/ Release(k)
-  \/ Commit \/ Abort \/ Promote \/ Freeze \/ Repair
-Conservation == remaining + Cardinality(active) = Total /\ remaining \in 0..Total
-DurableReceipt == \A k \in accepted : receipt[k] = k
-Recoverable == accepted = active \cup released /\ active \cap released = {} /\ accepted \subseteq pending \cup orders
-OriginalReply == lastReply = 0 \/ lastReply \in accepted
+  \/ \E k \in Requests, id \in OrderIds : Reserve(k, id) \/ StagePurchase(k, id)
+  \/ \E k \in Requests : Expire(k) \/ StageRelease(k) \/ Create(k) \/ Confirm(k) \/ CancelLegacy(k) \/ Replay(k)
+  \/ CommitPurchase \/ CommitRelease \/ Abort \/ Promote
+
+Spec == Init /\ [][Next]_vars
+NoOversell == Cardinality(active) <= Total /\ remaining \in 0..Total
+StockConserved == remaining + Cardinality(active) = Total
+ReceiptUnique == \A a, b \in Issued : a # b => receipt[a].id # receipt[b].id
+ReceiptState ==
+  \A k \in Issued :
+    /\ receipt[k].id \in OrderIds
+    /\ receipt[k].state = IF mode = "SQL" THEN "DURABLY_ACCEPTED" ELSE "PROVISIONAL"
+Recoverable ==
+  /\ Issued = active \cup released /\ active \cap released = {}
+  /\ orders \subseteq Issued /\ active \subseteq pending \cup orders
+OriginalReply == lastReply.key = 0 \/ (lastReply.key \in Issued /\ lastReply = Reply(lastReply.key, receipt[lastReply.key]))
+StableReceipts == [][\A k \in Issued : receipt'[k] = receipt[k]]_vars
+ProjectionSelfHeal ==
+  \A k \in Requests, id \in OrderIds :
+    (mode = "SQL" /\ staged = NoStage /\ SafeProjection /\ CanReserve(k, id))
+      => ENABLED StagePurchase(k, id)
 ====

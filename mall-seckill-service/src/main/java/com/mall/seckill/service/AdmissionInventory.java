@@ -41,13 +41,7 @@ public class AdmissionInventory {
 
     public String accept(SeckillOrderMessage message, String key) {
         var timing = metrics.start();
-        String result;
-        try {
-            result = transactions.execute(tx -> acceptLocked(message, key, timing));
-        } catch (ProjectionChanged changed) {
-            admissions.freezeAt(message.getActivityId(), changed.revision);
-            throw busy();
-        }
+        String result = transactions.execute(tx -> acceptLocked(message, key, timing));
         if (result == null) {
             throw busy();
         }
@@ -92,19 +86,10 @@ public class AdmissionInventory {
         admissions.advance(id, next, false);
         timing.projecting();
         if (!project(purchase.endTime(), inventory, "change", inventory.revision() + 1, next)) {
-            throw new ProjectionChanged(inventory.revision());
+            throw busy();
         }
         timing.readyToCommit();
         return message.getOrderId();
-    }
-
-    private static final class ProjectionChanged extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-        private final long revision;
-
-        private ProjectionChanged(long revision) {
-            this.revision = revision;
-        }
     }
 
     public boolean release(long id, long user, String order) {
@@ -158,8 +143,8 @@ public class AdmissionInventory {
             admissions.release(order);
             admissions.advance(id, next, inventory.frozen());
             skus.returnAfterClose(id);
-            if (!inventory.frozen() && !project(activity.getEndTime(), inventory, "change", inventory.revision() + 1, next)) {
-                admissions.freeze(id);
+            if (!inventory.frozen()) {
+                project(activity.getEndTime(), inventory, "change", inventory.revision() + 1, next);
             }
         }
         return true;

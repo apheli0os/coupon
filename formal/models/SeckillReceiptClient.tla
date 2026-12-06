@@ -10,6 +10,8 @@ Evidence(status, code, backlogMessage, retryOne, fallback) ==
   [status |-> status, code |-> code, backlog |-> backlogMessage, retry |-> retryOne, service |-> fallback]
 Refusals == {Evidence(200, 2004, FALSE, FALSE, FALSE), Evidence(503, 503, TRUE, TRUE, FALSE)}
 Ambiguous == {Evidence(0, 0, FALSE, FALSE, FALSE), Evidence(500, 2004, FALSE, FALSE, FALSE),
+              Evidence(503, 500, FALSE, FALSE, FALSE), Evidence(200, 0, FALSE, FALSE, FALSE),
+              Evidence(202, 0, FALSE, FALSE, FALSE),
               Evidence(503, 503, TRUE, TRUE, TRUE), Evidence(503, 503, FALSE, TRUE, FALSE),
               Evidence(503, 503, TRUE, FALSE, FALSE)}
 Confirmed(e) == (e.status = 200 /\ e.code = 2004)

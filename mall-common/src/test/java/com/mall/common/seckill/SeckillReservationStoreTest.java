@@ -10,12 +10,14 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.data.redis.core.ZSetOperations;
 
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -57,6 +59,21 @@ class SeckillReservationStoreTest {
     @BeforeEach
     void useProductionScriptResultParsing() {
         when(lua.parse(anyList())).thenCallRealMethod();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void readsReceiptAndAdmissionStatusTogetherWithSameSlotKeys() {
+        ValueOperations<String, String> values = mock(ValueOperations.class);
+        when(redis.opsForValue()).thenReturn(values);
+        var keys = List.of(RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID, "key"), RedisKey.seckillStatus(ACTIVITY));
+        when(values.multiGet(keys)).thenReturn(Arrays.asList(null, "D:2:1"), Arrays.asList(ORDER, null), null);
+
+        assertEquals(new SeckillReservationStore.RequestReceipt(null, "D:2:1"),
+                store.findRequestReceiptWithStatus(ACTIVITY, USER_ID, "key"));
+        assertEquals(new SeckillReservationStore.RequestReceipt(ORDER, null),
+                store.findRequestReceiptWithStatus(ACTIVITY, USER_ID, "key"));
+        assertThrows(IllegalStateException.class, () -> store.findRequestReceiptWithStatus(ACTIVITY, USER_ID, "key"));
     }
 
     @Test

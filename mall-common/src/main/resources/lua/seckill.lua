@@ -19,6 +19,9 @@ local status = redis.call('GET', statusKey)
 if status == 'RECONCILE' then
   return {-4, -1}
 end
+if status and string.sub(status, 1, 2) == 'D:' then
+  return {-5, -1}
+end
 if status ~= '1' then
   return {-1, -1}
 end
