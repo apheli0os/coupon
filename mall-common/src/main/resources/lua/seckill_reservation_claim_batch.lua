@@ -3,7 +3,9 @@ local retryDelay = tonumber(ARGV[1])
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local claims = {}
-for index = 2, #KEYS do
+local count = (#ARGV - 1) / 3
+local leasesKey = KEYS[count + 2]
+for index = 2, count + 1 do
   local key = KEYS[index]
   local offset = 2 + (index - 2) * 3
   local orderId = ARGV[offset]
@@ -15,7 +17,7 @@ for index = 2, #KEYS do
       claim = 2
     elseif state == 'PENDING' then
       local deadline = tonumber(redis.call('ZSCORE', dueKey, orderId))
-      if deadline and deadline > now then
+      if deadline and deadline > now and (not leasesKey or not redis.call('ZSCORE', leasesKey, orderId)) then
         redis.call('HSET', key, 'state', 'PROCESSING')
         redis.call('ZADD', dueKey, now + retryDelay, orderId)
         claim = 1

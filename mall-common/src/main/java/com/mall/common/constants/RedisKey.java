@@ -83,6 +83,23 @@ public final class RedisKey {
      * 以保证 Redis Cluster 下同 slot 不报 CROSSSLOT；若需跨节点打散，须将 users 校验与单桶扣减拆分为独立调用。
      */
     public static final int SECKILL_STOCK_BUCKETS = 16;
+    public static final int SECKILL_RECOVERY_CATALOG_SHARDS = 16;
+
+    public static String seckillRecoveryCatalog(long dayEpochMillis, int shard) {
+        return "seckill:recovery:catalog:{" + Math.floorMod(shard, SECKILL_RECOVERY_CATALOG_SHARDS) + "}:" + dayEpochMillis;
+    }
+
+    public static int recoveryCatalogShardOf(long activityId) {
+        return Math.floorMod(activityId, SECKILL_RECOVERY_CATALOG_SHARDS);
+    }
+
+    public static String seckillReservationsQuarantine(Long activityId) {
+        return "seckill:{" + activityId + "}:reservations:quarantine";
+    }
+
+    public static String seckillReservationRecoveryLeases(Long activityId) {
+        return "seckill:{" + activityId + "}:reservations:leases";
+    }
 
     /** 秒杀库存桶 String：seckill:{activityId}:stock:{bucket} */
     public static String seckillStockBucket(Long activityId, int bucket) {

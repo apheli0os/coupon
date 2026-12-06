@@ -34,9 +34,14 @@ public class LuaScriptExecutor {
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM = "lua/seckill_reservation_claim.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH = "lua/seckill_reservation_claim_batch.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_RESOLVE = "lua/seckill_reservation_resolve.lua";
+    public static final String SCRIPT_SECKILL_RESERVATION_DUE = "lua/seckill_reservation_due.lua";
+    public static final String SCRIPT_SECKILL_RESERVATION_CLAIM_DUE_BATCH = "lua/seckill_reservation_claim_due_batch.lua";
+    public static final String SCRIPT_SECKILL_RESERVATION_QUARANTINE = "lua/seckill_reservation_quarantine.lua";
+    public static final String SCRIPT_SECKILL_RECOVERY_REGISTER = "lua/seckill_recovery_register.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_COMPLETE = "lua/seckill_reservation_complete.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_COMPLETE_BATCH = "lua/seckill_reservation_complete_batch.lua";
     public static final String SCRIPT_SECKILL_RECEIPT_ARCHIVED = "lua/seckill_receipt_archived.lua";
+    public static final String SCRIPT_SECKILL_RECEIPT_ARCHIVED_BATCH = "lua/seckill_receipt_archived_batch.lua";
     public static final String SCRIPT_SECKILL_ROLLBACK = "lua/seckill_rollback.lua";
     public static final String SCRIPT_SECKILL_EXPIRE_COMPENSATE = "lua/seckill_expire_compensate.lua";
     public static final String SCRIPT_SECKILL_CANCEL_ROLLBACK = "lua/seckill_cancel_rollback.lua";
@@ -48,19 +53,25 @@ public class LuaScriptExecutor {
     private final Map<String, DefaultRedisScript<List>> scriptCache = new ConcurrentHashMap<>();
 
     /** 脚本约定返回整型数组，统一转成 List<Long> */
-    @SuppressWarnings("rawtypes")
     public List<Long> execute(String scriptPath, List<String> keys, Object... args) {
-        DefaultRedisScript<List> script = getOrLoadScript(scriptPath);
-        // StringRedisTemplate 的 ARGV 序列化器只接受 String，统一转换避免运行时 ClassCastException
-        Object[] stringArgs = Arrays.stream(args).map(String::valueOf).toArray();
-        List<?> raw = stringRedisTemplate.execute(script, keys, stringArgs);
+        List<?> raw = executeRaw(scriptPath, keys, args);
         List<Long> result = new ArrayList<>();
-        if (raw != null) {
-            for (Object item : raw) {
-                result.add(item instanceof Number number ? number.longValue() : Long.parseLong(String.valueOf(item)));
-            }
+        for (Object item : raw) {
+            result.add(item instanceof Number number ? number.longValue() : Long.parseLong(String.valueOf(item)));
         }
         return result;
+    }
+
+    public List<String> executeStrings(String scriptPath, List<String> keys, Object... args) {
+        return executeRaw(scriptPath, keys, args).stream().map(String::valueOf).toList();
+    }
+
+    @SuppressWarnings("rawtypes")
+    private List<?> executeRaw(String scriptPath, List<String> keys, Object... args) {
+        DefaultRedisScript<List> script = getOrLoadScript(scriptPath);
+        Object[] stringArgs = Arrays.stream(args).map(String::valueOf).toArray();
+        List<?> result = stringRedisTemplate.execute(script, keys, stringArgs);
+        return result == null ? List.of() : result;
     }
 
     @SuppressWarnings("rawtypes")
