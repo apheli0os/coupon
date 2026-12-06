@@ -24,4 +24,5 @@ ValidViews == /\ primary \in Nodes /\ epoch \in 1..3
               /\ \A n \in Nodes: applied[n] \subseteq committed
 ConfirmationFence == [][(committed' # committed) => Writable]_vars
 PriorAcksRemain == [][committed \subseteq committed']_vars
+ReplicaRetainsApplied == [][\A n \in Nodes: applied[n] \subseteq applied'[n]]_vars
 ====

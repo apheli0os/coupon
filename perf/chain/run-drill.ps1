@@ -5,6 +5,8 @@ param(
     [ValidateRange(256,4096)][int]$RawClientInFlight = 768,
     [ValidateRange(1,1250)][int[]]$RepeatRates,
     [ValidateRange(1,1250)][int[]]$RawRates,
+    [ValidateRange(1,120)][int]$HeadroomWaitMinutes = 20,
+    [string]$CancelFile,
     [switch]$LowMemory
 )
 $ErrorActionPreference = 'Stop'
@@ -18,7 +20,17 @@ if ($LowMemory -and $Mode -notin 'ha','fairness','rolling','mixed','sku','promot
     throw 'LowMemory is available for lifecycle, failover and fairness drills'
 }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+. (Join-Path $PSScriptRoot 'heavy-host.ps1')
 $runId = [guid]::NewGuid()
+$hostDirectory = Join-Path $root ('target/scheme-a-ha-review/drills/' + $runId.ToString('N'))
+$null = New-Item -ItemType Directory -Path $hostDirectory -Force
+if ($CancelFile) { $CancelFile = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CancelFile) }
+else { $CancelFile = Join-Path $hostDirectory 'cancel' }
+$hostSamples = [Collections.Generic.List[object]]::new()
+$runtimeSamples = [Collections.Concurrent.ConcurrentQueue[object]]::new()
+$sampler = $null
+$samplerTask = $null
+$stopSampler = [Threading.ManualResetEventSlim]::new()
 $floor = [math]::Max(4.5,[double]$env:BENCH_FREE_GIB)
 $stopAtFreeGiB = $floor + 0.75
 $settings = @{
@@ -42,28 +54,54 @@ if ($Mode -eq 'merchant') { $reserveAtStart = 4.5 }
 if ($Mode -eq 'raw' -and $RawClientInFlight -gt 768) {
     $reserveAtStart += [math]::Ceiling(($RawClientInFlight - 768) / 512) * 0.25
 }
-function Wait-TrainingHeadroom {
+function Measure-DrillHost([string]$Phase) {
+    $point = Measure-HeavyHost $root $Phase
+    $hostSamples.Add($point)
+    return $point
+}
+function Wait-TrainingHeadroom([datetime]$Deadline = [datetime]::UtcNow.AddMinutes($HeadroomWaitMinutes)) {
     $stable = 0
     while ($stable -lt 3) {
-        $free = [double](node -p "require('node:os').freemem()/1024**3")
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot sample available host memory' }
-        if ($free -ge $stopAtFreeGiB + $reserveAtStart) { $stable++ } else { $stable = 0 }
+        Assert-HeavyHostWait $Deadline $CancelFile 'Training headroom wait'
+        $point = Measure-DrillHost 'preflight'
+        if (-not (Test-DiskIdleGuard $point)) { throw 'Physical disk is saturated or disk telemetry is unavailable' }
+        if (($point.diskGiB.Values | Measure-Object -Minimum).Minimum -lt 5) { throw 'Insufficient SSD headroom' }
+        if ($point.ramGiB -ge $stopAtFreeGiB + $reserveAtStart) { $stable++ } else { $stable = 0 }
         if ($stable -lt 3) { Start-Sleep -Seconds 2 }
     }
 }
-function Enter-LocalRun {
-    $base=Join-Path $root 'target/chain-benchmark'
-    $null=New-Item -ItemType Directory -Path $base -Force
-    $lockFile=Join-Path $base '.local-run.lock'
-    while ($true) {
-        Wait-TrainingHeadroom
+function Start-DrillHostSampler {
+    $script:sampler = [powershell]::Create()
+    $null = $sampler.AddScript({
+        param($Helper, $RepoRoot, $Samples, $Stop)
+        $ErrorActionPreference = 'Stop'
+        . $Helper
+        do {
+            $Samples.Enqueue((Measure-HeavyHost $RepoRoot 'runtime'))
+            if ($Samples.Count -gt 2048) {
+                $old = $null
+                $null = $Samples.TryDequeue([ref]$old)
+            }
+        } until ($Stop.Wait(5000))
+    }).AddArgument((Join-Path $PSScriptRoot 'heavy-host.ps1')).AddArgument($root).AddArgument($runtimeSamples).AddArgument($stopSampler)
+    $script:samplerTask = $sampler.BeginInvoke()
+}
+function Save-DrillHost {
+    $sampleErrors = @()
+    $stopSampler.Set()
+    if ($sampler) {
         try {
-            return [IO.File]::Open($lockFile,'OpenOrCreate','ReadWrite','None')
-        } catch [IO.IOException] {
-            if (($_.Exception.GetBaseException().HResult -band 65535) -notin 11,32,33) { throw }
-            Start-Sleep -Seconds 2
-        }
+            if ($samplerTask) { $null = $sampler.EndInvoke($samplerTask) }
+        } catch { $sampleErrors += $_.Exception.Message }
+        finally { $sampler.Dispose() }
     }
+    foreach ($point in $runtimeSamples) { $hostSamples.Add($point) }
+    try { $null = Measure-DrillHost 'post-teardown' }
+    catch { $sampleErrors += $_.Exception.Message }
+    $sampleError = $sampleErrors -join ' | '
+    $hostRecord = [ordered]@{ runId = $runId.ToString('N'); samples = @($hostSamples | Sort-Object { $_.utc }); sampleError = $sampleError }
+    $hostRecord | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $hostDirectory 'host.json')
+    if ($sampleError) { throw "Host telemetry failed: $sampleError" }
 }
 function Build-BenchApplications {
     $modules=@('mall-common','mall-gateway','mall-seckill-service','mall-order-service')
@@ -106,6 +144,7 @@ $evidenceDirectory = Join-Path $PSScriptRoot 'runs'
 $null = New-Item -ItemType Directory -Force -Path $evidenceDirectory
 $outputFile = Join-Path $evidenceDirectory ("{0}-{1}.json" -f $Mode,$settings.BENCH_RUN_KEY)
 $report = [ordered]@{ mode=$Mode; queued_utc=[datetime]::UtcNow.ToString('o'); started_utc=$null; java_home=$env:JAVA_HOME; java_version=Get-DrillJavaVersion
+    host_evidence=(Join-Path $hostDirectory 'host.json'); cancel_file=$CancelFile
     floor_gib=$floor; stop_at_free_gib=$stopAtFreeGiB; adaptive=$settings.GATEWAY_ADAPTIVE_ENABLED; pending_age_limit=$settings.BENCH_ADMISSION_MAX_AGE
     receipt_backpressure_enforced=($Mode -ne 'raw'); client_max_inflight=[int]$settings.BENCH_CLIENT_INFLIGHT
     sentinel_max_concurrent=$(if ($Mode -eq 'raw') { $RawClientInFlight + 256 } else { 256 })
@@ -183,7 +222,11 @@ foreach ($name in @($settings.Keys) + $childVariables) { $previousEnvironment[$n
 try {
     foreach ($name in $settings.Keys) { [Environment]::SetEnvironmentVariable($name,$settings[$name]) }
     $dir = & (Join-Path $PSScriptRoot 'state-path.ps1')
-    $localRun=Enter-LocalRun
+    $deadline = [datetime]::UtcNow.AddMinutes($HeadroomWaitMinutes)
+    Write-Output "Drill host evidence $hostDirectory"
+    $localRun = Enter-HeavyHostLock $root $deadline $CancelFile
+    Wait-TrainingHeadroom $deadline
+    Start-DrillHostSampler
     Push-Location $root
     $enteredRoot=$true
     $report.started_utc=[datetime]::UtcNow.ToString('o')
@@ -197,6 +240,7 @@ try {
         & (Join-Path $PSScriptRoot 'build-rolling-baseline.ps1')
         Wait-TrainingHeadroom
     }
+    Wait-TrainingHeadroom
     & (Join-Path $PSScriptRoot 'environment.ps1') up -RunId $runId
     if ($Mode -notin 'mixed','sku','rolling','promotion','merchant') {
         $smokeLog=@(& node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke)
@@ -408,9 +452,18 @@ try {
                 [Environment]::SetEnvironmentVariable($name,$previousEnvironment[$name])
             }
         }
-        if ($localRun) { $localRun.Dispose() }
         $report.finished_utc=[datetime]::UtcNow.ToString('o')
-        try { Save-Report } finally { if ($enteredRoot) { Pop-Location } }
+        try {
+            try { Save-DrillHost }
+            catch {
+                $report.host_error = $_.Exception.Message
+                throw
+            } finally { Save-Report }
+        } finally {
+            $stopSampler.Dispose()
+            if ($localRun) { $localRun.Dispose() }
+            if ($enteredRoot) { Pop-Location }
+        }
         Write-Output "Report $outputFile"
     }
 }
