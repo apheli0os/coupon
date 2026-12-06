@@ -3,6 +3,7 @@ package com.mall.common.util;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.config.ExplicitDemoProfile;
 import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,6 +28,7 @@ public final class JwtUtil {
     private static final String LOCAL_SIGNING_KEY = "mall-coupon-platform-default-secret-key-2026";
 
     private final SecretKey key;
+    private final JwtParser jwtParser;
     private final long expireMillis;
 
     @Autowired
@@ -48,6 +50,7 @@ public final class JwtUtil {
 
     public JwtUtil(String secret, long expireSeconds) {
         this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.jwtParser = Jwts.parser().verifyWith(key).build();
         this.expireMillis = expireSeconds * 1000L;
     }
 
@@ -109,11 +112,7 @@ public final class JwtUtil {
         }
         try {
             String raw = token.startsWith(PREFIX) ? token.substring(PREFIX.length()) : token;
-            return Jwts.parser()
-                    .verifyWith(key)
-                    .build()
-                    .parseSignedClaims(raw)
-                    .getPayload();
+            return jwtParser.parseSignedClaims(raw).getPayload();
         } catch (Exception e) {
             return null;
         }

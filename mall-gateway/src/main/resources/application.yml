@@ -4,6 +4,10 @@ server:
 spring:
   application:
     name: mall-gateway
+  task:
+    scheduling:
+      pool:
+        size: 2
   cloud:
     nacos:
       discovery:
@@ -14,7 +18,7 @@ spring:
       httpclient:
         pool:
           type: fixed
-          max-connections: ${GATEWAY_HTTP_MAX_CONNECTIONS:512}
+          max-connections: ${GATEWAY_HTTP_MAX_CONNECTIONS:768}
       discovery:
         locator:
           enabled: false
@@ -80,10 +84,10 @@ spring:
                 checkBacklog: true
                 perActivity: ${GATEWAY_ADAPTIVE_SECKILL_PER_ACTIVITY:true}
                 minimum: 4
-                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:256}
-                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:512}
-                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:192}
-                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:384}
+                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}
+                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:768}
+                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:256}
+                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}
                 window: ${GATEWAY_ADAPTIVE_SECKILL_WINDOW:2s}
                 target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
@@ -184,6 +188,8 @@ spring:
       timeout: 3s
 
 mall:
+  internal:
+    key: ${MALL_INTERNAL_KEY:}
   jwt:
     secret: ${JWT_SECRET:}
   gateway:
@@ -194,7 +200,7 @@ mall:
         topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-topic}
         group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-seckill-consumer-group}
         max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
-        stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:750ms}
+        stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:2500ms}
         poll-ms: ${GATEWAY_ADAPTIVE_KAFKA_POLL_MS:250}
 
 management:

@@ -168,8 +168,9 @@ public class OrderServiceImpl implements OrderService {
         }
         List<SeckillOrder> candidates = orders.stream().map(BatchOrder::order).toList();
         Set<ReservationIdentity> owned = Objects.requireNonNull(transactionTemplate.execute(status -> {
-            orderMapper.insertBatchIgnore(candidates);
-            return orderMapper.findOwnedBatch(candidates).stream().map(ReservationIdentity::of).collect(Collectors.toSet());
+            int inserted = orderMapper.insertBatchIgnore(candidates);
+            List<SeckillOrder> ownedOrders = inserted == candidates.size() ? candidates : orderMapper.findOwnedBatch(candidates);
+            return ownedOrders.stream().map(ReservationIdentity::of).collect(Collectors.toSet());
         }));
 
         Map<Long, List<String>> confirmedByActivity = new LinkedHashMap<>();

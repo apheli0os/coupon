@@ -27,21 +27,46 @@ public class UserContextInterceptor implements HandlerInterceptor {
     private final JwtUtil jwtUtil;
     private final String internalKey;
     private final ObjectProvider<StringRedisTemplate> redisProvider;
+    private final GatewayAuthVerifier gatewayAuth;
 
     public UserContextInterceptor(JwtUtil jwtUtil, InternalServiceKey internalKey, ObjectProvider<StringRedisTemplate> redisProvider) {
         this.jwtUtil = jwtUtil;
         this.internalKey = internalKey.value();
         this.redisProvider = redisProvider;
+        this.gatewayAuth = new GatewayAuthVerifier(this.internalKey);
     }
 
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        try {
+            return authenticate(request);
+        } catch (BizException e) {
+            if (e.getCode() == ResultCode.UNAUTHORIZED.getCode() || e.getCode() == ResultCode.FORBIDDEN.getCode()) {
+                response.setStatus(e.getCode());
+            }
+            throw e;
+        }
+    }
+
+    private boolean authenticate(HttpServletRequest request) {
         UserContext.clear();
         if (isInternalUri(request.getRequestURI())) {
             String supplied = request.getHeader(CommonConstant.INTERNAL_AUTH_HEADER);
             if (!matchesInternalKey(supplied)) {
                 throw new BizException(ResultCode.FORBIDDEN, "禁止访问内部接口");
             }
+        }
+        String attestation = request.getHeader(GatewayAuthVerifier.HEADER);
+        if (attestation != null) {
+            var headers = request.getHeaders(GatewayAuthVerifier.HEADER);
+            headers.nextElement();
+            GatewayAuthVerifier.Identity identity = headers.hasMoreElements() ? null
+                    : gatewayAuth.verify(attestation, System.currentTimeMillis());
+            if (identity == null) {
+                throw new BizException(ResultCode.UNAUTHORIZED, "登录已失效，请重新登录");
+            }
+            UserContext.set(identity.userId(), identity.role(), identity.merchantBinding());
+            return true;
         }
         Claims claims = jwtUtil.parseClaims(request.getHeader(JwtUtil.HEADER));
         if (claims != null) {

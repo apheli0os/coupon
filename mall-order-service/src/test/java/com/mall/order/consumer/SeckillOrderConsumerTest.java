@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -32,6 +33,19 @@ class SeckillOrderConsumerTest {
         consumer.onDurableMessage(durable);
         verify(orders).createSeckillOrders(List.of(legacy));
         verify(orders).createSeckillOrder(durable);
+    }
+
+    @Test
+    void passesTheFullConfiguredPollToOrderCreationInOneBatch() {
+        List<SeckillOrderMessage> messages = IntStream.range(0, 256).mapToObj(index -> {
+            var message = new SeckillOrderMessage();
+            message.setOrderId("order-" + index);
+            return message;
+        }).toList();
+
+        consumer.onMessages(messages);
+
+        verify(orders).createSeckillOrders(messages);
     }
 
     @Test

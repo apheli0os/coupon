@@ -2,6 +2,10 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Activities, WriteLimit, ActivityLimit, ReadLimit
 ASSUME 1 <= ActivityLimit /\ ActivityLimit < WriteLimit
+DefaultWrite == [initial |-> 384, maximum |-> 768]
+DefaultActivity == [initial |-> 256, maximum |-> 512]
+ASSUME /\ DefaultActivity.initial < DefaultWrite.initial
+       /\ DefaultActivity.maximum < DefaultWrite.maximum
 VARIABLES writes, permits, reads, activityLimits, backlog, active
 vars == <<writes, permits, reads, activityLimits, backlog, active>>
 WriteSlots == Activities \X (1..ActivityLimit)

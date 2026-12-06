@@ -29,8 +29,8 @@ public class SeckillOrderConsumer {
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_SECKILL,
             groupId = CommonConstant.MQ_GROUP_SECKILL_ORDER,
             containerFactory = "seckillBatchListenerContainerFactory",
-            properties = {"max.poll.records=${mall.order.kafka.max-poll-records:128}",
-                    "fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:16384}",
+            properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
+                    "fetch.min.bytes=${mall.order.kafka.fetch-min-bytes:32768}",
                     "fetch.max.wait.ms=${mall.order.kafka.fetch-max-wait-ms:20}"})
     public void onMessages(List<SeckillOrderMessage> messages) {
         for (int index = 0; index < messages.size(); index++) {

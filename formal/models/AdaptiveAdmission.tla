@@ -2,9 +2,16 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Nodes, Requests, MinLimit, MaxLimit
-VARIABLES inFlight, limit, healthySamples, windowOutcomes, streak, lastEvent
+VARIABLES inFlight, limit, healthySamples, fresh, windowOutcomes, streak, lastEvent
 
-vars == <<inFlight, limit, healthySamples, windowOutcomes, streak, lastEvent>>
+vars == <<inFlight, limit, healthySamples, fresh, windowOutcomes, streak, lastEvent>>
+
+PollDelayMs == 250
+AdminApiTimeoutMs == 2000
+BacklogMaxAgeMs == 750
+SampleStaleAfterMs == 2500
+ASSUME /\ BacklogMaxAgeMs < SampleStaleAfterMs
+       /\ AdminApiTimeoutMs + PollDelayMs <= SampleStaleAfterMs
 
 CountedOutcomes == {"Success", "Failure"}
 Outcomes == CountedOutcomes \cup {"Neutral"}
@@ -13,17 +20,18 @@ Init ==
     /\ inFlight = [n \in Nodes |-> {}]
     /\ limit = [n \in Nodes |-> MaxLimit]
     /\ healthySamples = [n \in Nodes |-> 0]
+    /\ fresh = [n \in Nodes |-> FALSE]
     /\ windowOutcomes = [n \in Nodes |-> {}]
     /\ streak = [n \in Nodes |-> "None"]
     /\ lastEvent = "None"
 
 Admit(n, r) ==
-    /\ healthySamples[n] = 3
+    /\ healthySamples[n] = 3 /\ fresh[n]
     /\ Cardinality(inFlight[n]) < limit[n]
     /\ r \notin UNION {inFlight[m] : m \in Nodes}
     /\ inFlight' = [inFlight EXCEPT ![n] = @ \cup {r}]
     /\ lastEvent' = "Admit"
-    /\ UNCHANGED <<limit, healthySamples, windowOutcomes, streak>>
+    /\ UNCHANGED <<limit, healthySamples, fresh, windowOutcomes, streak>>
 
 Complete(n, r, result) ==
     /\ r \in inFlight[n]
@@ -32,7 +40,7 @@ Complete(n, r, result) ==
     /\ windowOutcomes' = IF result \in CountedOutcomes
                          THEN [windowOutcomes EXCEPT ![n] = @ \cup {result}]
                          ELSE windowOutcomes
-    /\ UNCHANGED <<limit, healthySamples, streak>>
+    /\ UNCHANGED <<limit, healthySamples, fresh, streak>>
 
 Samples ==
     {<<0,0,0,0>>, <<99,0,0,0>>, <<100,0,0,0>>, <<99,1,0,0>>,
@@ -72,18 +80,27 @@ Rotate(n, sample, consecutive) ==
        /\ streak' = [streak EXCEPT ![n] =
             IF consecutive /\ kind \in {"Healthy", "Slow"} /\ previous # kind THEN kind ELSE "None"]
        /\ lastEvent' = "Control"
-       /\ UNCHANGED <<inFlight, healthySamples>>
+       /\ UNCHANGED <<inFlight, healthySamples, fresh>>
 
-Observe(n, healthy) ==
-    /\ healthySamples' = [healthySamples EXCEPT ![n] = IF ~healthy THEN 0 ELSE IF @ < 3 THEN @ + 1 ELSE 3]
+Observe(n, healthy, consecutive, timely) ==
+    /\ healthySamples' = [healthySamples EXCEPT ![n] =
+         IF ~healthy THEN 0 ELSE IF ~consecutive THEN 1 ELSE IF @ < 3 THEN @ + 1 ELSE 3]
+    /\ fresh' = [fresh EXCEPT ![n] = timely]
     /\ lastEvent' = "Control"
     /\ UNCHANGED <<inFlight, limit, windowOutcomes, streak>>
+
+ExpireSample(n) ==
+    /\ fresh[n]
+    /\ fresh' = [fresh EXCEPT ![n] = FALSE]
+    /\ lastEvent' = "Control"
+    /\ UNCHANGED <<inFlight, limit, healthySamples, windowOutcomes, streak>>
 
 Next ==
     \/ \E n \in Nodes, r \in Requests : Admit(n, r)
     \/ \E n \in Nodes, r \in Requests, result \in Outcomes : Complete(n, r, result)
     \/ \E n \in Nodes, sample \in Samples, consecutive \in BOOLEAN : Rotate(n, sample, consecutive)
-    \/ \E n \in Nodes, healthy \in BOOLEAN : Observe(n, healthy)
+    \/ \E n \in Nodes, healthy, consecutive, timely \in BOOLEAN : Observe(n, healthy, consecutive, timely)
+    \/ \E n \in Nodes : ExpireSample(n)
 
 Spec == Init /\ [][Next]_vars
 
@@ -91,6 +108,7 @@ TypeOK ==
     /\ inFlight \in [Nodes -> SUBSET Requests]
     /\ limit \in [Nodes -> MinLimit..MaxLimit]
     /\ healthySamples \in [Nodes -> 0..3]
+    /\ fresh \in [Nodes -> BOOLEAN]
     /\ windowOutcomes \in [Nodes -> SUBSET CountedOutcomes]
     /\ streak \in [Nodes -> {"None", "Healthy", "Slow"}]
     /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control"}
@@ -99,16 +117,16 @@ CapacityBound == \A n \in Nodes : Cardinality(inFlight[n]) <= MaxLimit
 
 AuthorizedAdmission ==
     \A n \in Nodes : (inFlight'[n] \ inFlight[n] # {}) =>
-        /\ healthySamples[n] = 3
+        /\ healthySamples[n] = 3 /\ fresh[n]
         /\ Cardinality(inFlight[n]) < limit[n]
         /\ Cardinality(inFlight'[n]) <= limit[n]
 
 ControlPreservesInFlight ==
-    (lastEvent' = "Control" \/ limit' # limit \/ healthySamples' # healthySamples) => inFlight' = inFlight
+    (lastEvent' = "Control" \/ limit' # limit \/ healthySamples' # healthySamples \/ fresh' # fresh) => inFlight' = inFlight
 
 NeutralReleasesOnly ==
     lastEvent' = "Neutral" =>
-        /\ UNCHANGED <<limit, healthySamples, windowOutcomes, streak>>
+        /\ UNCHANGED <<limit, healthySamples, fresh, windowOutcomes, streak>>
         /\ \E n \in Nodes : \E r \in inFlight[n] : inFlight' = [inFlight EXCEPT ![n] = @ \ {r}]
 
 AdmitOnlyWithinBudget == [][AuthorizedAdmission]_vars

@@ -301,8 +301,11 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         String read = routes + "[4]";
         assertEquals("seckill-buy-route", yaml.getProperty(buy + ".id"));
         assertEquals("RequestRateLimiter", yaml.getProperty(buy + ".filters[0].name"));
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:192}", yaml.getProperty(buy + ".filters[1].args.activityInitial"));
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:384}", yaml.getProperty(buy + ".filters[1].args.activityMaximum"));
+        String admission = buy + ".filters[1].args.";
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}", yaml.getProperty(admission + "initial"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_MAX:768}", yaml.getProperty(admission + "maximum"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:256}", yaml.getProperty(admission + "activityInitial"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}", yaml.getProperty(admission + "activityMaximum"));
         assertEquals("seckillBuyCb", yaml.getProperty(buy + ".filters[2].args.name"));
         assertEquals("seckill-read-route", yaml.getProperty(read + ".id"));
         assertEquals("Path=/api/seckill/*/receipt, /api/seckill/result", yaml.getProperty(read + ".predicates[0]"));

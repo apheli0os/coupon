@@ -160,6 +160,17 @@ ArchiveRelease(oid) ==
   /\ tokens' = [tokens EXCEPT ![oid] = IF @ = "expired" THEN "archivedExpired" ELSE "archivedSendFailed"]
   /\ UNCHANGED <<stock, inUsers, rollbackGuard, orders, restored, pendingSend, mqOrder, redeliver, mqSold, mqCancel, soldState, soldCount, nextId, createdOutbox, cancelOutbox, paidOutbox, paidDelivered>>
 
+BatchOwnership(candidates, inserted, exactPriorMatches) ==
+  IF Cardinality(inserted) = Cardinality(candidates)
+  THEN candidates
+  ELSE inserted \cup exactPriorMatches
+
+BatchOwnershipMatchesRows ==
+  \A candidates \in SUBSET OrderIds :
+    \A inserted \in SUBSET candidates :
+      \A exactPriorMatches \in SUBSET (candidates \ inserted) :
+        BatchOwnership(candidates, inserted, exactPriorMatches) = inserted \cup exactPriorMatches
+
 BatchConsumeInsertIgnore(batch) ==
   /\ batch # {}
   /\ batch \subseteq fetched
@@ -170,7 +181,7 @@ BatchConsumeInsertIgnore(batch) ==
         /\ \E winners \in SUBSET eligible :
              /\ \A buyer \in {buyers[o] : o \in eligible} :
                   Cardinality({o \in winners : buyers[o] = buyer}) = 1
-             /\ orders' = [o \in OrderIds |-> IF o \in winners THEN "unpaid" ELSE orders[o]]
+             /\ orders' = [o \in OrderIds |-> IF o \in BatchOwnership(claimed, winners, {}) THEN "unpaid" ELSE orders[o]]
              /\ createdOutbox' = createdOutbox \cup winners
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, restored, pendingSend, redeliver, mqCancel, soldState, soldCount, nextId, mqSold, cancelOutbox, paidOutbox, paidDelivered>>
 

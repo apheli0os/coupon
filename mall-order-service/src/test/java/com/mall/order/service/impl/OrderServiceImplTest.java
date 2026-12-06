@@ -53,6 +53,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -112,6 +113,21 @@ class OrderServiceImplTest {
     }
 
     @Test
+    void completesEveryReservationWithoutOwnershipLookupWhenAllRowsWereInserted() {
+        var first = trackedMessage("first", 10L, 11L);
+        var second = trackedMessage("second", 10L, 12L);
+        var messages = List.of(first, second);
+        when(reservations.claimBatchForCreation(10L, messages)).thenReturn(List.of(Claim.FIRST, Claim.RESUMED));
+        when(orderMapper.insertBatchIgnore(anyList())).thenReturn(2);
+
+        orderService.createSeckillOrders(messages);
+
+        verify(orderMapper, never()).findOwnedBatch(anyList());
+        verify(reservations).completeBatch(10L, List.of("first", "second"));
+        verify(commitMetrics, times(2)).record(any(), anyLong(), anyLong());
+    }
+
+    @Test
     void batchesTrackedOrdersAcrossActivitiesAndReportsFirstConflictAfterCompletingVerifiedOwners() {
         var winner = trackedMessage("winner", 10L, 11L);
         var conflict = trackedMessage("conflict", 10L, 11L);
@@ -123,6 +139,7 @@ class OrderServiceImplTest {
                 .thenReturn(List.of(Claim.FIRST, Claim.RESUMED));
         when(reservations.claimBatchForCreation(20L, List.of(replay, wrongActivity, secondWinner)))
                 .thenReturn(List.of(Claim.REJECTED, Claim.RESUMED, Claim.RESUMED));
+        when(orderMapper.insertBatchIgnore(anyList())).thenReturn(2);
         when(orderMapper.findOwnedBatch(anyList())).thenReturn(List.of(sampleOrder("winner", 10L, 11L),
                 sampleOrder("conflict", 20L, 22L), sampleOrder("replay", 20L, 22L), sampleOrder("second-winner", 20L, 24L)));
 
