@@ -8,8 +8,14 @@ import java.util.function.LongSupplier;
 
 final class AdaptiveConcurrencyLimiter {
 
+    private static final long RETIRED = Long.MIN_VALUE;
+
     enum Outcome {
         SUCCESS, FAILURE, NEUTRAL
+    }
+
+    enum Acquisition {
+        ACQUIRED, SATURATED, RETIRED
     }
 
     record Policy(int minimum, int initial, int maximum, Duration window, int minSamples, Duration target) {
@@ -44,19 +50,41 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     boolean tryAcquire() {
+        return acquire() == Acquisition.ACQUIRED;
+    }
+
+    Acquisition acquire() {
         rotate(clock.getAsLong());
         long current;
         int inFlight;
         int limit;
         do {
             current = admissionState.get();
+            if (current < 0) {
+                return Acquisition.RETIRED;
+            }
             inFlight = inFlight(current);
             limit = currentLimit(current);
             if (inFlight >= limit) {
-                return false;
+                return Acquisition.SATURATED;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(limit, inFlight + 1)));
-        return true;
+        return Acquisition.ACQUIRED;
+    }
+
+    boolean retireIfIdle() {
+        long current = admissionState.get();
+        while (current >= 0 && inFlight(current) == 0) {
+            if (admissionState.compareAndSet(current, current | RETIRED)) {
+                return true;
+            }
+            current = admissionState.get();
+        }
+        return false;
+    }
+
+    void reactivate() {
+        admissionState.getAndUpdate(current -> current & Long.MAX_VALUE);
     }
 
     void complete(long elapsedNanos, Outcome outcome) {
@@ -94,7 +122,7 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     private static int currentLimit(long state) {
-        return (int) (state >>> Integer.SIZE);
+        return (int) ((state & Long.MAX_VALUE) >>> Integer.SIZE);
     }
 
     private static int inFlight(long state) {
@@ -164,7 +192,7 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     private void setLimit(int limit) {
-        admissionState.getAndUpdate(current -> packAdmissionState(limit, inFlight(current)));
+        admissionState.getAndUpdate(current -> (current & RETIRED) | packAdmissionState(limit, inFlight(current)));
     }
 
     private record Window(long start, long fast, long moderate, long slow, long failed) {

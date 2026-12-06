@@ -1,47 +1,76 @@
 ---- MODULE GatewayActivityAdmission ----
 EXTENDS Naturals, FiniteSets
 CONSTANTS Activities, WriteLimit, ActivityLimit, ReadLimit
-VARIABLES writes, reads, activityLimits, backlog
-vars == <<writes, reads, activityLimits, backlog>>
+ASSUME 1 <= ActivityLimit /\ ActivityLimit < WriteLimit
+VARIABLES writes, permits, reads, activityLimits, backlog, active
+vars == <<writes, permits, reads, activityLimits, backlog, active>>
 WriteSlots == Activities \X (1..ActivityLimit)
 TotalWrites == Cardinality({slot \in WriteSlots : slot[2] <= writes[slot[1]]})
 
 Init ==
-  /\ writes = [a \in Activities |-> 0] /\ reads = 0
+  /\ writes = [a \in Activities |-> 0] /\ permits = writes /\ reads = 0
   /\ activityLimits = [a \in Activities |-> ActivityLimit] /\ backlog = FALSE
+  /\ active = {}
 
-Buy(a) ==
-  /\ ~backlog /\ TotalWrites < WriteLimit /\ writes[a] < activityLimits[a]
+AcquireActivity(a) ==
+  /\ ~backlog /\ permits[a] < activityLimits[a]
+  /\ permits' = [permits EXCEPT ![a] = @ + 1]
+  /\ active' = active \cup {a}
+  /\ UNCHANGED <<writes, reads, activityLimits, backlog>>
+
+EnterRoute(a) ==
+  /\ writes[a] < permits[a] /\ TotalWrites < WriteLimit
   /\ writes' = [writes EXCEPT ![a] = @ + 1]
-  /\ UNCHANGED <<reads, activityLimits, backlog>>
+  /\ UNCHANGED <<permits, reads, activityLimits, backlog, active>>
 
-BuyFinished(a, failed) ==
+LeaveRoute(a) ==
   /\ writes[a] > 0 /\ writes' = [writes EXCEPT ![a] = @ - 1]
+  /\ UNCHANGED <<permits, reads, activityLimits, backlog, active>>
+
+ReleaseActivity(a, failed) ==
+  /\ permits[a] > writes[a] /\ permits' = [permits EXCEPT ![a] = @ - 1]
   /\ activityLimits' = IF failed /\ activityLimits[a] > 1 THEN [activityLimits EXCEPT ![a] = @ - 1] ELSE activityLimits
-  /\ UNCHANGED <<reads, backlog>>
+  /\ UNCHANGED <<writes, reads, backlog, active>>
+
+Retire(a) ==
+  /\ a \in active /\ permits[a] = 0
+  /\ active' = active \ {a}
+  /\ UNCHANGED <<writes, permits, reads, activityLimits, backlog>>
+
+EvictIdle(a) ==
+  /\ a \notin active /\ activityLimits[a] < ActivityLimit
+  /\ activityLimits' = [activityLimits EXCEPT ![a] = ActivityLimit]
+  /\ UNCHANGED <<writes, permits, reads, backlog, active>>
 
 Read ==
   /\ reads < ReadLimit /\ reads' = reads + 1
-  /\ UNCHANGED <<writes, activityLimits, backlog>>
+  /\ UNCHANGED <<writes, permits, activityLimits, backlog, active>>
 
 ReadFinished ==
   /\ reads > 0 /\ reads' = reads - 1
-  /\ UNCHANGED <<writes, activityLimits, backlog>>
+  /\ UNCHANGED <<writes, permits, activityLimits, backlog, active>>
 
 SetBacklog ==
   /\ backlog' = ~backlog
-  /\ UNCHANGED <<writes, reads, activityLimits>>
+  /\ UNCHANGED <<writes, permits, reads, activityLimits, active>>
 
 Next ==
-  \/ \E a \in Activities : Buy(a) \/ BuyFinished(a, TRUE) \/ BuyFinished(a, FALSE)
+  \/ \E a \in Activities : AcquireActivity(a) \/ EnterRoute(a) \/ LeaveRoute(a)
+  \/ \E a \in Activities : ReleaseActivity(a, TRUE) \/ ReleaseActivity(a, FALSE)
+  \/ \E a \in Activities : Retire(a) \/ EvictIdle(a)
   \/ Read \/ ReadFinished \/ SetBacklog
 
 TypeOK ==
   /\ writes \in [Activities -> 0..ActivityLimit] /\ reads \in 0..ReadLimit
+  /\ permits \in [Activities -> 0..ActivityLimit]
+  /\ \A a \in Activities : writes[a] <= permits[a]
   /\ activityLimits \in [Activities -> 1..ActivityLimit] /\ backlog \in BOOLEAN
+  /\ active \subseteq Activities
   /\ TotalWrites <= WriteLimit
+ActivePermits == \A a \in Activities : permits[a] > 0 => a \in active
 ReadIsolation == reads < ReadLimit => ENABLED Read
 ActivityIsolation ==
   \A a, b \in Activities :
-    (a # b /\ ~backlog /\ writes[a] = activityLimits[a] /\ writes[b] = 0) => ENABLED Buy(b)
+    (a # b /\ ~backlog /\ permits[a] >= activityLimits[a] /\ permits[b] = 0 /\ TotalWrites = writes[a])
+      => (TotalWrites < WriteLimit /\ ENABLED AcquireActivity(b))
 ====

@@ -22,12 +22,6 @@ if ($admissionMode -eq 'sql-durable') {
     if (!$env:GATEWAY_ADAPTIVE_KAFKA_GROUP) { $gatewaySettings += '--mall.gateway.adaptive.kafka.group=order-admission-v2-group' }
 }
 
-if (!(Test-Path Env:GATEWAY_ADAPTIVE_SECKILL_INITIAL)) {
-    $env:GATEWAY_ADAPTIVE_SECKILL_INITIAL = '64'
-}
-if (!(Test-Path Env:GATEWAY_ADAPTIVE_SECKILL_MAX)) {
-    $env:GATEWAY_ADAPTIVE_SECKILL_MAX = '256'
-}
 $common = @(
     '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
     '--spring.cloud.service-registry.auto-registration.enabled=false', '--spring.main.banner-mode=off',

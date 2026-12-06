@@ -22,8 +22,6 @@ import reactor.core.publisher.SignalType;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.HashMap;
-import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -51,7 +49,8 @@ public class LatencyAdmissionGatewayFilterFactory
     public GatewayFilter apply(Config config) {
         AdaptiveConcurrencyLimiter.Policy policy = new AdaptiveConcurrencyLimiter.Policy(
                 config.minimum, config.initial, config.maximum, config.window, config.minSamples, config.target);
-        RouteLimiters route = routes.computeIfAbsent(config.metricTag, tag -> RouteLimiters.create(policy, config.perActivity));
+        AdaptiveConcurrencyLimiter.Policy activityPolicy = config.perActivity ? activityPolicy(config, policy) : null;
+        RouteLimiters route = routes.computeIfAbsent(config.metricTag, tag -> RouteLimiters.create(policy, activityPolicy));
         AdaptiveConcurrencyLimiter limiter = route.admission();
         ActivityLimiters activities = route.activities();
         Gauge.builder("mall.gateway.adaptive.limit", limiter, AdaptiveConcurrencyLimiter::limit)
@@ -84,12 +83,15 @@ public class LatencyAdmissionGatewayFilterFactory
             if (activities != null && activityId == null) {
                 return reject(exchange, HttpStatus.BAD_REQUEST, "无效的活动编号");
             }
-            if (!limiter.tryAcquire()) {
+            var activity = activities == null ? null : activities.tryAcquire(activityId);
+            if (activities != null && activity == null) {
                 concurrencyRejected.increment();
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
-            if (activities != null && !activities.tryAcquire(activityId)) {
-                limiter.complete(0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+            if (!limiter.tryAcquire()) {
+                if (activities != null) {
+                    activities.complete(activityId, activity, 0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+                }
                 concurrencyRejected.increment();
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
@@ -100,11 +102,25 @@ public class LatencyAdmissionGatewayFilterFactory
                 if (activities == null) {
                     limiter.complete(elapsed, outcome);
                 } else {
-                    activities.complete(activityId, elapsed, outcome);
                     limiter.complete(elapsed, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+                    activities.complete(activityId, activity, elapsed, outcome);
                 }
             });
         });
+    }
+
+    private static AdaptiveConcurrencyLimiter.Policy activityPolicy(Config config, AdaptiveConcurrencyLimiter.Policy route) {
+        int maximum = activitySetting(config.activityMaximum, route.maximum());
+        if (maximum >= route.maximum()) {
+            throw new IllegalArgumentException("Per-activity maximum must be below the route maximum");
+        }
+        return new AdaptiveConcurrencyLimiter.Policy(activitySetting(config.activityMinimum, route.minimum()),
+                activitySetting(config.activityInitial, route.initial()), maximum,
+                route.window(), route.minSamples(), route.target());
+    }
+
+    private static int activitySetting(int configured, int routeLimit) {
+        return configured == 0 ? Math.max(1, routeLimit / 4) : configured;
     }
 
     private static Long activityId(ServerWebExchange exchange) {
@@ -168,64 +184,75 @@ public class LatencyAdmissionGatewayFilterFactory
     }
 
     private record RouteLimiters(AdaptiveConcurrencyLimiter admission, ActivityLimiters activities) {
-        static RouteLimiters create(AdaptiveConcurrencyLimiter.Policy policy, boolean perActivity) {
-            if (!perActivity) {
+        static RouteLimiters create(AdaptiveConcurrencyLimiter.Policy policy, AdaptiveConcurrencyLimiter.Policy activityPolicy) {
+            if (activityPolicy == null) {
                 return new RouteLimiters(new AdaptiveConcurrencyLimiter(policy, System::nanoTime), null);
             }
             int ceiling = policy.maximum();
             var routePolicy = new AdaptiveConcurrencyLimiter.Policy(ceiling, ceiling, ceiling,
                     policy.window(), policy.minSamples(), policy.target());
-            return new RouteLimiters(new AdaptiveConcurrencyLimiter(routePolicy, System::nanoTime), new ActivityLimiters(policy));
+            return new RouteLimiters(new AdaptiveConcurrencyLimiter(routePolicy, System::nanoTime), new ActivityLimiters(activityPolicy));
         }
     }
 
-    private static final class ActivityLimiters {
+    static final class ActivityLimiters {
         private final AdaptiveConcurrencyLimiter.Policy policy;
-        private final Map<Long, AdaptiveConcurrencyLimiter> active = new HashMap<>();
+        private final ConcurrentHashMap<Long, AdaptiveConcurrencyLimiter> active = new ConcurrentHashMap<>();
         private final Cache<Long, AdaptiveConcurrencyLimiter> idle = Caffeine.newBuilder()
                 .maximumSize(1024)
                 .expireAfterAccess(Duration.ofMinutes(10))
                 .build();
 
-        private ActivityLimiters(AdaptiveConcurrencyLimiter.Policy route) {
-            if (route.maximum() < 2) {
-                throw new IllegalArgumentException("Per-activity limiting requires a route maximum of at least two");
-            }
-            this.policy = new AdaptiveConcurrencyLimiter.Policy(activityShare(route.minimum()),
-                    activityShare(route.initial()), activityShare(route.maximum()),
-                    route.window(), route.minSamples(), route.target());
+        ActivityLimiters(AdaptiveConcurrencyLimiter.Policy policy) {
+            this.policy = policy;
         }
 
-        private static int activityShare(int limit) {
-            return Math.max(1, limit / 4);
-        }
-
-        synchronized boolean tryAcquire(long id) {
+        AdaptiveConcurrencyLimiter tryAcquire(long id) {
             var limiter = active.get(id);
-            if (limiter != null) {
-                return limiter.tryAcquire();
+            while (true) {
+                if (limiter != null) {
+                    var acquisition = limiter.acquire();
+                    if (acquisition == AdaptiveConcurrencyLimiter.Acquisition.ACQUIRED) {
+                        awaitPublication(id, limiter);
+                        return limiter;
+                    }
+                    if (acquisition == AdaptiveConcurrencyLimiter.Acquisition.SATURATED) {
+                        return null;
+                    }
+                }
+                limiter = active.compute(id, (key, current) -> current == null ? activate(key) : current);
             }
-            limiter = idle.asMap().remove(id);
+        }
+
+        private void awaitPublication(long id, AdaptiveConcurrencyLimiter limiter) {
+            if (active.get(id) != limiter) {
+                active.compute(id, (key, current) -> current);
+            }
+        }
+
+        private AdaptiveConcurrencyLimiter activate(long id) {
+            var limiter = idle.asMap().remove(id);
             if (limiter == null) {
-                limiter = new AdaptiveConcurrencyLimiter(policy, System::nanoTime);
+                return new AdaptiveConcurrencyLimiter(policy, System::nanoTime);
             }
-            if (limiter.tryAcquire()) {
-                active.put(id, limiter);
-                return true;
-            }
-            return false;
+            limiter.reactivate();
+            return limiter;
         }
 
-        synchronized void complete(long id, long elapsed, AdaptiveConcurrencyLimiter.Outcome outcome) {
-            var limiter = active.get(id);
+        void complete(long id, AdaptiveConcurrencyLimiter limiter, long elapsed, AdaptiveConcurrencyLimiter.Outcome outcome) {
             limiter.complete(elapsed, outcome);
             if (limiter.inFlight() == 0) {
-                idle.put(id, limiter);
-                active.remove(id);
+                active.computeIfPresent(id, (key, current) -> {
+                    if (current == limiter && current.retireIfIdle()) {
+                        idle.put(key, current);
+                        return null;
+                    }
+                    return current;
+                });
             }
         }
 
-        synchronized long tracked() {
+        long tracked() {
             idle.cleanUp();
             return active.size() + idle.estimatedSize();
         }
@@ -242,6 +269,9 @@ public class LatencyAdmissionGatewayFilterFactory
         private int minimum = 4;
         private int initial = 64;
         private int maximum = 256;
+        private int activityMinimum;
+        private int activityInitial;
+        private int activityMaximum;
         private int minSamples = 100;
         private Duration window = Duration.ofSeconds(10);
         private Duration target = Duration.ofMillis(100);

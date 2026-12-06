@@ -15,8 +15,19 @@ import reactor.core.Disposable;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -165,12 +176,133 @@ class LatencyAdmissionGatewayFilterFactoryTest {
     }
 
     @Test
+    void explicitActivityPolicyReservesRouteCapacityForASibling() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            config.setActivityMinimum(2);
+            config.setActivityInitial(7);
+            config.setActivityMaximum(7);
+            var filter = factory.apply(config);
+            var pending = new ArrayList<Disposable>();
+            try {
+                for (int i = 0; i < 7; i++) {
+                    var hot = buy("/api/seckill/42/buy");
+                    pending.add(filter.filter(hot, exchange -> Mono.never()).subscribe());
+                    assertNull(hot.getResponse().getStatusCode());
+                }
+                var rejected = buy("/api/seckill/42/buy");
+                filter.filter(rejected, exchange -> Mono.empty()).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, rejected.getResponse().getStatusCode());
+
+                var sibling = buy("/api/seckill/43/buy");
+                pending.add(filter.filter(sibling, exchange -> Mono.never()).subscribe());
+                assertNull(sibling.getResponse().getStatusCode());
+                var routeSaturated = buy("/api/seckill/44/buy");
+                filter.filter(routeSaturated, exchange -> Mono.empty()).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, routeSaturated.getResponse().getStatusCode());
+            } finally {
+                pending.forEach(Disposable::dispose);
+            }
+            assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").tag("route", "seckill-buy").gauge().value());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1, 2, 8", "1, 2, 9", "3, 2, 7", "1, 7, 6", "-1, 2, 6"})
+    void invalidActivityPolicyIsRejected(int minimum, int initial, int maximum) {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            config.setActivityMinimum(minimum);
+            config.setActivityInitial(initial);
+            config.setActivityMaximum(maximum);
+            assertThrows(IllegalArgumentException.class, () -> factory.apply(config));
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void concurrentActivityChurnPreservesPermitsAndKeepsActiveLimitersResident() throws Exception {
+        var policy = new AdaptiveConcurrencyLimiter.Policy(3, 3, 3, Duration.ofSeconds(2), 100, Duration.ofMillis(100));
+        var activities = new LatencyAdmissionGatewayFilterFactory.ActivityLimiters(policy);
+        var pinned = activities.tryAcquire(0);
+        assertNotNull(pinned);
+        var workers = Executors.newFixedThreadPool(12);
+        var start = new CountDownLatch(1);
+        var seen = ConcurrentHashMap.<AdaptiveConcurrencyLimiter>newKeySet();
+        var completions = new ArrayList<Future<?>>();
+        try {
+            for (int index = 0; index < 12; index++) {
+                int worker = index;
+                completions.add(workers.submit(() -> {
+                    start.await();
+                    for (int cycle = 0; cycle < 3_000; cycle++) {
+                        long id = switch (cycle % 3) {
+                            case 0 -> 0;
+                            case 1 -> 1;
+                            default -> 2L + worker * 3_000L + cycle;
+                        };
+                        var permit = activities.tryAcquire(id);
+                        if (permit == null) {
+                            assertTrue(id <= 1);
+                            continue;
+                        }
+                        try {
+                            if (id == 0) {
+                                assertSame(pinned, permit);
+                            }
+                            int inFlight = permit.inFlight();
+                            assertTrue(inFlight > 0 && inFlight <= 3);
+                            seen.add(permit);
+                        } finally {
+                            activities.complete(id, permit, 0, AdaptiveConcurrencyLimiter.Outcome.SUCCESS);
+                        }
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (var completion : completions) {
+                completion.get(20, TimeUnit.SECONDS);
+            }
+            assertEquals(1, pinned.inFlight());
+        } finally {
+            workers.shutdownNow();
+            activities.complete(0, pinned, 0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+        }
+        assertTrue(seen.stream().allMatch(limiter -> limiter.inFlight() == 0));
+        assertTrue(activities.tracked() <= 1024);
+        var first = activities.tryAcquire(1);
+        var second = activities.tryAcquire(1);
+        var third = activities.tryAcquire(1);
+        assertNotNull(first);
+        assertSame(first, second);
+        assertSame(first, third);
+        assertNull(activities.tryAcquire(1));
+        for (var permit : new AdaptiveConcurrencyLimiter[]{first, second, third}) {
+            activities.complete(1, permit, 0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
+        }
+        assertEquals(0, first.inFlight());
+    }
+
+    @Test
     void receiptAndResultRoutePrecedesGeneralSeckillAndUsesAnIndependentCircuitBreaker() throws Exception {
         var yaml = new YamlPropertySourceLoader().load("gateway", new ClassPathResource("application.yml")).get(0);
         String routes = "spring.cloud.gateway.routes";
         String buy = routes + "[3]";
         String read = routes + "[4]";
         assertEquals("seckill-buy-route", yaml.getProperty(buy + ".id"));
+        assertEquals("RequestRateLimiter", yaml.getProperty(buy + ".filters[0].name"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:192}", yaml.getProperty(buy + ".filters[1].args.activityInitial"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:384}", yaml.getProperty(buy + ".filters[1].args.activityMaximum"));
         assertEquals("seckillBuyCb", yaml.getProperty(buy + ".filters[2].args.name"));
         assertEquals("seckill-read-route", yaml.getProperty(read + ".id"));
         assertEquals("Path=/api/seckill/*/receipt, /api/seckill/result", yaml.getProperty(read + ".predicates[0]"));

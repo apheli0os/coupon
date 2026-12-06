@@ -11,6 +11,10 @@ spring:
         namespace: public
         fail-fast: false
     gateway:
+      httpclient:
+        pool:
+          type: fixed
+          max-connections: ${GATEWAY_HTTP_MAX_CONNECTIONS:512}
       discovery:
         locator:
           enabled: false
@@ -76,8 +80,11 @@ spring:
                 checkBacklog: true
                 perActivity: ${GATEWAY_ADAPTIVE_SECKILL_PER_ACTIVITY:true}
                 minimum: 4
-                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:64}
-                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:256}
+                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:256}
+                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:512}
+                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:192}
+                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:384}
+                window: ${GATEWAY_ADAPTIVE_SECKILL_WINDOW:2s}
                 target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
               args:

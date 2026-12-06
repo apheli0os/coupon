@@ -61,6 +61,7 @@ spring:
         delivery.timeout.ms: 15000
         interceptor.classes: com.mall.common.trace.TraceKafkaProducerInterceptor
     consumer:
+      max-poll-records: 500
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
       properties:
