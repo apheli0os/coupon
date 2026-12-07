@@ -14,13 +14,16 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class SeckillSoldConsumerTest {
 
     private final SeckillActivityMapper mapper = mock(SeckillActivityMapper.class);
-    private final SeckillSoldConsumer consumer = new SeckillSoldConsumer(mapper, mock(AdmissionMapper.class), mock(AdmissionInventory.class));
+    private final AdmissionMapper admissions = mock(AdmissionMapper.class);
+    private final SeckillSoldConsumer consumer = new SeckillSoldConsumer(mapper, admissions, mock(AdmissionInventory.class));
 
     @Test
     void duplicateSalesAndCancelledOrdersDoNotAddContributions() {
@@ -46,6 +49,42 @@ class SeckillSoldConsumerTest {
     void salesListenOnlyToCommittedOrders() throws NoSuchMethodException {
         var listener = SeckillSoldConsumer.class.getMethod("onSoldBatch", List.class).getAnnotation(KafkaListener.class);
         assertArrayEquals(new String[]{CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED, CommonConstant.MQ_TOPIC_DURABLE_CREATED}, listener.topics());
+    }
+
+    @Test
+    void shardedRedisSalesAndCancellationsDoNotTouchDurableReceipts() {
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        var order = message("A");
+        order.setStockBucket(0);
+        consumer.onSoldBatch(List.of(order));
+        consumer.onCancelBatch(List.of(order));
+        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 3)));
+        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 0)));
+        verifyNoInteractions(admissions);
+    }
+
+    @Test
+    void mixedBatchesAcknowledgeOnlyDurableAndLegacyOrdersWithTheirCorrectScope() {
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        var redis = message("redis");
+        redis.setStockBucket(0);
+        var durable = message("sql");
+        durable.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        var explicit = message("explicit");
+        explicit.setStockBucket(2);
+        explicit.setDurableAdmission(true);
+        var legacy = message("legacy");
+        var ordinary = message("ordinary");
+        ordinary.setActivityId(null);
+        ordinary.setStockBucket(SeckillOrderMessage.ORDINARY_STOCK);
+        var messages = List.of(redis, durable, explicit, legacy, ordinary, explicit);
+
+        consumer.onSoldBatch(messages);
+        consumer.onCancelBatch(messages);
+
+        verify(admissions, times(2)).delivered(1, List.of("sql", "explicit", "legacy"));
+        verify(admissions, times(2)).delivered(0, List.of("ordinary"));
+        verify(mapper, never()).lockActivity(0);
     }
 
     private SeckillOrderMessage message(String id) {

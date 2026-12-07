@@ -28,7 +28,7 @@ spring:
     password: ${DB_PASSWORD:root123456}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
-      maximum-pool-size: 20
+      maximum-pool-size: ${DB_POOL_MAX:32}
       minimum-idle: 5
   data:
     redis:
@@ -55,7 +55,7 @@ spring:
       auto-offset-reset: earliest
     listener:
       ack-mode: batch
-      concurrency: 8
+      concurrency: ${KAFKA_CONCURRENCY:12}
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: GMT+8

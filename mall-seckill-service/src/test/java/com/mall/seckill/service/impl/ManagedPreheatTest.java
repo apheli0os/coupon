@@ -1,5 +1,8 @@
 package com.mall.seckill.service.impl;
 
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
+
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
@@ -44,7 +47,7 @@ class ManagedPreheatTest {
     private final RedissonClient locks = mock();
     private final LuaScriptExecutor lua = mock();
     private final SeckillActivityServiceImpl service = new SeckillActivityServiceImpl(activities,lua,locks,mock(),cache,
-            new TransactionTemplate(manager),rows,inventory,skus);
+            new TransactionTemplate(manager),rows,inventory,skus,new SeckillAdmissionProperties(Mode.SQL_DURABLE),mock());
     private final SeckillActivity draft = new SeckillActivity();
     private final AdmissionMapper.Inventory prepared = new AdmissionMapper.Inventory(14,3,0,false);
 

@@ -1,44 +1,65 @@
 ---- MODULE SharedSkuInventory ----
 EXTENDS Naturals, FiniteSets
 CONSTANTS Total, Campaigns, Customers
-VARIABLES free, open, closed, assigned, sales, ordinary, returned
-vars == <<free, open, closed, assigned, sales, ordinary, returned>>
+VARIABLES free, open, closing, closed, assigned, pending, sales, ordinary, returned, lateReturns
+vars == <<free, open, closing, closed, assigned, pending, sales, ordinary, returned, lateReturns>>
 Init ==
-  /\ free = Total /\ open = {} /\ closed = {}
+  /\ free = Total /\ open = {} /\ closing = {} /\ closed = {}
   /\ assigned = [c \in Campaigns |-> 0] /\ sales = {} /\ ordinary = {} /\ returned = {}
+  /\ pending = {} /\ lateReturns = {}
 Allocate(c,q) ==
   /\ c \notin open \cup closed /\ q \in 1..free
   /\ open' = open \cup {c} /\ assigned' = [assigned EXCEPT ![c] = q]
-  /\ free' = free - q /\ UNCHANGED <<closed,sales,ordinary,returned>>
-Buy(c,u) ==
-  /\ c \in open /\ assigned[c] > 0 /\ <<c,u>> \notin sales \cup returned
-  /\ sales' = sales \cup {<<c,u>>} /\ assigned' = [assigned EXCEPT ![c] = @ - 1]
-  /\ UNCHANGED <<free,open,closed,ordinary,returned>>
+  /\ free' = free - q /\ UNCHANGED <<closing,closed,pending,sales,ordinary,returned,lateReturns>>
+Reserve(c,u) ==
+  /\ c \in open \ closing /\ assigned[c] > 0 /\ <<c,u>> \notin pending \cup sales \cup returned
+  /\ pending' = pending \cup {<<c,u>>} /\ assigned' = [assigned EXCEPT ![c] = @ - 1]
+  /\ UNCHANGED <<free,open,closing,closed,sales,ordinary,returned,lateReturns>>
+Commit(c,u) ==
+  /\ <<c,u>> \in pending
+  /\ pending' = pending \ {<<c,u>>} /\ sales' = sales \cup {<<c,u>>}
+  /\ UNCHANGED <<free,open,closing,closed,assigned,ordinary,returned,lateReturns>>
+Release(c,u) ==
+  /\ <<c,u>> \in pending
+  /\ pending' = pending \ {<<c,u>>} /\ assigned' = [assigned EXCEPT ![c] = @ + 1]
+  /\ UNCHANGED <<free,open,closing,closed,sales,ordinary,returned,lateReturns>>
 OrdinaryBuy(u) ==
   /\ free > 0 /\ u \notin ordinary /\ <<0,u>> \notin returned
   /\ ordinary' = ordinary \cup {u} /\ free' = free - 1
-  /\ UNCHANGED <<open,closed,assigned,sales,returned>>
+  /\ UNCHANGED <<open,closing,closed,assigned,pending,sales,returned,lateReturns>>
 CancelOrdinary(u) ==
   /\ u \in ordinary /\ ordinary' = ordinary \ {u}
   /\ returned' = returned \cup {<<0,u>>} /\ free' = free + 1
-  /\ UNCHANGED <<open,closed,assigned,sales>>
+  /\ UNCHANGED <<open,closing,closed,assigned,pending,sales,lateReturns>>
+StopAdmission(c) ==
+  /\ c \in open \ closing
+  /\ closing' = closing \cup {c}
+  /\ UNCHANGED <<free,open,closed,assigned,pending,sales,ordinary,returned,lateReturns>>
 Close(c) ==
-  /\ c \in open /\ free' = free + assigned[c] /\ assigned' = [assigned EXCEPT ![c] = 0]
-  /\ open' = open \ {c} /\ closed' = closed \cup {c}
-  /\ UNCHANGED <<sales,ordinary,returned>>
+  /\ c \in closing /\ \A u \in Customers : <<c,u>> \notin pending
+  /\ free' = free + assigned[c] /\ assigned' = [assigned EXCEPT ![c] = 0]
+  /\ open' = open \ {c} /\ closing' = closing \ {c} /\ closed' = closed \cup {c}
+  /\ UNCHANGED <<pending,sales,ordinary,returned,lateReturns>>
 Cancel(c,u) ==
   /\ <<c,u>> \in sales /\ sales' = sales \ {<<c,u>>}
   /\ returned' = returned \cup {<<c,u>>}
-  /\ IF c \in closed THEN /\ free' = free + 1 /\ UNCHANGED assigned
-     ELSE /\ assigned' = [assigned EXCEPT ![c] = @ + 1] /\ UNCHANGED free
-  /\ UNCHANGED <<open,closed,ordinary>>
+  /\ IF c \in closed THEN /\ lateReturns' = lateReturns \cup {<<c,u>>} /\ UNCHANGED assigned
+     ELSE /\ assigned' = [assigned EXCEPT ![c] = @ + 1] /\ UNCHANGED lateReturns
+  /\ UNCHANGED <<free,open,closing,closed,pending,ordinary>>
+CreditLate(c,u) ==
+  /\ <<c,u>> \in lateReturns
+  /\ lateReturns' = lateReturns \ {<<c,u>>} /\ free' = free + 1
+  /\ UNCHANGED <<open,closing,closed,assigned,pending,sales,ordinary,returned>>
 Next ==
   \/ \E c \in Campaigns, q \in 1..Total : Allocate(c,q)
-  \/ \E c \in Campaigns, u \in Customers : Buy(c,u) \/ Cancel(c,u)
-  \/ \E c \in Campaigns : Close(c)
+  \/ \E c \in Campaigns, u \in Customers : Reserve(c,u) \/ Commit(c,u) \/ Release(c,u) \/ Cancel(c,u) \/ CreditLate(c,u)
+  \/ \E c \in Campaigns : StopAdmission(c) \/ Close(c)
   \/ \E u \in Customers : OrdinaryBuy(u) \/ CancelOrdinary(u)
   \/ UNCHANGED vars
 QuotaUnits == {p \in Campaigns \X (1..Total) : p[2] <= assigned[p[1]]}
-Conserved == free + Cardinality(QuotaUnits) + Cardinality(sales) + Cardinality(ordinary) = Total
+Conserved == free + Cardinality(QuotaUnits) + Cardinality(pending) + Cardinality(sales)
+                + Cardinality(ordinary) + Cardinality(lateReturns) = Total
 NoResurrection == sales \cap returned = {} /\ \A u \in ordinary : <<0,u>> \notin returned
+ClosedHasNoPending == \A c \in closed : \A u \in Customers : <<c,u>> \notin pending
+ClosingRetainsQuota == closing \subseteq open /\ closing \cap closed = {}
 ====

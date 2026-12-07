@@ -5,7 +5,34 @@ local ttl = tonumber(ARGV[4])
 local count = #KEYS - 5
 local statusKey = KEYS[count + 1]
 local status = redis.call('GET', statusKey)
-if status == '2' or status == 'RECONCILE' then
+if phase == 'close' then
+  if status and string.sub(status, 1, 2) == 'D:' then
+    return {-1, 0}
+  end
+  redis.call('SET', statusKey, 'CLOSING', 'EX', ttl)
+  if redis.call('ZCARD', KEYS[count + 5]) > 0 then
+    return {0, 0}
+  end
+  local remaining = 0
+  for i = 1, count do
+    local value = tonumber(redis.call('GET', KEYS[i]))
+    if not value or value < 0 then
+      return {-1, 0}
+    end
+    remaining = remaining + value
+  end
+  if remaining > total then
+    return {-1, 0}
+  end
+  return {1, remaining}
+end
+if phase == 'preheated' then
+  return {(status == '0' or status == '1') and 1 or 0, 0}
+end
+if phase ~= 'admissionPrepare' and status and string.sub(status, 1, 2) == 'D:' then
+  return {-1, 0}
+end
+if status == '2' or status == 'CLOSING' or status == 'RECONCILE' then
   return {-1, 0}
 end
 local buckets = 0

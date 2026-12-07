@@ -20,8 +20,21 @@
 | 同到达速率对比纯 MySQL 有无额外账本 | `./perf/chain/run-drill.ps1 -Mode mysql -Rate 500 -Seconds 30` |
 | 持续 16 分钟购买、支付、取消，等待自然超时 | `./perf/chain/run-drill.ps1 -Mode mixed -Rate 5` |
 | 核对普通购买和两场秒杀的共享库存，等待最后一场自然结束 | `./perf/chain/run-drill.ps1 -Mode sku` |
+| 核对 MySQL 主库切换时的 v2 购买、回执查询与订单可见性 | `./perf/chain/seckill-ha.ps1 -Drill` |
 
-`run-drill.ps1` 会等宿主可用内存连续三次达到启动阈值，再独占本工作区的实验锁，直到完成清理。另一个使用同一入口的命令会排队。报告的 `queued_utc` 是命令入队时间，`started_utc` 是拿到锁开始准备环境的时间。各档 QPS 和延迟从发压窗口单独计算。与训练共享机器时，可在同一 PowerShell 会话先设 `$env:BENCH_FREE_GIB='5'` 保留 5 GiB。
+Windows 上两个 runner 共用 `target/scheme-a-ha-review/sol-heavy.lock`，持锁至清理和宿主采样结束。`run-drill.ps1` 拿到锁后连续三次检查可用内存，默认排队和启动检查共最多等 20 分钟，可用 `-HeadroomWaitMinutes` 调整。等待期间创建 `-CancelFile` 指定的文件可取消，默认路径为本轮宿主报告目录中的 `cancel`。报告的 `queued_utc` 和 `started_utc` 分别记录入队和开始准备环境的时间。与训练共享机器时，可在同一 PowerShell 会话先设 `$env:BENCH_FREE_GIB='5'` 保留 5 GiB。
+
+两个 runner 在 `host.json` 中记录启动前、运行中和清理后的物理磁盘读写速率、磁盘忙碌百分比与当前队列长度。磁盘忙碌达到 90% 且总读写达到 500 MB/s，或磁盘队列达到 4 时，启动检查终止。`run-drill.ps1` 的宿主报告位于 `target/scheme-a-ha-review/drills/<run-id>/host.json`。
+
+### W2 v2 回执切换
+
+`seckill-ha.ps1 -Build -Drill` 可先构建应用再运行演练。启动 Docker Desktop 至少需要 12.5 GiB 可用物理内存，复用已就绪的 Linux 引擎至少需要 10.0 GiB。带 `-KeepDocker` 或复用已就绪引擎时，清理本轮资源后保留引擎。演练保存客户端日志、SQL 核对结果、窗口评分和宿主记录到 `target/scheme-a-ha-review/w2/<run-id>/`。
+
+稳态评分使用故障点前 17 秒至前 2 秒的三个 5 秒窗口。故障点前最后 2 秒计划发出的购买逐笔核对 SQL，并以恢复及积压消化期限检查订单可见性。超时、失败和未发出的请求仍计入 P99 样本。故障后须连续三个 5 秒窗口达标，且随后的完整窗口均保持达标。首次确认、响应丢失但已提交、首次提交前失败后重试确认分别记账。
+
+### Scheme A 证据离线验算
+
+已采集的 Scheme A 证据可用 `node perf/chain/scheme-a-report.cjs <benchmark.json> <runner.exit> [winners.jsonl]` 验算。百万用户报告需要原始获客成功日志 `winners.jsonl`。这一分支提供离线校验和报表工具，实时采集依赖归档实验的持久化配置。
 
 `floor_gib` 记录请求的内存预留值，最低为 4.5 GiB。启动检测和子进程使用 `stop_at_free_gib = floor_gib + 0.75`，提前留出停止发压和退出所需的空间。比如请求预留 5 GiB 时，停止阈值为 5.75 GiB，启动另加各模式所需余量。内存按采样检查，其他宿主负载可能在两次采样间瞬时占用这段余量。
 

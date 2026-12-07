@@ -7,6 +7,7 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.util.LuaScriptExecutor;
+import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -31,6 +32,8 @@ public class AdmissionInventory {
     private final SkuSales skus;
     private final AdmissionBacklog backlog;
     private final AdmissionPathMetrics metrics;
+    private final SeckillAdmissionProperties admissionMode;
+    private final SeckillSoldOutGate soldOutGate;
 
     public String receipt(long id, long user, String key) {
         return key == null ? null : admissions.receipt(id, user, key);
@@ -38,13 +41,7 @@ public class AdmissionInventory {
 
     public String accept(SeckillOrderMessage message, String key) {
         var timing = metrics.start();
-        String result;
-        try {
-            result = transactions.execute(tx -> acceptLocked(message, key, timing));
-        } catch (ProjectionChanged changed) {
-            admissions.freezeAt(message.getActivityId(), changed.revision);
-            throw busy();
-        }
+        String result = transactions.execute(tx -> acceptLocked(message, key, timing));
         if (result == null) {
             throw busy();
         }
@@ -89,19 +86,10 @@ public class AdmissionInventory {
         admissions.advance(id, next, false);
         timing.projecting();
         if (!project(purchase.endTime(), inventory, "change", inventory.revision() + 1, next)) {
-            throw new ProjectionChanged(inventory.revision());
+            throw busy();
         }
         timing.readyToCommit();
         return message.getOrderId();
-    }
-
-    private static final class ProjectionChanged extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-        private final long revision;
-
-        private ProjectionChanged(long revision) {
-            this.revision = revision;
-        }
     }
 
     public boolean release(long id, long user, String order) {
@@ -116,7 +104,8 @@ public class AdmissionInventory {
             return false;
         }
         return Boolean.TRUE.equals(transactions.execute(tx -> {
-            if (activities.findForPublish(id) == null) {
+            var activity = activities.findForPublish(id);
+            if (activity == null) {
                 return false;
             }
             AdmissionMapper.Inventory inventory = admissions.lock(id);
@@ -127,9 +116,16 @@ public class AdmissionInventory {
                     RedisKey.seckillOrderRollbackGuard(id, order), RedisKey.seckillOrderToken(id, order),
                     RedisKey.seckillReservationOwners(id), RedisKey.seckillReservationsDue(id),
                     RedisKey.seckillReservation(id, order), RedisKey.seckillStatus(id));
-            long[] result = lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys,
-                    Long.toString(user), order, RedisKey.ROLLBACK_GUARD_TTL_SECONDS));
-            return result[0] == 0 || result[0] == 1;
+            boolean afterClose = admissionMode.redisSharded() && Integer.valueOf(2).equals(activity.getStatus());
+            long code = lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys,
+                    Long.toString(user), order, RedisKey.ROLLBACK_GUARD_TTL_SECONDS, afterClose ? "closed" : "open"))[0];
+            if (code == 0 || code == 2) {
+                soldOutGate.clear(id);
+            }
+            if (code == 2 && admissions.owns(id, user, order) == null && skus.returnAfterClose(id)) {
+                admissions.recordClosedStockReturn(id, user, order);
+            }
+            return code == 0 || code == 1 || code == 2;
         }));
     }
 
@@ -147,8 +143,8 @@ public class AdmissionInventory {
             admissions.release(order);
             admissions.advance(id, next, inventory.frozen());
             skus.returnAfterClose(id);
-            if (!inventory.frozen() && !project(activity.getEndTime(), inventory, "change", inventory.revision() + 1, next)) {
-                admissions.freeze(id);
+            if (!inventory.frozen()) {
+                project(activity.getEndTime(), inventory, "change", inventory.revision() + 1, next);
             }
         }
         return true;

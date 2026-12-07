@@ -10,7 +10,10 @@ import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.util.IdGenerator;
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.feign.fallback.OrderFeignClientFallbackFactory;
 import com.mall.seckill.service.SeckillActivityService;
@@ -19,18 +22,21 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DataAccessResourceFailureException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -55,7 +61,8 @@ class SeckillServiceImplTest {
         metrics = mock(BusinessMetrics.class);
         seckillService = new SeckillServiceImpl(
                 activityService, reservations, admissions,
-                idGenerator, orderFeignClient, metrics);
+                idGenerator, orderFeignClient, metrics, new SeckillAdmissionProperties(Mode.SQL_DURABLE),
+                mock(), mock(), mock());
         UserContext.set(1001L);
     }
 
@@ -80,6 +87,59 @@ class SeckillServiceImplTest {
     }
 
     @Test
+    void purchasePropagatesASqlReceiptFailureAfterExactlyOneLookup() {
+        var unavailable = new DataAccessResourceFailureException("SQL offline");
+        when(admissions.receipt(2001L, 1001L, "key")).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(DataAccessResourceFailureException.class,
+                () -> seckillService.purchase(2001L, "key")));
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations, activityService, idGenerator);
+    }
+
+    @Test
+    void lookupPropagatesASqlReceiptFailureAfterExactlyOneLookup() {
+        var unavailable = new DataAccessResourceFailureException("SQL offline");
+        when(admissions.receipt(2001L, 1001L, "key")).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(DataAccessResourceFailureException.class,
+                () -> seckillService.lookupReceipt(2001L, "key")));
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions, reservations);
+    }
+
+    @Test
+    void readOnlyLookupCanRecoverAnExistingProvisionalReceiptDuringSqlFailover() {
+        when(admissions.receipt(2001L, 1001L, "key")).thenThrow(new DataAccessResourceFailureException("SQL offline"));
+        when(reservations.findRequestReceipt(2001L, 1001L, "key")).thenReturn("legacy");
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL),
+                seckillService.lookupReceipt(2001L, "key"));
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions);
+    }
+
+    @Test
+    void aMissingSqlReceiptChecksLegacyRedisOnceAndReturnsNoReceipt() {
+        assertNull(seckillService.lookupReceipt(2001L, "key"));
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions, reservations);
+    }
+
+    @Test
+    void durableWriteFailureDoesNotRepeatTheInitialSqlReceiptLookup() {
+        var unavailable = new DataAccessResourceFailureException("SQL offline during write");
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        when(idGenerator.nextIdStr()).thenReturn("candidate");
+        when(admissions.accept(any(), eq("key"))).thenThrow(unavailable);
+        assertSame(unavailable, assertThrows(DataAccessResourceFailureException.class,
+                () -> seckillService.purchase(2001L, "key")));
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verify(admissions).accept(any(), eq("key"));
+        verifyNoMoreInteractions(admissions);
+    }
+
+    @Test
     void rejectsAnInvalidRequestIdBeforeReservingStock() {
         assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class,
                 () -> seckillService.seckill(2001L, " ")).getCode());
@@ -91,7 +151,8 @@ class SeckillServiceImplTest {
         when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
         when(idGenerator.nextIdStr()).thenReturn("candidate");
         when(admissions.accept(any(), eq("key"))).thenReturn("first-order");
-        assertEquals("first-order", seckillService.seckill(2001L, "key"));
+        assertEquals(new SeckillReceipt("first-order", SeckillReceipt.State.DURABLY_ACCEPTED),
+                seckillService.purchase(2001L, "key"));
         var message = ArgumentCaptor.forClass(SeckillOrderMessage.class);
         verify(admissions).accept(message.capture(), eq("key"));
         assertEquals("SKU-2026-001", message.getValue().getProductCode());

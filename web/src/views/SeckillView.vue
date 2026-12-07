@@ -1,7 +1,7 @@
 <template>
   <div class="page">
     <div class="page-header">
-      <div><h1 class="page-title">秒杀抢购</h1><div class="page-subtitle">下单返回订单号，轮询 /api/seckill/result 获取异步落单结果</div></div>
+      <div><h1 class="page-title">秒杀抢购</h1></div>
     </div>
     <el-row :gutter="16">
       <el-col :xs="24" :md="12">
@@ -25,9 +25,9 @@
       <el-col :xs="24" :md="12">
         <div class="card">
           <div class="page-header"><h3 style="margin:0">抢购结果</h3><el-button v-if="activityId" size="small" :loading="checking" :disabled="buying" @click="query">重新查询</el-button></div>
-          <p v-if="receipt && !result?.orderId">受理订单号 <span class="code">{{ receipt }}</span></p>
+          <p v-if="receipt && !result?.orderId">{{ receiptLabel }} <span class="code">{{ receipt }}</span></p>
           <p v-if="notice" role="status">{{ notice }}</p>
-          <div v-else-if="!result?.orderId" class="text-muted">{{ receipt ? '请求已受理，等待确认订单。' : '选择活动后可抢购或查询结果。' }}</div>
+          <div v-else-if="!result?.orderId && !receipt" class="text-muted">选择活动后可抢购或查询结果。</div>
           <template v-if="result?.orderId">
             <el-descriptions :column="1" border>
               <el-descriptions-item label="订单号"><span class="code">{{ result.orderId || '-' }}</span></el-descriptions-item>
@@ -61,9 +61,14 @@ const nextActivity = ref<string | null>(null)
 const loadingActivities = ref(false)
 const routeActivity = computed(() => typeof route.query.activityId === 'string' ? route.query.activityId : '')
 const activityId = ref(routeActivity.value)
-const { attempt, receipt, result, notice, buying, checking, canRebuy, query, buy } = useSeckillAttempt(() => ({
+const { attempt, receipt, receiptState, result, notice, buying, checking, canRebuy, query, buy } = useSeckillAttempt(() => ({
   userId: auth.userId, token: auth.token, activityId: activityId.value,
 }))
+const receiptLabel = computed(() => {
+  if (receiptState.value === 'DURABLY_ACCEPTED') return '已持久受理 · 回执号'
+  if (receiptState.value === 'PROVISIONAL' && !result.value?.releaseReason) return '库存暂扣 · 回执号'
+  return '抢购回执号'
+})
 const buyLabel = computed(() => {
   if (canRebuy.value) return result.value?.orderStatus === 2 && result.value.stockRestored == null ? '尝试重新抢购' : '重新抢购'
   if (result.value?.orderStatus === 2 && result.value.stockRestored === 0) return '查询库存归还状态'

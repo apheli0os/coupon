@@ -7,6 +7,8 @@ import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 
+import java.util.List;
+
 @Mapper
 public interface ReleasedReservationMapper {
 
@@ -16,6 +18,17 @@ public interface ReleasedReservationMapper {
             ON DUPLICATE KEY UPDATE reason = reason
             """)
     int archive(ReleasedReservation receipt);
+
+    @Insert("""
+            <script>
+            INSERT INTO seckill_release_receipt (user_id, activity_id, order_id, reason) VALUES
+            <foreach collection="receipts" item="receipt" separator=",">
+              (#{receipt.userId}, #{receipt.activityId}, #{receipt.orderId}, #{receipt.reason})
+            </foreach>
+            ON DUPLICATE KEY UPDATE reason = reason
+            </script>
+            """)
+    int archiveBatch(@Param("receipts") List<ReleasedReservation> receipts);
 
     @Select("""
             SELECT reason FROM seckill_release_receipt

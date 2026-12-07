@@ -9,6 +9,7 @@ let useSeckillAttempt
 let RequestFailure
 let isConfirmedRejection
 let api
+let seckillApi
 
 before(async () => {
   server = await createServer({
@@ -21,6 +22,7 @@ before(async () => {
   useSeckillAttempt = recovery.useSeckillAttempt
   isConfirmedRejection = recovery.isConfirmedRejection
   api = await server.ssrLoadModule('/src/api/request.ts')
+  seckillApi = await server.ssrLoadModule('/src/api/index.ts')
   RequestFailure = api.RequestFailure
 })
 after(async () => { await server?.close() })
@@ -234,6 +236,59 @@ const response = (status, body, headers = {}) => new Response(body == null ? nul
 })
 const turn = () => new Promise(resolve => setImmediate(resolve))
 
+test('v2 provisional POST keeps the original receipt through exact release without calling it accepted', async t => {
+  let released = false
+  let requestId
+  useOfflineFetch(t, async request => {
+    const url = new URL(request.url)
+    if (request.method === 'POST') {
+      assert.equal(url.searchParams.get('receiptVersion'), '2')
+      requestId = request.headers.get('Idempotency-Key')
+      return response(202, { code: 0, data: { orderId: originalId, state: 'PROVISIONAL' } })
+    }
+    assert.equal(url.searchParams.get('orderId'), originalId)
+    return response(200, { code: 0, data: released
+      ? { receiptOrderId: originalId, releaseReason: 'RESERVATION_EXPIRED', message: '库存暂扣已超时释放' }
+      : { message: '订单尚未生成' } })
+  })
+  const { view, store } = fixture(t)
+  await view.buy()
+  await turn()
+  assert.equal(view.receiptState.value, 'PROVISIONAL')
+  assert.equal(view.result.value, null)
+  assert.match(view.notice.value, /库存暂扣/)
+  assert.doesNotMatch(view.notice.value, /已持久受理/)
+  assert.deepEqual(JSON.parse(store.get(attemptKey)), { requestId, orderId: originalId, state: 'PROVISIONAL' })
+  released = true
+  await view.query()
+  assert.equal(view.result.value.releaseReason, 'RESERVATION_EXPIRED')
+  assert.equal(view.canRebuy.value, true)
+})
+
+test('same-key receipt polling distinguishes a durable response from an older server string response', async t => {
+  for (const state of ['DURABLY_ACCEPTED', undefined]) {
+    await t.test(state ?? 'legacy', async t => {
+      useOfflineFetch(t, async request => {
+        assert.equal(request.method, 'GET')
+        const url = new URL(request.url)
+        if (url.pathname.endsWith('/receipt')) {
+          assert.equal(url.searchParams.get('receiptVersion'), '2')
+          assert.equal(request.headers.get('Idempotency-Key'), 'original-key')
+          return response(200, { code: 0, data: state ? { orderId: originalId, state } : originalId })
+        }
+        assert.equal(url.searchParams.get('orderId'), originalId)
+        return response(200, { code: 0, data: { message: '订单尚未生成' } })
+      })
+      const { view, store } = fixture(t, undefined, { requestId: 'original-key' })
+      await turn()
+      assert.equal(view.receipt.value, originalId)
+      assert.equal(view.receiptState.value, state)
+      assert.equal(/已持久受理/.test(view.notice.value), Boolean(state))
+      assert.deepEqual(JSON.parse(store.get(attemptKey)), { requestId: 'original-key', orderId: originalId, ...(state ? { state } : {}) })
+    })
+  }
+})
+
 test('Axios fetch and the purchase view only stop recovery for confirmed purchase rejections', async t => {
   const backlog = { code: 503, message: '订单处理暂时繁忙' }, retry = { 'Retry-After': '1' }
   const cases = [
@@ -243,6 +298,7 @@ test('Axios fetch and the purchase view only stop recovery for confirmed purchas
     [503, backlog, {}, false],
     [500, { code: 2004, message: '商品已抢光' }, {}, false],
     [503, { code: 401, message: '服务暂不可用' }, {}, false],
+    [503, { code: 500, message: '系统错误' }, { 'X-Mall-Business-Code': '500' }, false],
     [429, { code: 2004 }, {}, false],
     [200, { code: 2004, message: '商品已抢光' }, {}, true],
     [503, backlog, retry, true],
@@ -269,6 +325,88 @@ test('Axios fetch and the purchase view only stop recovery for confirmed purchas
       assert.deepEqual(JSON.parse(store.get(attemptKey)), rejected ? { requestId: key, rejectionConfirmed: true } : { requestId: key, orderId: originalId })
     })
   }
+})
+
+test('manual query after a confirmed rejection reads the activity result once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const code of [2004, 2005]) {
+    const calls = []
+    const { view } = fixture(t, {
+      buy: async () => { throw new RequestFailure('本次请求未受理', 200, code) },
+      receipt: async () => assert.fail('a confirmed rejection must not poll its key'),
+      result: async (activityId, orderId) => { calls.push([activityId, orderId]); return null },
+    })
+    await view.buy()
+    await view.query()
+    t.mock.timers.tick(65_000)
+    await flush()
+    assert.deepEqual(calls, [['11', undefined]])
+  }
+})
+
+test('a blocked lookup or submission preserves the earlier unknown key and stops with an accurate notice', async t => {
+  for (const [status, code, phase] of [[403, 403, 'receipt'], [400, undefined, 'buy'], [200, 401, 'buy']]) {
+    await t.test(`${status}/${code}/${phase}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      let reads = 0
+      let buys = 0
+      const failure = new RequestFailure('当前无法访问', status, code)
+      const { view, store } = fixture(t, {
+        receipt: async () => {
+          if (++reads > 1 && phase === 'receipt') throw failure
+          return null
+        },
+        buy: async () => { buys++; throw failure },
+        result: async () => assert.fail('unknown attempt has no exact order'),
+      }, { requestId: 'unknown-key' })
+      await flush()
+      await view.buy()
+      t.mock.timers.tick(65_000)
+      await flush()
+      assert.equal(reads, 2)
+      assert.equal(buys, phase === 'buy' ? 1 : 0)
+      assert.equal(view.notice.value, '暂时无法查询本次回执，请重新登录或稍后重试。')
+      assert.deepEqual(JSON.parse(store.get(attemptKey)), { requestId: 'unknown-key' })
+    })
+  }
+})
+
+test('a 200 proxy page or empty body cannot authorize a same-key POST retry', async t => {
+  for (const body of ['<html>proxy failure</html>', '']) {
+    await t.test(body || 'empty', async t => {
+      let reads = 0
+      useOfflineFetch(t, async request => {
+        assert.equal(request.method, 'GET')
+        const path = new URL(request.url).pathname
+        if (path.endsWith('/receipt') && ++reads <= 2) return new Response(body)
+        if (path.endsWith('/receipt')) return response(200, { code: 0, data: originalId })
+        return response(200, { code: 0, data: { orderId: originalId, orderStatus: 0 } })
+      })
+      const { view, store } = fixture(t, undefined, { requestId: 'unknown-key' })
+      await turn()
+      await view.buy()
+      await turn()
+      assert.equal(reads, 3)
+      assert.deepEqual(JSON.parse(store.get(attemptKey)), { requestId: 'unknown-key', orderId: originalId })
+    })
+  }
+})
+
+test('buy status matches typed receipts and malformed API envelopes are rejected', async t => {
+  let reply
+  useOfflineFetch(t, async () => reply())
+  for (const [status, state] of [[200, 'PROVISIONAL'], [202, 'DURABLY_ACCEPTED']]) {
+    reply = () => response(status, { code: 0, data: { orderId: originalId, state } })
+    await assert.rejects(seckillApi.seckillBuy('11', 'original-key'), { name: 'RequestFailure', status })
+  }
+  reply = () => response(200, { code: 0, data: { orderId: originalId, state: 'DURABLY_ACCEPTED' } })
+  assert.deepEqual(await seckillApi.seckillBuy('11', 'original-key'), { orderId: originalId, state: 'DURABLY_ACCEPTED' })
+  reply = () => response(200, { code: 0 })
+  assert.equal(await seckillApi.seckillReceipt('11', 'original-key'), null)
+  reply = () => response(200, { code: '0' })
+  await assert.rejects(seckillApi.seckillResult('11'), { name: 'RequestFailure', status: 200 })
+  reply = () => response(200, { status: 'UP' })
+  assert.deepEqual(await seckillApi.health(), { status: 'UP' })
 })
 
 test('a genuine gateway refusal on a manual retry cannot discard the earlier unknown purchase', async t => {

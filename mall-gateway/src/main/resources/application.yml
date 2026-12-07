@@ -4,6 +4,10 @@ server:
 spring:
   application:
     name: mall-gateway
+  task:
+    scheduling:
+      pool:
+        size: 2
   cloud:
     nacos:
       discovery:
@@ -11,6 +15,10 @@ spring:
         namespace: public
         fail-fast: false
     gateway:
+      httpclient:
+        pool:
+          type: fixed
+          max-connections: ${GATEWAY_HTTP_MAX_CONNECTIONS:768}
       discovery:
         locator:
           enabled: false
@@ -74,13 +82,41 @@ spring:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
                 metricTag: seckill-buy
                 checkBacklog: true
+                perActivity: ${GATEWAY_ADAPTIVE_SECKILL_PER_ACTIVITY:true}
                 minimum: 4
-                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:64}
-                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:256}
+                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}
+                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:768}
+                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:256}
+                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}
+                window: ${GATEWAY_ADAPTIVE_SECKILL_WINDOW:2s}
                 target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
               args:
-                name: seckillServiceCb
+                name: seckillBuyCb
+                fallbackUri: forward:/fallback/seckill
+                statusCodes:
+                  - 500
+                  - 502
+                  - 503
+                  - 504
+        - id: seckill-read-route
+          uri: lb://mall-seckill-service
+          predicates:
+            - Path=/api/seckill/*/receipt, /api/seckill/result
+            - Method=GET
+          filters:
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
+                metricTag: seckill-read
+                checkBacklog: false
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_READ_INITIAL:128}
+                maximum: ${GATEWAY_ADAPTIVE_READ_MAX:512}
+                target: ${GATEWAY_ADAPTIVE_READ_TARGET:100ms}
+            - name: CircuitBreaker
+              args:
+                name: seckillReadCb
                 fallbackUri: forward:/fallback/seckill
                 statusCodes:
                   - 500
@@ -152,6 +188,8 @@ spring:
       timeout: 3s
 
 mall:
+  internal:
+    key: ${MALL_INTERNAL_KEY:}
   jwt:
     secret: ${JWT_SECRET:}
   gateway:
@@ -159,10 +197,10 @@ mall:
       kafka:
         enabled: ${GATEWAY_ADAPTIVE_KAFKA_ENABLED:true}
         bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
-        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-admission-v2}
-        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-admission-v2-group}
+        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-topic}
+        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-seckill-consumer-group}
         max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
-        stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:750ms}
+        stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:2500ms}
         poll-ms: ${GATEWAY_ADAPTIVE_KAFKA_POLL_MS:250}
 
 management:

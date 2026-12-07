@@ -93,6 +93,7 @@ class SeckillSoldIntegrationIT {
         String internalKey = java.util.UUID.randomUUID().toString();
         registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("mall.seckill.admission.mode", () -> "sql-durable");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
@@ -389,22 +390,31 @@ class SeckillSoldIntegrationIT {
             redis.opsForValue().set(RedisKey.seckillStatus(id), "D:0:2");
             redis.opsForValue().set(RedisKey.seckillStockBucket(id, 1), "1");
             assertEquals(accepted, purchasing.seckill(id, "same-request"));
+            redis.opsForValue().set(RedisKey.seckillStatus(id), RedisKey.STATUS_ACTIVE);
             UserContext.set(92L);
             org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> purchasing.seckill(id, "next"));
-            assertEquals(1, jdbc.queryForObject("SELECT frozen FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
-            jdbc.update("UPDATE seckill_admission_inventory SET cutover_pending=TRUE WHERE activity_id=?",id);
+            assertEquals(0, jdbc.queryForObject("SELECT frozen FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            assertEquals(RedisKey.STATUS_ACTIVE, redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            jdbc.update("UPDATE seckill_admission_inventory SET frozen=TRUE, cutover_pending=TRUE WHERE activity_id=?", id);
             redis.delete(RedisKey.seckillStatus(id));
-            redis.opsForList().rightPush(RedisKey.seckillStatus(id),"unreadable");
+            redis.opsForList().rightPush(RedisKey.seckillStatus(id), "unreadable");
             org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> inventory.recover(id));
-            assertEquals("1:1:1",jdbc.queryForObject(
-                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
+            assertEquals("1:1:1", jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
             redis.delete(RedisKey.seckillStatus(id));
             inventory.recover(id);
             legacyCutover.migrate(id);
-            assertEquals("2:0:0",jdbc.queryForObject(
-                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?",String.class,id));
+            assertEquals("2:0:0", jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',frozen,':',cutover_pending) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
+            redis.opsForValue().set(RedisKey.seckillStatus(id), "D:0:2");
+            redis.opsForValue().set(RedisKey.seckillStockBucket(id, 1), "1");
             String second = purchaseWithCreatedEvent(id, "next");
             assertEquals(0, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+            assertEquals("D:3:0", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            assertEquals("0", redis.opsForValue().get(RedisKey.seckillStockBucket(id, 1)));
+            UserContext.set(94L);
+            assertEquals(ResultCode.SECKILL_SOLD_OUT.getCode(),
+                    org.junit.jupiter.api.Assertions.assertThrows(BizException.class, () -> purchasing.seckill(id, "overflow")).getCode());
             assertEquals(true, inventory.release(id, 91L, accepted));
             assertEquals(true, inventory.release(id, 91L, accepted));
             confirmCancellation(id, 91L, accepted);

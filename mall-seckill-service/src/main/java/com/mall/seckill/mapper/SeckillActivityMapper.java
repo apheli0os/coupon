@@ -47,6 +47,15 @@ public interface SeckillActivityMapper extends BaseMapper<SeckillActivity> {
             """)
     List<Long> duePreheats(LocalDateTime now);
 
+    @Select("""
+            SELECT a.id FROM seckill_activity a
+            JOIN sku_activity_allocation q ON q.activity_id=a.id AND q.closed=FALSE AND q.legacy_quota=FALSE
+            LEFT JOIN seckill_admission_inventory i ON i.activity_id=a.id
+            WHERE a.status=0 AND a.sold_count=0 AND i.activity_id IS NULL
+              AND a.start_time<=#{now} AND a.end_time>#{now}
+            """)
+    List<Long> dueShardedPreheats(LocalDateTime now);
+
     record ExpiryCandidate(long id, LocalDateTime endTime, boolean published) { }
 
     String EXPIRY_WINDOW = """

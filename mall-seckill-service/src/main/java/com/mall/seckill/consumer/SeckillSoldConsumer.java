@@ -2,9 +2,9 @@ package com.mall.seckill.consumer;
 
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.SoldContribution;
-import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
 import lombok.RequiredArgsConstructor;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -14,8 +14,10 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 @Component
@@ -25,6 +27,12 @@ public class SeckillSoldConsumer {
     private final SeckillActivityMapper activities;
     private final AdmissionMapper admissions;
     private final AdmissionInventory inventory;
+
+    private record ActivityBatch(Map<String, Integer> updates, Set<String> durableOrders) {
+        ActivityBatch() {
+            this(new LinkedHashMap<>(), new LinkedHashSet<>());
+        }
+    }
 
     @Transactional
     @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED, CommonConstant.MQ_TOPIC_DURABLE_CREATED},
@@ -48,22 +56,28 @@ public class SeckillSoldConsumer {
         if (messages == null) {
             return;
         }
-        Map<Long, Map<String, Integer>> groups = new TreeMap<>();
+        Map<Long, ActivityBatch> groups = new TreeMap<>();
         for (SeckillOrderMessage message : messages) {
             if (message != null && scope(message) != null && message.getOrderId() != null) {
                 int quantity = message.getQuantity() == null ? 1 : message.getQuantity();
-                groups.computeIfAbsent(scope(message), key -> new LinkedHashMap<>())
-                        .putIfAbsent(message.getOrderId(), cancelled ? 0 : quantity);
+                var batch = groups.computeIfAbsent(scope(message), key -> new ActivityBatch());
+                batch.updates().putIfAbsent(message.getOrderId(), cancelled ? 0 : quantity);
+                if (durableAdmission(message)) {
+                    batch.durableOrders().add(message.getOrderId());
+                }
             }
         }
-        groups.forEach((id, updates) -> persist(id, updates, cancelled));
+        groups.forEach((id, batch) -> {
+            if (id != 0) {
+                persist(id, batch.updates(), cancelled);
+            }
+            if (!batch.durableOrders().isEmpty()) {
+                admissions.delivered(id, List.copyOf(batch.durableOrders()));
+            }
+        });
     }
 
     private void persist(long activityId, Map<String, Integer> updates, boolean cancelled) {
-        if (activityId == 0) {
-            admissions.delivered(0, List.copyOf(updates.keySet()));
-            return;
-        }
         if (activities.lockActivity(activityId) == null) {
             throw new IllegalStateException("Missing activity " + activityId);
         }
@@ -85,7 +99,11 @@ public class SeckillSoldConsumer {
                 activities.addContributions(activityId, delta);
             }
         }
-        admissions.delivered(activityId, List.copyOf(updates.keySet()));
+    }
+
+    private static boolean durableAdmission(SeckillOrderMessage message) {
+        Integer bucket = message.getStockBucket();
+        return bucket == null || bucket < 0 || Boolean.TRUE.equals(message.getDurableAdmission());
     }
 
     private Long scope(SeckillOrderMessage message) {

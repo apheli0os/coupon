@@ -17,7 +17,10 @@ import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 
@@ -27,6 +30,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class UserContextInterceptorTest {
@@ -127,9 +131,11 @@ class UserContextInterceptorTest {
 
         MockHttpServletRequest revokedReq = new MockHttpServletRequest("GET", "/api/coupon/my");
         revokedReq.addHeader(JwtUtil.HEADER, JwtUtil.PREFIX + token);
+        var revokedResponse = new MockHttpServletResponse();
         BizException revokedEx = assertThrows(BizException.class,
-                () -> guarded.preHandle(revokedReq, new MockHttpServletResponse(), new Object()));
+                () -> guarded.preHandle(revokedReq, revokedResponse, new Object()));
         assertEquals(ResultCode.UNAUTHORIZED.getCode(), revokedEx.getCode());
+        assertEquals(401, revokedResponse.getStatus());
 
         when(redis.hasKey(RedisKey.jwtBlacklist(jti))).thenThrow(new RuntimeException("redis down"));
         BizException redisDownEx = assertThrows(BizException.class,
@@ -150,5 +156,104 @@ class UserContextInterceptorTest {
         BizException noJtiEx = assertThrows(BizException.class,
                 () -> guarded.preHandle(noJtiReq, new MockHttpServletResponse(), new Object()));
         assertEquals(ResultCode.UNAUTHORIZED.getCode(), noJtiEx.getCode());
+    }
+
+    @Test
+    void validAttestationSuppliesMerchantIdentityWithoutParsingJwtOrCallingRedis() throws Exception {
+        JwtUtil parser = mock();
+        StringRedisTemplate redis = mock();
+        ObjectProvider<StringRedisTemplate> provider = mock();
+        when(provider.getIfAvailable()).thenReturn(redis);
+        var guarded = new UserContextInterceptor(parser, internalKey, provider);
+        long now = System.currentTimeMillis();
+        var request = attestedRequest("/api/seckill/42/buy", attestation(derivedKey(internalKey.value()), now, now / 1000 + 60));
+        request.addHeader(JwtUtil.HEADER, "Bearer invalid-token");
+
+        assertTrue(guarded.preHandle(request, new MockHttpServletResponse(), new Object()));
+        assertEquals(42L, UserContext.get());
+        assertEquals("MERCHANT", UserContext.getRole());
+        assertEquals("merchant|品牌", UserContext.merchantBinding());
+        verifyNoInteractions(parser, provider, redis);
+        guarded.afterCompletion(request, new MockHttpServletResponse(), new Object(), null);
+        assertNull(UserContext.get());
+        assertNull(UserContext.merchantBinding());
+    }
+
+    @Test
+    void rejectsInvalidAttestationEvenWithAnOtherwiseValidJwt() throws Exception {
+        long now = System.currentTimeMillis();
+        long expiry = now / 1000 + 60;
+        byte[] key = derivedKey(internalKey.value());
+        String valid = attestation(key, now, expiry);
+        int signature = valid.lastIndexOf('.') + 1;
+        String tampered = valid.substring(0, signature) + (valid.charAt(signature) == 'A' ? 'B' : 'A')
+                + valid.substring(signature + 1);
+        for (String header : List.of("", " ", "malformed", tampered, attestation(key, now - 6_000, expiry),
+                attestation(key, now + 6_000, expiry), attestation(key, Long.MIN_VALUE, expiry),
+                attestation(key, now, now / 1000), attestation(derivedKey("other-key"), now, expiry),
+                attestation(internalKey.value().getBytes(StandardCharsets.UTF_8), now, expiry))) {
+            var request = attestedRequest("/api/seckill/42/buy", header);
+            request.addHeader(JwtUtil.HEADER, JwtUtil.PREFIX + jwtUtil.generateToken(42L, "valid"));
+            assertRejected(interceptor, request, ResultCode.UNAUTHORIZED);
+        }
+        var duplicate = attestedRequest("/api/seckill/42/buy", valid);
+        duplicate.addHeader("X-Gateway-Auth", "second-header");
+        assertRejected(interceptor, duplicate, ResultCode.UNAUTHORIZED);
+    }
+
+    @Test
+    void validAttestationCannotAuthorizeInternalEndpoints() throws Exception {
+        long now = System.currentTimeMillis();
+        var request = attestedRequest("/api/seckill/internal/cancel",
+                attestation(derivedKey(internalKey.value()), now, now / 1000 + 60));
+        assertRejected(interceptor, request, ResultCode.FORBIDDEN);
+    }
+
+    @Test
+    void explicitDemoProfileDoesNotTrustAttestationsDerivedFromThePublicDefaultKey() throws Exception {
+        var environment = new MockEnvironment();
+        environment.setActiveProfiles("dev");
+        var demoKey = new InternalServiceKey("", environment);
+        var demo = new UserContextInterceptor(jwtUtil, demoKey, null);
+        long now = System.currentTimeMillis();
+        var request = attestedRequest("/api/seckill/42/buy",
+                attestation(derivedKey(demoKey.value()), now, now / 1000 + 60));
+        assertRejected(demo, request, ResultCode.UNAUTHORIZED);
+    }
+
+    private static void assertRejected(UserContextInterceptor target, MockHttpServletRequest request, ResultCode expected) {
+        var response = new MockHttpServletResponse();
+        BizException exception = assertThrows(BizException.class,
+                () -> target.preHandle(request, response, new Object()));
+        assertEquals(expected.getCode(), exception.getCode());
+        assertEquals(expected.getCode(), response.getStatus());
+        assertNull(UserContext.get());
+    }
+
+    private static MockHttpServletRequest attestedRequest(String uri, String attestation) {
+        var request = new MockHttpServletRequest("POST", uri);
+        request.addHeader("X-Gateway-Auth", attestation);
+        return request;
+    }
+
+    private static byte[] derivedKey(String key) throws Exception {
+        return hmac(key.getBytes(StandardCharsets.UTF_8), "mall-gateway-auth-v1");
+    }
+
+    private static String attestation(byte[] key, long issuedAt, long expiry) throws Exception {
+        String payload = "42|" + encode("MERCHANT") + "|" + encode("merchant|品牌") + "|" + encode("trace|id")
+                + "|" + expiry + "|" + issuedAt;
+        String signed = "v1." + encode(payload);
+        return signed + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(key, signed));
+    }
+
+    private static String encode(String value) {
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] hmac(byte[] key, String value) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return mac.doFinal(value.getBytes(StandardCharsets.UTF_8));
     }
 }

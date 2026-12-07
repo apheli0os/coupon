@@ -24,6 +24,7 @@ import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.OrderService;
+import com.mall.order.service.SeckillOrderBatchFailure;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
@@ -37,7 +38,15 @@ import org.springframework.util.StringUtils;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 @Slf4j
 @Service
@@ -65,6 +74,148 @@ public class OrderServiceImpl implements OrderService {
             return;
         }
 
+        SeckillOrder order = newOrder(message);
+        try {
+            orderMapper.insert(order);
+        } catch (DuplicateKeyException e) {
+            if (Boolean.TRUE.equals(message.getDurableAdmission())) {
+                if (orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
+                    throw e;
+                }
+                return;
+            }
+            if (!completeExisting(message, tokenKey, tracked)) {
+                throw e;
+            }
+            return;
+        }
+        runAfterCommit(() -> {
+            commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos);
+            completeReservation(message, tokenKey);
+        });
+        log.debug("秒杀订单落库成功 orderId={} userId={}", order.getOrderId(), order.getUserId());
+    }
+
+    @Override
+    public void createSeckillOrders(List<SeckillOrderMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        long startedNanos = System.nanoTime();
+        long receivedMillis = System.currentTimeMillis();
+        Map<Long, List<IndexedMessage>> byActivity = new LinkedHashMap<>();
+        Set<ReservationIdentity> trackedOrders = new HashSet<>();
+        List<IndexedMessage> pending = new ArrayList<>(messages.size());
+        int index = 0;
+        for (SeckillOrderMessage message : messages) {
+            IndexedMessage item = new IndexedMessage(index, message);
+            if (!isBatchReservation(message)) {
+                pending.add(item);
+            } else if (trackedOrders.add(ReservationIdentity.of(message))) {
+                pending.add(item);
+                byActivity.computeIfAbsent(message.getActivityId(), activity -> new ArrayList<>()).add(item);
+            }
+            index++;
+        }
+
+        Map<Integer, Claim> claims = claimReservations(byActivity);
+        List<BatchOrder> orders = new ArrayList<>();
+        SeckillOrderBatchFailure failure = null;
+        for (IndexedMessage item : pending) {
+            Claim claim = claims.get(item.index());
+            if (claim == Claim.FIRST || claim == Claim.RESUMED) {
+                orders.add(new BatchOrder(item, newOrder(item.message())));
+            } else if (claim == null && failure == null) {
+                try {
+                    createSeckillOrder(item.message());
+                } catch (RuntimeException e) {
+                    failure = new SeckillOrderBatchFailure(item.index(), e);
+                }
+            }
+        }
+        SeckillOrderBatchFailure conflict = insertAndCompleteBatch(orders, receivedMillis, startedNanos);
+        if (conflict != null && (failure == null || conflict.index() < failure.index())) {
+            throw conflict;
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static boolean isBatchReservation(SeckillOrderMessage message) {
+        return !Boolean.TRUE.equals(message.getDurableAdmission()) && Boolean.TRUE.equals(message.getReservationTracked());
+    }
+
+    private Map<Integer, Claim> claimReservations(Map<Long, List<IndexedMessage>> byActivity) {
+        Map<Integer, Claim> claims = new HashMap<>();
+        byActivity.forEach((activityId, items) -> {
+            try {
+                List<Claim> activityClaims = reservations.claimBatchForCreation(
+                        activityId, items.stream().map(IndexedMessage::message).toList());
+                for (int index = 0; index < items.size(); index++) {
+                    claims.put(items.get(index).index(), activityClaims.get(index));
+                }
+            } catch (RuntimeException e) {
+                log.warn("批量认领预占失败，逐单重试 activityId={}", activityId, e);
+            }
+        });
+        return claims;
+    }
+
+    private SeckillOrderBatchFailure insertAndCompleteBatch(List<BatchOrder> orders, long receivedMillis, long startedNanos) {
+        if (orders.isEmpty()) {
+            return null;
+        }
+        List<SeckillOrder> candidates = orders.stream().map(BatchOrder::order).toList();
+        Set<ReservationIdentity> owned = Objects.requireNonNull(transactionTemplate.execute(status -> {
+            int inserted = orderMapper.insertBatchIgnore(candidates);
+            List<SeckillOrder> ownedOrders = inserted == candidates.size() ? candidates : orderMapper.findOwnedBatch(candidates);
+            return ownedOrders.stream().map(ReservationIdentity::of).collect(Collectors.toSet());
+        }));
+
+        Map<Long, List<String>> confirmedByActivity = new LinkedHashMap<>();
+        List<SeckillOrderMessage> confirmedCandidates = new ArrayList<>();
+        SeckillOrderBatchFailure conflict = null;
+        for (BatchOrder entry : orders) {
+            SeckillOrder order = entry.order();
+            if (owned.contains(ReservationIdentity.of(order))) {
+                confirmedByActivity.computeIfAbsent(order.getActivityId(), activity -> new ArrayList<>()).add(order.getOrderId());
+                confirmedCandidates.add(entry.item().message());
+            } else if (conflict == null) {
+                conflict = new SeckillOrderBatchFailure(entry.item().index(),
+                        new DuplicateKeyException("Claimed order was not inserted: " + order.getOrderId()));
+            }
+        }
+        runAfterCommit(() -> {
+            confirmedByActivity.forEach(this::completeReservations);
+            confirmedCandidates.forEach(message -> commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos));
+        });
+        return conflict;
+    }
+
+    private void completeReservations(Long activityId, List<String> orderIds) {
+        try {
+            reservations.completeBatch(activityId, orderIds);
+        } catch (RuntimeException e) {
+            log.warn("订单已落库，批量预占清理待重试 activityId={} count={}", activityId, orderIds.size(), e);
+        }
+    }
+
+    private record IndexedMessage(int index, SeckillOrderMessage message) { }
+
+    private record BatchOrder(IndexedMessage item, SeckillOrder order) { }
+
+    private record ReservationIdentity(String orderId, Long userId, Long activityId, Integer stockBucket) {
+        private static ReservationIdentity of(SeckillOrder order) {
+            return new ReservationIdentity(order.getOrderId(), order.getUserId(), order.getActivityId(), order.getStockBucket());
+        }
+
+        private static ReservationIdentity of(SeckillOrderMessage message) {
+            return new ReservationIdentity(message.getOrderId(), message.getUserId(), message.getActivityId(), message.getStockBucket());
+        }
+    }
+
+    private static SeckillOrder newOrder(SeckillOrderMessage message) {
         SeckillOrder order = new SeckillOrder();
         order.setOrderId(message.getOrderId());
         order.setUserId(message.getUserId());
@@ -85,25 +236,7 @@ public class OrderServiceImpl implements OrderService {
         order.setEventFlags(1);
         order.setCreateTime(message.getCreateTime() == null ? LocalDateTime.now() : message.getCreateTime());
 
-        try {
-            orderMapper.insert(order);
-        } catch (DuplicateKeyException e) {
-            if (Boolean.TRUE.equals(message.getDurableAdmission())) {
-                if (orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
-                    throw e;
-                }
-                return;
-            }
-            if (!completeExisting(message, tokenKey, tracked)) {
-                throw e;
-            }
-            return;
-        }
-        runAfterCommit(() -> {
-            commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos);
-            completeReservation(message, tokenKey);
-        });
-        log.info("秒杀订单落库成功 orderId={} userId={}", order.getOrderId(), order.getUserId());
+        return order;
     }
 
     private boolean shouldInsert(SeckillOrderMessage message, String tokenKey, boolean tracked) {
@@ -125,18 +258,16 @@ public class OrderServiceImpl implements OrderService {
         if (claim == Claim.FIRST) {
             return true;
         }
-        if (completeExisting(message, tokenKey, true)) {
-            return false;
-        }
         if (claim == Claim.REJECTED) {
             log.warn("预占未获认领，跳过建单 orderId={} activityId={}", message.getOrderId(), message.getActivityId());
+            return false;
         }
-        return claim == Claim.RESUMED;
+        return !completeExisting(message, tokenKey, true);
     }
 
     private boolean completeExisting(SeckillOrderMessage message, String tokenKey, boolean tracked) {
         SeckillOrder existing = orderMapper.findOwned(message.getOrderId(), message.getUserId());
-        if (existing == null) {
+        if (existing == null || tracked && !ReservationIdentity.of(existing).equals(ReservationIdentity.of(message))) {
             return false;
         }
         if (tracked || !Integer.valueOf(2).equals(existing.getStatus())) {

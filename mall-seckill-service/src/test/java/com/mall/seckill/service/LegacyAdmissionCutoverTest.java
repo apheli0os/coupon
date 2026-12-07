@@ -1,5 +1,8 @@
 package com.mall.seckill.service;
 
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
+
 import com.mall.common.R;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
@@ -179,7 +182,8 @@ class LegacyAdmissionCutoverTest {
         var manualCall = new AtomicBoolean(true);
         var tx = new TransactionTemplate(manager);
         var realInventory = new AdmissionInventory(rows,activities,lua,new com.fasterxml.jackson.databind.ObjectMapper(),
-                tx,skus,mock(AdmissionBacklog.class),new AdmissionPathMetrics(new SimpleMeterRegistry()));
+                tx,skus,mock(AdmissionBacklog.class),new AdmissionPathMetrics(new SimpleMeterRegistry()),
+                new SeckillAdmissionProperties(Mode.SQL_DURABLE),mock());
         var retry = new LegacyAdmissionCutover(rows,activities,realInventory,orders,lua,redis,skus,tx);
         when(rows.lock(12)).thenReturn(staged);
         when(rows.cutoverPending(12)).thenAnswer(i -> pending.get());

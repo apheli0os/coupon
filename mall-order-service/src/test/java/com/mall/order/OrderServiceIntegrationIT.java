@@ -100,6 +100,7 @@ class OrderServiceIntegrationIT {
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
         registry.add("spring.task.scheduling.enabled", () -> "false");
+        registry.add("mall.order.reservation-scan-initial-ms", () -> "3600000");
         registry.add("mall.kafka.topic.partitions", () -> "1");
         registry.add("spring.kafka.listener.concurrency", () -> "1");
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
@@ -322,11 +323,40 @@ class OrderServiceIntegrationIT {
 
                     var mine = queries.pageForUser(1001L, 1, 2, null);
                     assertEquals(List.of("102"), mine.records().stream().map(OrderListItem::orderId).toList());
+
+                    var conflict = batchOrder("105", 1000L, 501L, createdAt);
+                    var even = batchOrder("106", 1000L, 503L, createdAt);
+                    var odd = batchOrder("107", 1001L, 503L, createdAt);
+                    var batch = List.of(conflict, even, odd);
+                    assertEquals(2, mapper.insertBatchIgnore(batch));
+                    assertEquals(List.of("106", "107"), mapper.findOwnedBatch(batch).stream()
+                            .map(SeckillOrder::getOrderId).sorted().toList());
+                    assertEquals(1000L, mapper.findOwned("106", 1000L).getUserId());
+                    assertEquals(1001L, mapper.findOwned("107", 1001L).getUserId());
+                    session.rollback();
                 }
             }
         } finally {
             jdbcTemplate.execute("DROP TABLE seckill_order_page_0, seckill_order_page_1");
         }
+    }
+
+    private SeckillOrder batchOrder(String id, long userId, long activityId, LocalDateTime createdAt) {
+        var order = new SeckillOrder();
+        order.setOrderId(id);
+        order.setUserId(userId);
+        order.setActivityId(activityId);
+        order.setSeckillPrice(BigDecimal.TEN);
+        order.setQuantity(1);
+        order.setTotalAmount(BigDecimal.TEN);
+        order.setDiscountAmount(BigDecimal.ZERO);
+        order.setPayAmount(BigDecimal.TEN);
+        order.setStockBucket(0);
+        order.setStatus(0);
+        order.setStockRestored(0);
+        order.setEventFlags(1);
+        order.setCreateTime(createdAt);
+        return order;
     }
 
     @Test
@@ -509,6 +539,47 @@ class OrderServiceIntegrationIT {
         assertEquals("1", redisTemplate.opsForValue().get(key));
         assertEquals(ReleaseReason.DISPATCH_UNCONFIRMED, orderService.queryResult(activityId, userId, orderId).getReleaseReason());
         assertNull(orderService.queryResult(activityId, userId + 1, orderId));
+    }
+
+    @Test
+    void recoveryArchivesExpiredReservationsAndResumesProcessingInBatches() {
+        long activity = 21098L;
+        long user = 9007199254740993L;
+        String stock = RedisKey.seckillStockBucket(activity, 0);
+        String due = RedisKey.seckillReservationsDue(activity);
+        redisTemplate.opsForValue().set(stock, "4");
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activity), RedisKey.STATUS_ACTIVE);
+        var messages = List.of(msg("RECOVERY-EXPIRED-1", activity, user), msg("RECOVERY-EXPIRED-2", activity, user + 1),
+                msg("RECOVERY-PROCESSING-1", activity, user + 2), msg("RECOVERY-PROCESSING-2", activity, user + 3));
+        for (int index = 0; index < messages.size(); index++) {
+            SeckillOrderMessage message = messages.get(index);
+            message.setReservationTracked(true);
+            assertEquals(0L, reservations.reserve(message)[0]);
+            message.setStockBucket(0);
+            if (index >= 2) {
+                assertTrue(reservations.claim(message));
+            }
+            redisTemplate.opsForZSet().add(due, message.getOrderId(), -1);
+        }
+
+        var result = reservations.resolveBatch(reservations.claimDueBatch(activity, 64));
+        assertEquals(2, result.released().size());
+        assertEquals(2, result.resumed().size());
+        receipts.archiveBatch(result.released());
+        receipts.archiveBatch(result.released());
+        reservations.markArchivedBatch(activity, result.released());
+        orderService.createSeckillOrders(result.resumed());
+
+        for (var receipt : result.released()) {
+            assertEquals(ReleaseReason.RESERVATION_EXPIRED, receipts.find(receipt.userId(), activity, receipt.orderId()));
+            assertFalse(redisTemplate.hasKey(RedisKey.seckillReservation(activity, receipt.orderId())));
+        }
+        for (var message : result.resumed()) {
+            assertNotNull(orderMapper.findOwned(message.getOrderId(), message.getUserId()));
+            assertEquals("COMMITTED", redisTemplate.opsForHash().get(RedisKey.seckillReservation(activity, message.getOrderId()), "state"));
+        }
+        assertFalse(redisTemplate.hasKey(due));
+        assertEquals("2", redisTemplate.opsForValue().get(stock));
     }
 
     @Test

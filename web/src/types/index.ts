@@ -126,6 +126,13 @@ export interface SeckillActivityCreate {
   endTime: string
 }
 
+export type SeckillReceiptState = 'PROVISIONAL' | 'DURABLY_ACCEPTED'
+
+export interface SeckillReceipt {
+  orderId: string
+  state: SeckillReceiptState
+}
+
 export interface SeckillResult {
   receiptOrderId?: string
   releaseReason?: 'RESERVATION_EXPIRED' | 'DISPATCH_UNCONFIRMED'

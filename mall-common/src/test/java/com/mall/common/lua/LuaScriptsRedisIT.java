@@ -24,6 +24,7 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -41,6 +42,7 @@ class LuaScriptsRedisIT {
     private static final GenericContainer<?> REDIS =
             new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
                     .withExposedPorts(6379)
+                    .withTmpFs(Map.of("/data", "rw,nosuid,nodev,size=32m,mode=1777"))
                     .withCommand("redis-server", "--save", "", "--appendonly", "no");
 
     private static RedissonClient redissonClient;
@@ -90,6 +92,44 @@ class LuaScriptsRedisIT {
             cursor.forEachRemaining(entry -> scanned.put(entry.getKey(), entry.getValue()));
         }
         assertEquals(owners, scanned);
+    }
+
+    @Test
+    void durableProjectionRebuildsFromTheLockedSqlRowWithoutTakingLegacyStock() {
+        long activity = 179L;
+        String first = RedisKey.seckillStockBucket(activity, 0);
+        String second = RedisKey.seckillStockBucket(activity, 1);
+        String status = RedisKey.seckillStatus(activity);
+        var keys = List.of(first, second, status);
+        String projection = "lua/seckill_admission_projection.lua";
+
+        redisTemplate.opsForValue().multiSet(Map.of(first, "0", second, "9", status, "D:4:0"));
+        assertEquals(List.of(1L, 0L), luaExecutor.execute(projection, keys, "change", 3, 1, 4, 0, 120));
+        assertEquals(List.of("0", "0", "D:4:0"), redisTemplate.opsForValue().multiGet(keys));
+        redisTemplate.delete(status);
+        assertEquals(List.of(1L, 1L), luaExecutor.execute(projection, keys, "change", 4, 0, 5, 1, 120));
+        assertEquals(List.of("1", "0", "D:5:1"), redisTemplate.opsForValue().multiGet(keys));
+
+        redisTemplate.opsForValue().set(status, RedisKey.STATUS_ACTIVE);
+        assertEquals(List.of(0L, 0L), luaExecutor.execute(projection, keys, "change", 5, 1, 6, 0, 120));
+        assertEquals(List.of("1", "0", RedisKey.STATUS_ACTIVE), redisTemplate.opsForValue().multiGet(keys));
+    }
+
+    @Test
+    void redisBuyRefusesDurableStockAndCanStillReplayAnExistingLegacyReceipt() {
+        long activity = 180L;
+        long user = 6001L;
+        var values = redisTemplate.opsForValue();
+        values.set(RedisKey.seckillStatus(activity), "D:5:1");
+        values.set(RedisKey.seckillStockBucket(activity, 0), "1");
+        values.set(RedisKey.seckillRequestReceipt(activity, user, "old"), "legacy-order");
+        var store = reservations();
+        var message = reservation("candidate", activity, user);
+
+        assertEquals(1L, store.reserve(message, "old", Duration.ofMinutes(1))[0]);
+        assertEquals(-5L, store.reserve(message, "new", Duration.ofMinutes(1))[0]);
+        assertEquals("1", values.get(RedisKey.seckillStockBucket(activity, 0)));
+        assertNull(store.findRequestReceipt(activity, user, "new"));
     }
 
     @Test
@@ -487,7 +527,57 @@ class LuaScriptsRedisIT {
         assertEquals("0", redisTemplate.opsForValue().get(stockKey));
     }
 
+    @Test
+    void batchesClaimAndCompletionWithoutChangingInvalidReservations() {
+        long activity = 2209L;
+        long user = 9007199254740993L;
+        String due = RedisKey.seckillReservationsDue(activity);
+        var store = reservations();
+        var fresh = reservation("fresh", activity, user);
+        var resumed = reservation("resumed", activity, user);
+        var expired = reservation("expired", activity, user);
+        var missingDeadline = reservation("missing-deadline", activity, user);
+        var wrongOwner = reservation("wrong-owner", activity, user + 1);
+        var wrongBucket = reservation("wrong-bucket", activity, user);
+        wrongBucket.setStockBucket(1);
+        var absent = reservation("absent", activity, user);
+        var messages = List.of(fresh, resumed, expired, missingDeadline, wrongOwner, wrongBucket, absent);
+        var hashes = redisTemplate.<String, String>opsForHash();
+        for (var message : messages.subList(0, 6)) {
+            String key = RedisKey.seckillReservation(activity, message.getOrderId());
+            hashes.putAll(key, Map.of("state", "PENDING", "user", String.valueOf(user), "bucket", "0", "message", "payload"));
+            redisTemplate.opsForZSet().add(due, message.getOrderId(), System.currentTimeMillis() + 60_000);
+        }
+        assertEquals(SeckillReservationStore.Claim.FIRST, store.claimForCreation(resumed));
+        redisTemplate.opsForZSet().add(due, expired.getOrderId(), 1);
+        redisTemplate.opsForZSet().remove(due, missingDeadline.getOrderId());
+        double resumedDeadline = redisTemplate.opsForZSet().score(due, resumed.getOrderId());
+        assertEquals(List.of(SeckillReservationStore.Claim.FIRST, SeckillReservationStore.Claim.RESUMED,
+                SeckillReservationStore.Claim.REJECTED, SeckillReservationStore.Claim.REJECTED,
+                SeckillReservationStore.Claim.REJECTED, SeckillReservationStore.Claim.REJECTED,
+                SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, messages));
+        assertEquals(resumedDeadline, redisTemplate.opsForZSet().score(due, resumed.getOrderId()));
+
+        store.completeBatch(activity, messages.stream().map(SeckillOrderMessage::getOrderId).toList());
+        for (var message : List.of(fresh, resumed)) {
+            String key = RedisKey.seckillReservation(activity, message.getOrderId());
+            assertEquals(Map.of("state", "COMMITTED"), hashes.entries(key));
+            assertNull(redisTemplate.opsForZSet().score(due, message.getOrderId()));
+            assertTrue(redisTemplate.getExpire(key) > 0);
+        }
+        assertEquals(Set.of("expired", "wrong-owner", "wrong-bucket"), redisTemplate.opsForZSet().range(due, 0, -1));
+        for (var message : messages.subList(2, 6)) {
+            assertEquals("PENDING", hashes.get(RedisKey.seckillReservation(activity, message.getOrderId()), "state"));
+        }
+        assertFalse(redisTemplate.hasKey(RedisKey.seckillReservation(activity, absent.getOrderId())));
+        assertEquals(List.of(SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, List.of(fresh)));
+    }
+
     private long[] cancelReservation(long activityId, long userId, String orderId, int bucket) {
+        return cancelReservation(activityId, userId, orderId, bucket, "open");
+    }
+
+    private long[] cancelReservation(long activityId, long userId, String orderId, int bucket, String activityState) {
         return luaExecutor.parse(luaExecutor.execute(
                 LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK,
                 List.of(RedisKey.seckillStockBucket(activityId, bucket),
@@ -498,7 +588,43 @@ class LuaScriptsRedisIT {
                         RedisKey.seckillReservationsDue(activityId),
                         RedisKey.seckillReservation(activityId, orderId),
                         RedisKey.seckillStatus(activityId)),
-                userId, orderId, 3600));
+                userId, orderId, 3600, activityState));
+    }
+
+    @Test
+    void shardedExpiryClosesAdmissionBeforeTakingAStableQuotaSnapshot() {
+        long id = 2282L;
+        long user = 6102L;
+        List<String> keys = new ArrayList<>();
+        for (int bucket = 0; bucket < RedisKey.SECKILL_STOCK_BUCKETS; bucket++) {
+            keys.add(RedisKey.seckillStockBucket(id, bucket));
+        }
+        keys.addAll(List.of(RedisKey.seckillStatus(id), RedisKey.seckillStock(id), RedisKey.seckillUsers(id),
+                RedisKey.seckillReservationOwners(id), RedisKey.seckillReservationsDue(id)));
+        String publish = LuaScriptExecutor.SCRIPT_SECKILL_PUBLISH;
+        assertEquals(1L, luaExecutor.execute(publish, keys, "prepare", 1, 3, 3600).get(0));
+        assertEquals(1L, luaExecutor.execute(publish, keys, "preheated", 0, 3, 3600).get(0));
+        assertEquals(1L, luaExecutor.execute(publish, keys, "activate", 0, 3, 3600).get(0));
+        var store = reservations();
+        var order = reservation("ORD-BEFORE-CLOSE", id, user);
+        long[] reserved = store.reserve(order);
+        assertEquals(0L, reserved[0]);
+        order.setStockBucket((int) reserved[1]);
+
+        assertEquals(List.of(0L, 0L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
+        assertEquals(RedisKey.STATUS_CLOSING, redisTemplate.opsForValue().get(RedisKey.seckillStatus(id)));
+        assertEquals(-1L, store.reserve(reservation("ORD-AFTER-CLOSE", id, user + 1))[0]);
+        assertTrue(store.claim(order));
+        store.complete(id, order.getOrderId());
+        assertEquals(List.of(1L, 2L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
+
+        long[] restored = cancelReservation(id, user, order.getOrderId(), order.getStockBucket(), "closed");
+        assertEquals(2L, restored[0]);
+        long[] replayed = cancelReservation(id, user, order.getOrderId(), order.getStockBucket(), "closed");
+        assertEquals(2L, replayed[0]);
+        assertEquals(restored[1], replayed[1]);
+        redisTemplate.delete(keys.get(0));
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(publish, keys, "close", 0, 3, 3600));
     }
 
     @Test
@@ -550,6 +676,129 @@ class LuaScriptsRedisIT {
         redisTemplate.opsForValue().set(stockKey, "1", Duration.ofMinutes(10));
         redisTemplate.opsForValue().set(RedisKey.seckillStatus(activityId), RedisKey.STATUS_ACTIVE, Duration.ofMinutes(10));
         return stockKey;
+    }
+
+    @Test
+    void concurrentRecoveryWorkersAtomicallyLeaseDisjointHeadPagesWithoutReopeningPendingOrders() throws Exception {
+        long activity = 10901;
+        String dueKey = RedisKey.seckillReservationsDue(activity);
+        var store = reservations();
+        var sibling = reservations();
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activity), RedisKey.STATUS_ACTIVE);
+        redisTemplate.opsForValue().set(RedisKey.seckillStockBucket(activity, 0), "129");
+        var messages = new HashMap<String, SeckillOrderMessage>();
+        for (int index = 0; index < 128; index++) {
+            var item = reservation("lease-" + index, activity, 9900 + index);
+            messages.put(item.getOrderId(), item);
+            item.setStockBucket(Math.toIntExact(store.reserve(item)[1]));
+            assertEquals(0, item.getStockBucket());
+            redisTemplate.opsForZSet().add(dueKey, item.getOrderId(), -1);
+        }
+        var future = reservation("future", activity, 15000);
+        assertEquals(0, store.reserve(future)[0]);
+        assertFalse(store.dueOrderIds(activity, 129).contains(future.getOrderId()));
+        assertEquals(messages.keySet(), store.dueOrderIds(activity, 129));
+
+        var start = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> {
+                assertTrue(start.await(3, TimeUnit.SECONDS));
+                return store.claimDueBatch(activity, 64);
+            });
+            var second = workers.submit(() -> {
+                assertTrue(start.await(3, TimeUnit.SECONDS));
+                return sibling.claimDueBatch(activity, 64);
+            });
+            start.countDown();
+            var firstBatch = first.get(5, TimeUnit.SECONDS);
+            var secondBatch = second.get(5, TimeUnit.SECONDS);
+            assertEquals(64, firstBatch.orderIds().size());
+            assertEquals(64, secondBatch.orderIds().size());
+            var claimed = new HashSet<>(firstBatch.orderIds());
+            claimed.addAll(secondBatch.orderIds());
+            assertEquals(messages.keySet(), claimed);
+            assertTrue(store.dueOrderIds(activity, 129).isEmpty());
+            var claimedMessage = messages.get(firstBatch.orderIds().get(0));
+            assertFalse(store.claim(claimedMessage));
+            assertEquals(List.of(SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, List.of(claimedMessage)));
+            assertEquals(64, store.resolveBatch(firstBatch).released().size());
+            assertEquals(64, sibling.resolveBatch(secondBatch).released().size());
+            assertTrue(store.resolveBatch(firstBatch).released().isEmpty());
+            assertEquals("128", redisTemplate.opsForValue().get(RedisKey.seckillStockBucket(activity, 0)));
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
+    @Test
+    void poisonsAreQuarantinedWithoutRestoringStockAndHealthySiblingsStillRecover() {
+        long activity = 10902;
+        var store = reservations();
+        String due = RedisKey.seckillReservationsDue(activity);
+        var hash = redisTemplate.<String, String>opsForHash();
+        var expected = Map.of("nil-bucket", "INVALID_BUCKET", "negative-bucket", "INVALID_BUCKET",
+                "oversize-bucket", "INVALID_BUCKET", "fraction-bucket", "INVALID_BUCKET",
+                "no-user", "INVALID_USER", "no-message", "MISSING_MESSAGE", "empty-message", "MISSING_MESSAGE",
+                "bad-json", "INVALID_MESSAGE", "exhausted", "ATTEMPTS_EXHAUSTED", "archive-exhausted", "ATTEMPTS_EXHAUSTED");
+        redisTemplate.opsForValue().set(RedisKey.seckillStockBucket(activity, 0), "10");
+        redisTemplate.opsForValue().set(RedisKey.seckillStockBucket(activity, 15), "20");
+        for (String id : expected.keySet()) {
+            String key = RedisKey.seckillReservation(activity, id);
+            hash.putAll(key, Map.of("state", "PROCESSING", "user", "9007199254740993", "bucket", "0", "message", "{"));
+            redisTemplate.opsForZSet().add(due, id, -1);
+        }
+        hash.delete(RedisKey.seckillReservation(activity, "nil-bucket"), "bucket");
+        hash.put(RedisKey.seckillReservation(activity, "negative-bucket"), "bucket", "-1");
+        hash.put(RedisKey.seckillReservation(activity, "oversize-bucket"), "bucket", "16");
+        hash.put(RedisKey.seckillReservation(activity, "fraction-bucket"), "bucket", "0.5");
+        hash.delete(RedisKey.seckillReservation(activity, "no-user"), "user");
+        hash.delete(RedisKey.seckillReservation(activity, "no-message"), "message");
+        hash.put(RedisKey.seckillReservation(activity, "empty-message"), "message", "");
+        hash.put(RedisKey.seckillReservation(activity, "exhausted"), "attempts", "5");
+        hash.putAll(RedisKey.seckillReservation(activity, "archive-exhausted"),
+                Map.of("state", "RESERVATION_EXPIRED", "attempts", "5"));
+
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activity), RedisKey.STATUS_ACTIVE);
+        var healthy = reservation("healthy", activity, 12345);
+        assertEquals(0L, store.reserve(healthy)[0]);
+        redisTemplate.opsForZSet().add(due, healthy.getOrderId(), -1);
+
+        var result = store.resolveBatch(store.claimDueBatch(activity, 64));
+
+        assertEquals(1, result.released().size());
+        assertEquals(healthy.getOrderId(), result.released().get(0).orderId());
+        assertEquals(expected.size(), result.quarantined().size());
+        assertEquals(expected, hash.entries(RedisKey.seckillReservationsQuarantine(activity)));
+        for (String id : expected.keySet()) {
+            assertEquals("QUARANTINED", hash.get(RedisKey.seckillReservation(activity, id), "state"));
+            assertNull(redisTemplate.opsForZSet().score(due, id));
+        }
+        assertTrue(store.claimDueBatch(activity, 64).orderIds().isEmpty());
+        assertEquals("10", redisTemplate.opsForValue().get(RedisKey.seckillStockBucket(activity, 0)));
+        assertEquals("20", redisTemplate.opsForValue().get(RedisKey.seckillStockBucket(activity, 15)));
+    }
+
+    @Test
+    void staleLeaseCannotResolveAnOrderReclaimedByAnotherWorker() throws InterruptedException {
+        long activity = 10903;
+        var store = reservations();
+        String due = RedisKey.seckillReservationsDue(activity);
+        String leases = RedisKey.seckillReservationRecoveryLeases(activity);
+        redisTemplate.opsForValue().set(RedisKey.seckillStatus(activity), RedisKey.STATUS_ACTIVE);
+        redisTemplate.opsForValue().set(RedisKey.seckillStockBucket(activity, 0), "1");
+        var item = reservation("stale-lease", activity, 9001);
+        assertEquals(0, store.reserve(item)[0]);
+        redisTemplate.opsForZSet().add(due, item.getOrderId(), -1);
+        var old = store.claimDueBatch(activity, 1);
+        Thread.sleep(20);
+        redisTemplate.opsForZSet().add(due, item.getOrderId(), -1);
+        redisTemplate.opsForZSet().add(leases, item.getOrderId(), -1);
+        var next = store.claimDueBatch(activity, 1);
+        assertTrue(next.deadlineMillis() > old.deadlineMillis());
+        assertTrue(store.resolveBatch(old).released().isEmpty());
+        assertEquals(1, store.resolveBatch(next).released().size());
+        assertEquals("1", redisTemplate.opsForValue().get(RedisKey.seckillStockBucket(activity, 0)));
     }
 
     private SeckillReservationStore reservations() {

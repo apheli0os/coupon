@@ -12,6 +12,8 @@ public interface OrderService {
     /** 消费 MQ 消息创建订单，依赖唯一索引实现幂等 */
     void createSeckillOrder(SeckillOrderMessage message);
 
+    void createSeckillOrders(List<SeckillOrderMessage> messages);
+
     /** 定时扫描超时未支付订单 */
     List<SeckillOrder> findExpiredUnpaid(int limit);
 
