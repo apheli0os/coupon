@@ -552,10 +552,10 @@ class LuaScriptsRedisIT {
         redisTemplate.opsForZSet().add(due, expired.getOrderId(), 1);
         redisTemplate.opsForZSet().remove(due, missingDeadline.getOrderId());
         double resumedDeadline = redisTemplate.opsForZSet().score(due, resumed.getOrderId());
-        assertEquals(Map.of("fresh", SeckillReservationStore.Claim.FIRST, "resumed", SeckillReservationStore.Claim.RESUMED,
-                "expired", SeckillReservationStore.Claim.REJECTED, "missing-deadline", SeckillReservationStore.Claim.REJECTED,
-                "wrong-owner", SeckillReservationStore.Claim.REJECTED, "wrong-bucket", SeckillReservationStore.Claim.REJECTED,
-                "absent", SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, messages));
+        assertEquals(List.of(SeckillReservationStore.Claim.FIRST, SeckillReservationStore.Claim.RESUMED,
+                SeckillReservationStore.Claim.REJECTED, SeckillReservationStore.Claim.REJECTED,
+                SeckillReservationStore.Claim.REJECTED, SeckillReservationStore.Claim.REJECTED,
+                SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, messages));
         assertEquals(resumedDeadline, redisTemplate.opsForZSet().score(due, resumed.getOrderId()));
 
         store.completeBatch(activity, messages.stream().map(SeckillOrderMessage::getOrderId).toList());
@@ -570,7 +570,7 @@ class LuaScriptsRedisIT {
             assertEquals("PENDING", hashes.get(RedisKey.seckillReservation(activity, message.getOrderId()), "state"));
         }
         assertFalse(redisTemplate.hasKey(RedisKey.seckillReservation(activity, absent.getOrderId())));
-        assertEquals(Map.of("fresh", SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, List.of(fresh)));
+        assertEquals(List.of(SeckillReservationStore.Claim.REJECTED), store.claimBatchForCreation(activity, List.of(fresh)));
     }
 
     private long[] cancelReservation(long activityId, long userId, String orderId, int bucket) {
