@@ -11,24 +11,44 @@ vars == <<issuer, ledger, wallet, bound, scenario, dbUp, dlqUp,
 First == IF issuer = 2 THEN 2 ELSE 1
 Second == 3 - First
 Kind == scenario.kind
+NoCouponCases == {"no_coupon", "no_coupon_cancelled"}
+MissingCases == {"missing_settlement", "cancelled_settlement"}
+ContractCases == NoCouponCases \cup MissingCases \cup {"unexpected_active", "wrong_coupon"}
+WithoutActive == NoCouponCases \cup MissingCases
+Active(o) == ledger[o] \in {"locked", "settled", "refunded"}
 SupportedEncodings == {"kafka_number", "application_decimal"}
 EncodingAt(i) == CASE i = 1 -> scenario.firstEncoding
-                     [] i = 2 /\ Kind # "conflict" -> "invalid"
+                     [] i = 2 /\ Kind \notin ContractCases \cup {"conflict"} -> "invalid"
                      [] OTHER -> scenario.lastEncoding
 NeedsRepair == Kind \in {"conflict", "verified_malformed"}
 OrderAt(i) == CASE i = 1 -> First
-                 [] i = 2 /\ NeedsRepair -> Second
+                 [] i = 2 /\ (NeedsRepair \/ Kind \in ContractCases) -> Second
                  [] i = 3 /\ Kind = "malformed" /\ issuer = 0 -> Second
                  [] i = 3 -> First
                  [] OTHER -> 0
 LedgerAt(i) == IF OrderAt(i) = 0 THEN "malformed" ELSE ledger[OrderAt(i)]
+CouponBoundAt(i) == CASE i # 2 -> scenario.binding
+                         [] Kind \in NoCouponCases \cup {"unexpected_active"} -> "none"
+                         [] OTHER -> "bound"
+CouponIdAt(i) == CASE CouponBoundAt(i) # "bound" -> 0
+                      [] i = 2 /\ Kind = "wrong_coupon" -> First
+                      [] OTHER -> OrderAt(i)
+CleanNoCoupon(i) == /\ CouponBoundAt(i) = "none"
+                    /\ ~Active(OrderAt(i)) /\ bound # OrderAt(i)
+BindingConflict(i) ==
+    CASE CouponBoundAt(i) = "bound" -> ~Active(OrderAt(i)) \/ CouponIdAt(i) # OrderAt(i)
+      [] CouponBoundAt(i) = "none" -> ~CleanNoCoupon(i)
+      [] OTHER -> ~Active(OrderAt(i)) /\ bound = OrderAt(i)
+ContractConflict(i) == i = 2 /\ Kind \in ContractCases /\ BindingConflict(i)
 
 Init ==
     /\ issuer \in {0, 1, 2}
-    /\ ledger = [o \in Orders |-> "new"]
+    /\ scenario \in [kind : IF issuer = 0 THEN {"malformed", "conflict", "verified_malformed"} \cup ContractCases ELSE {"malformed"},
+                     firstEncoding : SupportedEncodings, lastEncoding : SupportedEncodings,
+                     binding : {"bound", "omitted"}]
+    /\ ledger = [o \in Orders |-> IF o = Second /\ Kind \in {"no_coupon_cancelled", "cancelled_settlement"}
+                                  THEN "cancelled" ELSE "new"]
     /\ wallet = "available" /\ bound = 0
-    /\ scenario \in [kind : IF issuer = 0 THEN {"malformed", "conflict", "verified_malformed"} ELSE {"malformed"},
-                     firstEncoding : SupportedEncodings, lastEncoding : SupportedEncodings]
     /\ dbUp \in BOOLEAN /\ dlqUp \in BOOLEAN
     /\ accepted = 0 /\ offset = 0 /\ handled = FALSE
     /\ isolated = {} /\ replay = "none" /\ redelivered = {}
@@ -36,7 +56,7 @@ Init ==
 Lock(o) ==
     /\ wallet = "available" /\ ledger[o] = "new"
     /\ issuer \in {0, o}
-    /\ o = First \/ ledger[First] = "refunded"
+    /\ o = First \/ (ledger[First] = "refunded" /\ Kind \notin WithoutActive)
     /\ ledger' = [ledger EXCEPT ![o] = "locked"]
     /\ wallet' = "locked" /\ bound' = o
     /\ UNCHANGED <<issuer, scenario, dbUp, dlqUp, accepted, offset, handled, isolated, replay, redelivered>>
@@ -49,7 +69,7 @@ DeliverPaid(o) ==
 
 BrokerAck(i) ==
     /\ i = accepted + 1
-    /\ LedgerAt(i) # "new"
+    /\ LedgerAt(i) # "new" \/ (i = 2 /\ Kind \in WithoutActive)
     /\ accepted' = i
     /\ UNCHANGED <<issuer, ledger, wallet, bound, scenario, dbUp, dlqUp, offset, handled, isolated, replay, redelivered>>
 
@@ -61,15 +81,19 @@ Refund(o) ==
          /\ wallet' = "available" /\ bound' = 0
 
 ApplySource ==
-    /\ offset < accepted /\ ~handled /\ offset + 1 # 2 /\ dbUp
+    /\ offset < accepted /\ ~handled /\ dbUp
     /\ EncodingAt(offset + 1) \in SupportedEncodings
-    /\ Refund(OrderAt(offset + 1))
+    /\ offset + 1 # 2 \/ Kind \in ContractCases
+    /\ ~BindingConflict(offset + 1)
+    /\ IF CleanNoCoupon(offset + 1)
+       THEN UNCHANGED <<ledger, wallet, bound>>
+       ELSE Refund(OrderAt(offset + 1))
     /\ handled' = TRUE
     /\ UNCHANGED <<issuer, scenario, dbUp, dlqUp, accepted, offset, isolated, replay, redelivered>>
 
 AckIsolation ==
     /\ offset = 1 /\ offset < accepted /\ ~handled /\ dlqUp
-    /\ (EncodingAt(2) = "invalid" \/ Kind = "conflict")
+    /\ (EncodingAt(2) = "invalid" \/ (dbUp /\ (Kind = "conflict" \/ ContractConflict(2))))
     /\ isolated' = isolated \cup {2}
     /\ handled' = TRUE
     /\ UNCHANGED <<issuer, ledger, wallet, bound, scenario, dbUp, dlqUp, accepted, offset, replay, redelivered>>
@@ -117,18 +141,22 @@ FairFlow == /\ WF_vars(RecoverDb) /\ WF_vars(RecoverDlq)
             /\ WF_vars(VerifyLedgerIdentity) /\ WF_vars(QueueReplay) /\ WF_vars(ApplyReplay)
 
 Spec == Init /\ [][Next]_vars /\ FairFlow
-RightIssuer == \A o \in Orders : ledger[o] # "new" => issuer \in {0, o}
+RightIssuer == \A o \in Orders : ledger[o] \in {"locked", "settled", "cancelled", "refunded"} => issuer \in {0, o}
 WalletMatches == /\ (bound = 0) <=> (wallet = "available")
                  /\ \A o \in Orders :
                         /\ (ledger[o] = "locked") <=> (bound = o /\ wallet = "locked")
                         /\ (ledger[o] = "settled") <=> (bound = o /\ wallet = "used")
 OffsetEvidence == \A i \in 1..offset :
-                    i \in isolated \/ LedgerAt(i) = "refunded"
+                    i \in isolated \/ LedgerAt(i) = "refunded" \/ (i = 2 /\ Kind \in NoCouponCases /\ CleanNoCoupon(i))
 ReplayEvidence == replay # "none" => /\ 2 \in isolated /\ offset = 3 /\ NeedsRepair
-CompatibleEncodingsNotIsolated == \A i \in isolated : EncodingAt(i) = "invalid" \/ (i = 2 /\ Kind = "conflict")
+CompatibleEncodingsNotIsolated == \A i \in isolated : EncodingAt(i) = "invalid" \/ (i = 2 /\ Kind = "conflict") \/ ContractConflict(i)
 RefundFinal == \A o \in Orders : [](ledger[o] = "refunded" => [](ledger[o] = "refunded"))
 AcceptedRefundReturns == \A i \in Positions :
-    (accepted >= i /\ OrderAt(i) \in Orders) ~> (LedgerAt(i) = "refunded")
+    (accepted >= i /\ OrderAt(i) \in Orders /\ (i # 2 \/ Kind \notin ContractCases)) ~> (LedgerAt(i) = "refunded")
+ContractConflictsHaveDlqEvidence == (offset >= 2 /\ ContractConflict(2)) => 2 \in isolated
+NoCouponCommitsCleanly == (Kind \in NoCouponCases) => <>(offset = 3 /\ 2 \notin isolated)
+ContractConflictsIsolate == (Kind \in MissingCases \cup {"unexpected_active", "wrong_coupon"}) =>
+    <>(offset = 3 /\ 2 \in isolated)
 MalformedFlowCompletes == (Kind = "malformed") => <>(offset = 3 /\ 2 \in isolated)
 ConflictWaitsForRepair == (Kind = "conflict") => <>(offset = 3 /\ 2 \in isolated /\ replay = "none")
 ConflictFlowCompletes == (Kind = "conflict") => <>(offset = 3 /\ replay = "applied" /\ ledger[Second] = "refunded")

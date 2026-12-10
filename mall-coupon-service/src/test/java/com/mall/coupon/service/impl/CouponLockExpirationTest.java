@@ -409,7 +409,7 @@ public class CouponLockExpirationTest {
         db.jdbc.update("UPDATE user_coupon SET expire_time = ? WHERE id = 2", PAST);
         db.service.settleByOrder("paid", 7L, 2L);
         assertEquals(locked, db.service.lockCoupon(request));
-        db.service.refundPaidOrder(7L, "paid", "refund");
+        db.service.refundPaidOrder(7L, "paid", "refund", null, null);
         assertEquals(COUPON_EXPIRED, db.status(2));
         assertNull(db.coupons.selectByIdAndUser(2L, 7L).getOrderId());
         verify(db.cache).evictRefundWallet(7L);

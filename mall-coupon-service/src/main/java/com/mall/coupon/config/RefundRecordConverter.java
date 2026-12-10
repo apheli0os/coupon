@@ -19,7 +19,7 @@ import java.util.regex.Pattern;
 final class RefundRecordConverter extends MessagingMessageConverter {
     static final Set<String> FORMAT_FAILURES = Set.of("wrong_type", "missing_value", "invalid_json", "wrong_shape", "invalid_identifiers");
     private static final byte[] REFUND_TYPE = OrderRefundedMessage.class.getName().getBytes(StandardCharsets.UTF_8);
-    private static final Pattern DECIMAL_USER_ID = Pattern.compile("[1-9][0-9]{0,18}");
+    private static final Pattern DECIMAL_ID = Pattern.compile("[1-9][0-9]{0,18}");
     private static final ObjectReader JSON = new ObjectMapper().reader()
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
@@ -45,7 +45,7 @@ final class RefundRecordConverter extends MessagingMessageConverter {
         if (json == null || !json.isObject()) {
             throw new InvalidRefundRecord("wrong_shape");
         }
-        long userId = userId(json.path("userId"));
+        long userId = positiveId(json.path("userId"));
         var order = json.path("orderId");
         var refund = json.path("refundId");
         if (!validId(order, 64) || !validId(refund, 96)) {
@@ -55,16 +55,28 @@ final class RefundRecordConverter extends MessagingMessageConverter {
         event.setUserId(userId);
         event.setOrderId(order.textValue());
         event.setRefundId(refund.textValue());
+        var bound = json.path("couponBound");
+        var coupon = json.path("couponId");
+        if (bound.isMissingNode() && coupon.isMissingNode()) {
+            return event;
+        }
+        if (!bound.isBoolean() || !bound.booleanValue() && !coupon.isMissingNode() && !coupon.isNull()) {
+            throw new InvalidRefundRecord("invalid_identifiers");
+        }
+        event.setCouponBound(bound.booleanValue());
+        if (bound.booleanValue()) {
+            event.setCouponId(positiveId(coupon));
+        }
         return event;
     }
 
-    private long userId(JsonNode user) {
-        if (user.isIntegralNumber() && user.canConvertToLong() && user.longValue() > 0) {
-            return user.longValue();
+    private long positiveId(JsonNode id) {
+        if (id.isIntegralNumber() && id.canConvertToLong() && id.longValue() > 0) {
+            return id.longValue();
         }
-        if (user.isTextual() && DECIMAL_USER_ID.matcher(user.textValue()).matches()) {
+        if (id.isTextual() && DECIMAL_ID.matcher(id.textValue()).matches()) {
             try {
-                return Long.parseLong(user.textValue());
+                return Long.parseLong(id.textValue());
             } catch (NumberFormatException overflow) {
                 throw new InvalidRefundRecord("invalid_identifiers");
             }

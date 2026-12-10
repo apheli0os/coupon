@@ -57,6 +57,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -122,7 +123,7 @@ class RefundKafkaConfigTest {
     }
 
     @Test
-    void acceptsBothRealKafkaAndApplicationMapperUserIdsWithoutRoundingOrRewritingBytes() throws Exception {
+    void acceptsBothRealKafkaAndApplicationMapperIdsWithoutRoundingOrRewritingBytes() throws Exception {
         var converter = new RefundRecordConverter();
         var event = refund(Long.MAX_VALUE, "00013", "refund-00013");
         try (var serializer = new JsonSerializer<OrderRefundedMessage>()) {
@@ -130,6 +131,8 @@ class RefundKafkaConfigTest {
             byte[] appBytes = applicationBytes(event);
             assertTrue(new String(kafkaBytes, StandardCharsets.UTF_8).contains("\"userId\":9223372036854775807"));
             assertTrue(new String(appBytes, StandardCharsets.UTF_8).contains("\"userId\":\"9223372036854775807\""));
+            assertTrue(new String(kafkaBytes, StandardCharsets.UTF_8).contains("\"couponId\":42"));
+            assertTrue(new String(appBytes, StandardCharsets.UTF_8).contains("\"couponId\":\"42\""));
             for (byte[] bytes : List.of(kafkaBytes, appBytes)) {
                 byte[] original = bytes.clone();
                 assertEquals(event, converter.extractAndConvertValue(record(0, "00013", bytes), OrderRefundedMessage.class));
@@ -139,13 +142,31 @@ class RefundKafkaConfigTest {
     }
 
     @Test
-    void rejectsOutOfRangeAndNonCanonicalUserIds() {
+    void rejectsOutOfRangeAndNonCanonicalIds() {
         var converter = new RefundRecordConverter();
         for (String token : List.of("9223372036854775808", "\"9223372036854775808\"", "0", "\"0\"", "-1", "\"-1\"",
                 "1.0", "1e0", "\"1.0\"", "\"1e0\"", "true", "false", "null", "\"\"", "\" \"", "\"01\"", "\"+1\"",
                 "\" 1\"", "\"1 \"", "\"\\u0661\"", "\"1_0\"")) {
             byte[] body = utf8("{\"userId\":" + token + ",\"orderId\":\"a\",\"refundId\":\"a\"}");
             assertInvalid(converter, record(0, "a", body), "invalid_identifiers");
+            assertInvalid(converter, record(0, "a", binding(",\"couponBound\":true,\"couponId\":" + token)), "invalid_identifiers");
+        }
+    }
+
+    @Test
+    void distinguishesOmittedBindingFromExplicitNoCouponAndRejectsInconsistentShapes() {
+        var converter = new RefundRecordConverter();
+        var rolling = converter.extractAndConvertValue(record(0, "a", body("a")), OrderRefundedMessage.class);
+        assertNull(rolling.getCouponBound());
+        assertNull(rolling.getCouponId());
+        for (String fields : List.of(",\"couponBound\":false", ",\"couponBound\":false,\"couponId\":null")) {
+            var noCoupon = converter.extractAndConvertValue(record(0, "a", binding(fields)), OrderRefundedMessage.class);
+            assertEquals(false, noCoupon.getCouponBound());
+            assertNull(noCoupon.getCouponId());
+        }
+        for (String fields : List.of(",\"couponId\":null", ",\"couponId\":1", ",\"couponBound\":null", ",\"couponBound\":1",
+                ",\"couponBound\":\"true\"", ",\"couponBound\":true", ",\"couponBound\":false,\"couponId\":1")) {
+            assertInvalid(converter, record(0, "a", binding(fields)), "invalid_identifiers");
         }
     }
 
@@ -175,11 +196,11 @@ class RefundKafkaConfigTest {
                 assertTrue(producer.errorNext(new org.apache.kafka.common.KafkaException("no ACK")));
                 await().atMost(Duration.ofSeconds(10)).until(() -> producer.history().size() > 1);
                 assertEquals(1, consumer.committed.get());
-                verify(settlements, never()).refundPaidOrder(9, "c", "c");
+                verify(settlements, never()).refundPaidOrder(9, "c", "c", true, 42L);
                 assertTrue(producer.completeNext());
                 await().atMost(Duration.ofSeconds(10)).until(() -> consumer.committed.get() == 3);
-                verify(settlements).refundPaidOrder(9, "a", "a");
-                verify(settlements).refundPaidOrder(9, "c", "c");
+                verify(settlements).refundPaidOrder(9, "a", "a", null, null);
+                verify(settlements).refundPaidOrder(9, "c", "c", true, 42L);
                 assertEquals(1, meters.counter("mall.coupon.refund.dlq", "reason", "invalid_json", "result", "failed").count());
                 assertEquals(1, meters.counter("mall.coupon.refund.dlq", "reason", "invalid_json", "result", "ack").count());
             } finally {
@@ -197,9 +218,9 @@ class RefundKafkaConfigTest {
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
-                .doNothing().when(settlements).refundPaidOrder(9, "db", "db");
+                .doNothing().when(settlements).refundPaidOrder(9, "db", "db", true, 42L);
         doThrow(new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID))
-                .when(settlements).refundPaidOrder(eq(9L), eq("conflict"), anyString());
+                .when(settlements).refundPaidOrder(eq(9L), eq("conflict"), anyString(), isNull(), isNull());
         var meters = new SimpleMeterRegistry();
         try (var producer = new RefundProducer(true);
              var publisher = publisher(producer, meters)) {
@@ -207,8 +228,8 @@ class RefundKafkaConfigTest {
             listener.start();
             try {
                 await().atMost(Duration.ofSeconds(15)).until(() -> consumer.committed.get() == 2);
-                verify(settlements, times(5)).refundPaidOrder(9, "db", "db");
-                verify(settlements, times(3)).refundPaidOrder(9, "conflict", "conflict");
+                verify(settlements, times(5)).refundPaidOrder(9, "db", "db", true, 42L);
+                verify(settlements, times(3)).refundPaidOrder(9, "conflict", "conflict", null, null);
                 assertEquals(1, producer.history().size());
                 assertArrayEquals(body("conflict"), producer.history().get(0).value());
                 assertArrayEquals(utf8("order_conflict"),
@@ -224,6 +245,8 @@ class RefundKafkaConfigTest {
         event.setUserId(user);
         event.setOrderId(order);
         event.setRefundId(refund);
+        event.setCouponBound(true);
+        event.setCouponId(42L);
         return event;
     }
 
@@ -276,6 +299,10 @@ class RefundKafkaConfigTest {
 
     private static byte[] body(String id) {
         return utf8("{\"userId\":9,\"orderId\":\"" + id + "\",\"refundId\":\"" + id + "\"}");
+    }
+
+    private static byte[] binding(String fields) {
+        return utf8("{\"userId\":9,\"orderId\":\"a\",\"refundId\":\"a\"" + fields + "}");
     }
 
     private static byte[] utf8(String value) {

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import struct
 import tempfile
 import unittest
@@ -43,7 +44,8 @@ class RefundCouponRecoveryTest(unittest.TestCase):
 
         def deliver(topic, value, key, **kwargs):
             self.assertEqual(recovery.SOURCE, topic)
-            self.assertEqual({"userId": 13, "orderId": "order-a", "refundId": "order-a"}, json.loads(value))
+            self.assertEqual({"userId": 13, "orderId": "order-a", "refundId": "order-a", "couponBound": True, "couponId": 41},
+                             json.loads(value))
             self.assertEqual(b"order-a", key)
             self.assertEqual(1, kwargs["partition"])
             self.assertIn(("mall-refund-replay-source", b"order-refunded-topic/1/703"), kwargs["headers"])
@@ -95,7 +97,7 @@ class RefundCouponRecoveryTest(unittest.TestCase):
                 publish.assert_called_once_with(self.kafka, self.config["kafka"], self.receipt, None)
                 self.kafka.Consumer.assert_not_called()
 
-    def test_identity_mismatch_and_legacy_or_no_coupon_classification(self):
+    def test_identity_mismatch_and_no_coupon_classification(self):
         self.message.value.return_value = b'{"userId":14,"orderId":"order-a"}'
         with self.assertRaisesRegex(ValueError, "original userId differs"):
             recovery.corroborate(self.message, 13, "order-a")
@@ -105,8 +107,8 @@ class RefundCouponRecoveryTest(unittest.TestCase):
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [self.settlement], [{**self.wallet, "merchant_id": 82}]))
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [], [self.wallet]))
         platform = {**self.wallet, "merchant_id": None}
-        self.assertEqual("PENDING_LEGACY", recovery.classify(self.receipt, [], [platform]))
-        self.assertEqual("LEGACY_RELEASED", recovery.classify(self.receipt, [], [{**platform, "order_id": "other", "status": 3}]))
+        self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [], [platform]))
+        self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [], [{**platform, "order_id": "other", "status": 3}]))
         self.assertEqual("NO_COUPON", recovery.classify({**self.receipt, "coupon_id": None}, [], []))
 
     def test_refund_user_identity_accepts_both_exact_wire_encodings(self):
@@ -128,6 +130,35 @@ class RefundCouponRecoveryTest(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"original {name} differs"):
                 recovery.corroborate_bytes(b"00013", f'{{"{name}":13}}'.encode(), 13, "00013")
 
+    def test_dlt_coupon_binding_corroborates_both_encodings_and_rolling_upgrade(self):
+        for fields, coupon in (
+                ({}, 41), ({}, None), ({"couponBound": True, "couponId": 41}, 41),
+                ({"couponBound": True, "couponId": str(2**63 - 1)}, 2**63 - 1),
+                ({"couponBound": False, "couponId": None}, None), ({"couponBound": False}, None)):
+            with self.subTest(fields=fields):
+                payload = json.dumps({"userId": 13, "orderId": "order-a", "refundId": "order-a", **fields}).encode()
+                recovery.corroborate_bytes(b"order-a", payload, 13, "order-a", coupon)
+                if fields:
+                    with self.assertRaisesRegex(ValueError, "coupon binding differs"):
+                        recovery.corroborate_bytes(b"order-a", payload, 13, "order-a", 42)
+
+    def test_dlt_coupon_binding_rejects_invalid_shapes(self):
+        for fields in (
+                {"couponId": 41}, {"couponId": None}, {"couponBound": None}, {"couponBound": "true", "couponId": 41},
+                {"couponBound": True}, {"couponBound": False, "couponId": 41},
+                *({"couponBound": True, "couponId": value} for value in (
+                    None, True, 0, -1, 2**63, 41.0, "041", " 41", "41 ", "??", str(2**63)))):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, "original coupon"):
+                recovery.corroborate_bytes(b"order-a", json.dumps(fields).encode(), 13, "order-a", 41)
+
+    def test_publisher_emits_explicit_no_coupon_and_null_id(self):
+        target = Mock(topic=lambda: recovery.SOURCE, partition=lambda: 0, offset=lambda: 7)
+        producer = self.kafka.Producer.return_value
+        producer.produce.side_effect = lambda *args, **kwargs: kwargs["on_delivery"](None, target)
+        recovery.publish(self.kafka, {}, {**self.receipt, "coupon_id": None}, None)
+        self.assertEqual({"userId": 13, "orderId": "order-a", "refundId": "order-a",
+                          "couponBound": False, "couponId": None}, json.loads(producer.produce.call_args.args[1]))
+
     def test_finds_physical_dlq_offset_from_the_original_position(self):
         consumer = self.kafka.Consumer.return_value
         consumer.get_watermark_offsets.return_value = (9, 10)
@@ -141,7 +172,7 @@ class RefundCouponRecoveryTest(unittest.TestCase):
                 self.assertEqual(10, emit.call_args_list[1].kwargs["next_dlq_offset"])
                 consumer.close.assert_called_once()
 
-    def test_original_coupon_conflicts_and_cancelled_legacy_reconcile_like_consumer(self):
+    def test_original_coupon_conflicts_and_cancelled_history_reconcile_like_consumer(self):
         competing = {**self.settlement, "user_coupon_id": 42}
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [self.settlement, competing], [self.wallet]))
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [{**self.settlement, "order_id": "ORDER-A"}], [self.wallet]))
@@ -153,9 +184,12 @@ class RefundCouponRecoveryTest(unittest.TestCase):
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [refunded], [reused, unexpected]))
         cancelled = {**competing, "status": 2}
         platform = {**self.wallet, "merchant_id": None}
-        self.assertEqual("PENDING_LEGACY", recovery.classify(self.receipt, [cancelled], [platform]))
+        self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [cancelled], [platform]))
         self.assertEqual("IDENTITY_MISMATCH", recovery.classify(self.receipt, [{**cancelled, "user_coupon_id": 41}], [platform]))
-        self.assertEqual("NO_COUPON", recovery.classify({**self.receipt, "coupon_id": None}, [cancelled], []))
+        no_coupon = {**self.receipt, "coupon_id": None}
+        self.assertEqual("NO_COUPON", recovery.classify(no_coupon, [cancelled], []))
+        self.assertEqual("IDENTITY_MISMATCH", recovery.classify(no_coupon, [cancelled], [self.wallet]))
+        self.assertEqual("IDENTITY_MISMATCH", recovery.classify(no_coupon, [self.settlement], []))
 
     def test_authoritative_receipt_requires_paid_full_channel_refund(self):
         when = "2026-11-30 10:30:00"
@@ -178,6 +212,210 @@ class RefundCouponRecoveryTest(unittest.TestCase):
 
     def args(self, path, *arguments):
         return recovery.parser().parse_args([str(path), *arguments])
+
+
+class SqliteShard(sqlite3.Connection):
+    def __enter__(self):
+        self.row_factory = lambda cursor, values: dict(zip((column[0] for column in cursor.description), values))
+        return self
+
+    def __exit__(self, kind, value, trace):
+        self.close()
+
+    def start_transaction(self, *, readonly, consistent_snapshot):
+        self.execute(f"PRAGMA query_only = {int(readonly)}")
+        self.execute("BEGIN")
+
+    def cursor(self, dictionary=False):
+        return super().cursor(factory=SqliteCursor)
+
+
+class SqliteCursor(sqlite3.Cursor):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, value, trace):
+        self.close()
+
+    def execute(self, sql, parameters=()):
+        return super().execute(sql.replace("%s", "?").replace("FOR UPDATE", "")
+                               .replace(" AS BINARY)", " AS BLOB)").replace("INSERT IGNORE", "INSERT OR IGNORE"), parameters)
+
+
+class V1ConvergenceTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(directory) / "connection.json"
+        self.config = {"layout": "ordinary", "order": [{"database": str(Path(directory) / "order")}],
+                       "coupon": [{"database": str(Path(directory) / "coupon")}]}
+
+    def create_shards(self):
+        sharded = self.config["layout"] == "sharded"
+        for service in ("order", "coupon"):
+            for settings in self.config[service]:
+                with self.connect(**settings) as connection:
+                    for suffix in ("_0", "_1", "_2", "_3") if sharded else ("",):
+                        if service == "order":
+                            connection.execute(f"""
+                                CREATE TABLE seckill_order{suffix} (
+                                    user_id BIGINT, order_id TEXT PRIMARY KEY, status INT, coupon_id BIGINT,
+                                    merchant_id BIGINT, total_amount INT, discount_amount INT, pay_amount INT, pay_time TEXT)
+                                """)
+                        else:
+                            connection.executescript(f"""
+                                CREATE TABLE user_coupon{suffix} (
+                                    id BIGINT PRIMARY KEY, user_id BIGINT, order_id TEXT, merchant_id BIGINT,
+                                    status INT, template_id BIGINT, use_time TEXT);
+                                CREATE TABLE coupon_settlement{suffix} (
+                                    id BIGINT PRIMARY KEY, user_id BIGINT, order_id TEXT COLLATE NOCASE, user_coupon_id BIGINT,
+                                    template_id BIGINT, issuer_merchant_id BIGINT, order_merchant_id BIGINT, status INT,
+                                    order_amount INT, discount_amount INT, pay_amount INT, lock_time TEXT,
+                                    settle_time TEXT, create_time TEXT, update_time TEXT,
+                                    UNIQUE (order_id, user_coupon_id));
+                                """)
+        self.path.write_text(json.dumps(self.config), encoding="utf-8")
+
+    def connect(self, database):
+        connection = sqlite3.connect(database, factory=SqliteShard)
+        connection.database = database
+        return connection
+
+    def on_shard(self, service, user, sql, parameters=()):
+        settings, suffix = recovery.route(self.config, service, user)
+        with self.connect(**settings) as connection:
+            cursor = connection.execute(sql.format(suffix=suffix), parameters)
+            rows = cursor.fetchall() if cursor.description else []
+            connection.commit()
+            return rows
+
+    def seed(self, user, coupon, order, *, merchant=None, wallet_status=1, order_status=1, order_coupon=None):
+        self.on_shard("coupon", user, "INSERT INTO user_coupon{suffix} VALUES (?,?,?,?,?,31,'used')",
+                      (coupon, user, order, merchant, wallet_status))
+        if order_status is not None:
+            self.on_shard("order", user, "INSERT INTO seckill_order{suffix} VALUES (?,?,?,?,71,10,1,9,'paid')",
+                          (user, order, order_status, order_coupon))
+
+    def run_cli(self, *flags):
+        args = recovery.parser().parse_args([str(self.path), "converge-v1", *flags])
+        with patch.object(recovery, "emit") as emit:
+            result = recovery.run(args, None, self.connect)
+        return result, [(call.args[0], call.kwargs) for call in emit.call_args_list]
+
+    def execute_cli(self):
+        return self.run_cli("--execute", "--operator", "ops", "--audit-ref", "ticket-42")
+
+    def settlements(self, user):
+        return self.on_shard("coupon", user, "SELECT * FROM coupon_settlement{suffix}")
+
+    def test_dry_run_writes_nothing_and_execute_is_audited_and_idempotent(self):
+        self.create_shards()
+        self.seed(13, 41, "paid")
+        self.assertEqual(1, self.run_cli()[0])
+        result, stages = self.run_cli("--check-clean")
+        self.assertEqual(3, result)
+        candidate = stages[0][1]
+        self.assertEqual(("V1_CANDIDATE", "BACKFILLABLE"), (stages[0][0], candidate["outcome"]))
+        self.assertEqual([], self.settlements(13))
+        self.assertEqual([{"coupon_id": None}], self.on_shard("order", 13, "SELECT coupon_id FROM seckill_order{suffix}"))
+        with self.assertRaisesRegex(ValueError, "operator and audit reference required"):
+            self.run_cli("--execute", "--operator", "ops")
+        result, stages = self.execute_cli()
+        self.assertEqual(0, result)
+        stage, audit = stages[1]
+        self.assertEqual(("V1_BACKFILLED", "ops", "ticket-42"), (stage, audit["operator"], audit["audit_ref"]))
+        self.assertEqual(candidate["settlement_id"], audit["settlement_id"])
+        self.assertTrue(0 < audit["settlement_id"] < 2**63)
+        self.assertEqual({"backfillable_count": 1, "backfilled_count": 1, "conflict_count": 0, "ready_for_v2_cutover": True}, stages[-1][1])
+        self.assertEqual([{"coupon_id": 41}], self.on_shard("order", 13, "SELECT coupon_id FROM seckill_order{suffix}"))
+        rows = self.settlements(13)
+        row, = rows
+        self.assertEqual((1, None, 71, 31, 10, 1, 9, "used", "paid"), tuple(row[field] for field in (
+            "status", "issuer_merchant_id", "order_merchant_id", "template_id",
+            "order_amount", "discount_amount", "pay_amount", "lock_time", "settle_time")))
+        self.assertEqual(0, self.run_cli("--check-clean")[0])
+        self.assertEqual(0, self.execute_cli()[1][-1][1]["backfilled_count"])
+        self.assertEqual(rows, self.settlements(13))
+
+    def test_sharded_configuration_scans_all_shards_and_paginates_by_wallet_id(self):
+        self.config["layout"] = "sharded"
+        for service in ("order", "coupon"):
+            self.config[service].append({"database": self.config[service][0]["database"] + "_1"})
+        self.create_shards()
+        for user in range(8, 16):
+            self.seed(user, 41, f"paid-{user}", order_coupon=41)
+        self.seed(13, 42, "second-page")
+        with patch.object(recovery, "V1_PAGE_SIZE", 1):
+            result, stages = self.execute_cli()
+        self.assertEqual(0, result)
+        self.assertEqual(9, stages[-1][1]["backfilled_count"])
+        for user in range(8, 16):
+            rows = self.settlements(user)
+            self.assertEqual([user] * (2 if user == 13 else 1), [row["user_id"] for row in rows])
+            self.assertIn(f"paid-{user}", [row["order_id"] for row in rows])
+        self.assertEqual(0, self.run_cli("--check-clean")[0])
+
+    def test_refuses_merchant_locked_cancelled_missing_multiple_and_conflicting_order_identity(self):
+        self.create_shards()
+        self.seed(1, 41, "merchant", merchant=71)
+        self.seed(2, 42, "locked", wallet_status=3)
+        self.seed(3, 43, "cancelled-settlement")
+        self.seed(4, 44, "missing-order", order_status=None)
+        self.seed(5, 45, "cancelled-order", order_status=2)
+        self.seed(6, 46, "different-coupon", order_coupon=99)
+        self.seed(7, 47, "multiple")
+        self.seed(7, 48, "multiple", order_status=None)
+        self.seed(8, 49, "other-active")
+        self.on_shard("coupon", 3, """
+            INSERT INTO coupon_settlement{suffix} (id,user_id,order_id,user_coupon_id,status)
+            VALUES (1,3,'cancelled-settlement',43,2),(2,8,'other-active',99,1)
+            """)
+        original = self.settlements(3)
+        result, stages = self.execute_cli()
+        self.assertEqual(3, result)
+        self.assertEqual({"backfillable_count": 0, "backfilled_count": 0, "conflict_count": 9, "ready_for_v2_cutover": False}, stages[-1][1])
+        self.assertTrue(all(stage == "V1_CANDIDATE" and item["outcome"] == "CONFLICT" for stage, item in stages[:-1]))
+        self.assertEqual(original, self.settlements(3))
+
+    def test_recovers_if_coupon_commit_fails_after_the_order_binding_commits(self):
+        self.create_shards()
+        self.seed(13, 41, "paid")
+
+        def commit(connection):
+            if connection.database == self.config["coupon"][0]["database"]:
+                raise ConnectionError("coupon commit unavailable")
+            sqlite3.Connection.commit(connection)
+
+        with patch.object(SqliteShard, "commit", commit), self.assertRaisesRegex(ConnectionError, "coupon commit unavailable"):
+            self.execute_cli()
+        self.assertEqual([{"coupon_id": 41}], self.on_shard("order", 13, "SELECT coupon_id FROM seckill_order{suffix}"))
+        self.assertEqual([], self.settlements(13))
+        self.assertEqual(3, self.run_cli("--check-clean")[0])
+        result, stages = self.execute_cli()
+        self.assertEqual(0, result)
+        self.assertEqual(1, stages[-1][1]["backfilled_count"])
+        self.assertEqual(1, len(self.settlements(13)))
+
+    def test_case_insensitive_sql_identity_cannot_hide_an_unsettled_wallet(self):
+        self.create_shards()
+        self.seed(13, 41, "paid")
+        self.on_shard("coupon", 13, """
+            INSERT INTO coupon_settlement{suffix} (id,user_id,order_id,user_coupon_id,status) VALUES (1,13,'PAID',41,1)
+            """)
+        result, stages = self.run_cli("--check-clean")
+        self.assertEqual(3, result)
+        self.assertEqual(1, stages[-1][1]["conflict_count"])
+        self.assertEqual(0, self.execute_cli()[1][-1][1]["backfilled_count"])
+
+    def test_deterministic_id_collision_keeps_order_unmodified(self):
+        self.create_shards()
+        self.seed(13, 41, "paid")
+        settlement_id = self.run_cli()[1][0][1]["settlement_id"]
+        self.on_shard("coupon", 13, "INSERT INTO coupon_settlement{suffix} (id,order_id,user_coupon_id) VALUES (?,'other',99)",
+                      (settlement_id,))
+        result, stages = self.execute_cli()
+        self.assertEqual(3, result)
+        self.assertIn("ID collision", stages[0][1]["reason"])
+        self.assertEqual([{"coupon_id": None}], self.on_shard("order", 13, "SELECT coupon_id FROM seckill_order{suffix}"))
 
 
 if __name__ == "__main__":

@@ -237,9 +237,16 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
-    void crossPartitionRefundsPreserveExpiryAndLegacyWalletOwnership() throws Exception {
+    void crossPartitionRefundsPreserveExpiryAndAcceptRollingUpgradeRecords() throws Exception {
         try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
             refunds.verifyExpiryAndOrdering();
+        }
+    }
+
+    @Test
+    void refundBindingConflictsReachDlqAndCancelledHistoryAllowsNoCoupon() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyBindingConflictsAndCancelledHistory();
         }
     }
 
@@ -259,9 +266,9 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
-    void legacyRefundRedeliveryRepairsAnUnconfirmedWalletCacheEviction() throws Exception {
+    void settlementRefundRedeliveryRepairsAnUnconfirmedWalletCacheEviction() throws Exception {
         try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
-            refunds.verifyLegacyCacheRecovery(walletCache);
+            refunds.verifySettlementCacheRecovery(walletCache);
         }
     }
 
@@ -358,6 +365,8 @@ class CouponServiceIntegrationIT {
             refund.setUserId(981L);
             refund.setOrderId(lock.getOrderId());
             refund.setRefundId("refund-once");
+            refund.setCouponBound(true);
+            refund.setCouponId(lock.getUserCouponId());
             try (Admin admin = Admin.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
                 deliverAndWait(admin, CommonConstant.MQ_TOPIC_ORDER_PAID, CommonConstant.MQ_GROUP_COUPON_ORDER_PAID, lock.getOrderId(), paid);
                 assertEquals(CouponEnums.SETTLEMENT_SETTLED, settlementMapper.selectByOrderAndCoupon(981L, lock.getOrderId(), held.getId()).getStatus());

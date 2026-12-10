@@ -19,7 +19,9 @@ DLQ = "order-refunded-topic.coupon.DLQ"
 GROUP = "coupon-order-refunded-group"
 REFUND_TYPE = b"com.mall.common.message.OrderRefundedMessage"
 REASONS = {"wrong_type", "missing_value", "invalid_json", "wrong_shape", "invalid_identifiers", "order_conflict"}
-TERMINAL = {"ALREADY_REFUNDED", "LEGACY_RELEASED", "NO_COUPON"}
+TERMINAL = {"ALREADY_REFUNDED", "NO_COUPON"}
+V1_PAGE_SIZE = 500
+COUPON_ID_UNVERIFIED = object()
 
 
 def require(condition, message):
@@ -34,6 +36,12 @@ def route(config, service, user_id):
         config[service][database if sharded else 0],
         f"_{user_id % 4}" if sharded else "",
     )
+
+
+def execute(connection, sql, parameters):
+    with connection.cursor() as cursor:
+        cursor.execute(sql, parameters)
+        return cursor.rowcount
 
 
 def query(connection, sql, parameters):
@@ -92,7 +100,7 @@ def classify(receipt, settlements, wallets):
     active = [row for row in settlements if row["status"] != 2]
     if coupon_id is None:
         return "NO_COUPON" if not active and not wallets else "IDENTITY_MISMATCH"
-    if len(wallets) != 1 or wallets[0]["id"] != coupon_id:
+    if len(active) != 1 or len(wallets) != 1 or wallets[0]["id"] != coupon_id:
         return "IDENTITY_MISMATCH"
     wallet = wallets[0]
     issuer, binding, status = (wallet[name] for name in ("merchant_id", "order_id", "status"))
@@ -100,13 +108,6 @@ def classify(receipt, settlements, wallets):
         return "IDENTITY_MISMATCH"
     released = (binding is None and status in (0, 2) and wallet["use_time"] is None
                 or binding is not None and bool(binding.strip()) and binding != order_id and status in (1, 3))
-    if not active and issuer is None:
-        if released:
-            return "LEGACY_RELEASED"
-        cancelled_original = any(row["user_coupon_id"] == coupon_id for row in settlements)
-        return "PENDING_LEGACY" if binding == order_id and status == 1 and not cancelled_original else "IDENTITY_MISMATCH"
-    if len(active) != 1:
-        return "IDENTITY_MISMATCH"
     row = active[0]
     if (row["order_id"], row["user_coupon_id"], row["issuer_merchant_id"], row["order_merchant_id"]) != (
             order_id, coupon_id, issuer, merchant):
@@ -116,6 +117,128 @@ def classify(receipt, settlements, wallets):
     if row["status"] in (0, 1) and row["refund_id"] is None and binding == order_id and status == {0: 3, 1: 1}[row["status"]]:
         return "PENDING"
     return "IDENTITY_MISMATCH"
+
+
+def v1_candidates(config, connect):
+    sharded = config["layout"] == "sharded"
+    for database in range(2 if sharded else 1):
+        settings = config["coupon"][database]
+        for table in range(4 if sharded else 1):
+            suffix = f"_{table}" if sharded else ""
+            after = None
+            while True:
+                cursor_predicate = "" if after is None else "AND w.id > %s"
+                parameters = (V1_PAGE_SIZE,) if after is None else (after, V1_PAGE_SIZE)
+                with connect(**settings) as connection:
+                    connection.start_transaction(readonly=True, consistent_snapshot=True)
+                    rows = query(connection, f"""
+                        SELECT w.id, w.user_id, w.order_id
+                        FROM user_coupon{suffix} w
+                        WHERE w.order_id IS NOT NULL AND w.status IN (1, 3) {cursor_predicate}
+                          AND NOT EXISTS (
+                            SELECT 1 FROM coupon_settlement{suffix} s
+                            WHERE s.user_id = w.user_id AND s.order_id = w.order_id
+                              AND CAST(s.order_id AS BINARY) = CAST(w.order_id AS BINARY)
+                              AND s.user_coupon_id = w.id AND s.status != 2
+                          )
+                        ORDER BY w.id LIMIT %s
+                        """, parameters)
+                for row in rows:
+                    yield database, table, row
+                if len(rows) < V1_PAGE_SIZE:
+                    break
+                after = rows[-1]["id"]
+
+
+def backfill_v1(config, connect, database, table, candidate, write):
+    user_id, order_id, coupon_id = (candidate[name] for name in ("user_id", "order_id", "id"))
+    require(positive_id(user_id) and positive_id(coupon_id) and order_id.strip(), "invalid wallet identity")
+    if config["layout"] == "sharded":
+        require((database, table) == ((user_id // 4) % 2, user_id % 4), "wallet is outside its owning shard")
+    order_settings, suffix = route(config, "order", user_id)
+    coupon_settings, _ = route(config, "coupon", user_id)
+    lock = "FOR UPDATE" if write else ""
+    with connect(**order_settings) as orders, connect(**coupon_settings) as coupons:
+        for connection in (orders, coupons):
+            connection.start_transaction(readonly=not write, consistent_snapshot=not write)
+        order_rows = query(orders, f"""
+            SELECT user_id, order_id, status, coupon_id, merchant_id, total_amount, discount_amount, pay_amount, pay_time
+            FROM seckill_order{suffix} WHERE user_id = %s AND order_id = %s {lock}
+            """, (user_id, order_id))
+        require(len(order_rows) == 1, "owning order missing")
+        order = order_rows[0]
+        require((order["user_id"], order["order_id"], order["status"]) == (user_id, order_id, 1)
+                and order["coupon_id"] in (None, coupon_id), "paid order or original coupon identity differs")
+        settlements = query(coupons, f"""
+            SELECT user_id, user_coupon_id, status FROM coupon_settlement{suffix}
+            WHERE order_id = %s AND (user_id = %s OR user_coupon_id = %s) {lock}
+            """, (order_id, user_id, coupon_id))
+        require(not any(row["user_coupon_id"] == coupon_id or row["status"] != 2 for row in settlements),
+                "existing settlement conflicts with original order or wallet")
+        wallets = query(coupons, f"""
+            SELECT id, order_id, merchant_id, status, template_id, use_time
+            FROM user_coupon{suffix} WHERE user_id = %s AND order_id = %s {lock}
+            """, (user_id, order_id))
+        require(len(wallets) == 1, "original order must have exactly one bound wallet")
+        wallet = wallets[0]
+        require((wallet["id"], wallet["order_id"], wallet["merchant_id"], wallet["status"]) == (coupon_id, order_id, None, 1),
+                "original wallet is not a used platform coupon")
+        amounts = tuple(order[name] for name in ("total_amount", "discount_amount", "pay_amount"))
+        used_at = wallet["use_time"] or order["pay_time"]
+        paid_at = order["pay_time"] or wallet["use_time"]
+        require(all(amount is not None for amount in amounts) and paid_at is not None, "paid amounts or timestamps missing")
+        identity = json.dumps([user_id, order_id, coupon_id], separators=(",", ":")).encode()
+        settlement_id = (int.from_bytes(hashlib.sha256(identity).digest()[:8], "big") & (2**63 - 1)) or 1
+        require(not query(coupons, f"SELECT id FROM coupon_settlement{suffix} WHERE id = %s {lock}", (settlement_id,)),
+                "deterministic settlement ID collision")
+        if write:
+            insert_v1(orders, coupons, suffix, order, wallet, settlement_id, amounts, used_at, paid_at)
+    return settlement_id
+
+
+def insert_v1(orders, coupons, suffix, order, wallet, settlement_id, amounts, used_at, paid_at):
+    user_id, order_id, coupon_id = order["user_id"], order["order_id"], wallet["id"]
+    inserted = execute(coupons, f"""
+        INSERT IGNORE INTO coupon_settlement{suffix}
+            (id, user_id, order_id, user_coupon_id, template_id, issuer_merchant_id, order_merchant_id, status,
+             order_amount, discount_amount, pay_amount, lock_time, settle_time, create_time, update_time)
+        VALUES (%s, %s, %s, %s, %s, NULL, %s, 1, %s, %s, %s, %s, %s, %s, %s)
+        """, (settlement_id, user_id, order_id, coupon_id, wallet["template_id"], order["merchant_id"], *amounts,
+              used_at, paid_at, used_at, paid_at))
+    require(inserted == 1, "settlement insert was ignored")
+    if order["coupon_id"] is None:
+        updated = execute(orders, f"""
+            UPDATE seckill_order{suffix} SET coupon_id = %s
+            WHERE user_id = %s AND order_id = %s AND status = 1 AND coupon_id IS NULL
+            """, (coupon_id, user_id, order_id))
+        require(updated == 1, "owning order changed before backfill")
+    orders.commit()
+    coupons.commit()
+
+
+def converge_v1(args, config, connect):
+    if args.execute:
+        audit_identity(args)
+    backfillable_count = backfilled_count = conflict_count = 0
+    for database, table, candidate in v1_candidates(config, connect):
+        identity = {"user_id": candidate["user_id"], "order_id": candidate["order_id"], "coupon_id": candidate["id"]}
+        try:
+            settlement_id = backfill_v1(config, connect, database, table, candidate, args.execute)
+        except ValueError as failure:
+            conflict_count += 1
+            emit("V1_CANDIDATE", outcome="CONFLICT", reason=str(failure), **identity)
+            continue
+        backfillable_count += 1
+        emit("V1_CANDIDATE", outcome="BACKFILLABLE", settlement_id=settlement_id, **identity)
+        if args.execute:
+            backfilled_count += 1
+            emit("V1_BACKFILLED", settlement_id=settlement_id, operator=args.operator, audit_ref=args.audit_ref, **identity)
+    ready = conflict_count == 0 and backfillable_count == backfilled_count
+    emit("V1_CONVERGENCE_SUMMARY", backfillable_count=backfillable_count, backfilled_count=backfilled_count,
+         conflict_count=conflict_count, ready_for_v2_cutover=ready)
+    if ready:
+        return 0
+    return 3 if args.execute or args.check_clean else 1
 
 
 def decoded_header(headers, name, format_string=None):
@@ -141,11 +264,11 @@ def coordinates(message):
             "dlq_partition": message.partition(), "dlq_offset": message.offset()}
 
 
-def corroborate(message, user_id, order_id):
-    corroborate_bytes(message.key(), message.value(), user_id, order_id)
+def corroborate(message, user_id, order_id, coupon_id=COUPON_ID_UNVERIFIED):
+    corroborate_bytes(message.key(), message.value(), user_id, order_id, coupon_id)
 
 
-def corroborate_bytes(key_bytes, value, user_id, order_id):
+def corroborate_bytes(key_bytes, value, user_id, order_id, coupon_id=COUPON_ID_UNVERIFIED):
     require(key_bytes == order_id.encode(), "original key differs from the ledger order")
     try:
         payload = json.loads(value or b"", object_pairs_hook=unique_fields)
@@ -154,14 +277,25 @@ def corroborate_bytes(key_bytes, value, user_id, order_id):
     if not isinstance(payload, dict):
         return
     if "userId" in payload:
-        require(positive_user_id(payload["userId"]) == user_id, "original userId differs from the ledger")
+        require(positive_id(payload["userId"]) == user_id, "original userId differs from the ledger")
     for key in ("orderId", "refundId"):
         actual = payload.get(key)
         missing = actual is None or isinstance(actual, str) and not actual.strip()
         require(missing or (type(actual) is str and actual == order_id), f"original {key} differs from the ledger")
+    if "couponBound" not in payload and "couponId" not in payload:
+        return
+    bound = payload.get("couponBound")
+    actual = payload.get("couponId")
+    require(type(bound) is bool, "invalid original couponBound")
+    if bound:
+        actual = positive_id(actual)
+        require(actual is not None, "invalid original couponId")
+    else:
+        require(actual is None, "unexpected original couponId")
+    require(coupon_id is COUPON_ID_UNVERIFIED or actual == coupon_id, "original coupon binding differs from the order")
 
 
-def positive_user_id(value):
+def positive_id(value):
     if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
         value = int(value)
     return value if type(value) is int and 0 < value < 2**63 else None
@@ -232,7 +366,9 @@ def find_dead_letter(kafka, settings, args):
 def publish(kafka, settings, receipt, source):
     order_id = receipt["order_id"]
     user_id = receipt["user_id"]
-    payload = json.dumps({"userId": user_id, "orderId": order_id, "refundId": order_id}, separators=(",", ":")).encode()
+    coupon_id = receipt["coupon_id"]
+    payload = json.dumps({"userId": user_id, "orderId": order_id, "refundId": order_id,
+                          "couponBound": coupon_id is not None, "couponId": coupon_id}, separators=(",", ":")).encode()
     producer = kafka.Producer({**settings, "acks": "all", "enable.idempotence": True, "partitioner": "murmur2_random",
                                "delivery.timeout.ms": 10000, "allow.auto.create.topics": False})
     acknowledgements = []
@@ -376,7 +512,7 @@ def discover(args, config, kafka):
 
 
 def audit_identity(args):
-    require(0 < len(args.operator.strip()) <= 128 and 0 < len(args.audit_ref.strip()) <= 512, "operator and audit reference required")
+    require(0 < len((args.operator or "").strip()) <= 128 and 0 < len((args.audit_ref or "").strip()) <= 512, "operator and audit reference required")
 
 
 def close_registered_case(args, config, kafka, connect):
@@ -402,7 +538,7 @@ def close_registered_case(args, config, kafka, connect):
             require(identity == source_identity(source) and case["digest"] == evidence_digest(source, key, value),
                     "closure evidence differs from the registered source")
             receipt = read_receipt(config, connect, args.user_id, args.order_id)
-            corroborate_bytes(key, value, args.user_id, args.order_id)
+            corroborate_bytes(key, value, args.user_id, args.order_id, receipt["coupon_id"])
             outcome, _, _ = read_coupon(config, connect, receipt)
             require(outcome in TERMINAL, "closure requires verified terminal settlement and wallet state")
             changed = registry.close_case(database, case["id"], outcome, args.operator, args.audit_ref)
@@ -448,6 +584,11 @@ def parser():
         command.add_argument("user_id", type=int)
         command.add_argument("order_id")
         command.add_argument("--execute", metavar="REFUND_ID")
+    convergence = subcommands.add_parser("converge-v1")
+    convergence.add_argument("--execute", action="store_true")
+    convergence.add_argument("--check-clean", action="store_true")
+    convergence.add_argument("--operator")
+    convergence.add_argument("--audit-ref")
     scan = subcommands.add_parser("discover")
     scan.add_argument("--limit", type=int, default=500)
     status = subcommands.add_parser("status")
@@ -480,6 +621,8 @@ def run(args, kafka, connect):
         return local_registry_command(args)
     config = json.loads(args.connection.read_text(encoding="utf-8"))
     require(config.get("layout") in ("ordinary", "sharded"), "invalid layout")
+    if args.command == "converge-v1":
+        return converge_v1(args, config, connect)
     if args.command == "discover":
         return discover(args, config, kafka)
     if args.command == "close":
@@ -499,7 +642,7 @@ def run(args, kafka, connect):
     try:
         receipt = read_receipt(config, connect, args.user_id, args.order_id)
         if message is not None:
-            corroborate(message, args.user_id, args.order_id)
+            corroborate(message, args.user_id, args.order_id, receipt["coupon_id"])
     except ValueError as failure:
         emit("PREVIEW", source=source, user_id=args.user_id, order_id=args.order_id, outcome="IDENTITY_MISMATCH")
         raise failure
@@ -510,7 +653,7 @@ def run(args, kafka, connect):
     if args.execute is None:
         return
     require(args.execute == receipt["order_id"], "confirmation differs from the authoritative refund ID")
-    if outcome in ("PENDING", "PENDING_LEGACY"):
+    if outcome == "PENDING":
         emit("REPLAY_ATTEMPT", source=source, user_id=receipt["user_id"], refund_id=args.execute)
         target = publish(kafka, kafka_settings(config), receipt, source)
         emit("BROKER_ACK", source=source, user_id=receipt["user_id"], refund_id=args.execute, target=target)
@@ -523,10 +666,12 @@ if __name__ == "__main__":
     try:
         if arguments.command in ("status", "cases", "gaps", "acknowledge-gap"):
             raise SystemExit(local_registry_command(arguments))
-        import confluent_kafka
+        confluent_kafka = None
+        if arguments.command != "converge-v1":
+            import confluent_kafka
 
         mysql_connect = None
-        if arguments.command in ("dlq", "ledger", "close"):
+        if arguments.command in ("dlq", "ledger", "close", "converge-v1"):
             from mysql.connector import connect as mysql_connect
         raise SystemExit(run(arguments, confluent_kafka, mysql_connect))
     except ValueError as failure:

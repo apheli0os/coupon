@@ -46,7 +46,7 @@ class RefundCouponRegistryTest(unittest.TestCase):
 
         self.consumer.poll.side_effect = [self.record(1, 703)] * 3
         with (
-            patch.object(recovery, "read_receipt", return_value={"order_id": "fixture"}),
+            patch.object(recovery, "read_receipt", return_value={"order_id": "fixture", "coupon_id": None}),
             patch.object(recovery, "read_coupon", side_effect=[("PENDING", [], []), ("ALREADY_REFUNDED", [], [])]),
         ):
             with self.assertRaisesRegex(ValueError, "key differs"):

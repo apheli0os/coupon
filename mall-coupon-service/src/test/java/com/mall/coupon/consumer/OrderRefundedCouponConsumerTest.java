@@ -15,7 +15,9 @@ class OrderRefundedCouponConsumerTest {
         event.setUserId(9L);
         event.setOrderId("origin");
         event.setRefundId("refund");
+        event.setCouponBound(true);
+        event.setCouponId(42L);
         new OrderRefundedCouponConsumer(settlements).accept(event);
-        verify(settlements).refundPaidOrder(9L, "origin", "refund");
+        verify(settlements).refundPaidOrder(9L, "origin", "refund", true, 42L);
     }
 }

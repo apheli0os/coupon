@@ -279,21 +279,26 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     @Override
-    public void refundPaidOrder(long userId, String orderId, String refundId) {
-        transactionTemplate.executeWithoutResult(tx -> returnOriginalCoupon(userId, orderId, refundId));
+    public void refundPaidOrder(long userId, String orderId, String refundId, Boolean couponBound, Long couponId) {
+        transactionTemplate.executeWithoutResult(tx -> returnOriginalCoupon(userId, orderId, refundId, couponBound, couponId));
         userCouponCacheService.evictRefundWallet(userId);
     }
 
-    private void returnOriginalCoupon(long userId, String orderId, String refundId) {
-        var settlements = settlementMapper.lockForRefund(userId, orderId);
-        var active = settlements.stream()
+    private void returnOriginalCoupon(long userId, String orderId, String refundId, Boolean couponBound, Long couponId) {
+        var active = settlementMapper.lockForRefund(userId, orderId).stream()
                 .filter(row -> !Integer.valueOf(CouponEnums.SETTLEMENT_CANCELLED).equals(row.getStatus()))
                 .toList();
-        if (active.size() > 1) {
+        if (Boolean.TRUE.equals(couponBound)) {
+            if (couponId == null || couponId <= 0 || active.size() != 1 || !couponId.equals(active.get(0).getUserCouponId())) {
+                throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+            }
+        } else if (couponId != null || active.size() > 1 || Boolean.FALSE.equals(couponBound) && !active.isEmpty()) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
         if (active.isEmpty()) {
-            returnLegacyCoupon(userId, orderId, settlements);
+            if (!userCouponMapper.lockWalletsForRefund(userId, orderId, null).isEmpty()) {
+                throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+            }
             return;
         }
         var original = active.get(0);
@@ -320,20 +325,6 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
                 && Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus());
         if (!locked && !used || original.getRefundId() != null || !orderId.equals(wallet.getOrderId())
                 || settlementMapper.refund(original.getId(), userId, refundId) != 1) {
-            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
-        }
-        returnWallet(wallet, userId, orderId);
-    }
-
-    private void returnLegacyCoupon(long userId, String orderId, List<CouponSettlement> cancelled) {
-        var wallets = userCouponMapper.lockWalletsForRefund(userId, orderId, null);
-        if (wallets.isEmpty()) {
-            return;
-        }
-        var wallet = onlyRefundWallet(wallets);
-        if (!orderId.equals(wallet.getOrderId()) || wallet.getMerchantId() != null
-                || !Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus())
-                || cancelled.stream().anyMatch(row -> wallet.getId().equals(row.getUserCouponId()))) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
         returnWallet(wallet, userId, orderId);
