@@ -69,6 +69,8 @@ BEGIN
     DECLARE settlement_table VARCHAR(64);
     DECLARE order_table VARCHAR(64);
     DECLARE original_expression TEXT;
+    DECLARE mismatched_activity BIGINT;
+    DECLARE error_text VARCHAR(128);
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -145,8 +147,6 @@ BEGIN
     slot_id INT NOT NULL PRIMARY KEY,
     active_experiment CHAR(36) NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
-            CALL mall_v7_exec(CONCAT('INSERT INTO `',order_db,'`.coupon_experiment_slot (slot_id) VALUES (1)',
-                                     ' ON DUPLICATE KEY UPDATE slot_id=1'));
         END IF;
         IF MOD(shard_no,4)=0 THEN
             CALL mall_v7_create_table(order_db, 'seckill_release_receipt', '(
@@ -262,18 +262,63 @@ BEGIN
     END IF;
 
     START TRANSACTION;
-    IF EXISTS (SELECT 1 FROM seckill_activity a JOIN sku_inventory i ON i.product_code=a.product_code
+    IF EXISTS (
+        SELECT 1
+          FROM (
+            SELECT product_code COLLATE utf8mb4_unicode_ci AS product_code FROM seckill_activity
+            UNION ALL
+            SELECT product_code COLLATE utf8mb4_unicode_ci FROM sku_inventory
+            UNION ALL
+            SELECT product_code COLLATE utf8mb4_unicode_ci FROM sku_activity_allocation
+          ) AS product_keys
+         GROUP BY product_code COLLATE utf8mb4_unicode_ci
+        HAVING COUNT(DISTINCT CAST(product_code AS BINARY)) > 1
+    ) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT='V7 ambiguous product_code under utf8mb4_unicode_ci; reconcile activity, SKU and quota keys';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+         WHERE table_schema='mall_seckill' AND table_name='sku_inventory' AND column_name='product_code'
+           AND collation_name='utf8mb4_0900_ai_ci'
+    ) AND EXISTS (
+        SELECT 1
+          FROM (
+            SELECT product_code COLLATE utf8mb4_0900_ai_ci AS product_code FROM seckill_activity
+            UNION ALL
+            SELECT product_code COLLATE utf8mb4_0900_ai_ci FROM sku_inventory
+          ) AS sku_keys
+         GROUP BY product_code COLLATE utf8mb4_0900_ai_ci
+        HAVING COUNT(DISTINCT product_code COLLATE utf8mb4_unicode_ci) > 1
+    ) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT='V7 distinct product_code keys collide on the utf8mb4_0900_ai_ci SKU primary key; reconcile before resuming';
+    END IF;
+    SELECT MIN(a.id) INTO mismatched_activity
+      FROM seckill_activity a
+      JOIN sku_activity_allocation r ON r.activity_id=a.id
+     WHERE r.product_code COLLATE utf8mb4_unicode_ci <> a.product_code COLLATE utf8mb4_unicode_ci;
+    IF mismatched_activity IS NOT NULL THEN
+        SET error_text=CONCAT('V7 quota product_code disagrees with activity ',mismatched_activity,'; reconcile its allocation');
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT=error_text;
+    END IF;
+    IF EXISTS (SELECT 1 FROM seckill_activity a JOIN sku_inventory i
+               ON i.product_code COLLATE utf8mb4_unicode_ci = a.product_code COLLATE utf8mb4_unicode_ci
                LEFT JOIN sku_activity_allocation r ON r.activity_id=a.id WHERE r.activity_id IS NULL) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Existing SKU has unaccounted historical activities; reconcile its allocation before resuming';
     END IF;
     INSERT INTO sku_inventory(product_code,product_name,price,total_stock,available,verified)
-        SELECT a.product_code,MAX(a.product_name),MAX(a.original_price),SUM(a.total_stock),0,FALSE
+        SELECT MIN(a.product_code COLLATE utf8mb4_unicode_ci),MAX(a.product_name),MAX(a.original_price),SUM(a.total_stock),0,FALSE
           FROM seckill_activity a
-         WHERE NOT EXISTS (SELECT 1 FROM sku_inventory i WHERE i.product_code=a.product_code)
-         GROUP BY a.product_code;
+         WHERE NOT EXISTS (SELECT 1 FROM sku_inventory i
+                            WHERE i.product_code COLLATE utf8mb4_unicode_ci = a.product_code COLLATE utf8mb4_unicode_ci)
+         GROUP BY a.product_code COLLATE utf8mb4_unicode_ci;
     INSERT INTO sku_activity_allocation(activity_id,product_code,quantity,legacy_quota)
-        SELECT a.id,a.product_code,a.total_stock,TRUE FROM seckill_activity a
+        SELECT a.id,a.product_code COLLATE utf8mb4_unicode_ci,a.total_stock,TRUE FROM seckill_activity a
          WHERE NOT EXISTS (SELECT 1 FROM sku_activity_allocation r WHERE r.activity_id=a.id);
+    SET order_db=IF(chosen_layout='single','mall_order','mall_order_0');
+    CALL mall_v7_exec(CONCAT('INSERT INTO `',order_db,'`.coupon_experiment_slot (slot_id) VALUES (1)',
+                             ' ON DUPLICATE KEY UPDATE slot_id=1'));
     COMMIT;
 END $$
 
