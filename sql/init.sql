@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS mall_coupon.user_coupon (
     PRIMARY KEY (id),
     KEY idx_user_status (user_id, status, create_time),
     KEY idx_user_template (user_id, template_id),
+    KEY idx_template_user (template_id, user_id),
     KEY idx_expire (status, expire_time),
     KEY idx_order_id (order_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='用户优惠券';
@@ -292,7 +293,8 @@ CREATE TABLE IF NOT EXISTS mall_order.seckill_order (
     KEY idx_user (user_id, create_time),
     KEY idx_status_create_time (status, create_time),
     KEY idx_order_create_time (create_time),
-    KEY idx_cancel_restore (status, stock_restored)
+    KEY idx_cancel_restore (status, stock_restored),
+    KEY idx_cancel_restore_time (status, stock_restored, create_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀订单';
 
 -- ----------------------------

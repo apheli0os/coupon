@@ -31,6 +31,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Inventory accounting tests failed" }
     & python -B sql/migration-v7-test.py
     if ($LASTEXITCODE -ne 0) { throw "Existing database upgrade contract failed" }
+    & python -B sql/migration-v8-test.py
+    if ($LASTEXITCODE -ne 0) { throw "Reconciliation index upgrade contract failed" }
     $benchmarkTests = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'perf/chain') -Filter '*.test.cjs' -File | ForEach-Object FullName
     & node --test $benchmarkTests
     if ($LASTEXITCODE -ne 0) {
