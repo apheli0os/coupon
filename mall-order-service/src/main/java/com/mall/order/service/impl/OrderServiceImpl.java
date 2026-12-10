@@ -27,8 +27,10 @@ import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -141,6 +143,66 @@ public class OrderServiceImpl implements OrderService {
             throw failure;
         }
     }
+
+    @Override
+    public void createDurableSeckillOrders(List<SeckillOrderMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        long startedNanos = System.nanoTime();
+        long receivedMillis = System.currentTimeMillis();
+        Set<OrderOwner> seen = new HashSet<>();
+        List<IndexedMessage> items = new ArrayList<>(messages.size());
+        int index = 0;
+        for (var message : messages) {
+            if (seen.add(new OrderOwner(message.getOrderId(), message.getUserId()))) {
+                items.add(new IndexedMessage(index, message));
+            }
+            index++;
+        }
+        List<SeckillOrder> candidates = items.stream().map(item -> newOrder(item.message())).toList();
+        try {
+            transactionTemplate.execute(status -> orderMapper.insertBatchStrict(candidates));
+        } catch (RuntimeException failure) {
+            if (!isPerRecordSqlFailure(failure)) {
+                throw failure;
+            }
+            insertDurableOrdersIndividually(items, receivedMillis, startedNanos);
+            return;
+        }
+        items.forEach(item -> commitMetrics.record(item.message().getProducerSendMillis(), receivedMillis, startedNanos));
+    }
+
+    private void insertDurableOrdersIndividually(List<IndexedMessage> items, long receivedMillis, long startedNanos) {
+        for (var item : items) {
+            try {
+                insertDurableOrder(item.message(), receivedMillis, startedNanos);
+            } catch (RuntimeException failure) {
+                if (isPerRecordSqlFailure(failure)) {
+                    throw new SeckillOrderBatchFailure(item.index(), failure);
+                }
+                throw failure;
+            }
+        }
+    }
+
+    private void insertDurableOrder(SeckillOrderMessage message, long receivedMillis, long startedNanos) {
+        try {
+            orderMapper.insert(newOrder(message));
+        } catch (DuplicateKeyException duplicate) {
+            if (orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
+                throw duplicate;
+            }
+            return;
+        }
+        commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos);
+    }
+
+    private static boolean isPerRecordSqlFailure(RuntimeException failure) {
+        return failure instanceof DataIntegrityViolationException || failure instanceof UncategorizedSQLException;
+    }
+
+    private record OrderOwner(String orderId, Long userId) { }
 
     private static boolean isBatchReservation(SeckillOrderMessage message) {
         return !Boolean.TRUE.equals(message.getDurableAdmission()) && Boolean.TRUE.equals(message.getReservationTracked());

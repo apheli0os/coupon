@@ -2,9 +2,11 @@ package com.mall.order.consumer;
 
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.service.OrderService;
+import com.mall.order.service.SeckillOrderBatchFailure;
 import org.junit.jupiter.api.Test;
 import org.springframework.kafka.listener.BatchListenerFailedException;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -27,12 +29,12 @@ class SeckillOrderConsumerTest {
         var legacy = new SeckillOrderMessage();
         var rejected = assertThrows(BatchListenerFailedException.class, () -> consumer.onMessages(List.of(durable)));
         assertEquals(0, rejected.getIndex());
-        assertThrows(IllegalArgumentException.class, () -> consumer.onDurableMessage(legacy));
+        assertEquals(0, assertThrows(BatchListenerFailedException.class, () -> consumer.onDurableMessages(List.of(legacy))).getIndex());
         verifyNoInteractions(orders);
         consumer.onMessages(List.of(legacy));
-        consumer.onDurableMessage(durable);
+        consumer.onDurableMessages(List.of(durable));
         verify(orders).createSeckillOrders(List.of(legacy));
-        verify(orders).createSeckillOrder(durable);
+        verify(orders).createDurableSeckillOrders(List.of(durable));
     }
 
     @Test
@@ -53,8 +55,8 @@ class SeckillOrderConsumerTest {
         var durable = new SeckillOrderMessage();
         durable.setOrderId("original");
         durable.setDurableAdmission(true);
-        doThrow(new IllegalStateException("database unavailable")).when(orders).createSeckillOrder(durable);
-        assertThrows(IllegalStateException.class, () -> consumer.onDurableMessage(durable));
+        doThrow(new IllegalStateException("database unavailable")).when(orders).createDurableSeckillOrders(List.of(durable));
+        assertThrows(IllegalStateException.class, () -> consumer.onDurableMessages(List.of(durable)));
     }
 
     @Test
@@ -72,11 +74,51 @@ class SeckillOrderConsumerTest {
     void translatesConflictWithItsOriginalIndexAndCause() {
         var messages = List.of(new SeckillOrderMessage(), new SeckillOrderMessage());
         var cause = new IllegalStateException("order conflict");
-        doThrow(new com.mall.order.service.SeckillOrderBatchFailure(1, cause)).when(orders).createSeckillOrders(messages);
+        doThrow(new SeckillOrderBatchFailure(1, cause)).when(orders).createSeckillOrders(messages);
 
         var failure = assertThrows(BatchListenerFailedException.class, () -> consumer.onMessages(messages));
 
         assertEquals(1, failure.getIndex());
         assertSame(cause, failure.getCause());
     }
+    @Test
+    void durableListenerProcessesThePrefixBeforeAMissingRecord() {
+        var durable = new SeckillOrderMessage();
+        durable.setDurableAdmission(true);
+        var failure = assertThrows(BatchListenerFailedException.class,
+                () -> consumer.onDurableMessages(Arrays.asList(durable, durable, null, durable)));
+
+        assertEquals(2, failure.getIndex());
+        verify(orders).createDurableSeckillOrders(List.of(durable, durable));
+    }
+
+    @Test
+    void durableListenerReportsTheEarlierFailureInsideTheValidPrefix() {
+        var durable = new SeckillOrderMessage();
+        durable.setDurableAdmission(true);
+        var legacy = new SeckillOrderMessage();
+        var cause = new IllegalStateException("strict insert conflict");
+        doThrow(new SeckillOrderBatchFailure(1, cause)).when(orders).createDurableSeckillOrders(List.of(durable, durable));
+
+        var failure = assertThrows(BatchListenerFailedException.class,
+                () -> consumer.onDurableMessages(List.of(durable, durable, legacy)));
+
+        assertEquals(1, failure.getIndex());
+        assertSame(cause, failure.getCause());
+    }
+
+    @Test
+    void durableListenerPassesTheWholePollToOrderCreation() {
+        var messages = IntStream.range(0, 256).mapToObj(index -> {
+            var durable = new SeckillOrderMessage();
+            durable.setDurableAdmission(true);
+            durable.setOrderId("durable-" + index);
+            return durable;
+        }).toList();
+
+        consumer.onDurableMessages(messages);
+
+        verify(orders).createDurableSeckillOrders(messages);
+    }
+
 }

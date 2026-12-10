@@ -10,6 +10,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.mapper.AdmissionMapper;
+import com.mall.seckill.mapper.AdmissionMapper.RequestKey;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -18,12 +19,18 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 
 @Service
 @Slf4j
 @RequiredArgsConstructor
-public class AdmissionInventory {
+public final class AdmissionInventory {
     private final AdmissionMapper admissions;
     private final SeckillActivityMapper activities;
     private final LuaScriptExecutor lua;
@@ -35,62 +42,221 @@ public class AdmissionInventory {
     private final SeckillAdmissionProperties admissionMode;
     private final SeckillSoldOutGate soldOutGate;
 
+    private final DurableOrderPublisher publisher;
+    private final ActivityBatchCoalescer<AcceptRequest, Outcome> coalescer = new ActivityBatchCoalescer<>();
+
+    int activeBatcherCount() {
+        return coalescer.activeCount();
+    }
+
+    int queuedCount(long activityId) {
+        return coalescer.queuedCount(activityId);
+    }
+
     public String receipt(long id, long user, String key) {
         return key == null ? null : admissions.receipt(id, user, key);
     }
 
     public String accept(SeckillOrderMessage message, String key) {
-        var timing = metrics.start();
-        String result = transactions.execute(tx -> acceptLocked(message, key, timing));
-        if (result == null) {
+        long started = System.nanoTime();
+        long id = message.getActivityId();
+        try {
+            backlog.requireCapacity();
+        } catch (BizException failure) {
+            String existing = receipt(id, message.getUserId(), key);
+            if (existing != null) {
+                return existing;
+            }
+            throw failure;
+        }
+
+        var request = new AcceptRequest(message, key == null ? null : new RequestKey(message.getUserId(), key), started);
+        Outcome outcome;
+        try {
+            outcome = coalescer.submit(id, request, admissionMode.batchSize(), batch -> acceptBatch(id, batch));
+        } catch (CancellationException interrupted) {
             throw busy();
         }
-        timing.recordCommit();
-        return result;
+        return outcome.result();
     }
 
-    private String acceptLocked(SeckillOrderMessage message, String key, AdmissionPathMetrics.Sample timing) {
+    private List<Outcome> acceptBatch(long id, List<AcceptRequest> batch) {
+        var timing = metrics.start();
+        var attempted = new AtomicReference<BatchDecision>();
+        BatchDecision committed;
+        try {
+            committed = Objects.requireNonNull(transactions.execute(tx -> acceptBatchLocked(id, batch, timing, attempted)),
+                    "Admission transaction did not return its decision");
+        } catch (RuntimeException | Error failure) {
+            Throwable rejection = failure instanceof ProjectionRejected ? busy() : failure;
+            BatchDecision decision = attempted.get();
+            return decision == null ? Collections.nCopies(batch.size(), Outcome.rejected(rejection, false))
+                    : decision.afterRollback(rejection);
+        }
+
+        if (!committed.winners().isEmpty()) {
+            timing.recordBatchCommit(committed.winners().stream().map(winner -> winner.request().started()).toList());
+            committed.winners().forEach(winner -> winner.request().message().setMerchantId(winner.snapshot().getMerchantId()));
+            publisher.publishCommitted(committed.winners().stream().map(Winner::snapshot).toList());
+        }
+        return committed.outcomes();
+    }
+
+    private BatchDecision acceptBatchLocked(long id, List<AcceptRequest> batch, AdmissionPathMetrics.Sample timing,
+            AtomicReference<BatchDecision> attempted) {
         timing.transactionBegun();
-        long id = message.getActivityId();
-        long user = message.getUserId();
         AdmissionMapper.Inventory inventory = admissions.lock(id);
         timing.inventoryLocked();
-        AdmissionMapper.PurchaseContext purchase = admissions.purchaseContext(id, user, key, message.getProductCode());
-        timing.contextRead();
-        if (purchase != null && purchase.previousOrder() != null) {
-            return purchase.previousOrder();
+        AdmissionMapper.ActivityInfo activity = admissions.activityInfo(id);
+        BatchDecision decision = decide(id, inventory, activity, batch, timing);
+        attempted.set(decision);
+        if (!decision.winners().isEmpty()) {
+            writeBatch(id, inventory, activity, decision, timing);
         }
-        backlog.requireCapacity();
+        return decision;
+    }
+
+    private BatchDecision decide(long id, AdmissionMapper.Inventory inventory, AdmissionMapper.ActivityInfo activity,
+            List<AcceptRequest> batch, AdmissionPathMetrics.Sample timing) {
+        var users = new HashSet<Long>();
+        var keys = new HashSet<RequestKey>();
+        for (var request : batch) {
+            users.add(request.message().getUserId());
+            if (request.key() != null) {
+                keys.add(request.key());
+            }
+        }
+        var priorReceipts = new HashMap<RequestKey, String>();
+        var dbActiveUsers = new HashSet<Long>();
+        if (!users.isEmpty()) {
+            for (var existing : admissions.existingReceipts(id, users, keys)) {
+                if (existing.activeOwner()) {
+                    dbActiveUsers.add(existing.userId());
+                } else {
+                    priorReceipts.put(new RequestKey(existing.userId(), existing.requestKey()), existing.orderId());
+                }
+            }
+        }
+        timing.contextRead();
+
+        BizException unavailable = batchRejection(inventory, activity);
+        String verifiedProductCode = activity != null && activity.verified() ? activity.productCode() : null;
+        int initialStock = inventory == null ? 0 : inventory.remaining();
+        var stagedReceipts = new HashMap<RequestKey, String>();
+        var stagedUsers = new HashSet<Long>();
+        var outcomes = new ArrayList<Outcome>(batch.size());
+        var winners = new ArrayList<Winner>(batch.size());
+        for (var request : batch) {
+            String prior = priorReceipts.get(request.key());
+            String staged = stagedReceipts.get(request.key());
+            if (prior != null) {
+                outcomes.add(Outcome.accepted(prior, false));
+            } else if (staged != null) {
+                outcomes.add(Outcome.accepted(staged, true));
+            } else {
+                var message = request.message();
+                long user = message.getUserId();
+                var rejection = rejectionFor(message, unavailable, verifiedProductCode,
+                        dbActiveUsers.contains(user), stagedUsers.contains(user), initialStock, winners.size());
+                if (rejection != null) {
+                    outcomes.add(rejection);
+                    continue;
+                }
+                var snapshot = DurableOrderPublisher.snapshot(message, activity.merchantId());
+                winners.add(new Winner(request, snapshot));
+                stagedUsers.add(user);
+                if (request.key() != null) {
+                    stagedReceipts.put(request.key(), snapshot.getOrderId());
+                }
+                outcomes.add(Outcome.accepted(snapshot.getOrderId(), true));
+            }
+        }
+        return new BatchDecision(List.copyOf(outcomes), List.copyOf(winners));
+    }
+
+    private BizException batchRejection(AdmissionMapper.Inventory inventory, AdmissionMapper.ActivityInfo activity) {
         if (inventory == null || inventory.frozen()) {
-            return null;
+            return busy();
         }
         LocalDateTime now = LocalDateTime.now();
-        if (purchase == null || purchase.status() != 1
-                || now.isBefore(purchase.startTime()) || !now.isBefore(purchase.endTime())) {
-            throw new BizException(ResultCode.SECKILL_NOT_STARTED);
+        if (activity == null || activity.status() != 1
+                || now.isBefore(activity.startTime()) || !now.isBefore(activity.endTime())) {
+            return new BizException(ResultCode.SECKILL_NOT_STARTED);
         }
-        if (purchase.activeOrder() != null) {
-            throw new BizException(ResultCode.SECKILL_DUPLICATE);
+        return null;
+    }
+
+    private Outcome rejectionFor(SeckillOrderMessage message, BizException unavailable, String verifiedProductCode,
+            boolean dbOwner, boolean stagedOwner, int initialStock, int winners) {
+        BizException capacity = backlog.capacityRejection();
+        if (capacity != null) {
+            return Outcome.rejected(capacity, false);
         }
-        if (inventory.remaining() <= 0) {
-            throw new BizException(ResultCode.SECKILL_SOLD_OUT);
+        if (unavailable != null) {
+            return Outcome.rejected(unavailable, false);
         }
-        int next = inventory.remaining() - 1;
-        if (!purchase.verified()) {
-            return null;
+        if (dbOwner || stagedOwner) {
+            return Outcome.rejected(new BizException(ResultCode.SECKILL_DUPLICATE), stagedOwner);
         }
-        message.setMerchantId(purchase.merchantId());
-        String payload = encode(message);
+        if (initialStock <= winners) {
+            return Outcome.rejected(new BizException(ResultCode.SECKILL_SOLD_OUT), initialStock > 0);
+        }
+        if (verifiedProductCode == null || !Objects.equals(verifiedProductCode, message.getProductCode())) {
+            return Outcome.rejected(busy(), false);
+        }
+        return null;
+    }
+
+    private void writeBatch(long id, AdmissionMapper.Inventory inventory, AdmissionMapper.ActivityInfo activity,
+            BatchDecision decision, AdmissionPathMetrics.Sample timing) {
+        var rows = decision.winners().stream().map(winner -> {
+            var message = winner.snapshot();
+            var key = winner.request().key();
+            return new AdmissionMapper.Winner(message.getOrderId(), id, message.getUserId(), key == null ? null : key.key(),
+                    encode(message));
+        }).toList();
+        int remaining = inventory.remaining() - rows.size();
         timing.writing();
-        admissions.accept(id, user, key, message.getOrderId(), payload);
-        admissions.advance(id, next, false);
+        admissions.acceptBatch(rows, admissionMode.initialRetryDelay().toMillis());
+        admissions.advance(id, remaining, false);
         timing.projecting();
-        if (!project(purchase.endTime(), inventory, "change", inventory.revision() + 1, next)) {
-            throw busy();
+        if (!project(activity.endTime(), inventory, "change", inventory.revision() + 1, remaining)) {
+            throw new ProjectionRejected();
         }
         timing.readyToCommit();
-        return message.getOrderId();
     }
+
+    private record AcceptRequest(SeckillOrderMessage message, RequestKey key, long started) { }
+
+    private record Winner(AcceptRequest request, SeckillOrderMessage snapshot) { }
+
+    private record BatchDecision(List<Outcome> outcomes, List<Winner> winners) {
+        List<Outcome> afterRollback(Throwable failure) {
+            return outcomes.stream().map(outcome -> outcome.requiresCommit() ? Outcome.rejected(failure, false) : outcome).toList();
+        }
+    }
+
+    private record Outcome(String orderId, Throwable failure, boolean requiresCommit) {
+        static Outcome accepted(String orderId, boolean requiresCommit) {
+            return new Outcome(orderId, null, requiresCommit);
+        }
+
+        static Outcome rejected(Throwable failure, boolean requiresCommit) {
+            return new Outcome(null, failure, requiresCommit);
+        }
+
+        String result() {
+            if (failure instanceof RuntimeException error) {
+                throw error;
+            }
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            return orderId;
+        }
+    }
+
+    private static final class ProjectionRejected extends RuntimeException { }
 
     public boolean release(long id, long user, String order) {
         if (id == 0) {

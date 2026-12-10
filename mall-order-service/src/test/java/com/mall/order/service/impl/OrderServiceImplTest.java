@@ -2,6 +2,7 @@ package com.mall.order.service.impl;
 
 import com.mall.common.R;
 import com.mall.common.ResultCode;
+import com.mall.common.constants.RedisKey;
 import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mall.order.service.LocalPayments;
@@ -25,7 +26,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.transaction.TransactionStatus;
@@ -35,6 +38,7 @@ import org.springframework.transaction.support.TransactionSynchronizationUtils;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.HashMap;
@@ -43,11 +47,13 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
@@ -74,11 +80,10 @@ class OrderServiceImplTest {
     private OrderServiceImpl orderService;
 
     @BeforeEach
-    @SuppressWarnings("unchecked")
     void setUp() {
         orderMapper = mock(SeckillOrderMapper.class);
         stringRedisTemplate = mock(StringRedisTemplate.class);
-        valueOps = mock(ValueOperations.class);
+        valueOps = mock();
         when(stringRedisTemplate.opsForValue()).thenReturn(valueOps);
         luaExecutor = mock(LuaScriptExecutor.class);
         transactionTemplate = mock(TransactionTemplate.class);
@@ -92,6 +97,117 @@ class OrderServiceImplTest {
         orderService = new OrderServiceImpl(
                 orderMapper, stringRedisTemplate, luaExecutor, transactionTemplate,
                 commitMetrics, couponFeignClient, reservations, receipts, admissions, payments);
+    }
+
+
+    @Test
+    void durableBatchInsertsStrictlyWithoutLookupsAndMeasuresEachDistinctOwnerAfterCommit() {
+        var one = durableMessage("one", 1);
+        var two = durableMessage("two", 2);
+        one.setProducerSendMillis(10L);
+        two.setProducerSendMillis(20L);
+        when(orderMapper.insertBatchStrict(anyList())).thenAnswer(call -> {
+            verifyNoInteractions(commitMetrics);
+            return 2;
+        });
+
+        orderService.createDurableSeckillOrders(null);
+        orderService.createDurableSeckillOrders(List.of());
+        orderService.createDurableSeckillOrders(List.of(one, durableMessage("one", 1), two));
+
+        verify(orderMapper).insertBatchStrict(argThat(orders ->
+                orders.stream().map(SeckillOrder::getOrderId).toList().equals(List.of("one", "two"))
+                        && orders.stream().allMatch(order -> Integer.valueOf(1).equals(order.getEventFlags()))));
+        verify(orderMapper, never()).findOwned(any(), anyLong());
+        verify(orderMapper, never()).insert(any(SeckillOrder.class));
+        verify(commitMetrics).record(eq(10L), anyLong(), anyLong());
+        verify(commitMetrics).record(eq(20L), anyLong(), anyLong());
+        verifyNoInteractions(luaExecutor, reservations);
+    }
+
+    @Test
+    void durableBatchReplaysTheOwnedOrderAndIsolatesMismatchedOwnerAtTheOriginalIndex() {
+        var replay = durableMessage("existing", 1);
+        var prefix = durableMessage("prefix", 2);
+        var mismatch = durableMessage("existing", 3);
+        var conflict = new DuplicateKeyException("primary key");
+        when(orderMapper.findOwned("existing", 1)).thenReturn(sampleOrder("existing", 1L, 1L));
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(conflict);
+        when(orderMapper.insert(argThat((SeckillOrder order) -> "existing".equals(order.getOrderId())))).thenThrow(conflict);
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createDurableSeckillOrders(
+                List.of(replay, replay, prefix, mismatch, durableMessage("suffix", 4))));
+
+        assertEquals(3, failure.index());
+        assertSame(conflict, failure.getCause());
+        verify(orderMapper).insertBatchStrict(argThat(orders ->
+                orders.stream().map(SeckillOrder::getUserId).toList().equals(List.of(1L, 2L, 3L, 4L))));
+        verify(orderMapper, times(3)).insert(any(SeckillOrder.class));
+        verify(orderMapper).findOwned("existing", 1);
+        verify(orderMapper).findOwned("existing", 3);
+        verify(orderMapper, never()).findOwned("prefix", 2);
+        verify(orderMapper, never()).findOwned("suffix", 4);
+        verify(commitMetrics).record(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void durableBatchRetriesPrefixIndividuallyAndIsolatesANonDuplicateConstraintFailure() {
+        var constraint = new DataIntegrityViolationException("NOT NULL rejected by database");
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(constraint);
+        when(orderMapper.insert(argThat((SeckillOrder order) -> order.getUserId() == 2L))).thenThrow(constraint);
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createDurableSeckillOrders(
+                List.of(durableMessage("valid", 1), durableMessage("invalid", 2), durableMessage("suffix", 3))));
+
+        assertEquals(1, failure.index());
+        assertSame(constraint, failure.getCause());
+        verify(commitMetrics).record(any(), anyLong(), anyLong());
+        verify(orderMapper, never()).findOwned("suffix", 3);
+    }
+
+    @Test
+    void durableBatchPropagatesDatabaseOutageWithoutIsolatingARecord() {
+        var outage = new DataAccessResourceFailureException("database unavailable");
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(outage);
+
+        assertSame(outage, assertThrows(DataAccessResourceFailureException.class,
+                () -> orderService.createDurableSeckillOrders(List.of(durableMessage("fresh", 1)))));
+        verify(orderMapper, never()).findOwned(any(), anyLong());
+        verifyNoInteractions(commitMetrics);
+    }
+
+    @Test
+    void durableBatchIsolatesAnUncategorizedMysqlSignalAtItsOriginalIndex() {
+        var signal = new UncategorizedSQLException("insert", "INSERT INTO seckill_order", new SQLException("trigger", "45000", 1644));
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(signal);
+        when(orderMapper.insert(argThat((SeckillOrder order) -> order.getUserId() == 2L))).thenThrow(signal);
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createDurableSeckillOrders(
+                List.of(durableMessage("valid", 1), durableMessage("invalid", 2), durableMessage("suffix", 3))));
+
+        assertEquals(1, failure.index());
+        assertSame(signal, failure.getCause());
+        verify(orderMapper, times(2)).insert(any(SeckillOrder.class));
+        verify(orderMapper, never()).findOwned(any(), anyLong());
+        verify(commitMetrics).record(any(), anyLong(), anyLong());
+    }
+
+    @Test
+    void infrastructureFailureDuringIndividualRetryStillPropagatesForWholeBatchRetry() {
+        var outage = new DataAccessResourceFailureException("database lost during retry");
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(new DuplicateKeyException("possible replay"));
+        when(orderMapper.insert(any(SeckillOrder.class))).thenThrow(outage);
+
+        assertSame(outage, assertThrows(DataAccessResourceFailureException.class,
+                () -> orderService.createDurableSeckillOrders(List.of(durableMessage("fresh", 1)))));
+        verify(orderMapper, never()).findOwned(any(), anyLong());
+        verifyNoInteractions(commitMetrics);
+    }
+
+    private SeckillOrderMessage durableMessage(String id, long user) {
+        var message = sampleMessage(id, 10L, user);
+        message.setDurableAdmission(true);
+        return message;
     }
 
     @Test
@@ -472,7 +588,7 @@ class OrderServiceImplTest {
         cancelledOrd1.setStockRestored(1);
         dbOrders.put("ORD-1", cancelledOrd1);
 
-        String ord2TokenKey = com.mall.common.constants.RedisKey.seckillOrderToken(2001L, "ORD-2");
+        String ord2TokenKey = RedisKey.seckillOrderToken(2001L, "ORD-2");
         redisStore.put(ord2TokenKey, "ORD-2");
 
         when(orderMapper.findOwned(any(), eq(1001L))).thenAnswer(inv -> dbOrders.get(inv.getArgument(0)));

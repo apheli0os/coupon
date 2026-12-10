@@ -14,6 +14,8 @@ public interface OrderService {
 
     void createSeckillOrders(List<SeckillOrderMessage> messages);
 
+    void createDurableSeckillOrders(List<SeckillOrderMessage> messages);
+
     /** 定时扫描超时未支付订单 */
     List<SeckillOrder> findExpiredUnpaid(int limit);
 

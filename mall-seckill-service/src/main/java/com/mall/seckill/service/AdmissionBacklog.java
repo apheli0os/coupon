@@ -62,10 +62,18 @@ public class AdmissionBacklog {
     }
 
     public void requireCapacity() {
-        if (!permits(System.nanoTime())) {
-            rejections.increment();
-            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "建单积压或采样过期，请保留请求标识稍后重试");
+        BizException rejection = capacityRejection();
+        if (rejection != null) {
+            throw rejection;
         }
+    }
+
+    BizException capacityRejection() {
+        if (permits(System.nanoTime())) {
+            return null;
+        }
+        rejections.increment();
+        return new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "建单积压或采样过期，请保留请求标识稍后重试");
     }
 
     boolean permits(long now) {

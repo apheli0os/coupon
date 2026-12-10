@@ -174,14 +174,16 @@ BatchOwnershipMatchesRows ==
 BatchConsumeInsertIgnore(batch) ==
   /\ batch # {}
   /\ batch \subseteq fetched
-  /\ \A o \in batch : orders[o] = "none" /\ tokens[o] # "raw"
+  /\ \A o \in batch : tokens[o] # "raw"
   /\ LET claimed == {o \in batch : tokens[o] = "proc"}
-         eligible == {o \in claimed : buyers[o] \notin ActiveUsers}
-     IN /\ mqOrder' = mqOrder \ (batch \ claimed)
+         exactPriorMatches == {o \in batch : orders[o] # "none"}
+         eligible == {o \in claimed \ exactPriorMatches : buyers[o] \notin ActiveUsers}
+     IN /\ mqOrder' = mqOrder \ (batch \ (claimed \cup exactPriorMatches))
         /\ \E winners \in SUBSET eligible :
              /\ \A buyer \in {buyers[o] : o \in eligible} :
                   Cardinality({o \in winners : buyers[o] = buyer}) = 1
-             /\ orders' = [o \in OrderIds |-> IF o \in BatchOwnership(claimed, winners, {}) THEN "unpaid" ELSE orders[o]]
+             /\ LET owned == BatchOwnership(claimed \cup exactPriorMatches, winners, exactPriorMatches)
+                IN orders' = [o \in OrderIds |-> IF o \in owned \ exactPriorMatches THEN "unpaid" ELSE orders[o]]
              /\ createdOutbox' = createdOutbox \cup winners
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, restored, pendingSend, redeliver, mqCancel, soldState, soldCount, nextId, mqSold, cancelOutbox, paidOutbox, paidDelivered>>
 

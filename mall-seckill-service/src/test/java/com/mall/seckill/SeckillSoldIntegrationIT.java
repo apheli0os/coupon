@@ -11,6 +11,7 @@ import com.mall.common.context.UserContext;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.AdmissionQueueProbe;
 import com.mall.seckill.service.AdmissionBacklog;
 import com.mall.seckill.service.SeckillService;
 import com.mall.seckill.service.SeckillActivityService;
@@ -24,12 +25,17 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -44,10 +50,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest(classes = {SeckillServiceApplication.class, ActivityCursorProbe.class},
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
@@ -123,7 +135,7 @@ class SeckillSoldIntegrationIT {
     private ObjectMapper json;
 
     @Autowired
-    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private JdbcTemplate jdbc;
 
     @Autowired
     private SeckillSoldConsumer soldConsumer;
@@ -370,6 +382,91 @@ class SeckillSoldIntegrationIT {
         } finally {
             UserContext.clear();
         }
+    }
+
+    @Autowired
+    private TransactionTemplate admissionTransactions;
+
+    @Test
+    void coalescesBuyersAndChecksBinaryReceiptsAndOwnerUniquenessUnderTheMysqlLock() throws Exception {
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Batch admission");
+        candidate.setProductCode("durable-batch-it");
+        candidate.setProductName("Batch admission");
+        candidate.setSeckillPrice(BigDecimal.TEN);
+        candidate.setStartTime(LocalDateTime.now().minusHours(1));
+        candidate.setEndTime(LocalDateTime.now().plusHours(1));
+        candidate.setTotalStock(4);
+        skus.register(candidate.getProductCode(), candidate.getProductName(), 77L, candidate.getSeckillPrice(), 4);
+        long id = activities.create(candidate);
+        activities.publish(id);
+        String key = "a".repeat(64);
+        var first = batchPurchase(id, 101, "batch-first", key);
+        var replay = batchPurchase(id, 101, "batch-replay", key);
+        var sameUser = batchPurchase(id, 101, "batch-duplicate", "A".repeat(64));
+        var second = batchPurchase(id, 102, "batch-second", key);
+        var third = batchPurchase(id, 103, "batch-third", key);
+        try {
+            awaitHealthyAdmission();
+            var diagnostics = new JdbcTemplate(new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
+            admissionTransactions.executeWithoutResult(tx -> {
+                jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=? FOR UPDATE", Integer.class, id);
+                Long holdingConnection = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
+                submit(first);
+                await().atMost(Duration.ofSeconds(5)).until(() -> diagnostics.queryForObject("""
+                        SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.threads th ON th.THREAD_ID=w.BLOCKING_THREAD_ID
+                        JOIN performance_schema.data_locks lk ON lk.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        WHERE th.PROCESSLIST_ID=? AND lk.OBJECT_SCHEMA=? AND lk.OBJECT_NAME='seckill_admission_inventory'
+                        """, Integer.class, holdingConnection, MYSQL.getDatabaseName()) > 0);
+                int depth = 0;
+                for (var queued : List.of(replay, sameUser, second, third)) {
+                    submit(queued);
+                    int expected = ++depth;
+                    await().atMost(Duration.ofSeconds(5)).until(() -> AdmissionQueueProbe.queued(inventory, id) == expected);
+                }
+            });
+
+            assertEquals("batch-first", first.get(5, TimeUnit.SECONDS));
+            assertEquals("batch-first", replay.get(5, TimeUnit.SECONDS));
+            var duplicate = assertThrows(ExecutionException.class, () -> sameUser.get(5, TimeUnit.SECONDS));
+            assertEquals(ResultCode.SECKILL_DUPLICATE.getCode(), ((BizException) duplicate.getCause()).getCode());
+            assertEquals("batch-second", second.get(5, TimeUnit.SECONDS));
+            assertEquals("batch-third", third.get(5, TimeUnit.SECONDS));
+            assertEquals("2:1", jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',remaining) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
+            assertEquals(3, jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=? AND active=TRUE
+                    AND OCTET_LENGTH(request_key)=64 AND request_key=CAST(? AS BINARY)
+                    """, Integer.class, id, key));
+            assertThrows(DuplicateKeyException.class, () -> jdbc.update("""
+                    INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,request_key,payload)
+                    VALUES ('batch-conflict',?,101,'different',JSON_OBJECT())
+                    """, id));
+            assertEquals("D:2:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            int buckets = IntStream.range(0, RedisKey.SECKILL_STOCK_BUCKETS)
+                    .map(bucket -> Integer.parseInt(redis.opsForValue().get(RedisKey.seckillStockBucket(id, bucket)))).sum();
+            assertEquals(1, buckets);
+        } finally {
+            jdbc.update("DELETE FROM seckill_admission_receipt WHERE activity_id=?", id);
+        }
+    }
+
+    private FutureTask<String> batchPurchase(long id, long user, String order, String key) {
+        var message = msg(id, order);
+        message.setUserId(user);
+        message.setProductCode("durable-batch-it");
+        message.setProductName("Batch admission");
+        message.setSeckillPrice(BigDecimal.TEN);
+        message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        message.setDurableAdmission(true);
+        return new FutureTask<>(() -> inventory.accept(message, key));
+    }
+
+    private void submit(FutureTask<String> task) {
+        var thread = new Thread(task, "admission-it-buyer");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Test
