@@ -137,7 +137,17 @@ try {
             remaining_redis_stock = $stage.stock_left
             accounting_passed = $stage.accounting_passed
             measurement_complete = $stage.measurement_complete
-            measurement_error_fields = @($stage.measurement_errors.PSObject.Properties.Name)
+            measurement_error_fields = @($stage.measurement_errors.PSObject.Properties.Name | Where-Object { $_ })
+        }
+        if ($stage.baseline) {
+            $report.result.baseline = [ordered]@{
+                probe = $stage.baseline.probe
+                failure = $stage.baseline.failure
+                timing_samples = $stage.baseline.timing_samples
+                kafka_fetch_clients = $stage.baseline.kafka_fetch_clients
+                mysql_errno = $stage.baseline.mysql_errno
+                http_status = $stage.baseline.http_status
+            }
         }
     }
     if ($driverExit -ne 0 -or !$report.result) { throw 'Capacity driver did not complete its smoke' }

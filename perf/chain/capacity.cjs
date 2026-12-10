@@ -360,7 +360,8 @@ function summarizeSeckillPool(before, after, timeline) {
   }));
 }
 
-async function timingSnapshot() {
+async function timingSnapshot(baseline) {
+  if (baseline) baseline.probe = 'order_prometheus';
   const counterNames = ['kafka_consumer_commit_sync_time_ns_total', 'kafka_consumer_coordinator_commit_total',
     'kafka_consumer_fetch_manager_records_consumed_total', 'hikaricp_connections_acquire_seconds_sum',
     'hikaricp_connections_acquire_seconds_count', 'mall_order_consumer_to_commit_seconds_sum'];
@@ -368,11 +369,13 @@ async function timingSnapshot() {
   const response = await measurementGet(orderPort, '/actuator/prometheus?includedNames=' + included.join(','));
   if (response.http !== 200) throw new Error('Missing order metrics');
   const lines = response.text.split('\n');
+  if (baseline) baseline.probe = 'order_histograms';
   const timers = Object.fromEntries(commitTimers.map(name => [name, readHistogram(lines, name)]));
   const clients = {};
   const topicClients = {};
   const values = {};
   const metrics = new Set(counterNames);
+  if (baseline) baseline.probe = 'order_counters';
   for (const line of lines) {
     const name = line.slice(0, line.indexOf('{'));
     if (!metrics.has(name)) continue;
@@ -388,9 +391,12 @@ async function timingSnapshot() {
     values[name] = (values[name] || 0) + value;
   }
   const fetched = { ...clients, ...topicClients };
-  if (Object.keys(fetched).length !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
+  const fetchClients = Object.keys(fetched).length;
+  if (baseline) Object.assign(baseline, { probe: 'kafka_fetch_counters', kafka_fetch_clients: fetchClients });
+  if (fetchClients !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
   values.kafka_consumer_fetch_manager_records_consumed_total = Object.values(fetched)
     .reduce((total, records) => total + records, 0);
+  if (baseline) baseline.probe = 'mysql_order_digests';
   const [commits, autoCommitChanges, lookups] = (await readProbe('order SQL digests', () => query("SELECT COALESCE(SUM(IF(DIGEST_TEXT='COMMIT',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(DIGEST_TEXT LIKE 'SET %autocommit%',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'SELECT %FROM seckill_order WHERE order_id = %',COUNT_STAR,0)),0) "
@@ -400,6 +406,7 @@ async function timingSnapshot() {
   values.order_schema_explicit_commits = commits;
   values.order_schema_set_autocommit = autoCommitChanges;
   values.order_primary_key_lookups = lookups;
+  if (baseline) baseline.probe = 'mysql_inventory_locks';
   const lockSamples = await readProbe('inventory lock SQL digests', () => query(
     "SELECT LOWER(VARIABLE_NAME),VARIABLE_VALUE FROM performance_schema.global_status "
     + "WHERE VARIABLE_NAME IN ('Innodb_row_lock_time','Innodb_row_lock_waits') "
@@ -415,6 +422,36 @@ async function timingSnapshot() {
     return [name, Number(value)];
   }));
   return { timers, values, clients: fetched, locks };
+}
+
+async function readSmokeTimingBaseline(baseline, snapshot = timingSnapshot, pause = delay) {
+  const deadline = performance.now() + 15000;
+  for (let attempt = 1; ; attempt++) {
+    baseline.timing_samples = attempt;
+    try { return await snapshot(baseline); }
+    catch (error) {
+      if (baseline.probe !== 'kafka_fetch_counters' || baseline.kafka_fetch_clients >= 8
+          || attempt >= 16 || performance.now() >= deadline) throw error;
+      await pause(1000);
+    }
+  }
+}
+
+function baselineFailure(error) {
+  const message = error.message;
+  const mysql = message.match(/\bERROR (\d{4,5}) \([A-Z0-9]{5}\):/);
+  if (mysql) return { failure: 'mysql_error', mysql_errno: Number(mysql[1]) };
+  const http = message.match(/\bHTTP ([1-5]\d\d)\b/);
+  if (http) return { failure: 'http_error', http_status: Number(http[1]) };
+  if (message === 'Activity has pre-existing orders') return { failure: 'activity_already_has_orders' };
+  if (message === 'Insufficient free host RAM after preparing the stage') return { failure: 'memory_reserve' };
+  if (message === 'Order fetch counters did not cover all eight Kafka consumers') return { failure: 'unexpected_fetch_client_count' };
+  if (message.startsWith('Missing histogram:')) return { failure: 'missing_histogram' };
+  if (/^(Invalid histogram sample|Duplicate histogram sum|Invalid or duplicate histogram bucket):/.test(message)) {
+    return { failure: 'invalid_histogram' };
+  }
+  if (/ETIMEDOUT|\btimeout\b|The operation was aborted/i.test(message)) return { failure: 'read_timeout' };
+  return { failure: 'invalid_or_unavailable_sample' };
 }
 
 function counterDelta(before, after) {
@@ -514,12 +551,24 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
     return recoveryReceipts(firstUser, activityId, acknowledged, unknown, skipped, origins);
   };
   const countOrders = () => query('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
-  if (await readProbe('baseline activity order count', countOrders) !== '0') throw new Error('Activity has pre-existing orders');
-  const timingBefore = await timingSnapshot();
-  const seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
-  const rejectedBefore = diagnose ? await admissionRejections() : null;
-  const receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
-  if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
+  const baseline = row.phase === 'smoke' ? { probe: 'activity_order_count' } : null;
+  if (baseline) row.baseline = baseline;
+  let timingBefore, seckillBefore, rejectedBefore, receiptRejectedBefore;
+  try {
+    if (await readProbe('baseline activity order count', countOrders) !== '0') throw new Error('Activity has pre-existing orders');
+    timingBefore = await (baseline && process.env.BENCH_MYSQL_IN_COMPOSE === '1'
+      ? readSmokeTimingBaseline(baseline) : timingSnapshot(baseline));
+    if (baseline) baseline.probe = 'admission_metrics';
+    seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
+    rejectedBefore = diagnose ? await admissionRejections() : null;
+    receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
+    if (baseline) baseline.probe = 'host_headroom';
+    if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
+    if (baseline) baseline.probe = 'complete';
+  } catch (error) {
+    if (baseline) Object.assign(baseline, baselineFailure(error));
+    throw error;
+  }
   let injected;
   if (insertDelay) {
     const [from, until] = (await query('SELECT UTC_TIMESTAMP(6) + INTERVAL 4 SECOND, UTC_TIMESTAMP(6) + INTERVAL 14 SECOND')).split('\t');
@@ -962,5 +1011,5 @@ if (require.main === module) {
 }
 
 module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
-  readSeckillPool, summarizeSeckillPool,
+  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };
