@@ -9,6 +9,7 @@ import org.redisson.api.RedissonClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.time.LocalDateTime;
 import java.util.concurrent.TimeUnit;
 
 /** 定时扫描过期优惠券，多实例通过 Redisson 分布式锁互斥，单批 500 条循环处理避免长事务 */
@@ -29,14 +30,9 @@ public class CouponExpireJob {
             if (!locked) {
                 return;
             }
-            int total = 0;
-            int rows;
-            do {
-                rows = couponService.expireBatch();
-                total += rows;
-            } while (rows > 0);
-            if (total > 0) {
-                log.info("过期优惠券处理完成 count={}", total);
+            var result = couponService.expireDueCoupons(LocalDateTime.now());
+            if (result.scanned() > 0) {
+                log.info("过期优惠券处理完成 scanned={}, count={}", result.scanned(), result.updated());
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
