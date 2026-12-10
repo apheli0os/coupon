@@ -1,0 +1,175 @@
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
+if (!$IsLinux) { throw 'The CI seckill smoke requires a Linux runner' }
+
+$root = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
+$outputDirectory = Join-Path $root 'target/ci-seckill-smoke'
+[void][IO.Directory]::CreateDirectory($outputDirectory)
+$output = Join-Path $outputDirectory 'smoke.json'
+$runId = [guid]::NewGuid()
+$env:BENCH_RUN_KEY = $runId.ToString('N')
+$env:BENCH_FREE_GIB = '3.25'
+$env:BENCH_SMALL_MIXED = '1'
+$env:BENCH_RAW = '0'
+$env:BENCH_MYSQL_IN_COMPOSE = '1'
+$env:BENCH_ADMISSION_MAX_AGE = '750ms'
+$env:SECKILL_ADMISSION_MODE = 'sql-durable'
+$env:GATEWAY_ADAPTIVE_ENABLED = 'true'
+$env:_JAVA_OPTIONS = '-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2'
+$state = & (Join-Path $PSScriptRoot 'state-path.ps1')
+$environment = Join-Path $PSScriptRoot 'environment.ps1'
+$report = [ordered]@{
+    run_id = $env:BENCH_RUN_KEY
+    started_utc = [DateTime]::UtcNow.ToString('o')
+    phase = 'runner_preflight'
+    passed = $false
+    cleanup = 'not_started'
+    jar_sha256 = [ordered]@{}
+    readiness = [ordered]@{
+        mysql_schema_ready = $false
+        redis_ping = $false
+        launched_applications = @()
+    }
+}
+$ownsState = $false
+$failed = $false
+
+function Save-Report {
+    $json = $report | ConvertTo-Json -Depth 6
+    $temporary = Join-Path $outputDirectory ($env:BENCH_RUN_KEY + '.json')
+    [IO.File]::WriteAllText($temporary, $json + [Environment]::NewLine)
+    [IO.File]::Move($temporary, $output, $true)
+}
+
+try {
+    Save-Report
+    foreach ($command in 'docker','node','df','chmod') {
+        if (!(Get-Command $command -CommandType Application -ErrorAction SilentlyContinue)) {
+            $report.missing_executable = $command
+            throw 'Required runner executable unavailable'
+        }
+    }
+    if (!$env:JAVA_HOME -or !(Test-Path -LiteralPath (Join-Path $env:JAVA_HOME 'bin/java') -PathType Leaf)) {
+        $report.missing_executable = 'JAVA_HOME/bin/java'
+        throw 'Java executable unavailable in JAVA_HOME'
+    }
+    & docker compose version --short *> $null
+    if ($LASTEXITCODE -ne 0) {
+        $report.missing_executable = 'docker compose'
+        throw 'Docker Compose unavailable'
+    }
+    $memory = Select-String -LiteralPath /proc/meminfo -Pattern '^MemAvailable:\s+(\d+) kB$'
+    if (!$memory) { throw 'Cannot determine runner memory' }
+    $report.available_memory_gib = [Math]::Round([double]$memory.Matches[0].Groups[1].Value / 1MB, 2)
+    if ([double]$memory.Matches[0].Groups[1].Value -lt 5.25MB) { throw 'Insufficient runner memory for the smoke' }
+    $disk = & df -k --output=avail -- $root
+    if ($LASTEXITCODE -ne 0 -or $disk[-1] -notmatch '^\s*\d+\s*$') { throw 'Cannot determine runner disk space' }
+    $report.available_disk_gib = [Math]::Round([double]$disk[-1] / 1MB, 2)
+    if ([double]$disk[-1] -lt 5MB) { throw 'Insufficient runner disk space for the smoke' }
+
+    $report.phase = 'prebuilt_applications'
+    foreach ($module in 'mall-gateway','mall-order-service','mall-seckill-service') {
+        $jar = Join-Path $root "$module/target/$module-1.0.0-SNAPSHOT.jar"
+        if (!(Test-Path -LiteralPath $jar -PathType Leaf)) {
+            $report.missing_jar_module = $module
+            throw 'Prebuilt application jar unavailable'
+        }
+        $report.jar_sha256[$module] = (Get-FileHash -Algorithm SHA256 -LiteralPath $jar).Hash
+    }
+
+    $report.phase = 'start_dependencies_and_applications'
+    if (Test-Path -LiteralPath $state) { throw 'Smoke run directory already exists' }
+    [void][IO.Directory]::CreateDirectory($state)
+    $ownsState = $true
+    & chmod 700 -- $state
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot secure the smoke run directory' }
+    Save-Report
+    $startupLog = Join-Path $state 'startup.log'
+    try { & $environment up -RunId $runId *> $startupLog }
+    finally {
+        $startup = Get-Content -LiteralPath $startupLog -ErrorAction SilentlyContinue
+        $report.readiness.mysql_schema_ready = $startup -ccontains 'Benchmark MySQL schema ready'
+        $report.readiness.launched_applications = @('order','seckill','gateway' | Where-Object { $startup -cmatch "^$_ PID [0-9]+$" })
+    }
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $redis = & docker exec mall-chain-bench-redis-1 redis-cli PING 2> (Join-Path $state 'redis.log')
+        $report.readiness.redis_ping = $LASTEXITCODE -eq 0 -and $redis -ceq 'PONG'
+        if ($report.readiness.redis_ping) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (!$report.readiness.redis_ping) { throw 'Redis readiness probe failed' }
+
+    $report.phase = 'gateway_smoke'
+    Save-Report
+    & node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke *> (Join-Path $state 'driver.log')
+    $driverExit = $LASTEXITCODE
+    $report.driver_exit_code = $driverExit
+    $driverReport = Join-Path $state 'smoke.json'
+    if (Test-Path -LiteralPath $driverReport) {
+        $driver = Get-Content -Raw -LiteralPath $driverReport | ConvertFrom-Json
+        $report.readiness.mysql_cli_ready = $driver.mysql_cli_ready
+        $report.readiness.gateway_kafka_admitting = $driver.readiness.guard
+        $report.readiness.seckill_backlog_admitting = $driver.readiness.backlog
+        $report.readiness.order_health = $driver.readiness.order
+        $report.readiness.seckill_health = $driver.readiness.seckill
+        $report.readiness.kafka_assigned_partitions = $driver.readiness.kafka.assigned
+        $report.readiness.kafka_lag = $driver.readiness.kafka.lag
+        $report.readiness.failed_checks = @(@($driver.readiness.failed_checks) + @($driver.readiness.kafka.failed_checks) | Where-Object { $_ })
+        $report.readiness.blocker = $driver.readiness.blocker
+        if ($driver.stages.Count -gt 1 -or ($driver.stages.Count -eq 1 -and $driver.stages[0].phase -cne 'smoke')) {
+            throw 'Unexpected stages from the capacity driver'
+        }
+    }
+    if ($driver.stages.Count -eq 1) {
+        $stage = $driver.stages[0]
+        $report.result = [ordered]@{
+            stage = $stage.step
+            planned = $stage.planned
+            accepted = $stage.accepted
+            audited_receipts = $stage.receipt_audit.matched
+            visibility_samples = $stage.visible_sample
+            visible_orders = if ($null -ne $stage.visible_sample) { $stage.visible_sample - $stage.visible_missing } else { $null }
+            missing_orders = $stage.visible_missing
+            reconciled_orders = $stage.settled.rows
+            persisted_receipts = $stage.settled.receipts
+            initial_stock = $stage.initial_stock
+            remaining_sql_stock = $stage.settled.remaining
+            remaining_redis_stock = $stage.stock_left
+            accounting_passed = $stage.accounting_passed
+            measurement_complete = $stage.measurement_complete
+            measurement_error_fields = @($stage.measurement_errors.PSObject.Properties.Name)
+        }
+    }
+    if ($driverExit -ne 0 -or !$report.result) { throw 'Capacity driver did not complete its smoke' }
+} catch {
+    $failed = $true
+    $safeReasons = 'Cannot determine runner memory', 'Insufficient runner memory for the smoke', 'Cannot determine runner disk space',
+        'Insufficient runner disk space for the smoke', 'Required runner executable unavailable', 'Java executable unavailable in JAVA_HOME',
+        'Docker Compose unavailable', 'Prebuilt application jar unavailable', 'Smoke run directory already exists',
+        'Cannot secure the smoke run directory', 'Host RAM reserve reached during database startup', 'MySQL readiness timed out',
+        'Redis readiness probe failed', 'Unexpected stages from the capacity driver', 'Capacity driver did not complete its smoke'
+    if ($safeReasons -ccontains $_.Exception.Message -or $_.Exception.Message -cmatch '^Docker exited with [0-9]+$') {
+        $report.failure_reason = $_.Exception.Message
+    }
+} finally {
+    if ($ownsState) {
+        $report.cleanup = 'failed'
+        try {
+            if (Test-Path -LiteralPath (Join-Path $state 'local.env')) {
+                & $environment down -RunId $runId *> (Join-Path $state 'cleanup.log')
+            }
+            $resolved = (Resolve-Path -LiteralPath $state).Path
+            if ((Split-Path -Parent $resolved) -cne (Join-Path $root 'target/chain-benchmark') -or
+                (Split-Path -Leaf $resolved) -cne $env:BENCH_RUN_KEY) { throw 'Unexpected smoke run directory' }
+            Remove-Item -LiteralPath $resolved -Recurse -Force
+            $report.cleanup = 'complete'
+        } catch {
+            $failed = $true
+        }
+    }
+    $report.passed = !$failed
+    $report.finished_utc = [DateTime]::UtcNow.ToString('o')
+    Save-Report
+}
+if ($failed) { throw "Seckill smoke failed in $($report.phase), cleanup $($report.cleanup). See $output" }
+Write-Output "Seckill smoke passed. See $output"

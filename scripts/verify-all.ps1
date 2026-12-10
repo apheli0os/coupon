@@ -31,10 +31,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Inventory accounting tests failed" }
     & python -B -m unittest scripts.test_refund_coupon_recovery scripts.test_refund_coupon_registry
     if ($LASTEXITCODE -ne 0) { throw "Refund coupon recovery and registry tests failed" }
+    & python -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models
+    if ($LASTEXITCODE -ne 0) { throw "CI coverage and TLA+ gate tests failed" }
+    & python -B -m unittest discover -s .github/scripts -p test_high_risk_gate.py
+    if ($LASTEXITCODE -ne 0) { throw "High-risk approval gate tests failed" }
     & python -B sql/migration-v7-test.py
     if ($LASTEXITCODE -ne 0) { throw "Existing database upgrade contract failed" }
     & python -B sql/migration-v8-test.py
     if ($LASTEXITCODE -ne 0) { throw "Reconciliation index upgrade contract failed" }
+    & (Join-Path $repoRoot "perf/shards/verify-reconciliation-flyway-report.test.ps1")
     $benchmarkTests = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'perf/chain') -Filter '*.test.cjs' -File | ForEach-Object FullName
     & node --test $benchmarkTests
     if ($LASTEXITCODE -ne 0) {

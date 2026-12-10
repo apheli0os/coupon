@@ -2,6 +2,7 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+python3 -B "$repo_root/scripts/check_tla_models.py" --repo "$repo_root" "$@"
 models_dir="$repo_root/formal/models"
 cache_dir="$repo_root/.cache"
 cached_jar="$cache_dir/tla2tools.jar"

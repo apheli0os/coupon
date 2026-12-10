@@ -30,11 +30,14 @@ const visibilityBudget = 2000;
 const diagnose = process.env.BENCH_DIAGNOSTICS === '1';
 let userBase = 89_000_000;
 const resume = process.argv.includes('--resume');
+const smoke = process.argv.includes('--smoke');
 const report = resume ? JSON.parse(readFileSync(join(state, 'capacity.json'), 'utf8'))
   : { started_at: new Date().toISOString(), stages: [] };
 const reserveGiB = Number(process.env.BENCH_FREE_GIB || 4);
 if (!Number.isFinite(reserveGiB) || reserveGiB <= 0) throw new Error('Invalid BENCH_FREE_GIB');
-const freeGiB = () => freemem() / 1024 ** 3;
+const freeGiB = () => process.platform === 'linux'
+  ? Number(readFileSync('/proc/meminfo', 'ascii').match(/^MemAvailable:\s+(\d+) kB$/m)[1]) / 1024 ** 2
+  : freemem() / 1024 ** 3;
 
 function credential(userId, role = 'USER') {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -157,8 +160,11 @@ async function stockActivity(stock, signal) {
 }
 
 async function query(sql) {
-  const { stdout } = await runCommand(mysql,
-    ['--host=127.0.0.1', '--port=33406', '--user=root', '--batch', '--skip-column-names', '--connect-timeout=2', '-e', sql],
+  const inCompose = process.env.BENCH_MYSQL_IN_COMPOSE === '1';
+  const args = ['--host=127.0.0.1', inCompose ? '--port=3306' : '--port=33406', '--user=root', '--batch',
+    '--skip-column-names', '--connect-timeout=2', '-e', sql];
+  const { stdout } = await runCommand(inCompose ? 'docker' : mysql,
+    inCompose ? ['exec', '-e', 'MYSQL_PWD', 'mall-chain-bench-mysql-1', 'mysql', ...args] : args,
     { env: { ...process.env, MYSQL_PWD: secrets.BENCH_DB_PASSWORD }, timeout: 10000, windowsHide: true });
   return stdout.trim();
 }
@@ -467,6 +473,10 @@ function saveStage(row) {
     : row.phase === 'smoke' ? 'smoke.json' : 'capacity.json';
   const directory = row.phase === 'calibration' && process.env.BENCH_CALIBRATION_DIR
     ? process.env.BENCH_CALIBRATION_DIR : state;
+  writeReport(directory, file);
+}
+
+function writeReport(directory, file) {
   writeFileSync(join(directory, file), JSON.stringify(report, null, 2) + '\n');
 }
 
@@ -806,14 +816,29 @@ async function lifecycle() {
 
 async function main() {
   const readyDeadline = Date.now() + 90000;
-  let readiness;
+  if (smoke) report.readiness = {};
+  if (smoke && process.env.BENCH_MYSQL_IN_COMPOSE === '1') {
+    report.mysql_cli_ready = false;
+    await readProbe('MySQL CLI readiness', async () => {
+      if (await query('SELECT 1') !== '1') throw new Error('Expected MySQL readiness probe to return 1');
+    });
+    report.mysql_cli_ready = true;
+  }
   for (;;) {
-    if (freeGiB() < reserveGiB) throw new Error('Host RAM reserve reached during service startup');
+    if (freeGiB() < reserveGiB) {
+      if (smoke) report.readiness.blocker = 'memory_reserve';
+      throw new Error('Host RAM reserve reached during service startup');
+    }
     const health = async port => (await measurementGet(port, '/actuator/health')).json.status;
-    readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
+    const readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
       seckill: () => health(33182), order: () => health(orderPort),
       backlog: () => metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', 33182) });
     const ready = readiness.values;
+    if (smoke) {
+      const healthStatus = status => ['UP', 'DOWN', 'OUT_OF_SERVICE', 'UNKNOWN'].includes(status) ? status : null;
+      report.readiness = { guard: ready.guard, seckill: healthStatus(ready.seckill), order: healthStatus(ready.order),
+        backlog: ready.backlog, failed_checks: Object.keys(readiness.errors) };
+    }
     if (ready.guard === 1 && ready.seckill === 'UP' && ready.order === 'UP' && ready.backlog === 1) {
       const kafka = await readFields({ assigned: async () => {
         const metrics = await measurementGet(orderPort, '/actuator/prometheus?includedNames=kafka_consumer_coordinator_assigned_partitions');
@@ -821,10 +846,14 @@ async function main() {
           && /\bclient_id="consumer-order-admission-v2-group-\d+"/.test(line)
           && Number(line.slice(line.lastIndexOf(' ') + 1)) === 1).length;
       }, lag: () => metric('mall.gateway.adaptive.kafka.lag') });
+      if (smoke) report.readiness.kafka = { ...kafka.values, failed_checks: Object.keys(kafka.errors) };
       if (kafka.values.assigned === 8 && kafka.values.lag === 0) break;
       readiness.kafka = kafka;
     }
-    if (Date.now() > readyDeadline) throw new Error('Benchmark services or Kafka guard not ready: ' + JSON.stringify(readiness));
+    if (Date.now() > readyDeadline) {
+      if (smoke) report.readiness.blocker = 'service_or_kafka_timeout';
+      throw new Error('Benchmark services or Kafka guard not ready: ' + JSON.stringify(readiness));
+    }
     await delay(1000);
   }
 
@@ -832,7 +861,10 @@ async function main() {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
     const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', 33182),
       metric('mall.gateway.adaptive.enforcing', '?tag=route:seckill-buy')]);
-    if (values.some(v => v !== expected)) throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
+    if (values.some(v => v !== expected)) {
+      if (smoke) report.readiness.blocker = 'admission_policy_mismatch';
+      throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
+    }
   }
   if (process.argv.includes('--ready')) return;
   if (process.argv.includes('--ha-load')) {
@@ -875,7 +907,7 @@ async function main() {
     await lifecycle();
     return;
   }
-  if (process.argv.includes('--smoke')) {
+  if (smoke) {
     const row = await stage(10, 3, 'smoke');
     if (!row.accounting_passed || row.receipt_audit.matched !== row.planned || row.visible_sample !== row.planned
         || row.visible_missing !== 0) throw new Error('Smoke accounting failed: ' + JSON.stringify(row.outcomes));
@@ -919,7 +951,8 @@ if (require.main === module) {
         requested_duration_s: seconds, scheduled: 0, launched: 0, accepted: 0, outcomes: {},
         failure: error.message, measurement_complete: false, accounting_passed: false, passes: false });
     }
-    if (process.argv.includes('--ready') || process.argv.includes('--smoke')) console.log(error.message);
+    if (smoke && !report.stages.length) writeReport(state, 'smoke.json');
+    if (process.argv.includes('--ready') || smoke) console.log(error.message);
     else console.error(error.message);
     process.exitCode = 1;
   }).finally(() => {
