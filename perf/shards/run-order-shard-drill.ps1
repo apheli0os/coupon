@@ -57,7 +57,7 @@ function Invoke-BoundedCheck([string]$Command, [string[]]$CommandArgs, [string]$
             Get-Content -LiteralPath $stderr -Tail 12
             throw "$Label failed with exit code $($child.ExitCode)"
         }
-        if ($Label -eq 'migration') { Get-Content -LiteralPath $stdout }
+        if ($Label -like 'migration*') { Get-Content -LiteralPath $stdout }
     } finally {
         if (!$child.HasExited) {
             if ($windowsHost) { & taskkill.exe /PID $child.Id /T /F | Out-Null }
@@ -90,6 +90,7 @@ try {
     if ($VerifyUpgrade) {
         $python = if ($windowsHost) { 'python.exe' } else { 'python3' }
         Invoke-BoundedCheck $python @('-B', 'sql/migration-v7-test.py', '--mysql-container', $name) 'migration'
+        Invoke-BoundedCheck $python @('-B', 'sql/migration-v8-test.py', '--mysql-container', $name) 'migration-indexes'
     }
     foreach ($file in @("sql/init.sql", "sql/sharding-init.sql")) {
         Get-Content -Encoding UTF8 -Raw $file | & docker exec -i $name sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot --default-character-set=utf8mb4'
@@ -100,14 +101,29 @@ try {
     $guard | & docker exec -i $name sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot'
     if ($LASTEXITCODE -ne 0) { throw "Could not place disposable database guard" }
     $maven = if ($windowsHost) { 'mvn.cmd' } else { 'mvn' }
-    $mavenArgs = @('-q', '-pl', 'mall-order-service', '-am', '-Dtest=OrderShardAcceptanceTest',
+    $tests = if ($VerifyUpgrade) { 'OrderShardAcceptanceTest,ReconciliationIndexFlywayTest' } else { 'OrderShardAcceptanceTest' }
+    $mavenArgs = @('-q', '-pl', 'mall-order-service', '-am', "-Dtest=$tests",
         '-Dsurefire.failIfNoSpecifiedTests=false', '-DforkCount=0', 'test')
     if ($env:GITHUB_ACTIONS -ne 'true') { $mavenArgs = @('-o') + $mavenArgs }
-    Invoke-BoundedCheck $maven $mavenArgs 'sharding'
+    $previousReconciliationPort = $env:MALL_RECONCILIATION_MYSQL_PORT
+    $previousReconciliationPassword = $env:MALL_RECONCILIATION_MYSQL_PASSWORD
+    try {
+        if ($VerifyUpgrade) {
+            $env:MALL_RECONCILIATION_MYSQL_PORT = $env:MALL_SHARD_DRILL_PORT
+            $env:MALL_RECONCILIATION_MYSQL_PASSWORD = $env:MYSQL_ROOT_PASSWORD
+        }
+        Invoke-BoundedCheck $maven $mavenArgs 'sharding'
+    } finally {
+        if ($VerifyUpgrade) {
+            $env:MALL_RECONCILIATION_MYSQL_PORT = $previousReconciliationPort
+            $env:MALL_RECONCILIATION_MYSQL_PASSWORD = $previousReconciliationPassword
+        }
+    }
     if (!(Test-Path -LiteralPath $env:MALL_SHARD_DRILL_RESULT)) { throw "Missing acceptance evidence" }
     $resultData = Get-Content -Raw $env:MALL_SHARD_DRILL_RESULT | ConvertFrom-Json
     $resultData | Add-Member -NotePropertyName "minimumFreeHostGiB" -NotePropertyValue ([Math]::Round($minFree, 2))
     $resultData | Add-Member -NotePropertyName "verifiedV7Upgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
+    $resultData | Add-Member -NotePropertyName "verifiedReconciliationIndexUpgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
     $resultData | Add-Member -NotePropertyName "completedUtc" -NotePropertyValue ([DateTime]::UtcNow.ToString("o"))
     [IO.File]::WriteAllText($resultPath, ($resultData | ConvertTo-Json -Depth 10))
 } finally {

@@ -251,6 +251,8 @@ java -jar mall-order-service.jar --spring.profiles.active=sharding
 
 订单列表默认每页 20 条，响应中的 `nextCursor` 用于继续读取同一筛选条件下的下一页。已有的非 Flyway 订单库和分片表可执行 `sql/migration-v5.sql` 补齐全站订单查询索引。由 Flyway 管理的单库会自动执行订单服务的 V3 迁移。游标分页谓词在 MySQL 8.0 二级索引主键扩展下的执行计划实测对比见 `docs/游标分页SQL执行计划对比.md`。
 
+库存回补与优惠券对账的复合索引随新建库初始化。存量库按实际布局执行手工 V8，或在各服务独立管理的单库中应用订单 Flyway V9 和券 Flyway V6。[升级与撤回步骤](docs/已有数据库升级与续跑.md#库存回补与优惠券对账索引)
+
 ### 6.2 可观测性
 
 各服务（含网关）均暴露 `/actuator/prometheus`（网关依然关闭 `/actuator/gateway` 防无鉴权改路由）。**本地一键启动监控栈**：Windows 执行 `.\scripts\monitor.ps1 start`（Linux/macOS 执行 `./scripts/monitor.sh start` 或 `docker compose -f docker-compose-monitoring.yml up -d`），包含 Prometheus :9090、Alertmanager :9093、Grafana :3000（admin/admin）、Redis/Kafka exporter；Dashboard 12 个面板（服务健康/QPS/P99/5xx/JVM/GC/业务指标/Kafka 积压/ISR）通过 provisioning 自动加载。K8s 环境按 `k8s/prometheus-config.yaml` 配 Pod 发现，告警见 `k8s/alerts.yml`。详见 `docs/监控编排使用说明.md`。
