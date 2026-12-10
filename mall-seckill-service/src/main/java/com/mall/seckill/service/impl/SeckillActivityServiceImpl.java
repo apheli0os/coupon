@@ -11,6 +11,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.dto.SeckillActivityCreateDTO;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.validation.ProductCode;
 import com.mall.seckill.domain.vo.SeckillActivityPage;
 import com.mall.seckill.domain.vo.SeckillActivityCounts;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -57,6 +58,7 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Long create(SeckillActivityCreateDTO dto) {
+        ProductCode.requireWritable(dto.getProductCode());
         if (!dto.getEndTime().isAfter(dto.getStartTime())) {
             throw new BizException(ResultCode.PARAM_ERROR, "结束时间必须晚于开始时间");
         }

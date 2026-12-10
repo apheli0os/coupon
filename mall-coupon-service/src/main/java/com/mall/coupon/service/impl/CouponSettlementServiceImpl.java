@@ -20,15 +20,19 @@ import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponSettlementService;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
@@ -36,7 +40,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class CouponSettlementServiceImpl implements CouponSettlementService {
 
     private static final long LOCK_TIMEOUT_MINUTES = 20L;
@@ -47,11 +50,45 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     private final UserCouponMapper userCouponMapper;
     private final IdGenerator idGenerator;
     private final TransactionTemplate transactionTemplate;
+    private final TransactionTemplate expirationTransaction;
+    private final Clock couponClock;
     private final OrderFeignClient orderFeignClient;
     private final UserCouponCacheService userCouponCacheService;
     private SweepCursor nextSweep;
 
     private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
+
+    @Autowired
+    public CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient, userCouponCacheService,
+                Clock.systemDefaultZone());
+    }
+
+    CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            Clock couponClock) {
+        this.settlementMapper = settlementMapper;
+        this.userCouponMapper = userCouponMapper;
+        this.idGenerator = idGenerator;
+        this.transactionTemplate = transactionTemplate;
+        this.orderFeignClient = orderFeignClient;
+        this.userCouponCacheService = userCouponCacheService;
+        this.couponClock = couponClock;
+        expirationTransaction = new TransactionTemplate(
+                Objects.requireNonNull(transactionTemplate.getTransactionManager()), transactionTemplate);
+        expirationTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+    }
 
     @Override
     public CouponLockResult lockCoupon(CouponLockRequest request) {
@@ -63,20 +100,15 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             throw new BizException(ResultCode.PARAM_ERROR, "锁券请求参数不完整");
         }
         String orderId = request.getOrderId().trim();
-        CouponSettlement existed = settlementMapper.selectByOrderAndCoupon(
-                request.getUserId(), orderId, request.getUserCouponId());
+        CouponSettlement existed = findLock(request, orderId);
         if (existed != null) {
-            CouponPricing.requireMerchant(existed.getIssuerMerchantId(), request.getMerchantId());
-            return replayLock(existed, request.getUserId(), request.getUserCouponId());
+            return replayLock(existed, request);
         }
 
         UserCoupon coupon = loadOwnedCoupon(request.getUserCouponId(), request.getUserId());
         CouponPricing.requireMerchant(coupon.getMerchantId(), request.getMerchantId());
-        LocalDateTime now = LocalDateTime.now();
-        if (coupon.getExpireTime() != null && coupon.getExpireTime().isBefore(now)) {
-            throw new BizException(ResultCode.COUPON_EXPIRED);
-        }
         int couponStatus = coupon.getStatus() == null ? -1 : coupon.getStatus();
+        rejectExpiredCoupon(coupon);
         if (couponStatus == CouponEnums.COUPON_LOCKED) {
             throw new BizException(ResultCode.COUPON_LOCKED);
         }
@@ -87,6 +119,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         CouponPricingResult priced = CouponPricing.calculate(
                 ruleOf(coupon), request.getOrderAmount(), request.getProductCode());
 
+        LocalDateTime now = LocalDateTime.now();
         CouponSettlement settlement = new CouponSettlement();
         settlement.setId(idGenerator.nextId());
         settlement.setUserId(request.getUserId());
@@ -103,25 +136,93 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         settlement.setCreateTime(now);
         settlement.setUpdateTime(now);
 
+        boolean locked;
         try {
-            transactionTemplate.executeWithoutResult(tx -> {
+            locked = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
                 settlementMapper.insert(settlement);
-                int locked = userCouponMapper.lockCoupon(coupon.getId(), request.getUserId(), orderId);
-                if (locked == 0) {
-                    throw new BizException(ResultCode.COUPON_LOCKED);
+                if (userCouponMapper.lockCoupon(coupon.getId(), request.getUserId(), orderId, LocalDateTime.now(couponClock)) == 1) {
+                    return true;
                 }
-            });
+                tx.setRollbackOnly();
+                return false;
+            }));
         } catch (DuplicateKeyException dup) {
-            CouponSettlement concurrent = settlementMapper.selectByOrderAndCoupon(
-                    request.getUserId(), orderId, request.getUserCouponId());
-            return replayLock(concurrent, request.getUserId(), request.getUserCouponId());
+            return replayLock(findLock(request, orderId), request);
+        }
+        if (!locked) {
+            CouponSettlement concurrent = findLock(request, orderId);
+            if (concurrent != null && !settlement.getId().equals(concurrent.getId())) {
+                return replayLock(concurrent, request);
+            }
+            UserCoupon latest = userCouponMapper.selectForLock(
+                    request.getUserCouponId(), request.getUserId(), LocalDateTime.now(couponClock));
+            if (latest != null) {
+                CouponPricing.requireMerchant(latest.getMerchantId(), request.getMerchantId());
+                rejectExpiredCoupon(latest);
+            }
+            throw new BizException(ResultCode.COUPON_LOCKED);
         }
 
-        log.info("优惠券锁券成功 userId={} couponId={} orderId={} discount={} pay={}",
-                request.getUserId(), coupon.getId(), orderId,
-                priced.discountAmount(), priced.payAmount());
-        userCouponCacheService.evictUnusedCoupons(request.getUserId());
+        onLockCommitted(settlement);
         return buildLockResult(coupon, priced.discountAmount(), priced.payAmount());
+    }
+
+    private void rejectExpiredCoupon(UserCoupon coupon) {
+        if (coupon.isDeadlineReached() || Integer.valueOf(CouponEnums.COUPON_EXPIRED).equals(coupon.getStatus())) {
+            if (Integer.valueOf(CouponEnums.COUPON_UNUSED).equals(coupon.getStatus())) {
+                expireAfterTransaction(coupon.getId(), coupon.getUserId());
+            }
+            throw new BizException(ResultCode.COUPON_EXPIRED);
+        }
+    }
+
+    private void expireAfterTransaction(Long couponId, Long userId) {
+        if (hasTransactionSynchronization()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    persistExpiration(couponId, userId);
+                }
+            });
+        } else {
+            persistExpiration(couponId, userId);
+        }
+    }
+
+    private void persistExpiration(Long couponId, Long userId) {
+        Integer updated = expirationTransaction.execute(
+                tx -> userCouponMapper.expireUnusedCoupon(couponId, userId, LocalDateTime.now(couponClock)));
+        if (updated != null && updated > 0) {
+            userCouponCacheService.evictUnusedCoupons(userId);
+        }
+    }
+
+    private void onLockCommitted(CouponSettlement settlement) {
+        Runnable committed = () -> {
+            log.info("优惠券锁券成功 userId={} couponId={} orderId={} discount={} pay={}",
+                    settlement.getUserId(), settlement.getUserCouponId(), settlement.getOrderId(),
+                    settlement.getDiscountAmount(), settlement.getPayAmount());
+            userCouponCacheService.evictUnusedCoupons(settlement.getUserId());
+        };
+        if (hasTransactionSynchronization()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    committed.run();
+                }
+            });
+        } else {
+            committed.run();
+        }
+    }
+
+    private boolean hasTransactionSynchronization() {
+        return TransactionSynchronizationManager.isActualTransactionActive()
+                && TransactionSynchronizationManager.isSynchronizationActive();
+    }
+
+    private CouponSettlement findLock(CouponLockRequest request, String orderId) {
+        return settlementMapper.selectByOrderAndCoupon(request.getUserId(), orderId, request.getUserCouponId());
     }
 
     @Override
@@ -402,7 +503,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     private UserCoupon loadOwnedCoupon(Long userCouponId, Long userId) {
-        UserCoupon coupon = userCouponMapper.selectByIdAndUser(userCouponId, userId);
+        UserCoupon coupon = userCouponMapper.selectForLock(userCouponId, userId, LocalDateTime.now(couponClock));
         if (coupon != null) {
             return coupon;
         }
@@ -413,13 +514,14 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         throw new BizException(ResultCode.NOT_FOUND);
     }
 
-    private CouponLockResult replayLock(CouponSettlement existed, Long userId, Long userCouponId) {
+    private CouponLockResult replayLock(CouponSettlement existed, CouponLockRequest request) {
         if (existed == null) {
             throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
         }
+        CouponPricing.requireMerchant(existed.getIssuerMerchantId(), request.getMerchantId());
         if (Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(existed.getStatus())
                 || Integer.valueOf(CouponEnums.SETTLEMENT_SETTLED).equals(existed.getStatus())) {
-            UserCoupon coupon = userCouponMapper.selectByIdAndUser(userCouponId, userId);
+            UserCoupon coupon = userCouponMapper.selectByIdAndUser(request.getUserCouponId(), request.getUserId());
             if (coupon == null) {
                 throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
             }

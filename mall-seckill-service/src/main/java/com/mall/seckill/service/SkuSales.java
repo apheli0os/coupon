@@ -9,6 +9,7 @@ import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.util.IdGenerator;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.validation.ProductCode;
 import com.mall.seckill.domain.vo.CatalogSku;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SkuInventoryMapper;
@@ -48,6 +49,7 @@ public class SkuSales {
 
     @Transactional
     public void register(String code, String name, Long merchantId, BigDecimal price, int total) {
+        ProductCode.requireWritable(code);
         if (skus.lock(code) != null) {
             throw new BizException(ResultCode.PARAM_ERROR, "商品编码已注册");
         }
@@ -75,6 +77,7 @@ public class SkuSales {
             return;
         }
         String code = activity.getProductCode();
+        ProductCode.requireWritable(code);
         var sku = skus.lock(code);
         if (sku == null) {
             int quantity = activity.getTotalStock();

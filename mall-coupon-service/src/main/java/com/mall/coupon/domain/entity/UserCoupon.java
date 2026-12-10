@@ -1,8 +1,10 @@
 package com.mall.coupon.domain.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -31,6 +33,9 @@ public class UserCoupon {
     private String orderId;
     private LocalDateTime useTime;
     private LocalDateTime expireTime;
+    @JsonIgnore
+    @TableField(exist = false)
+    private boolean deadlineReached;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
 }
