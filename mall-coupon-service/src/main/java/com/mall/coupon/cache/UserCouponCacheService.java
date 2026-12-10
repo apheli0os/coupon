@@ -100,30 +100,27 @@ public class UserCouponCacheService {
         }
     }
 
-    public void removeUnusedCoupon(Long userId, Long userCouponId) {
-        if (userId == null || userCouponId == null) {
-            return;
-        }
-        try {
-            stringRedisTemplate.opsForZSet().remove(
-                    RedisKey.userUnusedCouponZSet(userId), String.valueOf(userCouponId));
-        } catch (Exception e) {
-            log.warn("定向移除用户可用券缓存失败 userId={} couponId={}", userId, userCouponId, e);
-        }
-    }
-
     public void evictUnusedCoupons(Long userId) {
         if (userId == null) {
             return;
         }
         try {
-            stringRedisTemplate.execute(
-                    EVICT_ZSET_SCRIPT,
-                    List.of(RedisKey.userUnusedCouponZSet(userId), RedisKey.userUnusedCouponEpoch(userId)),
-                    String.valueOf(EPOCH_TTL_SECONDS));
+            evictIndex(userId);
         } catch (Exception e) {
             log.warn("清理用户可用券缓存失败 userId={}", userId, e);
         }
+    }
+
+    public void evictRefundWallet(long userId) {
+        if (!Long.valueOf(1L).equals(evictIndex(userId))) {
+            throw new IllegalStateException("Refund wallet cache invalidation unconfirmed");
+        }
+    }
+
+    private Long evictIndex(long userId) {
+        return stringRedisTemplate.execute(EVICT_ZSET_SCRIPT,
+                List.of(RedisKey.userUnusedCouponZSet(userId), RedisKey.userUnusedCouponEpoch(userId)),
+                String.valueOf(EPOCH_TTL_SECONDS));
     }
 
     private String currentEpoch(String epochKey) {

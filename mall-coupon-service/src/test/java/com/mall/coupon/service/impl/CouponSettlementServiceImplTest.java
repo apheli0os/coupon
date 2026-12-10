@@ -12,6 +12,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.entity.CouponSettlement;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.exception.RefundOrderConflict;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
@@ -33,11 +34,13 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -89,12 +92,82 @@ class CouponSettlementServiceImplTest {
         assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "refund"));
         verify(settlementMapper, never()).refund(7, 1001, "refund");
         original.setOrderMerchantId(8L);
+        coupon.setStatus(CouponEnums.COUPON_USED);
+        coupon.setOrderId("one");
+        when(userCouponMapper.lockWalletsForRefund(1001, "one", 501L)).thenReturn(List.of(coupon));
         when(settlementMapper.refund(7, 1001, "refund")).thenReturn(1);
         when(userCouponMapper.returnAfterRefund(501, 1001, "one", 8L)).thenReturn(1);
         service.refundPaidOrder(1001, "one", "refund");
         original.setStatus(CouponEnums.SETTLEMENT_REFUNDED);
+        original.setRefundId("refund");
+        coupon.setOrderId("different-order");
         service.refundPaidOrder(1001, "one", "refund");
         verify(userCouponMapper).returnAfterRefund(501, 1001, "one", 8L);
+        verify(userCouponCacheService, times(2)).evictRefundWallet(1001L);
+        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "other-refund"));
+    }
+
+    @Test
+    void refundNoCouponDoesNothingAndOrphanedBoundWalletRequiresReconciliation() {
+        var cancelled = settlement(8, 1001, "no-coupon", 505, CouponEnums.SETTLEMENT_CANCELLED);
+        when(settlementMapper.lockForRefund(1001L, "no-coupon")).thenReturn(List.of(cancelled));
+        service.refundPaidOrder(1001L, "no-coupon", "no-coupon");
+        verify(userCouponCacheService).evictRefundWallet(1001L);
+        verify(userCouponMapper, never()).returnAfterRefund(anyLong(), anyLong(), eq("no-coupon"), any());
+        var legacy = unusedDiscountCoupon(501L, 1001L);
+        legacy.setStatus(CouponEnums.COUPON_USED);
+        legacy.setOrderId("legacy");
+        when(settlementMapper.lockForRefund(1001L, "legacy")).thenReturn(List.of(
+                settlement(9, 1001, "legacy", 505, CouponEnums.SETTLEMENT_CANCELLED)));
+        when(userCouponMapper.lockWalletsForRefund(1001L, "legacy", null)).thenReturn(List.of(legacy));
+        when(userCouponMapper.returnAfterRefund(501L, 1001L, "legacy", null)).thenReturn(1);
+        service.refundPaidOrder(1001L, "legacy", "legacy");
+        verify(userCouponCacheService, times(2)).evictRefundWallet(1001L);
+        when(settlementMapper.lockForRefund(1001L, "legacy")).thenReturn(List.of(
+                settlement(10, 1001, "legacy", 501, CouponEnums.SETTLEMENT_CANCELLED)));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "legacy", "legacy"));
+        legacy.setMerchantId(8L);
+        when(settlementMapper.lockForRefund(1001L, "legacy")).thenReturn(List.of(cancelled));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "legacy", "legacy"));
+        legacy.setMerchantId(null);
+        legacy.setOrderId("LEGACY");
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "legacy", "legacy"));
+        verify(userCouponMapper).returnAfterRefund(501L, 1001L, "legacy", null);
+    }
+
+    @Test
+    void ambiguousOriginalOrRefundedWalletStillBoundNeverWrites() {
+        var first = settlement(21, 1001, "conflict", 501, CouponEnums.SETTLEMENT_SETTLED);
+        var second = settlement(22, 1001, "conflict", 502, CouponEnums.SETTLEMENT_LOCKED);
+        when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first, second));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund"));
+        first.setOrderId("CONFLICT");
+        when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund"));
+        first.setOrderId("conflict");
+        first.setStatus(CouponEnums.SETTLEMENT_REFUNDED);
+        first.setRefundId("refund");
+        var wallet = unusedDiscountCoupon(501L, 1001L);
+        wallet.setStatus(CouponEnums.COUPON_USED);
+        wallet.setOrderId("conflict");
+        when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first));
+        when(userCouponMapper.lockWalletsForRefund(1001L, "conflict", 501L)).thenReturn(List.of(wallet));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund"));
+        wallet.setOrderId("reused");
+        when(userCouponMapper.lockWalletsForRefund(1001L, "conflict", 501L))
+                .thenReturn(List.of(wallet, unusedDiscountCoupon(502L, 1001L)));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund"));
+        verify(settlementMapper, never()).refund(21, 1001, "refund");
+        verify(userCouponMapper, never()).returnAfterRefund(501L, 1001L, "conflict", null);
+    }
+
+    @Test
+    void latePaymentDoesNotHideTheReturnedWalletCoupon() {
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "refund", 501L))
+                .thenReturn(settlement(7021L, 1001L, "refund", 501L, CouponEnums.SETTLEMENT_REFUNDED));
+        service.settleByOrder("refund", 1001L, 501L);
+        verify(settlementMapper, never()).advanceToSettled(7021L, 1001L);
+        verify(userCouponCacheService, never()).evictUnusedCoupons(1001L);
     }
 
     @Test
@@ -308,14 +381,14 @@ class CouponSettlementServiceImplTest {
         when(userCouponMapper.lockCoupon(801L, 1001L, "ORD-CACHE-1")).thenReturn(1);
 
         service.lockCoupon(lockRequest(1001L, "ORD-CACHE-1", 801L, new BigDecimal("1000.00")));
-        verify(userCouponCacheService).removeUnusedCoupon(1001L, 801L);
+        verify(userCouponCacheService).evictUnusedCoupons(1001L);
 
         CouponSettlement lockedForSettle = settlement(8101L, 1001L, "ORD-CACHE-1", 801L, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.selectByOrderAndCouponWithoutUser("ORD-CACHE-1", 801L)).thenReturn(lockedForSettle);
         when(settlementMapper.advanceToSettled(8101L, 1001L)).thenReturn(1);
         when(userCouponMapper.settleLockedCoupon(801L, 1001L, "ORD-CACHE-1")).thenReturn(1);
         service.settleByOrder("ORD-CACHE-1", null, 801L);
-        verify(userCouponCacheService, org.mockito.Mockito.times(2)).removeUnusedCoupon(1001L, 801L);
+        verify(userCouponCacheService, times(2)).evictUnusedCoupons(1001L);
 
         CouponSettlement lockedForUnlock = settlement(8102L, 1001L, "ORD-CACHE-2", 802L, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-CACHE-2", 802L)).thenReturn(lockedForUnlock);
@@ -326,13 +399,13 @@ class CouponSettlementServiceImplTest {
         unlockReq.setOrderId("ORD-CACHE-2");
         unlockReq.setUserCouponId(802L);
         service.unlockCoupon(unlockReq);
-        verify(userCouponCacheService).evictUnusedCoupons(1001L);
+        verify(userCouponCacheService, times(3)).evictUnusedCoupons(1001L);
 
         when(settlementMapper.selectLockedByOrderId("ORD-NULL-USER")).thenReturn(List.of());
         when(userCouponMapper.selectUsedUserIdsByOrderId("ORD-NULL-USER")).thenReturn(List.of(1001L, 1002L));
         when(userCouponMapper.refundByOrderId("ORD-NULL-USER")).thenReturn(1);
         service.unlockOrRefundByOrder("ORD-NULL-USER", null);
-        verify(userCouponCacheService, org.mockito.Mockito.times(2)).evictUnusedCoupons(1001L);
+        verify(userCouponCacheService, times(4)).evictUnusedCoupons(1001L);
         verify(userCouponCacheService).evictUnusedCoupons(1002L);
     }
 

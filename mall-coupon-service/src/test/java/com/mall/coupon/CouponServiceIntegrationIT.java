@@ -10,6 +10,7 @@ import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderRefundedMessage;
 import com.mall.common.exception.BizException;
+import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.controller.CouponTemplateController;
 import com.mall.coupon.consumer.CouponClaimConsumer;
 import com.mall.coupon.consumer.OrderCancelCouponRefundConsumer;
@@ -35,9 +36,11 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
@@ -52,6 +55,7 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -117,6 +121,8 @@ class CouponServiceIntegrationIT {
         registry.add("spring.cloud.sentinel.eager", () -> "false");
         registry.add("spring.task.scheduling.enabled", () -> "false");
         registry.add("mall.kafka.topic.partitions", () -> "1");
+        registry.add("mall.kafka.refund.partitions", () -> "2");
+        registry.add("mall.kafka.refund.concurrency", () -> "2");
         registry.add("spring.kafka.listener.concurrency", () -> "1");
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
         registry.add("spring.datasource.username", MYSQL::getUsername);
@@ -184,6 +190,9 @@ class CouponServiceIntegrationIT {
     @Autowired
     private ApplicationContext context;
 
+    @SpyBean
+    private UserCouponCacheService walletCache;
+
     @Test
     void expiredCouponSweepPassesTwoThousandUnavailableOrdersAndWraps() throws Exception {
         CouponSettlementSweepFixture.verify(context);
@@ -192,6 +201,56 @@ class CouponServiceIntegrationIT {
     @Test
     void reconciliationRejectsCompletedClaimsAndRestoredStockWithANewerRevision() throws Exception {
         CouponReconcileRaceFixture.verify(context);
+    }
+
+    @Test
+    void refundOffsetsAndDeadLetterBytesFollowRecordBoundaries() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyPoisonRecords();
+        }
+    }
+
+    @Test
+    void refundRecoveryAfterDeadLetterPublishFailureAndCommitLoss() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyDeadLetterFailureAndRedelivery();
+        }
+    }
+
+    @Test
+    void refundRecoveryAfterDatabaseFailureAndCommitLoss() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyDatabaseFailureAndRedelivery();
+        }
+    }
+
+    @Test
+    void crossPartitionRefundsPreserveExpiryAndLegacyWalletOwnership() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyExpiryAndOrdering();
+        }
+    }
+
+    @Test
+    void refundOperationsCliDiscoversAndRecoversAgainstTheOriginalKafkaAndMysql(@TempDir Path directory) throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyOperations(directory, Map.of("host", MYSQL.getHost(), "port", MYSQL.getMappedPort(3306),
+                    "database", MYSQL.getDatabaseName(), "user", MYSQL.getUsername(), "password", MYSQL.getPassword()));
+        }
+    }
+
+    @Test
+    void delayedPaymentAndLockCacheActionsPreserveTheOriginalUsersReturnedCoupon() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyWalletCacheInterleavings(walletCache);
+        }
+    }
+
+    @Test
+    void legacyRefundRedeliveryRepairsAnUnconfirmedWalletCacheEviction() throws Exception {
+        try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
+            refunds.verifyLegacyCacheRecovery(walletCache);
+        }
     }
 
     @Test

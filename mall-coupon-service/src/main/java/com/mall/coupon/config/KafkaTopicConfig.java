@@ -2,6 +2,7 @@ package com.mall.coupon.config;
 
 import com.mall.common.constants.CommonConstant;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.common.config.TopicConfig;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -16,6 +17,15 @@ public class KafkaTopicConfig {
 
     @Value("${mall.kafka.topic.replicas:1}")
     private int replicas;
+
+    @Value("${mall.kafka.refund.partitions:${mall.kafka.topic.partitions:8}}")
+    private int refundPartitions;
+
+    @Value("${mall.kafka.refund.dlq.retention-ms:2592000000}")
+    private long refundDlqRetention;
+
+    @Value("${mall.kafka.refund.dlq.max-message-bytes:2097152}")
+    private int refundDlqMaxMessageBytes;
 
     @Bean
     public NewTopic durableCancelTopic() {
@@ -40,7 +50,18 @@ public class KafkaTopicConfig {
 
     @Bean
     public NewTopic orderRefundedTopic() {
-        return TopicBuilder.name(CommonConstant.MQ_TOPIC_ORDER_REFUNDED).partitions(partitions).replicas(replicas).build();
+        return TopicBuilder.name(CommonConstant.MQ_TOPIC_ORDER_REFUNDED).partitions(refundPartitions).replicas(replicas).build();
+    }
+
+    @Bean
+    public NewTopic orderRefundedCouponDlqTopic() {
+        return TopicBuilder.name(CommonConstant.MQ_TOPIC_COUPON_ORDER_REFUNDED_DLQ)
+                .partitions(refundPartitions).replicas(replicas)
+                .config(TopicConfig.CLEANUP_POLICY_CONFIG, TopicConfig.CLEANUP_POLICY_DELETE)
+                .config(TopicConfig.RETENTION_MS_CONFIG, Long.toString(refundDlqRetention))
+                .config(TopicConfig.RETENTION_BYTES_CONFIG, "-1")
+                .config(TopicConfig.MAX_MESSAGE_BYTES_CONFIG, Integer.toString(refundDlqMaxMessageBytes))
+                .build();
     }
 
     @Bean

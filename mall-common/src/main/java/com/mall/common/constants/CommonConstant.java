@@ -43,6 +43,7 @@ public final class CommonConstant {
     public static final String MQ_GROUP_COUPON_CANCEL_REFUND = "coupon-cancel-refund-group";
     public static final String MQ_TOPIC_ORDER_PAID = "order-paid-topic";
     public static final String MQ_TOPIC_ORDER_REFUNDED = "order-refunded-topic";
+    public static final String MQ_TOPIC_COUPON_ORDER_REFUNDED_DLQ = "order-refunded-topic.coupon.DLQ";
     public static final String MQ_GROUP_COUPON_ORDER_REFUNDED = "coupon-order-refunded-group";
     public static final String MQ_GROUP_COUPON_ORDER_PAID = "coupon-order-paid-group";
 }
