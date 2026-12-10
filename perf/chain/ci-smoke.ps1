@@ -15,6 +15,7 @@ $env:BENCH_MYSQL_IN_COMPOSE = '1'
 $env:BENCH_ADMISSION_MAX_AGE = '750ms'
 $env:SECKILL_ADMISSION_MODE = 'sql-durable'
 $env:GATEWAY_ADAPTIVE_ENABLED = 'true'
+$env:KAFKA_CONCURRENCY = '8'
 $env:_JAVA_OPTIONS = '-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2'
 $state = & (Join-Path $PSScriptRoot 'state-path.ps1')
 $environment = Join-Path $PSScriptRoot 'environment.ps1'
