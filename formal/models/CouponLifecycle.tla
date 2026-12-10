@@ -16,11 +16,16 @@ VARIABLES
   lockPending,
   mqOrderPaid,
   mqCancelRefund,     \* BOOLEAN: seckill-cancel-topic event pending for OrderCancelCouponRefundConsumer
+  lockStarted,
+  expirationCutoff,
+  expirationCandidate,
   couponExpired       \* BOOLEAN: wall-clock passed coupon.expireTime
 
-vars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon,
-          dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid,
-          mqCancelRefund, couponExpired>>
+lifecycleVars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon,
+                   dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid,
+                   mqCancelRefund, couponExpired>>
+
+vars == <<lifecycleVars, lockStarted, expirationCutoff, expirationCandidate>>
 
 Init ==
   /\ stock = 1
@@ -38,6 +43,9 @@ Init ==
   /\ mqOrderPaid = FALSE
   /\ mqCancelRefund = FALSE
   /\ couponExpired = FALSE
+  /\ lockStarted = FALSE
+  /\ expirationCutoff = "idle"
+  /\ expirationCandidate = FALSE
 
 \* 1. CouponServiceImpl.claim(): coupon_claim.lua + per-userCouponId token (fresh ID when previous claim drained)
 ClaimLua ==
@@ -103,17 +111,34 @@ ReconcileStock ==
   /\ token' = "none"
   /\ UNCHANGED <<rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
 
-LockCoupon ==
+CouponLockAvailable ==
   /\ dbCoupon = "unused"
-  /\ ~couponExpired
   /\ settlement = "none"
   /\ orderStatus = "unpaid"
   /\ ~orderBound
   /\ ~lockPending
+
+StartCouponLock ==
+  /\ ~lockStarted
+  /\ ~couponExpired
+  /\ CouponLockAvailable
+  /\ lockStarted' = TRUE
+  /\ UNCHANGED <<lifecycleVars, expirationCutoff, expirationCandidate>>
+
+CommitCouponLock ==
+  /\ lockStarted
+  /\ CouponLockAvailable
+  /\ lockStarted' = FALSE
   /\ dbCoupon' = "locked"
   /\ settlement' = "locked"
   /\ lockPending' = TRUE
-  /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbReceived, orderBound, orderStatus, mqOrderPaid, mqCancelRefund, couponExpired>>
+  /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbReceived,
+                  orderBound, orderStatus, mqOrderPaid, mqCancelRefund, couponExpired, expirationCutoff, expirationCandidate>>
+
+AbortCouponLock ==
+  /\ lockStarted
+  /\ lockStarted' = FALSE
+  /\ UNCHANGED <<lifecycleVars, expirationCutoff, expirationCandidate>>
 
 BindOrderSuccess ==
   /\ lockPending
@@ -193,11 +218,36 @@ CouponTimePass ==
   /\ couponExpired' = TRUE
   /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund>>
 
-ExpireJob ==
-  /\ couponExpired
-  /\ dbCoupon = "unused"
-  /\ dbCoupon' = "expired"
-  /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbReceived, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
+StartExpirationScan ==
+  /\ expirationCutoff = "idle"
+  /\ expirationCutoff' = IF couponExpired THEN "reachedDeadline" ELSE "beforeDeadline"
+  /\ UNCHANGED <<lifecycleVars, lockStarted, expirationCandidate>>
+
+DueAndUnused == couponExpired /\ dbCoupon = "unused"
+
+MatchesExpirationCutoff == expirationCutoff = "reachedDeadline" /\ dbCoupon = "unused"
+
+SelectExpirationCandidate ==
+  /\ expirationCutoff # "idle"
+  /\ ~expirationCandidate
+  /\ expirationCandidate' = MatchesExpirationCutoff
+  /\ expirationCutoff' = IF expirationCandidate' THEN expirationCutoff ELSE "idle"
+  /\ UNCHANGED <<lifecycleVars, lockStarted>>
+
+WriteExpirationCandidate ==
+  /\ expirationCandidate
+  /\ expirationCandidate' = FALSE
+  /\ expirationCutoff' = "idle"
+  /\ dbCoupon' = IF MatchesExpirationCutoff THEN "expired" ELSE dbCoupon
+  /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbReceived,
+                  settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund,
+                  couponExpired, lockStarted>>
+
+InterruptExpiration ==
+  /\ expirationCandidate
+  /\ expirationCandidate' = FALSE
+  /\ expirationCutoff' = "idle"
+  /\ UNCHANGED <<lifecycleVars, lockStarted>>
 
 Done ==
   /\ ~pendingSend
@@ -206,17 +256,18 @@ Done ==
   /\ ~mqOrderPaid
   /\ ~mqCancelRefund
   /\ ~(settlement = "locked" /\ orderStatus # "unpaid")
-  /\ ~(couponExpired /\ dbCoupon = "unused")
+  /\ ~lockStarted
+  /\ expirationCutoff = "idle"
+  /\ ~DueAndUnused
   /\ UNCHANGED vars
 
-Next ==
+LifecycleNext ==
   \/ ClaimLua
   \/ ClaimKafkaAck
   \/ ClaimKafkaTimeoutRollback
   \/ TokenTtlExpire
   \/ ConsumeClaim
   \/ ReconcileStock
-  \/ LockCoupon
   \/ BindOrderSuccess
   \/ BindOrderFailCompensateUnlock
   \/ BindOrderFailCompensationLost
@@ -228,7 +279,16 @@ Next ==
   \/ DropCancelEvent
   \/ SweepExpiredLock
   \/ CouponTimePass
-  \/ ExpireJob
+
+Next ==
+  \/ LifecycleNext /\ UNCHANGED <<lockStarted, expirationCutoff, expirationCandidate>>
+  \/ StartCouponLock
+  \/ CommitCouponLock
+  \/ AbortCouponLock
+  \/ StartExpirationScan
+  \/ SelectExpirationCandidate
+  \/ WriteExpirationCandidate
+  \/ InterruptExpiration
   \/ Done
 
 \* ===== Invariants =====
@@ -252,5 +312,17 @@ NoUsedCouponOnCancelledOrUnboundOrder ==
 
 PaidBoundOrderNeverCancelsSettlement ==
   (orderStatus = "paid" /\ orderBound) => (settlement # "cancelled")
+
+Spec == Init /\ [][Next]_vars
+             /\ WF_vars(StartExpirationScan)
+             /\ WF_vars(SelectExpirationCandidate)
+             /\ SF_vars(WriteExpirationCandidate)
+
+NoExpirationOverwrite ==
+  [][(WriteExpirationCandidate /\ dbCoupon \in {"locked", "used"}) => UNCHANGED dbCoupon]_vars
+
+NoPrematureExpiration == (dbCoupon = "expired") => couponExpired
+
+ExpirationProgress == DueAndUnused ~> (dbCoupon # "unused")
 
 ====

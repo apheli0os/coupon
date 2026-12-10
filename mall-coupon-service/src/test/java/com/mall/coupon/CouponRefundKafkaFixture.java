@@ -8,6 +8,7 @@ import com.mall.common.context.UserContext;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderRefundedMessage;
+import com.mall.coupon.config.RefundDeadLetterPublisher;
 import com.mall.coupon.config.RefundKafkaConfig;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.entity.CouponSettlement;
@@ -29,11 +30,13 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.config.TopicConfig;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.utils.Utils;
@@ -45,9 +48,11 @@ import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.ConsumerPostProcessor;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.KafkaHeaders;
 import org.springframework.kafka.support.mapping.AbstractJavaTypeMapper;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -60,8 +65,10 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Random;
 import java.util.stream.StreamSupport;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -70,8 +77,10 @@ import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doAnswer;
 
@@ -80,6 +89,9 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     private static final String DLQ = CommonConstant.MQ_TOPIC_COUPON_ORDER_REFUNDED_DLQ;
     private static final String GROUP = CommonConstant.MQ_GROUP_COUPON_ORDER_REFUNDED;
     private static final long REFUND_FIXTURE_TEMPLATE = 94001L;
+    private static final int RAW_PRODUCER_MAX_REQUEST_BYTES = 1_048_576;
+    private static final int A2_POISON_BYTES = 16_384;
+    private static final int A2_REJECTED_DLQ_MAX_BYTES = 1_024;
     private static final Duration TIMEOUT = Duration.ofSeconds(35);
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CouponRefundKafkaFixture.class);
 
@@ -97,12 +109,15 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     private final KafkaTemplate<String, Object> regular;
     private final MessageListenerContainer listener;
     private final ConcurrentKafkaListenerContainerFactory<Object, Object> factory;
+    private final RefundDeadLetterPublisher deadLetters;
 
     @SuppressWarnings("unchecked")
     CouponRefundKafkaFixture(ApplicationContext context, String bootstrap) {
         this.bootstrap = bootstrap;
         admin = Admin.create(Map.of("bootstrap.servers", bootstrap));
-        raw = new KafkaProducer<>(Map.of("bootstrap.servers", bootstrap, "acks", "all"),
+        raw = new KafkaProducer<>(Map.of(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap,
+                        ProducerConfig.ACKS_CONFIG, "all", ProducerConfig.MAX_REQUEST_SIZE_CONFIG, RAW_PRODUCER_MAX_REQUEST_BYTES,
+                        ProducerConfig.COMPRESSION_TYPE_CONFIG, "none"),
                 new ByteArraySerializer(), new ByteArraySerializer());
         settlements = context.getBean(CouponSettlementMapper.class);
         wallets = context.getBean(UserCouponMapper.class);
@@ -115,6 +130,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         regular = (KafkaTemplate<String, Object>) context.getBean("kafkaTemplate");
         listener = context.getBean(KafkaListenerEndpointRegistry.class).getListenerContainer(RefundKafkaConfig.LISTENER_ID);
         factory = context.getBean("refundKafkaListenerContainerFactory", ConcurrentKafkaListenerContainerFactory.class);
+        deadLetters = context.getBean(RefundDeadLetterPublisher.class);
     }
 
     void verifyPoisonRecords() throws Exception {
@@ -152,45 +168,81 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         int partition = 0;
         Hold later = hold(94301, "w1-dlq-later", null, false, true);
         Hold otherPartition = hold(94302, "w1-dlq-other", 81L, false, true);
-        byte[] poison = bytes("{");
+        byte[] poison = new byte[A2_POISON_BYTES];
+        new Random(94301L).nextBytes(poison);
+        poison[0] = '!';
         String badKey = "w1-dlq-bad";
         long dlqStart = end(DLQ, partition);
-        double priorFailures = counter("mall.coupon.refund.dlq", "result", "failed");
+        double priorFailures = invalidJsonDlqWriteFailures();
         listener.stop();
-        int originalMinIsr = dlqMinIsr();
-        assertEquals(1, originalMinIsr);
-        await().atMost(TIMEOUT).until(() -> dlqInSyncReplicas(partition) == 1);
+        var originalLimit = topicMessageLimit(DLQ);
+        int restoredLimit = Integer.parseInt(originalLimit.value());
+        assertA2PayloadFitsUnrestrictedProducersAndTopics(restoredLimit);
         try {
-            setDlqMinIsr(2);
+            changeDlqLimit(Integer.toString(A2_REJECTED_DLQ_MAX_BYTES), ConfigEntry.ConfigSource.DYNAMIC_TOPIC_CONFIG);
             var b = send(partition, badKey, poison, OrderRefundedMessage.class);
             var c = send(partition, later);
             var healthyOther = send(1, otherPartition);
+            var acceptedSource = readAt(SOURCE, partition, b.offset());
+            assertArrayEquals(poison, acceptedSource.value());
+            assertArrayEquals(bytes(badKey), acceptedSource.key());
+            var oversizedDlqProbe = new ProducerRecord<>(DLQ, partition, bytes(badKey), poison);
+            var brokerError = assertThrows(ExecutionException.class, () -> raw.send(oversizedDlqProbe).get(10, TimeUnit.SECONDS));
+            assertInstanceOf(RecordTooLargeException.class, brokerError.getCause());
             long acknowledgedBeforeRestart;
             try (var fault = new CommitWindow(b, listener, factory)) {
                 listener.start();
                 awaitCommit(healthyOther);
                 assertReturned(otherPartition);
-                await().alias("DLQ publish fails with insufficient ISR").atMost(TIMEOUT)
-                        .until(() -> counter("mall.coupon.refund.dlq", "result", "failed") > priorFailures);
-                assertTrue(committed(b) <= b.offset());
+                await().alias("DLQ publisher observes the broker record size rejection").atMost(TIMEOUT)
+                        .until(() -> invalidJsonDlqWriteFailures() > priorFailures);
+                long rejectedCommit = committed(b);
+                long rejectedDlqEnd = end(DLQ, partition);
+                logA2("broker-rejected-RecordTooLargeException", b, rejectedCommit, rejectedDlqEnd, A2_REJECTED_DLQ_MAX_BYTES);
+                assertTrue(rejectedCommit <= b.offset());
                 assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
-                assertEquals(dlqStart, end(DLQ, partition));
-                setDlqMinIsr(originalMinIsr);
+                assertEquals(CouponEnums.COUPON_USED, wallet(later).getStatus());
+                assertEquals(dlqStart, rejectedDlqEnd);
+                changeDlqLimit(originalLimit.value(), originalLimit.source());
                 fault.stopAtAttempt();
-                assertTrue(committed(b) <= b.offset());
-                assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
+                long acknowledgedCommit = committed(b);
                 acknowledgedBeforeRestart = end(DLQ, partition);
-                assertTrue(acknowledgedBeforeRestart > dlqStart);
+                logA2("dlq-ack-before-source-commit", b, acknowledgedCommit, acknowledgedBeforeRestart, restoredLimit);
+                assertTrue(acknowledgedCommit <= b.offset());
+                assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
+                assertEquals(CouponEnums.COUPON_USED, wallet(later).getStatus());
+                assertEquals(dlqStart + 1, acknowledgedBeforeRestart);
                 assertDeadLetter(readDlq(partition, dlqStart), b, badKey, poison, "invalid_json");
             }
             listener.start();
             awaitCommit(c);
             assertReturned(later);
-            assertTrue(end(DLQ, partition) > acknowledgedBeforeRestart);
+            long recoveredDlqEnd = end(DLQ, partition);
+            logA2("source-redelivery-complete", b, committed(c), recoveredDlqEnd, restoredLimit);
+            assertEquals(dlqStart + 2, recoveredDlqEnd);
             assertDeadLetter(readDlq(partition, acknowledgedBeforeRestart), b, badKey, poison, "invalid_json");
         } finally {
-            setDlqMinIsr(originalMinIsr);
+            changeDlqLimit(originalLimit.value(), originalLimit.source());
         }
+    }
+
+    private void assertA2PayloadFitsUnrestrictedProducersAndTopics(int dlqLimit) throws Exception {
+        var producerFactory = (ProducerFactory<?, ?>) ReflectionTestUtils.getField(deadLetters, "producers");
+        assertNotNull(producerFactory);
+        var config = producerFactory.getConfigurationProperties();
+        int dlqProducerLimit = Integer.parseInt(config.get(ProducerConfig.MAX_REQUEST_SIZE_CONFIG).toString());
+        int sourceLimit = Integer.parseInt(topicMessageLimit(SOURCE).value());
+        assertEquals("none", config.getOrDefault(ProducerConfig.COMPRESSION_TYPE_CONFIG, "none"));
+        assertTrue(A2_POISON_BYTES >= 8 * A2_REJECTED_DLQ_MAX_BYTES);
+        assertTrue(A2_POISON_BYTES * 4 <= Math.min(Math.min(sourceLimit, dlqLimit),
+                Math.min(RAW_PRODUCER_MAX_REQUEST_BYTES, dlqProducerLimit)));
+        log.info("Refund A2 byte limits payload={} rejectedDlqTopic={} sourceTopic={} restoredDlqTopic={} rawProducer={} dlqProducer={}",
+                A2_POISON_BYTES, A2_REJECTED_DLQ_MAX_BYTES, sourceLimit, dlqLimit, RAW_PRODUCER_MAX_REQUEST_BYTES, dlqProducerLimit);
+    }
+
+    private static void logA2(String phase, RecordMetadata b, long committed, long dlqEnd, int dlqLimit) {
+        log.info("Refund A2 phase={} source={}/{}@{} sourceCommitted={} dlq={}/{} dlqEnd={} payloadBytes={} dlqMaxMessageBytes={}",
+                phase, b.topic(), b.partition(), b.offset(), committed, DLQ, b.partition(), dlqEnd, A2_POISON_BYTES, dlqLimit);
     }
 
     void verifyDatabaseFailureAndRedelivery() throws Exception {
@@ -522,26 +574,27 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         return Map.of(0, end(SOURCE, 0), 1, end(SOURCE, 1));
     }
 
-    private void setDlqMinIsr(int threshold) throws Exception {
-        var update = new AlterConfigOp(new ConfigEntry(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, Integer.toString(threshold)),
-                AlterConfigOp.OpType.SET);
-        admin.incrementalAlterConfigs(Map.of(dlqConfigResource(), List.of(update))).all().get(10, TimeUnit.SECONDS);
-        await().alias("DLQ min.insync.replicas observed as " + threshold).atMost(TIMEOUT).until(() -> dlqMinIsr() == threshold);
+    private void changeDlqLimit(String value, ConfigEntry.ConfigSource source) throws Exception {
+        boolean override = source == ConfigEntry.ConfigSource.DYNAMIC_TOPIC_CONFIG;
+        var entry = new ConfigEntry(TopicConfig.MAX_MESSAGE_BYTES_CONFIG, override ? value : null);
+        var update = new AlterConfigOp(entry, override ? AlterConfigOp.OpType.SET : AlterConfigOp.OpType.DELETE);
+        var topic = new ConfigResource(ConfigResource.Type.TOPIC, DLQ);
+        admin.incrementalAlterConfigs(Map.of(topic, List.of(update))).all().get(10, TimeUnit.SECONDS);
+        await().alias("effective DLQ max.message.bytes=" + value + " from " + source).atMost(TIMEOUT).until(() -> {
+            var observed = topicMessageLimit(DLQ);
+            return observed.value().equals(value) && observed.source() == source;
+        });
     }
 
-    private int dlqMinIsr() throws Exception {
-        var topic = dlqConfigResource();
-        var config = admin.describeConfigs(List.of(topic)).values().get(topic).get(5, TimeUnit.SECONDS);
-        return Integer.parseInt(config.get(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG).value());
+    private ConfigEntry topicMessageLimit(String name) throws Exception {
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, name);
+        var config = admin.describeConfigs(List.of(resource)).values().get(resource).get(5, TimeUnit.SECONDS);
+        return config.get(TopicConfig.MAX_MESSAGE_BYTES_CONFIG);
     }
 
-    private static ConfigResource dlqConfigResource() {
-        return new ConfigResource(ConfigResource.Type.TOPIC, DLQ);
-    }
-
-    private int dlqInSyncReplicas(int partition) throws Exception {
-        return admin.describeTopics(List.of(DLQ)).topicNameValues().get(DLQ).get(5, TimeUnit.SECONDS)
-                .partitions().get(partition).isr().size();
+    private double invalidJsonDlqWriteFailures() {
+        return meters.find("mall.coupon.refund.dlq").tags("result", "failed", "reason", "invalid_json")
+                .counters().stream().mapToDouble(Counter::count).sum();
     }
 
     private double counter(String name, String tag, String value) {

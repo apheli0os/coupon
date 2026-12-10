@@ -24,6 +24,8 @@ import com.mall.coupon.domain.dto.CouponUseDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponExpirationCandidate;
+import com.mall.coupon.domain.model.CouponExpirationCursor;
 import com.mall.coupon.domain.vo.CouponQuoteItemVO;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.UserCouponMapper;
@@ -36,11 +38,14 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
 
+import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 @Slf4j
@@ -56,6 +61,7 @@ public class CouponServiceImpl implements CouponService {
     private final BusinessMetrics metrics;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final UserCouponCacheService userCouponCacheService;
+    private final DataSource dataSource;
 
     @Override
     @SentinelResource(value = "couponClaim", blockHandler = "claimBlockHandler")
@@ -281,7 +287,26 @@ public class CouponServiceImpl implements CouponService {
     }
 
     @Override
-    public int expireBatch() {
-        return userCouponMapper.expireBatch(LocalDateTime.now());
+    public ExpirationResult expireDueCoupons(LocalDateTime cutoff) {
+        var route = CouponExpirationRoutes.forDataSource(dataSource);
+        long scanned = 0;
+        long updated = 0;
+        CouponExpirationCursor after = null;
+        while (true) {
+            List<CouponExpirationCandidate> page = userCouponMapper.selectExpirationPage(cutoff, after);
+            if (page.isEmpty()) {
+                return new ExpirationResult(scanned, updated);
+            }
+            scanned += page.size();
+            after = CouponExpirationCursor.afterPage(page, after);
+            Map<Object, List<CouponExpirationCandidate>> candidatesByShard = new LinkedHashMap<>();
+            for (CouponExpirationCandidate candidate : page) {
+                candidatesByShard.computeIfAbsent(route.apply(candidate.userId()), shard -> new ArrayList<>()).add(candidate);
+            }
+            for (var group : candidatesByShard.values()) {
+                List<Long> users = group.stream().map(CouponExpirationCandidate::userId).distinct().toList();
+                updated += userCouponMapper.expireCandidateGroup(cutoff, users, group);
+            }
+        }
     }
 }

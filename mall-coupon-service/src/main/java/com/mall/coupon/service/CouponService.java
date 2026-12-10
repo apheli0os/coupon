@@ -6,6 +6,7 @@ import com.mall.coupon.domain.dto.CouponQuoteResponseDTO;
 import com.mall.coupon.domain.dto.CouponUseDTO;
 import com.mall.coupon.domain.entity.UserCoupon;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 public interface CouponService {
@@ -22,6 +23,8 @@ public interface CouponService {
     /** 核销券，条件更新保证幂等 */
     void useCoupon(CouponUseDTO dto);
 
-    /** 过期扫描任务 */
-    int expireBatch();
+    ExpirationResult expireDueCoupons(LocalDateTime cutoff);
+
+    record ExpirationResult(long scanned, long updated) {
+    }
 }

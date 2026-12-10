@@ -21,6 +21,7 @@ import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplateIncreaseStockDTO;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.mapper.CouponExpirationFixture;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
@@ -192,6 +193,11 @@ class CouponServiceIntegrationIT {
 
     @SpyBean
     private UserCouponCacheService walletCache;
+
+    @Test
+    void expiresCouponsInSingleDatabaseAndAcrossEightShards() throws Exception {
+        CouponExpirationFixture.verifyMysql(MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword(), false);
+    }
 
     @Test
     void expiredCouponSweepPassesTwoThousandUnavailableOrdersAndWraps() throws Exception {

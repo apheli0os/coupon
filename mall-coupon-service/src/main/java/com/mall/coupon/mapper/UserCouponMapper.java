@@ -2,6 +2,10 @@ package com.mall.coupon.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mall.coupon.domain.entity.UserCoupon;
+import com.mall.coupon.domain.model.CouponExpirationCandidate;
+import com.mall.coupon.domain.model.CouponExpirationCursor;
+import org.apache.ibatis.annotations.Arg;
+import org.apache.ibatis.annotations.ConstructorArgs;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -69,10 +73,30 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
     @Select("SELECT * FROM user_coupon WHERE id = #{id} AND user_id = #{userId}")
     UserCoupon selectByIdAndUser(@Param("id") Long id, @Param("userId") Long userId);
 
-    /** 批量过期任务 */
-    @Update("UPDATE user_coupon SET status = 2, update_time = NOW() " +
-            "WHERE status = 0 AND expire_time <= #{now} LIMIT 500")
-    int expireBatch(@Param("now") LocalDateTime now);
+    @Select({"<script>",
+            "SELECT expire_time, id, user_id FROM user_coupon WHERE status = 0 AND expire_time &lt;= #{cutoff}",
+            "<if test='after != null'>",
+            "AND (expire_time &gt; #{after.expireTime}",
+            "OR (expire_time = #{after.expireTime} AND id &gt;= #{after.id}))",
+            "AND (expire_time != #{after.expireTime} OR id != #{after.id} OR user_id NOT IN",
+            "<foreach collection='after.seenUsers' item='user' open='(' separator=',' close=')'>#{user}</foreach>)",
+            "</if>",
+            "ORDER BY expire_time, id LIMIT 500",
+            "</script>"})
+    @ConstructorArgs({@Arg(column = "expire_time", javaType = String.class),
+            @Arg(column = "id", javaType = long.class), @Arg(column = "user_id", javaType = long.class)})
+    List<CouponExpirationCandidate> selectExpirationPage(@Param("cutoff") LocalDateTime cutoff,
+                                                         @Param("after") CouponExpirationCursor after);
+
+    @Update({"<script>",
+            "UPDATE user_coupon SET status = 2, update_time = NOW()",
+            "WHERE user_id IN",
+            "<foreach collection='users' item='user' open='(' separator=',' close=')'>#{user}</foreach>",
+            "AND status = 0 AND expire_time &lt;= #{cutoff} AND (id, user_id) IN",
+            "<foreach collection='candidates' item='row' open='(' separator=',' close=')'>(#{row.id}, #{row.userId})</foreach>",
+            "</script>"})
+    int expireCandidateGroup(@Param("cutoff") LocalDateTime cutoff, @Param("users") List<Long> users,
+                             @Param("candidates") List<CouponExpirationCandidate> candidates);
 
     /** 统计用户在某模板下已领取数量（DB 兜底校验 / 对账用） */
     @Select("SELECT COUNT(1) FROM user_coupon WHERE user_id = #{userId} AND template_id = #{templateId}")
