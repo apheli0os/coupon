@@ -3,15 +3,18 @@ import base64
 import hashlib
 import json
 import os
-import re
 import struct
 import time
 from pathlib import Path
 
 if __package__:
     from . import refund_coupon_registry as registry
+    from . import refund_v1_convergence
+    from .refund_coupon_db import confirmed_paid_refund, positive_id, query, released_from_order, route, valid_order_id
 else:
     import refund_coupon_registry as registry
+    import refund_v1_convergence
+    from refund_coupon_db import confirmed_paid_refund, positive_id, query, released_from_order, route, valid_order_id
 
 
 SOURCE = "order-refunded-topic"
@@ -19,27 +22,12 @@ DLQ = "order-refunded-topic.coupon.DLQ"
 GROUP = "coupon-order-refunded-group"
 REFUND_TYPE = b"com.mall.common.message.OrderRefundedMessage"
 REASONS = {"wrong_type", "missing_value", "invalid_json", "wrong_shape", "invalid_identifiers", "order_conflict"}
-TERMINAL = {"ALREADY_REFUNDED", "LEGACY_RELEASED", "NO_COUPON"}
+TERMINAL = {"ALREADY_REFUNDED", "NO_COUPON"}
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def route(config, service, user_id):
-    sharded = config["layout"] == "sharded"
-    database = (user_id // 4) % 2
-    return (
-        config[service][database if sharded else 0],
-        f"_{user_id % 4}" if sharded else "",
-    )
-
-
-def query(connection, sql, parameters):
-    with connection.cursor(dictionary=True) as cursor:
-        cursor.execute(sql, parameters)
-        return cursor.fetchall()
 
 
 def read_receipt(config, connect, user_id, order_id):
@@ -53,16 +41,15 @@ def read_receipt(config, connect, user_id, order_id):
                    o.status AS order_status, o.pay_time, o.coupon_id, o.merchant_id
             FROM order_payment_ledger l
             JOIN local_channel_charge c ON c.user_id = l.user_id AND c.order_id = l.order_id
+              AND CAST(c.order_id AS BINARY) = CAST(l.order_id AS BINARY)
             JOIN seckill_order{suffix} o ON o.user_id = l.user_id AND o.order_id = l.order_id
+              AND CAST(o.order_id AS BINARY) = CAST(l.order_id AS BINARY)
             WHERE l.user_id = %s AND l.order_id = %s
             """, (user_id, order_id))
     require(len(rows) == 1, "authoritative payment or original order missing")
     receipt = rows[0]
     require(receipt["user_id"] == user_id and receipt["order_id"] == order_id, "original identity differs")
-    require(receipt["state"] == "REFUNDED" and receipt["paid_at"] is not None
-            and receipt["order_status"] == 1 and receipt["pay_time"] == receipt["paid_at"]
-            and receipt["refunded_at"] is not None and receipt["channel_refunded_at"] == receipt["refunded_at"]
-            and receipt["captured_amount"] == receipt["refunded_amount"] == receipt["channel_amount"],
+    require(receipt["order_status"] == 1 and confirmed_paid_refund(receipt, receipt),
             "original paid full refund unconfirmed")
     return receipt
 
@@ -92,26 +79,17 @@ def classify(receipt, settlements, wallets):
     active = [row for row in settlements if row["status"] != 2]
     if coupon_id is None:
         return "NO_COUPON" if not active and not wallets else "IDENTITY_MISMATCH"
-    if len(wallets) != 1 or wallets[0]["id"] != coupon_id:
+    if len(active) != 1 or len(wallets) != 1 or wallets[0]["id"] != coupon_id:
         return "IDENTITY_MISMATCH"
     wallet = wallets[0]
     issuer, binding, status = (wallet[name] for name in ("merchant_id", "order_id", "status"))
     if issuer is not None and issuer != merchant:
         return "IDENTITY_MISMATCH"
-    released = (binding is None and status in (0, 2) and wallet["use_time"] is None
-                or binding is not None and bool(binding.strip()) and binding != order_id and status in (1, 3))
-    if not active and issuer is None:
-        if released:
-            return "LEGACY_RELEASED"
-        cancelled_original = any(row["user_coupon_id"] == coupon_id for row in settlements)
-        return "PENDING_LEGACY" if binding == order_id and status == 1 and not cancelled_original else "IDENTITY_MISMATCH"
-    if len(active) != 1:
-        return "IDENTITY_MISMATCH"
     row = active[0]
     if (row["order_id"], row["user_coupon_id"], row["issuer_merchant_id"], row["order_merchant_id"]) != (
             order_id, coupon_id, issuer, merchant):
         return "IDENTITY_MISMATCH"
-    if row["status"] == 3 and row["refund_id"] == order_id and released:
+    if row["status"] == 3 and row["refund_id"] == order_id and released_from_order(wallet, order_id):
         return "ALREADY_REFUNDED"
     if row["status"] in (0, 1) and row["refund_id"] is None and binding == order_id and status == {0: 3, 1: 1}[row["status"]]:
         return "PENDING"
@@ -141,36 +119,27 @@ def coordinates(message):
             "dlq_partition": message.partition(), "dlq_offset": message.offset()}
 
 
-def corroborate(message, user_id, order_id):
-    corroborate_bytes(message.key(), message.value(), user_id, order_id)
+class JsonObjectPairs(list):
+    pass
 
 
 def corroborate_bytes(key_bytes, value, user_id, order_id):
     require(key_bytes == order_id.encode(), "original key differs from the ledger order")
     try:
-        payload = json.loads(value or b"", object_pairs_hook=unique_fields)
+        pairs = json.loads(value or b"", object_pairs_hook=JsonObjectPairs)
     except (UnicodeError, json.JSONDecodeError):
         return
-    if not isinstance(payload, dict):
+    if not isinstance(pairs, JsonObjectPairs):
         return
+    identity = [(name, field) for name, field in pairs if name in ("userId", "orderId", "refundId")]
+    payload = dict(identity)
+    require(len(payload) == len(identity), "duplicate fields in source identity")
     if "userId" in payload:
-        require(positive_user_id(payload["userId"]) == user_id, "original userId differs from the ledger")
+        require(positive_id(payload["userId"]) == user_id, "original userId differs from the ledger")
     for key in ("orderId", "refundId"):
         actual = payload.get(key)
         missing = actual is None or isinstance(actual, str) and not actual.strip()
         require(missing or (type(actual) is str and actual == order_id), f"original {key} differs from the ledger")
-
-
-def positive_user_id(value):
-    if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
-        value = int(value)
-    return value if type(value) is int and 0 < value < 2**63 else None
-
-
-def unique_fields(pairs):
-    fields = dict(pairs)
-    require(len(fields) == len(pairs), "duplicate fields in source identity")
-    return fields
 
 
 def kafka_settings(config):
@@ -232,7 +201,9 @@ def find_dead_letter(kafka, settings, args):
 def publish(kafka, settings, receipt, source):
     order_id = receipt["order_id"]
     user_id = receipt["user_id"]
-    payload = json.dumps({"userId": user_id, "orderId": order_id, "refundId": order_id}, separators=(",", ":")).encode()
+    coupon_id = receipt["coupon_id"]
+    payload = json.dumps({"userId": user_id, "orderId": order_id, "refundId": order_id,
+                          "couponBound": coupon_id is not None, "couponId": coupon_id}, separators=(",", ":")).encode()
     producer = kafka.Producer({**settings, "acks": "all", "enable.idempotence": True, "partitioner": "murmur2_random",
                                "delivery.timeout.ms": 10000, "allow.auto.create.topics": False})
     acknowledgements = []
@@ -376,7 +347,7 @@ def discover(args, config, kafka):
 
 
 def audit_identity(args):
-    require(0 < len(args.operator.strip()) <= 128 and 0 < len(args.audit_ref.strip()) <= 512, "operator and audit reference required")
+    require(0 < len((args.operator or "").strip()) <= 128 and 0 < len((args.audit_ref or "").strip()) <= 512, "operator and audit reference required")
 
 
 def close_registered_case(args, config, kafka, connect):
@@ -428,7 +399,7 @@ def local_registry_command(args):
 
 
 def validate_business_identity(args):
-    require(0 < args.user_id < 2**63 and re.fullmatch(r"[!-~]{1,64}", args.order_id), "invalid original business identity")
+    require(0 < args.user_id < 2**63 and valid_order_id(args.order_id), "invalid original business identity")
 
 
 def parser():
@@ -448,6 +419,12 @@ def parser():
         command.add_argument("user_id", type=int)
         command.add_argument("order_id")
         command.add_argument("--execute", metavar="REFUND_ID")
+    convergence = subcommands.add_parser("converge-v1")
+    mode = convergence.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true")
+    mode.add_argument("--check-clean", action="store_true")
+    convergence.add_argument("--operator")
+    convergence.add_argument("--audit-ref")
     scan = subcommands.add_parser("discover")
     scan.add_argument("--limit", type=int, default=500)
     status = subcommands.add_parser("status")
@@ -480,6 +457,10 @@ def run(args, kafka, connect):
         return local_registry_command(args)
     config = json.loads(args.connection.read_text(encoding="utf-8"))
     require(config.get("layout") in ("ordinary", "sharded"), "invalid layout")
+    if args.command == "converge-v1":
+        if args.execute:
+            audit_identity(args)
+        return refund_v1_convergence.converge(args, config, connect, emit)
     if args.command == "discover":
         return discover(args, config, kafka)
     if args.command == "close":
@@ -499,7 +480,7 @@ def run(args, kafka, connect):
     try:
         receipt = read_receipt(config, connect, args.user_id, args.order_id)
         if message is not None:
-            corroborate(message, args.user_id, args.order_id)
+            corroborate_bytes(message.key(), message.value(), args.user_id, args.order_id)
     except ValueError as failure:
         emit("PREVIEW", source=source, user_id=args.user_id, order_id=args.order_id, outcome="IDENTITY_MISMATCH")
         raise failure
@@ -510,7 +491,7 @@ def run(args, kafka, connect):
     if args.execute is None:
         return
     require(args.execute == receipt["order_id"], "confirmation differs from the authoritative refund ID")
-    if outcome in ("PENDING", "PENDING_LEGACY"):
+    if outcome == "PENDING":
         emit("REPLAY_ATTEMPT", source=source, user_id=receipt["user_id"], refund_id=args.execute)
         target = publish(kafka, kafka_settings(config), receipt, source)
         emit("BROKER_ACK", source=source, user_id=receipt["user_id"], refund_id=args.execute, target=target)
@@ -523,10 +504,12 @@ if __name__ == "__main__":
     try:
         if arguments.command in ("status", "cases", "gaps", "acknowledge-gap"):
             raise SystemExit(local_registry_command(arguments))
-        import confluent_kafka
+        confluent_kafka = None
+        if arguments.command != "converge-v1":
+            import confluent_kafka
 
         mysql_connect = None
-        if arguments.command in ("dlq", "ledger", "close"):
+        if arguments.command in ("dlq", "ledger", "close", "converge-v1"):
             from mysql.connector import connect as mysql_connect
         raise SystemExit(run(arguments, confluent_kafka, mysql_connect))
     except ValueError as failure:

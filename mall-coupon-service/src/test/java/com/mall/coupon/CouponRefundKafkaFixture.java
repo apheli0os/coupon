@@ -294,18 +294,16 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     void verifyExpiryAndOrdering() throws Exception {
         Hold expired = hold(94501, "w1-expired-first-refund", 81L, true, false);
         Hold current = hold(94502, "w1-unexpired", null, false, true);
-        Hold legacy = new Hold(94503, "w1-legacy", null, false);
-        insertWallet(legacy, CouponEnums.COUPON_USED);
+        Hold rolling = hold(94503, "w1-rolling", null, false, true);
         long start = System.nanoTime();
         var expiredOffset = send(0, expired);
         var currentOffset = send(1, current);
-        var legacyOffset = send(0, legacy);
-        var noCoupon = send(1, new Hold(94504, "w1-no-coupon", null, false));
+        var rollingOffset = send(0, rolling.order(), json.writeValueAsBytes(Map.of(
+                "userId", rolling.user(), "orderId", rolling.order(), "refundId", rolling.order())), OrderRefundedMessage.class);
         awaitCommit(expiredOffset);
         awaitCommit(currentOffset);
-        awaitCommit(legacyOffset);
-        awaitCommit(noCoupon);
-        log.info("Refund acceptance normal broker send through group commit records=4 elapsedMs={}", elapsedMillis(start));
+        awaitCommit(rollingOffset);
+        log.info("Refund acceptance normal broker send through group commit records=3 elapsedMs={}", elapsedMillis(start));
         var paid = new OrderPaidMessage();
         paid.setOrderId(expired.order());
         paid.setUserId(expired.user());
@@ -315,15 +313,66 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         await().atMost(TIMEOUT).until(() -> committed(CommonConstant.MQ_GROUP_COUPON_ORDER_PAID, late) > late.offset());
         assertReturned(expired);
         assertReturned(current);
-        assertEquals(CouponEnums.COUPON_UNUSED, wallet(legacy).getStatus());
-        assertNull(wallet(legacy).getOrderId());
-        assertNull(row(legacy));
+        assertReturned(rolling);
         assertEquals(CouponEnums.SETTLEMENT_REFUNDED, row(expired).getStatus());
+    }
+
+    void verifyBindingConflictsAndCancelledHistory() throws Exception {
+        Hold missing = new Hold(94504, "w1-bound-without-settlement", null, false);
+        verifyBindingConflict(missing, json.writeValueAsBytes(refund(missing)));
+        assertNull(row(missing));
+
+        Hold cancelled = hold(94505, "w1-no-coupon-cancelled", null, false, false);
+        assertEquals(1, settlements.advanceToCancelled(row(cancelled).getId(), cancelled.user()));
+        assertEquals(1, wallets.unlockLockedCoupon(cancelled.coupon(), cancelled.user(), cancelled.order()));
+        long dlqStart = end(DLQ, 0);
+        awaitCommit(send(0, cancelled.order(), noCouponBytes(cancelled), OrderRefundedMessage.class));
+        assertEquals(dlqStart, end(DLQ, 0));
+        assertEquals(CouponEnums.SETTLEMENT_CANCELLED, row(cancelled).getStatus());
+        assertEquals(CouponEnums.COUPON_UNUSED, wallet(cancelled).getStatus());
+
+        Hold clean = new Hold(94507, "w1-no-coupon-clean", null, false);
+        Hold rolling = new Hold(94508, "w1-no-coupon-rolling", null, false);
+        assertEquals(0, noCouponSettlementCount(clean, rolling));
+        var cleanOffset = send(0, clean.order(), noCouponBytes(clean), OrderRefundedMessage.class);
+        var rollingOffset = send(0, rolling.order(), json.writeValueAsBytes(Map.of(
+                "userId", rolling.user(), "orderId", rolling.order(), "refundId", rolling.order())), OrderRefundedMessage.class);
+        awaitCommit(cleanOffset);
+        awaitCommit(rollingOffset);
+        assertEquals(dlqStart, end(DLQ, 0));
+        assertEquals(0, noCouponSettlementCount(clean, rolling));
+
+        Hold active = hold(94506, "w1-no-coupon-active", null, false, true);
+        verifyBindingConflict(active, noCouponBytes(active));
+        assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(active).getStatus());
+        assertEquals(active.order(), wallet(active).getOrderId());
+        assertEquals(CouponEnums.COUPON_USED, wallet(active).getStatus());
+    }
+
+    private int noCouponSettlementCount(Hold first, Hold second) {
+        return Objects.requireNonNull(jdbc.queryForObject(
+                "SELECT COUNT(*) FROM coupon_settlement WHERE order_id IN (?, ?)", Integer.class, first.order(), second.order()));
+    }
+
+    private byte[] noCouponBytes(Hold hold) throws Exception {
+        var event = refund(hold);
+        event.setCouponBound(false);
+        event.setCouponId(null);
+        return json.writeValueAsBytes(event);
+    }
+
+    private void verifyBindingConflict(Hold hold, byte[] payload) throws Exception {
+        long dlqStart = end(DLQ, 0);
+        var notice = send(0, hold.order(), payload, OrderRefundedMessage.class);
+        awaitCommit(notice);
+        assertEquals(dlqStart + 1, end(DLQ, 0));
+        assertDeadLetter(readDlq(0, dlqStart), notice, hold.order(), payload, "order_conflict");
     }
 
     void verifyOperations(Path directory, Map<String, Object> mysql) throws Exception {
         var cli = new RefundOpsCliFixture(json, directory, bootstrap, mysql);
         cli.initializePaymentTables(Objects.requireNonNull(jdbc.getDataSource()));
+        verifyV1Convergence(cli);
         var isolated = hold(94601, "w1-ops-dlq", 81L, false, true);
         var history = hold(94602, "w1-ops-history", 82L, false, true);
         seedPaidRefund(isolated);
@@ -332,11 +381,11 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         assertEquals(0, baseline.path("scan_remaining_offsets").asInt(-1));
         int partition = 1;
         long physical = end(DLQ, partition);
-        byte[] poison = json.writeValueAsBytes(Map.of("userId", isolated.user(), "orderId", isolated.order()));
+        byte[] poison = noCouponBytes(isolated);
         var original = send(partition, isolated.order(), poison, OrderRefundedMessage.class);
         awaitCommit(original);
         var dead = readDlq(partition, physical);
-        assertDeadLetter(dead, original, isolated.order(), poison, "invalid_identifiers");
+        assertDeadLetter(dead, original, isolated.order(), poison, "order_conflict");
         var duplicate = new ProducerRecord<>(DLQ, partition, null, dead.key(), dead.value(), dead.headers());
         assertEquals(physical + 1, raw.send(duplicate).get(10, TimeUnit.SECONDS).offset());
 
@@ -372,6 +421,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
                 Long.toString(isolated.user()), isolated.order(), "--archive", archive.toString(),
                 "--operator", "fixture-a5", "--audit-ref", "fixture-dlq-case");
         assertEquals(entry.path("id"), close.path("case_id"));
+        assertEquals("ALREADY_REFUNDED", close.path("outcome").asText());
         var closed = cli.registryCommand(0, "REGISTRY_STATUS", "discover");
         assertEquals(baseline.path("open_count"), closed.path("open_count"));
         assertEquals(baseline.path("closed_count").asInt() + 1, closed.path("closed_count").asInt());
@@ -384,6 +434,50 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         cli.stage(2, "REJECTED", "ledger", Long.toString(isolated.user()), history.order(), "--execute", history.order());
         assertEquals(sourceEnd, refundEnds());
         verifyOpsReplay(cli, history, historyPartition, List.of("ledger", Long.toString(history.user()), history.order()));
+    }
+
+    private void verifyV1Convergence(RefundOpsCliFixture cli) throws Exception {
+        var v1 = new Hold(94603, "w1-ops-v1", null, false);
+        var refundedV1 = new Hold(94604, "w1-ops-v1-refunded", null, false);
+        insertWallet(v1, CouponEnums.COUPON_USED);
+        seedPaidRefund(v1, null);
+        insertWallet(refundedV1, CouponEnums.COUPON_UNUSED);
+        seedPaidRefund(refundedV1);
+        jdbc.update("UPDATE seckill_order SET merchant_id = ? WHERE order_id = ?", 73L, refundedV1.order());
+        var dryRun = cli.stage(3, "V1_CONVERGENCE_SUMMARY", "converge-v1", "--check-clean");
+        assertEquals(2, dryRun.path("backfillable_count").asInt(-1));
+        assertEquals(0, dryRun.path("backfilled_count").asInt(-1));
+        assertFalse(dryRun.path("ready_for_v2_cutover").asBoolean());
+        assertNull(row(v1));
+        assertNull(row(refundedV1));
+        assertNull(jdbc.queryForObject("SELECT coupon_id FROM seckill_order WHERE order_id = ?", Long.class, v1.order()));
+
+        var execution = cli.stage(0, "V1_CONVERGENCE_SUMMARY", "converge-v1", "--execute",
+                "--operator", "fixture-a5", "--audit-ref", "fixture-convergence");
+        assertEquals(2, execution.path("backfilled_count").asInt(-1));
+        assertTrue(execution.path("ready_for_v2_cutover").asBoolean());
+        var settled = row(v1);
+        assertEquals(CouponEnums.SETTLEMENT_SETTLED, settled.getStatus());
+        assertEquals(v1.coupon(), jdbc.queryForObject("SELECT coupon_id FROM seckill_order WHERE order_id = ?", Long.class, v1.order()));
+        assertNull(settled.getIssuerMerchantId());
+        assertEquals(0, BigDecimal.valueOf(9).compareTo(settled.getPayAmount()));
+        var refunded = row(refundedV1);
+        assertEquals(CouponEnums.SETTLEMENT_REFUNDED, refunded.getStatus());
+        assertEquals(refundedV1.order(), refunded.getRefundId());
+        assertNull(refunded.getIssuerMerchantId());
+        assertEquals(73L, refunded.getOrderMerchantId());
+        assertEquals(CouponEnums.COUPON_UNUSED, wallet(refundedV1).getStatus());
+        assertNull(wallet(refundedV1).getOrderId());
+        var clean = cli.stage(0, "V1_CONVERGENCE_SUMMARY", "converge-v1", "--check-clean");
+        assertTrue(clean.path("ready_for_v2_cutover").asBoolean());
+
+        var repeated = cli.stage(0, "V1_CONVERGENCE_SUMMARY", "converge-v1", "--execute",
+                "--operator", "fixture-a5", "--audit-ref", "fixture-convergence");
+        assertEquals(0, repeated.path("backfilled_count").asInt(-1));
+        assertEquals(settled.getId(), row(v1).getId());
+        assertEquals(refunded.getId(), row(refundedV1).getId());
+        awaitCommit(send(0, v1));
+        assertReturned(v1);
     }
 
     void verifyWalletCacheInterleavings(UserCouponCacheService cache) throws Exception {
@@ -426,9 +520,8 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         }
     }
 
-    void verifyLegacyCacheRecovery(UserCouponCacheService cache) throws Exception {
-        Hold hold = new Hold(94703, "w1-cache-legacy", null, false);
-        insertWallet(hold, CouponEnums.COUPON_USED);
+    void verifySettlementCacheRecovery(UserCouponCacheService cache) throws Exception {
+        Hold hold = hold(94703, "w1-cache-settlement", null, false, true);
         assertFalse(walletVisible(hold));
         assertNotNull(redis.opsForZSet().score(RedisKey.userUnusedCouponZSet(hold.user()), "-1"));
         var recovered = new AtomicBoolean();
@@ -443,15 +536,15 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         try {
             await().atMost(TIMEOUT).until(() -> counter("mall.coupon.refund.delivery.failure", "reason", "infrastructure") > priorFailures);
             assertTrue(committed(notice) <= notice.offset());
-            assertNull(row(hold));
-            assertNull(wallet(hold).getOrderId());
-            assertEquals(CouponEnums.COUPON_UNUSED, wallet(hold).getStatus());
+            assertReturned(hold);
             assertFalse(walletVisible(hold));
             var returned = wallet(hold).getUpdateTime();
-            awaitLaterDatabaseTime(returned, returned);
+            var receipt = row(hold).getUpdateTime();
+            awaitLaterDatabaseTime(receipt, returned);
             recovered.set(true);
             awaitCommit(notice);
             assertTrue(walletVisible(hold));
+            assertEquals(receipt, row(hold).getUpdateTime());
             assertEquals(returned, wallet(hold).getUpdateTime());
         } finally {
             recovered.set(true);
@@ -479,6 +572,10 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     }
 
     private void seedPaidRefund(Hold hold) {
+        seedPaidRefund(hold, hold.coupon());
+    }
+
+    private void seedPaidRefund(Hold hold, Long couponId) {
         LocalDateTime paid = LocalDateTime.of(2026, 11, 30, 10, 0);
         LocalDateTime refunded = paid.plusMinutes(30);
         jdbc.update("""
@@ -486,7 +583,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
                     (order_id, user_id, merchant_id, seckill_price, quantity, total_amount, coupon_id,
                      discount_amount, pay_amount, status, create_time, pay_time)
                 VALUES (?, ?, ?, 10, 1, 10, ?, 1, 9, 1, ?, ?)
-                """, hold.order(), hold.user(), hold.issuer(), hold.coupon(), paid, paid);
+                """, hold.order(), hold.user(), hold.issuer(), couponId, paid, paid);
         jdbc.update("""
                 INSERT INTO local_channel_charge (user_id, order_id, captured_amount, captured_at, refunded_at)
                 VALUES (?, ?, 9, ?, ?)
@@ -529,7 +626,12 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         assertArrayEquals(bytes(hold.order()), replay.key());
         var notification = json.readTree(replay.value());
         assertEquals(hold.user(), notification.path("userId").asLong(-1));
+        assertEquals(hold.order(), notification.path("orderId").asText());
         assertEquals(hold.order(), notification.path("refundId").asText());
+        assertTrue(notification.path("couponBound").isBoolean());
+        assertTrue(notification.path("couponBound").booleanValue());
+        assertTrue(notification.path("couponId").isIntegralNumber());
+        assertEquals(hold.coupon(), notification.path("couponId").longValue());
         await().atMost(TIMEOUT).until(() -> committed(GROUP, SOURCE, partition) > replayOffset);
         long duration = elapsedMillis(started);
         assertReturned(hold);
@@ -614,7 +716,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         insertWallet(hold, paid ? CouponEnums.COUPON_USED : CouponEnums.COUPON_LOCKED);
         LocalDateTime now = LocalDateTime.now();
         var row = new CouponSettlement();
-        row.setId(user);
+        row.setId(hold.coupon());
         row.setUserId(user);
         row.setOrderId(order);
         row.setUserCouponId(hold.coupon());
@@ -691,6 +793,8 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         notice.setUserId(hold.user());
         notice.setOrderId(hold.order());
         notice.setRefundId(hold.order());
+        notice.setCouponBound(true);
+        notice.setCouponId(hold.coupon());
         return notice;
     }
 
