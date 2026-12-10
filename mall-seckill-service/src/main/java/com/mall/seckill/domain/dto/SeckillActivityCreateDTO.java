@@ -1,10 +1,12 @@
 package com.mall.seckill.domain.dto;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.mall.seckill.domain.validation.ProductCode;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -17,6 +19,7 @@ public class SeckillActivityCreateDTO {
     private String name;
 
     @NotBlank(message = "商品编码不能为空")
+    @Pattern(regexp = ProductCode.WRITE_PATTERN, message = ProductCode.WRITE_ERROR)
     private String productCode;
 
     @NotBlank(message = "商品名称不能为空")

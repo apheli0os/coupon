@@ -2,6 +2,7 @@ package com.mall.seckill.controller;
 
 import com.mall.common.R;
 import com.mall.common.context.UserContext;
+import com.mall.seckill.domain.validation.ProductCode;
 import com.mall.seckill.service.SkuSales;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.DecimalMin;
@@ -9,6 +10,7 @@ import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import jakarta.validation.constraints.Size;
 import lombok.RequiredArgsConstructor;
@@ -26,7 +28,9 @@ import java.math.BigDecimal;
 @RequestMapping("/api/seckill/skus")
 @RequiredArgsConstructor
 public class SkuController {
-    public record Registration(@NotBlank @Size(max = 64) String productCode, @NotBlank @Size(max = 128) String productName,
+    public record Registration(
+            @NotBlank @Size(max = 64) @Pattern(regexp = ProductCode.WRITE_PATTERN, message = ProductCode.WRITE_ERROR)
+            String productCode, @NotBlank @Size(max = 128) String productName,
             @Positive Long merchantId, @NotNull @DecimalMin("0.01") @Digits(integer = 10, fraction = 2) BigDecimal price,
             @Min(1) int totalStock) { }
     public record Purchase(@Min(1) int quantity) { }

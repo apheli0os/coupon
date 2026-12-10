@@ -57,8 +57,13 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
     int releaseCoupon(@Param("id") Long id, @Param("userId") Long userId, @Param("orderId") String orderId);
 
     @Update("UPDATE user_coupon SET status = 3, order_id = #{orderId}, update_time = NOW() " +
-            "WHERE id = #{id} AND user_id = #{userId} AND status = 0 AND expire_time > NOW()")
-    int lockCoupon(@Param("id") Long id, @Param("userId") Long userId, @Param("orderId") String orderId);
+            "WHERE id = #{id} AND user_id = #{userId} AND status = 0 AND expire_time > NOW() AND expire_time > #{cutoff}")
+    int lockCoupon(@Param("id") Long id, @Param("userId") Long userId,
+                   @Param("orderId") String orderId, @Param("cutoff") LocalDateTime cutoff);
+
+    @Update("UPDATE user_coupon SET status = 2, update_time = NOW() " +
+            "WHERE id = #{id} AND user_id = #{userId} AND status = 0 AND expire_time <= #{cutoff}")
+    int expireUnusedCoupon(@Param("id") Long id, @Param("userId") Long userId, @Param("cutoff") LocalDateTime cutoff);
 
     @Update("UPDATE user_coupon SET status = 1, use_time = NOW(), update_time = NOW() " +
             "WHERE id = #{id} AND user_id = #{userId} AND order_id = #{orderId} AND status = 3")
@@ -72,6 +77,10 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
 
     @Select("SELECT * FROM user_coupon WHERE id = #{id} AND user_id = #{userId}")
     UserCoupon selectByIdAndUser(@Param("id") Long id, @Param("userId") Long userId);
+
+    @Select("SELECT *, expire_time <= #{cutoff} AS deadlineReached FROM user_coupon " +
+            "WHERE id = #{id} AND user_id = #{userId}")
+    UserCoupon selectForLock(@Param("id") Long id, @Param("userId") Long userId, @Param("cutoff") LocalDateTime cutoff);
 
     @Select({"<script>",
             "SELECT expire_time, id, user_id FROM user_coupon WHERE status = 0 AND expire_time &lt;= #{cutoff}",

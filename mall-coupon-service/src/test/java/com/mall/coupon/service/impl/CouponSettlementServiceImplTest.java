@@ -20,6 +20,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -60,6 +61,9 @@ class CouponSettlementServiceImplTest {
         userCouponMapper = mock(UserCouponMapper.class);
         idGenerator = mock(IdGenerator.class);
         transactionTemplate = mock(TransactionTemplate.class);
+        var manager = mock(PlatformTransactionManager.class);
+        when(transactionTemplate.getTransactionManager()).thenReturn(manager);
+        when(manager.getTransaction(any())).thenAnswer(inv -> mock(TransactionStatus.class));
         when(transactionTemplate.execute(any())).thenAnswer(inv -> {
             TransactionCallback<?> cb = inv.getArgument(0);
             return cb.doInTransaction(mock(TransactionStatus.class));
@@ -82,7 +86,7 @@ class CouponSettlementServiceImplTest {
         coupon.setMerchantId(8L);
         var input = lockRequest(1001, "one", 501, BigDecimal.TEN);
         input.setMerchantId(9L);
-        when(userCouponMapper.selectByIdAndUser(501L, 1001L)).thenReturn(coupon);
+        when(userCouponMapper.selectForLock(eq(501L), eq(1001L), any())).thenReturn(coupon);
         assertEquals(ResultCode.COUPON_MERCHANT_MISMATCH.getCode(),
                 assertThrows(BizException.class, () -> service.lockCoupon(input)).getCode());
         var original = settlement(7, 1001, "one", 501, CouponEnums.SETTLEMENT_SETTLED);
@@ -174,9 +178,9 @@ class CouponSettlementServiceImplTest {
     void lockCoupon_shouldInsertSettlementAndLockCouponWithCappedDiscount() {
         UserCoupon coupon = unusedDiscountCoupon(501L, 1001L);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-1", 501L)).thenReturn(null);
-        when(userCouponMapper.selectByIdAndUser(501L, 1001L)).thenReturn(coupon);
+        when(userCouponMapper.selectForLock(eq(501L), eq(1001L), any())).thenReturn(coupon);
         when(idGenerator.nextId()).thenReturn(7001L);
-        when(userCouponMapper.lockCoupon(501L, 1001L, "ORD-1")).thenReturn(1);
+        when(userCouponMapper.lockCoupon(eq(501L), eq(1001L), eq("ORD-1"), any())).thenReturn(1);
 
         CouponLockRequest req = lockRequest(1001L, "ORD-1", 501L, new BigDecimal("5999.00"));
         CouponLockResult result = service.lockCoupon(req);
@@ -189,6 +193,7 @@ class CouponSettlementServiceImplTest {
         assertEquals(7001L, captor.getValue().getId());
         assertEquals(CouponEnums.SETTLEMENT_LOCKED, captor.getValue().getStatus());
         assertEquals(new BigDecimal("200.00"), captor.getValue().getDiscountAmount());
+        verify(userCouponMapper, never()).expireUnusedCoupon(any(), any(), any());
     }
 
     @Test
@@ -211,6 +216,7 @@ class CouponSettlementServiceImplTest {
         UserCoupon coupon4 = unusedDiscountCoupon(504L, 1001L);
         CouponSettlement raceWinner = settlement(7004L, 1001L, "ORD-4", 504L, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-4", 504L)).thenReturn(null, raceWinner);
+        when(userCouponMapper.selectForLock(eq(504L), eq(1001L), any())).thenReturn(coupon4);
         when(userCouponMapper.selectByIdAndUser(504L, 1001L)).thenReturn(coupon4);
         when(idGenerator.nextId()).thenReturn(7004L);
         when(settlementMapper.insert(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
@@ -221,7 +227,7 @@ class CouponSettlementServiceImplTest {
 
     @Test
     void lockCoupon_shouldRejectNotOwnedExpiredOrLockedCoupon() {
-        when(userCouponMapper.selectByIdAndUser(601L, 1001L)).thenReturn(null);
+        when(userCouponMapper.selectForLock(eq(601L), eq(1001L), any())).thenReturn(null);
         UserCoupon other = unusedDiscountCoupon(601L, 2002L);
         when(userCouponMapper.selectById(601L)).thenReturn(other);
         BizException notOwned = assertThrows(BizException.class,
@@ -229,18 +235,22 @@ class CouponSettlementServiceImplTest {
         assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(), notOwned.getCode());
 
         UserCoupon expired = unusedDiscountCoupon(602L, 1001L);
-        expired.setExpireTime(LocalDateTime.now().minusMinutes(1));
-        when(userCouponMapper.selectByIdAndUser(602L, 1001L)).thenReturn(expired);
+        expired.setDeadlineReached(true);
+        when(userCouponMapper.selectForLock(eq(602L), eq(1001L), any())).thenReturn(expired);
+        when(userCouponMapper.expireUnusedCoupon(eq(602L), eq(1001L), any())).thenReturn(1);
         BizException expiredEx = assertThrows(BizException.class,
                 () -> service.lockCoupon(lockRequest(1001L, "ORD-Y", 602L, new BigDecimal("100.00"))));
         assertEquals(ResultCode.COUPON_EXPIRED.getCode(), expiredEx.getCode());
 
         UserCoupon locked = unusedDiscountCoupon(603L, 1001L);
         locked.setStatus(CouponEnums.COUPON_LOCKED);
-        when(userCouponMapper.selectByIdAndUser(603L, 1001L)).thenReturn(locked);
+        when(userCouponMapper.selectForLock(eq(603L), eq(1001L), any())).thenReturn(locked);
         BizException lockedEx = assertThrows(BizException.class,
                 () -> service.lockCoupon(lockRequest(1001L, "ORD-Z", 603L, new BigDecimal("100.00"))));
         assertEquals(ResultCode.COUPON_LOCKED.getCode(), lockedEx.getCode());
+        verify(userCouponMapper).expireUnusedCoupon(eq(602L), eq(1001L), any());
+        verify(userCouponCacheService).evictUnusedCoupons(1001L);
+        verify(settlementMapper, never()).insert(any(CouponSettlement.class));
     }
 
     @Test
@@ -376,9 +386,9 @@ class CouponSettlementServiceImplTest {
     void settlementLifecycle_shouldUpdateUserCouponCacheIncludingNullUserIdPaths() {
         UserCoupon coupon = unusedDiscountCoupon(801L, 1001L);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-CACHE-1", 801L)).thenReturn(null);
-        when(userCouponMapper.selectByIdAndUser(801L, 1001L)).thenReturn(coupon);
+        when(userCouponMapper.selectForLock(eq(801L), eq(1001L), any())).thenReturn(coupon);
         when(idGenerator.nextId()).thenReturn(8101L);
-        when(userCouponMapper.lockCoupon(801L, 1001L, "ORD-CACHE-1")).thenReturn(1);
+        when(userCouponMapper.lockCoupon(eq(801L), eq(1001L), eq("ORD-CACHE-1"), any())).thenReturn(1);
 
         service.lockCoupon(lockRequest(1001L, "ORD-CACHE-1", 801L, new BigDecimal("1000.00")));
         verify(userCouponCacheService).evictUnusedCoupons(1001L);

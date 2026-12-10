@@ -135,6 +135,7 @@ public final class CouponExpirationFixture {
             fixture.verifyDrain(fixture.distributedRows(1201, false), 24, recordMysql, "sharded-eight-users");
             fixture.verifyRaces();
             fixture.verifyExactWritePairs();
+            fixture.verifyTargetedTouchRoute();
             fixture.verifyRestart();
             if (recordMysql) {
                 fixture.verifyDrain(fixture.distributedRows(1001, true), 17, true, "sharded-dispersed");
@@ -260,8 +261,9 @@ public final class CouponExpirationFixture {
                 assertEquals(1, remaining.size());
                 assertTrue(Collections.disjoint(first, remaining));
                 raced.addAll(first);
+                var lockCutoff = LocalDateTime.now();
                 for (var row : first) {
-                    assertEquals(1, row.userId() % 2 == 0 ? raceMapper.lockCoupon(row.id(), row.userId(), "locked")
+                    assertEquals(1, row.userId() % 2 == 0 ? raceMapper.lockCoupon(row.id(), row.userId(), "locked", lockCutoff)
                             : raceMapper.useCoupon(row.id(), row.userId(), "used"));
                 }
                 return first;
@@ -318,6 +320,29 @@ public final class CouponExpirationFixture {
             assertEquals(1, mapper.expireCandidateGroup(fractionalCutoff, users, page));
             assertEquals(0, status(first));
             assertEquals(2, status(second));
+        }
+    }
+
+    private void verifyTargetedTouchRoute() {
+        reset();
+        var past = LocalDateTime.of(2000, 1, 1, 0, 0);
+        var otherOwner = new Row(4, 8, past, 0);
+        var target = new Row(4, 13, past, 0);
+        var future = new Row(5, 13, CUTOFF, 0);
+        insert(List.of(otherOwner, target, future));
+        try (var session = sessions.openSession(true)) {
+            var mapper = session.getMapper(UserCouponMapper.class);
+            var cutoff = LocalDateTime.now();
+            assertTrue(mapper.selectForLock(target.id(), target.user(), cutoff).isDeadlineReached());
+            assertEquals(1, mapper.expireUnusedCoupon(target.id(), target.user(), cutoff));
+            var writes = actualSql("UPDATE user_coupon_");
+            assertEquals(1, writes.size());
+            assertTrue(writes.get(0).contains("ds1 ::: UPDATE user_coupon_1"), writes.get(0));
+            assertEquals(0, mapper.expireUnusedCoupon(future.id(), future.user(), cutoff));
+            assertEquals(0, mapper.expireUnusedCoupon(target.id(), target.user(), cutoff));
+            assertEquals(2, status(target));
+            assertEquals(0, status(otherOwner));
+            assertEquals(0, status(future));
         }
     }
 

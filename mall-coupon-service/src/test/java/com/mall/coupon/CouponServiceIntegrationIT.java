@@ -33,6 +33,7 @@ import com.mall.coupon.service.CouponService;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.CouponMerchantAccess;
 import com.mall.coupon.service.CouponSettlementService;
+import com.mall.coupon.service.impl.CouponLockExpirationTest;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
@@ -197,6 +198,11 @@ class CouponServiceIntegrationIT {
     @Test
     void expiresCouponsInSingleDatabaseAndAcrossEightShards() throws Exception {
         CouponExpirationFixture.verifyMysql(MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword(), false);
+    }
+
+    @Test
+    void lockTouchCommitsAndRollsBackAtTheCorrectBoundaryInMysqlAndLocalShards() throws Exception {
+        CouponLockExpirationTest.verifyMysql(MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword());
     }
 
     @Test
@@ -534,7 +540,7 @@ class CouponServiceIntegrationIT {
         assertEquals(0, userCouponMapper.pageClaimCounts(1001L, 10001L, 1).size());
         assertEquals(List.of(10001L), userCouponMapper.existingClaimUsers(1001L, List.of(10001L, 10002L)));
 
-        assertEquals(1, userCouponMapper.lockCoupon(90001L, 10001L, "ORD-IT-LOCK"));
+        assertEquals(1, userCouponMapper.lockCoupon(90001L, 10001L, "ORD-IT-LOCK", LocalDateTime.now()));
         assertEquals(CouponEnums.COUPON_LOCKED, userCouponMapper.selectById(90001L).getStatus());
 
         CouponSettlement settlement = new CouponSettlement();
@@ -556,7 +562,7 @@ class CouponServiceIntegrationIT {
         assertEquals(1, userCouponMapper.unlockLockedCoupon(90001L, 10001L, "ORD-IT-LOCK"));
         assertEquals(CouponEnums.COUPON_UNUSED, userCouponMapper.selectById(90001L).getStatus());
 
-        assertEquals(1, userCouponMapper.lockCoupon(90001L, 10001L, "ORD-IT-SET"));
+        assertEquals(1, userCouponMapper.lockCoupon(90001L, 10001L, "ORD-IT-SET", LocalDateTime.now()));
         assertEquals(1, userCouponMapper.settleLockedCoupon(90001L, 10001L, "ORD-IT-SET"));
         assertEquals(CouponEnums.COUPON_USED, userCouponMapper.selectById(90001L).getStatus());
         assertEquals(1, userCouponMapper.refundByOrderAndUser(10001L, "ORD-IT-SET"));
