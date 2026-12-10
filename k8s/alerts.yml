@@ -67,6 +67,38 @@ groups:
           summary: "优惠券库存对账频繁自动修复"
           description: "15 分钟内连续多次触发对账自动修复，需排查扣减或补偿链路"
 
+      - alert: CouponRefundDeadLetterWriteFailed
+        expr: sum(increase(mall_coupon_refund_dlq_total{result="failed"}[5m])) > 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "退款还券隔离写入未确认"
+          description: "按退款消费组核对源位点和 DLQ 分区，查 Kafka ISR、权限及保留配置"
+
+      - alert: CouponRefundDeadLetterCreated
+        expr: sum(increase(mall_coupon_refund_dlq_total{result="ack"}[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "退款还券产生待核对隔离项"
+          description: "用源 topic、group、partition、offset 去重并登记工单，核对退款账本"
+
+      - alert: CouponRefundSourceBacklog
+        expr: (sum(kafka_consumergroup_lag{consumergroup="coupon-order-refunded-group",topic="order-refunded-topic"}) or sum(kafka_consumer_lag{consumergroup="coupon-order-refunded-group",topic="order-refunded-topic"})) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "退款还券消费组有持续积压"
+          description: "比较 broker 末尾与已提交位点，核对数据库重试、DLQ 或消费组是否暂停"
+
+      - alert: CouponRefundInfrastructureRetry
+        expr: sum(increase(mall_coupon_refund_delivery_failure_total{reason="infrastructure"}[5m])) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "退款还券共享设施故障持续重试"
+          description: "检查 MySQL 事务提交和 Redis 钱包索引失效，确认服务恢复后消费位点继续推进"
+
       - alert: GatewayCircuitBreakerOpen
         expr: resilience4j_circuitbreaker_state{state="open"} == 1
         for: 30s

@@ -7,13 +7,13 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
-import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.data.redis.core.script.RedisScript;
 
 import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -30,9 +30,7 @@ class UserCouponCacheServiceTest {
     void listUnusedCoupons_shouldUseAtomicReadMissPopulateAndHitPaths() {
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
-        ZSetOperations<String, String> zSetOps = mock(ZSetOperations.class);
         when(redis.opsForValue()).thenReturn(valueOps);
-        when(redis.opsForZSet()).thenReturn(zSetOps);
         UserCouponMapper mapper = mock(UserCouponMapper.class);
         UserCouponCacheService cacheService = new UserCouponCacheService(redis, mapper);
 
@@ -71,10 +69,6 @@ class UserCouponCacheServiceTest {
         assertTrue(cacheService.listUnusedCoupons(1001L, now).isEmpty());
         verify(mapper, times(2)).selectList(any());
 
-        cacheService.removeUnusedCoupon(null, 501L);
-        cacheService.removeUnusedCoupon(1001L, 501L);
-        verify(zSetOps).remove(key, "501");
-
         cacheService.evictUnusedCoupons(null);
         cacheService.evictUnusedCoupons(1001L);
         verify(redis).execute(ArgumentMatchers.<RedisScript<Long>>any(), eq(List.of(key, epochKey)), eq("300"));
@@ -86,9 +80,7 @@ class UserCouponCacheServiceTest {
     void listUnusedCouponsAndInvalidation_shouldPopulateEmptySentinelFallbackAndSwallowRedisErrors() {
         StringRedisTemplate redis = mock(StringRedisTemplate.class);
         ValueOperations<String, String> valueOps = mock(ValueOperations.class);
-        ZSetOperations<String, String> zSetOps = mock(ZSetOperations.class);
         when(redis.opsForValue()).thenReturn(valueOps);
-        when(redis.opsForZSet()).thenReturn(zSetOps);
         UserCouponMapper mapper = mock(UserCouponMapper.class);
         UserCouponCacheService cacheService = new UserCouponCacheService(redis, mapper);
 
@@ -116,10 +108,23 @@ class UserCouponCacheServiceTest {
         when(mapper.selectList(any())).thenReturn(List.of(coupon));
         assertEquals(1, cacheService.listUnusedCoupons(1002L, now).size());
 
-        when(zSetOps.remove(key, "777")).thenThrow(new RuntimeException("redis write fail"));
         when(redis.execute(ArgumentMatchers.<RedisScript<Long>>any(), eq(List.of(key, epochKey)), eq("300")))
                 .thenThrow(new RuntimeException("redis delete fail"));
-        cacheService.removeUnusedCoupon(1002L, 777L);
         cacheService.evictUnusedCoupons(1002L);
+    }
+
+    @Test
+    void refundEvictionRequiresRedisAcknowledgementAndCanRetry() {
+        StringRedisTemplate redis = mock(StringRedisTemplate.class);
+        UserCouponCacheService cache = new UserCouponCacheService(redis, mock(UserCouponMapper.class));
+        var keys = List.of(RedisKey.userUnusedCouponZSet(1003L), RedisKey.userUnusedCouponEpoch(1003L));
+        when(redis.execute(ArgumentMatchers.<RedisScript<Long>>any(), eq(keys), eq("300")))
+                .thenThrow(new IllegalStateException("redis unavailable"))
+                .thenReturn(null)
+                .thenReturn(1L);
+        assertThrows(IllegalStateException.class, () -> cache.evictRefundWallet(1003L));
+        assertThrows(IllegalStateException.class, () -> cache.evictRefundWallet(1003L));
+        cache.evictRefundWallet(1003L);
+        verify(redis, times(3)).execute(ArgumentMatchers.<RedisScript<Long>>any(), eq(keys), eq("300"));
     }
 }

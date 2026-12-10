@@ -15,6 +15,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.entity.CouponSettlement;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.exception.RefundOrderConflict;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
@@ -30,6 +31,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
@@ -118,7 +120,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         log.info("优惠券锁券成功 userId={} couponId={} orderId={} discount={} pay={}",
                 request.getUserId(), coupon.getId(), orderId,
                 priced.discountAmount(), priced.payAmount());
-        userCouponCacheService.removeUnusedCoupon(request.getUserId(), coupon.getId());
+        userCouponCacheService.evictUnusedCoupons(request.getUserId());
         return buildLockResult(coupon, priced.discountAmount(), priced.payAmount());
     }
 
@@ -177,29 +179,85 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
 
     @Override
     public void refundPaidOrder(long userId, String orderId, String refundId) {
-        Boolean returned = transactionTemplate.execute(tx -> {
-            var settlements = settlementMapper.lockForRefund(userId, orderId);
-            if (settlements.isEmpty()) {
-                return userCouponMapper.returnLegacyPlatformCoupon(userId, orderId) > 0;
+        transactionTemplate.executeWithoutResult(tx -> returnOriginalCoupon(userId, orderId, refundId));
+        userCouponCacheService.evictRefundWallet(userId);
+    }
+
+    private void returnOriginalCoupon(long userId, String orderId, String refundId) {
+        var settlements = settlementMapper.lockForRefund(userId, orderId);
+        var active = settlements.stream()
+                .filter(row -> !Integer.valueOf(CouponEnums.SETTLEMENT_CANCELLED).equals(row.getStatus()))
+                .toList();
+        if (active.size() > 1) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        if (active.isEmpty()) {
+            returnLegacyCoupon(userId, orderId, settlements);
+            return;
+        }
+        var original = active.get(0);
+        if (!orderId.equals(original.getOrderId())) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        Long issuer = original.getIssuerMerchantId();
+        if (issuer != null && !issuer.equals(original.getOrderMerchantId())) {
+            throw new RefundOrderConflict(ResultCode.COUPON_MERCHANT_MISMATCH);
+        }
+        var wallet = onlyRefundWallet(userCouponMapper.lockWalletsForRefund(userId, orderId, original.getUserCouponId()));
+        if (!original.getUserCouponId().equals(wallet.getId()) || !Objects.equals(issuer, wallet.getMerchantId())) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        if (Integer.valueOf(CouponEnums.SETTLEMENT_REFUNDED).equals(original.getStatus())) {
+            if (!Objects.equals(refundId, original.getRefundId()) || !releasedFromOrder(wallet, orderId)) {
+                throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
             }
-            boolean changed = false;
-            for (var settlement : settlements) {
-                if (settlement.getStatus() != CouponEnums.SETTLEMENT_LOCKED
-                        && settlement.getStatus() != CouponEnums.SETTLEMENT_SETTLED) {
-                    continue;
-                }
-                CouponPricing.requireMerchant(settlement.getIssuerMerchantId(), settlement.getOrderMerchantId());
-                if (settlementMapper.refund(settlement.getId(), userId, refundId) != 1
-                        || userCouponMapper.returnAfterRefund(settlement.getUserCouponId(), userId, orderId,
-                        settlement.getIssuerMerchantId()) != 1) {
-                    throw new IllegalStateException("退款记录与原订单用券不一致 orderId=" + orderId);
-                }
-                changed = true;
-            }
-            return changed;
-        });
-        if (Boolean.TRUE.equals(returned)) {
-            userCouponCacheService.evictUnusedCoupons(userId);
+            return;
+        }
+        boolean locked = Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(original.getStatus())
+                && Integer.valueOf(CouponEnums.COUPON_LOCKED).equals(wallet.getStatus());
+        boolean used = Integer.valueOf(CouponEnums.SETTLEMENT_SETTLED).equals(original.getStatus())
+                && Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus());
+        if (!locked && !used || original.getRefundId() != null || !orderId.equals(wallet.getOrderId())
+                || settlementMapper.refund(original.getId(), userId, refundId) != 1) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        returnWallet(wallet, userId, orderId);
+    }
+
+    private void returnLegacyCoupon(long userId, String orderId, List<CouponSettlement> cancelled) {
+        var wallets = userCouponMapper.lockWalletsForRefund(userId, orderId, null);
+        if (wallets.isEmpty()) {
+            return;
+        }
+        var wallet = onlyRefundWallet(wallets);
+        if (!orderId.equals(wallet.getOrderId()) || wallet.getMerchantId() != null
+                || !Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus())
+                || cancelled.stream().anyMatch(row -> wallet.getId().equals(row.getUserCouponId()))) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        returnWallet(wallet, userId, orderId);
+    }
+
+    private UserCoupon onlyRefundWallet(List<UserCoupon> wallets) {
+        if (wallets.size() != 1) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        return wallets.get(0);
+    }
+
+    private boolean releasedFromOrder(UserCoupon wallet, String orderId) {
+        if (wallet.getOrderId() == null) {
+            return wallet.getUseTime() == null && (Integer.valueOf(CouponEnums.COUPON_UNUSED).equals(wallet.getStatus())
+                    || Integer.valueOf(CouponEnums.COUPON_EXPIRED).equals(wallet.getStatus()));
+        }
+        return StringUtils.hasText(wallet.getOrderId()) && !orderId.equals(wallet.getOrderId())
+                && (Integer.valueOf(CouponEnums.COUPON_LOCKED).equals(wallet.getStatus())
+                || Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus()));
+    }
+
+    private void returnWallet(UserCoupon wallet, long userId, String orderId) {
+        if (userCouponMapper.returnAfterRefund(wallet.getId(), userId, orderId, wallet.getMerchantId()) != 1) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
     }
 
@@ -287,6 +345,10 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             if (settlement == null || Integer.valueOf(targetStatus).equals(settlement.getStatus())) {
                 return Boolean.TRUE;
             }
+            if (settle && Integer.valueOf(CouponEnums.SETTLEMENT_REFUNDED).equals(settlement.getStatus())) {
+                affectedUserId.set(null);
+                return Boolean.TRUE;
+            }
             if (!Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(settlement.getStatus())) {
                 log.warn("结算单处于非锁定态，跳过变更 orderId={} couponId={} status={} targetStatus={}",
                         orderId, userCouponId, settlement.getStatus(), targetStatus);
@@ -315,11 +377,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         if (!Boolean.FALSE.equals(completed)) {
             Long targetUserId = affectedUserId.get();
             if (targetUserId != null) {
-                if (settle) {
-                    userCouponCacheService.removeUnusedCoupon(targetUserId, userCouponId);
-                } else {
-                    userCouponCacheService.evictUnusedCoupons(targetUserId);
-                }
+                userCouponCacheService.evictUnusedCoupons(targetUserId);
             }
             return;
         }

@@ -25,10 +25,10 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
     int returnAfterRefund(@Param("id") long id, @Param("userId") long userId, @Param("orderId") String orderId,
                           @Param("issuer") Long issuer);
 
-    @Update("UPDATE user_coupon SET status = CASE WHEN expire_time > NOW() THEN 0 ELSE 2 END, " +
-            "order_id = NULL, use_time = NULL, update_time = NOW() WHERE user_id = #{userId} " +
-            "AND order_id = #{orderId} AND merchant_id IS NULL AND status = 1")
-    int returnLegacyPlatformCoupon(@Param("userId") long userId, @Param("orderId") String orderId);
+    @Select("SELECT * FROM user_coupon WHERE user_id = #{userId} " +
+            "AND (id = #{couponId,jdbcType=BIGINT} OR order_id = #{orderId}) ORDER BY id FOR UPDATE")
+    List<UserCoupon> lockWalletsForRefund(@Param("userId") long userId, @Param("orderId") String orderId,
+                                          @Param("couponId") Long couponId);
 
     /** 核销：仅当未使用且未过期时才能占用，天然幂等 */
     @Update("UPDATE user_coupon SET status = 1, order_id = #{orderId}, use_time = NOW(), update_time = NOW() " +
