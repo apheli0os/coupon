@@ -80,7 +80,7 @@ class CouponServiceImplTest {
                 .thenAnswer(inv -> userCouponMapper.selectList(null));
         couponService = new CouponServiceImpl(
                 templateService, userCouponMapper, reservations,
-                idGenerator, orderFeignClient, metrics, kafkaTemplate, userCouponCacheService);
+                idGenerator, orderFeignClient, metrics, kafkaTemplate, userCouponCacheService, null);
         UserContext.set(1001L);
     }
 
