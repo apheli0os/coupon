@@ -29,6 +29,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Coupon experiment report tests failed" }
     & python -B -m unittest discover -s perf -p test_verify.py
     if ($LASTEXITCODE -ne 0) { throw "Inventory accounting tests failed" }
+    & python -B -m unittest scripts.test_refund_coupon_recovery scripts.test_refund_coupon_registry
+    if ($LASTEXITCODE -ne 0) { throw "Refund coupon recovery and registry tests failed" }
     & python -B sql/migration-v7-test.py
     if ($LASTEXITCODE -ne 0) { throw "Existing database upgrade contract failed" }
     & python -B sql/migration-v8-test.py
