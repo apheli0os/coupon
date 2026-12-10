@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.mall.common.message.RefundCouponBinding;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.message.CouponLockRequest;
@@ -93,7 +94,7 @@ class CouponSettlementServiceImplTest {
         original.setIssuerMerchantId(8L);
         original.setOrderMerchantId(9L);
         when(settlementMapper.lockForRefund(1001, "one")).thenReturn(List.of(original));
-        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "refund", true, 501L));
+        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "refund", RefundCouponBinding.bound(501L)));
         verify(settlementMapper, never()).refund(7, 1001, "refund");
         original.setOrderMerchantId(8L);
         coupon.setStatus(CouponEnums.COUPON_USED);
@@ -101,22 +102,22 @@ class CouponSettlementServiceImplTest {
         when(userCouponMapper.lockWalletsForRefund(1001, "one", 501L)).thenReturn(List.of(coupon));
         when(settlementMapper.refund(7, 1001, "refund")).thenReturn(1);
         when(userCouponMapper.returnAfterRefund(501, 1001, "one", 8L)).thenReturn(1);
-        service.refundPaidOrder(1001, "one", "refund", true, 501L);
+        service.refundPaidOrder(1001, "one", "refund", RefundCouponBinding.bound(501L));
         original.setStatus(CouponEnums.SETTLEMENT_REFUNDED);
         original.setRefundId("refund");
         coupon.setOrderId("different-order");
-        service.refundPaidOrder(1001, "one", "refund", true, 501L);
+        service.refundPaidOrder(1001, "one", "refund", RefundCouponBinding.bound(501L));
         verify(userCouponMapper).returnAfterRefund(501, 1001, "one", 8L);
         verify(userCouponCacheService, times(2)).evictRefundWallet(1001L);
-        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "other-refund", true, 501L));
+        assertThrows(BizException.class, () -> service.refundPaidOrder(1001, "one", "other-refund", RefundCouponBinding.bound(501L)));
     }
 
     @Test
     void allowsCancelledHistoryWhenNoCouponWasBound() {
         var cancelled = settlement(8, 1001, "cancelled", 505, CouponEnums.SETTLEMENT_CANCELLED);
         when(settlementMapper.lockForRefund(1001L, "cancelled")).thenReturn(List.of(cancelled));
-        service.refundPaidOrder(1001L, "cancelled", "cancelled", false, null);
-        service.refundPaidOrder(1001L, "cancelled", "cancelled", null, null);
+        service.refundPaidOrder(1001L, "cancelled", "cancelled", RefundCouponBinding.unbound());
+        service.refundPaidOrder(1001L, "cancelled", "cancelled", RefundCouponBinding.unspecified());
         verify(userCouponCacheService, times(2)).evictRefundWallet(1001L);
         verify(userCouponMapper, never()).returnAfterRefund(anyLong(), anyLong(), eq("cancelled"), any());
     }
@@ -127,12 +128,12 @@ class CouponSettlementServiceImplTest {
         wallet.setStatus(CouponEnums.COUPON_USED);
         wallet.setOrderId("missing");
         when(userCouponMapper.lockWalletsForRefund(1001L, "missing", null)).thenReturn(List.of(wallet));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", false, null));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", null, null));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", true, 501L));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", RefundCouponBinding.unbound()));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", RefundCouponBinding.unspecified()));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", RefundCouponBinding.bound(501L)));
         var cancelled = settlement(8, 1001, "missing", 501, CouponEnums.SETTLEMENT_CANCELLED);
         when(settlementMapper.lockForRefund(1001L, "missing")).thenReturn(List.of(cancelled));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", true, 501L));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "missing", "missing", RefundCouponBinding.bound(501L)));
         verify(userCouponCacheService, never()).evictRefundWallet(1001L);
         verify(userCouponMapper, never()).returnAfterRefund(anyLong(), anyLong(), eq("missing"), any());
     }
@@ -141,11 +142,8 @@ class CouponSettlementServiceImplTest {
     void rejectsEventBindingThatContradictsOneActiveSettlement() {
         var active = settlement(9, 1001, "active", 501, CouponEnums.SETTLEMENT_SETTLED);
         when(settlementMapper.lockForRefund(1001L, "active")).thenReturn(List.of(active));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", false, null));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", true, 502L));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", true, null));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", true, 0L));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", null, 501L));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", RefundCouponBinding.unbound()));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "active", "active", RefundCouponBinding.bound(502L)));
         verify(settlementMapper, never()).refund(9, 1001, "active");
         verify(userCouponCacheService, never()).evictRefundWallet(1001L);
     }
@@ -155,10 +153,10 @@ class CouponSettlementServiceImplTest {
         var first = settlement(21, 1001, "conflict", 501, CouponEnums.SETTLEMENT_SETTLED);
         var second = settlement(22, 1001, "conflict", 502, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first, second));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", null, null));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", RefundCouponBinding.unspecified()));
         first.setOrderId("CONFLICT");
         when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", null, null));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", RefundCouponBinding.unspecified()));
         first.setOrderId("conflict");
         first.setStatus(CouponEnums.SETTLEMENT_REFUNDED);
         first.setRefundId("refund");
@@ -167,11 +165,11 @@ class CouponSettlementServiceImplTest {
         wallet.setOrderId("conflict");
         when(settlementMapper.lockForRefund(1001L, "conflict")).thenReturn(List.of(first));
         when(userCouponMapper.lockWalletsForRefund(1001L, "conflict", 501L)).thenReturn(List.of(wallet));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", null, null));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", RefundCouponBinding.unspecified()));
         wallet.setOrderId("reused");
         when(userCouponMapper.lockWalletsForRefund(1001L, "conflict", 501L))
                 .thenReturn(List.of(wallet, unusedDiscountCoupon(502L, 1001L)));
-        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", null, null));
+        assertThrows(RefundOrderConflict.class, () -> service.refundPaidOrder(1001L, "conflict", "refund", RefundCouponBinding.unspecified()));
         verify(settlementMapper, never()).refund(21, 1001, "refund");
         verify(userCouponMapper, never()).returnAfterRefund(501L, 1001L, "conflict", null);
     }

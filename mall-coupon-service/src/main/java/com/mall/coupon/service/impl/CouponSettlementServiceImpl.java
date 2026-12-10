@@ -7,6 +7,7 @@ import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.common.message.RefundCouponBinding;
 import com.mall.common.pricing.CouponPricing;
 import com.mall.common.pricing.CouponPricingResult;
 import com.mall.common.pricing.CouponPricingRule;
@@ -279,20 +280,23 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     @Override
-    public void refundPaidOrder(long userId, String orderId, String refundId, Boolean couponBound, Long couponId) {
-        transactionTemplate.executeWithoutResult(tx -> returnOriginalCoupon(userId, orderId, refundId, couponBound, couponId));
+    public void refundPaidOrder(long userId, String orderId, String refundId, RefundCouponBinding binding) {
+        Objects.requireNonNull(binding);
+        transactionTemplate.executeWithoutResult(tx -> returnOriginalCoupon(userId, orderId, refundId, binding));
         userCouponCacheService.evictRefundWallet(userId);
     }
 
-    private void returnOriginalCoupon(long userId, String orderId, String refundId, Boolean couponBound, Long couponId) {
+    private void returnOriginalCoupon(long userId, String orderId, String refundId, RefundCouponBinding binding) {
         var active = settlementMapper.lockForRefund(userId, orderId).stream()
                 .filter(row -> !Integer.valueOf(CouponEnums.SETTLEMENT_CANCELLED).equals(row.getStatus()))
                 .toList();
-        if (Boolean.TRUE.equals(couponBound)) {
-            if (couponId == null || couponId <= 0 || active.size() != 1 || !couponId.equals(active.get(0).getUserCouponId())) {
-                throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
-            }
-        } else if (couponId != null || active.size() > 1 || Boolean.FALSE.equals(couponBound) && !active.isEmpty()) {
+        boolean matches = switch (binding.kind()) {
+            case BOUND -> active.size() == 1
+                    && Long.valueOf(((RefundCouponBinding.Bound) binding).couponId()).equals(active.get(0).getUserCouponId());
+            case UNBOUND -> active.isEmpty();
+            case UNSPECIFIED -> active.size() <= 1;
+        };
+        if (!matches) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
         if (active.isEmpty()) {
@@ -309,7 +313,11 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         if (issuer != null && !issuer.equals(original.getOrderMerchantId())) {
             throw new RefundOrderConflict(ResultCode.COUPON_MERCHANT_MISMATCH);
         }
-        var wallet = onlyRefundWallet(userCouponMapper.lockWalletsForRefund(userId, orderId, original.getUserCouponId()));
+        var wallets = userCouponMapper.lockWalletsForRefund(userId, orderId, original.getUserCouponId());
+        if (wallets.size() != 1) {
+            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
+        }
+        var wallet = wallets.get(0);
         if (!original.getUserCouponId().equals(wallet.getId()) || !Objects.equals(issuer, wallet.getMerchantId())) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
@@ -323,18 +331,14 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
                 && Integer.valueOf(CouponEnums.COUPON_LOCKED).equals(wallet.getStatus());
         boolean used = Integer.valueOf(CouponEnums.SETTLEMENT_SETTLED).equals(original.getStatus())
                 && Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus());
-        if (!locked && !used || original.getRefundId() != null || !orderId.equals(wallet.getOrderId())
+        boolean refundable = locked || used;
+        if (!refundable || original.getRefundId() != null || !orderId.equals(wallet.getOrderId())
                 || settlementMapper.refund(original.getId(), userId, refundId) != 1) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
-        returnWallet(wallet, userId, orderId);
-    }
-
-    private UserCoupon onlyRefundWallet(List<UserCoupon> wallets) {
-        if (wallets.size() != 1) {
+        if (userCouponMapper.returnAfterRefund(wallet.getId(), userId, orderId, wallet.getMerchantId()) != 1) {
             throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
         }
-        return wallets.get(0);
     }
 
     private boolean releasedFromOrder(UserCoupon wallet, String orderId) {
@@ -345,12 +349,6 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         return StringUtils.hasText(wallet.getOrderId()) && !orderId.equals(wallet.getOrderId())
                 && (Integer.valueOf(CouponEnums.COUPON_LOCKED).equals(wallet.getStatus())
                 || Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus()));
-    }
-
-    private void returnWallet(UserCoupon wallet, long userId, String orderId) {
-        if (userCouponMapper.returnAfterRefund(wallet.getId(), userId, orderId, wallet.getMerchantId()) != 1) {
-            throw new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID);
-        }
     }
 
     @Override

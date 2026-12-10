@@ -18,7 +18,6 @@ public class OrderRefundedCouponConsumer {
             concurrency = "${mall.kafka.refund.concurrency:${spring.kafka.listener.concurrency:1}}",
             autoStartup = "${mall.kafka.refund.auto-startup:${spring.kafka.listener.auto-startup:true}}")
     public void accept(OrderRefundedMessage message) {
-        settlements.refundPaidOrder(message.getUserId(), message.getOrderId(), message.getRefundId(),
-                message.getCouponBound(), message.getCouponId());
+        settlements.refundPaidOrder(message.getUserId(), message.getOrderId(), message.getRefundId(), message.couponBinding());
     }
 }

@@ -1,5 +1,6 @@
 package com.mall.coupon.consumer;
 
+import com.mall.common.message.RefundCouponBinding;
 import com.mall.common.message.OrderRefundedMessage;
 import com.mall.coupon.service.CouponSettlementService;
 import org.junit.jupiter.api.Test;
@@ -18,6 +19,6 @@ class OrderRefundedCouponConsumerTest {
         event.setCouponBound(true);
         event.setCouponId(42L);
         new OrderRefundedCouponConsumer(settlements).accept(event);
-        verify(settlements).refundPaidOrder(9L, "origin", "refund", true, 42L);
+        verify(settlements).refundPaidOrder(9L, "origin", "refund", RefundCouponBinding.bound(42L));
     }
 }

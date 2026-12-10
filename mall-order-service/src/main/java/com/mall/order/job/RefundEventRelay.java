@@ -12,6 +12,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -40,46 +41,72 @@ public class RefundEventRelay {
 
     @Scheduled(fixedDelayString = "${mall.local-payments.refund-relay-ms:1000}")
     public void relay() {
-        var tasks = payments.dueRefundEvents();
-        var sends = tasks.stream().map(this::send).toList();
-        for (int index = 0; index < tasks.size(); index++) {
-            var task = tasks.get(index);
-            if (sends.get(index).join()) {
-                payments.deliveredRefund(task.userId(), task.orderId());
-            } else {
+        var events = new ArrayList<OrderRefundedMessage>();
+        for (var task : payments.dueRefundEvents()) {
+            var event = resolve(task);
+            if (event == null) {
                 payments.retryRefundEvent(task.userId(), task.orderId());
+            } else {
+                events.add(event);
+            }
+        }
+
+        var sends = events.stream().map(this::send).toList();
+        for (int index = 0; index < events.size(); index++) {
+            var event = events.get(index);
+            if (sends.get(index).join()) {
+                payments.deliveredRefund(event.getUserId(), event.getOrderId());
+            } else {
+                payments.retryRefundEvent(event.getUserId(), event.getOrderId());
             }
         }
     }
 
-    private CompletableFuture<Boolean> send(Delivery task) {
+    private OrderRefundedMessage resolve(Delivery task) {
         try {
             var order = orders.findOwned(task.orderId(), task.userId());
-            if (order == null) {
-                log.warn("Refund event order missing orderId={}", task.orderId());
+            if (order == null || !task.orderId().equals(order.getOrderId())
+                    || !Long.valueOf(task.userId()).equals(order.getUserId())) {
+                log.warn("Refund event order missing orderId={} userId={}", task.orderId(), task.userId());
                 missingOrder.increment();
-                return CompletableFuture.completedFuture(false);
+                return null;
+            }
+            Long couponId = order.getCouponId();
+            if (couponId != null && couponId <= 0) {
+                throw new IllegalStateException("Original order has a non-positive coupon ID");
             }
             var event = new OrderRefundedMessage();
             event.setUserId(task.userId());
             event.setOrderId(task.orderId());
             event.setRefundId(task.orderId());
-            event.setCouponBound(order.getCouponId() != null);
-            event.setCouponId(order.getCouponId());
-            return kafka.send(CommonConstant.MQ_TOPIC_ORDER_REFUNDED, task.orderId(), event)
+            event.setCouponBound(couponId != null);
+            event.setCouponId(couponId);
+            return event;
+        } catch (RuntimeException error) {
+            recordFailure(task.orderId(), task.userId(), "lookup", error);
+            return null;
+        }
+    }
+
+    private CompletableFuture<Boolean> send(OrderRefundedMessage event) {
+        try {
+            return kafka.send(CommonConstant.MQ_TOPIC_ORDER_REFUNDED, event.getOrderId(), event)
                     .orTimeout(5, TimeUnit.SECONDS).handle((ack, error) -> {
                         if (error != null) {
-                            log.warn("退款事件待重发 orderId={}", task.orderId(), error);
-                            failed.increment();
-                        } else {
-                            acknowledged.increment();
+                            recordFailure(event.getOrderId(), event.getUserId(), "send", error);
+                            return false;
                         }
-                        return error == null;
+                        acknowledged.increment();
+                        return true;
                     });
         } catch (RuntimeException error) {
-            log.warn("Refund event lookup or send failed orderId={}", task.orderId(), error);
-            failed.increment();
+            recordFailure(event.getOrderId(), event.getUserId(), "send", error);
             return CompletableFuture.completedFuture(false);
         }
+    }
+
+    private void recordFailure(String orderId, long userId, String phase, Throwable error) {
+        log.warn("Refund event {} failed orderId={} userId={}", phase, orderId, userId, error);
+        failed.increment();
     }
 }

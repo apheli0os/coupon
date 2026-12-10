@@ -60,7 +60,8 @@ final class RefundRecordConverter extends MessagingMessageConverter {
         if (bound.isMissingNode() && coupon.isMissingNode()) {
             return event;
         }
-        if (!bound.isBoolean() || !bound.booleanValue() && !coupon.isMissingNode() && !coupon.isNull()) {
+        boolean unboundWithCoupon = !bound.booleanValue() && !coupon.isMissingNode() && !coupon.isNull();
+        if (!bound.isBoolean() || unboundWithCoupon) {
             throw new InvalidRefundRecord("invalid_identifiers");
         }
         event.setCouponBound(bound.booleanValue());

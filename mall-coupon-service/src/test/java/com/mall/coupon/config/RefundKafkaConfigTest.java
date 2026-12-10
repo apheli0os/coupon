@@ -4,6 +4,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.config.JacksonConfig;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.OrderRefundedMessage;
+import com.mall.common.message.RefundCouponBinding;
 import com.mall.coupon.consumer.OrderRefundedCouponConsumer;
 import com.mall.coupon.domain.exception.RefundOrderConflict;
 import com.mall.coupon.service.CouponSettlementService;
@@ -57,7 +58,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -196,11 +196,11 @@ class RefundKafkaConfigTest {
                 assertTrue(producer.errorNext(new org.apache.kafka.common.KafkaException("no ACK")));
                 await().atMost(Duration.ofSeconds(10)).until(() -> producer.history().size() > 1);
                 assertEquals(1, consumer.committed.get());
-                verify(settlements, never()).refundPaidOrder(9, "c", "c", true, 42L);
+                verify(settlements, never()).refundPaidOrder(9, "c", "c", RefundCouponBinding.bound(42L));
                 assertTrue(producer.completeNext());
                 await().atMost(Duration.ofSeconds(10)).until(() -> consumer.committed.get() == 3);
-                verify(settlements).refundPaidOrder(9, "a", "a", null, null);
-                verify(settlements).refundPaidOrder(9, "c", "c", true, 42L);
+                verify(settlements).refundPaidOrder(9, "a", "a", RefundCouponBinding.unspecified());
+                verify(settlements).refundPaidOrder(9, "c", "c", RefundCouponBinding.bound(42L));
                 assertEquals(1, meters.counter("mall.coupon.refund.dlq", "reason", "invalid_json", "result", "failed").count());
                 assertEquals(1, meters.counter("mall.coupon.refund.dlq", "reason", "invalid_json", "result", "ack").count());
             } finally {
@@ -218,9 +218,9 @@ class RefundKafkaConfigTest {
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
-                .doNothing().when(settlements).refundPaidOrder(9, "db", "db", true, 42L);
+                .doNothing().when(settlements).refundPaidOrder(9, "db", "db", RefundCouponBinding.bound(42L));
         doThrow(new RefundOrderConflict(ResultCode.ORDER_STATUS_INVALID))
-                .when(settlements).refundPaidOrder(eq(9L), eq("conflict"), anyString(), isNull(), isNull());
+                .when(settlements).refundPaidOrder(eq(9L), eq("conflict"), anyString(), eq(RefundCouponBinding.unspecified()));
         var meters = new SimpleMeterRegistry();
         try (var producer = new RefundProducer(true);
              var publisher = publisher(producer, meters)) {
@@ -228,8 +228,8 @@ class RefundKafkaConfigTest {
             listener.start();
             try {
                 await().atMost(Duration.ofSeconds(15)).until(() -> consumer.committed.get() == 2);
-                verify(settlements, times(5)).refundPaidOrder(9, "db", "db", true, 42L);
-                verify(settlements, times(3)).refundPaidOrder(9, "conflict", "conflict", null, null);
+                verify(settlements, times(5)).refundPaidOrder(9, "db", "db", RefundCouponBinding.bound(42L));
+                verify(settlements, times(3)).refundPaidOrder(9, "conflict", "conflict", RefundCouponBinding.unspecified());
                 assertEquals(1, producer.history().size());
                 assertArrayEquals(body("conflict"), producer.history().get(0).value());
                 assertArrayEquals(utf8("order_conflict"),
