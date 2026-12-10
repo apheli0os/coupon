@@ -151,13 +151,20 @@ def corroborate_bytes(key_bytes, value, user_id, order_id):
         payload = json.loads(value or b"", object_pairs_hook=unique_fields)
     except (UnicodeError, json.JSONDecodeError):
         return
-    if isinstance(payload, dict):
-        for key, expected in (("userId", user_id), ("orderId", order_id), ("refundId", order_id)):
-            if key in payload:
-                actual = payload[key]
-                missing = actual is None or isinstance(actual, str) and not actual.strip()
-                require(missing or (type(actual) is type(expected) and actual == expected),
-                        f"original {key} differs from the ledger")
+    if not isinstance(payload, dict):
+        return
+    if "userId" in payload:
+        require(positive_user_id(payload["userId"]) == user_id, "original userId differs from the ledger")
+    for key in ("orderId", "refundId"):
+        actual = payload.get(key)
+        missing = actual is None or isinstance(actual, str) and not actual.strip()
+        require(missing or (type(actual) is str and actual == order_id), f"original {key} differs from the ledger")
+
+
+def positive_user_id(value):
+    if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,18}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 2**63 else None
 
 
 def unique_fields(pairs):

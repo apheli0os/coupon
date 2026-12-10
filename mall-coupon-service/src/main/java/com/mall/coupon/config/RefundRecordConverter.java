@@ -14,10 +14,12 @@ import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 final class RefundRecordConverter extends MessagingMessageConverter {
     static final Set<String> FORMAT_FAILURES = Set.of("wrong_type", "missing_value", "invalid_json", "wrong_shape", "invalid_identifiers");
     private static final byte[] REFUND_TYPE = OrderRefundedMessage.class.getName().getBytes(StandardCharsets.UTF_8);
+    private static final Pattern DECIMAL_USER_ID = Pattern.compile("[1-9][0-9]{0,18}");
     private static final ObjectReader JSON = new ObjectMapper().reader()
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
@@ -43,18 +45,31 @@ final class RefundRecordConverter extends MessagingMessageConverter {
         if (json == null || !json.isObject()) {
             throw new InvalidRefundRecord("wrong_shape");
         }
-        var user = json.path("userId");
+        long userId = userId(json.path("userId"));
         var order = json.path("orderId");
         var refund = json.path("refundId");
-        if (!user.isIntegralNumber() || !user.canConvertToLong() || user.longValue() <= 0
-                || !validId(order, 64) || !validId(refund, 96)) {
+        if (!validId(order, 64) || !validId(refund, 96)) {
             throw new InvalidRefundRecord("invalid_identifiers");
         }
         var event = new OrderRefundedMessage();
-        event.setUserId(user.longValue());
+        event.setUserId(userId);
         event.setOrderId(order.textValue());
         event.setRefundId(refund.textValue());
         return event;
+    }
+
+    private long userId(JsonNode user) {
+        if (user.isIntegralNumber() && user.canConvertToLong() && user.longValue() > 0) {
+            return user.longValue();
+        }
+        if (user.isTextual() && DECIMAL_USER_ID.matcher(user.textValue()).matches()) {
+            try {
+                return Long.parseLong(user.textValue());
+            } catch (NumberFormatException overflow) {
+                throw new InvalidRefundRecord("invalid_identifiers");
+            }
+        }
+        throw new InvalidRefundRecord("invalid_identifiers");
     }
 
     private boolean validId(JsonNode node, int maxLength) {

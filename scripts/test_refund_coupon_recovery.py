@@ -61,6 +61,7 @@ class RefundCouponRecoveryTest(unittest.TestCase):
                 patch.object(recovery, "read_coupon", return_value=("PENDING", [self.settlement], [self.wallet])),
                 patch.object(recovery, "emit") as emit,
             ):
+                self.message.value.return_value = b'{"userId":"13","orderId":"order-a"}'
                 recovery.run(self.args(path, "dlq", "1", "9", "13", "order-a"), self.kafka, self.connect)
                 self.kafka.Producer.assert_not_called()
                 with self.assertRaisesRegex(ValueError, "confirmation differs"):
@@ -107,6 +108,25 @@ class RefundCouponRecoveryTest(unittest.TestCase):
         self.assertEqual("PENDING_LEGACY", recovery.classify(self.receipt, [], [platform]))
         self.assertEqual("LEGACY_RELEASED", recovery.classify(self.receipt, [], [{**platform, "order_id": "other", "status": 3}]))
         self.assertEqual("NO_COUPON", recovery.classify({**self.receipt, "coupon_id": None}, [], []))
+
+    def test_refund_user_identity_accepts_both_exact_wire_encodings(self):
+        user = 2**63 - 1
+        for token in (str(user), f'"{user}"'):
+            with self.subTest(token=token):
+                payload = f'{{"userId":{token},"orderId":"00013","refundId":"00013"}}'.encode()
+                recovery.corroborate_bytes(b"00013", payload, user, "00013")
+                with self.assertRaisesRegex(ValueError, "original userId differs"):
+                    recovery.corroborate_bytes(b"00013", payload, user - 1, "00013")
+
+    def test_refund_user_identity_rejects_ambiguous_invalid_or_untrusted_types(self):
+        for token in ('9223372036854775808', '"9223372036854775808"', '0', '"0"', '-1', '"-1"',
+                      '13.0', '13e0', '"13.0"', '"13e0"', 'true', 'false', 'null', '""', '" "',
+                      '"013"', '"+13"', '" 13"', '"13 "', '"\\u0661\\u0663"', '"1_3"'):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "original userId differs"):
+                recovery.corroborate_bytes(b"order-a", f'{{"userId":{token}}}'.encode(), 13, "order-a")
+        for name in ("orderId", "refundId"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"original {name} differs"):
+                recovery.corroborate_bytes(b"00013", f'{{"{name}":13}}'.encode(), 13, "00013")
 
     def test_finds_physical_dlq_offset_from_the_original_position(self):
         consumer = self.kafka.Consumer.return_value

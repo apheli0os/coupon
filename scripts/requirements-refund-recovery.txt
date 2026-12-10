@@ -1,0 +1,2 @@
+confluent-kafka==2.14.2
+mysql-connector-python==9.7.0

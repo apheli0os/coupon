@@ -1,6 +1,7 @@
 package com.mall.coupon.config;
 
 import com.mall.common.ResultCode;
+import com.mall.common.config.JacksonConfig;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.OrderRefundedMessage;
 import com.mall.coupon.consumer.OrderRefundedCouponConsumer;
@@ -21,6 +22,7 @@ import org.springframework.boot.autoconfigure.kafka.ConcurrentKafkaListenerConta
 import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
 import org.springframework.boot.autoconfigure.kafka.KafkaProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.config.MethodKafkaListenerEndpoint;
@@ -112,17 +114,46 @@ class RefundKafkaConfigTest {
         assertInvalid(converter, record(0, "a", utf8("null")), "wrong_shape");
         assertInvalid(converter, record(0, "a", utf8("{}{}")), "invalid_json");
         assertInvalid(converter, record(0, "a", utf8("{\"userId\":9,\"orderId\":\"a\"}")), "invalid_identifiers");
-        assertInvalid(converter, record(0, "a", utf8("{\"userId\":\"9\",\"orderId\":\"a\",\"refundId\":\"a\"}")),
-                "invalid_identifiers");
+        assertInvalid(converter, record(0, "a", utf8("{\"userId\":9,\"orderId\":13,\"refundId\":\"a\"}")), "invalid_identifiers");
+        assertInvalid(converter, record(0, "a", utf8("{\"userId\":9,\"orderId\":\"a\",\"refundId\":13}")), "invalid_identifiers");
         var typed = record(0, "a", body("a"));
         typed.headers().add(AbstractJavaTypeMapper.DEFAULT_CLASSID_FIELD_NAME, utf8(OrderRefundedMessage.class.getName()));
         assertEquals("a", converter.extractAndConvertValue(typed, OrderRefundedMessage.class).getOrderId());
     }
 
     @Test
+    void acceptsBothRealKafkaAndApplicationMapperUserIdsWithoutRoundingOrRewritingBytes() throws Exception {
+        var converter = new RefundRecordConverter();
+        var event = refund(Long.MAX_VALUE, "00013", "refund-00013");
+        try (var serializer = new JsonSerializer<OrderRefundedMessage>()) {
+            byte[] kafkaBytes = serializer.serialize(SOURCE.topic(), event);
+            byte[] appBytes = applicationBytes(event);
+            assertTrue(new String(kafkaBytes, StandardCharsets.UTF_8).contains("\"userId\":9223372036854775807"));
+            assertTrue(new String(appBytes, StandardCharsets.UTF_8).contains("\"userId\":\"9223372036854775807\""));
+            for (byte[] bytes : List.of(kafkaBytes, appBytes)) {
+                byte[] original = bytes.clone();
+                assertEquals(event, converter.extractAndConvertValue(record(0, "00013", bytes), OrderRefundedMessage.class));
+                assertArrayEquals(original, bytes);
+            }
+        }
+    }
+
+    @Test
+    void rejectsOutOfRangeAndNonCanonicalUserIds() {
+        var converter = new RefundRecordConverter();
+        for (String token : List.of("9223372036854775808", "\"9223372036854775808\"", "0", "\"0\"", "-1", "\"-1\"",
+                "1.0", "1e0", "\"1.0\"", "\"1e0\"", "true", "false", "null", "\"\"", "\" \"", "\"01\"", "\"+1\"",
+                "\" 1\"", "\"1 \"", "\"\\u0661\"", "\"1_0\"")) {
+            byte[] body = utf8("{\"userId\":" + token + ",\"orderId\":\"a\",\"refundId\":\"a\"}");
+            assertInvalid(converter, record(0, "a", body), "invalid_identifiers");
+        }
+    }
+
+    @Test
     void onePollContinuesAfterThePoisonRecordHasAnAcknowledgedDeadLetter() throws Exception {
         var poison = new byte[]{(byte) 0xff, 0x00, 0x01};
-        var consumer = new RefundPoll(List.of(record(0, "a", body("a")), record(1, "b", poison), record(2, "c", body("c"))));
+        var consumer = new RefundPoll(List.of(record(0, "a", body("a")), record(1, "b", poison),
+                record(2, "c", applicationBytes(refund(9L, "c", "c")))));
         var settlements = mock(CouponSettlementService.class);
         var meters = new SimpleMeterRegistry();
         try (var producer = new RefundProducer(false);
@@ -159,7 +190,8 @@ class RefundKafkaConfigTest {
 
     @Test
     void orderConflictHasABudgetAndInfrastructureDoesNot() throws Exception {
-        var consumer = new RefundPoll(List.of(record(0, "db", body("db")), record(1, "conflict", body("conflict"))));
+        var consumer = new RefundPoll(List.of(record(0, "db", applicationBytes(refund(9L, "db", "db"))),
+                record(1, "conflict", body("conflict"))));
         var settlements = mock(CouponSettlementService.class);
         doThrow(new CannotCreateTransactionException("database unavailable"))
                 .doThrow(new CannotCreateTransactionException("database unavailable"))
@@ -185,6 +217,20 @@ class RefundKafkaConfigTest {
                 listener.stop();
             }
         }
+    }
+
+    private static OrderRefundedMessage refund(long user, String order, String refund) {
+        var event = new OrderRefundedMessage();
+        event.setUserId(user);
+        event.setOrderId(order);
+        event.setRefundId(refund);
+        return event;
+    }
+
+    private static byte[] applicationBytes(OrderRefundedMessage event) throws Exception {
+        var builder = Jackson2ObjectMapperBuilder.json();
+        new JacksonConfig().longToStringCustomizer().customize(builder);
+        return builder.build().writeValueAsBytes(event);
     }
 
     private static void assertInvalid(RefundRecordConverter converter, ConsumerRecord<byte[], byte[]> record, String reason) {

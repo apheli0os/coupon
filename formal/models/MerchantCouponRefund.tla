@@ -10,10 +10,15 @@ vars == <<issuer, ledger, wallet, bound, scenario, dbUp, dlqUp,
 
 First == IF issuer = 2 THEN 2 ELSE 1
 Second == 3 - First
-NeedsRepair == scenario \in {"conflict", "verified_malformed"}
+Kind == scenario.kind
+SupportedEncodings == {"kafka_number", "application_decimal"}
+EncodingAt(i) == CASE i = 1 -> scenario.firstEncoding
+                     [] i = 2 /\ Kind # "conflict" -> "invalid"
+                     [] OTHER -> scenario.lastEncoding
+NeedsRepair == Kind \in {"conflict", "verified_malformed"}
 OrderAt(i) == CASE i = 1 -> First
                  [] i = 2 /\ NeedsRepair -> Second
-                 [] i = 3 /\ scenario = "malformed" /\ issuer = 0 -> Second
+                 [] i = 3 /\ Kind = "malformed" /\ issuer = 0 -> Second
                  [] i = 3 -> First
                  [] OTHER -> 0
 LedgerAt(i) == IF OrderAt(i) = 0 THEN "malformed" ELSE ledger[OrderAt(i)]
@@ -22,7 +27,8 @@ Init ==
     /\ issuer \in {0, 1, 2}
     /\ ledger = [o \in Orders |-> "new"]
     /\ wallet = "available" /\ bound = 0
-    /\ scenario \in (IF issuer = 0 THEN {"malformed", "conflict", "verified_malformed"} ELSE {"malformed"})
+    /\ scenario \in [kind : IF issuer = 0 THEN {"malformed", "conflict", "verified_malformed"} ELSE {"malformed"},
+                     firstEncoding : SupportedEncodings, lastEncoding : SupportedEncodings]
     /\ dbUp \in BOOLEAN /\ dlqUp \in BOOLEAN
     /\ accepted = 0 /\ offset = 0 /\ handled = FALSE
     /\ isolated = {} /\ replay = "none" /\ redelivered = {}
@@ -56,12 +62,14 @@ Refund(o) ==
 
 ApplySource ==
     /\ offset < accepted /\ ~handled /\ offset + 1 # 2 /\ dbUp
+    /\ EncodingAt(offset + 1) \in SupportedEncodings
     /\ Refund(OrderAt(offset + 1))
     /\ handled' = TRUE
     /\ UNCHANGED <<issuer, scenario, dbUp, dlqUp, accepted, offset, isolated, replay, redelivered>>
 
 AckIsolation ==
     /\ offset = 1 /\ offset < accepted /\ ~handled /\ dlqUp
+    /\ (EncodingAt(2) = "invalid" \/ Kind = "conflict")
     /\ isolated' = isolated \cup {2}
     /\ handled' = TRUE
     /\ UNCHANGED <<issuer, ledger, wallet, bound, scenario, dbUp, dlqUp, accepted, offset, replay, redelivered>>
@@ -117,12 +125,13 @@ WalletMatches == /\ (bound = 0) <=> (wallet = "available")
 OffsetEvidence == \A i \in 1..offset :
                     i \in isolated \/ LedgerAt(i) = "refunded"
 ReplayEvidence == replay # "none" => /\ 2 \in isolated /\ offset = 3 /\ NeedsRepair
+CompatibleEncodingsNotIsolated == \A i \in isolated : EncodingAt(i) = "invalid" \/ (i = 2 /\ Kind = "conflict")
 RefundFinal == \A o \in Orders : [](ledger[o] = "refunded" => [](ledger[o] = "refunded"))
 AcceptedRefundReturns == \A i \in Positions :
     (accepted >= i /\ OrderAt(i) \in Orders) ~> (LedgerAt(i) = "refunded")
-MalformedFlowCompletes == (scenario = "malformed") => <>(offset = 3 /\ 2 \in isolated)
-ConflictWaitsForRepair == (scenario = "conflict") => <>(offset = 3 /\ 2 \in isolated /\ replay = "none")
-ConflictFlowCompletes == (scenario = "conflict") => <>(offset = 3 /\ replay = "applied" /\ ledger[Second] = "refunded")
-CorruptRefundFlowCompletes == (scenario = "verified_malformed") =>
+MalformedFlowCompletes == (Kind = "malformed") => <>(offset = 3 /\ 2 \in isolated)
+ConflictWaitsForRepair == (Kind = "conflict") => <>(offset = 3 /\ 2 \in isolated /\ replay = "none")
+ConflictFlowCompletes == (Kind = "conflict") => <>(offset = 3 /\ replay = "applied" /\ ledger[Second] = "refunded")
+CorruptRefundFlowCompletes == (Kind = "verified_malformed") =>
     <>(2 \in isolated /\ replay = "applied" /\ ledger[Second] = "refunded")
 ====

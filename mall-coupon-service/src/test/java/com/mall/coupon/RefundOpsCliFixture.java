@@ -40,9 +40,15 @@ final class RefundOpsCliFixture {
         python = System.getProperty("os.name").startsWith("Windows") ? "python" : "python3";
         json.writeValue(connection.toFile(), Map.of("layout", "ordinary", "kafka", Map.of("bootstrap.servers", bootstrap),
                 "order", List.of(mysql), "coupon", List.of(mysql)));
+        var runtime = invoke(15, 0, List.of(python, "-c",
+                "import sys, sysconfig; print(sys.version.split()[0], sysconfig.get_platform(), sys.executable)"));
+        log.info("Refund A5 Python runtime {}", String.join(" ", runtime));
         invoke(120, 0, List.of(python, "-m", "pip", "install", "--target", libraries.toString(),
-                "--no-cache-dir", "--disable-pip-version-check", "--only-binary=:all:",
-                "confluent-kafka==2.8.2", "mysql-connector-python==9.2.0"));
+                "--no-cache-dir", "--no-compile", "--disable-pip-version-check", "--only-binary=:all:",
+                "--requirement", workspace.resolve("scripts/requirements-refund-recovery.txt").toString()));
+        var dependencies = invoke(15, 0, List.of(python, "-c",
+                "import confluent_kafka, mysql.connector; print(confluent_kafka.__version__, mysql.connector.__version__)"));
+        log.info("Refund A5 connector versions {}", String.join(" ", dependencies));
     }
 
     private static Path findWorkspace() {

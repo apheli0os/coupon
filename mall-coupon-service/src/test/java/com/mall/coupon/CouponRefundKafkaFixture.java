@@ -79,6 +79,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     private static final String SOURCE = CommonConstant.MQ_TOPIC_ORDER_REFUNDED;
     private static final String DLQ = CommonConstant.MQ_TOPIC_COUPON_ORDER_REFUNDED_DLQ;
     private static final String GROUP = CommonConstant.MQ_GROUP_COUPON_ORDER_REFUNDED;
+    private static final long REFUND_FIXTURE_TEMPLATE = 94001L;
     private static final Duration TIMEOUT = Duration.ofSeconds(35);
     private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CouponRefundKafkaFixture.class);
 
@@ -155,38 +156,40 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         String badKey = "w1-dlq-bad";
         long dlqStart = end(DLQ, partition);
         double priorFailures = counter("mall.coupon.refund.dlq", "result", "failed");
-        setDlqMinIsr(2);
         listener.stop();
-        var b = send(partition, badKey, poison, OrderRefundedMessage.class);
-        var c = send(partition, later);
-        var healthyOther = send(1, otherPartition);
-        var fault = new CommitWindow(b);
-        factory.getConsumerFactory().addPostProcessor(fault);
+        int originalMinIsr = dlqMinIsr();
+        assertEquals(1, originalMinIsr);
+        await().atMost(TIMEOUT).until(() -> dlqInSyncReplicas(partition) == 1);
         try {
-            listener.start();
-            awaitCommit(healthyOther);
-            assertReturned(otherPartition);
-            await().atMost(TIMEOUT).until(() -> counter("mall.coupon.refund.dlq", "result", "failed") > priorFailures);
-            assertTrue(committed(b) <= b.offset());
-            assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
-            assertEquals(dlqStart, end(DLQ, partition));
-            setDlqMinIsr(1);
-            fault.stopAtAttempt(listener);
-            assertTrue(committed(b) <= b.offset());
-            assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
-            long acknowledgedBeforeRestart = end(DLQ, partition);
-            assertTrue(acknowledgedBeforeRestart > dlqStart);
-            assertDeadLetter(readDlq(partition, dlqStart), b, badKey, poison, "invalid_json");
-            factory.getConsumerFactory().removePostProcessor(fault);
+            setDlqMinIsr(2);
+            var b = send(partition, badKey, poison, OrderRefundedMessage.class);
+            var c = send(partition, later);
+            var healthyOther = send(1, otherPartition);
+            long acknowledgedBeforeRestart;
+            try (var fault = new CommitWindow(b, listener, factory)) {
+                listener.start();
+                awaitCommit(healthyOther);
+                assertReturned(otherPartition);
+                await().alias("DLQ publish fails with insufficient ISR").atMost(TIMEOUT)
+                        .until(() -> counter("mall.coupon.refund.dlq", "result", "failed") > priorFailures);
+                assertTrue(committed(b) <= b.offset());
+                assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
+                assertEquals(dlqStart, end(DLQ, partition));
+                setDlqMinIsr(originalMinIsr);
+                fault.stopAtAttempt();
+                assertTrue(committed(b) <= b.offset());
+                assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(later).getStatus());
+                acknowledgedBeforeRestart = end(DLQ, partition);
+                assertTrue(acknowledgedBeforeRestart > dlqStart);
+                assertDeadLetter(readDlq(partition, dlqStart), b, badKey, poison, "invalid_json");
+            }
             listener.start();
             awaitCommit(c);
             assertReturned(later);
             assertTrue(end(DLQ, partition) > acknowledgedBeforeRestart);
             assertDeadLetter(readDlq(partition, acknowledgedBeforeRestart), b, badKey, poison, "invalid_json");
         } finally {
-            fault.release.countDown();
-            factory.getConsumerFactory().removePostProcessor(fault);
-            setDlqMinIsr(1);
+            setDlqMinIsr(originalMinIsr);
         }
     }
 
@@ -203,26 +206,28 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
                   END IF;
                 END
                 """);
-        listener.stop();
-        var notice = send(1, hold.order(), payload, OrderRefundedMessage.class);
-        var fault = new CommitWindow(notice);
-        factory.getConsumerFactory().addPostProcessor(fault);
         try {
-            listener.start();
-            await().atMost(TIMEOUT).until(() -> counter("mall.coupon.refund.delivery.failure", "reason", "infrastructure")
-                    >= priorFailures + 4);
-            assertTrue(committed(notice) <= notice.offset());
-            assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(hold).getStatus());
-            assertEquals(CouponEnums.COUPON_USED, wallet(hold).getStatus());
-            jdbc.execute("DROP TRIGGER fixture_refund_db_failure");
-            long releasedAt = System.nanoTime();
-            fault.stopAtAttempt(listener);
-            assertTrue(committed(notice) <= notice.offset());
-            assertReturned(hold);
-            var returned = wallet(hold).getUpdateTime();
-            var receipt = row(hold).getUpdateTime();
-            awaitLaterDatabaseTime(receipt, returned);
-            factory.getConsumerFactory().removePostProcessor(fault);
+            listener.stop();
+            var notice = send(1, hold.order(), payload, OrderRefundedMessage.class);
+            LocalDateTime returned;
+            LocalDateTime receipt;
+            long releasedAt;
+            try (var fault = new CommitWindow(notice, listener, factory)) {
+                listener.start();
+                await().alias("same paid refund retries its MySQL transaction four times").atMost(TIMEOUT)
+                        .until(() -> counter("mall.coupon.refund.delivery.failure", "reason", "infrastructure") >= priorFailures + 4);
+                assertTrue(committed(notice) <= notice.offset());
+                assertEquals(CouponEnums.SETTLEMENT_SETTLED, row(hold).getStatus());
+                assertEquals(CouponEnums.COUPON_USED, wallet(hold).getStatus());
+                jdbc.execute("DROP TRIGGER fixture_refund_db_failure");
+                releasedAt = System.nanoTime();
+                fault.stopAtAttempt();
+                assertTrue(committed(notice) <= notice.offset());
+                assertReturned(hold);
+                returned = wallet(hold).getUpdateTime();
+                receipt = row(hold).getUpdateTime();
+                awaitLaterDatabaseTime(receipt, returned);
+            }
             listener.start();
             awaitCommit(notice);
             assertEquals(returned, wallet(hold).getUpdateTime());
@@ -230,8 +235,6 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
             assertEquals(dlqStart, end(DLQ, 1));
             log.info("Refund acceptance database release through replay commit ms={}", elapsedMillis(releasedAt));
         } finally {
-            fault.release.countDown();
-            factory.getConsumerFactory().removePostProcessor(fault);
             jdbc.execute("DROP TRIGGER IF EXISTS fixture_refund_db_failure");
         }
     }
@@ -520,10 +523,25 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     }
 
     private void setDlqMinIsr(int threshold) throws Exception {
-        var topic = new ConfigResource(ConfigResource.Type.TOPIC, DLQ);
         var update = new AlterConfigOp(new ConfigEntry(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG, Integer.toString(threshold)),
                 AlterConfigOp.OpType.SET);
-        admin.incrementalAlterConfigs(Map.of(topic, List.of(update))).all().get(10, TimeUnit.SECONDS);
+        admin.incrementalAlterConfigs(Map.of(dlqConfigResource(), List.of(update))).all().get(10, TimeUnit.SECONDS);
+        await().alias("DLQ min.insync.replicas observed as " + threshold).atMost(TIMEOUT).until(() -> dlqMinIsr() == threshold);
+    }
+
+    private int dlqMinIsr() throws Exception {
+        var topic = dlqConfigResource();
+        var config = admin.describeConfigs(List.of(topic)).values().get(topic).get(5, TimeUnit.SECONDS);
+        return Integer.parseInt(config.get(TopicConfig.MIN_IN_SYNC_REPLICAS_CONFIG).value());
+    }
+
+    private static ConfigResource dlqConfigResource() {
+        return new ConfigResource(ConfigResource.Type.TOPIC, DLQ);
+    }
+
+    private int dlqInSyncReplicas(int partition) throws Exception {
+        return admin.describeTopics(List.of(DLQ)).topicNameValues().get(DLQ).get(5, TimeUnit.SECONDS)
+                .partitions().get(partition).isr().size();
     }
 
     private double counter(String name, String tag, String value) {
@@ -549,7 +567,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         row.setUserCouponId(hold.coupon());
         row.setIssuerMerchantId(issuer);
         row.setOrderMerchantId(issuer);
-        row.setTemplateId(1001L);
+        row.setTemplateId(REFUND_FIXTURE_TEMPLATE);
         row.setStatus(paid ? CouponEnums.SETTLEMENT_SETTLED : CouponEnums.SETTLEMENT_LOCKED);
         row.setOrderAmount(BigDecimal.TEN);
         row.setDiscountAmount(BigDecimal.ONE);
@@ -567,7 +585,7 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         var wallet = new UserCoupon();
         wallet.setId(hold.coupon());
         wallet.setUserId(hold.user());
-        wallet.setTemplateId(1001L);
+        wallet.setTemplateId(REFUND_FIXTURE_TEMPLATE);
         wallet.setMerchantId(hold.issuer());
         wallet.setCouponName("Refund fixture");
         wallet.setType(CouponEnums.TYPE_FIXED);
@@ -596,9 +614,11 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         assertEquals(hold.order(), row.getRefundId());
         assertEquals(hold.issuer(), row.getIssuerMerchantId());
         assertEquals(hold.issuer(), row.getOrderMerchantId());
+        assertEquals(REFUND_FIXTURE_TEMPLATE, row.getTemplateId());
         var wallet = wallet(hold);
         assertEquals(hold.expired() ? CouponEnums.COUPON_EXPIRED : CouponEnums.COUPON_UNUSED, wallet.getStatus());
         assertEquals(hold.issuer(), wallet.getMerchantId());
+        assertEquals(REFUND_FIXTURE_TEMPLATE, wallet.getTemplateId());
         assertNull(wallet.getOrderId());
         assertNull(wallet.getUseTime());
     }
@@ -622,7 +642,8 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
     }
 
     private void awaitCommit(RecordMetadata record) {
-        await().atMost(TIMEOUT).until(() -> committed(record) > record.offset());
+        await().alias("refund group commit beyond " + record.topic() + "/" + record.partition() + "@" + record.offset())
+                .atMost(TIMEOUT).until(() -> committed(record) > record.offset());
     }
 
     private long committed(RecordMetadata record) throws Exception {
@@ -654,11 +675,16 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
                 new ByteArrayDeserializer(), new ByteArrayDeserializer())) {
             consumer.assign(List.of(location));
             consumer.seek(location, offset);
-            var records = consumer.poll(Duration.ofSeconds(10)).records(location);
-            assertTrue(!records.isEmpty());
-            var record = records.get(0);
-            assertEquals(offset, record.offset());
-            return record;
+            long deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (System.nanoTime() < deadline) {
+                var records = consumer.poll(Duration.ofMillis(250)).records(location);
+                if (!records.isEmpty()) {
+                    var record = records.get(0);
+                    assertEquals(offset, record.offset());
+                    return record;
+                }
+            }
+            throw new AssertionError("No record at " + location + "@" + offset);
         }
     }
 
@@ -703,18 +729,29 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         }
     }
 
-    private static class CommitWindow implements ConsumerPostProcessor<Object, Object> {
+    static final class CommitWindow implements ConsumerPostProcessor<Object, Object>, AutoCloseable {
         private final TopicPartition partition;
         private final long sourceOffset;
+        private final MessageListenerContainer listener;
+        private final ConcurrentKafkaListenerContainerFactory<Object, Object> factory;
+        private final boolean previousStopImmediate;
         private final CountDownLatch attempted = new CountDownLatch(1);
         private final CountDownLatch release = new CountDownLatch(1);
+        private final AtomicBoolean armed = new AtomicBoolean(true);
 
-        CommitWindow(RecordMetadata record) {
+        CommitWindow(RecordMetadata record, MessageListenerContainer listener,
+                     ConcurrentKafkaListenerContainerFactory<Object, Object> factory) {
             partition = new TopicPartition(record.topic(), record.partition());
             sourceOffset = record.offset();
+            this.listener = listener;
+            this.factory = factory;
+            var properties = listener.getContainerProperties();
+            previousStopImmediate = properties.isStopImmediate();
+            properties.setStopImmediate(true);
+            factory.getConsumerFactory().addPostProcessor(this);
         }
 
-        void stopAtAttempt(MessageListenerContainer listener) throws InterruptedException {
+        void stopAtAttempt() throws InterruptedException {
             assertTrue(attempted.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS));
             var stopped = new CountDownLatch(1);
             listener.stop(stopped::countDown);
@@ -723,11 +760,25 @@ final class CouponRefundKafkaFixture implements AutoCloseable {
         }
 
         @Override
+        public void close() {
+            release.countDown();
+            try {
+                if (listener.isRunning()) {
+                    listener.stop();
+                }
+            } finally {
+                armed.set(false);
+                factory.getConsumerFactory().removePostProcessor(this);
+                listener.getContainerProperties().setStopImmediate(previousStopImmediate);
+            }
+        }
+
+        @Override
         @SuppressWarnings("unchecked")
         public Consumer<Object, Object> apply(Consumer<Object, Object> delegate) {
             return (Consumer<Object, Object>) Proxy.newProxyInstance(Consumer.class.getClassLoader(), new Class<?>[]{Consumer.class},
                     (proxy, method, args) -> {
-                        if ("commitSync".equals(method.getName()) && args != null && args[0] instanceof Map<?, ?> offsets
+                        if (armed.get() && "commitSync".equals(method.getName()) && args != null && args[0] instanceof Map<?, ?> offsets
                                 && offsets.get(partition) instanceof OffsetAndMetadata change && change.offset() > sourceOffset) {
                             attempted.countDown();
                             assertTrue(release.await(TIMEOUT.toSeconds(), TimeUnit.SECONDS));
