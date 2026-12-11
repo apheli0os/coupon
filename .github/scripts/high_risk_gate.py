@@ -11,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 APPROVAL_LABEL = "approved-high-risk"
+WORKFLOW_PATH = ".github/workflows/high-risk-gate.yml"
 WORKFLOW_NAME = "High-Risk Gate (Commit Approval)"
 HIGH_RISK_PATH = re.compile(rb"^(?:sql/|\.github/|AGENTS\.md\Z|config/(?:checkstyle|spotbugs)/)|(?:^|/)db/migration/")
 APPROVAL_INVALIDATORS = {"head_ref_force_pushed", "head_ref_deleted", "head_ref_restored", "base_ref_changed", "reopened"}
@@ -103,11 +104,20 @@ def latest_owner_label(pull: dict, events: Iterator[dict], owner_id: int) -> Lab
     return LabelApplication(label["id"], event["id"], latest)
 
 
-def has_recorded_approval(runs: Iterator[dict], number: int, head: str, owner_id: int,
-                                 label: LabelApplication) -> bool:
-    name = f"High-Risk Gate approval {number}/{label.label_id}/{head}"
-    return any(run["event"] == "pull_request" and run["name"] == WORKFLOW_NAME and run["display_title"] == name
-               and run["head_sha"] == head and run["actor"]["id"] == owner_id and run["created_at"] >= label.created_at for run in runs)
+def has_recorded_approval(runs: Iterator[dict], workflow_id: int, number: int, head: str,
+                          owner_id: int, label: LabelApplication) -> bool:
+    title = f"High-Risk Gate approval {number}/{label.label_id}/{head}"
+    return any(
+        run["workflow_id"] == workflow_id
+        and run["path"].partition("@")[0] == WORKFLOW_PATH
+        and run["event"] == "pull_request"
+        and run["name"] in (WORKFLOW_NAME, title)
+        and run["display_title"] == title
+        and run["head_sha"] == head
+        and run["actor"]["id"] == owner_id
+        and run["created_at"] >= label.created_at
+        for run in runs
+    )
 
 
 def evaluate(github: GitHub, directory: Path, number: int, run_id: int, merge_sha: str) -> None:
@@ -124,11 +134,15 @@ def evaluate(github: GitHub, directory: Path, number: int, run_id: int, merge_sh
     label = latest_owner_label(pull, github.pages(f"/issues/{number}/events"), owner["id"])
     if label is None:
         raise GateError(f"Owner must apply {APPROVAL_LABEL} to the current revision.")
+    workflow = github.get("/actions/workflows/high-risk-gate.yml")
+    if workflow["path"] != WORKFLOW_PATH:
+        raise GateError("GitHub returned an unexpected high-risk gate workflow.")
+    workflow_id = int(workflow["id"])
     run = github.get(f"/actions/runs/{run_id}")
-    runs = github.pages("/actions/workflows/high-risk-gate.yml/runs", "workflow_runs", event="pull_request",
+    runs = github.pages(f"/actions/workflows/{workflow_id}/runs", "workflow_runs", event="pull_request",
                        actor=owner["login"], head_sha=head, created=f">={label.created_at}")
-    recorded = (has_recorded_approval(iter([run]), number, head, owner["id"], label)
-                or has_recorded_approval(runs, number, head, owner["id"], label))
+    recorded = (has_recorded_approval(iter([run]), workflow_id, number, head, owner["id"], label)
+                or has_recorded_approval(runs, workflow_id, number, head, owner["id"], label))
     if owner["type"] != "User" or not recorded:
         raise GateError(f"Owner must reapply {APPROVAL_LABEL} after reviewing the current head commit.")
 

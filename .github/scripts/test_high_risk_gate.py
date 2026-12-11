@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from high_risk_gate import (
     APPROVAL_LABEL,
     WORKFLOW_NAME,
+    WORKFLOW_PATH,
     GateError,
     LabelApplication,
     changed_high_risk_paths,
@@ -25,6 +26,7 @@ REPOSITORY_ID = 9
 OWNER_ID = 17
 PULL_NUMBER = 25
 LABEL_ID = 27
+WORKFLOW_ID = 31
 
 
 def timestamp(second: int) -> str:
@@ -49,8 +51,9 @@ def pull_request(head: str = HEAD, base: str = BASE, labeled: bool = True, numbe
 
 
 def workflow_run(head: str = HEAD, actor: int = OWNER_ID, number: int = PULL_NUMBER, created: int = 12) -> dict:
-    return {"event": "pull_request", "name": WORKFLOW_NAME,
-            "display_title": f"High-Risk Gate approval {number}/{LABEL_ID}/{head}",
+    title = f"High-Risk Gate approval {number}/{LABEL_ID}/{head}"
+    return {"event": "pull_request", "name": title, "display_title": title,
+            "workflow_id": WORKFLOW_ID, "path": WORKFLOW_PATH,
             "actor": {"id": actor}, "head_sha": head, "created_at": timestamp(created)}
 
 
@@ -111,14 +114,31 @@ class ApprovalEventTest(unittest.TestCase):
         events = [issue_event("labeled", 12), issue_event("unlabeled", 12)]
         self.assertIsNone(latest_owner_label(pull_request(), iter(events), OWNER_ID))
 
-    def test_record_requires_original_actor_current_head_pr_and_recent_label(self) -> None:
+    def test_record_requires_registered_workflow_original_actor_current_head_pr_and_recent_label(self) -> None:
         label = LabelApplication(LABEL_ID, 12, timestamp(12))
-        for wrong in (workflow_run(head=NEW_HEAD), workflow_run(actor=22), workflow_run(number=28),
-                      workflow_run(created=11), {**workflow_run(), "name": "High-Risk Gate"},
-                      {**workflow_run(), "head_sha": NEW_HEAD}):
+        valid = workflow_run()
+        for wrong in (workflow_run(head=NEW_HEAD), workflow_run(actor=22), workflow_run(number=28), workflow_run(created=11),
+                      {**valid, "head_sha": NEW_HEAD}, {**valid, "workflow_id": WORKFLOW_ID + 1},
+                      {**valid, "path": ".github/workflows/ci.yml"}, {**valid, "event": "workflow_dispatch"},
+                      {**valid, "display_title": valid["display_title"].replace(f"/{LABEL_ID}/", "/99/")}):
             with self.subTest(wrong=wrong):
-                self.assertFalse(has_recorded_approval(iter([wrong]), PULL_NUMBER, HEAD, OWNER_ID, label))
-        self.assertTrue(has_recorded_approval(iter([workflow_run()]), PULL_NUMBER, HEAD, OWNER_ID, label))
+                self.assertFalse(has_recorded_approval(iter([wrong]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, label))
+        self.assertTrue(has_recorded_approval(iter([valid]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, label))
+
+    def test_dynamic_approval_run_and_static_workflow_name_are_valid_but_old_runs_are_not(self) -> None:
+        label = LabelApplication(LABEL_ID, 12, timestamp(12))
+        valid = workflow_run()
+        static = {**valid, "name": WORKFLOW_NAME, "path": f"{WORKFLOW_PATH}@refs/pull/{PULL_NUMBER}/merge"}
+        old_workflow = {**valid, "name": "High-Risk Gate"}
+        unrelated = {**old_workflow, "display_title": "High-Risk Gate"}
+        self.assertTrue(has_recorded_approval(iter([valid, static]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, label))
+        self.assertTrue(has_recorded_approval(iter([static]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, label))
+        self.assertFalse(has_recorded_approval(iter([old_workflow, unrelated]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, label))
+
+    def test_label_reapplication_needs_a_new_run_even_on_the_same_head(self) -> None:
+        relabeled = LabelApplication(LABEL_ID, 14, timestamp(14))
+        self.assertFalse(has_recorded_approval(iter([workflow_run()]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, relabeled))
+        self.assertTrue(has_recorded_approval(iter([workflow_run(created=15)]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, relabeled))
 
 
 class GateTest(unittest.TestCase):
@@ -136,13 +156,14 @@ class GateTest(unittest.TestCase):
         initial = pull_request()
         empty = pull_request(labeled=False)
         owner = {"owner": {"id": OWNER_ID, "type": "User", "login": "owner"}}
+        workflow = {"id": WORKFLOW_ID, "path": WORKFLOW_PATH}
         original_run = {**workflow_run(), "run_attempt": 2, "triggering_actor": {"id": 176}}
         github.pages.side_effect = lambda *args, **kwargs: iter([issue_event("labeled", 12)])
         with patch("high_risk_gate.git", return_value=f"{BASE} {HEAD}".encode()), patch(
                 "high_risk_gate.changed_high_risk_paths", return_value=[b"sql/schema.sql"]):
-            github.get.side_effect = [initial, owner, original_run, initial]
+            github.get.side_effect = [initial, owner, workflow, original_run, initial]
             evaluate(github, Path(), PULL_NUMBER, 26, MERGE)
-            github.get.side_effect = [initial, owner, original_run, empty]
+            github.get.side_effect = [initial, owner, workflow, original_run, empty]
             with self.assertRaisesRegex(GateError, "changed during evaluation"):
                 evaluate(github, Path(), PULL_NUMBER, 26, MERGE)
 
@@ -151,7 +172,8 @@ class GateTest(unittest.TestCase):
         original = pull_request()
         pulls = {f"/pulls/{PULL_NUMBER}": original,
                  "": {"owner": {"id": OWNER_ID, "type": "User", "login": "owner"}},
-                 "/actions/runs/26": {**workflow_run(), "display_title": "High-Risk Gate"}}
+                 "/actions/workflows/high-risk-gate.yml": {"id": WORKFLOW_ID, "path": WORKFLOW_PATH},
+                 "/actions/runs/26": {**workflow_run(), "name": "High-Risk Gate", "display_title": "High-Risk Gate"}}
         github.get.side_effect = pulls.__getitem__
         github.pages.side_effect = lambda path, *args, **kwargs: iter(
             [workflow_run()] if path.startswith("/actions/") else [issue_event("labeled", 12)])
@@ -159,6 +181,8 @@ class GateTest(unittest.TestCase):
         with patch("high_risk_gate.git", return_value=f"{BASE} {HEAD}".encode()), patch(
                 "high_risk_gate.changed_high_risk_paths", return_value=[b"sql/schema.sql"]):
             evaluate(github, Path(), PULL_NUMBER, 26, MERGE)
+        github.pages.assert_any_call(f"/actions/workflows/{WORKFLOW_ID}/runs", "workflow_runs", event="pull_request",
+                                     actor="owner", head_sha=HEAD, created=f">={timestamp(12)}")
         changed = copy.deepcopy(original)
         changed["head"]["sha"] = NEW_HEAD
         pulls[f"/pulls/{PULL_NUMBER}"] = changed

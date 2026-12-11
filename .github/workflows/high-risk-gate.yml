@@ -50,6 +50,6 @@ jobs:
             git merge-base --is-ancestor b9bfd7c0710245b15d7fb97fda8545b695f41a72 "$BASE_SHA"
             [[ "$(git rev-parse "$BASE_SHA:.github/workflows/high-risk-gate.yml")" == e2baa819fd64650df1cf572fd3721524ec418b8c ]]
             git show "$GITHUB_SHA:$gate_path" > "$gate_script"
-            printf '%s  %s\n' c70d33f02b7e615c93b471b29fa26504d86172152119b07f77d6064965be5fa4 "$gate_script" | sha256sum --check --status
+            printf '%s  %s\n' ca300fdbc524238fe07ea7655550407d03e7d8f80dc50a29b5ff5c1af969c51c "$gate_script" | sha256sum --check --status
           fi
           python3 -I -B "$gate_script"
