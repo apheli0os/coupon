@@ -6,9 +6,11 @@ import com.mall.common.ResultCode;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.AdmissionMapper.RequestKey;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -27,6 +29,9 @@ import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static com.mall.seckill.domain.vo.SeckillReceipt.State.DURABLY_ACCEPTED;
+import static com.mall.seckill.domain.vo.SeckillReceipt.State.PROVISIONAL;
+
 @Service
 @Slf4j
 @RequiredArgsConstructor
@@ -43,6 +48,7 @@ public final class AdmissionInventory {
     private final SeckillSoldOutGate soldOutGate;
 
     private final DurableOrderPublisher publisher;
+    private final SeckillReservationStore reservations;
     private final ActivityBatchCoalescer<AcceptRequest, Outcome> coalescer = new ActivityBatchCoalescer<>();
 
     int activeBatcherCount() {
@@ -58,6 +64,10 @@ public final class AdmissionInventory {
     }
 
     public String accept(SeckillOrderMessage message, String key) {
+        return acceptReceipt(message, key).orderId();
+    }
+
+    public SeckillReceipt acceptReceipt(SeckillOrderMessage message, String key) {
         long started = System.nanoTime();
         long id = message.getActivityId();
         try {
@@ -65,7 +75,7 @@ public final class AdmissionInventory {
         } catch (BizException failure) {
             String existing = receipt(id, message.getUserId(), key);
             if (existing != null) {
-                return existing;
+                return new SeckillReceipt(existing, DURABLY_ACCEPTED);
             }
             throw failure;
         }
@@ -107,7 +117,8 @@ public final class AdmissionInventory {
         timing.transactionBegun();
         AdmissionMapper.Inventory inventory = admissions.lock(id);
         timing.inventoryLocked();
-        AdmissionMapper.ActivityInfo activity = admissions.activityInfo(id);
+        String hintedCode = batch.get(0).message().getProductCode();
+        AdmissionMapper.ActivityInfo activity = admissions.activityInfo(id, hintedCode);
         BatchDecision decision = decide(id, inventory, activity, batch, timing);
         attempted.set(decision);
         if (!decision.winners().isEmpty()) {
@@ -146,6 +157,7 @@ public final class AdmissionInventory {
         var stagedUsers = new HashSet<Long>();
         var outcomes = new ArrayList<Outcome>(batch.size());
         var winners = new ArrayList<Winner>(batch.size());
+        boolean legacyQuota = activity != null && activity.legacyQuota();
         for (var request : batch) {
             String prior = priorReceipts.get(request.key());
             String staged = stagedReceipts.get(request.key());
@@ -156,6 +168,13 @@ public final class AdmissionInventory {
             } else {
                 var message = request.message();
                 long user = message.getUserId();
+                if (legacyQuota && request.key() != null) {
+                    String legacy = reservations.findRequestReceipt(id, user, request.key().key());
+                    if (legacy != null) {
+                        outcomes.add(Outcome.provisional(legacy));
+                        continue;
+                    }
+                }
                 var rejection = rejectionFor(message, unavailable, verifiedProductCode,
                         dbActiveUsers.contains(user), stagedUsers.contains(user), initialStock, winners.size());
                 if (rejection != null) {
@@ -236,23 +255,27 @@ public final class AdmissionInventory {
         }
     }
 
-    private record Outcome(String orderId, Throwable failure, boolean requiresCommit) {
+    private record Outcome(SeckillReceipt receipt, Throwable failure, boolean requiresCommit) {
         static Outcome accepted(String orderId, boolean requiresCommit) {
-            return new Outcome(orderId, null, requiresCommit);
+            return new Outcome(new SeckillReceipt(orderId, DURABLY_ACCEPTED), null, requiresCommit);
+        }
+
+        static Outcome provisional(String orderId) {
+            return new Outcome(new SeckillReceipt(orderId, PROVISIONAL), null, false);
         }
 
         static Outcome rejected(Throwable failure, boolean requiresCommit) {
             return new Outcome(null, failure, requiresCommit);
         }
 
-        String result() {
+        SeckillReceipt result() {
             if (failure instanceof RuntimeException error) {
                 throw error;
             }
             if (failure instanceof Error error) {
                 throw error;
             }
-            return orderId;
+            return receipt;
         }
     }
 

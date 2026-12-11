@@ -35,8 +35,8 @@ public class SeckillOrderConsumer {
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_DURABLE_ORDER, groupId = CommonConstant.MQ_GROUP_DURABLE_ORDER,
             containerFactory = "seckillBatchListenerContainerFactory",
             properties = {"max.poll.records=${mall.order.kafka.max-poll-records:256}",
-                    "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:1}",
-                    "fetch.max.wait.ms=${mall.order.kafka.durable-fetch-max-wait-ms:10}"})
+                    "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:16384}",
+                    "fetch.max.wait.ms=${mall.order.kafka.durable-fetch-max-wait-ms:20}"})
     public void onDurableMessages(List<SeckillOrderMessage> messages) {
         consumeBatch(messages, orderService::createDurableSeckillOrders, message ->
                 Boolean.TRUE.equals(message.getDurableAdmission()) ? null : "Legacy messages require the legacy order topic");

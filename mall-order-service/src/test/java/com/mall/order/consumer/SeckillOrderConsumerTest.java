@@ -4,6 +4,7 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import org.junit.jupiter.api.Test;
+import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.util.Arrays;
@@ -21,6 +22,15 @@ import static org.mockito.Mockito.verifyNoInteractions;
 class SeckillOrderConsumerTest {
     private final OrderService orders = mock();
     private final SeckillOrderConsumer consumer = new SeckillOrderConsumer(orders);
+
+    @Test
+    void durableFetchDefaultsAllowRecordsToCoalesce() throws NoSuchMethodException {
+        var listener = SeckillOrderConsumer.class.getMethod("onDurableMessages", List.class).getAnnotation(KafkaListener.class);
+
+        assertEquals(List.of("max.poll.records=${mall.order.kafka.max-poll-records:256}",
+                "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:16384}",
+                "fetch.max.wait.ms=${mall.order.kafka.durable-fetch-max-wait-ms:20}"), List.of(listener.properties()));
+    }
 
     @Test
     void eachTopicOnlyAcceptsItsOwnProtocol() {

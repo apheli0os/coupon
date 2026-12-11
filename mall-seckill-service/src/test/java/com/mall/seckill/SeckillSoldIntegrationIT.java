@@ -6,6 +6,7 @@ import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.ResultCode;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
+import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.common.context.UserContext;
 import com.mall.common.constants.RedisKey;
@@ -144,6 +145,9 @@ class SeckillSoldIntegrationIT {
     private SeckillActivityMapper activityMapper;
 
     @Autowired
+    private AdmissionMapper admissionMapper;
+
+    @Autowired
     private SeckillService purchasing;
     @Autowired
     private SeckillActivityService activities;
@@ -157,6 +161,46 @@ class SeckillSoldIntegrationIT {
     private StringRedisTemplate redis;
     @Autowired
     private SkuSales skus;
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void activityInfoReadsAcrossTheFlywayColumnCollationsWithMatchingAndStaleHints() {
+        var collations = jdbc.queryForList("""
+                SELECT collation_name FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND column_name='product_code'
+                  AND table_name IN ('seckill_activity','sku_inventory')
+                ORDER BY table_name
+                """, String.class);
+        assertEquals(List.of("utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"), collations);
+
+        long id = 9_100_000_000_000_003_001L;
+        String code = "admission-collation";
+        String stale = "admission-stale";
+        var start = LocalDateTime.of(2040, 1, 1, 12, 0);
+        var end = start.plusHours(1);
+        jdbc.update("""
+                INSERT INTO sku_inventory(product_code,product_name,merchant_id,price,total_stock,available,verified)
+                VALUES (?,'fixture',42,2,4,0,TRUE),(?,'stale',43,2,4,0,FALSE)
+                """, code, stale);
+        jdbc.update("""
+                INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,total_stock,
+                start_time,end_time,status,create_time,update_time)
+                VALUES (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?)
+                """, id, code, start, end, start, start);
+        jdbc.update("""
+                INSERT INTO sku_activity_allocation(activity_id,product_code,quantity,legacy_quota) VALUES (?,?,4,TRUE)
+                """, id, code);
+
+        var migrated = new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true, true);
+        assertEquals(migrated, admissionMapper.activityInfo(id, code));
+        assertEquals(migrated, admissionMapper.activityInfo(id, stale));
+        assertEquals(migrated, admissionMapper.activityInfo(id, null));
+
+        jdbc.update("DELETE FROM sku_activity_allocation WHERE activity_id=?", id);
+        var nativeActivity = new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true, false);
+        assertEquals(nativeActivity, admissionMapper.activityInfo(id, code));
+        assertEquals(nativeActivity, admissionMapper.activityInfo(id, stale));
+    }
 
     @Test
     void legacyActivityHttpListStreamsMysqlAndReleasesTheConnectionBeforeDownload() throws Exception {

@@ -27,7 +27,7 @@ class SeckillAdmissionPropertiesTest {
         context.run(application -> {
             var properties = application.getBean(SeckillAdmissionProperties.class);
             assertEquals(Mode.REDIS_SHARDED, properties.mode());
-            assertEquals(32, properties.batchSize());
+            assertEquals(64, properties.batchSize());
             assertEquals(Duration.ofMillis(500), properties.initialRetryDelay());
             assertFalse(application.getBean(SeckillSoldOutGate.class).isSoldOut(10));
         });

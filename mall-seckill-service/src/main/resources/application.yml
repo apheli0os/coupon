@@ -89,7 +89,7 @@ mybatis-plus:
 mall:
   seckill:
     admission:
-      batch-size: ${MALL_SECKILL_ADMISSION_BATCH_SIZE:32}
+      batch-size: ${MALL_SECKILL_ADMISSION_BATCH_SIZE:64}
       mode: ${SECKILL_ADMISSION_MODE:redis-sharded}
     sold-out-cache-ttl: ${SECKILL_SOLD_OUT_CACHE_TTL:1s}
     legacy-list:

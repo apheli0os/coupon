@@ -21,8 +21,12 @@ import com.mall.seckill.service.AdmissionInventory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.data.redis.RedisSystemException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -34,6 +38,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -71,19 +76,37 @@ class SeckillServiceImplTest {
         UserContext.clear();
     }
 
-    @Test
-    void retriesReturnTheOriginalReceiptWithoutOpeningTheActivityOrPublishingAgain() {
-        when(admissions.receipt(2001L, 1001L, "client-123")).thenReturn("9007199254740993");
+    @ParameterizedTest
+    @EnumSource(value = ResultCode.class, names = {"SECKILL_ENDED", "SECKILL_NOT_STARTED", "SECKILL_ACTIVITY_NOT_FOUND"})
+    void unavailableActivityReplaysSqlBeforeLegacyRedis(ResultCode unavailable) {
+        var activity = activeActivity(2001L);
+        if (unavailable == ResultCode.SECKILL_ENDED) {
+            activity.setEndTime(LocalDateTime.now().minusMinutes(1));
+        } else if (unavailable == ResultCode.SECKILL_NOT_STARTED) {
+            activity.setStartTime(LocalDateTime.now().plusMinutes(1));
+        }
+        when(activityService.getDetail(2001L))
+                .thenReturn(unavailable == ResultCode.SECKILL_ACTIVITY_NOT_FOUND ? null : activity);
+        when(admissions.receipt(2001L, 1001L, "key")).thenReturn("original", (String) null);
+        when(reservations.findRequestReceipt(2001L, 1001L, "key")).thenReturn("legacy", (String) null);
 
-        assertEquals("9007199254740993", seckillService.seckill(2001L, "client-123"));
-        verifyNoInteractions(activityService, idGenerator, reservations);
-    }
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED),
+                seckillService.purchase(2001L, "key"));
+        verifyNoInteractions(reservations);
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL), seckillService.purchase(2001L, "key"));
+        assertEquals(unavailable.getCode(), assertThrows(BizException.class, () -> seckillService.purchase(2001L, "key")).getCode());
 
-    @Test
-    void existingLegacyReceiptRemainsReadable() {
-        when(reservations.findRequestReceipt(2001L, 1001L, "old")).thenReturn("old-order");
-        assertEquals("old-order", seckillService.seckill(2001L, "old"));
-        verifyNoInteractions(activityService, idGenerator);
+        var ordered = inOrder(activityService, admissions, reservations);
+        ordered.verify(activityService).getDetail(2001L);
+        ordered.verify(admissions).receipt(2001L, 1001L, "key");
+        ordered.verify(activityService).getDetail(2001L);
+        ordered.verify(admissions).receipt(2001L, 1001L, "key");
+        ordered.verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        ordered.verify(activityService).getDetail(2001L);
+        ordered.verify(admissions).receipt(2001L, 1001L, "key");
+        ordered.verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(activityService, admissions, reservations);
+        verifyNoInteractions(idGenerator, metrics);
     }
 
     @Test
@@ -94,7 +117,35 @@ class SeckillServiceImplTest {
                 () -> seckillService.purchase(2001L, "key")));
         verify(admissions).receipt(2001L, 1001L, "key");
         verifyNoMoreInteractions(admissions);
-        verifyNoInteractions(reservations, activityService, idGenerator);
+        verify(activityService).getDetail(2001L);
+        verifyNoInteractions(reservations, idGenerator, metrics);
+    }
+
+    @Test
+    void activityRedisFailureRecoversOnlyFromSql() {
+        var unavailable = new RedisConnectionFailureException("Redis offline");
+        when(activityService.getDetail(2001L)).thenThrow(unavailable);
+        when(admissions.receipt(2001L, 1001L, "key")).thenReturn("original");
+
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED),
+                seckillService.purchase(2001L, "key"));
+
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations, idGenerator, metrics);
+    }
+
+    @Test
+    void activityRedisFailureWithoutAReceiptPropagatesTheOriginalFailure() {
+        var unavailable = new RedisSystemException("Redis offline", new IllegalStateException());
+        when(activityService.getDetail(2001L)).thenThrow(unavailable);
+
+        assertSame(unavailable, assertThrows(RedisSystemException.class, () -> seckillService.purchase(2001L, "key")));
+        assertSame(unavailable, assertThrows(RedisSystemException.class, () -> seckillService.purchase(2001L, null)));
+
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations, idGenerator, metrics);
     }
 
     @Test
@@ -127,37 +178,101 @@ class SeckillServiceImplTest {
     }
 
     @Test
-    void durableWriteFailureDoesNotRepeatTheInitialSqlReceiptLookup() {
+    void lookupReturnsDurableReceiptBeforeLegacyRedis() {
+        when(admissions.receipt(2001L, 1001L, "key")).thenReturn("original");
+
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED),
+                seckillService.lookupReceipt(2001L, "key"));
+
+        verify(admissions).receipt(2001L, 1001L, "key");
+        verifyNoInteractions(reservations, activityService, idGenerator, metrics);
+    }
+
+    @Test
+    void durableWriteFailurePropagatesAfterOneAttemptWithoutAnyReceiptLookup() {
         var unavailable = new DataAccessResourceFailureException("SQL offline during write");
         when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
         when(idGenerator.nextIdStr()).thenReturn("candidate");
-        when(admissions.accept(any(), eq("key"))).thenThrow(unavailable);
+        when(admissions.acceptReceipt(any(), eq("key"))).thenThrow(unavailable);
         assertSame(unavailable, assertThrows(DataAccessResourceFailureException.class,
                 () -> seckillService.purchase(2001L, "key")));
-        verify(admissions).receipt(2001L, 1001L, "key");
-        verify(admissions).accept(any(), eq("key"));
+        verify(admissions).acceptReceipt(any(), eq("key"));
         verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations, metrics);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ResultCode.class, names = {"SECKILL_DUPLICATE", "SECKILL_SOLD_OUT", "SECKILL_SYSTEM_BUSY"})
+    void batchRejectionCanReplayALegacyReceiptWithoutRecordingARejection(ResultCode rejection) {
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        when(admissions.acceptReceipt(any(), eq("key"))).thenThrow(new BizException(rejection));
+        when(reservations.findRequestReceipt(2001L, 1001L, "key")).thenReturn("legacy");
+
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL), seckillService.purchase(2001L, "key"));
+
+        verify(admissions).acceptReceipt(any(), eq("key"));
+        verifyNoMoreInteractions(admissions);
+        verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        verifyNoInteractions(metrics);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ResultCode.class, names = {"SECKILL_DUPLICATE", "SECKILL_SOLD_OUT", "SECKILL_SYSTEM_BUSY"})
+    void batchRejectionWithoutALegacyReceiptRecordsTheOriginalFailure(ResultCode rejection) {
+        var failure = new BizException(rejection);
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        when(admissions.acceptReceipt(any(), eq("key"))).thenThrow(failure);
+
+        assertSame(failure, assertThrows(BizException.class, () -> seckillService.purchase(2001L, "key")));
+
+        verify(reservations).findRequestReceipt(2001L, 1001L, "key");
+        if (rejection == ResultCode.SECKILL_SOLD_OUT) {
+            verify(metrics).recordSoldOut();
+        } else {
+            verify(metrics).recordRejected();
+        }
+        verifyNoMoreInteractions(metrics);
     }
 
     @Test
     void rejectsAnInvalidRequestIdBeforeReservingStock() {
         assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class,
                 () -> seckillService.seckill(2001L, " ")).getCode());
-        verifyNoInteractions(reservations, admissions);
+        verifyNoInteractions(reservations, admissions, activityService, idGenerator);
     }
 
     @Test
-    void propagatesProductAndOriginalRequestIdentityIntoTheDurableLedger() {
+    void activeKeyedPurchaseGoesStraightToTheDurableBatchWithTheOriginalRequestIdentity() {
         when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
         when(idGenerator.nextIdStr()).thenReturn("candidate");
-        when(admissions.accept(any(), eq("key"))).thenReturn("first-order");
-        assertEquals(new SeckillReceipt("first-order", SeckillReceipt.State.DURABLY_ACCEPTED),
+        when(admissions.acceptReceipt(any(), eq("key")))
+                .thenReturn(new SeckillReceipt("candidate", SeckillReceipt.State.DURABLY_ACCEPTED));
+        assertEquals(new SeckillReceipt("candidate", SeckillReceipt.State.DURABLY_ACCEPTED),
                 seckillService.purchase(2001L, "key"));
         var message = ArgumentCaptor.forClass(SeckillOrderMessage.class);
-        verify(admissions).accept(message.capture(), eq("key"));
+        verify(admissions).acceptReceipt(message.capture(), eq("key"));
+        verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations);
+        verify(metrics).recordSuccess();
+        verify(metrics).recordLatency(any());
         assertEquals("SKU-2026-001", message.getValue().getProductCode());
         assertEquals(SeckillOrderMessage.DURABLE_STOCK_BUCKET, message.getValue().getStockBucket());
         assertTrue(message.getValue().getDurableAdmission());
+    }
+
+    @ParameterizedTest
+    @EnumSource(SeckillReceipt.State.class)
+    void activeBatchReplayReturnsItsOriginalStateWithoutRecordingANewAcceptance(SeckillReceipt.State state) {
+        var receipt = new SeckillReceipt("original", state);
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        when(idGenerator.nextIdStr()).thenReturn("candidate");
+        when(admissions.acceptReceipt(any(), eq("key"))).thenReturn(receipt);
+
+        assertSame(receipt, seckillService.purchase(2001L, "key"));
+
+        verify(admissions).acceptReceipt(any(), eq("key"));
+        verifyNoMoreInteractions(admissions);
+        verifyNoInteractions(reservations, metrics);
     }
 
     @Test

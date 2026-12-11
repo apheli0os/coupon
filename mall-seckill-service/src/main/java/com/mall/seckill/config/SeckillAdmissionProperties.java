@@ -8,7 +8,7 @@ import java.time.Duration;
 
 @ConfigurationProperties("mall.seckill.admission")
 public record SeckillAdmissionProperties(@DefaultValue("redis-sharded") Mode mode,
-        @DefaultValue("32") int batchSize, @DefaultValue("500ms") Duration initialRetryDelay) {
+        @DefaultValue("64") int batchSize, @DefaultValue("500ms") Duration initialRetryDelay) {
 
     @ConstructorBinding
     public SeckillAdmissionProperties {
@@ -21,7 +21,7 @@ public record SeckillAdmissionProperties(@DefaultValue("redis-sharded") Mode mod
     }
 
     public SeckillAdmissionProperties(Mode mode) {
-        this(mode, 32, Duration.ofMillis(500));
+        this(mode, 64, Duration.ofMillis(500));
     }
 
     public enum Mode { REDIS_SHARDED, SQL_DURABLE }

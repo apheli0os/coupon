@@ -1,7 +1,7 @@
 ---- MODULE SeckillProtocol ----
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS TotalStock, MaxOrders
+CONSTANTS TotalStock, MaxOrders, MaxPollRecords
 
 VARIABLES
   stock,          \* Redis stock bucket (0..TotalStock)
@@ -360,6 +360,17 @@ ProtocolStep ==
   \/ /\ ProtocolStepWithoutBroker
      /\ UNCHANGED brokerReceived
 
+FetchPoll(batch) ==
+  /\ fetched = {}
+  /\ batch # {} /\ batch \subseteq mqOrder /\ Cardinality(batch) <= MaxPollRecords
+  /\ fetched' = batch
+  /\ UNCHANGED <<protocolVars, requestReceipts>>
+
+AbandonPoll ==
+  /\ fetched # {}
+  /\ fetched' = {}
+  /\ UNCHANGED <<protocolVars, requestReceipts>>
+
 Next ==
   \/ \E k \in RequestKeys :
        /\ NextRequestKey(k)
@@ -377,12 +388,8 @@ Next ==
             \/ (orders[oid] = "cancelled" /\ oid \in rollbackGuard' \ rollbackGuard)
         THEN localSoldOut' = FALSE
         ELSE UNCHANGED localSoldOut
-  \/ /\ fetched = {}
-     /\ fetched' \in (SUBSET mqOrder) \ {{}}
-     /\ UNCHANGED <<protocolVars, requestReceipts>>
-  \/ /\ fetched # {}
-     /\ fetched' = {}
-     /\ UNCHANGED <<protocolVars, requestReceipts>>
+  \/ \E batch \in SUBSET mqOrder : FetchPoll(batch)
+  \/ AbandonPoll
 
 DistinctRequestReceipts ==
   LET booked == {k \in RequestKeys : requestReceipts[k] # 0}
@@ -415,6 +422,7 @@ SoldOutCacheConsistent ==
   localSoldOut /\ stock > 0 => \E oid \in OrderIds : tokens[oid] \in {"expired", "archivedExpired"}
 
 FetchedOffsetsRetained == fetched \subseteq mqOrder
+PollSizeBounded == Cardinality(fetched) <= MaxPollRecords
 PendingReservationHasNoOrder == \A o \in 1..MaxOrders : tokens[o] = "raw" => orders[o] = "none"
 ReleasedReceiptNeverBecomesOrder == \A o \in 1..MaxOrders :
   tokens[o] \in {"sendFailed", "expired", "archivedExpired", "archivedSendFailed"} => (orders[o] = "none" /\ o \in rollbackGuard)

@@ -7,8 +7,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.domain.entity.SeckillActivity;
+import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import io.micrometer.prometheus.PrometheusConfig;
@@ -44,7 +46,10 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
@@ -69,9 +74,10 @@ class AdmissionInventoryTest {
     private final PrometheusMeterRegistry metrics = new PrometheusMeterRegistry(PrometheusConfig.DEFAULT);
     private final AdmissionBacklog backlog = mock();
     private final DurableOrderPublisher publisher = mock();
+    private final SeckillReservationStore reservations = mock();
     private final AdmissionInventory service = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
             skus, backlog, new AdmissionPathMetrics(metrics),
-            new SeckillAdmissionProperties(Mode.SQL_DURABLE), mock(), publisher);
+            new SeckillAdmissionProperties(Mode.SQL_DURABLE), mock(), publisher, reservations);
     private final SeckillActivity activity = new SeckillActivity();
     private final SeckillOrderMessage message = new SeckillOrderMessage();
     private final AdmissionMapper.Inventory open = new AdmissionMapper.Inventory(10, 1, 3, false);
@@ -80,7 +86,8 @@ class AdmissionInventoryTest {
     void shardedRestorationClearsTheGateAndLateCreditsAreTransactionalAndIdempotent() {
         SeckillSoldOutGate gate = mock();
         var sharded = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx, skus,
-                mock(), new AdmissionPathMetrics(metrics), new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate, publisher);
+                mock(), new AdmissionPathMetrics(metrics), new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate, publisher,
+                reservations);
         when(rows.lock(10)).thenReturn((AdmissionMapper.Inventory) null);
         when(lua.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(Object[].class)))
                 .thenReturn(List.of(0L, 1L), List.of(2L, 2L), List.of(2L, 2L));
@@ -113,14 +120,14 @@ class AdmissionInventoryTest {
         when(activities.selectById(10L)).thenReturn(activity);
         when(activities.findForPublish(10L)).thenReturn(activity);
         when(rows.lock(10L)).thenReturn(open);
-        when(rows.activityInfo(10)).thenAnswer(i -> activityInfo(true));
+        when(rows.activityInfo(10, "sku")).thenAnswer(i -> activityInfo(true, false));
         when(lua.parse(anyList())).thenCallRealMethod();
         when(lua.execute(anyString(), anyList(), any(Object[].class))).thenReturn(List.of(1L, 0L));
     }
 
-    private AdmissionMapper.ActivityInfo activityInfo(boolean verified) {
+    private AdmissionMapper.ActivityInfo activityInfo(boolean verified, boolean legacyQuota) {
         return new AdmissionMapper.ActivityInfo(activity.getStatus(), activity.getStartTime(), activity.getEndTime(),
-                "sku", 42L, verified);
+                "sku", 42L, verified, legacyQuota);
     }
 
     private AdmissionMapper.ExistingReceipt prior(long user, String key, String order) {
@@ -172,6 +179,7 @@ class AdmissionInventoryTest {
     @Test
     void admissionBindsMerchantAndStockToOriginalReceipt() {
         assertEquals("order", service.accept(message, "key"));
+        verify(rows).activityInfo(10, "sku");
         verify(rows).acceptBatch(argThat(winners ->
                 winners.size() == 1 && winners.get(0).payload().contains("\"merchantId\":42")), eq(500L));
         ArgumentCaptor<List<SeckillOrderMessage>> snapshots = ArgumentCaptor.captor();
@@ -187,6 +195,8 @@ class AdmissionInventoryTest {
         when(rows.existingReceipts(eq(10L), any(), any())).thenReturn(List.of(prior(20, "key", "first")));
         when(rows.lock(10)).thenReturn(new AdmissionMapper.Inventory(10, 0, 4, true));
         assertEquals("first", service.accept(message, "key"));
+        verify(rows, never()).receipt(eq(10L), eq(20L), anyString());
+        verifyNoInteractions(reservations);
         var timers = metrics.find(AdmissionPathMetrics.NAME).timers();
         assertEquals(7, timers.size());
         assertTrue(timers.stream().allMatch(timer -> timer.count() == 1));
@@ -194,6 +204,41 @@ class AdmissionInventoryTest {
                 Set.of("mall_seckill_admission_path_seconds_bucket", "mall_seckill_admission_path_seconds_sum"));
         assertTrue(scrape.contains("mall_seckill_admission_path_seconds_bucket{stage=\"inventory_lock\",le=\"+Inf\",} 1.0"));
         assertTrue(scrape.contains("mall_seckill_admission_path_seconds_sum{stage=\"inventory_lock\",}"));
+    }
+
+    @Test
+    void legacyReceiptReplaysWithoutWritesOrASuccessfulCommit() {
+        when(rows.activityInfo(10, "sku")).thenReturn(activityInfo(true, true));
+        when(rows.existingReceipts(eq(10L), any(), any())).thenReturn(List.of(active(20, "legacy")));
+        when(reservations.findRequestReceipt(10L, 20L, "old")).thenReturn("legacy");
+        doThrow(new TransactionSystemException("SQL commit unavailable")).when(manager).commit(any());
+
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL), service.acceptReceipt(message, "old"));
+
+        verify(reservations).findRequestReceipt(10L, 20L, "old");
+        verify(rows, never()).acceptBatch(anyList(), anyLong());
+        verify(rows, never()).advance(eq(10L), anyInt(), anyBoolean());
+        verifyNoInteractions(lua, publisher);
+    }
+
+    @Test
+    void sqlReceiptTakesPrecedenceEvenForALegacyQuota() {
+        when(rows.activityInfo(10, "sku")).thenReturn(activityInfo(true, true));
+        when(rows.existingReceipts(eq(10L), any(), any())).thenReturn(List.of(prior(20, "old", "original")));
+
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED), service.acceptReceipt(message, "old"));
+
+        verifyNoInteractions(reservations, lua, publisher);
+    }
+
+    @Test
+    void legacyQuotaAcceptsAKeyWithNoExistingReceipt() {
+        when(rows.activityInfo(10, "sku")).thenReturn(activityInfo(true, true));
+
+        assertEquals(new SeckillReceipt("order", SeckillReceipt.State.DURABLY_ACCEPTED), service.acceptReceipt(message, "new"));
+
+        verify(reservations).findRequestReceipt(10L, 20L, "new");
+        verify(rows).advance(10, 0, false);
     }
 
     @Test
@@ -298,7 +343,7 @@ class AdmissionInventoryTest {
 
     @Test
     void unverifiedSkuBlocksNewRequestWhileAllowingOriginalReceipt() {
-        when(rows.activityInfo(10)).thenReturn(activityInfo(false));
+        when(rows.activityInfo(10, "sku")).thenReturn(activityInfo(false, false));
         assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), assertThrows(BizException.class,
                 () -> service.accept(message, "new")).getCode());
         when(rows.existingReceipts(eq(10L), any(), any())).thenReturn(List.of(prior(20, "original", "first")));
@@ -354,7 +399,7 @@ class AdmissionInventoryTest {
 
         assertSame(closed, assertThrows(BizException.class, () -> service.accept(message, null)));
         assertSame(closed, assertThrows(BizException.class, () -> service.accept(message, "new")));
-        assertEquals("original", service.accept(message, "prior"));
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED), service.acceptReceipt(message, "prior"));
 
         verify(rows).receipt(10, 20, "new");
         verify(rows).receipt(10, 20, "prior");
@@ -390,7 +435,7 @@ class AdmissionInventoryTest {
         assertEquals("second", second.result());
         exhausted.assertCode(ResultCode.SECKILL_SOLD_OUT);
         verify(rows, times(2)).lock(10);
-        verify(rows, times(2)).activityInfo(10);
+        verify(rows, times(2)).activityInfo(10, "sku");
         verify(rows).existingReceipts(10, Set.of(21L, 22L, 23L), Set.of(
                 new AdmissionMapper.RequestKey(21, "a"), new AdmissionMapper.RequestKey(21, "b"),
                 new AdmissionMapper.RequestKey(22, "c"), new AdmissionMapper.RequestKey(23, "d")));
