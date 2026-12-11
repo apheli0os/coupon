@@ -207,7 +207,9 @@ class SeckillSoldIntegrationIT {
         assertEquals(List.of("utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"), collations);
 
         long id = 9_100_000_000_000_003_001L;
+        long missingSkuId = id + 1;
         String code = "admission-collation";
+        String missingCode = "admission-collation-missing-sku";
         var start = LocalDateTime.of(2040, 1, 1, 12, 0);
         var end = start.plusHours(1);
         jdbc.update("""
@@ -217,11 +219,12 @@ class SeckillSoldIntegrationIT {
         jdbc.update("""
                 INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,total_stock,
                 start_time,end_time,status,create_time,update_time)
-                VALUES (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?)
-                """, id, code, start, end, start, start);
+                VALUES (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?),
+                       (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?)
+                """, id, code, start, end, start, start, missingSkuId, missingCode, start, end, start, start);
         assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true), admissionMapper.activityInfo(id));
-        jdbc.update("DELETE FROM sku_inventory WHERE product_code=?", code);
-        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, code, null, false), admissionMapper.activityInfo(id));
+        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, missingCode, null, false),
+                admissionMapper.activityInfo(missingSkuId));
     }
 
     @Test
