@@ -48,6 +48,72 @@ function Save-Report {
     [IO.File]::Move($temporary, $output, $true)
 }
 
+function Get-SmokeStageEvidence($Stage) {
+    $purchaseCounts = [ordered]@{}
+    $purchaseClasses = 'accepted','unknown_invalid_receipt','service_rate_rejected','service_busy_rejected','business_rejected',
+        'unknown_business_response','unknown_gateway_fallback','gateway_backlog_rejected','unknown_http_503',
+        'gateway_concurrency_rejected','gateway_token_rejected','http_429_rejected','unknown_http_429','unknown_http_response',
+        'client_unsent_port_exhausted','client_unsent_before_connect','unknown_transport_response_started',
+        'unknown_transport_flushed','unknown_transport_connected','unknown_transport_unobserved'
+    foreach ($category in $purchaseClasses) {
+        $count = $Stage.buy_response_classes.$category
+        if ($null -ne $count) { $purchaseCounts[$category] = $count }
+    }
+    $evidence = [ordered]@{
+        activity_id = $Stage.activity_id
+        stage = $Stage.step
+        planned = $Stage.planned
+        scheduled = $Stage.scheduled
+        launched = $Stage.launched
+        accepted = $Stage.accepted
+        purchase_outcomes = $purchaseCounts
+        gateway_concurrency_rejections = $Stage.gateway_rejections.concurrency
+        gateway_backlog_rejections = $Stage.gateway_rejections.backlog
+        receipt_backlog_rejections = $Stage.receipt_backlog_rejections
+        maximum_sampled_kafka_lag = $Stage.max_lag
+        audited_receipts = $Stage.receipt_audit.matched
+        visibility_samples = $Stage.visible_sample
+        visible_orders = if ($null -ne $Stage.visible_sample) { $Stage.visible_sample - $Stage.visible_missing } else { $null }
+        missing_orders = $Stage.visible_missing
+        reconciled_orders = $Stage.settled.rows
+        persisted_receipts = $Stage.settled.receipts
+        initial_stock = $Stage.initial_stock
+        remaining_sql_stock = $Stage.settled.remaining
+        remaining_redis_stock = $Stage.stock_left
+        accounting_passed = $Stage.accounting_passed
+        measurement_complete = $Stage.measurement_complete
+        measurement_error_fields = @($Stage.measurement_errors.PSObject.Properties.Name | Where-Object { $_ })
+    }
+    if ($Stage.baseline) {
+        $evidence.baseline = [ordered]@{
+            probe = $Stage.baseline.probe
+            failure = $Stage.baseline.failure
+            timing_samples = $Stage.baseline.timing_samples
+            kafka_fetch_clients = $Stage.baseline.kafka_fetch_clients
+            mysql_errno = $Stage.baseline.mysql_errno
+            http_status = $Stage.baseline.http_status
+        }
+    }
+    return $evidence
+}
+
+function Test-SmokeStageEvidence($Evidence, [int]$Expected) {
+    if ($Evidence.accounting_passed -isnot [bool] -or !$Evidence.accounting_passed -or
+        $Evidence.measurement_complete -isnot [bool] -or !$Evidence.measurement_complete) { return $false }
+
+    $counts = 'planned','scheduled','launched','accepted','audited_receipts','visibility_samples',
+        'visible_orders','reconciled_orders','persisted_receipts'
+    foreach ($field in $counts + @('missing_orders','initial_stock','remaining_sql_stock','remaining_redis_stock')) {
+        $value = $Evidence[$field]
+        if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0) { return $false }
+    }
+    foreach ($field in $counts) {
+        if ($Evidence[$field] -ne $Expected) { return $false }
+    }
+    return $Evidence.missing_orders -eq 0 -and $Evidence.remaining_sql_stock -eq $Evidence.remaining_redis_stock -and
+        ($Evidence.initial_stock - $Expected) -eq $Evidence.remaining_sql_stock
+}
+
 try {
     Save-Report
     foreach ($command in 'docker','node','df','chmod') {
@@ -110,7 +176,7 @@ try {
 
     $report.phase = 'gateway_smoke'
     Save-Report
-    & node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke *> (Join-Path $state 'driver.log')
+    & node (Join-Path $PSScriptRoot 'capacity.cjs') --smoke --smoke-preflight *> (Join-Path $state 'driver.log')
     $driverExit = $LASTEXITCODE
     $report.driver_exit_code = $driverExit
     $driverReport = Join-Path $state 'smoke.json'
@@ -125,65 +191,35 @@ try {
         $report.readiness.kafka_lag = $driver.readiness.kafka.lag
         $report.readiness.failed_checks = @(@($driver.readiness.failed_checks) + @($driver.readiness.kafka.failed_checks) | Where-Object { $_ })
         $report.readiness.blocker = $driver.readiness.blocker
-        if ($driver.stages.Count -gt 1 -or ($driver.stages.Count -eq 1 -and $driver.stages[0].phase -cne 'smoke')) {
+        $stages = $driver.stages
+        if ($stages.Count -gt 2 -or ($stages.Count -ge 1 -and $stages[0].phase -cne 'smoke-preflight') -or
+            ($stages.Count -ge 2 -and $stages[1].phase -cne 'smoke')) {
             throw 'Unexpected stages from the capacity driver'
         }
+        if ($stages.Count -ge 1) { $report.preflight = Get-SmokeStageEvidence $stages[0] }
+        $report.preflight_verified = $driver.preflight_verified -eq $true
+        $report.preflight_guards_reopened = $driver.preflight_guards_reopened -eq $true
+        if ($stages.Count -eq 2) { $report.result = Get-SmokeStageEvidence $stages[1] }
     }
-    if ($driver.stages.Count -eq 1) {
-        $stage = $driver.stages[0]
-        $purchaseCounts = [ordered]@{}
-        $purchaseClasses = 'accepted','unknown_invalid_receipt','service_rate_rejected','service_busy_rejected','business_rejected',
-            'unknown_business_response','unknown_gateway_fallback','gateway_backlog_rejected','unknown_http_503',
-            'gateway_concurrency_rejected','gateway_token_rejected','http_429_rejected','unknown_http_429','unknown_http_response',
-            'client_unsent_port_exhausted','client_unsent_before_connect','unknown_transport_response_started',
-            'unknown_transport_flushed','unknown_transport_connected','unknown_transport_unobserved'
-        foreach ($category in $purchaseClasses) {
-            $count = $stage.buy_response_classes.$category
-            if ($null -ne $count) { $purchaseCounts[$category] = $count }
-        }
-        $report.result = [ordered]@{
-            stage = $stage.step
-            planned = $stage.planned
-            scheduled = $stage.scheduled
-            launched = $stage.launched
-            accepted = $stage.accepted
-            purchase_outcomes = $purchaseCounts
-            gateway_concurrency_rejections = $stage.gateway_rejections.concurrency
-            gateway_backlog_rejections = $stage.gateway_rejections.backlog
-            receipt_backlog_rejections = $stage.receipt_backlog_rejections
-            maximum_sampled_kafka_lag = $stage.max_lag
-            audited_receipts = $stage.receipt_audit.matched
-            visibility_samples = $stage.visible_sample
-            visible_orders = if ($null -ne $stage.visible_sample) { $stage.visible_sample - $stage.visible_missing } else { $null }
-            missing_orders = $stage.visible_missing
-            reconciled_orders = $stage.settled.rows
-            persisted_receipts = $stage.settled.receipts
-            initial_stock = $stage.initial_stock
-            remaining_sql_stock = $stage.settled.remaining
-            remaining_redis_stock = $stage.stock_left
-            accounting_passed = $stage.accounting_passed
-            measurement_complete = $stage.measurement_complete
-            measurement_error_fields = @($stage.measurement_errors.PSObject.Properties.Name | Where-Object { $_ })
-        }
-        if ($stage.baseline) {
-            $report.result.baseline = [ordered]@{
-                probe = $stage.baseline.probe
-                failure = $stage.baseline.failure
-                timing_samples = $stage.baseline.timing_samples
-                kafka_fetch_clients = $stage.baseline.kafka_fetch_clients
-                mysql_errno = $stage.baseline.mysql_errno
-                http_status = $stage.baseline.http_status
-            }
-        }
+    if ($driverExit -ne 0 -or !$report.preflight_verified -or !$report.preflight_guards_reopened -or !$report.result) {
+        throw 'Capacity driver did not complete its smoke'
     }
-    if ($driverExit -ne 0 -or !$report.result) { throw 'Capacity driver did not complete its smoke' }
+    $coldId = $report.preflight.activity_id
+    $measuredId = $report.result.activity_id
+    if ($coldId -cnotmatch '^[1-9][0-9]{0,18}$' -or $measuredId -cnotmatch '^[1-9][0-9]{0,18}$' -or $coldId -ceq $measuredId) {
+        throw 'Smoke stages did not use distinct activities'
+    }
+    if (!(Test-SmokeStageEvidence $report.preflight 1) -or !(Test-SmokeStageEvidence $report.result 30)) {
+        throw 'Smoke evidence did not reconcile both stages'
+    }
 } catch {
     $failed = $true
     $safeReasons = 'Cannot determine runner memory', 'Insufficient runner memory for the smoke', 'Cannot determine runner disk space',
         'Insufficient runner disk space for the smoke', 'Required runner executable unavailable', 'Java executable unavailable in JAVA_HOME',
         'Docker Compose unavailable', 'Prebuilt application jar unavailable', 'Smoke run directory already exists',
         'Cannot secure the smoke run directory', 'Host RAM reserve reached during database startup', 'MySQL readiness timed out',
-        'Redis readiness probe failed', 'Unexpected stages from the capacity driver', 'Capacity driver did not complete its smoke'
+        'Redis readiness probe failed', 'Unexpected stages from the capacity driver', 'Capacity driver did not complete its smoke',
+        'Smoke stages did not use distinct activities', 'Smoke evidence did not reconcile both stages'
     if ($safeReasons -ccontains $_.Exception.Message -or $_.Exception.Message -cmatch '^Docker exited with [0-9]+$') {
         $report.failure_reason = $_.Exception.Message
     }

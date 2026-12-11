@@ -10,7 +10,7 @@ const fixture = { exports: {} };
 compileFunction(readFileSync(path, 'utf8'), ['require', 'module', 'process'], { filename: path })(
   name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture' } : localRequire(name),
   fixture, { env: {}, argv: [] });
-const { readSmokeTimingBaseline, baselineFailure } = fixture.exports;
+const { readSmokeTimingBaseline, baselineFailure, runSmoke } = fixture.exports;
 
 function sampleFetchClients(clients) {
   return async (observation) => {
@@ -60,4 +60,64 @@ test('emits only known failure categories and status codes from the baseline', (
   assert.deepEqual(baselineFailure(new Error('Missing histogram: private request')), { failure: 'missing_histogram' });
   assert.deepEqual(baselineFailure(new Error('Insufficient free host RAM after preparing the stage')), { failure: 'memory_reserve' });
   assert.deepEqual(baselineFailure(new Error('private diagnostic')), { failure: 'invalid_or_unavailable_sample' });
+});
+
+function smokeResult(rate, seconds, phase, activityId) {
+  const planned = rate * seconds;
+  return { phase, activity_id: activityId, planned, scheduled: planned, launched: planned, accepted: planned,
+    accounting_passed: true, receipt_audit: { matched: planned }, visible_sample: planned, visible_missing: 0 };
+}
+
+test('normal smoke still runs only the original thirty-purchase stage', async () => {
+  const stages = [];
+  await runSmoke(false, async (rate, seconds, phase) => {
+    stages.push([rate, seconds, phase]);
+    return smokeResult(rate, seconds, phase, '1002');
+  }, async () => assert.fail());
+  assert.deepEqual(stages, [[10, 3, 'smoke']]);
+});
+
+test('CI settles one cold purchase and waits for both guards before starting the thirty-purchase stage', async () => {
+  const calls = [];
+  await runSmoke(true, async (rate, seconds, phase) => {
+    calls.push([rate, seconds, phase]);
+    return smokeResult(rate, seconds, phase, phase === 'smoke-preflight' ? '1001' : '1002');
+  }, async () => calls.push('guards ready'));
+  assert.deepEqual(calls, [[1, 1, 'smoke-preflight'], 'guards ready', [10, 3, 'smoke']]);
+});
+
+test('failed or missing cold purchase evidence prevents the measured stage', async () => {
+  for (const evidence of [undefined, { ...smokeResult(1, 1, 'smoke-preflight', '1001'), visible_missing: 1 }]) {
+    const calls = [];
+    await assert.rejects(runSmoke(true, async (_rate, _seconds, phase) => {
+      calls.push(phase);
+      return evidence;
+    }, async () => assert.fail()), /Smoke preflight accounting failed/);
+    assert.deepEqual(calls, ['smoke-preflight']);
+  }
+});
+
+test('a guard that remains closed prevents the thirty-purchase stage', async () => {
+  const calls = [];
+  await assert.rejects(runSmoke(true, async (rate, seconds, phase) => {
+    calls.push(phase);
+    return smokeResult(rate, seconds, phase, '1001');
+  }, async () => { throw new Error('guards did not reopen'); }), /guards did not reopen/);
+  assert.deepEqual(calls, ['smoke-preflight']);
+});
+
+test('CI rejects a missing measured stage, partial success, and reuse of the cold activity', async () => {
+  const measured = smokeResult(10, 3, 'smoke', '1002');
+  for (const [result, expected] of [
+    [undefined, /Smoke accounting failed/],
+    [{ ...measured, accepted: 22 }, /Smoke accounting failed/],
+    [{ ...measured, activity_id: '1001' }, /distinct activities/],
+  ]) {
+    const calls = [];
+    await assert.rejects(runSmoke(true, async (rate, seconds, phase) => {
+      calls.push(phase);
+      return phase === 'smoke-preflight' ? smokeResult(rate, seconds, phase, '1001') : result;
+    }, async () => {}), expected);
+    assert.deepEqual(calls, ['smoke-preflight', 'smoke']);
+  }
 });

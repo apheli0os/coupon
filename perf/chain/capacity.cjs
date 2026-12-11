@@ -31,6 +31,7 @@ const diagnose = process.env.BENCH_DIAGNOSTICS === '1';
 let userBase = 89_000_000;
 const resume = process.argv.includes('--resume');
 const smoke = process.argv.includes('--smoke');
+const smokePhases = new Set(['smoke-preflight', 'smoke']);
 const report = resume ? JSON.parse(readFileSync(join(state, 'capacity.json'), 'utf8'))
   : { started_at: new Date().toISOString(), stages: [] };
 const reserveGiB = Number(process.env.BENCH_FREE_GIB || 4);
@@ -507,7 +508,7 @@ async function stage(rate, seconds, phase, sampleVisibility = true) {
 function saveStage(row) {
   report.stages.push(row);
   const file = row.phase === 'calibration' ? 'calibration-' + row.rate + '.json'
-    : row.phase === 'smoke' ? 'smoke.json' : 'capacity.json';
+    : smokePhases.has(row.phase) ? 'smoke.json' : 'capacity.json';
   const directory = row.phase === 'calibration' && process.env.BENCH_CALIBRATION_DIR
     ? process.env.BENCH_CALIBRATION_DIR : state;
   writeReport(directory, file);
@@ -551,7 +552,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
     return recoveryReceipts(firstUser, activityId, acknowledged, unknown, skipped, origins);
   };
   const countOrders = () => query('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
-  const baseline = row.phase === 'smoke' ? { probe: 'activity_order_count' } : null;
+  const baseline = smokePhases.has(row.phase) ? { probe: 'activity_order_count' } : null;
   if (baseline) row.baseline = baseline;
   let timingBefore, seckillBefore, rejectedBefore, receiptRejectedBefore;
   try {
@@ -863,16 +864,9 @@ async function lifecycle() {
   if (!evidence.passes) throw new Error('Lifecycle reconciliation failed');
 }
 
-async function main() {
+async function waitForServices() {
   const readyDeadline = Date.now() + 90000;
   if (smoke) report.readiness = {};
-  if (smoke && process.env.BENCH_MYSQL_IN_COMPOSE === '1') {
-    report.mysql_cli_ready = false;
-    await readProbe('MySQL CLI readiness', async () => {
-      if (await query('SELECT 1') !== '1') throw new Error('Expected MySQL readiness probe to return 1');
-    });
-    report.mysql_cli_ready = true;
-  }
   for (;;) {
     if (freeGiB() < reserveGiB) {
       if (smoke) report.readiness.blocker = 'memory_reserve';
@@ -905,6 +899,44 @@ async function main() {
     }
     await delay(1000);
   }
+}
+
+async function runSmoke(preflight, runStage = stage, waitReady = waitForServices) {
+  const verify = async (rate, seconds, phase) => {
+    const row = await runStage(rate, seconds, phase);
+    const planned = rate * seconds;
+    if (!row || row.phase !== phase || row.planned !== planned || row.scheduled !== planned || row.launched !== planned
+        || row.accepted !== planned || !row.accounting_passed || row.receipt_audit?.matched !== planned
+        || row.visible_sample !== planned || row.visible_missing !== 0) {
+      const label = phase === 'smoke' ? 'Smoke' : 'Smoke preflight';
+      throw new Error(label + ' accounting failed: ' + JSON.stringify(row?.outcomes));
+    }
+    return row;
+  };
+  if (!preflight) {
+    await verify(10, 3, 'smoke');
+    return;
+  }
+  const cold = await verify(1, 1, 'smoke-preflight');
+  if (!cold.activity_id) throw new Error('Smoke preflight activity was missing');
+  report.preflight_verified = true;
+  await waitReady();
+  report.preflight_guards_reopened = true;
+  const measured = await verify(10, 3, 'smoke');
+  if (!measured.activity_id || measured.activity_id === cold.activity_id) {
+    throw new Error('Smoke stages did not use distinct activities');
+  }
+}
+
+async function main() {
+  if (smoke && process.env.BENCH_MYSQL_IN_COMPOSE === '1') {
+    report.mysql_cli_ready = false;
+    await readProbe('MySQL CLI readiness', async () => {
+      if (await query('SELECT 1') !== '1') throw new Error('Expected MySQL readiness probe to return 1');
+    });
+    report.mysql_cli_ready = true;
+  }
+  await waitForServices();
 
   if (process.env.BENCH_RAW != null) {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
@@ -957,9 +989,7 @@ async function main() {
     return;
   }
   if (smoke) {
-    const row = await stage(10, 3, 'smoke');
-    if (!row.accounting_passed || row.receipt_audit.matched !== row.planned || row.visible_sample !== row.planned
-        || row.visible_missing !== 0) throw new Error('Smoke accounting failed: ' + JSON.stringify(row.outcomes));
+    await runSmoke(process.argv.includes('--smoke-preflight'));
     return;
   }
   const calibrate = process.argv.find(arg => arg.startsWith('--rate='));
@@ -1000,7 +1030,7 @@ if (require.main === module) {
         requested_duration_s: seconds, scheduled: 0, launched: 0, accepted: 0, outcomes: {},
         failure: error.message, measurement_complete: false, accounting_passed: false, passes: false });
     }
-    if (smoke && !report.stages.length) writeReport(state, 'smoke.json');
+    if (smoke) writeReport(state, 'smoke.json');
     if (process.argv.includes('--ready') || smoke) console.log(error.message);
     else console.error(error.message);
     process.exitCode = 1;
@@ -1011,5 +1041,5 @@ if (require.main === module) {
 }
 
 module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
-  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure,
+  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure, runSmoke,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };
