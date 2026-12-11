@@ -5,6 +5,16 @@ import com.mall.seckill.drill.ActivityCursorProbe;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.ResultCode;
+import com.mall.common.R;
+import com.mall.common.cache.MultiLevelCache;
+import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.util.IdGenerator;
+import com.mall.common.util.JwtUtil;
+import com.mall.common.util.LuaScriptExecutor;
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.feign.OrderFeignClient;
+import com.mall.seckill.service.SeckillSoldOutGate;
+import com.mall.seckill.service.impl.SeckillActivityServiceImpl;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
@@ -23,6 +33,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.AfterAll;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.redisson.api.RedissonClient;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -58,6 +70,8 @@ import java.util.stream.IntStream;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -162,9 +176,28 @@ class SeckillSoldIntegrationIT {
     @Autowired
     private SkuSales skus;
 
+    @Autowired
+    private LuaScriptExecutor lua;
+    @Autowired
+    private RedissonClient redisson;
+    @Autowired
+    private IdGenerator ids;
+    @Autowired
+    private MultiLevelCache cache;
+    @Autowired
+    private TransactionTemplate transactions;
+    @Autowired
+    private SeckillSoldOutGate soldOutGate;
+    @Autowired
+    private SeckillReservationStore reservations;
+    @Autowired
+    private JwtUtil jwt;
+    @MockBean
+    private OrderFeignClient orders;
+
     @Test
     @org.springframework.transaction.annotation.Transactional
-    void activityInfoReadsAcrossTheFlywayColumnCollationsWithMatchingAndStaleHints() {
+    void activityInfoReadsAcrossTheFlywayColumnCollations() {
         var collations = jdbc.queryForList("""
                 SELECT collation_name FROM information_schema.columns
                 WHERE table_schema=DATABASE() AND column_name='product_code'
@@ -175,31 +208,78 @@ class SeckillSoldIntegrationIT {
 
         long id = 9_100_000_000_000_003_001L;
         String code = "admission-collation";
-        String stale = "admission-stale";
         var start = LocalDateTime.of(2040, 1, 1, 12, 0);
         var end = start.plusHours(1);
         jdbc.update("""
                 INSERT INTO sku_inventory(product_code,product_name,merchant_id,price,total_stock,available,verified)
-                VALUES (?,'fixture',42,2,4,0,TRUE),(?,'stale',43,2,4,0,FALSE)
-                """, code, stale);
+                VALUES (?,'fixture',42,2,4,0,TRUE)
+                """, code);
         jdbc.update("""
                 INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,total_stock,
                 start_time,end_time,status,create_time,update_time)
                 VALUES (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?)
                 """, id, code, start, end, start, start);
-        jdbc.update("""
-                INSERT INTO sku_activity_allocation(activity_id,product_code,quantity,legacy_quota) VALUES (?,?,4,TRUE)
-                """, id, code);
+        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true), admissionMapper.activityInfo(id));
+        jdbc.update("DELETE FROM sku_inventory WHERE product_code=?", code);
+        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, code, null, false), admissionMapper.activityInfo(id));
+    }
 
-        var migrated = new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true, true);
-        assertEquals(migrated, admissionMapper.activityInfo(id, code));
-        assertEquals(migrated, admissionMapper.activityInfo(id, stale));
-        assertEquals(migrated, admissionMapper.activityInfo(id, null));
+    @Test
+    void cancelledShardedReceiptSurvivesCutoverAndKeyedHttpRetryWithoutCreatingADurableOrder() throws Exception {
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Cutover receipt");
+        candidate.setProductCode("legacy-cancel-cutover-it");
+        candidate.setProductName("Cutover receipt");
+        candidate.setSeckillPrice(BigDecimal.TEN);
+        candidate.setStartTime(LocalDateTime.now().minusHours(1));
+        candidate.setEndTime(LocalDateTime.now().plusHours(1));
+        candidate.setTotalStock(2);
+        long id = activities.create(candidate);
+        var sharded = new SeckillActivityServiceImpl(activityMapper, lua, redisson, ids, cache, transactions,
+                admissionMapper, inventory, skus, new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_SHARDED),
+                soldOutGate);
+        sharded.publish(id);
+        assertEquals(RedisKey.STATUS_ACTIVE, redis.opsForValue().get(RedisKey.seckillStatus(id)));
 
-        jdbc.update("DELETE FROM sku_activity_allocation WHERE activity_id=?", id);
-        var nativeActivity = new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true, false);
-        assertEquals(nativeActivity, admissionMapper.activityInfo(id, code));
-        assertEquals(nativeActivity, admissionMapper.activityInfo(id, stale));
+        long user = 91_001L;
+        String key = "cancelled-before-cutover";
+        var original = msg(id, "legacy-cancel-cutover-order");
+        original.setUserId(user);
+        original.setReservationTracked(true);
+        long[] reserved = reservations.reserve(original, key, Duration.ofHours(2));
+        assertEquals(0, reserved[0]);
+        int bucket = Math.toIntExact(reserved[1]);
+        original.setStockBucket(bucket);
+        assertTrue(reservations.claim(original));
+        reservations.complete(id, original.getOrderId());
+        soldConsumer.onSoldBatch(List.of(original));
+        assertEquals(1, activityMapper.selectById(id).getSoldCount());
+
+        assertTrue(inventory.releaseLegacy(id, user, original.getOrderId(), bucket));
+        soldConsumer.onCancelBatch(List.of(original));
+        assertEquals(0, activityMapper.selectById(id).getSoldCount());
+        when(orders.outstandingStockCountForCutover(id)).thenReturn(R.ok(0L));
+        legacyCutover.migrate(id);
+        assertFalse(jdbc.queryForObject(
+                "SELECT legacy_quota FROM sku_activity_allocation WHERE activity_id=?", Boolean.class, id));
+        assertEquals("D:1:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+
+        awaitHealthyAdmission();
+        var uri = new URI("http", null, "127.0.0.1", port, "/api/seckill/" + id + "/buy", "receiptVersion=2", null);
+        var request = HttpRequest.newBuilder(uri)
+                .header(JwtUtil.HEADER, JwtUtil.PREFIX + jwt.generateToken(user, "cutover-buyer"))
+                .header("Idempotency-Key", key)
+                .timeout(Duration.ofSeconds(5))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(202, response.statusCode());
+        var receipt = json.readTree(response.body()).path("data");
+        assertEquals(original.getOrderId(), receipt.path("orderId").asText());
+        assertEquals("PROVISIONAL", receipt.path("state").asText());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=?", Integer.class, id));
+        assertEquals(2, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+        assertEquals("D:1:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
     }
 
     @Test
@@ -504,7 +584,7 @@ class SeckillSoldIntegrationIT {
         message.setSeckillPrice(BigDecimal.TEN);
         message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
         message.setDurableAdmission(true);
-        return new FutureTask<>(() -> inventory.accept(message, key));
+        return new FutureTask<>(() -> inventory.accept(message, key).receipt().orderId());
     }
 
     private void submit(FutureTask<String> task) {

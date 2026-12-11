@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.SeckillReservationStore.RequestIdentity;
 import com.mall.common.util.LuaScriptExecutor;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -22,6 +23,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
@@ -82,6 +84,58 @@ class SeckillReservationStoreTest {
         assertEquals(new SeckillReservationStore.RequestReceipt(ORDER, null),
                 store.findRequestReceiptWithStatus(ACTIVITY, USER_ID, "key"));
         assertThrows(IllegalStateException.class, () -> store.findRequestReceiptWithStatus(ACTIVITY, USER_ID, "key"));
+    }
+
+    @Test
+    void noIdentitiesSkipRedis() {
+        assertEquals(Map.of(), store.findRequestReceipts(ACTIVITY, List.of()));
+        assertEquals(Map.of(), store.findRequestReceipts(ACTIVITY, Arrays.asList(null, null)));
+        verifyNoInteractions(redis);
+    }
+
+    @Test
+    void batchReceiptsDeduplicateInOrderAndReturnOnlyHits() {
+        ValueOperations<String, String> values = mock();
+        when(redis.opsForValue()).thenReturn(values);
+        var first = new RequestIdentity(USER_ID, "key");
+        var second = new RequestIdentity(USER_ID + 1, "key");
+        var third = new RequestIdentity(USER_ID, "another");
+        var keys = List.of(RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID, "key"),
+                RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID + 1, "key"),
+                RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID, "another"));
+        when(values.multiGet(keys)).thenReturn(Arrays.asList(ORDER, null, "another-order"));
+
+        assertEquals(Map.of(first, ORDER, third, "another-order"),
+                store.findRequestReceipts(ACTIVITY, Arrays.asList(first, null, second, first, third)));
+
+        verify(values).multiGet(keys);
+        verify(redis).opsForValue();
+    }
+
+    @Test
+    void missingOrTruncatedBatchReceiptResponseFailsClosed() {
+        ValueOperations<String, String> values = mock();
+        when(redis.opsForValue()).thenReturn(values);
+        var identities = List.of(new RequestIdentity(USER_ID, "key"));
+        var keys = List.of(RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID, "key"));
+        when(values.multiGet(keys)).thenReturn(null, List.of());
+
+        assertThrows(IllegalStateException.class, () -> store.findRequestReceipts(ACTIVITY, identities));
+        assertThrows(IllegalStateException.class, () -> store.findRequestReceipts(ACTIVITY, identities));
+    }
+
+    @Test
+    void batchReceiptsAndTheCutoverFenceShareOneSnapshot() {
+        ValueOperations<String, String> values = mock();
+        when(redis.opsForValue()).thenReturn(values);
+        var identity = new RequestIdentity(USER_ID, "key");
+        var keys = List.of(RedisKey.seckillRequestReceipt(ACTIVITY, USER_ID, "key"), RedisKey.seckillStatus(ACTIVITY));
+        when(values.multiGet(keys)).thenReturn(List.of(ORDER, "D:2:1"));
+
+        assertEquals(new SeckillReservationStore.BatchRequestReceipts(Map.of(identity, ORDER), "D:2:1"),
+                store.findRequestReceiptsWithStatus(ACTIVITY, List.of(identity)));
+
+        verify(values).multiGet(keys);
     }
 
     @Test

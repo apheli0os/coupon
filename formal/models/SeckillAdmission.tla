@@ -12,14 +12,15 @@ SqlAdmission == mode \in {"SQL", "SQL_LEGACY"}
 Issued == {k \in Requests : receipt[k] # None}
 SqlReceipt(k) == IF receipt[k].state = "DURABLY_ACCEPTED" THEN receipt[k] ELSE None
 LegacyReceipt(k) == IF receipt[k].state = "PROVISIONAL" THEN receipt[k] ELSE None
+PreLockLegacyReceipts == [k \in Requests |-> LegacyReceipt(k)]
 BatchReceipt(k) ==
-  IF SqlReceipt(k) # None THEN SqlReceipt(k)
-  ELSE IF mode = "SQL_LEGACY" THEN LegacyReceipt(k) ELSE None
+  IF SqlReceipt(k) # None THEN SqlReceipt(k) ELSE PreLockLegacyReceipts[k]
 FallbackReceipt(k) ==
   IF SqlReceipt(k) # None THEN SqlReceipt(k) ELSE LegacyReceipt(k)
 Unused(id) == \A k \in Issued : receipt[k].id # id
 CanReserve(k, id) == k \notin Issued /\ Unused(id) /\ remaining > 0
 SafeProjection == mirror.kind \in {"SQL", "MISSING"}
+LegacyWritesFenced == SqlAdmission /\ mirror.kind = "SQL"
 
 Init ==
   /\ mode \in {"REDIS", "SQL"}
@@ -55,16 +56,21 @@ Cutover ==
 
 EligibleBatch(S, ids) ==
   /\ 1 <= Cardinality(S) /\ Cardinality(S) <= remaining
-  /\ \A k \in S : CanReserve(k, ids[k])
+  /\ \A k \in S : BatchReceipt(k) = None /\ Unused(ids[k])
   /\ \A a, b \in S : a # b => ids[a] # ids[b]
 
 StagePurchase(S, ids, exhausted) ==
-  /\ SqlAdmission /\ staged = NoStage /\ EligibleBatch(S, ids) /\ SafeProjection
-  /\ exhausted \subseteq Requests \ (Issued \cup S)
+  /\ LegacyWritesFenced /\ staged = NoStage /\ EligibleBatch(S, ids)
+  /\ exhausted \subseteq {k \in Requests \ S : BatchReceipt(k) = None}
   /\ exhausted # {} => Cardinality(S) = remaining
   /\ staged' = [key |-> 0, ids |-> ids, exhausted |-> exhausted, op |-> "PURCHASE"]
   /\ mirror' = Projection(revision + 1, remaining - Cardinality(S))
   /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply, soldOut, delivery>>
+
+RepairMissingProjection ==
+  /\ SqlAdmission /\ staged = NoStage /\ mirror.kind = "MISSING"
+  /\ mirror' = Projection(revision, remaining)
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery>>
 
 CommitPurchase ==
   /\ staged.op = "PURCHASE"
@@ -153,7 +159,7 @@ Replay(k, value) ==
 Next ==
   \/ \E k \in Requests, id \in OrderIds : Reserve(k, id)
   \/ \E S \in SUBSET Requests : \E ids \in [S -> OrderIds] :
-       \E exhausted \in SUBSET (Requests \ (Issued \cup S)) : StagePurchase(S, ids, exhausted)
+       \E exhausted \in SUBSET {k \in Requests \ S : BatchReceipt(k) = None} : StagePurchase(S, ids, exhausted)
   \/ \E k \in Requests : Expire(k) \/ StageRelease(k) \/ CreateLegacy(k) \/ Confirm(k) \/ CancelLegacy(k) \/ Publish(k)
   \/ \E k \in Requests :
        \/ SqlAdmission /\ Replay(k, BatchReceipt(k))
@@ -161,7 +167,7 @@ Next ==
        \/ mode = "REDIS" /\ Replay(k, LegacyReceipt(k))
   \/ \E S \in SUBSET delivery.published : FetchBatch(S)
   \/ InsertStrictBatch \/ RollbackStrictBatch \/ RetryRecords
-  \/ CommitPurchase \/ CommitRelease \/ Abort \/ Promote \/ Cutover
+  \/ CommitPurchase \/ CommitRelease \/ Abort \/ Promote \/ Cutover \/ RepairMissingProjection
 
 Spec == Init /\ [][Next]_vars
 NoOversell == Cardinality(active) <= Total /\ remaining \in 0..Total
@@ -183,7 +189,7 @@ BatchReceiptsMatchIssued ==
 ProjectionSelfHeal ==
   \A S \in SUBSET Requests : \A ids \in [S -> OrderIds] :
     (SqlAdmission /\ staged = NoStage /\ SafeProjection /\ EligibleBatch(S, ids))
-      => ENABLED StagePurchase(S, ids, {})
+      => ENABLED (StagePurchase(S, ids, {}) \/ RepairMissingProjection)
 NoFalseSoldOut == soldOut # {} => remaining = 0
 PendingCanBeRepublished == \A k \in pending \ delivery.published : SqlAdmission => ENABLED Publish(k)
 OrdersRequireReceipt == orders \subseteq Issued

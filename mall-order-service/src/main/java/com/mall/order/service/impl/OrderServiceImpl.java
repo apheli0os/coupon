@@ -190,7 +190,7 @@ public class OrderServiceImpl implements OrderService {
         try {
             orderMapper.insert(newOrder(message));
         } catch (DuplicateKeyException duplicate) {
-            if (orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
+            if (message.getUserId() == null || orderMapper.findOwned(message.getOrderId(), message.getUserId()) == null) {
                 throw duplicate;
             }
             return;

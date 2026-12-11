@@ -19,8 +19,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -36,6 +39,10 @@ public class SeckillReservationStore {
     public record ReleasedReservation(long activityId, String orderId, long userId, ReleaseReason reason) { }
 
     public record RequestReceipt(String orderId, String activityStatus) { }
+
+    public record RequestIdentity(long userId, String requestId) { }
+
+    public record BatchRequestReceipts(Map<RequestIdentity, String> receipts, String activityStatus) { }
 
     public record RecoveryBatch(long activityId, long deadlineMillis, List<String> orderIds) {
         public RecoveryBatch {
@@ -80,6 +87,40 @@ public class SeckillReservationStore {
 
     public String findRequestReceipt(Long activityId, long userId, String requestId) {
         return redis.opsForValue().get(RedisKey.seckillRequestReceipt(activityId, userId, requestId));
+    }
+
+    public Map<RequestIdentity, String> findRequestReceipts(long activityId, Collection<RequestIdentity> requests) {
+        return readRequestReceipts(activityId, requests, false).receipts();
+    }
+
+    public BatchRequestReceipts findRequestReceiptsWithStatus(long activityId, Collection<RequestIdentity> requests) {
+        return readRequestReceipts(activityId, requests, true);
+    }
+
+    private BatchRequestReceipts readRequestReceipts(long activityId, Collection<RequestIdentity> requests, boolean includeStatus) {
+        List<RequestIdentity> distinct = requests.stream().filter(Objects::nonNull).distinct().toList();
+        if (distinct.isEmpty()) {
+            return new BatchRequestReceipts(Map.of(), null);
+        }
+        var keys = new ArrayList<String>(distinct.size() + 1);
+        for (var request : distinct) {
+            keys.add(RedisKey.seckillRequestReceipt(activityId, request.userId(), request.requestId()));
+        }
+        if (includeStatus) {
+            keys.add(RedisKey.seckillStatus(activityId));
+        }
+        List<String> values = redis.opsForValue().multiGet(keys);
+        if (values == null || values.size() != keys.size()) {
+            throw new IllegalStateException("Missing Redis batch receipt response");
+        }
+        var receipts = new HashMap<RequestIdentity, String>();
+        for (int index = 0; index < distinct.size(); index++) {
+            String receipt = values.get(index);
+            if (receipt != null) {
+                receipts.put(distinct.get(index), receipt);
+            }
+        }
+        return new BatchRequestReceipts(receipts, includeStatus ? values.get(distinct.size()) : null);
     }
 
     public RequestReceipt findRequestReceiptWithStatus(long activityId, long userId, String requestId) {

@@ -4,11 +4,15 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import org.junit.jupiter.api.Test;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.mock.env.MockPropertySource;
+import org.springframework.core.env.StandardEnvironment;
 import org.springframework.kafka.listener.BatchListenerFailedException;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Properties;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -27,9 +31,16 @@ class SeckillOrderConsumerTest {
     void durableFetchDefaultsAllowRecordsToCoalesce() throws NoSuchMethodException {
         var listener = SeckillOrderConsumer.class.getMethod("onDurableMessages", List.class).getAnnotation(KafkaListener.class);
 
-        assertEquals(List.of("max.poll.records=${mall.order.kafka.max-poll-records:256}",
-                "fetch.min.bytes=${mall.order.kafka.durable-fetch-min-bytes:16384}",
-                "fetch.max.wait.ms=${mall.order.kafka.durable-fetch-max-wait-ms:20}"), List.of(listener.properties()));
+        var environment = new StandardEnvironment();
+        environment.getPropertySources().addFirst(new MockPropertySource().withProperty("mall.order.kafka.max-poll-records", 128));
+        var resolved = new Properties();
+        for (String property : listener.properties()) {
+            String[] entry = environment.resolveRequiredPlaceholders(property).split("=", 2);
+            resolved.setProperty(entry[0], entry[1]);
+        }
+        assertEquals("128", resolved.getProperty(ConsumerConfig.MAX_POLL_RECORDS_CONFIG));
+        assertEquals("16384", resolved.getProperty(ConsumerConfig.FETCH_MIN_BYTES_CONFIG));
+        assertEquals("20", resolved.getProperty(ConsumerConfig.FETCH_MAX_WAIT_MS_CONFIG));
     }
 
     @Test

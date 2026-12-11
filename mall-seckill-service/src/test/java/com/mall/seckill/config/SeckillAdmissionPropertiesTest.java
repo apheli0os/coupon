@@ -14,6 +14,7 @@ import java.time.Duration;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SeckillAdmissionPropertiesTest {
 
@@ -45,6 +46,12 @@ class SeckillAdmissionPropertiesTest {
                 .run(application -> assertNotNull(application.getStartupFailure()));
         context.withPropertyValues("mall.seckill.admission.initial-retry-delay=31s")
                 .run(application -> assertNotNull(application.getStartupFailure()));
+    }
+
+    @Test
+    void rejectsANullMode() {
+        var invalid = assertThrows(IllegalArgumentException.class, () -> new SeckillAdmissionProperties(null));
+        assertEquals("Seckill admission mode must be configured", invalid.getMessage());
     }
 
     @Test

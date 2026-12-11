@@ -6,6 +6,7 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
@@ -22,7 +23,8 @@ public final class DurableOrderPublisher implements DisposableBean {
     private final ThreadPoolExecutor executor;
 
     @Autowired
-    public DurableOrderPublisher(KafkaTemplate<String, Object> kafka, AdmissionMapper admissions) {
+    public DurableOrderPublisher(@Qualifier("durableOrderKafkaTemplate") KafkaTemplate<String, Object> kafka,
+            AdmissionMapper admissions) {
         this(kafka, admissions, 1024);
     }
 
@@ -74,20 +76,8 @@ public final class DurableOrderPublisher implements DisposableBean {
     }
 
     static SeckillOrderMessage snapshot(SeckillOrderMessage source, Long merchantId) {
-        var copy = new SeckillOrderMessage();
-        copy.setOrderId(source.getOrderId());
-        copy.setUserId(source.getUserId());
-        copy.setActivityId(source.getActivityId());
-        copy.setProductCode(source.getProductCode());
+        var copy = source.copy();
         copy.setMerchantId(merchantId);
-        copy.setProductName(source.getProductName());
-        copy.setSeckillPrice(source.getSeckillPrice());
-        copy.setQuantity(source.getQuantity());
-        copy.setStockBucket(source.getStockBucket());
-        copy.setCreateTime(source.getCreateTime());
-        copy.setProducerSendMillis(source.getProducerSendMillis());
-        copy.setReservationTracked(source.getReservationTracked());
-        copy.setDurableAdmission(source.getDurableAdmission());
         return copy;
     }
 

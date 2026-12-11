@@ -9,14 +9,12 @@ import org.apache.ibatis.annotations.Update;
 import java.time.LocalDateTime;
 import java.util.Collection;
 import java.util.List;
-import java.util.Objects;
 
 @Mapper
 public interface AdmissionMapper {
     record Inventory(long activityId, int remaining, long revision, boolean frozen) { }
-    record SkuInfo(Long merchantId, boolean verified) { }
     record ActivityInfo(int status, LocalDateTime startTime, LocalDateTime endTime, String productCode,
-                        Long merchantId, boolean verified, boolean legacyQuota) { }
+                        Long merchantId, boolean verified) { }
     record RequestKey(long userId, String key) { }
     record ExistingReceipt(long userId, String requestKey, String orderId, boolean activeOwner) { }
     record Winner(String orderId, long activityId, long userId, String requestKey, String payload) { }
@@ -32,42 +30,18 @@ public interface AdmissionMapper {
     Inventory lock(long id);
 
     @Select("""
-            SELECT a.status,a.start_time,a.end_time,a.product_code,
-                   s.merchant_id,COALESCE(s.verified,FALSE) AS verified,
-                   COALESCE(q.legacy_quota,FALSE) AS legacy_quota
+            SELECT a.status,a.start_time,a.end_time,a.product_code,s.merchant_id,COALESCE(s.verified,FALSE) AS verified
             FROM seckill_activity a
-            LEFT JOIN sku_inventory s ON s.product_code=#{code} AND a.product_code=#{code}
-            LEFT JOIN sku_activity_allocation q ON q.activity_id=a.id
+            LEFT JOIN sku_inventory s ON s.product_code = a.product_code COLLATE utf8mb4_unicode_ci
             WHERE a.id=#{id}
             """)
-    ActivityInfo activityInfoForCode(@Param("id") long id, @Param("code") String code);
-
-    @Select("SELECT merchant_id,COALESCE(verified,FALSE) AS verified FROM sku_inventory WHERE product_code=#{productCode}")
-    SkuInfo skuInfo(@Param("productCode") String productCode);
-
-    default ActivityInfo activityInfo(long id, String hintedCode) {
-        ActivityInfo info = activityInfoForCode(id, hintedCode);
-        if (info == null || info.productCode() == null || Objects.equals(hintedCode, info.productCode())) {
-            return info;
-        }
-        SkuInfo sku = skuInfo(info.productCode());
-        return new ActivityInfo(info.status(), info.startTime(), info.endTime(), info.productCode(),
-                sku == null ? null : sku.merchantId(), sku != null && sku.verified(), info.legacyQuota());
-    }
+    ActivityInfo activityInfo(long id);
 
     @Select("""
             <script>
-            <choose>
-            <when test="users != null and !users.isEmpty()">
             SELECT active_user AS user_id,NULL AS request_key,order_id,TRUE AS active_owner
             FROM seckill_admission_receipt WHERE activity_id=#{id} AND active_user IN
             <foreach collection="users" item="user" open="(" separator="," close=")">#{user}</foreach>
-            </when>
-            <otherwise>
-            SELECT user_id,NULL AS request_key,order_id,TRUE AS active_owner
-            FROM seckill_admission_receipt WHERE FALSE
-            </otherwise>
-            </choose>
             <if test="keys != null and !keys.isEmpty()">
             UNION ALL
             SELECT user_id,CAST(request_key AS CHAR CHARACTER SET utf8mb4),order_id,FALSE

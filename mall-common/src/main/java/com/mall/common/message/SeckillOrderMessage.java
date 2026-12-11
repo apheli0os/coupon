@@ -31,4 +31,22 @@ public class SeckillOrderMessage implements Serializable {
     private Long producerSendMillis;
     private Boolean reservationTracked;
     private Boolean durableAdmission;
+
+    public SeckillOrderMessage copy() {
+        var copy = new SeckillOrderMessage();
+        copy.orderId = orderId;
+        copy.userId = userId;
+        copy.activityId = activityId;
+        copy.productCode = productCode;
+        copy.merchantId = merchantId;
+        copy.productName = productName;
+        copy.seckillPrice = seckillPrice;
+        copy.quantity = quantity;
+        copy.stockBucket = stockBucket;
+        copy.createTime = createTime;
+        copy.producerSendMillis = producerSendMillis;
+        copy.reservationTracked = reservationTracked;
+        copy.durableAdmission = durableAdmission;
+        return copy;
+    }
 }

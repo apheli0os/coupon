@@ -52,7 +52,7 @@ spring:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
       properties:
-        max.block.ms: 300
+        max.block.ms: 5000
         linger.ms: 5
         batch.size: 65536
         buffer.memory: 67108864

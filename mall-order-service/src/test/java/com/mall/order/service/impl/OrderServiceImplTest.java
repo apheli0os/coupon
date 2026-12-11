@@ -151,6 +151,24 @@ class OrderServiceImplTest {
     }
 
     @Test
+    void durableBatchIsolatesDuplicateWithoutAnOwnerAtItsOriginalIndex() {
+        var poison = durableMessage("poison", 2);
+        poison.setUserId(null);
+        var duplicate = new DuplicateKeyException("primary key");
+        when(orderMapper.insertBatchStrict(anyList())).thenThrow(duplicate);
+        when(orderMapper.insert(argThat((SeckillOrder order) -> "poison".equals(order.getOrderId())))).thenThrow(duplicate);
+
+        var failure = assertThrows(SeckillOrderBatchFailure.class, () -> orderService.createDurableSeckillOrders(
+                List.of(durableMessage("valid", 1), poison, durableMessage("suffix", 3))));
+
+        assertEquals(1, failure.index());
+        assertSame(duplicate, failure.getCause());
+        verify(orderMapper, never()).findOwned(any(), anyLong());
+        verify(orderMapper, times(2)).insert(any(SeckillOrder.class));
+        verify(commitMetrics).record(any(), anyLong(), anyLong());
+    }
+
+    @Test
     void durableBatchRetriesPrefixIndividuallyAndIsolatesANonDuplicateConstraintFailure() {
         var constraint = new DataIntegrityViolationException("NOT NULL rejected by database");
         when(orderMapper.insertBatchStrict(anyList())).thenThrow(constraint);

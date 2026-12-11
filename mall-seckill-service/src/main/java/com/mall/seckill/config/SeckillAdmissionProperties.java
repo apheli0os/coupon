@@ -8,10 +8,17 @@ import java.time.Duration;
 
 @ConfigurationProperties("mall.seckill.admission")
 public record SeckillAdmissionProperties(@DefaultValue("redis-sharded") Mode mode,
-        @DefaultValue("64") int batchSize, @DefaultValue("500ms") Duration initialRetryDelay) {
+        @DefaultValue("" + SeckillAdmissionProperties.DEFAULT_BATCH_SIZE) int batchSize,
+        @DefaultValue(SeckillAdmissionProperties.DEFAULT_INITIAL_RETRY_DELAY_MILLIS + "ms") Duration initialRetryDelay) {
+    private static final int DEFAULT_BATCH_SIZE = 64;
+    private static final int DEFAULT_INITIAL_RETRY_DELAY_MILLIS = 500;
+    private static final Duration DEFAULT_INITIAL_RETRY_DELAY = Duration.ofMillis(DEFAULT_INITIAL_RETRY_DELAY_MILLIS);
 
     @ConstructorBinding
     public SeckillAdmissionProperties {
+        if (mode == null) {
+            throw new IllegalArgumentException("Seckill admission mode must be configured");
+        }
         if (batchSize < 1 || batchSize > 256) {
             throw new IllegalArgumentException("Admission batch size must be between 1 and 256");
         }
@@ -21,7 +28,7 @@ public record SeckillAdmissionProperties(@DefaultValue("redis-sharded") Mode mod
     }
 
     public SeckillAdmissionProperties(Mode mode) {
-        this(mode, 64, Duration.ofMillis(500));
+        this(mode, DEFAULT_BATCH_SIZE, DEFAULT_INITIAL_RETRY_DELAY);
     }
 
     public enum Mode { REDIS_SHARDED, SQL_DURABLE }
