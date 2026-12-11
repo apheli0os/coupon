@@ -5,12 +5,24 @@ import com.mall.seckill.drill.ActivityCursorProbe;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.ResultCode;
+import com.mall.common.R;
+import com.mall.common.cache.MultiLevelCache;
+import com.mall.common.seckill.SeckillReservationStore;
+import com.mall.common.util.IdGenerator;
+import com.mall.common.util.JwtUtil;
+import com.mall.common.util.LuaScriptExecutor;
+import com.mall.seckill.config.SeckillAdmissionProperties;
+import com.mall.seckill.feign.OrderFeignClient;
+import com.mall.seckill.service.SeckillSoldOutGate;
+import com.mall.seckill.service.impl.SeckillActivityServiceImpl;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
+import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.common.context.UserContext;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.AdmissionQueueProbe;
 import com.mall.seckill.service.AdmissionBacklog;
 import com.mall.seckill.service.SeckillService;
 import com.mall.seckill.service.SeckillActivityService;
@@ -21,15 +33,22 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.AfterAll;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.redisson.api.RedissonClient;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -44,10 +63,18 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.IntStream;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest(classes = {SeckillServiceApplication.class, ActivityCursorProbe.class},
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = "server.address=127.0.0.1")
@@ -123,13 +150,16 @@ class SeckillSoldIntegrationIT {
     private ObjectMapper json;
 
     @Autowired
-    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private JdbcTemplate jdbc;
 
     @Autowired
     private SeckillSoldConsumer soldConsumer;
 
     @Autowired
     private SeckillActivityMapper activityMapper;
+
+    @Autowired
+    private AdmissionMapper admissionMapper;
 
     @Autowired
     private SeckillService purchasing;
@@ -145,6 +175,115 @@ class SeckillSoldIntegrationIT {
     private StringRedisTemplate redis;
     @Autowired
     private SkuSales skus;
+
+    @Autowired
+    private LuaScriptExecutor lua;
+    @Autowired
+    private RedissonClient redisson;
+    @Autowired
+    private IdGenerator ids;
+    @Autowired
+    private MultiLevelCache cache;
+    @Autowired
+    private TransactionTemplate transactions;
+    @Autowired
+    private SeckillSoldOutGate soldOutGate;
+    @Autowired
+    private SeckillReservationStore reservations;
+    @Autowired
+    private JwtUtil jwt;
+    @MockBean
+    private OrderFeignClient orders;
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void activityInfoReadsAcrossTheFlywayColumnCollations() {
+        var collations = jdbc.queryForList("""
+                SELECT collation_name FROM information_schema.columns
+                WHERE table_schema=DATABASE() AND column_name='product_code'
+                  AND table_name IN ('seckill_activity','sku_inventory')
+                ORDER BY table_name
+                """, String.class);
+        assertEquals(List.of("utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci"), collations);
+
+        long id = 9_100_000_000_000_003_001L;
+        long missingSkuId = id + 1;
+        String code = "admission-collation";
+        String missingCode = "admission-collation-missing-sku";
+        var start = LocalDateTime.of(2040, 1, 1, 12, 0);
+        var end = start.plusHours(1);
+        jdbc.update("""
+                INSERT INTO sku_inventory(product_code,product_name,merchant_id,price,total_stock,available,verified)
+                VALUES (?,'fixture',42,2,4,0,TRUE)
+                """, code);
+        jdbc.update("""
+                INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,total_stock,
+                start_time,end_time,status,create_time,update_time)
+                VALUES (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?),
+                       (?,'fixture',?,'fixture',1,2,4,?,?,1,?,?)
+                """, id, code, start, end, start, start, missingSkuId, missingCode, start, end, start, start);
+        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, code, 42L, true), admissionMapper.activityInfo(id));
+        assertEquals(new AdmissionMapper.ActivityInfo(1, start, end, missingCode, null, false),
+                admissionMapper.activityInfo(missingSkuId));
+    }
+
+    @Test
+    void cancelledShardedReceiptSurvivesCutoverAndKeyedHttpRetryWithoutCreatingADurableOrder() throws Exception {
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Cutover receipt");
+        candidate.setProductCode("legacy-cancel-cutover-it");
+        candidate.setProductName("Cutover receipt");
+        candidate.setSeckillPrice(BigDecimal.TEN);
+        candidate.setStartTime(LocalDateTime.now().minusHours(1));
+        candidate.setEndTime(LocalDateTime.now().plusHours(1));
+        candidate.setTotalStock(2);
+        long id = activities.create(candidate);
+        var sharded = new SeckillActivityServiceImpl(activityMapper, lua, redisson, ids, cache, transactions,
+                admissionMapper, inventory, skus, new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_SHARDED),
+                soldOutGate);
+        sharded.publish(id);
+        assertEquals(RedisKey.STATUS_ACTIVE, redis.opsForValue().get(RedisKey.seckillStatus(id)));
+
+        long user = 91_001L;
+        String key = "cancelled-before-cutover";
+        var original = msg(id, "legacy-cancel-cutover-order");
+        original.setUserId(user);
+        original.setReservationTracked(true);
+        long[] reserved = reservations.reserve(original, key, Duration.ofHours(2));
+        assertEquals(0, reserved[0]);
+        int bucket = Math.toIntExact(reserved[1]);
+        original.setStockBucket(bucket);
+        assertTrue(reservations.claim(original));
+        reservations.complete(id, original.getOrderId());
+        soldConsumer.onSoldBatch(List.of(original));
+        assertEquals(1, activityMapper.selectById(id).getSoldCount());
+
+        assertTrue(inventory.releaseLegacy(id, user, original.getOrderId(), bucket));
+        soldConsumer.onCancelBatch(List.of(original));
+        assertEquals(0, activityMapper.selectById(id).getSoldCount());
+        when(orders.outstandingStockCountForCutover(id)).thenReturn(R.ok(0L));
+        legacyCutover.migrate(id);
+        assertFalse(jdbc.queryForObject(
+                "SELECT legacy_quota FROM sku_activity_allocation WHERE activity_id=?", Boolean.class, id));
+        assertEquals("D:1:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+
+        awaitHealthyAdmission();
+        var uri = new URI("http", null, "127.0.0.1", port, "/api/seckill/" + id + "/buy", "receiptVersion=2", null);
+        var request = HttpRequest.newBuilder(uri)
+                .header(JwtUtil.HEADER, JwtUtil.PREFIX + jwt.generateToken(user, "cutover-buyer"))
+                .header("Idempotency-Key", key)
+                .timeout(Duration.ofSeconds(5))
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build();
+        var response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        assertEquals(202, response.statusCode());
+        var receipt = json.readTree(response.body()).path("data");
+        assertEquals(original.getOrderId(), receipt.path("orderId").asText());
+        assertEquals("PROVISIONAL", receipt.path("state").asText());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=?", Integer.class, id));
+        assertEquals(2, jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=?", Integer.class, id));
+        assertEquals("D:1:2", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+    }
 
     @Test
     void legacyActivityHttpListStreamsMysqlAndReleasesTheConnectionBeforeDownload() throws Exception {
@@ -370,6 +509,91 @@ class SeckillSoldIntegrationIT {
         } finally {
             UserContext.clear();
         }
+    }
+
+    @Autowired
+    private TransactionTemplate admissionTransactions;
+
+    @Test
+    void coalescesBuyersAndChecksBinaryReceiptsAndOwnerUniquenessUnderTheMysqlLock() throws Exception {
+        var candidate = new SeckillActivityCreateDTO();
+        candidate.setName("Batch admission");
+        candidate.setProductCode("durable-batch-it");
+        candidate.setProductName("Batch admission");
+        candidate.setSeckillPrice(BigDecimal.TEN);
+        candidate.setStartTime(LocalDateTime.now().minusHours(1));
+        candidate.setEndTime(LocalDateTime.now().plusHours(1));
+        candidate.setTotalStock(4);
+        skus.register(candidate.getProductCode(), candidate.getProductName(), 77L, candidate.getSeckillPrice(), 4);
+        long id = activities.create(candidate);
+        activities.publish(id);
+        String key = "a".repeat(64);
+        var first = batchPurchase(id, 101, "batch-first", key);
+        var replay = batchPurchase(id, 101, "batch-replay", key);
+        var sameUser = batchPurchase(id, 101, "batch-duplicate", "A".repeat(64));
+        var second = batchPurchase(id, 102, "batch-second", key);
+        var third = batchPurchase(id, 103, "batch-third", key);
+        try {
+            awaitHealthyAdmission();
+            var diagnostics = new JdbcTemplate(new DriverManagerDataSource(MYSQL.getJdbcUrl(), "root", MYSQL.getPassword()));
+            admissionTransactions.executeWithoutResult(tx -> {
+                jdbc.queryForObject("SELECT remaining FROM seckill_admission_inventory WHERE activity_id=? FOR UPDATE", Integer.class, id);
+                Long holdingConnection = jdbc.queryForObject("SELECT CONNECTION_ID()", Long.class);
+                submit(first);
+                await().atMost(Duration.ofSeconds(5)).until(() -> diagnostics.queryForObject("""
+                        SELECT COUNT(*) FROM performance_schema.data_lock_waits w
+                        JOIN performance_schema.threads th ON th.THREAD_ID=w.BLOCKING_THREAD_ID
+                        JOIN performance_schema.data_locks lk ON lk.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+                        WHERE th.PROCESSLIST_ID=? AND lk.OBJECT_SCHEMA=? AND lk.OBJECT_NAME='seckill_admission_inventory'
+                        """, Integer.class, holdingConnection, MYSQL.getDatabaseName()) > 0);
+                int depth = 0;
+                for (var queued : List.of(replay, sameUser, second, third)) {
+                    submit(queued);
+                    int expected = ++depth;
+                    await().atMost(Duration.ofSeconds(5)).until(() -> AdmissionQueueProbe.queued(inventory, id) == expected);
+                }
+            });
+
+            assertEquals("batch-first", first.get(5, TimeUnit.SECONDS));
+            assertEquals("batch-first", replay.get(5, TimeUnit.SECONDS));
+            var duplicate = assertThrows(ExecutionException.class, () -> sameUser.get(5, TimeUnit.SECONDS));
+            assertEquals(ResultCode.SECKILL_DUPLICATE.getCode(), ((BizException) duplicate.getCause()).getCode());
+            assertEquals("batch-second", second.get(5, TimeUnit.SECONDS));
+            assertEquals("batch-third", third.get(5, TimeUnit.SECONDS));
+            assertEquals("2:1", jdbc.queryForObject(
+                    "SELECT CONCAT(revision,':',remaining) FROM seckill_admission_inventory WHERE activity_id=?", String.class, id));
+            assertEquals(3, jdbc.queryForObject("""
+                    SELECT COUNT(*) FROM seckill_admission_receipt WHERE activity_id=? AND active=TRUE
+                    AND OCTET_LENGTH(request_key)=64 AND request_key=CAST(? AS BINARY)
+                    """, Integer.class, id, key));
+            assertThrows(DuplicateKeyException.class, () -> jdbc.update("""
+                    INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,request_key,payload)
+                    VALUES ('batch-conflict',?,101,'different',JSON_OBJECT())
+                    """, id));
+            assertEquals("D:2:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
+            int buckets = IntStream.range(0, RedisKey.SECKILL_STOCK_BUCKETS)
+                    .map(bucket -> Integer.parseInt(redis.opsForValue().get(RedisKey.seckillStockBucket(id, bucket)))).sum();
+            assertEquals(1, buckets);
+        } finally {
+            jdbc.update("DELETE FROM seckill_admission_receipt WHERE activity_id=?", id);
+        }
+    }
+
+    private FutureTask<String> batchPurchase(long id, long user, String order, String key) {
+        var message = msg(id, order);
+        message.setUserId(user);
+        message.setProductCode("durable-batch-it");
+        message.setProductName("Batch admission");
+        message.setSeckillPrice(BigDecimal.TEN);
+        message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        message.setDurableAdmission(true);
+        return new FutureTask<>(() -> inventory.accept(message, key).receipt().orderId());
+    }
+
+    private void submit(FutureTask<String> task) {
+        var thread = new Thread(task, "admission-it-buyer");
+        thread.setDaemon(true);
+        thread.start();
     }
 
     @Test

@@ -5,7 +5,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 3
+        size: 4
   application:
     name: mall-seckill-service
   cloud:
@@ -33,7 +33,7 @@ spring:
     password: ${DB_PASSWORD:root123456}
     driver-class-name: com.mysql.cj.jdbc.Driver
     hikari:
-      maximum-pool-size: 20
+      maximum-pool-size: ${DB_POOL_MAX:32}
       minimum-idle: 5
   data:
     redis:
@@ -52,6 +52,7 @@ spring:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
       properties:
+        max.block.ms: 5000
         linger.ms: 5
         batch.size: 65536
         buffer.memory: 67108864
@@ -88,6 +89,7 @@ mybatis-plus:
 mall:
   seckill:
     admission:
+      batch-size: ${MALL_SECKILL_ADMISSION_BATCH_SIZE:64}
       mode: ${SECKILL_ADMISSION_MODE:redis-sharded}
     sold-out-cache-ttl: ${SECKILL_SOLD_OUT_CACHE_TTL:1s}
     legacy-list:

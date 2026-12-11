@@ -9,8 +9,12 @@ import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Import;
 
+import java.time.Duration;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class SeckillAdmissionPropertiesTest {
 
@@ -22,9 +26,32 @@ class SeckillAdmissionPropertiesTest {
     @Test
     void defaultsToShardedModeAndAcceptsTheDefaultDuration() {
         context.run(application -> {
-            assertEquals(Mode.REDIS_SHARDED, application.getBean(SeckillAdmissionProperties.class).mode());
+            var properties = application.getBean(SeckillAdmissionProperties.class);
+            assertEquals(Mode.REDIS_SHARDED, properties.mode());
+            assertEquals(64, properties.batchSize());
+            assertEquals(Duration.ofMillis(500), properties.initialRetryDelay());
             assertFalse(application.getBean(SeckillSoldOutGate.class).isSoldOut(10));
         });
+    }
+
+    @Test
+    void bindsBatchSizeAndRetryDelayAndRejectsOutOfRangeValues() {
+        context.withPropertyValues("mall.seckill.admission.batch-size=256", "mall.seckill.admission.initial-retry-delay=30s")
+                .run(application -> {
+                    var properties = application.getBean(SeckillAdmissionProperties.class);
+                    assertEquals(256, properties.batchSize());
+                    assertEquals(Duration.ofSeconds(30), properties.initialRetryDelay());
+                });
+        context.withPropertyValues("mall.seckill.admission.batch-size=0")
+                .run(application -> assertNotNull(application.getStartupFailure()));
+        context.withPropertyValues("mall.seckill.admission.initial-retry-delay=31s")
+                .run(application -> assertNotNull(application.getStartupFailure()));
+    }
+
+    @Test
+    void rejectsANullMode() {
+        var invalid = assertThrows(IllegalArgumentException.class, () -> new SeckillAdmissionProperties(null));
+        assertEquals("Seckill admission mode must be configured", invalid.getMessage());
     }
 
     @Test

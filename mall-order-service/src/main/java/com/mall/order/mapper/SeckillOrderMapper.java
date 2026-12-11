@@ -86,9 +86,8 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("SELECT * FROM seckill_order WHERE order_id = #{orderId} AND user_id = #{userId}")
     SeckillOrder findOwned(@Param("orderId") String orderId, @Param("userId") long userId);
 
-    @Insert("""
-            <script>
-            INSERT IGNORE INTO seckill_order (
+    String BATCH_ORDER_VALUES = """
+            seckill_order (
               order_id, user_id, activity_id, product_code, merchant_id, product_name, seckill_price,
               quantity, total_amount, discount_amount, pay_amount, stock_bucket, status, stock_restored,
               event_flags, create_time
@@ -99,9 +98,13 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
                #{order.discountAmount}, #{order.payAmount}, #{order.stockBucket}, #{order.status},
                #{order.stockRestored}, #{order.eventFlags}, #{order.createTime})
             </foreach>
-            </script>
-            """)
+            """;
+
+    @Insert("<script>INSERT IGNORE INTO " + BATCH_ORDER_VALUES + "</script>")
     int insertBatchIgnore(@Param("orders") List<SeckillOrder> orders);
+
+    @Insert("<script>INSERT INTO " + BATCH_ORDER_VALUES + "</script>")
+    int insertBatchStrict(@Param("orders") List<SeckillOrder> orders);
 
     @Select("""
             <script>

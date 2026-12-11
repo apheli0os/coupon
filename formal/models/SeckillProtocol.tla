@@ -1,7 +1,7 @@
 ---- MODULE SeckillProtocol ----
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS TotalStock, MaxOrders
+CONSTANTS TotalStock, MaxOrders, MaxPollRecords
 
 VARIABLES
   stock,          \* Redis stock bucket (0..TotalStock)
@@ -174,14 +174,16 @@ BatchOwnershipMatchesRows ==
 BatchConsumeInsertIgnore(batch) ==
   /\ batch # {}
   /\ batch \subseteq fetched
-  /\ \A o \in batch : orders[o] = "none" /\ tokens[o] # "raw"
+  /\ \A o \in batch : tokens[o] # "raw"
   /\ LET claimed == {o \in batch : tokens[o] = "proc"}
-         eligible == {o \in claimed : buyers[o] \notin ActiveUsers}
-     IN /\ mqOrder' = mqOrder \ (batch \ claimed)
+         exactPriorMatches == {o \in batch : orders[o] # "none"}
+         eligible == {o \in claimed \ exactPriorMatches : buyers[o] \notin ActiveUsers}
+     IN /\ mqOrder' = mqOrder \ (batch \ (claimed \cup exactPriorMatches))
         /\ \E winners \in SUBSET eligible :
              /\ \A buyer \in {buyers[o] : o \in eligible} :
                   Cardinality({o \in winners : buyers[o] = buyer}) = 1
-             /\ orders' = [o \in OrderIds |-> IF o \in BatchOwnership(claimed, winners, {}) THEN "unpaid" ELSE orders[o]]
+             /\ LET owned == BatchOwnership(claimed \cup exactPriorMatches, winners, exactPriorMatches)
+                IN orders' = [o \in OrderIds |-> IF o \in owned \ exactPriorMatches THEN "unpaid" ELSE orders[o]]
              /\ createdOutbox' = createdOutbox \cup winners
   /\ UNCHANGED <<stock, inUsers, tokens, rollbackGuard, restored, pendingSend, redeliver, mqCancel, soldState, soldCount, nextId, mqSold, cancelOutbox, paidOutbox, paidDelivered>>
 
@@ -358,6 +360,17 @@ ProtocolStep ==
   \/ /\ ProtocolStepWithoutBroker
      /\ UNCHANGED brokerReceived
 
+FetchPoll(batch) ==
+  /\ fetched = {}
+  /\ batch # {} /\ batch \subseteq mqOrder /\ Cardinality(batch) <= MaxPollRecords
+  /\ fetched' = batch
+  /\ UNCHANGED <<protocolVars, requestReceipts>>
+
+AbandonPoll ==
+  /\ fetched # {}
+  /\ fetched' = {}
+  /\ UNCHANGED <<protocolVars, requestReceipts>>
+
 Next ==
   \/ \E k \in RequestKeys :
        /\ NextRequestKey(k)
@@ -375,12 +388,8 @@ Next ==
             \/ (orders[oid] = "cancelled" /\ oid \in rollbackGuard' \ rollbackGuard)
         THEN localSoldOut' = FALSE
         ELSE UNCHANGED localSoldOut
-  \/ /\ fetched = {}
-     /\ fetched' \in (SUBSET mqOrder) \ {{}}
-     /\ UNCHANGED <<protocolVars, requestReceipts>>
-  \/ /\ fetched # {}
-     /\ fetched' = {}
-     /\ UNCHANGED <<protocolVars, requestReceipts>>
+  \/ \E batch \in SUBSET mqOrder : FetchPoll(batch)
+  \/ AbandonPoll
 
 DistinctRequestReceipts ==
   LET booked == {k \in RequestKeys : requestReceipts[k] # 0}
@@ -413,6 +422,7 @@ SoldOutCacheConsistent ==
   localSoldOut /\ stock > 0 => \E oid \in OrderIds : tokens[oid] \in {"expired", "archivedExpired"}
 
 FetchedOffsetsRetained == fetched \subseteq mqOrder
+PollSizeBounded == Cardinality(fetched) <= MaxPollRecords
 PendingReservationHasNoOrder == \A o \in 1..MaxOrders : tokens[o] = "raw" => orders[o] = "none"
 ReleasedReceiptNeverBecomesOrder == \A o \in 1..MaxOrders :
   tokens[o] \in {"sendFailed", "expired", "archivedExpired", "archivedSendFailed"} => (orders[o] = "none" /\ o \in rollbackGuard)

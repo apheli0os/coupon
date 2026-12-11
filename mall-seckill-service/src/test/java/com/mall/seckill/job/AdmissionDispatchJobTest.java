@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.mapper.AdmissionMapper;
+import com.mall.seckill.service.DurableOrderPublisher;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -12,6 +14,7 @@ import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
@@ -35,7 +38,8 @@ class AdmissionDispatchJobTest {
     private final AdmissionMapper rows = mock();
     private final PlatformTransactionManager manager = mock();
     private final KafkaTemplate<String, Object> broker = mock();
-    private final AdmissionDispatchJob job = new AdmissionDispatchJob(rows, new TransactionTemplate(manager), new ObjectMapper(), broker);
+    private final DurableOrderPublisher publisher = new DurableOrderPublisher(broker, rows);
+    private final AdmissionDispatchJob job = new AdmissionDispatchJob(rows, new TransactionTemplate(manager), new ObjectMapper(), publisher);
     private final AdmissionMapper.Dispatch order = new AdmissionMapper.Dispatch("original",
             "{\"orderId\":\"original\",\"userId\":12,\"activityId\":9,\"durableAdmission\":true,\"stockBucket\":-1}");
     private final List<AdmissionMapper.Dispatch> batch = List.of(order);
@@ -46,9 +50,14 @@ class AdmissionDispatchJobTest {
         when(manager.getTransaction(any())).thenAnswer(i -> new SimpleTransactionStatus());
     }
 
+    @AfterEach
+    void shutdown() {
+        publisher.destroy();
+    }
+
     @Test
     void brokerTimeoutRetriesTheOriginalIdOnlyAfterTheNextLease() {
-        when(rows.due()).thenReturn(batch).thenReturn(List.of()).thenReturn(batch);
+        when(rows.due(256)).thenReturn(batch).thenReturn(List.of()).thenReturn(batch);
         when(broker.send(eq(topic),eq("original"),any()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("unknown send")))
                 .thenReturn(CompletableFuture.completedFuture(null));
@@ -59,7 +68,7 @@ class AdmissionDispatchJobTest {
         sequence.verify(rows).lease(batch);
         sequence.verify(manager).commit(any());
         sequence.verify(broker).send(eq(topic),eq("original"),any());
-        sequence.verify(rows).due();
+        sequence.verify(rows).due(256);
         sequence.verify(manager).commit(any());
         sequence.verify(rows).lease(batch);
         sequence.verify(manager).commit(any());
@@ -76,7 +85,7 @@ class AdmissionDispatchJobTest {
 
     @Test
     void failedLeaseDoesNotLeakAnyUncommittedSends() {
-        when(rows.due()).thenReturn(batch);
+        when(rows.due(256)).thenReturn(batch);
         doThrow(new IllegalStateException("lease write unavailable")).when(rows).lease(batch);
         assertThrows(IllegalStateException.class,job::dispatch);
         verify(manager).rollback(any());
@@ -86,11 +95,38 @@ class AdmissionDispatchJobTest {
     @Test
     void malformedPayloadStaysPendingWhileHealthyOrdersInTheSameBatchAreSent() {
         var broken = new AdmissionMapper.Dispatch("broken","{");
-        when(rows.due()).thenReturn(List.of(broken,order));
+        when(rows.due(256)).thenReturn(List.of(broken,order));
         when(broker.send(eq(topic),eq("original"),any())).thenReturn(CompletableFuture.completedFuture(null));
         job.dispatch();
         verify(broker,never()).send(eq(topic),eq("broken"),any());
         verify(broker).send(eq(topic),eq("original"),any());
         verify(rows,never()).delivered(anyLong(),anyList());
     }
+    @Test
+    void drainsFullLeasesUntilAShortPage() {
+        var full = Collections.nCopies(256, order);
+        when(rows.due(256)).thenReturn(full).thenReturn(batch);
+        when(broker.send(eq(topic), eq("original"), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        job.dispatch();
+
+        verify(rows, times(2)).due(256);
+        verify(rows).lease(full);
+        verify(rows).lease(batch);
+        verify(broker, times(257)).send(eq(topic), eq("original"), any());
+    }
+
+    @Test
+    void fullLeasesStopAtTheRoundsCap() {
+        var full = Collections.nCopies(256, order);
+        when(rows.due(256)).thenReturn(full);
+        when(broker.send(eq(topic), eq("original"), any())).thenReturn(CompletableFuture.completedFuture(null));
+
+        job.dispatch();
+
+        verify(rows, times(16)).due(256);
+        verify(rows, times(16)).lease(full);
+        verify(broker, times(4096)).send(eq(topic), eq("original"), any());
+    }
+
 }

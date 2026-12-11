@@ -69,12 +69,14 @@ function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$o
     Write-Output "$name PID $($process.Id)"
 }
 
-Start-BenchApp 'order' 'mall-order-service' 33183 @('--spring.profiles.active=dev')
+$orderSettings = @('--spring.profiles.active=dev')
+if (!$env:KAFKA_CONCURRENCY) { $orderSettings += '--spring.kafka.listener.concurrency=8' }
+Start-BenchApp 'order' 'mall-order-service' 33183 $orderSettings
 if ($env:BENCH_COUPON_APP -eq '1' -or $Service -eq 'coupon') {
     Start-BenchApp 'coupon' 'mall-coupon-service' 33181 @('--spring.profiles.active=dev')
 }
 if ($Service -eq 'order-peer') {
-    Start-BenchApp 'order-peer' 'mall-order-service' 33187 @('--spring.profiles.active=dev','--mall.worker-id=4')
+    Start-BenchApp 'order-peer' 'mall-order-service' 33187 ($orderSettings + '--mall.worker-id=4')
 }
 $seckillSettings = @(if ($env:BENCH_RAW -eq '1') { '--spring.profiles.active=dev,bench-raw' } else { '--spring.profiles.active=dev' })
 $seckillSettings += "--mall.seckill.admission.mode=$admissionMode"

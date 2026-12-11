@@ -2,17 +2,27 @@ package com.mall.seckill.config;
 
 import com.mall.common.constants.CommonConstant;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.producer.ProducerConfig;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.kafka.ConcurrentKafkaListenerContainerFactoryConfigurer;
+import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Primary;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DefaultErrorHandler;
+import org.springframework.kafka.support.ProducerListener;
+import org.springframework.kafka.support.converter.RecordMessageConverter;
 import org.springframework.util.backoff.FixedBackOff;
+
+import java.util.Map;
 
 /** 秒杀服务 Kafka 配置：副本数参数化适配单机与 HA 集群，并为销量计数提供批量消费工厂 */
 @Configuration
@@ -23,6 +33,19 @@ public class KafkaConfig {
 
     @Value("${mall.kafka.topic.replicas:1}")
     private int replicas;
+
+    @Bean
+    @Primary
+    @SuppressWarnings("unchecked")
+    public KafkaTemplate<String, Object> kafkaTemplate(KafkaAutoConfiguration kafka, ProducerFactory<Object, Object> producers,
+            ProducerListener<Object, Object> listener, ObjectProvider<RecordMessageConverter> converters) {
+        return (KafkaTemplate<String, Object>) kafka.kafkaTemplate(producers, listener, converters);
+    }
+
+    @Bean("durableOrderKafkaTemplate")
+    public KafkaTemplate<String, Object> durableOrderKafkaTemplate(ProducerFactory<String, Object> producers) {
+        return new KafkaTemplate<>(producers, Map.of(ProducerConfig.MAX_BLOCK_MS_CONFIG, 300));
+    }
 
     @Bean
     public KafkaAdmin.NewTopics durableTopics() {

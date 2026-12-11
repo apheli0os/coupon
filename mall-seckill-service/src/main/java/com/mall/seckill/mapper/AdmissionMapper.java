@@ -7,13 +7,17 @@ import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 
 @Mapper
 public interface AdmissionMapper {
     record Inventory(long activityId, int remaining, long revision, boolean frozen) { }
-    record PurchaseContext(int status, LocalDateTime startTime, LocalDateTime endTime, Long merchantId,
-                           boolean verified, String previousOrder, String activeOrder) { }
+    record ActivityInfo(int status, LocalDateTime startTime, LocalDateTime endTime, String productCode,
+                        Long merchantId, boolean verified) { }
+    record RequestKey(long userId, String key) { }
+    record ExistingReceipt(long userId, String requestKey, String orderId, boolean activeOwner) { }
+    record Winner(String orderId, long activityId, long userId, String requestKey, String payload) { }
     record Dispatch(String orderId, String payload) { }
 
     @Select("""
@@ -26,16 +30,30 @@ public interface AdmissionMapper {
     Inventory lock(long id);
 
     @Select("""
-            SELECT a.status,a.start_time,a.end_time,s.merchant_id,COALESCE(s.verified,FALSE) AS verified,
-                   prior_receipt.order_id AS previous_order,current_hold.order_id AS active_order
+            SELECT a.status,a.start_time,a.end_time,a.product_code,s.merchant_id,COALESCE(s.verified,FALSE) AS verified
             FROM seckill_activity a
-            LEFT JOIN sku_inventory s ON s.product_code=#{code} AND a.product_code=#{code}
-            LEFT JOIN seckill_admission_receipt prior_receipt
-              ON prior_receipt.activity_id=a.id AND prior_receipt.user_id=#{user} AND prior_receipt.request_key=#{key}
-            LEFT JOIN seckill_admission_receipt current_hold ON current_hold.activity_id=a.id AND current_hold.active_user=#{user}
+            LEFT JOIN sku_inventory s ON s.product_code = a.product_code COLLATE utf8mb4_unicode_ci
             WHERE a.id=#{id}
             """)
-    PurchaseContext purchaseContext(@Param("id") long id, @Param("user") long user, @Param("key") String key, @Param("code") String code);
+    ActivityInfo activityInfo(long id);
+
+    @Select("""
+            <script>
+            SELECT active_user AS user_id,NULL AS request_key,order_id,TRUE AS active_owner
+            FROM seckill_admission_receipt WHERE activity_id=#{id} AND active_user IN
+            <foreach collection="users" item="user" open="(" separator="," close=")">#{user}</foreach>
+            <if test="keys != null and !keys.isEmpty()">
+            UNION ALL
+            SELECT user_id,CAST(request_key AS CHAR CHARACTER SET utf8mb4),order_id,FALSE
+            FROM seckill_admission_receipt WHERE activity_id=#{id} AND (user_id,request_key) IN
+            <foreach collection="keys" item="key" open="(" separator="," close=")">
+              (#{key.userId},CAST(#{key.key} AS BINARY))
+            </foreach>
+            </if>
+            </script>
+            """)
+    List<ExistingReceipt> existingReceipts(@Param("id") long id, @Param("users") Collection<Long> users,
+                                           @Param("keys") Collection<RequestKey> keys);
 
     @Insert("INSERT INTO seckill_admission_inventory(activity_id,remaining) VALUES(#{id},#{stock})")
     void initialize(@Param("id") long id, @Param("stock") int stock);
@@ -81,6 +99,17 @@ public interface AdmissionMapper {
     void accept(@Param("id") long id, @Param("user") long user, @Param("key") String key,
             @Param("order") String order, @Param("payload") String payload);
 
+    @Insert("""
+            <script>
+            INSERT INTO seckill_admission_receipt(order_id,activity_id,user_id,request_key,payload,retry_at) VALUES
+            <foreach collection="rows" item="row" separator=",">
+              (#{row.orderId},#{row.activityId},#{row.userId},#{row.requestKey},#{row.payload},
+               TIMESTAMPADD(MICROSECOND,#{retryDelayMillis} * 1000,CURRENT_TIMESTAMP(3)))
+            </foreach>
+            </script>
+            """)
+    void acceptBatch(@Param("rows") List<Winner> rows, @Param("retryDelayMillis") long retryDelayMillis);
+
     @Select("SELECT active FROM seckill_admission_receipt WHERE activity_id=#{id} AND user_id=#{user} AND order_id=#{order} FOR UPDATE")
     Boolean owns(@Param("id") long id, @Param("user") long user, @Param("order") String order);
 
@@ -95,9 +124,17 @@ public interface AdmissionMapper {
 
     @Select("""
             SELECT order_id,payload FROM seckill_admission_receipt WHERE retry_at <= CURRENT_TIMESTAMP(3)
-            ORDER BY retry_at,order_id LIMIT 128 FOR UPDATE SKIP LOCKED
+            ORDER BY retry_at,order_id LIMIT #{limit} FOR UPDATE SKIP LOCKED
             """)
-    List<Dispatch> due();
+    List<Dispatch> due(@Param("limit") int limit);
+
+    @Update("""
+            <script>UPDATE seckill_admission_receipt SET retry_at=CURRENT_TIMESTAMP(3)
+            WHERE retry_at IS NOT NULL AND order_id IN
+            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order}</foreach>
+            </script>
+            """)
+    void expediteRetry(@Param("orders") List<String> orders);
 
     @Update("""
             <script>UPDATE seckill_admission_receipt SET retry_at=TIMESTAMPADD(SECOND,30,CURRENT_TIMESTAMP(3))

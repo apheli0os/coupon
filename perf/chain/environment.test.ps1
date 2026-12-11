@@ -92,7 +92,7 @@ function Assert-LaunchAdmissionMode {
         $started.Add($ArgumentList)
         [pscustomobject]@{ Id = $started.Count }
     }
-    $keys = 'SECKILL_ADMISSION_MODE','GATEWAY_ADAPTIVE_KAFKA_TOPIC','GATEWAY_ADAPTIVE_KAFKA_GROUP'
+    $keys = 'SECKILL_ADMISSION_MODE','GATEWAY_ADAPTIVE_KAFKA_TOPIC','GATEWAY_ADAPTIVE_KAFKA_GROUP','KAFKA_CONCURRENCY'
     $previous = @{}
     foreach ($key in $keys) {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -108,6 +108,18 @@ function Assert-LaunchAdmissionMode {
             $started[1] -cnotcontains '--mall.gateway.adaptive.kafka.group=order-admission-v2-group' -or
             $started[2] -match '^--mall\.gateway\.adaptive\.kafka\.(topic|group)=') {
             throw 'Benchmark launcher chose inconsistent admission or Kafka settings'
+        }
+        & $launch order | Out-Null
+        & $launch order-peer | Out-Null
+        $defaultConcurrency = '--spring.kafka.listener.concurrency=8'
+        if ($started[3] -cnotcontains $defaultConcurrency -or $started[4] -cnotcontains $defaultConcurrency) {
+            throw 'Benchmark order consumers must default to eight workers'
+        }
+        Remove-Item -LiteralPath (Join-Path $state 'order.pid')
+        $env:KAFKA_CONCURRENCY = '4'
+        & $launch order | Out-Null
+        if ($started[5] -match '^--spring\.kafka\.listener\.concurrency=') {
+            throw 'Benchmark launcher overrode KAFKA_CONCURRENCY'
         }
     } finally {
         foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }

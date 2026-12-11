@@ -1,10 +1,12 @@
 package com.mall.seckill.service;
 
+import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 @Component
@@ -24,6 +26,8 @@ public class AdmissionPathMetrics {
     private final Timer redisProjection;
     private final Timer transactionEnd;
     private final Timer inventoryHoldProxy;
+    private final Timer queueWait;
+    private final DistributionSummary batchSize;
 
     public AdmissionPathMetrics(MeterRegistry registry) {
         transactionBegin = timer(registry, "transaction_begin");
@@ -33,6 +37,8 @@ public class AdmissionPathMetrics {
         redisProjection = timer(registry, "redis_projection");
         transactionEnd = timer(registry, "transaction_end");
         inventoryHoldProxy = timer(registry, "inventory_hold_proxy");
+        queueWait = Timer.builder("mall.seckill.admission.queue.wait").serviceLevelObjectives(BUCKETS).register(registry);
+        batchSize = registry.summary("mall.seckill.admission.batch.size");
     }
 
     private static Timer timer(MeterRegistry registry, String stage) {
@@ -76,7 +82,7 @@ public class AdmissionPathMetrics {
             ready = System.nanoTime();
         }
 
-        void recordCommit() {
+        void recordBatchCommit(List<Long> winnerStarts) {
             if (ready == 0) {
                 return;
             }
@@ -88,6 +94,8 @@ public class AdmissionPathMetrics {
             redisProjection.record(ready - projecting, TimeUnit.NANOSECONDS);
             transactionEnd.record(finished - ready, TimeUnit.NANOSECONDS);
             inventoryHoldProxy.record(finished - locked, TimeUnit.NANOSECONDS);
+            winnerStarts.forEach(winnerStarted -> queueWait.record(started - winnerStarted, TimeUnit.NANOSECONDS));
+            batchSize.record(winnerStarts.size());
         }
     }
 }

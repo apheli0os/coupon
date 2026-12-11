@@ -7,7 +7,7 @@ spring:
   task:
     scheduling:
       pool:
-        size: 2
+        size: 3
   cloud:
     nacos:
       discovery:
@@ -71,6 +71,8 @@ mybatis-plus:
       id-type: assign_id
 
 mall:
+  order:
+    outbox-poll-ms: ${MALL_ORDER_OUTBOX_POLL_MS:25}
   worker-id: ${WORKER_ID:3}
   datacenter-id: ${DATACENTER_ID:1}
   jwt:

@@ -1,5 +1,6 @@
 package com.mall.order;
 
+import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
@@ -17,6 +18,7 @@ import com.mall.order.domain.dto.LocalPayment.Event;
 import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.service.OrderSnapshotWriter;
 import com.mall.order.service.OrderService;
+import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mysql.cj.jdbc.MysqlDataSource;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.Configuration;
@@ -27,8 +29,10 @@ import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataS
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -49,6 +53,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -144,6 +149,62 @@ class OrderServiceIntegrationIT {
 
     @Autowired
     private LocalPaymentTransactions channel;
+
+    @Autowired
+    private KafkaTemplate<String, Object> kafka;
+
+    @Test
+    void materializesStrictDurableBatchesAndAcceptsKafkaRedelivery() throws Exception {
+        var first = durableOrder("durable-it-first", 501);
+        var second = durableOrder("durable-it-second", 502);
+        var next = durableOrder("durable-it-next", 503);
+        try {
+            orderService.createDurableSeckillOrders(List.of(first, first, second));
+            assertEquals(SeckillOrderMessage.DURABLE_STOCK_BUCKET, orderMapper.findOwned(first.getOrderId(), 501).getStockBucket());
+            assertEquals(71L, orderMapper.findOwned(second.getOrderId(), 502).getMerchantId());
+
+            for (var message : List.of(first, second, next)) {
+                kafka.send(CommonConstant.MQ_TOPIC_DURABLE_ORDER, message.getOrderId(), message).get(10, TimeUnit.SECONDS);
+            }
+            await().atMost(Duration.ofSeconds(20)).untilAsserted(() ->
+                    assertNotNull(orderMapper.findOwned(next.getOrderId(), 503)));
+            assertEquals(3, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM seckill_order WHERE activity_id=92210", Integer.class));
+        } finally {
+            jdbcTemplate.update("DELETE FROM seckill_order WHERE activity_id=92210");
+        }
+    }
+
+    @Test
+    void mysqlTriggerFailureRollsBackTheStrictBatchBeforeIsolatingTheBadIndex() {
+        var prefix = durableOrder("durable-it-prefix", 511);
+        var invalid = durableOrder("durable-it-invalid", 512);
+        var suffix = durableOrder("durable-it-suffix", 513);
+        jdbcTemplate.execute("""
+                CREATE TRIGGER reject_durable_batch_record BEFORE INSERT ON seckill_order
+                FOR EACH ROW SET NEW.user_id=IF(NEW.order_id='durable-it-invalid',NULL,NEW.user_id)
+                """);
+        try {
+            var failure = assertThrows(SeckillOrderBatchFailure.class,
+                    () -> orderService.createDurableSeckillOrders(List.of(prefix, invalid, suffix)));
+            assertEquals(1, failure.index());
+            assertTrue(failure.getCause() instanceof DataIntegrityViolationException);
+            assertNotNull(orderMapper.findOwned(prefix.getOrderId(), 511));
+            assertNull(orderMapper.findOwned(invalid.getOrderId(), 512));
+            assertNull(orderMapper.findOwned(suffix.getOrderId(), 513));
+            assertEquals(1, jdbcTemplate.queryForObject("SELECT COUNT(*) FROM seckill_order WHERE activity_id=92210", Integer.class));
+        } finally {
+            jdbcTemplate.execute("DROP TRIGGER reject_durable_batch_record");
+            jdbcTemplate.update("DELETE FROM seckill_order WHERE activity_id=92210");
+        }
+    }
+
+    private SeckillOrderMessage durableOrder(String orderId, long userId) {
+        var message = msg(orderId, 92210L, userId);
+        message.setDurableAdmission(true);
+        message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        message.setMerchantId(71L);
+        return message;
+    }
 
     @Test
     void localChannelReconcilesIndependentCommitsAndResumesRefundAfterProviderCredit() {
