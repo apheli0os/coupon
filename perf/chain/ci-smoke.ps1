@@ -8,15 +8,16 @@ $outputDirectory = Join-Path $root 'target/ci-seckill-smoke'
 $output = Join-Path $outputDirectory 'smoke.json'
 $runId = [guid]::NewGuid()
 $env:BENCH_RUN_KEY = $runId.ToString('N')
-$env:BENCH_FREE_GIB = '3.25'
-$env:BENCH_SMALL_MIXED = '1'
+$env:BENCH_FREE_GIB = '5.25'
+$env:BENCH_SMALL_MIXED = '0'
+$env:BENCH_DIAGNOSTICS = '1'
 $env:BENCH_RAW = '0'
 $env:BENCH_MYSQL_IN_COMPOSE = '1'
 $env:BENCH_ADMISSION_MAX_AGE = '750ms'
 $env:SECKILL_ADMISSION_MODE = 'sql-durable'
 $env:GATEWAY_ADAPTIVE_ENABLED = 'true'
 $env:KAFKA_CONCURRENCY = '8'
-$env:_JAVA_OPTIONS = '-Xms48m -Xmx176m -Xss512k -XX:+UseSerialGC -XX:MaxDirectMemorySize=64m -XX:ActiveProcessorCount=2'
+$env:_JAVA_OPTIONS = '-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3'
 $state = & (Join-Path $PSScriptRoot 'state-path.ps1')
 $environment = Join-Path $PSScriptRoot 'environment.ps1'
 $report = [ordered]@{
@@ -26,6 +27,11 @@ $report = [ordered]@{
     passed = $false
     cleanup = 'not_started'
     jar_sha256 = [ordered]@{}
+    runtime = [ordered]@{
+        compose_memory_profile = 'standard'
+        application_jvm_options = $env:_JAVA_OPTIONS
+        minimum_free_gib = [double]$env:BENCH_FREE_GIB
+    }
     readiness = [ordered]@{
         mysql_schema_ready = $false
         redis_ping = $false
@@ -62,7 +68,9 @@ try {
     $memory = Select-String -LiteralPath /proc/meminfo -Pattern '^MemAvailable:\s+(\d+) kB$'
     if (!$memory) { throw 'Cannot determine runner memory' }
     $report.available_memory_gib = [Math]::Round([double]$memory.Matches[0].Groups[1].Value / 1MB, 2)
-    if ([double]$memory.Matches[0].Groups[1].Value -lt 5.25MB) { throw 'Insufficient runner memory for the smoke' }
+    if ([double]$memory.Matches[0].Groups[1].Value -lt (($report.runtime.minimum_free_gib + 2.6) * 1MB)) {
+        throw 'Insufficient runner memory for the smoke'
+    }
     $disk = & df -k --output=avail -- $root
     if ($LASTEXITCODE -ne 0 -or $disk[-1] -notmatch '^\s*\d+\s*$') { throw 'Cannot determine runner disk space' }
     $report.available_disk_gib = [Math]::Round([double]$disk[-1] / 1MB, 2)
@@ -123,10 +131,27 @@ try {
     }
     if ($driver.stages.Count -eq 1) {
         $stage = $driver.stages[0]
+        $purchaseCounts = [ordered]@{}
+        $purchaseClasses = 'accepted','unknown_invalid_receipt','service_rate_rejected','service_busy_rejected','business_rejected',
+            'unknown_business_response','unknown_gateway_fallback','gateway_backlog_rejected','unknown_http_503',
+            'gateway_concurrency_rejected','gateway_token_rejected','http_429_rejected','unknown_http_429','unknown_http_response',
+            'client_unsent_port_exhausted','client_unsent_before_connect','unknown_transport_response_started',
+            'unknown_transport_flushed','unknown_transport_connected','unknown_transport_unobserved'
+        foreach ($category in $purchaseClasses) {
+            $count = $stage.buy_response_classes.$category
+            if ($null -ne $count) { $purchaseCounts[$category] = $count }
+        }
         $report.result = [ordered]@{
             stage = $stage.step
             planned = $stage.planned
+            scheduled = $stage.scheduled
+            launched = $stage.launched
             accepted = $stage.accepted
+            purchase_outcomes = $purchaseCounts
+            gateway_concurrency_rejections = $stage.gateway_rejections.concurrency
+            gateway_backlog_rejections = $stage.gateway_rejections.backlog
+            receipt_backlog_rejections = $stage.receipt_backlog_rejections
+            maximum_sampled_kafka_lag = $stage.max_lag
             audited_receipts = $stage.receipt_audit.matched
             visibility_samples = $stage.visible_sample
             visible_orders = if ($null -ne $stage.visible_sample) { $stage.visible_sample - $stage.visible_missing } else { $null }
