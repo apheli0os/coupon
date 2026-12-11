@@ -129,8 +129,13 @@ function Start-Benchmark([string[]]$ComposeArgs) {
     $env:MYSQL_PWD = $env:BENCH_DB_PASSWORD
     $ready = $false
     for ($i=0; $i -lt 90; $i++) {
-        if ($env:BENCH_FREE_GIB -and [double](node -p "require('node:os').freemem()/1024**3") -lt [double]$env:BENCH_FREE_GIB) {
-            throw 'Host RAM reserve reached during database startup'
+        if ($env:BENCH_FREE_GIB) {
+            $availableGiB = if ($windowsHost) { [double](node -p "require('node:os').freemem()/1024**3") } else {
+                $available = Select-String -LiteralPath /proc/meminfo -Pattern '^MemAvailable:\s+(\d+) kB$'
+                if (!$available) { throw 'Cannot determine available host memory' }
+                [double]$available.Matches[0].Groups[1].Value / 1MB
+            }
+            if ($availableGiB -lt [double]$env:BENCH_FREE_GIB) { throw 'Host RAM reserve reached during database startup' }
         }
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -142,6 +147,7 @@ function Start-Benchmark([string[]]$ComposeArgs) {
     if (!$ready) { throw 'MySQL readiness timed out' }
     Invoke-Docker @('cp',(Join-Path $repo 'sql/init.sql'),"${mysql}:/tmp/mall-schema.sql")
     Invoke-Docker @('exec','-e','MYSQL_PWD',$mysql,'sh','-c','exec mysql -uroot --default-character-set=utf8mb4 < /tmp/mall-schema.sql')
+    Write-Output 'Benchmark MySQL schema ready'
     & (Join-Path $PSScriptRoot 'start-apps.ps1')
 }
 
@@ -182,10 +188,12 @@ function Invoke-BenchmarkEnvironment {
     Assert-ProjectOwner $containers $network $token $env:BENCH_DB_PASSWORD
     $argsCompose += @('--profile','monitoring')
     if ($Action -eq 'down') {
-        & (Join-Path $PSScriptRoot 'stop-apps.ps1')
-        if ($containers.Count -or $network) {
-            Invoke-Docker ($argsCompose + @('down','-v'))
-            if (@(Get-ProjectContainers).Count -or (Get-ProjectNetwork)) { throw 'Benchmark Compose resources remain after teardown' }
+        try { & (Join-Path $PSScriptRoot 'stop-apps.ps1') }
+        finally {
+            if ($containers.Count -or $network) {
+                Invoke-Docker ($argsCompose + @('down','-v'))
+                if (@(Get-ProjectContainers).Count -or (Get-ProjectNetwork)) { throw 'Benchmark Compose resources remain after teardown' }
+            }
         }
         Remove-Item -LiteralPath $secretFile
         return

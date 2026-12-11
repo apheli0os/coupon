@@ -3,8 +3,9 @@ param([ValidateSet('all','coupon','order','order-peer','seckill','gateway','gate
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $benchDir = & (Join-Path $PSScriptRoot 'state-path.ps1')
-$jdk = (Get-Command java.exe).Source
-if ($env:JAVA_HOME) { $jdk = Join-Path $env:JAVA_HOME 'bin/java.exe' }
+$windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$java = if ($windowsHost) { 'java.exe' } else { 'java' }
+$jdk = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME "bin/$java" } else { (Get-Command $java).Source }
 $secrets = ConvertFrom-StringData (Get-Content -LiteralPath (Join-Path $benchDir 'local.env') -Raw)
 $env:DB_PASSWORD = $secrets['BENCH_DB_PASSWORD']
 $env:JWT_SECRET = $secrets['BENCH_JWT_SECRET']
@@ -50,8 +51,21 @@ function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$o
         ('"-Duser.home=' + $appHome + '"'), ('"-Djava.io.tmpdir=' + $appHome + '"'),
         ('"-Dcsp.sentinel.log.dir=' + $appHome + '"'))
     $arguments = $vm + @('-jar', ('"' + $jar + '"'), "--server.port=$port") + $common + $options
-    $process = Start-Process -FilePath $jdk -ArgumentList $arguments -WorkingDirectory $benchDir -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $benchDir "$name.log") -RedirectStandardError (Join-Path $benchDir "$name.err.log")
-    $process.Id | Set-Content -LiteralPath $pidPath -Encoding ascii
+    $launch = @{
+        FilePath = $jdk
+        ArgumentList = $arguments
+        WorkingDirectory = $benchDir
+        PassThru = $true
+        RedirectStandardOutput = Join-Path $benchDir "$name.log"
+        RedirectStandardError = Join-Path $benchDir "$name.err.log"
+    }
+    if ($windowsHost) { $launch.WindowStyle = 'Hidden' }
+    $process = Start-Process @launch
+    try { $process.Id | Set-Content -LiteralPath $pidPath -Encoding ascii }
+    catch {
+        if (!$process.HasExited) { $process.Kill() }
+        throw
+    }
     Write-Output "$name PID $($process.Id)"
 }
 

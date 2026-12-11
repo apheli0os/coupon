@@ -1,0 +1,123 @@
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { createRequire } = require('node:module');
+const { compileFunction } = require('node:vm');
+const { test } = require('node:test');
+
+const path = require.resolve('./capacity.cjs');
+const localRequire = createRequire(path);
+const fixture = { exports: {} };
+compileFunction(readFileSync(path, 'utf8'), ['require', 'module', 'process'], { filename: path })(
+  name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture' } : localRequire(name),
+  fixture, { env: {}, argv: [] });
+const { readSmokeTimingBaseline, baselineFailure, runSmoke } = fixture.exports;
+
+function sampleFetchClients(clients) {
+  return async (observation) => {
+    observation.probe = 'kafka_fetch_counters';
+    observation.kafka_fetch_clients = clients.shift();
+    if (observation.kafka_fetch_clients !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
+    return { complete: true };
+  };
+}
+
+test('waits for all eight startup fetch counters before returning a smoke baseline', async () => {
+  const observation = {};
+  const pauses = [];
+  const result = await readSmokeTimingBaseline(observation, sampleFetchClients([5, 7, 8]), async ms => pauses.push(ms));
+  assert.deepEqual(result, { complete: true });
+  assert.deepEqual(pauses, [1000, 1000]);
+  assert.equal(observation.timing_samples, 3);
+  assert.equal(observation.kafka_fetch_clients, 8);
+});
+
+test('stops waiting when the eight fetch counters never appear', async () => {
+  const observation = {};
+  const clients = Array(16).fill(7);
+  await assert.rejects(readSmokeTimingBaseline(observation, sampleFetchClients(clients), async () => {}), /eight Kafka consumers/);
+  assert.equal(observation.timing_samples, 16);
+  assert.equal(observation.kafka_fetch_clients, 7);
+});
+
+test('rejects extra consumers and SQL errors without another startup fetch sample', async () => {
+  const unexpectedKafka = {};
+  await assert.rejects(readSmokeTimingBaseline(unexpectedKafka, sampleFetchClients([9]), async () => assert.fail()), /eight Kafka consumers/);
+  assert.equal(unexpectedKafka.timing_samples, 1);
+  const sql = {};
+  const error = new Error('ERROR 1146 (42S02): missing synthetic schema/table');
+  await assert.rejects(readSmokeTimingBaseline(sql, async observation => {
+    observation.probe = 'mysql_order_digests';
+    throw error;
+  }, async () => assert.fail()), error);
+  assert.equal(sql.timing_samples, 1);
+});
+
+test('emits only known failure categories and status codes from the baseline', () => {
+  assert.deepEqual(baselineFailure(new Error('private SQL ERROR 1146 (42S02): private schema')),
+    { failure: 'mysql_error', mysql_errno: 1146 });
+  assert.deepEqual(baselineFailure(new Error('private URL, HTTP 503')),
+    { failure: 'http_error', http_status: 503 });
+  assert.deepEqual(baselineFailure(new Error('Missing histogram: private request')), { failure: 'missing_histogram' });
+  assert.deepEqual(baselineFailure(new Error('Insufficient free host RAM after preparing the stage')), { failure: 'memory_reserve' });
+  assert.deepEqual(baselineFailure(new Error('private diagnostic')), { failure: 'invalid_or_unavailable_sample' });
+});
+
+function smokeResult(rate, seconds, phase, activityId) {
+  const planned = rate * seconds;
+  return { phase, activity_id: activityId, planned, scheduled: planned, launched: planned, accepted: planned,
+    accounting_passed: true, receipt_audit: { matched: planned }, visible_sample: planned, visible_missing: 0 };
+}
+
+test('normal smoke still runs only the original thirty-purchase stage', async () => {
+  const stages = [];
+  await runSmoke(false, async (rate, seconds, phase) => {
+    stages.push([rate, seconds, phase]);
+    return smokeResult(rate, seconds, phase, '1002');
+  }, async () => assert.fail());
+  assert.deepEqual(stages, [[10, 3, 'smoke']]);
+});
+
+test('CI settles one cold purchase and waits for both guards before starting the thirty-purchase stage', async () => {
+  const calls = [];
+  await runSmoke(true, async (rate, seconds, phase) => {
+    calls.push([rate, seconds, phase]);
+    return smokeResult(rate, seconds, phase, phase === 'smoke-preflight' ? '1001' : '1002');
+  }, async () => calls.push('guards ready'));
+  assert.deepEqual(calls, [[1, 1, 'smoke-preflight'], 'guards ready', [10, 3, 'smoke']]);
+});
+
+test('failed or missing cold purchase evidence prevents the measured stage', async () => {
+  for (const evidence of [undefined, { ...smokeResult(1, 1, 'smoke-preflight', '1001'), visible_missing: 1 }]) {
+    const calls = [];
+    await assert.rejects(runSmoke(true, async (_rate, _seconds, phase) => {
+      calls.push(phase);
+      return evidence;
+    }, async () => assert.fail()), /Smoke preflight accounting failed/);
+    assert.deepEqual(calls, ['smoke-preflight']);
+  }
+});
+
+test('a guard that remains closed prevents the thirty-purchase stage', async () => {
+  const calls = [];
+  await assert.rejects(runSmoke(true, async (rate, seconds, phase) => {
+    calls.push(phase);
+    return smokeResult(rate, seconds, phase, '1001');
+  }, async () => { throw new Error('guards did not reopen'); }), /guards did not reopen/);
+  assert.deepEqual(calls, ['smoke-preflight']);
+});
+
+test('CI rejects a missing measured stage, partial success, and reuse of the cold activity', async () => {
+  const measured = smokeResult(10, 3, 'smoke', '1002');
+  for (const [result, expected] of [
+    [undefined, /Smoke accounting failed/],
+    [{ ...measured, accepted: 22 }, /Smoke accounting failed/],
+    [{ ...measured, activity_id: '1001' }, /distinct activities/],
+  ]) {
+    const calls = [];
+    await assert.rejects(runSmoke(true, async (rate, seconds, phase) => {
+      calls.push(phase);
+      return phase === 'smoke-preflight' ? smokeResult(rate, seconds, phase, '1001') : result;
+    }, async () => {}), expected);
+    assert.deepEqual(calls, ['smoke-preflight', 'smoke']);
+  }
+});

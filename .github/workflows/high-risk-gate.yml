@@ -1,63 +1,55 @@
-name: High-Risk Gate
+name: High-Risk Gate (Commit Approval)
+run-name: >-
+  ${{ github.event.action == 'labeled' && github.event.label.name == 'approved-high-risk' &&
+      format('High-Risk Gate approval {0}/{1}/{2}', github.event.number,
+      github.event.label.id, github.event.pull_request.head.sha) || 'High-Risk Gate' }}
 
 on:
   pull_request:
     branches: [main, master, develop]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
+  actions: read
   contents: read
+  pull-requests: read
+
+concurrency:
+  group: high-risk-gate-pr-${{ github.event.number }}
+  queue: max
 
 jobs:
   high-risk-gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
+      - name: Checkout the pull request base revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Check high-risk file modifications
         env:
-          BASE_REF: ${{ github.base_ref }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.number }}
+          WORKFLOW_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          git fetch origin "${BASE_REF}" --depth=0 || true
-          python3 - <<'PY'
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          git fetch --quiet --no-tags origin "refs/pull/$PR_NUMBER/merge"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$GITHUB_SHA" ]]
 
-          base_ref = os.environ["BASE_REF"]
-          labels = set(json.loads(os.environ.get("PR_LABELS", "[]")))
-          patterns = [
-              re.compile(r"^sql/"),
-              re.compile(r"db/migration/"),
-              re.compile(r"^\.github/"),
-              re.compile(r"^AGENTS\.md$"),
-              re.compile(r"^config/checkstyle/"),
-              re.compile(r"^config/spotbugs/"),
-          ]
-
-          out = subprocess.check_output(
-              ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"],
-              text=True,
-          )
-          matched = [f for f in out.splitlines() if any(p.search(f) for p in patterns)]
-          if not matched:
-              print("No high-risk files changed.")
-              sys.exit(0)
-
-          print("High-risk files modified:")
-          for f in matched:
-              print(f"  - {f}")
-
-          if "approved-high-risk" in labels:
-              print("Label 'approved-high-risk' present. Gate passed.")
-              sys.exit(0)
-
-          print("BLOCKED: Add label 'approved-high-risk' to this PR after reviewing the high-risk changes.", file=sys.stderr)
-          sys.exit(1)
-          PY
+          gate_path=.github/scripts/high_risk_gate.py
+          gate_script=$(mktemp "$RUNNER_TEMP/high-risk-gate.XXXXXXXX.py")
+          trap 'rm -f -- "$gate_script"' EXIT
+          if git cat-file -e "$BASE_SHA:$gate_path" 2>/dev/null; then
+            git show "$BASE_SHA:$gate_path" > "$gate_script"
+          else
+            git merge-base --is-ancestor b9bfd7c0710245b15d7fb97fda8545b695f41a72 "$BASE_SHA"
+            [[ "$(git rev-parse "$BASE_SHA:.github/workflows/high-risk-gate.yml")" == e2baa819fd64650df1cf572fd3721524ec418b8c ]]
+            git show "$GITHUB_SHA:$gate_path" > "$gate_script"
+            printf '%s  %s\n' ca300fdbc524238fe07ea7655550407d03e7d8f80dc50a29b5ff5c1af969c51c "$gate_script" | sha256sum --check --status
+          fi
+          python3 -I -B "$gate_script"

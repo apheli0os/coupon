@@ -104,6 +104,7 @@ try {
     $tests = if ($VerifyUpgrade) { 'OrderShardAcceptanceTest,ReconciliationIndexFlywayTest' } else { 'OrderShardAcceptanceTest' }
     $mavenArgs = @('-q', '-pl', 'mall-order-service', '-am', "-Dtest=$tests",
         '-Dsurefire.failIfNoSpecifiedTests=false', '-DforkCount=0', 'test')
+    if ($VerifyUpgrade) { $mavenArgs = @("-Dsurefire.reportNameSuffix=$runId") + $mavenArgs }
     if ($env:GITHUB_ACTIONS -ne 'true') { $mavenArgs = @('-o') + $mavenArgs }
     $previousReconciliationPort = $env:MALL_RECONCILIATION_MYSQL_PORT
     $previousReconciliationPassword = $env:MALL_RECONCILIATION_MYSQL_PASSWORD
@@ -119,11 +120,16 @@ try {
             $env:MALL_RECONCILIATION_MYSQL_PASSWORD = $previousReconciliationPassword
         }
     }
+    $verifiedReconciliationIndexUpgrade = $false
+    if ($VerifyUpgrade) {
+        & (Join-Path $PSScriptRoot 'verify-reconciliation-flyway-report.ps1') -RepoRoot $root -RunId $runId
+        $verifiedReconciliationIndexUpgrade = $true
+    }
     if (!(Test-Path -LiteralPath $env:MALL_SHARD_DRILL_RESULT)) { throw "Missing acceptance evidence" }
     $resultData = Get-Content -Raw $env:MALL_SHARD_DRILL_RESULT | ConvertFrom-Json
     $resultData | Add-Member -NotePropertyName "minimumFreeHostGiB" -NotePropertyValue ([Math]::Round($minFree, 2))
     $resultData | Add-Member -NotePropertyName "verifiedV7Upgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
-    $resultData | Add-Member -NotePropertyName "verifiedReconciliationIndexUpgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
+    $resultData | Add-Member -NotePropertyName "verifiedReconciliationIndexUpgrade" -NotePropertyValue $verifiedReconciliationIndexUpgrade
     $resultData | Add-Member -NotePropertyName "completedUtc" -NotePropertyValue ([DateTime]::UtcNow.ToString("o"))
     [IO.File]::WriteAllText($resultPath, ($resultData | ConvertTo-Json -Depth 10))
 } finally {

@@ -1,6 +1,17 @@
+param(
+    [string]$Base,
+    [switch]$Committed
+)
+
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$modelCheckArgs = @("--repo", $repoRoot)
+if ($Base) { $modelCheckArgs += @("--base", $Base) }
+if ($Committed) { $modelCheckArgs += "--committed" }
+& python -B (Join-Path $PSScriptRoot "check_tla_models.py") @modelCheckArgs
+if ($LASTEXITCODE -ne 0) { throw "TLA+ model synchronization failed with exit code $LASTEXITCODE" }
+
 $modelsDir = Join-Path $repoRoot "formal\models"
 $cacheDir = Join-Path $repoRoot ".cache"
 $cachedJar = Join-Path $cacheDir "tla2tools.jar"

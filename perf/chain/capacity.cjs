@@ -30,11 +30,15 @@ const visibilityBudget = 2000;
 const diagnose = process.env.BENCH_DIAGNOSTICS === '1';
 let userBase = 89_000_000;
 const resume = process.argv.includes('--resume');
+const smoke = process.argv.includes('--smoke');
+const smokePhases = new Set(['smoke-preflight', 'smoke']);
 const report = resume ? JSON.parse(readFileSync(join(state, 'capacity.json'), 'utf8'))
   : { started_at: new Date().toISOString(), stages: [] };
 const reserveGiB = Number(process.env.BENCH_FREE_GIB || 4);
 if (!Number.isFinite(reserveGiB) || reserveGiB <= 0) throw new Error('Invalid BENCH_FREE_GIB');
-const freeGiB = () => freemem() / 1024 ** 3;
+const freeGiB = () => process.platform === 'linux'
+  ? Number(readFileSync('/proc/meminfo', 'ascii').match(/^MemAvailable:\s+(\d+) kB$/m)[1]) / 1024 ** 2
+  : freemem() / 1024 ** 3;
 
 function credential(userId, role = 'USER') {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -157,8 +161,11 @@ async function stockActivity(stock, signal) {
 }
 
 async function query(sql) {
-  const { stdout } = await runCommand(mysql,
-    ['--host=127.0.0.1', '--port=33406', '--user=root', '--batch', '--skip-column-names', '--connect-timeout=2', '-e', sql],
+  const inCompose = process.env.BENCH_MYSQL_IN_COMPOSE === '1';
+  const args = ['--host=127.0.0.1', inCompose ? '--port=3306' : '--port=33406', '--user=root', '--batch',
+    '--skip-column-names', '--connect-timeout=2', '-e', sql];
+  const { stdout } = await runCommand(inCompose ? 'docker' : mysql,
+    inCompose ? ['exec', '-e', 'MYSQL_PWD', 'mall-chain-bench-mysql-1', 'mysql', ...args] : args,
     { env: { ...process.env, MYSQL_PWD: secrets.BENCH_DB_PASSWORD }, timeout: 10000, windowsHide: true });
   return stdout.trim();
 }
@@ -354,7 +361,8 @@ function summarizeSeckillPool(before, after, timeline) {
   }));
 }
 
-async function timingSnapshot() {
+async function timingSnapshot(baseline) {
+  if (baseline) baseline.probe = 'order_prometheus';
   const counterNames = ['kafka_consumer_commit_sync_time_ns_total', 'kafka_consumer_coordinator_commit_total',
     'kafka_consumer_fetch_manager_records_consumed_total', 'hikaricp_connections_acquire_seconds_sum',
     'hikaricp_connections_acquire_seconds_count', 'mall_order_consumer_to_commit_seconds_sum'];
@@ -362,11 +370,13 @@ async function timingSnapshot() {
   const response = await measurementGet(orderPort, '/actuator/prometheus?includedNames=' + included.join(','));
   if (response.http !== 200) throw new Error('Missing order metrics');
   const lines = response.text.split('\n');
+  if (baseline) baseline.probe = 'order_histograms';
   const timers = Object.fromEntries(commitTimers.map(name => [name, readHistogram(lines, name)]));
   const clients = {};
   const topicClients = {};
   const values = {};
   const metrics = new Set(counterNames);
+  if (baseline) baseline.probe = 'order_counters';
   for (const line of lines) {
     const name = line.slice(0, line.indexOf('{'));
     if (!metrics.has(name)) continue;
@@ -382,9 +392,12 @@ async function timingSnapshot() {
     values[name] = (values[name] || 0) + value;
   }
   const fetched = { ...clients, ...topicClients };
-  if (Object.keys(fetched).length !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
+  const fetchClients = Object.keys(fetched).length;
+  if (baseline) Object.assign(baseline, { probe: 'kafka_fetch_counters', kafka_fetch_clients: fetchClients });
+  if (fetchClients !== 8) throw new Error('Order fetch counters did not cover all eight Kafka consumers');
   values.kafka_consumer_fetch_manager_records_consumed_total = Object.values(fetched)
     .reduce((total, records) => total + records, 0);
+  if (baseline) baseline.probe = 'mysql_order_digests';
   const [commits, autoCommitChanges, lookups] = (await readProbe('order SQL digests', () => query("SELECT COALESCE(SUM(IF(DIGEST_TEXT='COMMIT',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(DIGEST_TEXT LIKE 'SET %autocommit%',COUNT_STAR,0)),0),"
     + "COALESCE(SUM(IF(REPLACE(DIGEST_TEXT,CHAR(96),'') LIKE 'SELECT %FROM seckill_order WHERE order_id = %',COUNT_STAR,0)),0) "
@@ -394,6 +407,7 @@ async function timingSnapshot() {
   values.order_schema_explicit_commits = commits;
   values.order_schema_set_autocommit = autoCommitChanges;
   values.order_primary_key_lookups = lookups;
+  if (baseline) baseline.probe = 'mysql_inventory_locks';
   const lockSamples = await readProbe('inventory lock SQL digests', () => query(
     "SELECT LOWER(VARIABLE_NAME),VARIABLE_VALUE FROM performance_schema.global_status "
     + "WHERE VARIABLE_NAME IN ('Innodb_row_lock_time','Innodb_row_lock_waits') "
@@ -409,6 +423,36 @@ async function timingSnapshot() {
     return [name, Number(value)];
   }));
   return { timers, values, clients: fetched, locks };
+}
+
+async function readSmokeTimingBaseline(baseline, snapshot = timingSnapshot, pause = delay) {
+  const deadline = performance.now() + 15000;
+  for (let attempt = 1; ; attempt++) {
+    baseline.timing_samples = attempt;
+    try { return await snapshot(baseline); }
+    catch (error) {
+      if (baseline.probe !== 'kafka_fetch_counters' || baseline.kafka_fetch_clients >= 8
+          || attempt >= 16 || performance.now() >= deadline) throw error;
+      await pause(1000);
+    }
+  }
+}
+
+function baselineFailure(error) {
+  const message = error.message;
+  const mysql = message.match(/\bERROR (\d{4,5}) \([A-Z0-9]{5}\):/);
+  if (mysql) return { failure: 'mysql_error', mysql_errno: Number(mysql[1]) };
+  const http = message.match(/\bHTTP ([1-5]\d\d)\b/);
+  if (http) return { failure: 'http_error', http_status: Number(http[1]) };
+  if (message === 'Activity has pre-existing orders') return { failure: 'activity_already_has_orders' };
+  if (message === 'Insufficient free host RAM after preparing the stage') return { failure: 'memory_reserve' };
+  if (message === 'Order fetch counters did not cover all eight Kafka consumers') return { failure: 'unexpected_fetch_client_count' };
+  if (message.startsWith('Missing histogram:')) return { failure: 'missing_histogram' };
+  if (/^(Invalid histogram sample|Duplicate histogram sum|Invalid or duplicate histogram bucket):/.test(message)) {
+    return { failure: 'invalid_histogram' };
+  }
+  if (/ETIMEDOUT|\btimeout\b|The operation was aborted/i.test(message)) return { failure: 'read_timeout' };
+  return { failure: 'invalid_or_unavailable_sample' };
 }
 
 function counterDelta(before, after) {
@@ -464,9 +508,13 @@ async function stage(rate, seconds, phase, sampleVisibility = true) {
 function saveStage(row) {
   report.stages.push(row);
   const file = row.phase === 'calibration' ? 'calibration-' + row.rate + '.json'
-    : row.phase === 'smoke' ? 'smoke.json' : 'capacity.json';
+    : smokePhases.has(row.phase) ? 'smoke.json' : 'capacity.json';
   const directory = row.phase === 'calibration' && process.env.BENCH_CALIBRATION_DIR
     ? process.env.BENCH_CALIBRATION_DIR : state;
+  writeReport(directory, file);
+}
+
+function writeReport(directory, file) {
   writeFileSync(join(directory, file), JSON.stringify(report, null, 2) + '\n');
 }
 
@@ -504,12 +552,24 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
     return recoveryReceipts(firstUser, activityId, acknowledged, unknown, skipped, origins);
   };
   const countOrders = () => query('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
-  if (await readProbe('baseline activity order count', countOrders) !== '0') throw new Error('Activity has pre-existing orders');
-  const timingBefore = await timingSnapshot();
-  const seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
-  const rejectedBefore = diagnose ? await admissionRejections() : null;
-  const receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
-  if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
+  const baseline = smokePhases.has(row.phase) ? { probe: 'activity_order_count' } : null;
+  if (baseline) row.baseline = baseline;
+  let timingBefore, seckillBefore, rejectedBefore, receiptRejectedBefore;
+  try {
+    if (await readProbe('baseline activity order count', countOrders) !== '0') throw new Error('Activity has pre-existing orders');
+    timingBefore = await (baseline && process.env.BENCH_MYSQL_IN_COMPOSE === '1'
+      ? readSmokeTimingBaseline(baseline) : timingSnapshot(baseline));
+    if (baseline) baseline.probe = 'admission_metrics';
+    seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
+    rejectedBefore = diagnose ? await admissionRejections() : null;
+    receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
+    if (baseline) baseline.probe = 'host_headroom';
+    if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
+    if (baseline) baseline.probe = 'complete';
+  } catch (error) {
+    if (baseline) Object.assign(baseline, baselineFailure(error));
+    throw error;
+  }
   let injected;
   if (insertDelay) {
     const [from, until] = (await query('SELECT UTC_TIMESTAMP(6) + INTERVAL 4 SECOND, UTC_TIMESTAMP(6) + INTERVAL 14 SECOND')).split('\t');
@@ -804,16 +864,24 @@ async function lifecycle() {
   if (!evidence.passes) throw new Error('Lifecycle reconciliation failed');
 }
 
-async function main() {
+async function waitForServices() {
   const readyDeadline = Date.now() + 90000;
-  let readiness;
+  if (smoke) report.readiness = {};
   for (;;) {
-    if (freeGiB() < reserveGiB) throw new Error('Host RAM reserve reached during service startup');
+    if (freeGiB() < reserveGiB) {
+      if (smoke) report.readiness.blocker = 'memory_reserve';
+      throw new Error('Host RAM reserve reached during service startup');
+    }
     const health = async port => (await measurementGet(port, '/actuator/health')).json.status;
-    readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
+    const readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
       seckill: () => health(33182), order: () => health(orderPort),
       backlog: () => metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', 33182) });
     const ready = readiness.values;
+    if (smoke) {
+      const healthStatus = status => ['UP', 'DOWN', 'OUT_OF_SERVICE', 'UNKNOWN'].includes(status) ? status : null;
+      report.readiness = { guard: ready.guard, seckill: healthStatus(ready.seckill), order: healthStatus(ready.order),
+        backlog: ready.backlog, failed_checks: Object.keys(readiness.errors) };
+    }
     if (ready.guard === 1 && ready.seckill === 'UP' && ready.order === 'UP' && ready.backlog === 1) {
       const kafka = await readFields({ assigned: async () => {
         const metrics = await measurementGet(orderPort, '/actuator/prometheus?includedNames=kafka_consumer_coordinator_assigned_partitions');
@@ -821,18 +889,63 @@ async function main() {
           && /\bclient_id="consumer-order-admission-v2-group-\d+"/.test(line)
           && Number(line.slice(line.lastIndexOf(' ') + 1)) === 1).length;
       }, lag: () => metric('mall.gateway.adaptive.kafka.lag') });
+      if (smoke) report.readiness.kafka = { ...kafka.values, failed_checks: Object.keys(kafka.errors) };
       if (kafka.values.assigned === 8 && kafka.values.lag === 0) break;
       readiness.kafka = kafka;
     }
-    if (Date.now() > readyDeadline) throw new Error('Benchmark services or Kafka guard not ready: ' + JSON.stringify(readiness));
+    if (Date.now() > readyDeadline) {
+      if (smoke) report.readiness.blocker = 'service_or_kafka_timeout';
+      throw new Error('Benchmark services or Kafka guard not ready: ' + JSON.stringify(readiness));
+    }
     await delay(1000);
   }
+}
+
+async function runSmoke(preflight, runStage = stage, waitReady = waitForServices) {
+  const verify = async (rate, seconds, phase) => {
+    const row = await runStage(rate, seconds, phase);
+    const planned = rate * seconds;
+    if (!row || row.phase !== phase || row.planned !== planned || row.scheduled !== planned || row.launched !== planned
+        || row.accepted !== planned || !row.accounting_passed || row.receipt_audit?.matched !== planned
+        || row.visible_sample !== planned || row.visible_missing !== 0) {
+      const label = phase === 'smoke' ? 'Smoke' : 'Smoke preflight';
+      throw new Error(label + ' accounting failed: ' + JSON.stringify(row?.outcomes));
+    }
+    return row;
+  };
+  if (!preflight) {
+    await verify(10, 3, 'smoke');
+    return;
+  }
+  const cold = await verify(1, 1, 'smoke-preflight');
+  if (!cold.activity_id) throw new Error('Smoke preflight activity was missing');
+  report.preflight_verified = true;
+  await waitReady();
+  report.preflight_guards_reopened = true;
+  const measured = await verify(10, 3, 'smoke');
+  if (!measured.activity_id || measured.activity_id === cold.activity_id) {
+    throw new Error('Smoke stages did not use distinct activities');
+  }
+}
+
+async function main() {
+  if (smoke && process.env.BENCH_MYSQL_IN_COMPOSE === '1') {
+    report.mysql_cli_ready = false;
+    await readProbe('MySQL CLI readiness', async () => {
+      if (await query('SELECT 1') !== '1') throw new Error('Expected MySQL readiness probe to return 1');
+    });
+    report.mysql_cli_ready = true;
+  }
+  await waitForServices();
 
   if (process.env.BENCH_RAW != null) {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
     const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', 33182),
       metric('mall.gateway.adaptive.enforcing', '?tag=route:seckill-buy')]);
-    if (values.some(v => v !== expected)) throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
+    if (values.some(v => v !== expected)) {
+      if (smoke) report.readiness.blocker = 'admission_policy_mismatch';
+      throw new Error('Admission policy differs from requested benchmark mode: ' + JSON.stringify(values));
+    }
   }
   if (process.argv.includes('--ready')) return;
   if (process.argv.includes('--ha-load')) {
@@ -875,10 +988,8 @@ async function main() {
     await lifecycle();
     return;
   }
-  if (process.argv.includes('--smoke')) {
-    const row = await stage(10, 3, 'smoke');
-    if (!row.accounting_passed || row.receipt_audit.matched !== row.planned || row.visible_sample !== row.planned
-        || row.visible_missing !== 0) throw new Error('Smoke accounting failed: ' + JSON.stringify(row.outcomes));
+  if (smoke) {
+    await runSmoke(process.argv.includes('--smoke-preflight'));
     return;
   }
   const calibrate = process.argv.find(arg => arg.startsWith('--rate='));
@@ -919,7 +1030,8 @@ if (require.main === module) {
         requested_duration_s: seconds, scheduled: 0, launched: 0, accepted: 0, outcomes: {},
         failure: error.message, measurement_complete: false, accounting_passed: false, passes: false });
     }
-    if (process.argv.includes('--ready') || process.argv.includes('--smoke')) console.log(error.message);
+    if (smoke) writeReport(state, 'smoke.json');
+    if (process.argv.includes('--ready') || smoke) console.log(error.message);
     else console.error(error.message);
     process.exitCode = 1;
   }).finally(() => {
@@ -929,5 +1041,5 @@ if (require.main === module) {
 }
 
 module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
-  readSeckillPool, summarizeSeckillPool,
+  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure, runSmoke,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };
