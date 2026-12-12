@@ -21,6 +21,11 @@ if ([string]::IsNullOrWhiteSpace($Message)) {
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    @($Branch, $Message, $PrTitle, $PrBody) | python -B scripts/check_project_content.py --metadata
+    if ($LASTEXITCODE -ne 0) { throw "Publication text rejected before ship." }
+    & python -B scripts/check_project_content.py
+    if ($LASTEXITCODE -ne 0) { throw "Project content check failed before ship." }
     $status = git status --porcelain
     if (-not $status) {
         throw "Working tree is clean; nothing to ship."
@@ -57,10 +62,14 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "git add failed"
     }
+    & python -B scripts/check_project_content.py --staged
+    if ($LASTEXITCODE -ne 0) { throw "Index contains material that must stay local." }
     git commit -m $Message
     if ($LASTEXITCODE -ne 0) {
         throw "git commit failed"
     }
+    & python -B scripts/check_project_content.py --outgoing
+    if ($LASTEXITCODE -ne 0) { throw "Outgoing history contains material that must stay local." }
     git push -u origin $Branch
     if ($LASTEXITCODE -ne 0) {
         throw "git push failed"
