@@ -31,3 +31,11 @@
   - `config/checkstyle/**`
   - `config/spotbugs/**`
 - When modifying a high-risk path, clearly explain the schema/gate impact in the PR description and wait for the owner to add `approved-high-risk`.
+
+## 6. Keep private material outside the repository
+
+- GitHub is public. Publish only project source, tests, configuration, build and deployment tools, and technical documentation or sanitized evidence directly needed to operate, validate or maintain this project.
+- Keep personal preparation, job searches, CVs, recruiting notes, question banks, recordings, transcripts, personal checklists and study guides outside every Git working tree. This applies to agents, humans, drafts, branches, commit messages, issues, PR text, attachments and CI artifacts.
+- Never add private material to README, docs, code examples, reports or comments. For mixed material, preserve the original locally and publish only the project-specific engineering content. Never publish local paths, account details, secrets, database dumps or raw logs.
+- Before committing or pushing, inspect the complete file list and diff including untracked files, run `python -B scripts/check_project_content.py`, review the staged snapshot with `--staged`, and check outgoing commits with `--outgoing`. Use `scripts/ai-ship.ps1` for delivery. Never force-add ignored personal files. Automated checks supplement human review.
+- If private material has already been published, preserve a verified local copy, remove public references in an isolated change, and report historical exposure to the owner. Do not rewrite shared history or change repository visibility without explicit owner approval.

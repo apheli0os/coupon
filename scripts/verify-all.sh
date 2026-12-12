@@ -17,6 +17,9 @@ done
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
+python3 -B scripts/check_project_content.py
+python3 -B -m unittest scripts.test_project_content
+
 if [[ "$with_containers" == true ]]; then
   echo "[1/3] Running Maven unit tests, integration tests, Checkstyle, and SpotBugs..."
   mvn -B verify checkstyle:check spotbugs:check
