@@ -44,3 +44,16 @@ Thumbs.db
 .cache/
 formal/**/states/
 
+private-notes/
+local-notes/
+*.private.*
+*面经*
+*面试*
+*备考*
+*简历*
+*求职*
+*投递记录*
+*[Ii]nterview*.md
+*[Rr]esume*.md
+*[Rr]esume*.pdf
+*[Rr]esume*.docx
