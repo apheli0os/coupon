@@ -4,8 +4,6 @@ Java 17 多模块商城项目，覆盖领券、秒杀、普通购买、支付、
 
 **这个版本能承受多大流量？** 单主机、单热门活动，开启保护的 30 秒阶梯中，200 QPS 的 6,000 笔全部受理，受理 P99 为 20 ms，订单可见 P99 为 202 ms。升至 300 QPS，9,000 次到达中有 523 次被网关拒绝。500 QPS 三轮的受理率为 43.30%～56.25%，成功受理样本的可见 P99 为 306～657 ms。旧版 Redis 预占协议曾在 900 QPS 档全部受理。[当前构建](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json) · [历史构建](perf/chain/capacity-failover-results.json)
 
-面试练习从一次取消后重新抢购开始，沿一笔订单讲清预占、投递、落库和支付，再用压测解释容量与故障接管。公开题源逐条标记了作者自述、资料引流、转载和正文待核。[项目面试追问与证据](docs/项目面试追问与证据.md) · [面经来源核验](docs/面经来源核验.md) · [21 项实施优先级与验收](docs/面试缺口实施与验收.md)
-
 Docker Compose 单机编排用于本地 demo，HA 验证用 `docker-compose-ha.yml`，生产多机用 `k8s/` 清单。
 
 > **MQ 选型变更说明**：项目最初用 RocketMQ 事务消息，本机压测时 Broker 被 OOM Kill（`OOMKilled=true`），导致事务半消息超时；此前误判为「WSL2 网络兼容性问题」。现已整体切换到 Kafka，用「Redis Token + 幂等消费 + 定时对账」替代事务消息，并用定时扫描替代延迟消息关单。详见 `perf/README.md` 第 6 节。
@@ -232,7 +230,7 @@ Swagger UI：<http://localhost:8081/swagger-ui.html>（8082/8083 同理）
 - **流量保护。** 网关按用户限流，并按时延和积压反馈调整抢购并发；服务层使用 Sentinel。评估容量时同时看请求数、成功回执率、受理与可见 P99、窗口内落库数。[逐档原始数据](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json)
 - **故障恢复。** 单主机 100 QPS 演练中强停一个订单实例，294 ms 时已从原网关读到旧订单，45.316 秒时幸存消费者持有全部分区。3,694 个成功回执均有订单，期间 4,489 次抢购返回 503。另一次 MySQL 三节点实验中，已预热 Hikari 池在原 Router 地址恢复写入用了 9.451 秒。[订单接管](perf/chain/runs/ha-69081a5cb66c4a67b903ab040c474bcd.json) · [MySQL 自动选主](docs/MySQL自动选主与客户端恢复.md)
 - **支付与对账。** 本地模拟渠道独立提交扣款或退款，订单服务处理通知，按订单核对渠道与商户两份账本。真实商户联调和多主机灾难恢复需要相应的外部环境。[模拟支付与退款](docs/模拟支付与退款.md)
-- **工程验证。** 本地默认执行零容器门禁，包括 Java 单测、架构与静态检查、TLA+ 和前端构建。GitHub Actions 使用 Testcontainers 执行 MySQL、Redis、Kafka 集成用例及分片演练。[CI 工作流](.github/workflows/ci.yml) · [21 项验收清单](docs/面试缺口实施与验收.md)
+- **工程验证。** 本地默认执行零容器门禁，包括 Java 单测、架构与静态检查、TLA+ 和前端构建。GitHub Actions 使用 Testcontainers 执行 MySQL、Redis、Kafka 集成用例及分片演练。[CI 工作流](.github/workflows/ci.yml)
 
 ### 6.1 启用分库分表
 
