@@ -7,6 +7,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location $repoRoot
 try {
+    & python -B scripts/check_project_content.py
+    if ($LASTEXITCODE -ne 0) { throw "Project content check failed" }
+    & python -B -m unittest scripts.test_project_content
+    if ($LASTEXITCODE -ne 0) { throw "Project content tests failed" }
     if ($WithContainers) {
         Write-Output "[1/3] Running Maven tests, integration tests, Checkstyle, and SpotBugs..."
         & mvn -B verify checkstyle:check spotbugs:check
