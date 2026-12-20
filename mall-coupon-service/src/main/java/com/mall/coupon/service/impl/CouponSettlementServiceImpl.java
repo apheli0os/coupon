@@ -103,7 +103,7 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         String orderId = request.getOrderId().trim();
         CouponSettlement existed = findLock(request, orderId);
         if (existed != null) {
-            return replayLock(existed, request);
+            return replayLock(existed, request, orderId, null);
         }
 
         UserCoupon coupon = loadOwnedCoupon(request.getUserCouponId(), request.getUserId());
@@ -148,12 +148,12 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
                 return false;
             }));
         } catch (DuplicateKeyException dup) {
-            return replayLock(findLock(request, orderId), request);
+            return replayLock(findLock(request, orderId), request, orderId, coupon);
         }
         if (!locked) {
             CouponSettlement concurrent = findLock(request, orderId);
             if (concurrent != null && !settlement.getId().equals(concurrent.getId())) {
-                return replayLock(concurrent, request);
+                return replayLock(concurrent, request, orderId, coupon);
             }
             UserCoupon latest = userCouponMapper.selectForLock(
                     request.getUserCouponId(), request.getUserId(), LocalDateTime.now(couponClock));
@@ -503,15 +503,22 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         throw new BizException(ResultCode.NOT_FOUND);
     }
 
-    private CouponLockResult replayLock(CouponSettlement existed, CouponLockRequest request) {
-        if (existed == null) {
+    private CouponLockResult replayLock(
+            CouponSettlement existed, CouponLockRequest request, String orderId, UserCoupon snapshot) {
+        if (existed == null || !Objects.equals(existed.getUserId(), request.getUserId())
+                || !Objects.equals(existed.getOrderId(), orderId)
+                || !Objects.equals(existed.getUserCouponId(), request.getUserCouponId())) {
             throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
         }
         CouponPricing.requireMerchant(existed.getIssuerMerchantId(), request.getMerchantId());
         if (Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(existed.getStatus())
                 || Integer.valueOf(CouponEnums.SETTLEMENT_SETTLED).equals(existed.getStatus())) {
-            UserCoupon coupon = userCouponMapper.selectByIdAndUser(request.getUserCouponId(), request.getUserId());
-            if (coupon == null) {
+            UserCoupon coupon = snapshot != null ? snapshot
+                    : userCouponMapper.selectByIdAndUser(request.getUserCouponId(), request.getUserId());
+            if (coupon == null || !Objects.equals(coupon.getId(), request.getUserCouponId())
+                    || !Objects.equals(coupon.getUserId(), request.getUserId())
+                    || !Objects.equals(coupon.getMerchantId(), existed.getIssuerMerchantId())
+                    || !Objects.equals(coupon.getTemplateId(), existed.getTemplateId())) {
                 throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
             }
             return buildLockResult(coupon, existed.getDiscountAmount(), existed.getPayAmount());
