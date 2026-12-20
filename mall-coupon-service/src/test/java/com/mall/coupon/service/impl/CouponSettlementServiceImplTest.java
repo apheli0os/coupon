@@ -226,12 +226,56 @@ class CouponSettlementServiceImplTest {
         CouponSettlement raceWinner = settlement(7004L, 1001L, "ORD-4", 504L, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-4", 504L)).thenReturn(null, raceWinner);
         when(userCouponMapper.selectForLock(eq(504L), eq(1001L), any())).thenReturn(coupon4);
-        when(userCouponMapper.selectByIdAndUser(504L, 1001L)).thenReturn(coupon4);
         when(idGenerator.nextId()).thenReturn(7004L);
         when(settlementMapper.insert(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
 
         CouponLockResult raced = service.lockCoupon(lockRequest(1001L, "ORD-4", 504L, new BigDecimal("5999.00")));
         assertEquals(new BigDecimal("200.00"), raced.getDiscountAmount());
+        verify(userCouponMapper, never()).selectByIdAndUser(504L, 1001L);
+        verify(userCouponMapper).selectByIdAndUser(502L, 1001L);
+    }
+
+    @Test
+    void lostUpdateUsesWinnerAmountsAndDoesNotRereadWallet() {
+        var request = lockRequest(1001L, " ORD-5 ", 505L, new BigDecimal("5999.00"));
+        var coupon = unusedDiscountCoupon(505L, 1001L);
+        var winner = settlement(7005L, 1001L, "ORD-5", 505L, CouponEnums.SETTLEMENT_SETTLED);
+        winner.setDiscountAmount(new BigDecimal("45.00"));
+        winner.setPayAmount(new BigDecimal("5954.00"));
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-5", 505L)).thenReturn(null, winner);
+        when(userCouponMapper.selectForLock(eq(505L), eq(1001L), any())).thenReturn(coupon);
+        when(idGenerator.nextId()).thenReturn(7006L);
+        when(userCouponMapper.lockCoupon(eq(505L), eq(1001L), eq("ORD-5"), any())).thenReturn(0);
+
+        var result = service.lockCoupon(request);
+        assertEquals(winner.getPayAmount(), result.getPayAmount());
+        assertEquals(winner.getDiscountAmount(), result.getDiscountAmount());
+        verify(userCouponMapper, never()).selectByIdAndUser(any(), any());
+        verify(userCouponCacheService, never()).evictUnusedCoupons(anyLong());
+    }
+
+    @Test
+    void rejectsMismatchedWinnerWithoutReadingOrWritingAnotherWallet() {
+        var request = lockRequest(1001L, "ORD-6", 506L, new BigDecimal("5999.00"));
+        var coupon = unusedDiscountCoupon(506L, 1001L);
+        request.setMerchantId(9L);
+        when(userCouponMapper.selectForLock(eq(506L), eq(1001L), any())).thenReturn(coupon);
+        when(settlementMapper.insert(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
+        for (Consumer<CouponSettlement> mismatch : List.<Consumer<CouponSettlement>>of(
+                row -> row.setOrderId("ord-6"),
+                row -> row.setUserId(99L),
+                row -> row.setUserCouponId(99L),
+                row -> row.setTemplateId(99L),
+                row -> row.setStatus(CouponEnums.SETTLEMENT_REFUNDED),
+                row -> row.setIssuerMerchantId(9L))) {
+            var winner = settlement(7007L, 1001L, "ORD-6", 506L, CouponEnums.SETTLEMENT_LOCKED);
+            when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-6", 506L)).thenReturn(null, winner);
+            mismatch.accept(winner);
+            var failure = assertThrows(BizException.class, () -> service.lockCoupon(request));
+            assertEquals(ResultCode.COUPON_SETTLEMENT_CONFLICT.getCode(), failure.getCode());
+        }
+        verify(userCouponMapper, never()).selectByIdAndUser(any(), any());
+        verify(userCouponMapper, never()).lockCoupon(any(), any(), any(), any());
     }
 
     @Test

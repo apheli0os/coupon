@@ -23,6 +23,8 @@ VARIABLES
   expirationCandidate,
   touchRequested,
   replayedAfterExpiry,
+  raceReplayOutcome,
+  raceReplayMatched,
   couponExpired       \* BOOLEAN: wall-clock passed coupon.expireTime
 
 lifecycleVars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon,
@@ -31,7 +33,8 @@ lifecycleVars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqCla
 
 sweepVars == <<lockStarted, lockUpdateSent, dbDeadlineReached, expirationCutoff, expirationCandidate>>
 touchVars == <<touchRequested, replayedAfterExpiry>>
-vars == <<lifecycleVars, sweepVars, touchVars>>
+raceVars == <<raceReplayOutcome, raceReplayMatched>>
+vars == <<lifecycleVars, sweepVars, touchVars, raceVars>>
 
 Init ==
   /\ stock = 1
@@ -56,6 +59,8 @@ Init ==
   /\ expirationCandidate = FALSE
   /\ touchRequested = FALSE
   /\ replayedAfterExpiry = FALSE
+  /\ raceReplayOutcome = "idle"
+  /\ raceReplayMatched = FALSE
 
 \* 1. CouponServiceImpl.claim(): coupon_claim.lua + per-userCouponId token (fresh ID when previous claim drained)
 ClaimLua ==
@@ -280,6 +285,16 @@ ReplayExpiredOrderLock ==
   /\ replayedAfterExpiry' = TRUE
   /\ UNCHANGED <<lifecycleVars, sweepVars, touchRequested>>
 
+RaceReplayStep ==
+  /\ raceReplayOutcome = "idle"
+  /\ lockStarted \/ settlement \in {"locked", "settled", "cancelled"}
+  /\ \E ownerMatch, orderMatch, couponMatch, issuerMatch, templateMatch \in BOOLEAN :
+       LET validMatch == ownerMatch /\ orderMatch /\ couponMatch /\ issuerMatch /\ templateMatch
+                         /\ settlement \in {"locked", "settled"}
+       IN /\ raceReplayMatched' = validMatch
+          /\ raceReplayOutcome' = IF validMatch THEN "reused" ELSE "rejected"
+  /\ UNCHANGED <<lifecycleVars, sweepVars, touchVars>>
+
 MatchesExpirationCutoff == expirationCutoff = "reachedDeadline" /\ dbCoupon = "unused"
 
 SelectExpirationCandidate ==
@@ -348,12 +363,16 @@ NextWithoutTouch ==
   \/ WriteExpirationCandidate
   \/ InterruptExpiration
 
-Next ==
+NextWithoutRace ==
   \/ NextWithoutTouch /\ UNCHANGED touchVars
   \/ RequestExpirationTouch
   \/ RollbackLateLock
   \/ WriteExpirationTouch
   \/ ReplayExpiredOrderLock
+
+Next ==
+  \/ NextWithoutRace /\ UNCHANGED raceVars
+  \/ RaceReplayStep
   \/ Done
 
 \* ===== Invariants =====
@@ -379,10 +398,10 @@ PaidBoundOrderNeverCancelsSettlement ==
   (orderStatus = "paid" /\ orderBound) => (settlement # "cancelled")
 
 Spec == Init /\ [][Next]_vars
-             /\ WF_vars(StartExpirationScan /\ UNCHANGED touchVars)
-             /\ WF_vars(SelectExpirationCandidate /\ UNCHANGED touchVars)
-             /\ SF_vars(WriteExpirationCandidate /\ UNCHANGED touchVars)
-             /\ WF_vars(WriteExpirationTouch)
+             /\ WF_vars(StartExpirationScan /\ UNCHANGED <<touchVars, raceVars>>)
+             /\ WF_vars(SelectExpirationCandidate /\ UNCHANGED <<touchVars, raceVars>>)
+             /\ SF_vars(WriteExpirationCandidate /\ UNCHANGED <<touchVars, raceVars>>)
+             /\ WF_vars(WriteExpirationTouch /\ UNCHANGED raceVars)
 
 NoExpirationOverwrite ==
   [][((WriteExpirationCandidate \/ WriteExpirationTouch) /\ dbCoupon \in {"locked", "used"})
@@ -405,5 +424,21 @@ TouchProgress == touchRequested ~> ~touchRequested
 
 TouchCompletesExpiration ==
   [][(touchRequested /\ ~touchRequested' /\ DueAndUnused) => dbCoupon' = "expired"]_vars
+
+RaceReplayOutcomeValid ==
+  /\ raceReplayOutcome \in {"idle", "reused", "rejected"}
+  /\ (raceReplayOutcome = "reused") => raceReplayMatched
+  /\ (raceReplayOutcome = "rejected") => ~raceReplayMatched
+  /\ (raceReplayOutcome = "idle") => ~raceReplayMatched
+
+RaceReplayPreservesLockAndRejectsConflict ==
+  [][(raceReplayOutcome = "idle" /\ raceReplayOutcome' = "reused") =>
+      (settlement \in {"locked", "settled"}
+       /\ dbCoupon \in {"locked", "used"}
+       /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
+
+RaceReplayConflictNeverReusesOrMutates ==
+  [][(raceReplayOutcome = "idle" /\ raceReplayOutcome' = "rejected") =>
+      (~raceReplayMatched' /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
 
 ====

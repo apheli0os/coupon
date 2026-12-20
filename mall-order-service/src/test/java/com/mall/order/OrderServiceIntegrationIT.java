@@ -8,6 +8,7 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.order.domain.dto.OrderListItem;
 import com.mall.order.domain.entity.SeckillOrder;
+import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.common.seckill.ReleaseReason;
@@ -100,6 +101,7 @@ class OrderServiceIntegrationIT {
         String internalKey = java.util.UUID.randomUUID().toString();
         registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
+        registry.add("mall.order.payment.combined-capture", () -> "true");
         registry.add("mall.local-payments.retry-ms", () -> "3600000");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
@@ -146,6 +148,9 @@ class OrderServiceIntegrationIT {
 
     @Autowired
     private LocalPayments localPayments;
+
+    @Autowired
+    private LocalPaymentMapper paymentMapper;
 
     @Autowired
     private LocalPaymentTransactions channel;
@@ -204,6 +209,64 @@ class OrderServiceIntegrationIT {
         message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
         message.setMerchantId(71L);
         return message;
+    }
+
+    @Test
+    void singleUserCaptureEnforcesExactKeyCaseOwnerStatusAndDatabaseClockBoundary() {
+        long user = 910052L;
+        var amount = new BigDecimal("14.35");
+        transactions.executeWithoutResult(tx -> {
+            jdbcTemplate.execute("SET timestamp = 1900000000");
+            try {
+                jdbcTemplate.update("""
+                        INSERT INTO seckill_order(order_id,user_id,activity_id,seckill_price,total_amount,pay_amount,status,create_time)
+                        VALUES ('single-pay-open', ?, 94311, 17, 17, 14.35, 0, NOW() - INTERVAL 899 SECOND),
+                               ('single-pay-expired', ?, 94312, 17, 17, 14.35, 0, NOW() - INTERVAL 900 SECOND),
+                               ('single-pay-paid', ?, 94313, 17, 17, 14.35, 1, NOW() - INTERVAL 899 SECOND),
+                               ('single-pay-cancelled', ?, 94314, 17, 17, 14.35, 2, NOW() - INTERVAL 899 SECOND)
+                        """, user, user, user, user);
+                assertEquals(0, paymentMapper.captureIfPayable(user + 1, "single-pay-open", amount));
+                assertEquals(0, paymentMapper.captureIfPayable(user, "SINGLE-PAY-OPEN", amount));
+                assertEquals(0, paymentMapper.captureIfPayable(user, "single-pay-open ", amount));
+                assertEquals(0, paymentMapper.captureIfPayable(user, "single-pay-expired", amount));
+                assertEquals(0, paymentMapper.captureIfPayable(user, "single-pay-paid", amount));
+                assertEquals(0, paymentMapper.captureIfPayable(user, "single-pay-cancelled", amount));
+                assertEquals(1, paymentMapper.captureIfPayable(user, "single-pay-open", amount));
+                assertEquals(amount, paymentMapper.charge(user, "single-pay-open").capturedAmount());
+                assertNull(paymentMapper.charge(user, "single-pay-expired"));
+                assertNull(paymentMapper.charge(user, "single-pay-paid"));
+                assertNull(paymentMapper.charge(user, "single-pay-cancelled"));
+            } finally {
+                jdbcTemplate.execute("SET timestamp = 0");
+                tx.setRollbackOnly();
+            }
+        });
+    }
+
+    @Test
+    void conditionalCaptureAcceptsOneDiscountedChargeAndRejectsExpiredOrders() {
+        long user = 910051L;
+        String id = "capture-valid";
+        String stale = "capture-expired";
+        jdbcTemplate.update("""
+                INSERT INTO seckill_order(order_id,user_id,activity_id,seckill_price,total_amount,pay_amount,status,create_time)
+                VALUES (?, ?, 94310, 17, 17, 14.35, 0, NOW()),
+                       (?, ?, 94311, 17, 17, 14.35, 0, NOW() - INTERVAL 16 MINUTE)
+                """, id, user, stale, user);
+        try {
+            assertThrows(BizException.class, () -> channel.capture(user, stale, null));
+            assertNull(paymentMapper.charge(user, stale));
+            channel.capture(user, id, null);
+            var charge = paymentMapper.charge(user, id);
+            assertEquals(new BigDecimal("14.35"), charge.capturedAmount());
+            assertNull(paymentMapper.ledger(user, id));
+            jdbcTemplate.update("UPDATE seckill_order SET create_time = NOW() - INTERVAL 16 MINUTE WHERE order_id = ?", id);
+            channel.capture(user, id, null);
+            assertEquals(charge, paymentMapper.charge(user, id));
+        } finally {
+            jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id IN (?,?)", user, id, stale);
+            jdbcTemplate.update("DELETE FROM seckill_order WHERE user_id=? AND order_id IN (?,?)", user, id, stale);
+        }
     }
 
     @Test

@@ -10,7 +10,9 @@ import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,12 +20,24 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 
 @Service
-@RequiredArgsConstructor
 @Transactional(propagation = Propagation.REQUIRES_NEW)
 public class LocalPaymentTransactions {
 
     private final SeckillOrderMapper orders;
     private final LocalPaymentMapper payments;
+    private final boolean combinedCapture;
+
+    public LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments) {
+        this(orders, payments, null);
+    }
+
+    @Autowired
+    public LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments, Environment environment) {
+        this.orders = orders;
+        this.payments = payments;
+        combinedCapture = environment != null && !environment.acceptsProfiles(Profiles.of("sharding"))
+                && environment.getProperty("mall.order.payment.combined-capture", Boolean.class, false);
+    }
 
     public void capture(long userId, String orderId, BigDecimal providerAmount) {
         SeckillOrder order = lockOrder(userId, orderId);
@@ -34,10 +48,28 @@ public class LocalPaymentTransactions {
             }
             return;
         }
-        if (Integer.valueOf(1).equals(order.getStatus()) || providerAmount == null && orders.payableOrder(orderId, userId) == null) {
+        if (Integer.valueOf(1).equals(order.getStatus())) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
-        payments.capture(userId, orderId, providerAmount == null ? amountDue(order) : providerAmount);
+        if (providerAmount != null) {
+            payments.capture(userId, orderId, providerAmount);
+            return;
+        }
+        BigDecimal due = amountDue(order);
+        if (combinedCapture) {
+            int inserted = payments.captureIfPayable(userId, orderId, due);
+            if (inserted == 0) {
+                throw new BizException(ResultCode.ORDER_STATUS_INVALID);
+            }
+            if (inserted != 1) {
+                throw new IllegalStateException("Unexpected channel charge insert count");
+            }
+            return;
+        }
+        if (!orderId.equals(orders.payableOrder(orderId, userId))) {
+            throw new BizException(ResultCode.ORDER_STATUS_INVALID);
+        }
+        payments.capture(userId, orderId, due);
     }
 
     public Ledger apply(long userId, String orderId, Event notification, BigDecimal reportedAmount) {

@@ -12,6 +12,8 @@ import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.transaction.TransactionSystemException;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -19,7 +21,11 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -53,6 +59,47 @@ class LocalPaymentsTest {
         when(orders.lockOwnedForPayment(ID, USER)).thenReturn(ID);
         when(orders.findOwned(ID, USER)).thenReturn(order);
         when(orders.payableOrder(ID, USER)).thenReturn(ID);
+    }
+
+    @Test
+    void conditionalCaptureUsesLockedAmountOnlyForNewLocalCharges() {
+        var environment = new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true");
+        var local = new LocalPaymentTransactions(orders, mapper, environment);
+        order.setPayAmount(PRICE);
+        order.setTotalAmount(EXTRA);
+        when(mapper.charge(USER, ID)).thenReturn(null, captured, null);
+        when(mapper.captureIfPayable(USER, ID, PRICE)).thenReturn(1);
+        local.capture(USER, ID, null);
+        local.capture(USER, ID, null);
+        local.capture(USER, ID, EXTRA);
+        verify(mapper).captureIfPayable(USER, ID, PRICE);
+        verify(mapper).capture(USER, ID, EXTRA);
+        verify(orders, never()).payableOrder(ID, USER);
+    }
+
+    @Test
+    void rejectedOrUnknownConditionalCaptureNeverRetries() {
+        var environment = new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true");
+        var local = new LocalPaymentTransactions(orders, mapper, environment);
+        var unknown = new TransactionSystemException("unknown");
+        when(mapper.captureIfPayable(USER, ID, PRICE)).thenReturn(0, 2).thenThrow(unknown);
+        assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                assertThrows(BizException.class, () -> local.capture(USER, ID, null)).getCode());
+        assertThrows(IllegalStateException.class, () -> local.capture(USER, ID, null));
+        assertSame(unknown, assertThrows(TransactionSystemException.class, () -> local.capture(USER, ID, null)));
+        verify(mapper, times(3)).captureIfPayable(USER, ID, PRICE);
+        verify(mapper, never()).capture(anyLong(), any(), any());
+    }
+
+    @Test
+    void shardedCaptureKeepsSeparateEligibilityRead() {
+        var environment = new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true");
+        environment.setActiveProfiles("sharding");
+        var local = new LocalPaymentTransactions(orders, mapper, environment);
+        local.capture(USER, ID, null);
+        verify(orders).payableOrder(ID, USER);
+        verify(mapper).capture(USER, ID, PRICE);
+        verify(mapper, never()).captureIfPayable(anyLong(), any(), any());
     }
 
     @Test

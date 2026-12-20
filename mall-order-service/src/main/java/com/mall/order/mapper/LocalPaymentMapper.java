@@ -23,6 +23,13 @@ public interface LocalPaymentMapper {
     String CHANNEL = "SELECT order_id, captured_amount, captured_at, refunded_at FROM local_channel_charge";
     String MERCHANT = "SELECT order_id, captured_amount, paid_at, refunded_amount, refunded_at, state, reason FROM order_payment_ledger";
 
+    String CAPTURE_IF_PAYABLE = "INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
+            + "SELECT user_id, order_id, #{amount}, NOW(6) + INTERVAL 5 SECOND "
+            + "FROM seckill_order FORCE INDEX (PRIMARY) "
+            + "WHERE order_id = #{orderId} AND user_id = #{userId} "
+            + "AND CAST(order_id AS BINARY) = CAST(#{orderId} AS BINARY) "
+            + "AND status = 0 AND create_time > " + SeckillOrderMapper.PAYMENT_CUTOFF;
+
     @Select(CHANNEL + OWNED)
     Charge charge(@Param("userId") long userId, @Param("orderId") String orderId);
 
@@ -34,6 +41,9 @@ public interface LocalPaymentMapper {
             VALUES(#{userId}, #{orderId}, #{amount}, NOW(6) + INTERVAL 5 SECOND)
             """)
     int capture(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
+
+    @Insert(CAPTURE_IF_PAYABLE)
+    int captureIfPayable(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
 
     @Update("UPDATE local_channel_charge SET refunded_at = NOW(6), next_attempt = NOW(6)" + OWNED + " AND refunded_at IS NULL")
     int refund(@Param("userId") long userId, @Param("orderId") String orderId);
