@@ -6,6 +6,8 @@ import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.AdmissionOwner;
+import com.mall.common.message.LegacyStockReturn;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.SeckillReservationStore.BatchRequestReceipts;
@@ -24,6 +26,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionSystemException;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -88,6 +91,38 @@ class AdmissionInventoryTest {
     private final AdmissionMapper.Inventory open = new AdmissionMapper.Inventory(10, 1, 3, false);
 
     @Test
+    void redisReturnsAreBoundedAndOnlyConfirmedBucketsAreReported() {
+        when(rows.lock(10)).thenReturn((AdmissionMapper.Inventory) null);
+        var first = new LegacyStockReturn("old", 20, 10, 0);
+        var second = new LegacyStockReturn("other", 22, 10, 15);
+        when(lua.execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(Object[].class)))
+                .thenReturn(List.of(0L, -1L), List.of(1L, 0L), List.of());
+        var returns = List.of(first, second, first);
+        assertEquals(List.of("old"), service.releaseLegacyBatch(10, returns));
+        assertEquals(List.of("old", "other"), service.releaseLegacyBatch(10, returns));
+        assertThrows(IllegalStateException.class, () -> service.releaseLegacyBatch(10, returns));
+        verify(rows, times(3)).lock(10);
+        verifyNoInteractions(skus);
+        assertThrows(BizException.class, () -> service.releaseLegacyBatch(11, returns));
+        assertThrows(BizException.class, () -> service.releaseLegacyBatch(10, List.of(first, new LegacyStockReturn("old", 20, 10, 1))));
+        assertThrows(BizException.class, () -> service.releaseLegacyBatch(10, List.of(new LegacyStockReturn("invalid", 20, 10, 16))));
+        assertThrows(BizException.class, () -> service.releaseLegacyBatch(10, List.of()));
+    }
+
+    @Test
+    void migratedLegacyBatchUsesOnlyTheSqlOwnersAndCreditsOnce() {
+        var one = new LegacyStockReturn("one", 20, 10, 3);
+        var two = new LegacyStockReturn("two", 21, 10, 9);
+        when(rows.lockReceipts(eq(10L), any())).thenReturn(List.of(
+                new AdmissionMapper.ReleaseRow("one", 20, true),
+                new AdmissionMapper.ReleaseRow("two", 21, false)));
+        when(rows.releaseBatch(10, List.of("one"))).thenReturn(1);
+        assertEquals(List.of("one", "two"), service.releaseLegacyBatch(10, List.of(one, two)));
+        verify(rows).advance(10, 2, false);
+        verify(lua, never()).execute(eq(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK), anyList(), any(Object[].class));
+    }
+
+    @Test
     void shardedRestorationClearsTheGateAndLateCreditsAreTransactionalAndIdempotent() {
         SeckillSoldOutGate gate = mock();
         var sharded = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx, skus,
@@ -138,11 +173,11 @@ class AdmissionInventoryTest {
     }
 
     private AdmissionMapper.ExistingReceipt prior(long user, String key, String order) {
-        return new AdmissionMapper.ExistingReceipt(user, key, order, false);
+        return new AdmissionMapper.ExistingReceipt(user, key, order, false, false);
     }
 
     private AdmissionMapper.ExistingReceipt active(long user, String order) {
-        return new AdmissionMapper.ExistingReceipt(user, null, order, true);
+        return new AdmissionMapper.ExistingReceipt(user, null, order, true, false);
     }
 
     @Test
@@ -205,7 +240,8 @@ class AdmissionInventoryTest {
         verify(rows, never()).receipt(eq(10L), eq(20L), anyString());
         verify(reservations, times(2)).findRequestReceiptsWithStatus(10, List.of(new RequestIdentity(20, "key")));
         var timers = metrics.find(AdmissionPathMetrics.NAME).timers();
-        assertEquals(7, timers.size());
+        assertEquals(8, timers.size());
+        assertEquals(1, metrics.get(AdmissionPathMetrics.NAME).tag("stage", "legacy_receipts").timer().count());
         assertTrue(timers.stream().allMatch(timer -> timer.count() == 1));
         String scrape = metrics.scrape(TextFormat.CONTENT_TYPE_004,
                 Set.of("mall_seckill_admission_path_seconds_bucket", "mall_seckill_admission_path_seconds_sum"));
@@ -342,6 +378,52 @@ class AdmissionInventoryTest {
     }
 
     @Test
+    void releasesOnlyMatchingActiveOwnersOnceAndReturnsPriorAcknowledgements() {
+        var first = new AdmissionOwner("active", 2, 10);
+        var prior = new AdmissionOwner("released", 3, 10);
+        var wrong = new AdmissionOwner("foreign", 4, 10);
+        when(rows.lockReceipts(eq(10L), any())).thenReturn(List.of(
+                new AdmissionMapper.ReleaseRow("active", 2, true),
+                new AdmissionMapper.ReleaseRow("released", 3, false),
+                new AdmissionMapper.ReleaseRow("foreign", 5, true)));
+        when(rows.releaseBatch(10, List.of("active"))).thenReturn(1);
+        assertEquals(List.of("active", "released"), service.releaseBatch(10, List.of(first, prior, wrong, first)));
+        var locks = inOrder(rows);
+        locks.verify(rows).lock(10);
+        locks.verify(rows).lockReceipts(10, Set.of("active", "released", "foreign"));
+        locks.verify(rows).releaseBatch(10, List.of("active"));
+        locks.verify(rows).advance(10, 2, false);
+        verify(skus).returnAfterClose(10, 1);
+        assertThrows(BizException.class, () -> service.releaseBatch(10, List.of(first, new AdmissionOwner("active", 7, 10))));
+        assertThrows(BizException.class, () -> service.releaseBatch(11, List.of(first)));
+        assertThrows(BizException.class, () -> service.releaseBatch(10, List.of()));
+    }
+
+    @Test
+    void closedQuotaIsCreditedWithoutReopeningOrWritingRedisProjection() {
+        when(rows.owns(10, 2, "single")).thenReturn(true);
+        when(skus.returnAfterClose(10)).thenReturn(true);
+        assertTrue(service.release(10, 2, "single"));
+        when(rows.lockReceipts(eq(10L), any())).thenReturn(List.of(
+                new AdmissionMapper.ReleaseRow("a", 2, true), new AdmissionMapper.ReleaseRow("b", 3, true)));
+        when(rows.releaseBatch(10, List.of("a", "b"))).thenReturn(2);
+        when(skus.returnAfterClose(10, 2)).thenReturn(true);
+        assertEquals(List.of("a", "b"), service.releaseBatch(10,
+                List.of(new AdmissionOwner("a", 2, 10), new AdmissionOwner("b", 3, 10))));
+        verify(rows).advance(10, 3, false);
+        verifyNoInteractions(lua);
+    }
+
+    @Test
+    void changingReleaseCountRollsBackWithoutReturningAnyQuota() {
+        when(rows.lockReceipts(eq(10L), any())).thenReturn(List.of(new AdmissionMapper.ReleaseRow("active", 2, true)));
+        assertThrows(IllegalStateException.class, () -> service.releaseBatch(10, List.of(new AdmissionOwner("active", 2, 10))));
+        verify(manager).rollback(any());
+        verifyNoInteractions(skus);
+        verify(rows, never()).advance(anyLong(), anyInt(), anyBoolean());
+    }
+
+    @Test
     void immutableReceiptCanBeReadWithNoProjectionDuringRecovery() {
         when(rows.receipt(10,20,"old")).thenReturn("original");
         assertNull(service.receipt(10,20,null));
@@ -405,11 +487,103 @@ class AdmissionInventoryTest {
         assertTrue(service.release(0,20,"order"));
     }
     @Test
+    void archivedLegacyKeyRemainsProvisionalWhenRedisIsUnavailable() {
+        when(reservations.findRequestReceiptsWithStatus(eq(10L), anyList()))
+                .thenThrow(new RedisConnectionFailureException("promoted"));
+        when(rows.existingReceipts(eq(10L), any(), any())).thenReturn(List.of(
+                new AdmissionMapper.ExistingReceipt(20, "cancelled", "original", false, true)));
+        var replay = service.accept(message, "cancelled");
+        assertFalse(replay.newlyAccepted());
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.PROVISIONAL), replay.receipt());
+        verify(rows, never()).acceptBatch(anyList(), anyLong());
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void overflowReturnsTheExistingKeyAndDoesNotExceedTheQueueBound() throws Exception {
+        var gate = new LockGate();
+        var small = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx, skus, backlog,
+                new AdmissionPathMetrics(metrics),
+                new SeckillAdmissionProperties(Mode.SQL_DURABLE, 2, Duration.ofMillis(500), 1, Duration.ofMillis(250)),
+                mock(), publisher, reservations);
+        when(rows.lock(10)).thenAnswer(call -> gate.block(open));
+        when(rows.keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "old"))))
+                .thenReturn(List.of(new AdmissionMapper.ExistingReceipt(20, "old", "released", false, true)));
+        var leader = new FutureTask<>(() -> small.accept(message, "first"));
+        var waiting = new FutureTask<>(() -> small.accept(message, "old"));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            pool.execute(leader);
+            gate.awaitEntered();
+            pool.execute(waiting);
+            await().pollInterval(Duration.ofMillis(5)).atMost(Duration.ofSeconds(2)).until(() -> small.queuedCount(10) == 1);
+            assertThrows(BizException.class, () -> small.accept(message, null));
+            assertEquals("released", waiting.get(3, TimeUnit.SECONDS).receipt().orderId());
+            assertEquals(0, small.queuedCount(10));
+            assertEquals(1, metrics.get("mall.seckill.admission.queue.overflow").tag("reason", "full").counter().count());
+            assertEquals(1, metrics.get("mall.seckill.admission.queue.overflow").tag("reason", "timeout").counter().count());
+        } finally {
+            gate.release();
+            pool.shutdown();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+        assertTrue(leader.get().newlyAccepted());
+        verify(rows).acceptBatch(anyList(), anyLong());
+    }
+
+    @Test
+    void aReplayQueueTimeoutDoesNotAttributeAnUnexaminedKeyToTheBacklog() throws Exception {
+        var gate = new LockGate();
+        var guard = new AdmissionBacklog(rows, metrics, Duration.ofMillis(750),
+                Duration.ofMillis(750), false, new MockEnvironment());
+        var blocked = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx, skus, guard,
+                new AdmissionPathMetrics(metrics),
+                new SeckillAdmissionProperties(Mode.SQL_DURABLE, 2, Duration.ofMillis(500), 1, Duration.ofMillis(100)),
+                mock(), publisher, reservations);
+        when(rows.keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "prior")))).thenAnswer(call -> {
+            gate.block(open);
+            return List.of(prior(20, "prior", "original"));
+        });
+        var leader = new FutureTask<>(() -> blocked.accept(message, "prior"));
+        var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            executor.execute(leader);
+            gate.awaitEntered();
+            var error = assertThrows(BizException.class, () -> blocked.accept(message, "prior"));
+            assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), error.getCode());
+            assertEquals(1, metrics.get("mall.seckill.admission.queue.overflow").tag("reason", "replay_timeout").counter().count());
+            assertEquals(0, metrics.get("mall.seckill.admission.backlog.rejected").counter().count());
+        } finally {
+            gate.release();
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+        assertEquals("original", leader.get().receipt().orderId());
+        assertEquals("original", blocked.accept(message, "prior").receipt().orderId());
+        verifyNoInteractions(manager, publisher);
+    }
+
+    @Test
+    void closedGateOnlyCountsRequestsThatDidNotReplayAnExistingReceipt() {
+        var guard = new AdmissionBacklog(rows, metrics, Duration.ofMillis(750),
+                Duration.ofMillis(750), false, new MockEnvironment());
+        var blocked = new AdmissionInventory(rows, activities, lua, new ObjectMapper(), tx,
+                skus, guard, new AdmissionPathMetrics(metrics), new SeckillAdmissionProperties(Mode.SQL_DURABLE),
+                mock(), publisher, reservations);
+        stubReplayLookups();
+
+        assertEquals("original", blocked.accept(message, "prior").receipt().orderId());
+        assertEquals("provisional", blocked.accept(message, "legacy").receipt().orderId());
+        assertThrows(BizException.class, () -> blocked.accept(message, "new"));
+        assertEquals(1.0, metrics.get("mall.seckill.admission.backlog.rejected").counter().count());
+        verifyNoInteractions(manager, publisher);
+    }
+
+    @Test
     void closedBacklogReplaysSqlFirstThenLegacyWithoutStartingTransactions() {
         var closed = new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
-        doThrow(closed).when(backlog).requireCapacity();
-        when(rows.receipt(10, 20, "prior")).thenReturn("original");
-        when(reservations.findRequestReceipt(10L, 20L, "legacy")).thenReturn("provisional");
+        when(backlog.capacityRejection(10)).thenReturn(closed);
+        stubReplayLookups();
 
         assertSame(closed, assertThrows(BizException.class, () -> service.accept(message, null)));
         assertEquals(new AdmissionInventory.AdmissionResult(
@@ -420,22 +594,30 @@ class AdmissionInventoryTest {
                 service.accept(message, "legacy"));
 
         var lookup = inOrder(rows, reservations);
-        lookup.verify(rows).receipt(10, 20, "prior");
-        lookup.verify(rows).receipt(10, 20, "legacy");
-        lookup.verify(reservations).findRequestReceipt(10L, 20L, "legacy");
+        lookup.verify(rows).keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "prior")));
+        lookup.verify(rows).keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "legacy")));
+        lookup.verify(reservations).findRequestReceipts(10, List.of(new RequestIdentity(20, "legacy")));
         verifyNoMoreInteractions(reservations, rows);
         verifyNoInteractions(manager, publisher);
         assertRetired();
     }
 
+    private void stubReplayLookups() {
+        when(rows.keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "prior"))))
+                .thenReturn(List.of(prior(20, "prior", "original")));
+        var legacy = new RequestIdentity(20, "legacy");
+        when(reservations.findRequestReceipts(10, List.of(legacy))).thenReturn(Map.of(legacy, "provisional"));
+    }
+
     @Test
     void closedBacklogKeepsTheBusyErrorWhenLegacyLookupFails() {
         var closed = new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
-        doThrow(closed).when(backlog).requireCapacity();
-        when(reservations.findRequestReceipt(10L, 20L, "new")).thenThrow(new RedisConnectionFailureException("Redis offline"));
+        when(backlog.capacityRejection(10)).thenReturn(closed);
+        when(reservations.findRequestReceipts(10L, List.of(new RequestIdentity(20, "new"))))
+                .thenThrow(new RedisConnectionFailureException("Redis offline"));
 
         assertSame(closed, assertThrows(BizException.class, () -> service.accept(message, "new")));
-        verify(rows).receipt(10, 20, "new");
+        verify(rows).keyedReceipts(10, List.of(new AdmissionMapper.RequestKey(20, "new")));
         verifyNoInteractions(manager, publisher);
     }
 
@@ -557,7 +739,7 @@ class AdmissionInventoryTest {
         var first = enqueue(22, "first", "new");
         var second = enqueue(23, "second", "new");
         var closed = new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
-        when(backlog.capacityRejection()).thenReturn(closed);
+        when(backlog.capacityRejection(10)).thenReturn(closed);
         lock.release();
 
         initial.assertCode(ResultCode.SECKILL_SYSTEM_BUSY);

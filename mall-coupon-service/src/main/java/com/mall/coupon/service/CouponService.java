@@ -11,7 +11,6 @@ import java.util.List;
 
 public interface CouponService {
 
-    /** 领券：Lua 原子预扣 + DB 落库 + 失败补偿 */
     void claim(Long templateId);
 
     List<UserCoupon> listMyCoupons(Integer status);

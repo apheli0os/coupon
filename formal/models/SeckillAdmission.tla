@@ -136,6 +136,16 @@ RollbackStrictBatch ==
   /\ delivery' = [delivery EXCEPT !.isolating = TRUE]
   /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
 
+RebatchFresh ==
+  /\ delivery.isolating /\ delivery.batch \cap orders # {}
+  /\ PersistBatch(delivery.batch \ orders)
+
+RetryPublication(k) ==
+  /\ k \in delivery.published \cap pending
+  /\ k \notin delivery.batch
+  /\ delivery' = [delivery EXCEPT !.published = @ \ {k}]
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+
 RetryRecords ==
   /\ delivery.isolating
   /\ \/ PersistBatch(delivery.batch)
@@ -166,7 +176,8 @@ Next ==
        \/ SqlAdmission /\ Replay(k, FallbackReceipt(k))
        \/ mode = "REDIS" /\ Replay(k, LegacyReceipt(k))
   \/ \E S \in SUBSET delivery.published : FetchBatch(S)
-  \/ InsertStrictBatch \/ RollbackStrictBatch \/ RetryRecords
+  \/ InsertStrictBatch \/ RollbackStrictBatch \/ RebatchFresh \/ RetryRecords
+  \/ \E k \in delivery.published : RetryPublication(k)
   \/ CommitPurchase \/ CommitRelease \/ Abort \/ Promote \/ Cutover \/ RepairMissingProjection
 
 Spec == Init /\ [][Next]_vars
@@ -194,4 +205,7 @@ NoFalseSoldOut == soldOut # {} => remaining = 0
 PendingCanBeRepublished == \A k \in pending \ delivery.published : SqlAdmission => ENABLED Publish(k)
 OrdersRequireReceipt == orders \subseteq Issued
 StrictFailureIsAtomic == [][(~delivery.isolating /\ delivery.isolating') => orders' = orders]_vars
+ReplayPreservesOrders == [][delivery.isolating => orders \subseteq orders']_vars
+FailedPublishRemainsRecoverable == [][\A k \in delivery.published \cap pending :
+  k \notin delivery'.published => k \in orders' \/ k \in pending']_vars
 ====

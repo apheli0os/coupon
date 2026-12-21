@@ -3,16 +3,20 @@ package com.mall.order.controller;
 import com.mall.common.R;
 import com.mall.common.context.UserContext;
 import com.mall.common.idempotent.NoDuplicateSubmit;
+import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.ConfirmedPaymentRequest;
 import com.mall.order.domain.dto.OrderApplyCouponDTO;
 import com.mall.order.domain.dto.OrderListPage;
 import com.mall.order.domain.entity.SeckillOrder;
+import com.mall.order.service.KafkaDurableOrderService;
 import com.mall.order.service.OrderListService;
 import com.mall.order.service.OrderService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -24,11 +28,25 @@ import org.springframework.web.bind.annotation.RestController;
 @Tag(name = "秒杀订单")
 @RestController
 @RequestMapping("/api/orders")
-@RequiredArgsConstructor
 public class OrderController {
 
     private final OrderService orderService;
     private final OrderListService orderListService;
+    private final KafkaDurableOrderService kafkaDurableOrderService;
+
+    public OrderController(OrderService orderService, OrderListService orderListService) {
+        this(orderService, orderListService, null);
+    }
+
+    @Autowired
+    public OrderController(
+            OrderService orderService,
+            OrderListService orderListService,
+            KafkaDurableOrderService kafkaDurableOrderService) {
+        this.orderService = orderService;
+        this.orderListService = orderListService;
+        this.kafkaDurableOrderService = kafkaDurableOrderService;
+    }
 
     @Operation(summary = "我的订单")
     @GetMapping
@@ -81,12 +99,45 @@ public class OrderController {
         return R.ok(orderService.outstandingStockCountForCutover(id));
     }
 
+    @GetMapping("/internal/kafka-durable/receipt")
+    public R<KafkaDurableReceiptView> findKafkaDurableReceipt(
+            @RequestParam Long activityId,
+            @RequestParam Long userId,
+            @RequestParam String requestKey) {
+        if (kafkaDurableOrderService == null) {
+            return R.ok(null);
+        }
+        return R.ok(kafkaDurableOrderService.lookupByRequest(activityId, userId, requestKey));
+    }
+
+    @GetMapping("/internal/kafka-durable/activities/{id}/record-count")
+    public R<Integer> kafkaDurableRecordCount(@PathVariable long id) {
+        if (kafkaDurableOrderService == null) {
+            return R.ok(0);
+        }
+        return R.ok(kafkaDurableOrderService.countRecordedForActivity(id));
+    }
+
     @Operation(summary = "支付订单")
     @PostMapping("/{orderId}/pay")
     @NoDuplicateSubmit(unlockOnFinish = true)
     public R<Void> pay(@PathVariable String orderId) {
         long userId = UserContext.getRequired();
         orderService.pay(orderId, userId);
+        return R.ok();
+    }
+
+    @Operation(summary = "确认金额支付订单")
+    @PostMapping("/{orderId}/pay-confirmed")
+    @NoDuplicateSubmit(unlockOnFinish = true)
+    public R<Void> payConfirmed(
+            @PathVariable String orderId,
+            @RequestBody ConfirmedPaymentRequest request) {
+        long userId = UserContext.getRequired();
+        ConfirmedPayment confirmed = ConfirmedPayment.parse(
+                request == null ? null : request.getExpectedPayAmount(),
+                request == null ? null : request.getExpectedCouponId());
+        orderService.payConfirmed(orderId, userId, confirmed);
         return R.ok();
     }
 

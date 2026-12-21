@@ -8,6 +8,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -53,7 +54,8 @@ class CouponStockReviewTest {
     private final RLock lock = mock();
     private final LuaScriptExecutor lua = mock();
     private final BusinessMetrics metrics = mock();
-    private final CouponStockReconcileJob job = new CouponStockReconcileJob(templates, coupons, redis, locks, lua, metrics, 4);
+    private final CouponIssueMapper issues = mock(CouponIssueMapper.class);
+    private final CouponStockReconcileJob job = new CouponStockReconcileJob(templates, coupons, redis, locks, lua, metrics, issues, 4);
     private final Map<String, String> cached = new LinkedHashMap<>();
     private final Map<Long, Long> persisted = new LinkedHashMap<>();
 
@@ -104,6 +106,7 @@ class CouponStockReviewTest {
             cached.put(Long.toString(user), "1");
         });
         persisted.put(300L, 2L);
+        template.setReceived(258);
         cached.put("300", "1");
         cached.put("901", "1");
         when(values.get(STOCK)).thenReturn("42");
@@ -115,12 +118,15 @@ class CouponStockReviewTest {
         verify(coupons, times(2)).existingClaimUsers(eq(TEMPLATE), anyList());
         var args = ArgumentCaptor.forClass(Object[].class);
         verify(lua).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK),
-                eq(List.of(STOCK, CLAIMS, PENDING, PAYLOAD, REVISION)), args.capture());
+                eq(List.of(STOCK, CLAIMS, PENDING, PAYLOAD, REVISION, RedisKey.couponStockTotal(TEMPLATE),
+                        RedisKey.couponClaimsDue(TEMPLATE), RedisKey.couponClaimRequests(TEMPLATE))), args.capture());
         Object[] actual = args.getValue();
         assertEquals("42", actual[0]);
         assertEquals("42", actual[1]);
         assertEquals("start-revision", actual[3]);
-        assertEquals(Map.of("300", "2", "901", "0"), Map.of(actual[4], actual[5], actual[6], actual[7]));
+        assertEquals("300", actual[4]);
+        assertEquals("__MISSING__", actual[5]);
+        assertEquals(Map.of("300", "2", "901", "0"), Map.of(actual[6], actual[7], actual[8], actual[9]));
         verify(metrics).recordCouponReconcileAutoFix();
     }
 
@@ -182,11 +188,12 @@ class CouponStockReviewTest {
         assertEquals(298, job.prepareReviewedStock(TEMPLATE));
         var args = ArgumentCaptor.forClass(Object[].class);
         verify(lua, times(2)).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH),
-                eq(List.of(STOCK, STATUS, CLAIMS, PAYLOAD, RedisKey.couponClaimsDue(TEMPLATE), REVISION)), args.capture());
+                eq(List.of(STOCK, STATUS, CLAIMS, PAYLOAD, RedisKey.couponClaimsDue(TEMPLATE), REVISION, RedisKey.couponStockTotal(TEMPLATE))), args.capture());
         Object[] command = args.getValue();
         assertEquals("restore", command[0]);
         assertEquals(298L, command[2]);
         assertEquals("start-revision", command[4]);
+        assertEquals(300, command[5]);
         verify(lock, times(2)).unlock();
     }
 
@@ -209,7 +216,22 @@ class CouponStockReviewTest {
     }
 
     @Test
+    void durablePendingOrUnverifiedBalanceForbidsIncreasingAvailableStock() {
+        when(issues.pending(TEMPLATE)).thenReturn(1L);
+        job.reconcileSingle(template, NOW);
+        assertThrows(BizException.class, () -> job.prepareReviewedStock(TEMPLATE));
+        when(issues.pending(TEMPLATE)).thenReturn(0L);
+        when(values.get(STOCK)).thenReturn("298");
+        when(values.get(PENDING)).thenReturn("UNDER");
+        template.setReceived(1);
+        job.reconcileSingle(template, NOW);
+        verify(metrics).recordCouponReconcileAlert();
+        verifyNoInteractions(lua);
+    }
+
+    @Test
     void inconsistentDatabasePageOrUnreadableHashNeverProducesARepair() {
+        template.setReceived(2);
         persisted.put(1L, 2L);
         cached.put("1", "2");
         when(values.get(PENDING)).thenReturn("CLAIMS");
@@ -219,12 +241,15 @@ class CouponStockReviewTest {
             job.reconcileSingle(template, NOW);
         }
         persisted.put(1L, 15L);
+        template.setReceived(15);
         when(values.get(STOCK)).thenReturn("285");
         job.reconcileSingle(template, NOW);
         persisted.put(1L, 2L);
+        template.setReceived(3);
         when(coupons.countByTemplate(TEMPLATE)).thenReturn(3L, 2L);
         when(values.get(STOCK)).thenReturn("297", "298");
         job.reconcileSingle(template, NOW);
+        template.setReceived(2);
         when(hashes.size(CLAIMS)).thenReturn(0L);
         job.reconcileSingle(template, NOW);
         verify(metrics, times(6)).recordCouponReconcileAlert();

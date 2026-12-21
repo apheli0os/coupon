@@ -33,4 +33,5 @@ public class CouponClaimMessage implements Serializable {
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
     private Boolean reservationTracked;
+    private String originTraceId;
 }

@@ -1,0 +1,52 @@
+---- MODULE BatchQuotaRead ----
+EXTENDS Naturals, FiniteSets
+
+VARIABLES issued, pending, wallet, locked
+vars == <<issued, pending, wallet, locked>>
+Claims == 1..4
+Buyers == {1, 2}
+Owner(id) == CASE id = 4 -> 3 [] id = 3 -> 2 [] OTHER -> 1
+Ordinal(id) == IF id = 2 THEN 2 ELSE 1
+Request(id) == IF id = 2 THEN "other" ELSE "same"
+Init == /\ issued \in SUBSET Claims
+        /\ pending \in SUBSET issued
+        /\ wallet \in [Buyers -> 0..2]
+        /\ locked = FALSE
+
+Commit(id) == /\ ~locked /\ id \notin issued
+              /\ issued' = issued \cup {id} /\ pending' = pending \cup {id}
+              /\ UNCHANGED <<wallet, locked>>
+Confirm(id) == /\ ~locked /\ id \in pending
+               /\ pending' = pending \ {id}
+               /\ UNCHANGED <<issued, wallet, locked>>
+Lock == /\ ~locked /\ locked' = TRUE /\ UNCHANGED <<issued, pending, wallet>>
+Next == Lock \/ \E id \in Claims : Commit(id) \/ Confirm(id)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Lock)
+
+Bigger(a, b) == IF a > b THEN a ELSE b
+Owned(buyer) == {id \in issued : Owner(id) = buyer}
+Matching(buyer) == {id \in Owned(buyer) : Request(id) = "same"}
+MaxOrdinal(ids) == IF ids = {} THEN 0 ELSE
+                   CHOOSE n \in {Ordinal(id) : id \in ids} : \A id \in ids : Ordinal(id) <= n
+History == {buyer \in Buyers : Owned(buyer) # {}}
+Summary == {[user |-> buyer, last |-> MaxOrdinal(Owned(buyer))] : buyer \in History}
+CombinedLast(buyer) == IF buyer \in History THEN (CHOOSE row \in Summary : row.user = buyer).last ELSE 0
+PendingCount == Cardinality({id \in issued : id \in pending})
+CombinedReplay(buyer) == IF Summary = {} THEN {} ELSE Matching(buyer)
+Available(total) == total - Cardinality(issued \ pending) - PendingCount
+Decision(buyer, existing, last, remaining) ==
+    IF existing # {} THEN "reuse" ELSE
+    IF remaining = 0 THEN "sold" ELSE
+    IF Bigger(wallet[buyer], last) >= 2 THEN "limited" ELSE "create"
+EquivalentReads ==
+    locked => /\ PendingCount = Cardinality(pending)
+              /\ \A b \in Buyers :
+                  /\ CombinedLast(b) = MaxOrdinal(Owned(b))
+                  /\ CombinedReplay(b) = Matching(b)
+                  /\ \A total \in Cardinality(issued)..5 :
+                      Decision(b, Matching(b), MaxOrdinal(Owned(b)), total - Cardinality(issued)) =
+                      Decision(b, CombinedReplay(b), CombinedLast(b), Available(total))
+NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
+NoLostPending == pending \subseteq issued
+EventuallyLocked == <>locked
+====

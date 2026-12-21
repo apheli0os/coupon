@@ -1,0 +1,160 @@
+---- MODULE OrderDetailRead ----
+EXTENDS Naturals
+
+VARIABLES phase, attempts, origin, live, first, visible, notices, generation, checkout, quoteOwner, writes, expedite, payState
+detail == <<phase, attempts, origin, live, first, visible, notices>>
+cart == <<generation, checkout, quoteOwner, writes>>
+green == <<expedite, payState>>
+vars == <<detail, cart, green>>
+Owners == {"accountA", "accountB"} \X {"order1", "order2"}
+NoOwner == <<"none", "none">>
+Outcomes == {"orderFallback", "timeout", "other503", "businessError", "wrongOrder", "longDelay", "success"}
+
+Init ==
+  /\ origin \in Owners
+  /\ live = origin
+  /\ phase = "inFlight"
+  /\ attempts = 1
+  /\ first = "pending"
+  /\ visible = NoOwner
+  /\ notices = 0
+  /\ generation = 0
+  /\ checkout = "closed"
+  /\ quoteOwner = NoOwner
+  /\ writes = {}
+  /\ expedite = "idle"
+  /\ payState = "none"
+
+Receive(result) ==
+  /\ phase = "inFlight"
+  /\ live = origin
+  /\ first' = IF attempts = 1 THEN result ELSE first
+  /\ IF result = "orderFallback" /\ attempts = 1
+     THEN /\ phase' = "waiting"
+          /\ UNCHANGED <<visible, notices>>
+     ELSE /\ phase' = "done"
+          /\ visible' = IF result = "success" THEN origin ELSE NoOwner
+          /\ notices' = IF result = "success" THEN 0 ELSE notices + 1
+  /\ UNCHANGED <<origin, live, attempts, cart, green>>
+
+Retry ==
+  /\ phase = "waiting"
+  /\ live = origin
+  /\ attempts' = attempts + 1
+  /\ phase' = "inFlight"
+  /\ UNCHANGED <<origin, live, first, visible, notices, cart, green>>
+
+Cancel ==
+  /\ phase # "cancelled"
+  /\ phase' = "cancelled"
+  /\ live' \in (Owners \ {origin}) \cup {NoOwner}
+  /\ visible' = NoOwner
+  /\ checkout' = "closed"
+  /\ quoteOwner' = NoOwner
+  /\ expedite' = "idle"
+  /\ payState' = "none"
+  /\ UNCHANGED <<origin, attempts, first, notices, generation, writes>>
+
+OpenQuote ==
+  /\ phase = "done" /\ visible = live /\ generation < 2 /\ payState = "none" /\ expedite \in {"idle", "delivered"}
+  /\ generation' = generation + 1
+  /\ checkout' = "loading"
+  /\ quoteOwner' = live
+  /\ UNCHANGED <<detail, writes, green>>
+
+CloseQuote ==
+  /\ checkout # "closed"
+  /\ checkout' = "closed"
+  /\ quoteOwner' = NoOwner
+  /\ UNCHANGED <<detail, generation, writes, green>>
+
+QuoteEvent(g) ==
+  /\ UNCHANGED <<detail, generation, green>>
+  /\ IF g # generation \/ checkout = "closed" \/ quoteOwner # live
+     THEN UNCHANGED <<checkout, quoteOwner, writes>>
+     ELSE CASE checkout = "loading" ->
+                  /\ checkout' = "ready"
+                  /\ UNCHANGED <<quoteOwner, writes>>
+            [] checkout = "ready" ->
+                  /\ checkout' = "binding"
+                  /\ writes' = writes \cup {<<g, quoteOwner>>}
+                  /\ UNCHANGED quoteOwner
+            [] checkout = "binding" -> CloseQuote
+
+StartExpedite ==
+  /\ phase = "done" /\ visible = live /\ checkout = "closed"
+  /\ expedite = "idle" /\ payState = "none"
+  /\ expedite' = "waiting"
+  /\ UNCHANGED <<detail, cart, payState>>
+
+ExpediteDeliver ==
+  /\ phase = "done" /\ visible = live
+  /\ expedite = "waiting" /\ payState = "none"
+  /\ expedite' = "delivered"
+  /\ UNCHANGED <<detail, cart, payState>>
+
+SkipCoupon ==
+  /\ phase = "done" /\ visible = live
+  /\ expedite \in {"idle", "waiting"} /\ payState = "none"
+  /\ expedite' = "skipped"
+  /\ UNCHANGED <<detail, cart, payState>>
+
+ConfirmPay ==
+  /\ phase = "done" /\ visible = live /\ checkout = "closed"
+  /\ expedite \in {"idle", "delivered", "skipped"} /\ payState = "none"
+  /\ payState' = "confirming"
+  /\ UNCHANGED <<detail, cart, expedite>>
+
+RefreshOriginalOrder ==
+  /\ phase' = "inFlight"
+  /\ attempts' = 1
+  /\ first' = "pending"
+  /\ visible' = NoOwner
+  /\ notices' = 0
+  /\ checkout' = "closed"
+  /\ quoteOwner' = NoOwner
+  /\ expedite' = "idle"
+  /\ payState' = "none"
+  /\ UNCHANGED <<origin, live, generation, writes>>
+
+UnknownBind ==
+  /\ phase = "done" /\ visible = live /\ checkout = "binding"
+  /\ RefreshOriginalOrder
+
+InvalidQuote ==
+  /\ phase = "done" /\ visible = live /\ checkout \in {"loading", "ready"}
+  /\ CloseQuote
+
+PayOutcome(outcome) ==
+  /\ phase = "done" /\ visible = live /\ payState = "confirming"
+  /\ IF outcome = "ok"
+     THEN /\ payState' = "paid"
+          /\ UNCHANGED <<detail, cart, expedite>>
+     ELSE RefreshOriginalOrder
+
+Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuote \/ CloseQuote
+        \/ (\E g \in 1..generation : QuoteEvent(g))
+        \/ StartExpedite \/ ExpediteDeliver \/ SkipCoupon \/ ConfirmPay \/ UnknownBind \/ InvalidQuote
+        \/ (\E outcome \in {"ok", "mismatch", "unknown", "systemEnvelope", "pendingDuplicate", "accepted"} : PayOutcome(outcome))
+        \/ (phase = "cancelled" /\ UNCHANGED vars)
+Spec == Init /\ [][Next]_vars
+BoundedReads == attempts \in 1..2
+FallbackOnly == attempts = 2 => first = "orderFallback"
+NoStaleDetail == visible = NoOwner \/ (visible = live /\ live = origin)
+SingleNotice == notices \in 0..1 /\ (phase = "waiting" => notices = 0)
+CancellationFinal == [][phase = "cancelled" => UNCHANGED vars]_vars
+QuoteMatchesDetail == checkout = "closed" \/ (visible = live /\ quoteOwner = live /\ phase = "done")
+BindCurrentOnly == [][writes' # writes =>
+    checkout = "ready" /\ quoteOwner = live /\ writes' = writes \cup {<<generation, live>>}]_vars
+StaleQuoteIgnored == [][(\E g \in 1..generation : g # generation /\ QuoteEvent(g)) => UNCHANGED cart]_vars
+GreenMatchesDetail == (expedite = "idle" /\ payState = "none") \/ (phase = "done" /\ visible = live)
+PayOnlyWhenClosed == payState = "confirming" => checkout = "closed" /\ expedite # "waiting"
+AmbiguousMutationRequiresRead == [][
+    (UnknownBind \/ PayOutcome("systemEnvelope") \/ PayOutcome("pendingDuplicate") \/ PayOutcome("unknown") \/ PayOutcome("accepted"))
+    => (phase' = "inFlight" /\ visible' = NoOwner /\ checkout' = "closed" /\ payState' = "none"
+        /\ UNCHANGED <<origin, live, writes>>)]_vars
+BadQuoteNotSubmitted == [][InvalidQuote => UNCHANGED <<writes, payState>>]_vars
+NoAutoBindOnExpedite == [][(expedite # "delivered" /\ expedite' = "delivered")
+    => (expedite = "waiting" /\ UNCHANGED <<writes, checkout, quoteOwner>>)]_vars
+SkippedCannotDeliver == [][expedite = "skipped" => expedite' # "delivered"]_vars
+====

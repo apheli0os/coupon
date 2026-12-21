@@ -1,0 +1,360 @@
+package com.mall.seckill.service;
+
+import com.mall.common.config.InternalServiceKey;
+import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.KafkaDurableCredential;
+import com.mall.seckill.service.KafkaDurableFenceFollower.ArbitrationOutcome;
+import com.mall.seckill.service.KafkaDurableFenceFollower.ArbitrationResult;
+import com.mall.seckill.service.KafkaDurableMetrics.AdmissionFlow;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.MockConsumer;
+import org.apache.kafka.clients.consumer.OffsetResetStrategy;
+import org.apache.kafka.common.Node;
+import org.apache.kafka.common.PartitionInfo;
+import org.apache.kafka.common.TopicPartition;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.env.MockEnvironment;
+
+import java.time.Duration;
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class KafkaDurableFenceFollowerTest {
+
+    private static final String TOPIC = "seckill-kafka-durable-v1";
+    private static final String SECRET = "fence-test-secret-2026";
+
+    private static SeckillOrderMessage signed(
+            long activityId, String orderId, long userId, String reqKey, long epoch, int slot, int ver, long seq) {
+        SeckillOrderMessage msg = new SeckillOrderMessage();
+        msg.setActivityId(activityId);
+        msg.setOrderId(orderId);
+        msg.setUserId(userId);
+        msg.setRequestKey(reqKey);
+        msg.setAdmissionProtocol(KafkaDurableCredential.PROTOCOL_V1);
+        msg.setAdmissionEpoch(epoch);
+        msg.setAllocationSlot(slot);
+        msg.setAllocationVersion(ver);
+        msg.setAllocationSeq(seq);
+        msg.setAllocationSignature(KafkaDurableCredential.sign(SECRET, activityId, epoch, slot, ver, orderId, userId, reqKey));
+        return msg;
+    }
+
+    @Test
+    void waitingReadsShareAFreshSyncButRequestsArrivingDuringItNeedAnother() throws Exception {
+        var p = new TopicPartition(TOPIC, 0);
+        var started = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                if (calls.incrementAndGet() == 1) {
+                    started.countDown();
+                    try {
+                        assertTrue(release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    return Map.of(p, 0L);
+                }
+                return Map.of(p, 2L);
+            }
+        };
+        var node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(p, 0L));
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "41", signed(41, "a", 1, "k", 1, 1, 1, 7)));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1, "42", signed(42, "b", 2, "k", 1, 2, 1, 9)));
+        });
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(5), mock, false);
+        var registry = new SimpleMeterRegistry();
+        var metrics = new KafkaDurableMetrics(registry);
+        follower.configureReadSharing(true, registry);
+        follower.configureMetrics(metrics);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var first = pool.submit(() -> follower.syncAndGetMaxSeq(41));
+            assertTrue(started.await(3, TimeUnit.SECONDS));
+            var second = pool.submit(() -> follower.syncAndGetMaxSeq(41));
+            var third = pool.submit(() -> follower.syncAndGetMaxSeq(42));
+            var requested = (AtomicLong) org.springframework.test.util.ReflectionTestUtils.getField(follower, "requested");
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (requested.get() < 3 && System.nanoTime() < until) {
+                Thread.sleep(5);
+            }
+            assertEquals(3, requested.get());
+            release.countDown();
+            assertEquals(0L, first.get(5, TimeUnit.SECONDS));
+            assertEquals(7L, second.get(5, TimeUnit.SECONDS));
+            assertEquals(9L, third.get(5, TimeUnit.SECONDS));
+            assertEquals(2, calls.get());
+            assertEquals(1, registry.get("mall.seckill.kafka_durable.fence_shared_reads").counter().count());
+            assertEquals(9L, follower.syncAndGetMaxSeq(42));
+            assertEquals(3, calls.get());
+            assertEquals(3L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                    .tags("flow", "purchase", "stage", "fence_pre_sync", "outcome", "sync").timer().count());
+            assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                    .tags("flow", "purchase", "stage", "fence_pre_sync", "outcome", "shared").timer().count());
+            assertEquals(3L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                    .tags("flow", "purchase", "stage", "fence_pre_lock_wait", "outcome", "sync").timer().count());
+            assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                    .tags("flow", "purchase", "stage", "fence_pre_lock_wait", "outcome", "shared").timer().count());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            registry.close();
+        }
+    }
+
+    @Test
+    void incompleteEndOffsetsNeverAuthorizeASharedRead() {
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        var node = new Node(1, "b1", 9092);
+        var p = new TopicPartition(TOPIC, 0);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(p, 0L));
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false);
+        var registry = new SimpleMeterRegistry();
+        var metrics = new KafkaDurableMetrics(registry);
+        follower.configureReadSharing(true, registry);
+        follower.configureMetrics(metrics);
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(41));
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_pre_sync", "outcome", "error").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_pre_lock_wait", "outcome", "error").timer().count());
+        mock.updateEndOffsets(Map.of(p, 0L));
+        assertEquals(0L, follower.syncAndGetMaxSeq(41));
+        assertEquals(1, registry.get("mall.seckill.kafka_durable.fence_syncs").counter().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_pre_sync", "outcome", "sync").timer().count());
+        registry.close();
+    }
+
+    @Test
+    void observesCrossInstanceKafkaRecordsBeforeMysqlConsumption() {
+        TopicPartition p0 = new TopicPartition(TOPIC, 0);
+        MockConsumer<String, SeckillOrderMessage> mock = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        Node n1 = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, n1, new Node[]{n1}, new Node[]{n1})));
+        mock.updateBeginningOffsets(Map.of(p0, 0L));
+        mock.updateEndOffsets(Map.of(p0, 1L));
+
+        SeckillOrderMessage msg = new SeckillOrderMessage();
+        msg.setActivityId(9001L);
+        msg.setAllocationSeq(3L);
+        mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "9001", msg)));
+
+        KafkaDurableFenceFollower follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false);
+        assertEquals(3L, follower.syncAndGetMaxSeq(9001L));
+        assertEquals(0L, follower.syncAndGetMaxSeq(9002L));
+    }
+
+    @Test
+    void arbitratesInFlightRollbackConflictBySinglePartitionOffsetOrder() {
+        TopicPartition p0 = new TopicPartition(TOPIC, 0);
+        MockConsumer<String, SeckillOrderMessage> mock = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        Node n1 = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, n1, new Node[]{n1}, new Node[]{n1})));
+        mock.updateBeginningOffsets(Map.of(p0, 0L));
+        mock.updateEndOffsets(Map.of(p0, 2L));
+
+        SeckillOrderMessage msgA = signed(9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 1L);
+        SeckillOrderMessage msgB = signed(9001L, "ORD-B", 20L, "req-b", 1L, 1, 1, 1L);
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "9001", msgA));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1L, "9001", msgB));
+        });
+
+        InternalServiceKey key = new InternalServiceKey(SECRET, new MockEnvironment());
+        KafkaDurableFenceFollower follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false, key);
+
+        ArbitrationResult winA = follower.arbitrate(9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 0, 0L, e -> false);
+        assertEquals(ArbitrationOutcome.WINNER, winA.outcome());
+        assertEquals(0, winA.canonicalPartition());
+        assertEquals(0L, winA.canonicalOffset());
+
+        ArbitrationResult loseB = follower.arbitrate(9001L, "ORD-B", 20L, "req-b", 1L, 1, 1, 0, 1L, e -> false);
+        assertEquals(ArbitrationOutcome.CONFLICT_LOSER, loseB.outcome());
+        assertEquals("ORD-A", loseB.winningOrderId());
+        assertEquals("SLOT_VERSION_CONFLICT", loseB.reason());
+
+        ArbitrationResult forged = follower.arbitrate(9001L, "ORD-FAKE", 30L, "req-f", 1L, 1, 1, 0, 1L, e -> false);
+        assertEquals(ArbitrationOutcome.NOT_FOUND, forged.outcome());
+    }
+
+    @Test
+    void allowsRebuyOnlyWhenEarlierSlotOwnerIsConfirmedReleasedAndIgnoresInvalidSignatures() {
+        TopicPartition p0 = new TopicPartition(TOPIC, 0);
+        MockConsumer<String, SeckillOrderMessage> mock = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        Node n1 = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, n1, new Node[]{n1}, new Node[]{n1})));
+        mock.updateBeginningOffsets(Map.of(p0, 0L));
+        mock.updateEndOffsets(Map.of(p0, 3L));
+
+        SeckillOrderMessage invalidSig = signed(9001L, "ORD-FORGED", 99L, "req-bad", 1L, 1, 1, 9L);
+        invalidSig.setAllocationSignature("0".repeat(64));
+        SeckillOrderMessage msgA = signed(9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 1L);
+        SeckillOrderMessage msgB = signed(9001L, "ORD-B", 20L, "req-b", 1L, 1, 2, 2L);
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "9001", invalidSig));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1L, "9001", msgA));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 2L, "9001", msgB));
+        });
+
+        InternalServiceKey key = new InternalServiceKey(SECRET, new MockEnvironment());
+        KafkaDurableFenceFollower follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false, key);
+
+        ArbitrationResult winA = follower.arbitrate(9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 0, 1L, e -> false);
+        assertEquals(ArbitrationOutcome.WINNER, winA.outcome());
+
+        ArbitrationResult blockedB = follower.arbitrate(9001L, "ORD-B", 20L, "req-b", 1L, 1, 2, 0, 2L, e -> false);
+        assertEquals(ArbitrationOutcome.CONFLICT_LOSER, blockedB.outcome());
+        assertEquals("ACTIVE_SLOT_CONFLICT", blockedB.reason());
+
+        ArbitrationResult allowedB = follower.arbitrate(
+                9001L, "ORD-B", 20L, "req-b", 1L, 1, 2, 0, 2L, e -> "ORD-A".equals(e.orderId()));
+        assertEquals(ArbitrationOutcome.WINNER, allowedB.outcome());
+        assertEquals(2L, allowedB.canonicalOffset());
+    }
+
+    @Test
+    void arbitratesAgainstEarlierRecordsAcrossEmptyAndPartialFetches() {
+        var partition = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        Node node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(partition, 0L));
+        var first = signed(42L, "A", 1L, "a", 1L, 1, 1, 1L);
+        var second = signed(42L, "B", 2L, "b", 1L, 1, 1, 2L);
+        mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "42", first)));
+        mock.schedulePollTask(() -> {});
+        mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1L, "42", second)));
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false,
+                new InternalServiceKey(SECRET, new MockEnvironment()));
+
+        var result = follower.arbitrate(42L, "B", 2L, "b", 1L, 1, 1, 0, 1L, null);
+        assertEquals(ArbitrationOutcome.CONFLICT_LOSER, result.outcome());
+        assertEquals("A", result.winningOrderId());
+    }
+
+    @Test
+    void failsClosedWhenTopicHasNoPartitions() {
+        MockConsumer<String, SeckillOrderMessage> mock = new MockConsumer<>(OffsetResetStrategy.EARLIEST);
+        mock.updatePartitions(TOPIC, List.of());
+
+        KafkaDurableFenceFollower follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofMillis(200), mock, false);
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(9001L));
+    }
+
+    @Test
+    void onlyComparesRelevantEarlierOwnersAndRetainsTheFirstOffsetOnReplay() {
+        var partition = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        Node node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(partition, 0L));
+        mock.updateEndOffsets(Map.of(partition, 5L));
+        var a = signed(42L, "A", 10L, "first", 1L, 1, 1, 1L);
+        var b = signed(42L, "B", 10L, "second", 1L, 2, 1, 2L);
+        var c = signed(42L, "C", 30L, "third", 1L, 3, 1, 3L);
+        var d = signed(42L, "D", 10L, "first", 1L, 4, 1, 4L);
+        mock.schedulePollTask(() -> {
+            int offset = 0;
+            for (var msg : List.of(a, b, c, a, d)) {
+                mock.addRecord(new ConsumerRecord<>(TOPIC, 0, offset++, "42", msg));
+            }
+        });
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false,
+                new InternalServiceKey(SECRET, new MockEnvironment()));
+        assertEquals(4L, follower.syncAndGetMaxSeq(42L));
+        assertEquals("ACTIVE_BUYER_CONFLICT",
+                follower.arbitrate(42L, "B", 10L, "second", 1L, 2, 1, 0, 1L, e -> false).reason());
+        assertEquals(ArbitrationOutcome.WINNER,
+                follower.arbitrate(42L, "C", 30L, "third", 1L, 3, 1, 0, 2L, null).outcome());
+        assertEquals(0L, follower.arbitrate(42L, "A", 10L, "first", 1L, 1, 1, 0, 3L, null).canonicalOffset());
+        assertEquals("REQUEST_KEY_CONFLICT",
+                follower.inspectExisting(42L, "D", 10L, "first", 1L, 4, 1, e -> true).reason());
+    }
+
+    @Test
+    void signedRecordsOnTwoPartitionsDoNotFormAnActivityOrder() {
+        var p0 = new TopicPartition(TOPIC, 0);
+        var p1 = new TopicPartition(TOPIC, 1);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        Node node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node}),
+                new PartitionInfo(TOPIC, 1, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(p0, 0L, p1, 0L));
+        mock.updateEndOffsets(Map.of(p0, 1L, p1, 1L));
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "42", signed(42L, "A", 1L, "a", 1L, 1, 1, 1L)));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 1, 0L, "42", signed(42L, "B", 2L, "b", 1L, 1, 1, 1L)));
+        });
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false,
+                new InternalServiceKey(SECRET, new MockEnvironment()));
+        assertEquals(1L, follower.syncAndGetMaxSeq(42L));
+        assertEquals(ArbitrationOutcome.UNKNOWN,
+                follower.arbitrate(42L, "A", 1L, "a", 1L, 1, 1, 0, 0L, e -> false).outcome());
+        assertEquals(ArbitrationOutcome.UNKNOWN,
+                follower.inspectExisting(42L, "B", 2L, "b", 1L, 1, 1, e -> false).outcome());
+    }
+
+    @Test
+    void separatesPurchaseAndLookupArbitrationMetricsAndConflictOutcomes() {
+        var p0 = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        Node node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(p0, 0L));
+        mock.updateEndOffsets(Map.of(p0, 2L));
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0L, "9001", signed(9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 1L)));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1L, "9001", signed(9001L, "ORD-B", 20L, "req-b", 1L, 1, 1, 1L)));
+        });
+        var registry = new SimpleMeterRegistry();
+        var metrics = new KafkaDurableMetrics(registry);
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false,
+                new InternalServiceKey(SECRET, new MockEnvironment()));
+        follower.configureMetrics(metrics);
+
+        assertEquals(ArbitrationOutcome.WINNER,
+                follower.arbitrate(AdmissionFlow.PURCHASE, 9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 0, 0L, e -> false).outcome());
+        assertEquals(ArbitrationOutcome.CONFLICT_LOSER,
+                follower.arbitrate(AdmissionFlow.PURCHASE, 9001L, "ORD-B", 20L, "req-b", 1L, 1, 1, 0, 1L, e -> false).outcome());
+        assertEquals(ArbitrationOutcome.WINNER,
+                follower.arbitrate(AdmissionFlow.LOOKUP, 9001L, "ORD-A", 10L, "req-a", 1L, 1, 1, 0, 0L, e -> false).outcome());
+        assertEquals(ArbitrationOutcome.NOT_FOUND,
+                follower.inspectExisting(AdmissionFlow.RECOVERY, 9001L, "ORD-NEW", 30L, "req-new", 1L, 3, 1, e -> false).outcome());
+
+        assertEquals(2L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_arbitrate_sync", "outcome", "ok").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_arbitrate_decide", "outcome", "ok").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "purchase", "stage", "fence_arbitrate_decide", "outcome", "conflict").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "lookup", "stage", "fence_arbitrate_sync", "outcome", "ok").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "lookup", "stage", "fence_arbitrate_decide", "outcome", "ok").timer().count());
+        assertEquals(1L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "recovery", "stage", "fence_arbitrate_decide", "outcome", "not_found").timer().count());
+        assertEquals(0L, registry.get(KafkaDurableMetrics.ADMISSION_STAGE_METER)
+                .tags("flow", "recovery", "stage", "fence_arbitrate_decide", "outcome", "error").timer().count());
+        registry.close();
+    }
+}

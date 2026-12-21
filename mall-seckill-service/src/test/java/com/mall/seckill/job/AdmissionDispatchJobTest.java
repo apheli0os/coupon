@@ -2,6 +2,7 @@ package com.mall.seckill.job;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.DurableOrderPublisher;
@@ -38,10 +39,11 @@ class AdmissionDispatchJobTest {
     private final AdmissionMapper rows = mock();
     private final PlatformTransactionManager manager = mock();
     private final KafkaTemplate<String, Object> broker = mock();
-    private final DurableOrderPublisher publisher = new DurableOrderPublisher(broker, rows);
+    private final DurableOrderPublisher publisher = new DurableOrderPublisher(broker, rows,
+            new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
     private final AdmissionDispatchJob job = new AdmissionDispatchJob(rows, new TransactionTemplate(manager), new ObjectMapper(), publisher);
     private final AdmissionMapper.Dispatch order = new AdmissionMapper.Dispatch("original",
-            "{\"orderId\":\"original\",\"userId\":12,\"activityId\":9,\"durableAdmission\":true,\"stockBucket\":-1}");
+            "{\"orderId\":\"original\",\"userId\":12,\"activityId\":9,\"durableAdmission\":true,\"stockBucket\":-1}", false);
     private final List<AdmissionMapper.Dispatch> batch = List.of(order);
     private final String topic = CommonConstant.MQ_TOPIC_DURABLE_ORDER;
 
@@ -94,13 +96,24 @@ class AdmissionDispatchJobTest {
 
     @Test
     void malformedPayloadStaysPendingWhileHealthyOrdersInTheSameBatchAreSent() {
-        var broken = new AdmissionMapper.Dispatch("broken","{");
+        var broken = new AdmissionMapper.Dispatch("broken","{",false);
         when(rows.due(256)).thenReturn(List.of(broken,order));
         when(broker.send(eq(topic),eq("original"),any())).thenReturn(CompletableFuture.completedFuture(null));
         job.dispatch();
         verify(broker,never()).send(eq(topic),eq("broken"),any());
         verify(broker).send(eq(topic),eq("original"),any());
         verify(rows,never()).delivered(anyLong(),anyList());
+    }
+
+    @Test
+    void verifiedFailuresAreRetriedWithoutBlockingNewOrderPartitions() {
+        var delayed = new AdmissionMapper.Dispatch("delayed", order.payload(), true);
+        when(rows.due(256)).thenReturn(List.of(order, delayed));
+        when(broker.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+        job.dispatch();
+        verify(broker).send(eq(topic), eq("original"), any());
+        verify(broker).send(eq(OrderFailureProtocol.RETRY_TOPIC), eq("delayed"), any());
+        verify(broker, never()).send(eq(topic), eq("delayed"), any());
     }
     @Test
     void drainsFullLeasesUntilAShortPage() {

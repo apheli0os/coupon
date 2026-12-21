@@ -67,6 +67,8 @@ spring:
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
       properties:
         spring.json.trusted.packages: com.mall.common.message
+        session.timeout.ms: ${MALL_KAFKA_CONSUMER_SESSION_TIMEOUT_MS:12000}
+        heartbeat.interval.ms: ${MALL_KAFKA_CONSUMER_HEARTBEAT_INTERVAL_MS:3000}
       enable-auto-commit: false
       auto-offset-reset: earliest
     listener:
@@ -108,12 +110,23 @@ management:
       exposure:
         include: health,info,metrics,prometheus
   endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        queries:
+          include: readinessState
+        readiness:
+          include: readinessState,soldConsumer
     prometheus:
       enabled: true
   metrics:
     distribution:
+      slo:
+        mall.internal.http: 20ms,50ms,100ms,250ms,500ms,1s,3s
       percentiles-histogram:
         http.server.requests: true
+        jvm.gc.pause: true
         mall.seckill.latency: true
     tags:
       application: ${spring.application.name}

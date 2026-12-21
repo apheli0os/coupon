@@ -7,9 +7,11 @@ import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
+import com.mall.common.exception.AdmissionBackpressureException;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.trace.TraceIdSupport;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.util.IdGenerator;
@@ -18,13 +20,16 @@ import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.vo.SeckillReceipt;
 import com.mall.seckill.domain.vo.SeckillResultVO;
 import com.mall.seckill.feign.OrderFeignClient;
+import com.mall.seckill.service.AdmissionBacklog;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.KafkaDurableAdmissionService;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.SeckillService;
 import com.mall.seckill.service.SeckillSoldOutGate;
 import com.mall.seckill.service.SkuSales;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.QueryTimeoutException;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -37,6 +42,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 import static com.mall.seckill.domain.vo.SeckillReceipt.State.DURABLY_ACCEPTED;
@@ -44,7 +50,6 @@ import static com.mall.seckill.domain.vo.SeckillReceipt.State.PROVISIONAL;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class SeckillServiceImpl implements SeckillService {
 
     private static final Pattern REQUEST_ID = Pattern.compile("[A-Za-z0-9._-]{1,64}");
@@ -59,17 +64,104 @@ public class SeckillServiceImpl implements SeckillService {
     private final SeckillSoldOutGate soldOutGate;
     private final SkuSales skus;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final AdmissionBacklog backlog;
+    private final Supplier<KafkaDurableAdmissionService> kafkaDurableAdmission;
+
+    public SeckillServiceImpl(
+            SeckillActivityService activityService,
+            SeckillReservationStore reservations,
+            AdmissionInventory admissions,
+            IdGenerator idGenerator,
+            OrderFeignClient orderFeignClient,
+            BusinessMetrics metrics,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate,
+            SkuSales skus,
+            KafkaTemplate<String, Object> kafkaTemplate,
+            AdmissionBacklog backlog) {
+        this(activityService, reservations, admissions, idGenerator, orderFeignClient, metrics,
+                admissionMode, soldOutGate, skus, kafkaTemplate, backlog, (KafkaDurableAdmissionService) null);
+    }
+
+    @Autowired
+    public SeckillServiceImpl(
+            SeckillActivityService activityService,
+            SeckillReservationStore reservations,
+            AdmissionInventory admissions,
+            IdGenerator idGenerator,
+            OrderFeignClient orderFeignClient,
+            BusinessMetrics metrics,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate,
+            SkuSales skus,
+            KafkaTemplate<String, Object> kafkaTemplate,
+            AdmissionBacklog backlog,
+            ObjectProvider<KafkaDurableAdmissionService> kafkaDurableAdmission) {
+        this.activityService = activityService;
+        this.reservations = reservations;
+        this.admissions = admissions;
+        this.idGenerator = idGenerator;
+        this.orderFeignClient = orderFeignClient;
+        this.metrics = metrics;
+        this.admissionMode = admissionMode;
+        this.soldOutGate = soldOutGate;
+        this.skus = skus;
+        this.kafkaTemplate = kafkaTemplate;
+        this.backlog = backlog;
+        this.kafkaDurableAdmission = kafkaDurableAdmission == null ? () -> null : kafkaDurableAdmission::getIfAvailable;
+    }
+
+    public SeckillServiceImpl(
+            SeckillActivityService activityService,
+            SeckillReservationStore reservations,
+            AdmissionInventory admissions,
+            IdGenerator idGenerator,
+            OrderFeignClient orderFeignClient,
+            BusinessMetrics metrics,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate,
+            SkuSales skus,
+            KafkaTemplate<String, Object> kafkaTemplate,
+            AdmissionBacklog backlog,
+            KafkaDurableAdmissionService kafkaDurableAdmission) {
+        this.activityService = activityService;
+        this.reservations = reservations;
+        this.admissions = admissions;
+        this.idGenerator = idGenerator;
+        this.orderFeignClient = orderFeignClient;
+        this.metrics = metrics;
+        this.admissionMode = admissionMode;
+        this.soldOutGate = soldOutGate;
+        this.skus = skus;
+        this.kafkaTemplate = kafkaTemplate;
+        this.backlog = backlog;
+        this.kafkaDurableAdmission = () -> kafkaDurableAdmission;
+    }
+
+    private KafkaDurableAdmissionService durableAdmission() {
+        return kafkaDurableAdmission.get();
+    }
 
     @Override
     @SentinelResource(value = "seckill", blockHandler = "seckillBlockHandler")
     public String seckill(Long activityId) {
-        return purchase(activityId, null).orderId();
+        return requireAcceptedOrderId(purchase(activityId, null));
     }
 
     @Override
     @SentinelResource(value = "seckill", blockHandler = "keyedSeckillBlockHandler")
     public String seckill(Long activityId, String requestId) {
-        return purchase(activityId, requestId).orderId();
+        return requireAcceptedOrderId(purchase(activityId, requestId));
+    }
+
+    private static String requireAcceptedOrderId(SeckillReceipt receipt) {
+        if (receipt.state() == SeckillReceipt.State.PENDING_CONFIRMATION) {
+            throw new AdmissionBackpressureException();
+        }
+        if (receipt.state() == SeckillReceipt.State.RELEASED) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "订单已取消释放，请使用新请求重新下单");
+        }
+        return receipt.orderId();
     }
 
     @Override
@@ -81,6 +173,24 @@ public class SeckillServiceImpl implements SeckillService {
         long start = System.nanoTime();
         long userId = UserContext.getRequired();
         boolean redisSharded = admissionMode.redisSharded();
+        boolean kafkaDurable = admissionMode.redisKafkaDurable();
+        if (kafkaDurable) {
+            if (requestId == null) {
+                throw new BizException(ResultCode.PARAM_ERROR, "redis-kafka-durable 模式必须提供 Idempotency-Key");
+            }
+            if (durableAdmission() == null) {
+                throw new AdmissionBackpressureException();
+            }
+        }
+        if (redisSharded && backlog.draining()) {
+            SeckillReceipt previous = redisFirstReceipt(activityId, userId, requestId, true);
+            if (previous != null) {
+                return previous;
+            }
+            backlog.recordRejection();
+            metrics.recordRejected();
+            throw new AdmissionBackpressureException();
+        }
         if (redisSharded && soldOutGate.isSoldOut(activityId)) {
             SeckillReceipt previous = soldOutReceipt(activityId, userId, requestId);
             if (previous != null) {
@@ -95,15 +205,24 @@ public class SeckillServiceImpl implements SeckillService {
             if (!isRedisFailure(unavailable)) {
                 throw unavailable;
             }
+            if (kafkaDurable) {
+                SeckillReceipt recovered = durableAdmission().lookupReceiptForPurchase(activityId, userId, requestId);
+                if (recovered != null) {
+                    return recovered;
+                }
+                throw unavailable;
+            }
             return recoverAfterRedisFailure(activityId, userId, requestId, unavailable);
         }
         LocalDateTime now = LocalDateTime.now();
-        ResultCode unavailable = availability(activity, now, redisSharded);
+        ResultCode unavailable = availability(activity, now, redisSharded || kafkaDurable);
         if (unavailable != null) {
             if (requestId != null) {
-                SeckillReceipt previous = redisSharded
-                        ? redisFirstReceipt(activityId, userId, requestId, unavailable == ResultCode.SECKILL_ENDED)
-                        : durableFirstReceipt(activityId, userId, requestId);
+                SeckillReceipt previous = kafkaDurable
+                        ? durableAdmission().lookupReceiptForPurchase(activityId, userId, requestId)
+                        : (redisSharded
+                                ? redisFirstReceipt(activityId, userId, requestId, unavailable == ResultCode.SECKILL_ENDED)
+                                : durableFirstReceipt(activityId, userId, requestId));
                 if (previous != null) {
                     return previous;
                 }
@@ -111,7 +230,26 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BizException(unavailable);
         }
 
-        SeckillOrderMessage message = newOrder(activity, activityId, userId, now);
+        String orderId;
+        try {
+            orderId = idGenerator.nextIdStr();
+        } catch (RuntimeException failure) {
+            if (requestId != null) {
+                SeckillReceipt previous = kafkaDurable
+                        ? durableAdmission().lookupReceiptForPurchase(activityId, userId, requestId)
+                        : (redisSharded ? redisFirstReceipt(activityId, userId, requestId, true)
+                                : sqlReceipt(activityId, userId, requestId));
+                if (previous != null) {
+                    return previous;
+                }
+            }
+            throw failure;
+        }
+        SeckillOrderMessage message = newOrder(activity, activityId, userId, now, orderId);
+        if (kafkaDurable) {
+            return durableAdmission().purchase(
+                    activity, message, requestId, RedisKey.activityKeyTtl(now, activity.getEndTime()), start);
+        }
         if (redisSharded) {
             return reserveAndDispatch(message, requestId, RedisKey.activityKeyTtl(now, activity.getEndTime()), start);
         }
@@ -131,9 +269,10 @@ public class SeckillServiceImpl implements SeckillService {
         return redisSharded && !Integer.valueOf(1).equals(activity.getStatus()) ? ResultCode.SECKILL_NOT_STARTED : null;
     }
 
-    private SeckillOrderMessage newOrder(SeckillActivity activity, long activityId, long userId, LocalDateTime now) {
+    private SeckillOrderMessage newOrder(SeckillActivity activity, long activityId, long userId, LocalDateTime now, String orderId) {
         SeckillOrderMessage message = new SeckillOrderMessage();
-        message.setOrderId(idGenerator.nextIdStr());
+        message.setOriginTraceId(TraceIdSupport.currentOrNew());
+        message.setOrderId(orderId);
         message.setUserId(userId);
         message.setActivityId(activityId);
         message.setProductCode(activity.getProductCode());
@@ -264,13 +403,24 @@ public class SeckillServiceImpl implements SeckillService {
     @Override
     public String findReceipt(Long activityId, String requestId) {
         SeckillReceipt receipt = lookupReceipt(activityId, requestId);
-        return receipt != null ? receipt.orderId() : null;
+        if (receipt == null || receipt.state() == SeckillReceipt.State.PENDING_CONFIRMATION
+                || receipt.state() == SeckillReceipt.State.RELEASED) {
+            return null;
+        }
+        return receipt.orderId();
     }
 
     @Override
     public SeckillReceipt lookupReceipt(Long activityId, String requestId) {
         validateRequestId(requestId);
         long userId = UserContext.getRequired();
+        if (admissionMode.redisKafkaDurable()) {
+            KafkaDurableAdmissionService admission = durableAdmission();
+            if (admission == null) {
+                throw new AdmissionBackpressureException();
+            }
+            return admission.lookupReceipt(activityId, userId, requestId);
+        }
         if (admissionMode.redisSharded()) {
             return redisFirstReceipt(activityId, userId, requestId, true);
         }
@@ -339,7 +489,11 @@ public class SeckillServiceImpl implements SeckillService {
 
     private SeckillReceipt sqlReceipt(long activityId, long userId, String requestId) {
         String receipt = requestId == null ? null : admissions.receipt(activityId, userId, requestId);
-        return receipt == null ? null : new SeckillReceipt(receipt, DURABLY_ACCEPTED);
+        if (receipt != null || requestId == null) {
+            return receipt == null ? null : new SeckillReceipt(receipt, DURABLY_ACCEPTED);
+        }
+        String archived = admissions.archivedReceipt(activityId, userId, requestId);
+        return archived == null ? null : new SeckillReceipt(archived, PROVISIONAL);
     }
 
     private SeckillReceipt redisReceipt(long activityId, long userId, String requestId) {

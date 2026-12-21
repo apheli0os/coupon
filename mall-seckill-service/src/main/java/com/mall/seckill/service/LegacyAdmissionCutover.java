@@ -8,6 +8,7 @@ import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import lombok.RequiredArgsConstructor;
+import org.redisson.api.RedissonClient;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -19,10 +20,13 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 
 @Service
 @RequiredArgsConstructor
 public class LegacyAdmissionCutover {
+    private static final int PAGE_SIZE = 128;
+    private static final Pattern IDENTITY = Pattern.compile("([1-9][0-9]{0,18}):([A-Za-z0-9._-]{1,64})");
     private final AdmissionMapper admissions;
     private final SeckillActivityMapper activities;
     private final AdmissionInventory inventory;
@@ -31,6 +35,7 @@ public class LegacyAdmissionCutover {
     private final StringRedisTemplate redis;
     private final SkuSales skus;
     private final TransactionTemplate transactions;
+    private final RedissonClient redisson;
 
     @Transactional(propagation = Propagation.NEVER)
     public void migrate(long id) {
@@ -62,6 +67,7 @@ public class LegacyAdmissionCutover {
                 ScanOptions.scanOptions().count(128).build())) {
             cursor.forEachRemaining(entry -> importOwner(id, Long.parseLong(entry.getKey()), entry.getValue()));
         }
+        archiveRequests(id);
         var count = orders.outstandingStockCountForCutover(id);
         if (count == null || !count.isSuccess() || !Long.valueOf(census[0]).equals(count.getData())
                 || admissions.activeCount(id) != census[0] || !Arrays.equals(census, census(keys, activity.getTotalStock(), ttl))) {
@@ -70,6 +76,54 @@ public class LegacyAdmissionCutover {
         admissions.initializeCutover(id, Math.toIntExact(census[1]));
         skus.importLegacyAllocation(activity);
         return true;
+    }
+
+    @Transactional
+    public int backfillRequests(long id) {
+        var state = admissions.lock(id);
+        if (state == null || state.frozen() || admissions.cutoverPending(id)) {
+            throw AdmissionInventory.busy();
+        }
+        String expected = "D:" + state.revision() + ":" + state.remaining();
+        if (!expected.equals(redis.opsForValue().get(RedisKey.seckillStatus(id)))) {
+            throw AdmissionInventory.busy();
+        }
+        return archiveRequests(id);
+    }
+
+    private int archiveRequests(long id) {
+        String prefix = "seckill:{" + id + "}:request:";
+        var keys = new ArrayList<String>(PAGE_SIZE);
+        int total = 0;
+        for (String key : redisson.getKeys().getKeysByPattern(prefix + "*", PAGE_SIZE)) {
+            keys.add(key);
+            if (keys.size() == PAGE_SIZE) {
+                archivePage(id, prefix, keys);
+                total += keys.size();
+                keys.clear();
+            }
+        }
+        if (!keys.isEmpty()) {
+            archivePage(id, prefix, keys);
+        }
+        return total + keys.size();
+    }
+
+    private void archivePage(long id, String prefix, List<String> keys) {
+        var values = redis.opsForValue().multiGet(keys);
+        if (values == null || values.size() != keys.size()) {
+            throw AdmissionInventory.busy();
+        }
+        var requests = new ArrayList<AdmissionMapper.LegacyRequest>(keys.size());
+        for (int i = 0; i < keys.size(); i++) {
+            String order = values.get(i);
+            var identity = IDENTITY.matcher(keys.get(i).substring(prefix.length()));
+            if (!identity.matches() || order == null || order.isBlank() || order.length() > 64) {
+                throw AdmissionInventory.busy();
+            }
+            requests.add(new AdmissionMapper.LegacyRequest(Long.parseLong(identity.group(1)), identity.group(2), order));
+        }
+        admissions.archiveRequests(id, requests);
     }
 
     private void finish(long id) {

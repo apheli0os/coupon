@@ -1,0 +1,185 @@
+---- MODULE CouponIssueScheduling ----
+EXTENDS Naturals, Sequences, FiniteSets
+
+CONSTANTS MaxInflight, BatchSize, Parallelism
+Requests == 1..4
+Key(i) == IF i = 4 THEN 1 ELSE i
+Members(s) == {s[i] : i \in DOMAIN s}
+Keys(S) == {Key(i) : i \in S}
+
+VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
+vars == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+Inflight == Members(queue) \cup Members(batch)
+Issued == Keys(creators)
+Ready == Issued \ (running \cup failed \cup delivered)
+
+Init ==
+  /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
+  /\ running = {} /\ failed = {} /\ delivered = {} /\ result = "open"
+  /\ gateOwner = "idle" /\ confirmWaiters = <<>>
+  /\ prefetchState \in {"bypass", "idle"} /\ prefetched = {} /\ shardReads = {}
+
+Arrive(i) ==
+  /\ i \notin (Inflight \cup resolved)
+  /\ Cardinality(Inflight) < MaxInflight
+  /\ queue' = Append(queue, i)
+  /\ UNCHANGED <<batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+Withdraw(j) ==
+  /\ j \in DOMAIN queue /\ (Len(batch) > 0 \/ j > 1)
+  /\ queue' = SubSeq(queue, 1, j - 1) \o SubSeq(queue, j + 1, Len(queue))
+  /\ resolved' = resolved \cup {queue[j]}
+  /\ withdrawn' = withdrawn \cup {queue[j]}
+  /\ UNCHANGED <<batch, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+Lead ==
+  /\ Len(batch) = 0 /\ Len(queue) > 0
+  /\ LET n == IF Len(queue) <= BatchSize THEN Len(queue) ELSE BatchSize
+     IN /\ batch' = SubSeq(queue, 1, n)
+        /\ queue' = SubSeq(queue, n + 1, Len(queue))
+  /\ UNCHANGED <<gateOwner, resolved, withdrawn, creators, running, failed, delivered, result, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+AcquireAdmissionGate ==
+  /\ Len(batch) > 0 /\ gateOwner = "idle"
+  /\ gateOwner' = "admit"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+Finish ==
+  /\ gateOwner = "admit"
+  /\ Len(batch) > 0
+  /\ \E accepted \in SUBSET (Keys(Members(batch)) \ Issued) :
+       LET owners == {i \in DOMAIN batch :
+                       /\ Key(batch[i]) \in accepted
+                       /\ \A j \in 1..(i - 1) : Key(batch[j]) # Key(batch[i])}
+       IN creators' = creators \cup {batch[i] : i \in owners}
+  /\ resolved' = resolved \cup Members(batch)
+  /\ batch' = <<>>
+  /\ gateOwner' = "idle"
+  /\ UNCHANGED <<queue, withdrawn, running, failed, delivered, result, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+PrefetchCommit ==
+  /\ resolved = Requests /\ result = "open"
+  /\ prefetchState = "idle" /\ running = {}
+  /\ Cardinality(Issued) > 1
+  /\ prefetchState' = "done"
+  /\ prefetched' = Issued
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, shardReads>>
+
+PrefetchFallback ==
+  /\ resolved = Requests /\ result = "open"
+  /\ prefetchState = "idle" /\ running = {}
+  /\ Cardinality(Issued) > 1
+  /\ \E p \in SUBSET Issued :
+       /\ Cardinality(p) < Cardinality(Issued)
+       /\ Cardinality(p) <= 1
+       /\ prefetched' = p
+  /\ prefetchState' = "fallback"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, shardReads>>
+
+PrefetchOutage ==
+  /\ resolved = Requests /\ result = "open"
+  /\ prefetchState = "idle" /\ running = {}
+  /\ Cardinality(Issued) > 1
+  /\ prefetchState' = "outage"
+  /\ failed' = Issued
+  /\ result' = "retry"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, delivered, gateOwner, confirmWaiters, prefetched, shardReads>>
+
+Start(s) ==
+  /\ result = "open"
+  /\ (prefetchState = "bypass" \/ (resolved = Requests /\ (Cardinality(Issued) <= 1 \/ prefetchState \in {"done", "fallback"})))
+  /\ s \in Ready /\ Cardinality(running) < Parallelism
+  /\ running' = running \cup {s}
+  /\ shardReads' = IF s \in prefetched THEN shardReads ELSE shardReads \cup {s}
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched>>
+
+QueueConfirm(s) ==
+  /\ s \in running /\ s \notin Members(confirmWaiters)
+  /\ confirmWaiters' = Append(confirmWaiters, s)
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, prefetchState, prefetched, shardReads>>
+
+AcquireConfirmGate ==
+  /\ gateOwner = "idle" /\ Len(confirmWaiters) > 0
+  /\ gateOwner' = "confirm"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+Settle(s) ==
+  /\ s \in running
+  /\ IF s \in Members(confirmWaiters)
+     THEN /\ gateOwner = "confirm"
+          /\ Head(confirmWaiters) = s
+          /\ confirmWaiters' = Tail(confirmWaiters)
+          /\ gateOwner' = "idle"
+     ELSE /\ UNCHANGED <<confirmWaiters, gateOwner>>
+  /\ running' = running \ {s}
+  /\ \/ /\ delivered' = delivered \cup {s} /\ UNCHANGED failed
+     \/ /\ failed' = failed \cup {s} /\ UNCHANGED delivered
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, result, prefetchState, prefetched, shardReads>>
+
+SplitDeferredTickets ==
+  /\ gateOwner = "confirm" /\ Len(confirmWaiters) >= 2
+  /\ LET deferred == Head(confirmWaiters)
+     IN /\ failed' = failed \cup {deferred}
+        /\ running' = running \ {deferred}
+  /\ confirmWaiters' = Tail(confirmWaiters)
+  /\ gateOwner' = "idle"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, delivered, result, prefetchState, prefetched, shardReads>>
+
+Drain ==
+  /\ resolved = Requests /\ result = "open" /\ Ready = {} /\ running = {} /\ confirmWaiters = <<>> /\ gateOwner = "idle"
+  /\ result' = IF failed = {} THEN "ack" ELSE "retry"
+  /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+Next ==
+  \/ \E i \in Requests : Arrive(i)
+  \/ \E j \in DOMAIN queue : Withdraw(j)
+  \/ Lead \/ AcquireAdmissionGate \/ Finish
+  \/ PrefetchCommit \/ PrefetchFallback \/ PrefetchOutage
+  \/ \E s \in Issued : Start(s) \/ QueueConfirm(s) \/ Settle(s)
+  \/ AcquireConfirmGate \/ SplitDeferredTickets
+  \/ Drain
+
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+QueueBound == /\ Len(batch) <= BatchSize
+              /\ Len(queue) + Len(batch) = Cardinality(Inflight)
+              /\ Cardinality(Inflight) <= MaxInflight
+              /\ resolved \cap Inflight = {}
+OnePublisher == /\ creators \subseteq (resolved \ withdrawn)
+                /\ withdrawn \subseteq resolved
+                /\ Cardinality(creators) = Cardinality(Issued)
+ShardBound == /\ Cardinality(running) <= Parallelism
+              /\ (running \cup failed \cup delivered) \subseteq Issued
+              /\ (failed \cap delivered) = {}
+              /\ (running \cap (failed \cup delivered)) = {}
+TemplateGateMutualExclusion ==
+  /\ gateOwner \in {"idle", "admit", "confirm"}
+  /\ (gateOwner = "admit") => (Len(batch) > 0)
+  /\ (gateOwner = "confirm") => (Len(confirmWaiters) > 0)
+  /\ Members(confirmWaiters) \subseteq running
+AdmissionWritesRequireGate == [][creators' # creators => gateOwner = "admit"]_vars
+ConfirmationWritesRequireGate ==
+  [][(delivered' \ delivered) \cap Members(confirmWaiters) # {} =>
+       (gateOwner = "confirm" /\ Head(confirmWaiters) \in (delivered' \ delivered))]_vars
+ConfirmQueueDepth ==
+  /\ Len(confirmWaiters) = Cardinality(Members(confirmWaiters))
+  /\ Len(confirmWaiters) <= Cardinality(running)
+  /\ (gateOwner = "confirm" => Head(confirmWaiters) \in running)
+PrefetchSafety ==
+  /\ (prefetchState = "bypass") =>
+       (prefetched = {})
+  /\ (prefetchState = "idle") =>
+       (prefetched = {} /\ (Cardinality(Issued) > 1 => (running = {} /\ delivered = {} /\ failed = {} /\ shardReads = {})))
+  /\ (prefetchState = "done") =>
+       (Cardinality(Issued) > 1 /\ prefetched = Issued /\ shardReads = {})
+  /\ (prefetchState = "fallback") =>
+       (Cardinality(Issued) > 1 /\ prefetched \subseteq Issued /\ prefetched # Issued)
+  /\ (prefetchState = "outage") =>
+       (Cardinality(Issued) > 1 /\ result = "retry" /\ delivered = {} /\ running = {} /\ failed = Issued /\ shardReads = {})
+  /\ prefetched \subseteq Issued
+  /\ shardReads \subseteq (Issued \ prefetched)
+Joined == result # "open" =>
+          /\ running = {} /\ resolved = Requests /\ Issued = (delivered \cup failed)
+          /\ (result = "ack") = (failed = {})
+          /\ gateOwner = "idle" /\ confirmWaiters = <<>>
+EventuallyDrained == <>(result \in {"ack", "retry"})
+====

@@ -22,6 +22,20 @@ public final class LocalPayment {
                          LocalDateTime refundedAt, State state, Reason reason) {
     }
 
+    public record ConfirmationRead(String channelOrderId, BigDecimal channelAmount, LocalDateTime capturedAt,
+                                   LocalDateTime channelRefundedAt, String ledgerOrderId, BigDecimal ledgerAmount,
+                                   LocalDateTime paidAt, BigDecimal refundedAmount, LocalDateTime ledgerRefundedAt,
+                                   State state, Reason reason) {
+        public Charge charge() {
+            return new Charge(channelOrderId, channelAmount, capturedAt, channelRefundedAt);
+        }
+
+        public Ledger ledger() {
+            return ledgerOrderId == null ? null
+                    : new Ledger(ledgerOrderId, ledgerAmount, paidAt, refundedAmount, ledgerRefundedAt, state, reason);
+        }
+    }
+
     public record Delivery(long userId, String orderId) {
     }
 

@@ -148,12 +148,58 @@ class RefundDeliveryTest {
     }
 
     @Test
+    void failedMerchantBackoffPreservesLaterCallbacks() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var payments = mock(LocalPayments.class);
+        when(mapper.due()).thenReturn(List.of(new Delivery(3, "a"), new Delivery(4, "b")));
+        when(payments.deliver(3, "a")).thenThrow(new IllegalStateException("merchant commit unknown"));
+        when(mapper.backoff(3, "a")).thenThrow(new IllegalStateException("backoff unavailable"));
+        var meters = new SimpleMeterRegistry();
+        new LocalPaymentDeliveryJob(mapper, payments, meters).retryDue();
+        assertEquals(1, writeFailures(meters, "payment_backoff"));
+        verify(mapper).backoff(3, "a");
+        verify(payments).deliver(4, "b");
+    }
+
+    @Test
+    void failedRefundBackoffOrAckCannotBlockAnotherReadyOrder() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var orders = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock();
+        var meters = new SimpleMeterRegistry();
+        when(mapper.dueRefundEvents()).thenReturn(List.of(new Delivery(1, "missing"), new Delivery(2, "sent"),
+                new Delivery(3, "failed"), new Delivery(4, "last")));
+        when(orders.findOwned("sent", 2)).thenReturn(order(2, "sent", 2L));
+        when(orders.findOwned("failed", 3)).thenReturn(order(3, "failed", 3L));
+        when(orders.findOwned("last", 4)).thenReturn(order(4, "last", 4L));
+        var success = CompletableFuture.<SendResult<String, Object>>completedFuture(null);
+        var topic = CommonConstant.MQ_TOPIC_ORDER_REFUNDED;
+        when(kafka.send(eq(topic), eq("sent"), any())).thenReturn(success);
+        when(kafka.send(eq(topic), eq("failed"), any())).thenThrow(new IllegalStateException("producer unavailable"));
+        when(kafka.send(eq(topic), eq("last"), any())).thenReturn(success);
+        when(mapper.retryRefundEvent(1, "missing")).thenThrow(new IllegalStateException("backoff failed"));
+        when(mapper.deliveredRefund(2, "sent")).thenThrow(new IllegalStateException("unknown ack commit"));
+        when(mapper.retryRefundEvent(3, "failed")).thenThrow(new IllegalStateException("backoff failed"));
+        new RefundEventRelay(mapper, orders, kafka, meters).relay();
+        verify(mapper).deliveredRefund(4, "last");
+        verify(mapper, never()).retryRefundEvent(2, "sent");
+        verify(mapper, never()).deliveredRefund(3, "failed");
+        assertEquals(2, result(meters, "ack"));
+        assertEquals(2, writeFailures(meters, "refund_backoff"));
+        assertEquals(1, writeFailures(meters, "refund_ack"));
+    }
+
+    private static double writeFailures(SimpleMeterRegistry meters, String operation) {
+        return meters.get("mall.order.recovery.write.failures").tag("operation", operation).counter().count();
+    }
+
+    @Test
     void failedMerchantCallbackDoesNotBlockLaterOrders() {
         var mapper = mock(LocalPaymentMapper.class);
         var payments = mock(LocalPayments.class);
         when(mapper.due()).thenReturn(List.of(new Delivery(3, "a"), new Delivery(4, "b")));
         when(payments.deliver(3, "a")).thenThrow(new IllegalStateException("DB unavailable"));
-        new LocalPaymentDeliveryJob(mapper, payments).retryDue();
+        new LocalPaymentDeliveryJob(mapper, payments, new SimpleMeterRegistry()).retryDue();
         verify(mapper).backoff(3, "a");
         verify(payments).deliver(4, "b");
     }

@@ -73,6 +73,8 @@ class ClaimCountsShardingTest {
         HikariDataSource dataSource = new HikariDataSource(config);
         JdbcTemplate jdbc = new JdbcTemplate(dataSource);
         jdbc.execute("CREATE TABLE coupon_template (id BIGINT)");
+        jdbc.execute("CREATE TABLE coupon_claim_issue (claim_id BIGINT PRIMARY KEY)");
+        jdbc.execute("CREATE TABLE coupon_stock_operation (operation_id VARCHAR(36) PRIMARY KEY)");
         jdbc.execute("CREATE TABLE coupon_template_audit_log (id BIGINT)");
         jdbc.execute("CREATE TABLE coupon_merchant_account (user_id BIGINT PRIMARY KEY, merchant_id BIGINT, "
                 + "credential_hash VARCHAR(64), binding_version VARCHAR(36))");

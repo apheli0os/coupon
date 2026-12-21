@@ -61,6 +61,8 @@ class CouponServiceImplTest {
     private KafkaTemplate<String, Object> kafkaTemplate;
     private UserCouponCacheService userCouponCacheService;
     private CouponServiceImpl couponService;
+    private LegacyCouponClaimProducer legacy;
+    private CouponIssueRequests requests;
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -78,10 +80,17 @@ class CouponServiceImplTest {
         userCouponCacheService = mock(UserCouponCacheService.class);
         when(userCouponCacheService.listUnusedCoupons(anyLong(), any()))
                 .thenAnswer(inv -> userCouponMapper.selectList(null));
-        couponService = new CouponServiceImpl(
-                templateService, userCouponMapper, reservations,
-                idGenerator, orderFeignClient, metrics, kafkaTemplate, userCouponCacheService, null);
+        requests = mock(CouponIssueRequests.class);
+        couponService = new CouponServiceImpl(requests, userCouponMapper, orderFeignClient, userCouponCacheService, null);
+        legacy = new LegacyCouponClaimProducer(templateService, reservations, idGenerator, metrics, kafkaTemplate);
         UserContext.set(1001L);
+    }
+
+    @Test
+    void unkeyedCallsUseTheSameDurableQuotaAsTheVersionedApi() {
+        couponService.claim(19L);
+        verify(requests).acceptUnkeyed(19L);
+        org.mockito.Mockito.verifyNoInteractions(reservations, kafkaTemplate);
     }
 
     @AfterEach
@@ -105,7 +114,7 @@ class CouponServiceImplTest {
         when(kafkaTemplate.send(anyString(), eq("9001"), any()))
                 .thenReturn(CompletableFuture.completedFuture(sendResult));
 
-        couponService.claim(101L);
+        legacy.claim(101L);
 
         ArgumentCaptor<CouponClaimMessage> msgCaptor = ArgumentCaptor.forClass(CouponClaimMessage.class);
         verify(kafkaTemplate).send(anyString(), eq("9001"), msgCaptor.capture());
@@ -118,7 +127,7 @@ class CouponServiceImplTest {
     void expiredReservationCannotStartAKafkaSend() {
         when(templateService.getDetail(100L)).thenReturn(activeTemplate(100L));
         when(reservations.beginDispatch(any())).thenReturn(false);
-        BizException failure = assertThrows(BizException.class, () -> couponService.claim(100L));
+        BizException failure = assertThrows(BizException.class, () -> legacy.claim(100L));
         assertEquals(ResultCode.MQ_SEND_FAILED.getCode(), failure.getCode());
         org.mockito.Mockito.verifyNoInteractions(kafkaTemplate);
     }
@@ -131,7 +140,7 @@ class CouponServiceImplTest {
                 -3L, ResultCode.COUPON_SOLD_OUT, -4L, ResultCode.SYSTEM_ERROR, -5L, ResultCode.SYSTEM_ERROR);
         denied.forEach((reservation, expected) -> {
             when(reservations.reserve(any(), eq(template.getPerUserLimit()))).thenReturn(reservation);
-            assertEquals(expected.getCode(), assertThrows(BizException.class, () -> couponService.claim(100L)).getCode());
+            assertEquals(expected.getCode(), assertThrows(BizException.class, () -> legacy.claim(100L)).getCode());
         });
         org.mockito.Mockito.verifyNoInteractions(kafkaTemplate, metrics);
     }
@@ -145,7 +154,7 @@ class CouponServiceImplTest {
         when(kafkaTemplate.send(anyString(), eq("188"), any())).thenReturn(
                 CompletableFuture.failedFuture(new java.util.concurrent.TimeoutException("ACK unknown")));
         when(reservations.releaseOrConfirmClaim(any())).thenReturn(true);
-        couponService.claim(100L);
+        legacy.claim(100L);
         var claim = ArgumentCaptor.forClass(CouponClaimMessage.class);
         verify(reservations).releaseOrConfirmClaim(claim.capture());
         assertEquals(188L, claim.getValue().getId());
@@ -160,7 +169,7 @@ class CouponServiceImplTest {
         when(idGenerator.nextId()).thenReturn(8888L);
         when(kafkaTemplate.send(anyString(), anyString(), any()))
                 .thenReturn(CompletableFuture.failedFuture(new RuntimeException("broker down")));
-        BizException ex = assertThrows(BizException.class, () -> couponService.claim(100L));
+        BizException ex = assertThrows(BizException.class, () -> legacy.claim(100L));
         assertEquals(ResultCode.MQ_SEND_FAILED.getCode(), ex.getCode());
         ArgumentCaptor<CouponClaimMessage> claim = ArgumentCaptor.forClass(CouponClaimMessage.class);
         verify(reservations).releaseOrConfirmClaim(claim.capture());

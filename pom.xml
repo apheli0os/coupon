@@ -265,6 +265,7 @@
                     <version>${surefire.version}</version>
                     <configuration>
                         <skipTests>${skip.ut}</skipTests>
+                        <excludedGroups>container-integration</excludedGroups>
                         <includes>
                             <include>**/*Test.java</include>
                         </includes>

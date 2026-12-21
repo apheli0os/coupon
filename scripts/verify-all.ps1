@@ -11,6 +11,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Project content check failed" }
     & python -B -m unittest scripts.test_project_content
     if ($LASTEXITCODE -ne 0) { throw "Project content tests failed" }
+    & python -B -m unittest scripts.test_container_boundary
+    if ($LASTEXITCODE -ne 0) { throw "Container test isolation checks failed" }
     if ($WithContainers) {
         Write-Output "[1/3] Running Maven tests, integration tests, Checkstyle, and SpotBugs..."
         & mvn -B verify checkstyle:check spotbugs:check
@@ -43,6 +45,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Existing database upgrade contract failed" }
     & python -B sql/migration-v8-test.py
     if ($LASTEXITCODE -ne 0) { throw "Reconciliation index upgrade contract failed" }
+    & python -B sql/migration-v10-test.py
+    if ($LASTEXITCODE -ne 0) { throw "Migration V10 contract failed" }
+    & python -B sql/migration-v11-test.py
+    if ($LASTEXITCODE -ne 0) { throw "Migration V11 contract failed" }
+    & python -B sql/migration-v12-test.py
+    if ($LASTEXITCODE -ne 0) { throw "Migration V12 contract failed" }
     & (Join-Path $repoRoot "perf/shards/verify-reconciliation-flyway-report.test.ps1")
     $benchmarkTests = Get-ChildItem -LiteralPath (Join-Path $repoRoot 'perf/chain') -Filter '*.test.cjs' -File | ForEach-Object FullName
     & node --test $benchmarkTests

@@ -25,6 +25,7 @@ VARIABLES
   replayedAfterExpiry,
   raceReplayOutcome,
   raceReplayMatched,
+  prefetchOutcome,
   couponExpired       \* BOOLEAN: wall-clock passed coupon.expireTime
 
 lifecycleVars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon,
@@ -34,7 +35,8 @@ lifecycleVars == <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqCla
 sweepVars == <<lockStarted, lockUpdateSent, dbDeadlineReached, expirationCutoff, expirationCandidate>>
 touchVars == <<touchRequested, replayedAfterExpiry>>
 raceVars == <<raceReplayOutcome, raceReplayMatched>>
-vars == <<lifecycleVars, sweepVars, touchVars, raceVars>>
+prefetchVars == <<prefetchOutcome>>
+vars == <<lifecycleVars, sweepVars, touchVars, raceVars, prefetchVars>>
 
 Init ==
   /\ stock = 1
@@ -61,6 +63,7 @@ Init ==
   /\ replayedAfterExpiry = FALSE
   /\ raceReplayOutcome = "idle"
   /\ raceReplayMatched = FALSE
+  /\ prefetchOutcome = "idle"
 
 \* 1. CouponServiceImpl.claim(): coupon_claim.lua + per-userCouponId token (fresh ID when previous claim drained)
 ClaimLua ==
@@ -107,12 +110,21 @@ TokenTtlExpire ==
 ConsumeClaim ==
   /\ mqClaim
   /\ mqClaim' = FALSE
-  /\ IF dbCoupon = "none" /\ token \in {"raw", "proc"}
-     THEN /\ dbCoupon' = "unused"
-          /\ dbReceived' = dbReceived + 1
-          /\ token' = "cons"
-          /\ UNCHANGED <<stock, claimedRedis, rollbackGuard>>
-     ELSE UNCHANGED <<stock, claimedRedis, rollbackGuard, dbCoupon, dbReceived, token>>
+  /\ token' = IF dbCoupon = "none" /\ token = "raw" THEN "proc" ELSE token
+  /\ UNCHANGED <<stock, claimedRedis, rollbackGuard, dbCoupon, dbReceived>>
+  /\ UNCHANGED <<pendingSend, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
+
+PersistClaim ==
+  /\ token = "proc" /\ dbCoupon = "none"
+  /\ dbCoupon' = "unused"
+  /\ UNCHANGED <<stock, claimedRedis, rollbackGuard, dbReceived, token, mqClaim>>
+  /\ UNCHANGED <<pendingSend, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
+
+ConfirmClaim ==
+  /\ token = "proc" /\ dbCoupon # "none" /\ dbReceived = 0
+  /\ dbReceived' = dbReceived + 1
+  /\ token' = "cons"
+  /\ UNCHANGED <<stock, claimedRedis, rollbackGuard, dbCoupon, mqClaim>>
   /\ UNCHANGED <<pendingSend, settlement, orderBound, orderStatus, lockPending, mqOrderPaid, mqCancelRefund, couponExpired>>
 
 \* 4b. CouponStockReconcileJob fallback in quiescent window (no active tokens)
@@ -285,15 +297,50 @@ ReplayExpiredOrderLock ==
   /\ replayedAfterExpiry' = TRUE
   /\ UNCHANGED <<lifecycleVars, sweepVars, touchRequested>>
 
+ReplayMatches(ownerMatch, orderMatch, couponMatch, merchantMatch, templateMatch) ==
+  /\ ownerMatch
+  /\ orderMatch
+  /\ couponMatch
+  /\ merchantMatch
+  /\ templateMatch
+  /\ settlement \in {"locked", "settled"}
+
 RaceReplayStep ==
   /\ raceReplayOutcome = "idle"
   /\ lockStarted \/ settlement \in {"locked", "settled", "cancelled"}
-  /\ \E ownerMatch, orderMatch, couponMatch, issuerMatch, templateMatch \in BOOLEAN :
-       LET validMatch == ownerMatch /\ orderMatch /\ couponMatch /\ issuerMatch /\ templateMatch
-                         /\ settlement \in {"locked", "settled"}
+  /\ \E ownerMatch, orderMatch, couponMatch, merchantMatch, templateMatch \in BOOLEAN :
+       LET validMatch == ReplayMatches(ownerMatch, orderMatch, couponMatch, merchantMatch, templateMatch)
        IN /\ raceReplayMatched' = validMatch
           /\ raceReplayOutcome' = IF validMatch THEN "reused" ELSE "rejected"
-  /\ UNCHANGED <<lifecycleVars, sweepVars, touchVars>>
+  /\ UNCHANGED <<lifecycleVars, sweepVars, touchVars, prefetchVars>>
+
+CombinedPrefetchStep ==
+  /\ prefetchOutcome = "idle"
+  /\ ~pendingSend
+  /\ ~mqClaim
+  /\ ~lockStarted
+  /\ expirationCutoff = "idle"
+  /\ ~touchRequested
+  /\ raceReplayOutcome = "idle"
+  /\ (token = "cons" \/ dbCoupon = "none")
+  /\ \E complete, ownerMatch, orderMatch, couponMatch, merchantMatch, templateMatch \in BOOLEAN :
+       LET fallbackNeeded == ~complete \/ dbCoupon = "none" \/ ~ownerMatch \/ ~couponMatch
+           settlementReplay ==
+             ~fallbackNeeded
+             /\ dbCoupon \in {"locked", "used"}
+             /\ ReplayMatches(ownerMatch, orderMatch, couponMatch, merchantMatch, templateMatch)
+           newLockReady ==
+             ~fallbackNeeded
+             /\ merchantMatch
+             /\ settlement = "none"
+             /\ dbCoupon = "unused"
+             /\ ~couponExpired
+       IN prefetchOutcome' =
+            IF fallbackNeeded THEN "fallback"
+            ELSE IF settlementReplay THEN "replayed"
+            ELSE IF newLockReady THEN "new_lock"
+            ELSE "rejected"
+  /\ UNCHANGED <<lifecycleVars, sweepVars, touchVars, raceVars>>
 
 MatchesExpirationCutoff == expirationCutoff = "reachedDeadline" /\ dbCoupon = "unused"
 
@@ -338,6 +385,8 @@ LifecycleNext ==
   \/ ClaimKafkaTimeoutRollback
   \/ TokenTtlExpire
   \/ ConsumeClaim
+  \/ PersistClaim
+  \/ ConfirmClaim
   \/ ReconcileStock
   \/ BindOrderSuccess
   \/ BindOrderFailCompensateUnlock
@@ -371,8 +420,9 @@ NextWithoutRace ==
   \/ ReplayExpiredOrderLock
 
 Next ==
-  \/ NextWithoutRace /\ UNCHANGED raceVars
+  \/ NextWithoutRace /\ UNCHANGED <<raceVars, prefetchVars>>
   \/ RaceReplayStep
+  \/ CombinedPrefetchStep
   \/ Done
 
 \* ===== Invariants =====
@@ -381,7 +431,7 @@ CouponStockConserved ==
   /\ stock + claimedRedis = 1
   /\ dbReceived <= claimedRedis
   /\ (~pendingSend /\ ~mqClaim) =>
-      (claimedRedis = dbReceived + (IF token = "expired" THEN 1 ELSE 0))
+      (claimedRedis = dbReceived + (IF token \in {"expired", "proc"} THEN 1 ELSE 0))
 
 SettlementCouponConsistency ==
   /\ (settlement = "locked") <=> (dbCoupon = "locked")
@@ -397,11 +447,15 @@ NoUsedCouponOnCancelledOrUnboundOrder ==
 PaidBoundOrderNeverCancelsSettlement ==
   (orderStatus = "paid" /\ orderBound) => (settlement # "cancelled")
 
+ConfirmedOnlyAfterWallet == dbReceived = 1 => dbCoupon # "none"
+ProcessedClaimsSettle == (token = "proc") ~> (token = "cons" /\ dbReceived = 1)
 Spec == Init /\ [][Next]_vars
-             /\ WF_vars(StartExpirationScan /\ UNCHANGED <<touchVars, raceVars>>)
-             /\ WF_vars(SelectExpirationCandidate /\ UNCHANGED <<touchVars, raceVars>>)
-             /\ SF_vars(WriteExpirationCandidate /\ UNCHANGED <<touchVars, raceVars>>)
-             /\ WF_vars(WriteExpirationTouch /\ UNCHANGED raceVars)
+             /\ WF_vars(PersistClaim /\ UNCHANGED <<sweepVars, touchVars, raceVars, prefetchVars>>)
+             /\ WF_vars(ConfirmClaim /\ UNCHANGED <<sweepVars, touchVars, raceVars, prefetchVars>>)
+             /\ WF_vars(StartExpirationScan /\ UNCHANGED <<touchVars, raceVars, prefetchVars>>)
+             /\ WF_vars(SelectExpirationCandidate /\ UNCHANGED <<touchVars, raceVars, prefetchVars>>)
+             /\ SF_vars(WriteExpirationCandidate /\ UNCHANGED <<touchVars, raceVars, prefetchVars>>)
+             /\ WF_vars(WriteExpirationTouch /\ UNCHANGED <<raceVars, prefetchVars>>)
 
 NoExpirationOverwrite ==
   [][((WriteExpirationCandidate \/ WriteExpirationTouch) /\ dbCoupon \in {"locked", "used"})
@@ -440,5 +494,29 @@ RaceReplayPreservesLockAndRejectsConflict ==
 RaceReplayConflictNeverReusesOrMutates ==
   [][(raceReplayOutcome = "idle" /\ raceReplayOutcome' = "rejected") =>
       (~raceReplayMatched' /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
+
+CombinedPrefetchOutcomeValid ==
+  prefetchOutcome \in {"idle", "new_lock", "replayed", "fallback", "rejected"}
+
+CombinedPrefetchReplayPreservesState ==
+  [][(prefetchOutcome = "idle" /\ prefetchOutcome' = "replayed") =>
+      (settlement \in {"locked", "settled"}
+       /\ dbCoupon \in {"locked", "used"}
+       /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
+
+CombinedPrefetchNewLockRequiresAvailable ==
+  [][(prefetchOutcome = "idle" /\ prefetchOutcome' = "new_lock") =>
+      (settlement = "none"
+       /\ dbCoupon = "unused"
+       /\ ~couponExpired
+       /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
+
+CombinedPrefetchFallbackOrRejectNeverMutates ==
+  [][(prefetchOutcome = "idle" /\ prefetchOutcome' \in {"fallback", "rejected"}) =>
+      UNCHANGED <<settlement, dbCoupon, orderBound>>]_vars
+
+CombinedPrefetchDanglingSettlementFallsBack ==
+  [][(prefetchOutcome = "idle" /\ prefetchOutcome' # "idle" /\ dbCoupon = "none") =>
+      prefetchOutcome' = "fallback"]_vars
 
 ====

@@ -53,6 +53,7 @@
 </template>
 
 <script setup lang="ts">
+import { ElAlert, ElButton, ElCol, ElLink, ElRow, ElTable, ElTableColumn } from 'element-plus'
 import { ref, onMounted } from 'vue'
 import axios from 'axios'
 

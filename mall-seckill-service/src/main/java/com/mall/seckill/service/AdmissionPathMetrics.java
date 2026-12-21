@@ -1,5 +1,6 @@
 package com.mall.seckill.service;
 
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -19,6 +20,7 @@ public class AdmissionPathMetrics {
         Duration.ofSeconds(8)
     };
 
+    private final Timer legacyReceipts;
     private final Timer transactionBegin;
     private final Timer inventoryLock;
     private final Timer purchaseContext;
@@ -28,8 +30,14 @@ public class AdmissionPathMetrics {
     private final Timer inventoryHoldProxy;
     private final Timer queueWait;
     private final DistributionSummary batchSize;
+    private final Counter queueFull;
+    private final Counter queueTimeout;
+    private final Counter replayFull;
+    private final Counter replayTimeout;
+    private final DistributionSummary replayBatch;
 
     public AdmissionPathMetrics(MeterRegistry registry) {
+        legacyReceipts = timer(registry, "legacy_receipts");
         transactionBegin = timer(registry, "transaction_begin");
         inventoryLock = timer(registry, "inventory_lock");
         purchaseContext = timer(registry, "purchase_context");
@@ -39,6 +47,23 @@ public class AdmissionPathMetrics {
         inventoryHoldProxy = timer(registry, "inventory_hold_proxy");
         queueWait = Timer.builder("mall.seckill.admission.queue.wait").serviceLevelObjectives(BUCKETS).register(registry);
         batchSize = registry.summary("mall.seckill.admission.batch.size");
+        queueFull = registry.counter("mall.seckill.admission.queue.overflow", "reason", "full");
+        queueTimeout = registry.counter("mall.seckill.admission.queue.overflow", "reason", "timeout");
+        replayFull = registry.counter("mall.seckill.admission.queue.overflow", "reason", "replay_full");
+        replayTimeout = registry.counter("mall.seckill.admission.queue.overflow", "reason", "replay_timeout");
+        replayBatch = registry.summary("mall.seckill.admission.replay.batch.size");
+    }
+
+    void overflow(boolean timedOut) {
+        (timedOut ? queueTimeout : queueFull).increment();
+    }
+
+    void replayOverflow(boolean timedOut) {
+        (timedOut ? replayTimeout : replayFull).increment();
+    }
+
+    void replayed(int size) {
+        replayBatch.record(size);
     }
 
     private static Timer timer(MeterRegistry registry, String stage) {
@@ -51,12 +76,17 @@ public class AdmissionPathMetrics {
 
     final class Sample {
         private final long started = System.nanoTime();
+        private long legacyFinished;
         private long begun;
         private long locked;
         private long contextRead;
         private long writing;
         private long projecting;
         private long ready;
+
+        void legacyRead() {
+            legacyFinished = System.nanoTime();
+        }
 
         void transactionBegun() {
             begun = System.nanoTime();
@@ -87,7 +117,8 @@ public class AdmissionPathMetrics {
                 return;
             }
             long finished = System.nanoTime();
-            transactionBegin.record(begun - started, TimeUnit.NANOSECONDS);
+            legacyReceipts.record(legacyFinished - started, TimeUnit.NANOSECONDS);
+            transactionBegin.record(begun - legacyFinished, TimeUnit.NANOSECONDS);
             inventoryLock.record(locked - begun, TimeUnit.NANOSECONDS);
             purchaseContext.record(contextRead - locked, TimeUnit.NANOSECONDS);
             sqlWrites.record(projecting - writing, TimeUnit.NANOSECONDS);

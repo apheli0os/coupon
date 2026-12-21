@@ -5,6 +5,12 @@ metadata:
   namespace: mall
 spec:
   replicas: 2
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: mall-gateway
@@ -12,7 +18,19 @@ spec:
     metadata:
       labels:
         app: mall-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/actuator/prometheus"
     spec:
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: mall-gateway
       containers:
         - name: mall-gateway
           image: registry.example.com/mall/gateway:1.0.0
@@ -23,6 +41,21 @@ spec:
                 name: mall-common-config
             - secretRef:
                 name: mall-jwt-signing
+          env:
+            - name: SPRING_CLOUD_LOADBALANCER_CONFIGURATIONS
+              value: "health-check"
+            - name: SPRING_CLOUD_LOADBALANCER_HEALTHCHECK_PATH_DEFAULT
+              value: "/actuator/health/readiness"
+            - name: SPRING_CLOUD_LOADBALANCER_HEALTHCHECK_INTERVAL
+              value: "2s"
+            - name: SPRING_CLOUD_LOADBALANCER_HEALTHCHECK_REFETCHINSTANCES
+              value: "true"
+            - name: SPRING_CLOUD_LOADBALANCER_HEALTHCHECK_REFETCHINSTANCESINTERVAL
+              value: "5s"
+            - name: SPRING_CLOUD_LOADBALANCER_HEALTHCHECK_UPDATERESULTSLIST
+              value: "false"
+            - name: SPRING_CLOUD_LOADBALANCER_EAGERLOAD_CLIENTS
+              value: "mall-seckill-service,mall-order-service,mall-coupon-service,mall-seckill-query"
           resources:
             requests:
               cpu: 300m
@@ -30,12 +63,30 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
             httpGet:
-              path: /actuator/health
+              path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 20
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 20
+            timeoutSeconds: 3
 
 ---
 apiVersion: v1

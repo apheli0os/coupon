@@ -2,13 +2,16 @@ package com.mall.coupon.controller;
 
 import com.mall.common.PageResult;
 import com.mall.common.R;
+import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
+import com.mall.common.exception.BizException;
 import com.mall.common.idempotent.NoDuplicateSubmit;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplateIncreaseStockDTO;
 import com.mall.coupon.domain.dto.CouponTemplatePageQueryDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
+import com.mall.coupon.service.CouponStockOperations;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.CouponTemplateAuditService;
 import com.mall.coupon.service.CouponMerchantAccess;
@@ -23,7 +26,9 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
@@ -55,11 +60,36 @@ public class CouponTemplateController {
         return R.ok();
     }
 
+    @Operation(summary = "通过 Idempotency-Key 增发券库存或查询原始操作回执")
+    @PostMapping("/{id}/stock-operations")
+    public R<?> stockOperation(@PathVariable Long id, @Valid @RequestBody CouponTemplateIncreaseStockDTO dto,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @RequestParam(required = false) String receiptVersion) {
+        if (receiptVersion != null && !"2".equals(receiptVersion)) {
+            access.requireManagement(id);
+            throw new BizException(ResultCode.PARAM_ERROR, "无效的 receiptVersion");
+        }
+        return increaseStock(id, dto, key, "2");
+    }
+
+    @Operation(summary = "增发券库存，receiptVersion=2 时使用 Idempotency-Key 查询原始增发回执")
     @PostMapping("/{id}/increase-stock")
-    @NoDuplicateSubmit(unlockOnFinish = true)
-    public R<Void> increaseStock(
-            @PathVariable Long id,
-            @Valid @RequestBody CouponTemplateIncreaseStockDTO dto) {
+    public R<?> increaseStock(@PathVariable Long id, @Valid @RequestBody CouponTemplateIncreaseStockDTO dto,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @RequestParam(required = false) String receiptVersion) {
+        if (key == null && (receiptVersion == null || "1".equals(receiptVersion))) {
+            return increaseStock(id, dto);
+        }
+        access.requireManagement(id);
+        if (receiptVersion != null && !"1".equals(receiptVersion) && !"2".equals(receiptVersion)) {
+            throw new BizException(ResultCode.PARAM_ERROR, "无效的 receiptVersion");
+        }
+        CouponStockOperations.requireRequestKey(key);
+        var receipt = templateService.increaseStock(id, dto.getDelta(), key);
+        return "2".equals(receiptVersion) ? R.ok(receipt) : R.ok();
+    }
+
+    public R<Void> increaseStock(Long id, CouponTemplateIncreaseStockDTO dto) {
         access.requireManagement(id);
         templateService.increaseStock(id, dto.getDelta());
         return R.ok();

@@ -1,0 +1,918 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.common.ResultCode;
+import com.mall.common.constants.CommonConstant;
+import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.trace.TraceIdSupport;
+import com.mall.common.util.IdGenerator;
+import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.entity.UserCoupon;
+import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.CouponClaimReservations;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import lombok.extern.slf4j.Slf4j;
+import org.slf4j.MDC;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.stereotype.Component;
+
+import java.time.LocalDateTime;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.OptionalInt;
+import java.util.concurrent.Semaphore;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Collectors;
+
+@Component
+@Slf4j
+public class CouponIssueLedger {
+    private final CouponTemplateMapper templates;
+    private final CouponIssueMapper issues;
+    private final CouponIssueWallet wallet;
+    private final CouponIssueHolds holds;
+    private final CouponIssueSnapshot snapshots;
+    private final CouponIssueTransactions transactions;
+    private final IdGenerator ids;
+    private final CouponIssueMetrics metrics;
+    private final CouponClaimReservations reservations;
+    private final boolean optimisticConfirm;
+    private volatile Counter optimisticConfirmHits;
+    private boolean batchQuotaRead;
+    private Counter batchQuotaHits;
+    private final CouponTemplateGate templateGate = new CouponTemplateGate();
+    private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
+
+    public CouponIssueLedger(CouponTemplateMapper templates,
+                             CouponIssueMapper issues,
+                             CouponIssueWallet wallet,
+                             CouponIssueHolds holds,
+                             CouponIssueSnapshot snapshots,
+                             CouponIssueTransactions transactions,
+                             IdGenerator ids,
+                             CouponIssueMetrics metrics,
+                             CouponClaimReservations reservations) {
+        this(templates, issues, wallet, holds, snapshots, transactions, ids, metrics, reservations, false);
+    }
+
+    @Autowired
+    public CouponIssueLedger(CouponTemplateMapper templates,
+                             CouponIssueMapper issues,
+                             CouponIssueWallet wallet,
+                             CouponIssueHolds holds,
+                             CouponIssueSnapshot snapshots,
+                             CouponIssueTransactions transactions,
+                             IdGenerator ids,
+                             CouponIssueMetrics metrics,
+                             CouponClaimReservations reservations,
+                             @Value("${mall.coupon.issue.optimistic-confirm:false}") boolean optimisticConfirm) {
+        this.templates = templates;
+        this.issues = issues;
+        this.wallet = wallet;
+        this.holds = holds;
+        this.snapshots = snapshots;
+        this.transactions = transactions;
+        this.ids = ids;
+        this.metrics = metrics;
+        this.reservations = reservations;
+        this.optimisticConfirm = optimisticConfirm;
+    }
+
+    @Autowired(required = false)
+    void bindOptimisticConfirmGauge(ObjectProvider<MeterRegistry> registryProvider) {
+        try {
+            registerOptimisticConfirmGauge(registryProvider == null ? null : registryProvider.getIfUnique());
+        } catch (RuntimeException failure) {
+            log.warn("Failed to resolve MeterRegistry for mall.coupon.issue.optimistic_confirm", failure);
+        }
+    }
+
+    @Autowired
+    void configureBatchQuota(Environment environment, MeterRegistry registry) {
+        batchQuotaRead = !environment.acceptsProfiles(Profiles.of("sharding"))
+                && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
+        registry.gauge("mall.coupon.issue.batch_quota_read", this, ledger -> ledger.batchQuotaRead ? 1.0 : 0.0);
+        batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
+    }
+
+    void registerOptimisticConfirmGauge(MeterRegistry registry) {
+        if (registry == null) {
+            return;
+        }
+        try {
+            registry.gauge("mall.coupon.issue.optimistic_confirm", this,
+                    ledger -> ledger.optimisticConfirm ? 1.0 : 0.0);
+        } catch (RuntimeException failure) {
+            log.warn("Failed to register gauge mall.coupon.issue.optimistic_confirm", failure);
+        }
+        try {
+            optimisticConfirmHits = registry.counter("mall.checkout.optimization.hits", "path", "optimistic_confirm");
+        } catch (RuntimeException failure) {
+            optimisticConfirmHits = null;
+            log.warn("Failed to register counter mall.checkout.optimization.hits", failure);
+        }
+    }
+
+    private void recordOptimisticConfirmHit(int confirmedRows) {
+        var counter = optimisticConfirmHits;
+        if (counter == null || confirmedRows <= 0) {
+            return;
+        }
+        try {
+            counter.increment(confirmedRows);
+        } catch (RuntimeException failure) {
+            log.warn("Failed to increment counter mall.checkout.optimization.hits", failure);
+        }
+    }
+
+    private static final int CONFIRM_BATCH_LIMIT = 256;
+
+    private static final class ConfirmTicket {
+        private final List<Long> ids;
+        private final Semaphore ready = new Semaphore(0);
+        private boolean leader;
+        private int credited;
+        private boolean fallback;
+        private Throwable failure;
+
+        private ConfirmTicket(List<Long> ids) {
+            this.ids = ids;
+        }
+
+        private void promote() {
+            leader = true;
+            ready.release();
+        }
+    }
+
+    public record Acceptance(CouponIssue issue, boolean created) { }
+
+    public record Request(long buyer, String key, String traceId) {
+        private RequestKey identity() {
+            return new RequestKey(buyer, key);
+        }
+    }
+
+    public record Outcome(Acceptance acceptance, RuntimeException failure) {
+        public Outcome {
+            if ((acceptance == null) == (failure == null)) {
+                throw new IllegalArgumentException("Expected exactly one coupon admission result");
+            }
+        }
+
+        Acceptance result() {
+            if (failure != null) {
+                throw failure;
+            }
+            return acceptance;
+        }
+    }
+
+    private static final class HoldRefused extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        private final RequestKey request;
+
+        private HoldRefused(RequestKey request, BizException refusal) {
+            super(refusal);
+            this.request = request;
+        }
+    }
+
+    public List<Outcome> acceptBatch(long template, List<Request> requests) {
+        if (requests.isEmpty()) {
+            return List.of();
+        }
+        var missing = new LinkedHashMap<RequestKey, Request>();
+        requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
+        var outcomes = new HashMap<RequestKey, Outcome>();
+        loadExisting(template, missing, outcomes);
+        if (!missing.isEmpty()) {
+            try {
+                var baseline = walletBaseline(template, missing, outcomes);
+                if (!missing.isEmpty()) {
+                    admitBatch(template, missing, outcomes, baseline);
+                }
+            } catch (HoldRefused refused) {
+                metrics.record("admission_split", 1);
+                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
+                admitSeparately(template, missing, outcomes);
+            } catch (RuntimeException failure) {
+                if (outcomes.isEmpty()) {
+                    throw failure;
+                }
+                missing.keySet().forEach(key -> outcomes.putIfAbsent(key, new Outcome(null, failure)));
+            }
+        }
+        var ordered = new ArrayList<Outcome>(requests.size());
+        for (var request : requests) {
+            var key = request.identity();
+            var outcome = outcomes.get(key);
+            ordered.add(outcome);
+            if (outcome.acceptance() != null && outcome.acceptance().created()) {
+                outcomes.put(key, reused(outcome.acceptance().issue()));
+            }
+        }
+        return List.copyOf(ordered);
+    }
+
+    private Map<Long, Long> admissionCounts(long template, List<Long> buyers) {
+        long started = System.nanoTime();
+        try {
+            return wallet.counts(template, buyers);
+        } finally {
+            metrics.observeWait("admission_wallet", started);
+        }
+    }
+
+    private Map<Long, Long> walletBaseline(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+        if (buyers.size() == 1) {
+            return admissionCounts(template, buyers);
+        }
+        var database = wallet.databases();
+        var groups = new LinkedHashMap<Object, List<Long>>();
+        buyers.forEach(user -> groups.computeIfAbsent(database.apply(user), key -> new ArrayList<>()).add(user));
+        if (groups.size() == 1) {
+            return admissionCounts(template, buyers);
+        }
+        var baseline = new HashMap<Long, Long>();
+        var unavailable = new HashMap<Long, Outcome>();
+        for (var group : groups.values()) {
+            try {
+                baseline.putAll(admissionCounts(template, group));
+            } catch (DataAccessException failure) {
+                metrics.record("admission_wallet_failed", 1);
+                group.forEach(user -> unavailable.put(user, new Outcome(null, failure)));
+            }
+        }
+        if (!unavailable.isEmpty()) {
+            missing.keySet().removeIf(key -> {
+                var failure = unavailable.get(key.buyer());
+                if (failure == null) {
+                    return false;
+                }
+                outcomes.put(key, failure);
+                return true;
+            });
+        }
+        return baseline;
+    }
+
+    private <T> T commitAdmission(long template, Supplier<T> changes) {
+        long started = System.nanoTime();
+        return templateGate.call(template, () -> {
+            metrics.observeWait("admission_gate", started);
+            return transactions.commit(changes);
+        });
+    }
+
+    private void admitBatch(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                            Map<Long, Long> baseline) {
+        long started = System.nanoTime();
+        try {
+            var decisions = new HashMap<RequestKey, Outcome>();
+            int created = commitAdmission(template, () -> admitLocked(template, new LinkedHashMap<>(missing), decisions, baseline));
+            outcomes.putAll(decisions);
+            metrics.record("accepted", created);
+        } finally {
+            metrics.duration("admission", started);
+        }
+    }
+
+    private void admitSeparately(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        for (var request : missing.values()) {
+            if (outcomes.containsKey(request.identity())) {
+                continue;
+            }
+            try {
+                outcomes.put(request.identity(), new Outcome(acceptOne(template, request), null));
+            } catch (RuntimeException failure) {
+                if (failure instanceof BizException business && business.getCode() != ResultCode.SYSTEM_ERROR.getCode()) {
+                    outcomes.put(request.identity(), new Outcome(null, business));
+                } else {
+                    missing.keySet().forEach(key -> outcomes.putIfAbsent(key, new Outcome(null, failure)));
+                    return;
+                }
+            }
+        }
+    }
+
+    private static Outcome reused(CouponIssue issue) {
+        return new Outcome(new Acceptance(issue, false), null);
+    }
+
+    private void loadExisting(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        for (var issue : issues.requests(template, List.copyOf(missing.keySet()))) {
+            var key = new RequestKey(issue.userId(), issue.requestKey());
+            if (issue.templateId() != template || missing.remove(key) == null) {
+                throw new DataIntegrityViolationException("Unexpected coupon request identity");
+            }
+            outcomes.put(key, reused(issue));
+        }
+    }
+
+    private record AdmissionQuota(long pending, Map<Long, Long> ordinals) { }
+
+    private AdmissionQuota readQuota(long template, List<Long> buyers) {
+        var unresolved = new HashSet<>(buyers);
+        var ordinals = new HashMap<Long, Long>();
+        Long pending = null;
+        for (var row : issues.batchQuota(template, buyers)) {
+            if (row == null) {
+                throw new DataIntegrityViolationException("Missing quota row");
+            }
+            if (row.userId() == null) {
+                if (pending != null || row.lastOrdinal() != null || row.pending() == null || row.pending() < 0) {
+                    throw new DataIntegrityViolationException("Invalid pending total");
+                }
+                pending = row.pending();
+            } else {
+                if (!unresolved.remove(row.userId()) || row.pending() != null
+                        || row.lastOrdinal() == null || row.lastOrdinal() <= 0) {
+                    throw new DataIntegrityViolationException("Invalid buyer quota");
+                }
+                ordinals.put(row.userId(), row.lastOrdinal());
+            }
+        }
+        if (pending == null) {
+            throw new DataIntegrityViolationException("Missing pending total");
+        }
+        try {
+            batchQuotaHits.increment();
+        } catch (RuntimeException ignored) {
+        }
+        return new AdmissionQuota(pending, ordinals);
+    }
+
+    private int admitLocked(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                            Map<Long, Long> baseline) {
+        var current = templates.findForPublish(template);
+        var quota = batchQuotaRead && current != null
+                ? readQuota(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList()) : null;
+        if (quota == null || !quota.ordinals().isEmpty()) {
+            loadExisting(template, missing, outcomes);
+        }
+        if (missing.isEmpty()) {
+            return 0;
+        }
+        var now = LocalDateTime.now();
+        var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
+        if (unavailable != null) {
+            missing.keySet().forEach(key -> outcomes.put(key, new Outcome(null, new BizException(unavailable))));
+            return 0;
+        }
+        long available = quota == null ? remaining(current) : (long) current.getTotal() - current.getReceived() - quota.pending();
+        Map<Long, Long> positions;
+        if (available <= 0) {
+            positions = Map.of();
+        } else if (quota != null) {
+            positions = new HashMap<>(baseline);
+            quota.ordinals().forEach((buyer, ordinal) -> positions.merge(buyer, ordinal, Math::max));
+        } else {
+            positions = positions(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList(), baseline);
+        }
+        var candidates = new ArrayList<CouponIssue>();
+        for (var request : missing.values()) {
+            var key = request.identity();
+            long position = positions.getOrDefault(request.buyer(), 0L);
+            if (available <= 0 || position >= current.getPerUserLimit()) {
+                var reason = available <= 0 ? ResultCode.COUPON_SOLD_OUT : ResultCode.COUPON_LIMIT_EXCEEDED;
+                outcomes.put(key, new Outcome(null, new BizException(reason)));
+                continue;
+            }
+            var issue = candidate(current, request, now, Math.addExact(position, 1L));
+            candidates.add(issue);
+            outcomes.put(key, new Outcome(new Acceptance(issue, true), null));
+            positions.put(request.buyer(), issue.userOrdinal());
+            available--;
+        }
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        persist(candidates);
+        long beforeReserve = available + candidates.size();
+        reserveCandidates(candidates, current.getPerUserLimit(), beforeReserve);
+        return candidates.size();
+    }
+
+    private CouponIssue candidate(CouponTemplate current, Request request, LocalDateTime now, long ordinal) {
+        var message = CouponIssueSnapshot.create(current, request.buyer(), ids.nextId(), now.withNano(0), request.traceId());
+        return makeIssue(message, request.key(), ordinal);
+    }
+
+    private void reserveCandidates(List<CouponIssue> candidates, int limit, long initialAvailable) {
+        if (candidates.size() == 1) {
+            reserveCandidate(candidates.get(0), limit, initialAvailable);
+            return;
+        }
+        try {
+            holds.reserveBatch(candidates, limit, initialAvailable);
+        } catch (CouponIssueHolds.BatchRefusal refused) {
+            var issue = refused.issue();
+            throw new HoldRefused(new RequestKey(issue.userId(), issue.requestKey()), refused.refusal());
+        }
+    }
+
+    private void reserveCandidate(CouponIssue issue, int limit, long available) {
+        try {
+            holds.reserve(issue, limit, available);
+        } catch (BizException rejection) {
+            int code = rejection.getCode();
+            if (code == ResultCode.COUPON_NOT_STARTED.getCode() || code == ResultCode.COUPON_LIMIT_EXCEEDED.getCode()
+                    || code == ResultCode.COUPON_SOLD_OUT.getCode()) {
+                throw new HoldRefused(new RequestKey(issue.userId(), issue.requestKey()), rejection);
+            }
+            throw rejection;
+        }
+    }
+
+    public CouponIssue lookup(long template, long buyer, String key) {
+        return issues.request(template, buyer, key);
+    }
+
+    public CouponClaimReceipt receipt(long template, long buyer, String key) {
+        var row = issues.receiptStatus(template, buyer, key);
+        return row == null ? null : CouponClaimReceipt.of(row.claimId(), row.delivered());
+    }
+
+    public Acceptance accept(long template, long buyer, String key) {
+        return acceptOne(template, new Request(buyer, key, TraceIdSupport.currentOrNew()));
+    }
+
+    private Acceptance acceptOne(long template, Request request) {
+        long buyer = request.buyer();
+        String key = request.key();
+        CouponIssue previous = lookup(template, buyer, key);
+        if (previous != null) {
+            return new Acceptance(previous, false);
+        }
+        long baseline = admissionCounts(template, List.of(buyer)).getOrDefault(buyer, 0L);
+        long started = System.nanoTime();
+        try {
+            var result = commitAdmission(template, () -> {
+                var current = lock(template);
+                var quota = issues.quota(template, buyer, key);
+                if (quota.previousClaim() != null) {
+                    CouponIssue original = lookup(template, buyer, key);
+                    if (original == null || original.claimId() != quota.previousClaim()) {
+                        throw new DataIntegrityViolationException("Inconsistent claim at admission");
+                    }
+                    return new Acceptance(original, false);
+                }
+                var now = LocalDateTime.now();
+                var unavailable = unavailableReason(current, now);
+                if (unavailable != null) {
+                    throw new BizException(unavailable);
+                }
+                long available = (long) current.getTotal() - current.getReceived() - quota.pending();
+                if (available <= 0) {
+                    throw new BizException(ResultCode.COUPON_SOLD_OUT);
+                }
+                long ordinal = Math.addExact(Math.max(baseline, quota.lastOrdinal()), 1L);
+                if (ordinal > current.getPerUserLimit()) {
+                    throw new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+                }
+                var issue = candidate(current, request, now, ordinal);
+                persist(List.of(issue));
+                holds.reserve(issue, current.getPerUserLimit(), available);
+                return new Acceptance(issue, true);
+            });
+            if (result.created()) {
+                metrics.record("accepted", 1);
+            }
+            return result;
+        } finally {
+            metrics.duration("admission", started);
+        }
+    }
+
+    private CouponTemplate lock(long template) {
+        var current = templates.findForPublish(template);
+        if (current == null) {
+            throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+        }
+        return current;
+    }
+
+    private ResultCode unavailableReason(CouponTemplate template, LocalDateTime now) {
+        if (template.getStatus() == CouponEnums.TEMPLATE_ENDED || !now.isBefore(template.getEndTime())) {
+            return ResultCode.COUPON_ENDED;
+        }
+        if (template.getStatus() != CouponEnums.TEMPLATE_ACTIVE || now.isBefore(template.getStartTime())) {
+            return ResultCode.COUPON_NOT_STARTED;
+        }
+        return null;
+    }
+
+    private long remaining(CouponTemplate current) {
+        return (long) current.getTotal() - current.getReceived() - issues.pending(current.getId());
+    }
+
+    private Map<Long, Long> positions(long template, List<Long> users, Map<Long, Long> baseline) {
+        var positions = new HashMap<>(baseline);
+        for (var row : issues.positions(template, users)) {
+            positions.merge(row.userId(), row.total(), Math::max);
+        }
+        return positions;
+    }
+
+    private CouponIssue makeIssue(CouponClaimMessage message, String key, long ordinal) {
+        return new CouponIssue(message.getId(), message.getTemplateId(), message.getUserId(), message.getMerchantId(),
+                key, ordinal, snapshots.encode(message),
+                TraceIdSupport.normalizeOrCreate(TraceIdSupport.isValid(message.getOriginTraceId())
+                        ? message.getOriginTraceId() : MDC.get(CommonConstant.MDC_TRACE_ID)), 0, false);
+    }
+
+    public List<CouponIssue> registerLegacy(long template, List<CouponClaimMessage> batch) {
+        var requests = distinct(template, batch);
+        var tracked = requests.values().stream().filter(m -> Boolean.TRUE.equals(m.getReservationTracked()))
+                .map(CouponClaimMessage::getId).toList();
+        var proof = reservations.snapshots(template, tracked);
+        for (var message : proof.entrySet()) {
+            CouponIssueSnapshot.verify(requests.get(message.getKey()), message.getValue());
+        }
+        var users = requests.values().stream().map(CouponClaimMessage::getUserId).distinct().toList();
+        var baseline = wallet.counts(template, users);
+        var present = wallet.existing(List.copyOf(requests.values()));
+        var registered = transactions.commit(() -> registerLocked(template, requests, users, baseline, present, proof));
+        metrics.record("accepted", registered.created());
+        return registered.rows();
+    }
+
+    private record Registration(List<CouponIssue> rows, int created) { }
+
+    private Registration registerLocked(long template, Map<Long, CouponClaimMessage> requests, List<Long> users,
+                                        Map<Long, Long> baseline, Map<Long, UserCoupon> present,
+                                        Map<Long, CouponClaimMessage> proof) {
+        var current = lock(template);
+        var previous = byId(List.copyOf(requests.keySet()));
+        var positions = positions(template, users, baseline);
+        var fresh = new ArrayList<CouponIssue>();
+        var result = new ArrayList<CouponIssue>();
+        for (var request : requests.values()) {
+            CouponIssue entry = previous.get(request.getId());
+            if (entry == null) {
+                if (Boolean.TRUE.equals(request.getReservationTracked()) && !proof.containsKey(request.getId())) {
+                    throw new DataIntegrityViolationException("Missing original coupon reservation");
+                }
+                if (present.containsKey(request.getId())) {
+                    CouponIssueSnapshot.verify(request, present.get(request.getId()));
+                    throw new DataIntegrityViolationException("Historical coupon requires reviewed issuance evidence");
+                }
+                long ordinal = positions.merge(request.getUserId(), 1L, Math::addExact);
+                if (ordinal > current.getPerUserLimit() || !Objects.equals(current.getMerchantId(), request.getMerchantId())) {
+                    throw new DataIntegrityViolationException("Coupon reservation conflicts with issuer or user limit");
+                }
+                entry = makeIssue(request, null, ordinal);
+                fresh.add(entry);
+            } else {
+                verifyIdentity(entry, request, false);
+            }
+            result.add(entry);
+        }
+        if (!fresh.isEmpty()) {
+            if (remaining(current) < fresh.size()) {
+                throw new DataIntegrityViolationException("Coupon issuance exceeds capacity");
+            }
+            persist(fresh);
+        }
+        return new Registration(result, fresh.size());
+    }
+
+    public List<CouponIssue> registered(long template, List<CouponClaimMessage> messages) {
+        var requests = distinct(template, messages);
+        var previous = byId(List.copyOf(requests.keySet()));
+        var entries = new ArrayList<CouponIssue>();
+        for (var request : requests.values()) {
+            var entry = previous.get(request.getId());
+            verifyIdentity(entry, request, true);
+            entries.add(entry);
+        }
+        return entries;
+    }
+
+    private Map<Long, CouponIssue> byId(List<Long> ids) {
+        return issues.entries(ids).stream().collect(Collectors.toMap(CouponIssue::claimId, Function.identity()));
+    }
+
+    private Map<Long, CouponClaimMessage> distinct(long template, List<CouponClaimMessage> messages) {
+        var requests = new LinkedHashMap<Long, CouponClaimMessage>();
+        for (var message : messages) {
+            if (message == null || message.getId() == null || message.getUserId() == null
+                    || !Objects.equals(message.getTemplateId(), template)
+                    || !Objects.equals(message.getStatus(), CouponEnums.COUPON_UNUSED)
+                    || message.getCreateTime() == null || message.getExpireTime() == null) {
+                throw new DataIntegrityViolationException("Missing coupon identity");
+            }
+            var previous = requests.putIfAbsent(message.getId(), message);
+            if (previous != null) {
+                CouponIssueSnapshot.verify(message, previous);
+            }
+        }
+        return requests;
+    }
+
+    private void verifyIdentity(CouponIssue entry, CouponClaimMessage request, boolean keyed) {
+        if (entry == null || keyed != (entry.requestKey() != null)) {
+            throw new DataIntegrityViolationException("Unknown coupon issuance or incompatible protocol");
+        }
+        CouponIssueSnapshot.verify(request, snapshots.decode(entry));
+    }
+
+    private void persist(List<CouponIssue> rows) {
+        if (issues.insert(rows) != rows.size()) {
+            throw new DataIntegrityViolationException("Missing coupon issuance inserts");
+        }
+    }
+
+    public int confirm(long template, List<Long> ids) {
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        var ticket = new ConfirmTicket(List.copyOf(ids));
+        synchronized (confirmLanes) {
+            var lane = confirmLanes.get(template);
+            if (lane == null) {
+                lane = new ArrayDeque<>();
+                confirmLanes.put(template, lane);
+                ticket.promote();
+            }
+            lane.addLast(ticket);
+        }
+        ticket.ready.acquireUninterruptibly();
+        if (ticket.leader) {
+            long started = System.nanoTime();
+            templateGate.run(template, () -> {
+                metrics.observeWait("confirmation_gate", started);
+                runConfirmBatch(template, takeConfirmBatch(template));
+            });
+        }
+        if (ticket.failure instanceof RuntimeException exception) {
+            throw exception;
+        }
+        if (ticket.failure instanceof Error error) {
+            throw error;
+        }
+        if (ticket.fallback) {
+            return confirmSingle(template, ticket.ids, false);
+        }
+        return ticket.credited;
+    }
+
+    private List<ConfirmTicket> takeConfirmBatch(long template) {
+        synchronized (confirmLanes) {
+            var lane = confirmLanes.get(template);
+            var batch = new ArrayList<ConfirmTicket>();
+            int totalIds = 0;
+            while (!lane.isEmpty()) {
+                var next = lane.peekFirst();
+                if (!batch.isEmpty() && totalIds + next.ids.size() > CONFIRM_BATCH_LIMIT) {
+                    break;
+                }
+                batch.add(lane.removeFirst());
+                totalIds += next.ids.size();
+            }
+            return batch;
+        }
+    }
+
+    private void runConfirmBatch(long template, List<ConfirmTicket> batch) {
+        try {
+            if (batch.size() == 1) {
+                var single = batch.get(0);
+                single.credited = confirmSingle(template, single.ids, true);
+            } else {
+                var merged = new LinkedHashSet<Long>();
+                int rawCount = 0;
+                for (var ticket : batch) {
+                    rawCount += ticket.ids.size();
+                    merged.addAll(ticket.ids);
+                }
+                if (merged.size() != rawCount) {
+                    markFallback(batch);
+                } else {
+                    var distinctIds = List.copyOf(merged);
+                    if (optimisticConfirm) {
+                        var confirmed = tryOptimisticConfirm(template, distinctIds);
+                        if (confirmed.isPresent() && confirmed.getAsInt() == distinctIds.size()) {
+                            creditTickets(batch);
+                        } else {
+                            markFallback(batch);
+                        }
+                    } else {
+                        int changed = confirmMergedOrFallback(template, distinctIds);
+                        if (changed == distinctIds.size()) {
+                            creditTickets(batch);
+                        } else {
+                            markFallback(batch);
+                        }
+                    }
+                }
+            }
+        } catch (PartialConfirmSplit split) {
+            if (batch.size() == 1) {
+                batch.get(0).failure = split;
+            } else {
+                markFallback(batch);
+            }
+        } catch (RuntimeException failure) {
+            if (batch.size() > 1 && (failure instanceof ConfirmationClockDeferred || isDeterministicConfirmConflict(failure))) {
+                markFallback(batch);
+            } else {
+                for (var ticket : batch) {
+                    ticket.failure = failure;
+                }
+            }
+        } catch (Error error) {
+            for (var ticket : batch) {
+                ticket.failure = error;
+            }
+            throw error;
+        } finally {
+            synchronized (confirmLanes) {
+                var lane = confirmLanes.get(template);
+                if (lane.isEmpty()) {
+                    confirmLanes.remove(template);
+                } else {
+                    lane.getFirst().promote();
+                }
+            }
+            for (int index = 1; index < batch.size(); index++) {
+                batch.get(index).ready.release();
+            }
+        }
+    }
+
+    private int confirmMergedOrFallback(long template, List<Long> distinctIds) {
+        return transactions.commit(() -> {
+            if (templates.lockForConfirmation(template) == null) {
+                throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+            }
+            int changed = issues.confirm(template, distinctIds);
+            if (changed != distinctIds.size()) {
+                var proof = byId(distinctIds);
+                if (proof.size() == distinctIds.size() && proof.values().stream().allMatch(row -> row.templateId() == template)) {
+                    checkConfirmationClock(template, proof);
+                }
+                throw new PartialConfirmSplit();
+            }
+            if (changed > 0 && templates.incrReceivedBy(template, changed) != 1) {
+                throw new DataIntegrityViolationException("Coupon confirmation exceeds template capacity");
+            }
+            return changed;
+        });
+    }
+
+    private static boolean isDeterministicConfirmConflict(RuntimeException failure) {
+        if (failure instanceof DataIntegrityViolationException) {
+            return true;
+        }
+        return failure instanceof BizException biz && biz.getCode() != ResultCode.SYSTEM_ERROR.getCode();
+    }
+
+    private static final class PartialConfirmSplit extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    static final class ConfirmationClockDeferred extends TransientDataAccessResourceException {
+        private static final long serialVersionUID = 1L;
+
+        ConfirmationClockDeferred() {
+            super("Issuer clock precedes coupon acceptance");
+        }
+    }
+
+    private void checkConfirmationClock(long template, Map<Long, CouponIssue> proof) {
+        int deferred = 0;
+        for (var row : proof.values()) {
+            if (row.templateId() == template && !row.delivered()) {
+                deferred++;
+            }
+        }
+        if (deferred > 0) {
+            metrics.record("confirmation_clock_deferred", deferred);
+            throw new ConfirmationClockDeferred();
+        }
+    }
+
+    private static void creditTickets(List<ConfirmTicket> batch) {
+        for (var ticket : batch) {
+            ticket.credited = ticket.ids.size();
+        }
+    }
+
+    private static void markFallback(List<ConfirmTicket> batch) {
+        for (var ticket : batch) {
+            ticket.fallback = true;
+        }
+    }
+
+    private static boolean isDistinctBatch(List<Long> ids) {
+        if (ids.isEmpty()) {
+            return false;
+        }
+        var seen = new HashSet<Long>(Math.max(16, ids.size() * 2));
+        for (var id : ids) {
+            if (id == null || !seen.add(id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private OptionalInt tryOptimisticConfirm(long template, List<Long> ids) {
+        if (!isDistinctBatch(ids)) {
+            return OptionalInt.empty();
+        }
+        try {
+            int changed = transactions.commit(() -> {
+                if (templates.incrReceivedBy(template, ids.size()) != 1) {
+                    throw new OptimisticConfirmFallback();
+                }
+                int updated = issues.confirm(template, ids);
+                if (updated != ids.size()) {
+                    throw new OptimisticConfirmFallback();
+                }
+                return updated;
+            });
+            recordOptimisticConfirmHit(changed);
+            return OptionalInt.of(changed);
+        } catch (OptimisticConfirmFallback fallback) {
+            return OptionalInt.empty();
+        }
+    }
+
+    private static final class OptimisticConfirmFallback extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
+    private int confirmSingle(long template, List<Long> ids, boolean allowOptimistic) {
+        return templateGate.call(template, () -> {
+            if (allowOptimistic && optimisticConfirm) {
+                var confirmed = tryOptimisticConfirm(template, ids);
+                if (confirmed.isPresent()) {
+                    return confirmed.getAsInt();
+                }
+            }
+            return confirmSingleLegacy(template, ids);
+        });
+    }
+
+    private int confirmSingleLegacy(long template, List<Long> ids) {
+        return transactions.commit(() -> {
+            if (templates.lockForConfirmation(template) == null) {
+                throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+            }
+            int changed = issues.confirm(template, ids);
+            if (changed != ids.size()) {
+                var proof = byId(ids);
+                if (proof.size() != ids.size() || proof.values().stream().anyMatch(row -> row.templateId() != template)) {
+                    throw new DataIntegrityViolationException("Incomplete issuance confirmation");
+                }
+                checkConfirmationClock(template, proof);
+            }
+            if (changed > 0 && templates.incrReceivedBy(template, changed) != 1) {
+                throw new DataIntegrityViolationException("Coupon confirmation exceeds template capacity");
+            }
+            return changed;
+        });
+    }
+
+    public List<CouponIssue> lease(int size) {
+        return transactions.commit(() -> {
+            var rows = issues.due(size);
+            if (!rows.isEmpty() && issues.lease(rows.stream().map(CouponIssue::claimId).toList()) != rows.size()) {
+                throw new DataIntegrityViolationException("Incomplete coupon issuance lease");
+            }
+            return rows;
+        });
+    }
+
+    int queuedConfirmations(long template) {
+        synchronized (confirmLanes) {
+            var lane = confirmLanes.get(template);
+            return lane == null ? 0 : lane.size();
+        }
+    }
+}

@@ -2,10 +2,11 @@ package com.mall.common.cache;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.mall.common.cache.CacheReadMetrics.Outcome;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.connection.RedisConnectionFactory;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -16,6 +17,7 @@ import org.springframework.stereotype.Component;
 import java.io.Serializable;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
 /**
@@ -27,8 +29,7 @@ import java.util.function.Supplier;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
-public class MultiLevelCache {
+public final class MultiLevelCache {
 
     public static final String INVALIDATE_CHANNEL = "mall:cache:invalidate";
     private static final Duration LOCAL_TTL = Duration.ofSeconds(10);
@@ -45,6 +46,9 @@ public class MultiLevelCache {
     private final RedisTemplate<String, Object> redisTemplate;
     private final StringRedisTemplate stringRedisTemplate;
     private final RedisConnectionFactory connectionFactory;
+    private final ConditionalCacheWrites writes;
+    private final CacheReadMetrics metrics;
+    private final Semaphore fallback;
 
     private final Cache<String, Object> localCache = Caffeine.newBuilder()
             .expireAfterWrite(LOCAL_TTL)
@@ -53,6 +57,20 @@ public class MultiLevelCache {
 
     private final Object[] stripeLocks = initStripeLocks();
     private volatile RedisMessageListenerContainer listenerContainer;
+
+    public MultiLevelCache(RedisTemplate<String, Object> redisTemplate, StringRedisTemplate stringRedisTemplate,
+                           RedisConnectionFactory connectionFactory, ConditionalCacheWrites writes, CacheReadMetrics metrics,
+                           @Value("${mall.cache.detail-fallback-concurrency:4}") int fallbackConcurrency) {
+        if (fallbackConcurrency < 0) {
+            throw new IllegalArgumentException("Detail fallback concurrency cannot be negative");
+        }
+        this.redisTemplate = redisTemplate;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.connectionFactory = connectionFactory;
+        this.writes = writes;
+        this.metrics = metrics;
+        fallback = new Semaphore(fallbackConcurrency);
+    }
 
     private static Object[] initStripeLocks() {
         Object[] locks = new Object[LOCK_STRIPES];
@@ -68,7 +86,9 @@ public class MultiLevelCache {
         container.setConnectionFactory(connectionFactory);
         container.addMessageListener((message, pattern) -> {
             String key = new String(message.getBody(), StandardCharsets.UTF_8);
-            localCache.invalidate(key);
+            synchronized (stripe(key)) {
+                localCache.invalidate(key);
+            }
             log.debug("本地缓存失效 key={}", key);
         }, new ChannelTopic(INVALIDATE_CHANNEL));
         container.afterPropertiesSet();
@@ -93,45 +113,99 @@ public class MultiLevelCache {
     public <T> T get(String key, Class<T> type, Supplier<T> loader, Duration ttl) {
         Object local = localCache.getIfPresent(key);
         if (local != null) {
-            return unwrap(local, type);
+            return hit(local, type, Outcome.LOCAL);
         }
-        Object remote = redisTemplate.opsForValue().get(key);
-        if (remote != null) {
-            localCache.put(key, remote);
-            return unwrap(remote, type);
-        }
-        Object lock = stripeLocks[Math.floorMod(key.hashCode(), LOCK_STRIPES)];
-        synchronized (lock) {
-            // Double-Check：等待锁期间其他线程可能已完成回源
+        synchronized (stripe(key)) {
             local = localCache.getIfPresent(key);
             if (local != null) {
-                return unwrap(local, type);
+                return hit(local, type, Outcome.COALESCED);
             }
-            remote = redisTemplate.opsForValue().get(key);
-            if (remote != null) {
-                localCache.put(key, remote);
-                return unwrap(remote, type);
+            String ticket;
+            try {
+                Object remote = redisTemplate.opsForValue().get(key);
+                if (remote != null) {
+                    T result = hit(remote, type, Outcome.REMOTE);
+                    localCache.put(key, remote);
+                    return result;
+                }
+                ticket = writes.begin(key);
+            } catch (RuntimeException failure) {
+                metrics.detail(Outcome.READ_ERROR);
+                return loadWithoutCache(loader, failure);
             }
-            T loaded = loader.get();
+            T loaded = load(loader);
             Object toStore = loaded == null ? NULL_MARKER : loaded;
-            redisTemplate.opsForValue().set(key, toStore, loaded == null ? NULL_TTL : ttl);
-            localCache.put(key, toStore);
+            try {
+                if (writes.fill(key, ticket, toStore, loaded == null ? NULL_TTL : ttl)) {
+                    localCache.put(key, toStore);
+                } else {
+                    metrics.detail(Outcome.STALE_FILL);
+                }
+            } catch (RuntimeException failure) {
+                metrics.detail(Outcome.WRITE_ERROR);
+                log.debug("Cache fill failed for key={}", key, failure);
+            }
             return loaded;
         }
     }
 
-    /** 失效：删 Redis + 广播所有实例清本地 */
+    private <T> T loadWithoutCache(Supplier<T> loader, RuntimeException failure) {
+        if (!fallback.tryAcquire()) {
+            metrics.detail(Outcome.FALLBACK_BUSY);
+            throw failure;
+        }
+        try {
+            metrics.detail(Outcome.FALLBACK);
+            return load(loader);
+        } finally {
+            fallback.release();
+        }
+    }
+
+    private <T> T load(Supplier<T> loader) {
+        metrics.detail(Outcome.DATABASE);
+        try {
+            T loaded = loader.get();
+            if (loaded == null) {
+                metrics.detail(Outcome.EMPTY);
+            }
+            return loaded;
+        } catch (RuntimeException failure) {
+            metrics.detail(Outcome.DATABASE_ERROR);
+            throw failure;
+        }
+    }
+
+    private Object stripe(String key) {
+        return stripeLocks[Math.floorMod(key.hashCode(), LOCK_STRIPES)];
+    }
+
     public void invalidate(String key) {
-        redisTemplate.delete(key);
-        localCache.invalidate(key);
+        synchronized (stripe(key)) {
+            localCache.invalidate(key);
+            try {
+                writes.remove(key);
+            } catch (RuntimeException failure) {
+                metrics.detail(Outcome.EVICTION_ERROR);
+                throw failure;
+            }
+        }
         try {
             stringRedisTemplate.convertAndSend(INVALIDATE_CHANNEL, key);
         } catch (Exception e) {
+            metrics.detail(Outcome.EVICTION_ERROR);
             log.warn("缓存失效广播失败 key={}，本地已清理，其他实例最多脏读 10s", key, e);
         }
     }
 
-    private <T> T unwrap(Object value, Class<T> type) {
-        return value instanceof NullValue ? null : type.cast(value);
+    private <T> T hit(Object value, Class<T> type, Outcome source) {
+        if (value instanceof NullValue) {
+            metrics.detail(source);
+            metrics.detail(Outcome.EMPTY);
+            return null;
+        }
+        T result = type.cast(value);
+        metrics.detail(source);
+        return result;
     }
 }

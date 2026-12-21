@@ -6,6 +6,7 @@ import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
+import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.RefundCouponBinding;
 import com.mall.common.pricing.CouponPricing;
@@ -17,12 +18,22 @@ import com.mall.coupon.domain.entity.CouponSettlement;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.exception.RefundOrderConflict;
+import com.mall.coupon.domain.model.CouponLockPrefetch;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.CouponSettlementMapper;
+import com.mall.coupon.mapper.CouponSettlementMapper.SettlementKey;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponSettlementService;
+import com.mall.coupon.service.impl.CouponLockMetrics.Outcome;
+import com.mall.coupon.service.impl.CouponLockMetrics.Path;
+import com.mall.coupon.service.impl.CouponLockMetrics.Result;
+import com.mall.coupon.service.impl.CouponLockMetrics.Stage;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionDefinition;
@@ -31,17 +42,21 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
+import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
 @Service
-public class CouponSettlementServiceImpl implements CouponSettlementService {
+public final class CouponSettlementServiceImpl implements CouponSettlementService {
 
     private static final long LOCK_TIMEOUT_MINUTES = 20L;
     private static final int SWEEP_BATCH_SIZE = 100;
@@ -55,9 +70,43 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     private final Clock couponClock;
     private final OrderFeignClient orderFeignClient;
     private final UserCouponCacheService userCouponCacheService;
+    private final DataSource dataSource;
+    private final CouponLockMetrics lockMetrics;
+    private final boolean combinedPrefetchEnabled;
     private SweepCursor nextSweep;
 
     private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
+
+    private static final class TxTrace {
+        private final boolean joinedOuter;
+        private final long txStart;
+        private Result txResult = Result.ERROR;
+        private long txNanos;
+        private boolean txError;
+        private boolean insertRecorded;
+        private Result insertResult;
+        private long insertNanos;
+        private boolean casRecorded;
+        private Result casResult;
+        private long casNanos;
+
+        private TxTrace(boolean joinedOuter, long txStart) {
+            this.joinedOuter = joinedOuter;
+            this.txStart = txStart;
+        }
+
+        private void recordInsert(Result result, long nanos) {
+            this.insertRecorded = true;
+            this.insertResult = result;
+            this.insertNanos = nanos;
+        }
+
+        private void recordCas(Result result, long nanos) {
+            this.casRecorded = true;
+            this.casResult = result;
+            this.casNanos = nanos;
+        }
+    }
 
     @Autowired
     public CouponSettlementServiceImpl(
@@ -66,9 +115,51 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             IdGenerator idGenerator,
             TransactionTemplate transactionTemplate,
             OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            ObjectProvider<DataSource> dataSourceProvider,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            @Value("${mall.coupon.lock.combined-prefetch:false}") boolean combinedPrefetchEnabled) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, Clock.systemDefaultZone(),
+                dataSourceProvider == null ? null : dataSourceProvider.getIfAvailable(),
+                resolveMeterRegistry(meterRegistryProvider),
+                combinedPrefetchEnabled);
+    }
+
+    public CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            ObjectProvider<DataSource> dataSourceProvider,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, dataSourceProvider, meterRegistryProvider, false);
+    }
+
+    public CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
             UserCouponCacheService userCouponCacheService) {
-        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient, userCouponCacheService,
-                Clock.systemDefaultZone());
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, Clock.systemDefaultZone(), null, null, false);
+    }
+
+    public CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            MeterRegistry meterRegistry) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, Clock.systemDefaultZone(), null, meterRegistry, false);
     }
 
     CouponSettlementServiceImpl(
@@ -79,6 +170,48 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             OrderFeignClient orderFeignClient,
             UserCouponCacheService userCouponCacheService,
             Clock couponClock) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, couponClock, null, null, false);
+    }
+
+    CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            Clock couponClock,
+            MeterRegistry meterRegistry) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, couponClock, null, meterRegistry, false);
+    }
+
+    CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            Clock couponClock,
+            MeterRegistry meterRegistry,
+            boolean combinedPrefetchEnabled) {
+        this(settlementMapper, userCouponMapper, idGenerator, transactionTemplate, orderFeignClient,
+                userCouponCacheService, couponClock, null, meterRegistry, combinedPrefetchEnabled);
+    }
+
+    private CouponSettlementServiceImpl(
+            CouponSettlementMapper settlementMapper,
+            UserCouponMapper userCouponMapper,
+            IdGenerator idGenerator,
+            TransactionTemplate transactionTemplate,
+            OrderFeignClient orderFeignClient,
+            UserCouponCacheService userCouponCacheService,
+            Clock couponClock,
+            DataSource dataSource,
+            MeterRegistry meterRegistry,
+            boolean combinedPrefetchEnabled) {
         this.settlementMapper = settlementMapper;
         this.userCouponMapper = userCouponMapper;
         this.idGenerator = idGenerator;
@@ -86,86 +219,186 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         this.orderFeignClient = orderFeignClient;
         this.userCouponCacheService = userCouponCacheService;
         this.couponClock = couponClock;
+        this.dataSource = dataSource;
+        this.lockMetrics = CouponLockMetrics.of(meterRegistry, combinedPrefetchEnabled);
+        this.combinedPrefetchEnabled = combinedPrefetchEnabled;
         expirationTransaction = new TransactionTemplate(
                 Objects.requireNonNull(transactionTemplate.getTransactionManager()), transactionTemplate);
         expirationTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
+    private static MeterRegistry resolveMeterRegistry(ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        if (meterRegistryProvider == null) {
+            return null;
+        }
+        try {
+            return meterRegistryProvider.getIfAvailable();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     @Override
     public CouponLockResult lockCoupon(CouponLockRequest request) {
-        if (request == null
-                || request.getUserId() == null
-                || !StringUtils.hasText(request.getOrderId())
-                || request.getUserCouponId() == null
-                || request.getOrderAmount() == null) {
-            throw new BizException(ResultCode.PARAM_ERROR, "锁券请求参数不完整");
-        }
-        String orderId = request.getOrderId().trim();
-        CouponSettlement existed = findLock(request, orderId);
-        if (existed != null) {
-            return replayLock(existed, request, orderId, null);
-        }
-
-        UserCoupon coupon = loadOwnedCoupon(request.getUserCouponId(), request.getUserId());
-        CouponPricing.requireMerchant(coupon.getMerchantId(), request.getMerchantId());
-        int couponStatus = coupon.getStatus() == null ? -1 : coupon.getStatus();
-        rejectExpiredCoupon(coupon);
-        if (couponStatus == CouponEnums.COUPON_LOCKED) {
-            throw new BizException(ResultCode.COUPON_LOCKED);
-        }
-        if (couponStatus != CouponEnums.COUPON_UNUSED) {
-            throw new BizException(ResultCode.COUPON_ALREADY_USED);
-        }
-
-        CouponPricingResult priced = CouponPricing.calculate(
-                ruleOf(coupon), request.getOrderAmount(), request.getProductCode());
-
-        LocalDateTime now = LocalDateTime.now();
-        CouponSettlement settlement = new CouponSettlement();
-        settlement.setId(idGenerator.nextId());
-        settlement.setUserId(request.getUserId());
-        settlement.setOrderId(orderId);
-        settlement.setUserCouponId(coupon.getId());
-        settlement.setTemplateId(coupon.getTemplateId());
-        settlement.setIssuerMerchantId(coupon.getMerchantId());
-        settlement.setOrderMerchantId(request.getMerchantId());
-        settlement.setStatus(CouponEnums.SETTLEMENT_LOCKED);
-        settlement.setOrderAmount(request.getOrderAmount().setScale(2, RoundingMode.HALF_UP));
-        settlement.setDiscountAmount(priced.discountAmount());
-        settlement.setPayAmount(priced.payAmount());
-        settlement.setLockTime(now);
-        settlement.setCreateTime(now);
-        settlement.setUpdateTime(now);
-
-        boolean locked;
+        long totalStart = lockMetrics.start();
+        boolean totalRecorded = false;
         try {
-            locked = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
-                settlementMapper.insert(settlement);
-                if (userCouponMapper.lockCoupon(coupon.getId(), request.getUserId(), orderId, LocalDateTime.now(couponClock)) == 1) {
-                    return true;
+            if (request == null
+                    || request.getUserId() == null
+                    || !StringUtils.hasText(request.getOrderId())
+                    || request.getUserCouponId() == null
+                    || request.getOrderAmount() == null) {
+                totalRecorded = true;
+                lockMetrics.recordTotal(Path.REJECTED, Outcome.INVALID_INPUT, totalStart);
+                throw new BizException(ResultCode.PARAM_ERROR, "锁券请求参数不完整");
+            }
+            String orderId = request.getOrderId().trim();
+            UserCoupon coupon = null;
+            if (combinedPrefetchEnabled) {
+                CouponLockPrefetch prefetch = loadCombinedPrefetch(request, orderId);
+                if (prefetch != null && prefetch.hasCompleteSettlement()) {
+                    UserCoupon loadedCoupon = prefetch.matchesCoupon(request.getUserId(), request.getUserCouponId())
+                            ? prefetch.toCoupon()
+                            : null;
+                    CouponLockResult replayed = replayLock(prefetch.toSettlement(), request, orderId, loadedCoupon);
+                    totalRecorded = true;
+                    lockMetrics.recordTotal(Path.REPLAY, Outcome.REPLAYED, totalStart);
+                    return replayed;
                 }
-                tx.setRollbackOnly();
-                return false;
-            }));
-        } catch (DuplicateKeyException dup) {
-            return replayLock(findLock(request, orderId), request, orderId, coupon);
-        }
-        if (!locked) {
-            CouponSettlement concurrent = findLock(request, orderId);
-            if (concurrent != null && !settlement.getId().equals(concurrent.getId())) {
-                return replayLock(concurrent, request, orderId, coupon);
+                if (prefetch != null
+                        && !prefetch.hasSettlement()
+                        && prefetch.matchesCoupon(request.getUserId(), request.getUserCouponId())) {
+                    coupon = prefetch.toCoupon();
+                }
             }
-            UserCoupon latest = userCouponMapper.selectForLock(
-                    request.getUserCouponId(), request.getUserId(), LocalDateTime.now(couponClock));
-            if (latest != null) {
-                CouponPricing.requireMerchant(latest.getMerchantId(), request.getMerchantId());
-                rejectExpiredCoupon(latest);
+            if (coupon == null) {
+                CouponSettlement existed = findLock(request, orderId, Stage.LOOKUP_EXISTING);
+                if (existed != null) {
+                    CouponLockResult replayed = replayLock(existed, request, orderId, null);
+                    totalRecorded = true;
+                    lockMetrics.recordTotal(Path.REPLAY, Outcome.REPLAYED, totalStart);
+                    return replayed;
+                }
+                coupon = loadOwnedCoupon(request.getUserCouponId(), request.getUserId());
             }
-            throw new BizException(ResultCode.COUPON_LOCKED);
-        }
+            CouponPricing.requireMerchant(coupon.getMerchantId(), request.getMerchantId());
+            int couponStatus = coupon.getStatus() == null ? -1 : coupon.getStatus();
+            rejectExpiredCoupon(coupon);
+            if (couponStatus == CouponEnums.COUPON_LOCKED) {
+                throw new BizException(ResultCode.COUPON_LOCKED);
+            }
+            if (couponStatus != CouponEnums.COUPON_UNUSED) {
+                throw new BizException(ResultCode.COUPON_ALREADY_USED);
+            }
 
-        onLockCommitted(settlement);
-        return buildLockResult(coupon, priced.discountAmount(), priced.payAmount());
+            CouponPricingResult priced = CouponPricing.calculate(
+                    ruleOf(coupon), request.getOrderAmount(), request.getProductCode());
+
+            LocalDateTime now = LocalDateTime.now();
+            CouponSettlement settlement = new CouponSettlement();
+            settlement.setId(idGenerator.nextId());
+            settlement.setUserId(request.getUserId());
+            settlement.setOrderId(orderId);
+            settlement.setUserCouponId(coupon.getId());
+            settlement.setTemplateId(coupon.getTemplateId());
+            settlement.setIssuerMerchantId(coupon.getMerchantId());
+            settlement.setOrderMerchantId(request.getMerchantId());
+            settlement.setStatus(CouponEnums.SETTLEMENT_LOCKED);
+            settlement.setOrderAmount(request.getOrderAmount().setScale(2, RoundingMode.HALF_UP));
+            settlement.setDiscountAmount(priced.discountAmount());
+            settlement.setPayAmount(priced.payAmount());
+            settlement.setLockTime(now);
+            settlement.setCreateTime(now);
+            settlement.setUpdateTime(now);
+
+            boolean locked = false;
+            boolean duplicateKey = false;
+            final UserCoupon targetCoupon = coupon;
+            TxTrace trace = new TxTrace(TransactionSynchronizationManager.isActualTransactionActive(), lockMetrics.start());
+            try {
+                locked = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
+                    long insertStart = lockMetrics.start();
+                    try {
+                        settlementMapper.insert(settlement);
+                        trace.recordInsert(Result.OK, lockMetrics.elapsed(insertStart));
+                    } catch (DuplicateKeyException dup) {
+                        trace.recordInsert(Result.DUPLICATE_KEY, lockMetrics.elapsed(insertStart));
+                        throw dup;
+                    } catch (RuntimeException | Error err) {
+                        trace.recordInsert(Result.ERROR, lockMetrics.elapsed(insertStart));
+                        throw err;
+                    }
+                    long casStart = lockMetrics.start();
+                    try {
+                        int updated = userCouponMapper.lockCoupon(
+                                targetCoupon.getId(), request.getUserId(), orderId, LocalDateTime.now(couponClock));
+                        long casElapsed = lockMetrics.elapsed(casStart);
+                        if (updated == 1) {
+                            trace.recordCas(Result.OK, casElapsed);
+                            return true;
+                        }
+                        trace.recordCas(Result.MISS, casElapsed);
+                        tx.setRollbackOnly();
+                        return false;
+                    } catch (RuntimeException | Error err) {
+                        trace.recordCas(Result.ERROR, lockMetrics.elapsed(casStart));
+                        throw err;
+                    }
+                }));
+                trace.txResult = locked ? Result.OK : Result.MISS;
+            } catch (DuplicateKeyException dup) {
+                trace.txResult = Result.DUPLICATE_KEY;
+                duplicateKey = true;
+            } catch (RuntimeException | Error txError) {
+                trace.txResult = Result.ERROR;
+                trace.txError = true;
+                throw txError;
+            } finally {
+                trace.txNanos = lockMetrics.elapsed(trace.txStart);
+                publishTxTiming(trace);
+                if (trace.txError) {
+                    totalRecorded = true;
+                    lockMetrics.recordTotal(Path.ERROR, Outcome.TX_ERROR, totalStart);
+                }
+            }
+            if (duplicateKey) {
+                CouponLockResult replayed = replayLock(findLock(request, orderId, Stage.CONCURRENT_RECHECK), request, orderId, coupon);
+                totalRecorded = true;
+                lockMetrics.recordTotal(Path.RACE, Outcome.RACE_REPLAYED, totalStart);
+                return replayed;
+            }
+            if (!locked) {
+                CouponSettlement concurrent = findLock(request, orderId, Stage.CONCURRENT_RECHECK);
+                if (concurrent != null && !settlement.getId().equals(concurrent.getId())) {
+                    CouponLockResult replayed = replayLock(concurrent, request, orderId, coupon);
+                    totalRecorded = true;
+                    lockMetrics.recordTotal(Path.RACE, Outcome.RACE_REPLAYED, totalStart);
+                    return replayed;
+                }
+                UserCoupon latest = loadConcurrentCoupon(request);
+                if (latest != null) {
+                    CouponPricing.requireMerchant(latest.getMerchantId(), request.getMerchantId());
+                    rejectExpiredCoupon(latest);
+                }
+                throw new BizException(ResultCode.COUPON_LOCKED);
+            }
+
+            CouponLockResult result = buildLockResult(coupon, priced.discountAmount(), priced.payAmount());
+            onLockCommitted(settlement);
+            totalRecorded = true;
+            lockMetrics.recordTotal(Path.LOCK, Outcome.LOCKED, totalStart);
+            return result;
+        } catch (BizException ex) {
+            if (!totalRecorded) {
+                lockMetrics.recordTotal(Path.REJECTED, CouponLockMetrics.outcomeFor(ex), totalStart);
+            }
+            throw ex;
+        } catch (RuntimeException | Error ex) {
+            if (!totalRecorded) {
+                lockMetrics.recordTotal(Path.ERROR, Outcome.SYSTEM_ERROR, totalStart);
+            }
+            throw ex;
+        }
     }
 
     private void rejectExpiredCoupon(UserCoupon coupon) {
@@ -191,10 +424,19 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     private void persistExpiration(Long couponId, Long userId) {
-        Integer updated = expirationTransaction.execute(
-                tx -> userCouponMapper.expireUnusedCoupon(couponId, userId, LocalDateTime.now(couponClock)));
-        if (updated != null && updated > 0) {
-            userCouponCacheService.evictUnusedCoupons(userId);
+        long start = lockMetrics.start();
+        try {
+            Integer updated = expirationTransaction.execute(
+                    tx -> userCouponMapper.expireUnusedCoupon(couponId, userId, LocalDateTime.now(couponClock)));
+            if (updated != null && updated > 0) {
+                userCouponCacheService.evictUnusedCoupons(userId);
+                lockMetrics.recordStage(Stage.EXPIRE_TOUCH, Result.OK, start);
+            } else {
+                lockMetrics.recordStage(Stage.EXPIRE_TOUCH, Result.MISS, start);
+            }
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.EXPIRE_TOUCH, Result.ERROR, start);
+            throw ex;
         }
     }
 
@@ -203,7 +445,14 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             log.info("优惠券锁券成功 userId={} couponId={} orderId={} discount={} pay={}",
                     settlement.getUserId(), settlement.getUserCouponId(), settlement.getOrderId(),
                     settlement.getDiscountAmount(), settlement.getPayAmount());
-            userCouponCacheService.evictUnusedCoupons(settlement.getUserId());
+            long evictStart = lockMetrics.start();
+            try {
+                userCouponCacheService.evictUnusedCoupons(settlement.getUserId());
+                lockMetrics.recordStage(Stage.POST_COMMIT_EVICT, Result.OK, evictStart);
+            } catch (RuntimeException | Error ex) {
+                lockMetrics.recordStage(Stage.POST_COMMIT_EVICT, Result.ERROR, evictStart);
+                throw ex;
+            }
         };
         if (hasTransactionSynchronization()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -217,13 +466,68 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         }
     }
 
+    private void publishTxTiming(TxTrace trace) {
+        Runnable publish = () -> lockMetrics.recordTxTiming(
+                trace.joinedOuter, trace.txResult, trace.txNanos,
+                trace.insertRecorded, trace.insertResult, trace.insertNanos,
+                trace.casRecorded, trace.casResult, trace.casNanos);
+        if (trace.joinedOuter && hasTransactionSynchronization()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    publish.run();
+                }
+            });
+        } else {
+            publish.run();
+        }
+    }
+
+    private CouponLockPrefetch loadCombinedPrefetch(CouponLockRequest request, String orderId) {
+        long start = lockMetrics.start();
+        try {
+            CouponLockPrefetch prefetch = settlementMapper.selectLockPrefetch(
+                    request.getUserId(), orderId, request.getUserCouponId(), LocalDateTime.now(couponClock));
+            boolean usable = prefetch != null
+                    && prefetch.matchesCoupon(request.getUserId(), request.getUserCouponId())
+                    && (!prefetch.hasSettlement() || prefetch.hasCompleteSettlement());
+            lockMetrics.recordStage(Stage.COMBINED_PREFETCH, usable ? Result.HIT : Result.MISS, start);
+            return prefetch;
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.COMBINED_PREFETCH, Result.ERROR, start);
+            throw ex;
+        }
+    }
+
     private boolean hasTransactionSynchronization() {
         return TransactionSynchronizationManager.isActualTransactionActive()
                 && TransactionSynchronizationManager.isSynchronizationActive();
     }
 
-    private CouponSettlement findLock(CouponLockRequest request, String orderId) {
-        return settlementMapper.selectByOrderAndCoupon(request.getUserId(), orderId, request.getUserCouponId());
+    private CouponSettlement findLock(CouponLockRequest request, String orderId, Stage stage) {
+        long start = lockMetrics.start();
+        try {
+            CouponSettlement found = settlementMapper.selectByOrderAndCoupon(
+                    request.getUserId(), orderId, request.getUserCouponId());
+            lockMetrics.recordStage(stage, found != null ? Result.HIT : Result.MISS, start);
+            return found;
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(stage, Result.ERROR, start);
+            throw ex;
+        }
+    }
+
+    private UserCoupon loadConcurrentCoupon(CouponLockRequest request) {
+        long start = lockMetrics.start();
+        try {
+            UserCoupon latest = userCouponMapper.selectForLock(
+                    request.getUserCouponId(), request.getUserId(), LocalDateTime.now(couponClock));
+            lockMetrics.recordStage(Stage.CONCURRENT_RECHECK, latest != null ? Result.HIT : Result.MISS, start);
+            return latest;
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.CONCURRENT_RECHECK, Result.ERROR, start);
+            throw ex;
+        }
     }
 
     @Override
@@ -232,6 +536,156 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             return;
         }
         transitionLockedSettlement(userId, orderId.trim(), couponId, CouponEnums.SETTLEMENT_SETTLED, true);
+    }
+
+    @Override
+    public void settleBatchByOrders(List<OrderPaidMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return;
+        }
+        var keyed = new LinkedHashMap<SettlementKey, OrderPaidMessage>();
+        var unkeyed = new ArrayList<OrderPaidMessage>();
+        for (OrderPaidMessage msg : messages) {
+            if (msg == null || !StringUtils.hasText(msg.getOrderId()) || msg.getCouponId() == null) {
+                continue;
+            }
+            if (msg.getUserId() == null) {
+                unkeyed.add(msg);
+            } else {
+                keyed.putIfAbsent(new SettlementKey(msg.getUserId(), msg.getOrderId().trim(), msg.getCouponId()), msg);
+            }
+        }
+        RuntimeException firstFailure = null;
+        for (OrderPaidMessage msg : unkeyed) {
+            try {
+                settleByOrder(msg.getOrderId(), null, msg.getCouponId());
+            } catch (RuntimeException failure) {
+                firstFailure = recordFailure(firstFailure, failure);
+            }
+        }
+        if (keyed.isEmpty()) {
+            if (firstFailure != null) {
+                throw firstFailure;
+            }
+            return;
+        }
+        if (keyed.size() == 1) {
+            var only = keyed.keySet().iterator().next();
+            try {
+                settleByOrder(only.orderId(), only.userId(), only.couponId());
+            } catch (RuntimeException failure) {
+                firstFailure = recordFailure(firstFailure, failure);
+            }
+            if (firstFailure != null) {
+                throw firstFailure;
+            }
+            return;
+        }
+        var routes = dataSource == null ? null : CouponExpirationRoutes.forDataSource(dataSource);
+        var groups = new LinkedHashMap<Object, List<SettlementKey>>();
+        for (var key : keyed.keySet()) {
+            Object shard = routes == null ? 0 : routes.apply(key.userId());
+            groups.computeIfAbsent(shard, ignored -> new ArrayList<>()).add(key);
+        }
+        for (var group : groups.values()) {
+            try {
+                if (group.size() == 1) {
+                    var only = group.get(0);
+                    settleByOrder(only.orderId(), only.userId(), only.couponId());
+                } else {
+                    settleShardGroup(group);
+                }
+            } catch (RuntimeException failure) {
+                firstFailure = recordFailure(firstFailure, failure);
+            }
+        }
+        if (firstFailure != null) {
+            throw firstFailure;
+        }
+    }
+
+    private void settleShardGroup(List<SettlementKey> keys) {
+        List<Long> evictUsers = null;
+        boolean split = false;
+        try {
+            evictUsers = transactionTemplate.execute(tx -> {
+                var users = keys.stream().map(SettlementKey::userId).distinct().toList();
+                var found = settlementMapper.selectByOrdersAndCoupons(users, keys);
+                var byKey = new LinkedHashMap<SettlementKey, CouponSettlement>();
+                for (CouponSettlement row : found) {
+                    if (row.getUserId() != null && row.getOrderId() != null && row.getUserCouponId() != null) {
+                        byKey.putIfAbsent(new SettlementKey(row.getUserId(), row.getOrderId(), row.getUserCouponId()), row);
+                    }
+                }
+                var locked = new ArrayList<CouponSettlement>();
+                var toEvict = new LinkedHashSet<Long>();
+                for (var key : keys) {
+                    var settlement = byKey.get(key);
+                    if (settlement == null) {
+                        toEvict.add(key.userId());
+                        continue;
+                    }
+                    if (Integer.valueOf(CouponEnums.SETTLEMENT_REFUNDED).equals(settlement.getStatus())) {
+                        continue;
+                    }
+                    if (Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(settlement.getStatus())) {
+                        locked.add(settlement);
+                    }
+                    toEvict.add(settlement.getUserId());
+                }
+                if (!locked.isEmpty()) {
+                    var lockedUsers = locked.stream().map(CouponSettlement::getUserId).distinct().toList();
+                    if (settlementMapper.advanceBatchToSettled(lockedUsers, locked) != locked.size()
+                            || userCouponMapper.settleLockedCouponBatch(lockedUsers, locked) != locked.size()) {
+                        tx.setRollbackOnly();
+                        return null;
+                    }
+                }
+                return List.copyOf(toEvict);
+            });
+            if (evictUsers == null) {
+                split = true;
+            }
+        } catch (DataIntegrityViolationException conflict) {
+            split = true;
+        }
+        if (split) {
+            RuntimeException firstFailure = null;
+            for (var key : keys) {
+                try {
+                    settleByOrder(key.orderId(), key.userId(), key.couponId());
+                } catch (RuntimeException failure) {
+                    firstFailure = recordFailure(firstFailure, failure);
+                    if (!isDeterministicSettlementConflict(failure)) {
+                        throw firstFailure;
+                    }
+                }
+            }
+            if (firstFailure != null) {
+                throw firstFailure;
+            }
+            return;
+        }
+        if (!evictUsers.isEmpty()) {
+            userCouponCacheService.evictUnusedCouponsBatch(evictUsers);
+        }
+    }
+
+    private static boolean isDeterministicSettlementConflict(RuntimeException failure) {
+        if (failure instanceof DataIntegrityViolationException || failure instanceof IllegalStateException) {
+            return true;
+        }
+        return failure instanceof BizException biz && biz.getCode() != ResultCode.SYSTEM_ERROR.getCode();
+    }
+
+    private static RuntimeException recordFailure(RuntimeException firstFailure, RuntimeException current) {
+        if (firstFailure == null) {
+            return current;
+        }
+        if (firstFailure != current) {
+            firstFailure.addSuppressed(current);
+        }
+        return firstFailure;
     }
 
     @Override
@@ -492,11 +946,27 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     private UserCoupon loadOwnedCoupon(Long userCouponId, Long userId) {
-        UserCoupon coupon = userCouponMapper.selectForLock(userCouponId, userId, LocalDateTime.now(couponClock));
+        long loadStart = lockMetrics.start();
+        UserCoupon coupon;
+        try {
+            coupon = userCouponMapper.selectForLock(userCouponId, userId, LocalDateTime.now(couponClock));
+            lockMetrics.recordStage(Stage.LOAD_COUPON, coupon != null ? Result.HIT : Result.MISS, loadStart);
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.LOAD_COUPON, Result.ERROR, loadStart);
+            throw ex;
+        }
         if (coupon != null) {
             return coupon;
         }
-        UserCoupon existing = userCouponMapper.selectById(userCouponId);
+        long fallbackStart = lockMetrics.start();
+        UserCoupon existing;
+        try {
+            existing = userCouponMapper.selectById(userCouponId);
+            lockMetrics.recordStage(Stage.LOAD_COUPON_OWNER_CHECK, existing != null ? Result.HIT : Result.MISS, fallbackStart);
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.LOAD_COUPON_OWNER_CHECK, Result.ERROR, fallbackStart);
+            throw ex;
+        }
         if (existing != null && !userId.equals(existing.getUserId())) {
             throw new BizException(ResultCode.COUPON_NOT_OWNED);
         }
@@ -504,8 +974,14 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
     }
 
     private CouponLockResult replayLock(
-            CouponSettlement existed, CouponLockRequest request, String orderId, UserCoupon snapshot) {
-        if (existed == null || !Objects.equals(existed.getUserId(), request.getUserId())
+            CouponSettlement existed,
+            CouponLockRequest request,
+            String orderId,
+            UserCoupon loadedCoupon) {
+        if (existed == null) {
+            throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
+        }
+        if (!Objects.equals(existed.getUserId(), request.getUserId())
                 || !Objects.equals(existed.getOrderId(), orderId)
                 || !Objects.equals(existed.getUserCouponId(), request.getUserCouponId())) {
             throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
@@ -513,9 +989,9 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
         CouponPricing.requireMerchant(existed.getIssuerMerchantId(), request.getMerchantId());
         if (Integer.valueOf(CouponEnums.SETTLEMENT_LOCKED).equals(existed.getStatus())
                 || Integer.valueOf(CouponEnums.SETTLEMENT_SETTLED).equals(existed.getStatus())) {
-            UserCoupon coupon = snapshot != null ? snapshot
-                    : userCouponMapper.selectByIdAndUser(request.getUserCouponId(), request.getUserId());
-            if (coupon == null || !Objects.equals(coupon.getId(), request.getUserCouponId())
+            UserCoupon coupon = loadedCoupon != null ? loadedCoupon : loadReplayCoupon(request);
+            if (coupon == null
+                    || !Objects.equals(coupon.getId(), request.getUserCouponId())
                     || !Objects.equals(coupon.getUserId(), request.getUserId())
                     || !Objects.equals(coupon.getMerchantId(), existed.getIssuerMerchantId())
                     || !Objects.equals(coupon.getTemplateId(), existed.getTemplateId())) {
@@ -524,6 +1000,18 @@ public class CouponSettlementServiceImpl implements CouponSettlementService {
             return buildLockResult(coupon, existed.getDiscountAmount(), existed.getPayAmount());
         }
         throw new BizException(ResultCode.COUPON_SETTLEMENT_CONFLICT);
+    }
+
+    private UserCoupon loadReplayCoupon(CouponLockRequest request) {
+        long start = lockMetrics.start();
+        try {
+            UserCoupon coupon = userCouponMapper.selectByIdAndUser(request.getUserCouponId(), request.getUserId());
+            lockMetrics.recordStage(Stage.REPLAY_LOAD, coupon != null ? Result.HIT : Result.MISS, start);
+            return coupon;
+        } catch (RuntimeException | Error ex) {
+            lockMetrics.recordStage(Stage.REPLAY_LOAD, Result.ERROR, start);
+            throw ex;
+        }
     }
 
     private CouponPricingRule ruleOf(UserCoupon coupon) {

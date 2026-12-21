@@ -24,7 +24,7 @@
         <el-button type="primary" @click="resetAndLoad">搜索</el-button>
         <el-button @click="resetFilters">重置</el-button>
       </div>
-      <el-table :data="records" v-loading="loading" empty-text="暂无模板，点击右上角新建">
+      <el-table :data="records" row-key="id" v-loading="loading" empty-text="暂无模板，点击右上角新建">
         <el-table-column prop="id" label="ID" width="150" show-overflow-tooltip />
         <el-table-column prop="name" label="名称" min-width="140" show-overflow-tooltip />
         <el-table-column label="发行方" min-width="110">
@@ -52,11 +52,12 @@
         <el-table-column label="有效期" min-width="170">
           <template #default="{ row }">{{ fmt(row.startTime) }} ~ {{ fmt(row.endTime) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="230" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="claim(row)">领一张</el-button>
+            <CouponClaimAction :template-id="row.id" :session="session" @delivered="load" />
             <el-button v-if="auth.canManageTemplates && row.status === 0" link type="success" @click="publish(row)">发布</el-button>
-            <el-button v-if="auth.canManageTemplates && row.status !== 2" link type="warning" @click="openIncrease(row)">增发库存</el-button>
+            <StockIncreaseAction v-if="auth.canManageTemplates" :template-id="row.id" :session="session"
+              :ended="row.status === 2" @applied="load" />
             <el-button v-if="auth.canManageTemplates && row.status !== 2" link type="danger" @click="terminate(row)">终止</el-button>
             <el-button link @click="detail(row)">详情</el-button>
           </template>
@@ -129,16 +130,6 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="increaseVisible" title="增发库存" width="420px">
-      <div style="margin-bottom:12px">模板：<span class="code">{{ increaseRow?.id }}</span></div>
-      <el-form label-width="100px">
-        <el-form-item label="增发数量">
-          <el-input-number v-model="increaseDelta" :min="1" :step="10" style="width:100%" />
-        </el-form-item>
-      </el-form>
-      <template #footer><el-button @click="increaseVisible=false">取消</el-button><el-button type="primary" :loading="increasing" @click="submitIncrease">确认增发</el-button></template>
-    </el-dialog>
-
     <el-dialog v-model="detailVisible" title="模板详情" width="560px">
       <el-descriptions :column="2" border v-if="current">
         <el-descriptions-item label="ID">{{ current.id }}</el-descriptions-item>
@@ -157,18 +148,28 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { computed, ref, reactive, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
-  pageTemplates, createTemplate, publishTemplate, claimCoupon,
-  increaseTemplateStock, terminateTemplate, bindMerchantAccount,
+  ElButton, ElDatePicker, ElDescriptions, ElDescriptionsItem, ElDialog, ElForm, ElFormItem, ElInput,
+  ElInputNumber, ElMessage, ElMessageBox, ElOption, ElPagination, ElProgress, ElRadioButton, ElRadioGroup,
+  ElSelect, ElTable, ElTableColumn as TableColumn, ElTag,
+} from 'element-plus'
+import {
+  pageTemplates, createTemplate, publishTemplate, terminateTemplate, bindMerchantAccount,
 } from '@/api'
+import { isPurchaseSessionStorageKey, matchesPurchaseSession } from '@/api/request'
+import CouponClaimAction from './CouponClaimAction.vue'
+import StockIncreaseAction from './StockIncreaseAction.vue'
 import { useAuthStore } from '@/stores/auth'
 import { COUPON_STATUS, COUPON_TARGET } from '@/types'
 import type { CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery } from '@/types'
 
+const ElTableColumn = TableColumn<CouponTemplate>
+
 const loading = ref(false)
 const auth = useAuthStore()
+const session = computed(() => ({ userId: auth.userId, token: auth.token }))
+let pageRequest: AbortController | undefined
 const bindVisible = ref(false)
 const merchantUser = ref('')
 const merchantId = ref('')
@@ -217,11 +218,6 @@ const form = reactive<CouponTemplateCreate>({
   endTime: initEnd,
 })
 
-const increaseVisible = ref(false)
-const increasing = ref(false)
-const increaseDelta = ref(10)
-const increaseRow = ref<CouponTemplate | null>(null)
-
 function fmt(v?: string) { return v ? v.replace('T', ' ').slice(0, 16) : '-' }
 function formatDiscount(row: CouponTemplate): string {
   if (row.type === 1) return `满${row.threshold ?? 0}减${row.discountValue}`
@@ -237,12 +233,23 @@ function onTypeChange(val: string | number | boolean | undefined) {
 }
 
 async function load() {
+  pageRequest?.abort()
+  const controller = pageRequest = new AbortController()
+  const owner = session.value
   loading.value = true
   try {
-    const page = await pageTemplates(query)
+    const page = await pageTemplates({ ...query }, controller.signal, owner)
+    if (controller.signal.aborted || !matchesPurchaseSession(owner)) return
     records.value = page?.records || []
     pageTotal.value = Number(page?.total || 0)
-  } finally { loading.value = false }
+  } catch {
+    if (!controller.signal.aborted) {
+      records.value = []
+      pageTotal.value = 0
+    }
+  } finally {
+    if (pageRequest === controller) loading.value = false
+  }
 }
 function resetAndLoad() { query.pageNum = 1; void load() }
 function resetFilters() {
@@ -280,19 +287,6 @@ async function submitCreate() {
   } finally { saving.value = false }
 }
 async function publish(row: CouponTemplate) { await publishTemplate(row.id); ElMessage.success('已发布'); await load() }
-async function claim(row: CouponTemplate) { await claimCoupon(row.id); ElMessage.success(`已领取「${row.name}」（异步落库中）`); await load() }
-function openIncrease(row: CouponTemplate) { increaseRow.value = row; increaseDelta.value = 10; increaseVisible.value = true }
-async function submitIncrease() {
-  if (!increaseRow.value) return
-  if (!Number.isInteger(increaseDelta.value) || increaseDelta.value < 1) { ElMessage.warning('增发数量必须为正整数'); return }
-  increasing.value = true
-  try {
-    await increaseTemplateStock(increaseRow.value.id, increaseDelta.value)
-    ElMessage.success(`已增发 ${increaseDelta.value} 张`)
-    increaseVisible.value = false
-    await load()
-  } finally { increasing.value = false }
-}
 async function terminate(row: CouponTemplate) {
   await ElMessageBox.confirm(`确认终止「${row.name}」？终止后不可增发`, '提示', { type: 'warning' })
   await terminateTemplate(row.id)
@@ -300,7 +294,29 @@ async function terminate(row: CouponTemplate) {
   await load()
 }
 function detail(row: CouponTemplate) { current.value = row; detailVisible.value = true }
-onMounted(load)
+function clearSession() {
+  pageRequest?.abort()
+  records.value = []
+  pageTotal.value = 0
+  current.value = null
+  detailVisible.value = bindVisible.value = createVisible.value = false
+  issuedSecret.value = ''
+}
+function storageChanged(event: StorageEvent) {
+  if (isPurchaseSessionStorageKey(event.key) && !matchesPurchaseSession(session.value)) clearSession()
+}
+watch(session, () => {
+  clearSession()
+  if (matchesPurchaseSession(session.value)) resetAndLoad()
+})
+onMounted(() => {
+  window.addEventListener('storage', storageChanged)
+  void load()
+})
+onBeforeUnmount(() => {
+  pageRequest?.abort()
+  window.removeEventListener('storage', storageChanged)
+})
 </script>
 
 <style scoped>

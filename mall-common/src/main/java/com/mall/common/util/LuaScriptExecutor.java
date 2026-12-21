@@ -30,6 +30,7 @@ public class LuaScriptExecutor {
     public static final String SCRIPT_COUPON_STOCK_INCR_IF_PRESENT = "lua/coupon_stock_incr_if_present.lua";
     public static final String SCRIPT_COUPON_RECONCILE_STOCK = "lua/coupon_reconcile_stock.lua";
     public static final String SCRIPT_SECKILL = "lua/seckill.lua";
+    public static final String SCRIPT_SECKILL_KAFKA_DURABLE = "lua/seckill_kafka_durable.lua";
     public static final String SCRIPT_SECKILL_PUBLISH = "lua/seckill_publish.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM = "lua/seckill_reservation_claim.lua";
     public static final String SCRIPT_SECKILL_RESERVATION_CLAIM_BATCH = "lua/seckill_reservation_claim_batch.lua";

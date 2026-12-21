@@ -1,5 +1,6 @@
 package com.mall.gateway.filter;
 
+import io.micrometer.core.instrument.Clock;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -8,11 +9,11 @@ import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
 import org.apache.kafka.clients.admin.ListOffsetsResult.ListOffsetsResultInfo;
 import org.apache.kafka.clients.admin.OffsetSpec;
-import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.KafkaFuture;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -37,47 +38,112 @@ final class KafkaBacklogGuard {
     private static final String LEGACY_TOPIC = "seckill-topic";
     private static final String LEGACY_GROUP = "order-seckill-consumer-group";
 
-    record Sample(int healthySamples, long lag, long measuredAt, Map<Integer, Long> partitionLag) {
+    record Sample(int healthySamples, long lag, long measuredAt, Map<Integer, Long> partitionLag, String reason,
+                  BacklogAdmission.State candidate) {
+        Sample(int healthySamples, long lag, long measuredAt, Map<Integer, Long> partitionLag, String reason) {
+            this(healthySamples, lag, measuredAt, partitionLag, reason, BacklogAdmission.State.COLD);
+        }
+
         boolean admitting(long now, long staleAfter) {
             return healthySamples == HEALTHY_SAMPLES_TO_OPEN && now - measuredAt <= staleAfter;
         }
 
         Sample unavailable() {
-            return new Sample(0, lag, measuredAt, partitionLag);
+            return new Sample(0, -1, measuredAt, Map.of(), "unavailable");
         }
     }
 
     private final Admin admin;
+    private final Clock clock;
     private final String topic;
     private final String group;
     private final Duration maxAge;
+    private final BacklogAdmission.Mode policy;
+    private final BacklogAdmission admission;
+    private final long hardAgeMillis;
+    private final Counter probeAllowed;
+    private final Counter probeRejected;
     private final long staleAfterNanos;
     private final MeterRegistry metrics;
     private final Counter failedSamples;
+    private final Map<String, Counter> blocked = new HashMap<>();
+    private final KafkaDeliveryMonitor delivery;
     private final Set<Integer> observedPartitions = new HashSet<>();
     private volatile Sample sample;
     private final AtomicBoolean legacyPending = new AtomicBoolean();
     private volatile long legacyLag = -1;
 
+    KafkaBacklogGuard(String bootstrap, String topic, String group, Duration maxAge,
+                      Duration staleAfter, String mode, boolean peerEnabled, MeterRegistry metrics) {
+        this(bootstrap, topic, group, maxAge, staleAfter, mode, peerEnabled, metrics, "strict", Duration.ofSeconds(3), 50);
+    }
+
+    @Autowired
     KafkaBacklogGuard(
             @Value("${mall.gateway.adaptive.kafka.bootstrap-servers}") String bootstrap,
             @Value("${mall.gateway.adaptive.kafka.topic}") String topic,
             @Value("${mall.gateway.adaptive.kafka.group}") String group,
             @Value("${mall.gateway.adaptive.kafka.max-age}") Duration maxAge,
             @Value("${mall.gateway.adaptive.kafka.stale-after}") Duration staleAfter,
-            MeterRegistry metrics) {
-        this.topic = topic;
+            @Value("${mall.seckill.admission.mode:${SECKILL_ADMISSION_MODE:redis-sharded}}") String mode,
+            @Value("${mall.gateway.adaptive.kafka.peer-enabled:false}") boolean peerEnabled,
+            MeterRegistry metrics,
+            @Value("${mall.gateway.adaptive.kafka.policy:strict}") String configuredPolicy,
+            @Value("${mall.gateway.adaptive.kafka.hard-age:3s}") Duration hardAge,
+            @Value("${mall.gateway.adaptive.kafka.limited-qps:50}") int limitedQps) {
+        policy = BacklogAdmission.Mode.parse(configuredPolicy);
+        hardAgeMillis = hardAge.toMillis();
+        if (maxAge.toMillis() <= 0 || staleAfter.toMillis() <= 0
+                || policy != BacklogAdmission.Mode.STRICT && hardAgeMillis <= maxAge.toMillis()) {
+            throw new IllegalArgumentException("Invalid gateway backlog age thresholds");
+        }
+        admission = new BacklogAdmission(limitedQps);
+        String normalizedMode = mode.replace('_', '-');
+        boolean durable = "sql-durable".equalsIgnoreCase(normalizedMode);
+        boolean kafkaDurable = "redis-kafka-durable".equalsIgnoreCase(normalizedMode);
+        String defaultTopic = durable ? "seckill-admission-v2"
+                : (kafkaDurable ? "seckill-kafka-durable-v1" : LEGACY_TOPIC);
+        String defaultGroup = durable ? "order-admission-v2-group"
+                : (kafkaDurable ? "order-kafka-durable-v1-group" : LEGACY_GROUP);
+        this.topic = topic.isBlank() ? defaultTopic : topic.trim();
         this.metrics = metrics;
+        this.clock = metrics.config().clock();
         this.failedSamples = metrics.counter("mall.gateway.adaptive.kafka.sample.errors");
-        this.group = group;
+        this.group = group.isBlank() ? defaultGroup : group.trim();
+        if (kafkaDurable && (!"seckill-kafka-durable-v1".equals(this.topic)
+                || !"order-kafka-durable-v1-group".equals(this.group))) {
+            throw new IllegalArgumentException(
+                    "redis-kafka-durable mode requires matching topic seckill-kafka-durable-v1 and group order-kafka-durable-v1-group");
+        }
+        Gauge.builder("mall.gateway.adaptive.kafka.source", this, guard -> 1)
+                .tag("topic", this.topic).tag("group", this.group).register(metrics);
+        boolean sqlTopic = "seckill-admission-v2".equals(this.topic);
+        if (peerEnabled && (!durable || !sqlTopic || !"order-admission-v2-group".equals(this.group))) {
+            throw new IllegalArgumentException("Delivery peers require the durable order topic and group");
+        }
         this.maxAge = maxAge;
         this.staleAfterNanos = staleAfter.toNanos();
         this.admin = Admin.create(Map.of(
                 AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrap,
                 AdminClientConfig.DEFAULT_API_TIMEOUT_MS_CONFIG, "2000",
                 AdminClientConfig.REQUEST_TIMEOUT_MS_CONFIG, "1500"));
+        boolean durableCreation = sqlTopic || durable && !LEGACY_TOPIC.equals(this.topic);
+        String created = durableCreation ? "seckill-created-v2" : "seckill-order-created-topic";
+        delivery = new KafkaDeliveryMonitor(admin, this.topic, this.group, created, peerEnabled, metrics);
+        String policyName = policy.name().toLowerCase(java.util.Locale.ROOT);
+        Gauge.builder("mall.gateway.adaptive.kafka.policy", this, guard -> 1)
+                .tag("mode", policyName).register(metrics);
+        Gauge.builder("mall.gateway.adaptive.kafka.candidate.qps", this, KafkaBacklogGuard::candidateLimit)
+                .register(metrics);
+        probeAllowed = metrics.counter("mall.gateway.adaptive.kafka.probes", "decision", "allow", "mode", policyName);
+        probeRejected = metrics.counter("mall.gateway.adaptive.kafka.probes", "decision", "reject", "mode", policyName);
+        Gauge.builder("mall.gateway.adaptive.kafka.sample.age.ms", this, guard -> guard.ageMillis()).register(metrics);
         Gauge.builder("mall.gateway.adaptive.kafka.lag", this, KafkaBacklogGuard::lag).register(metrics);
-        Gauge.builder("mall.gateway.adaptive.kafka.admitting", this, guard -> guard.admitting() ? 1 : 0)
+        for (String reason : List.of("order_overdue", "sales_overdue", "order_uncovered", "sales_uncovered",
+                "unavailable", "stale", "recovering")) {
+            blocked.put(reason, metrics.counter("mall.gateway.adaptive.kafka.blocked", "reason", reason));
+        }
+        Gauge.builder("mall.gateway.adaptive.kafka.admitting", this, guard -> guard.canAdmit() ? 1 : 0)
                 .register(metrics);
         Gauge.builder("mall.gateway.kafka.legacy.lag", this, guard -> guard.legacyLag)
                 .tag("topic", LEGACY_TOPIC).tag("group", LEGACY_GROUP).register(metrics);
@@ -112,9 +178,55 @@ final class KafkaBacklogGuard {
         }
     }
 
+    private boolean canAdmit() {
+        Sample last = sample;
+        return last != null && last.admitting(clock.monotonicTime(), staleAfterNanos);
+    }
+
+    private double candidateLimit() {
+        Sample last = sample;
+        long now = clock.monotonicTime();
+        if (last == null || now - last.measuredAt() > staleAfterNanos) {
+            return 0;
+        }
+        return last.admitting(now, staleAfterNanos) ? -1 : admission.limit(last.candidate().step());
+    }
+
     boolean admitting() {
         Sample last = sample;
-        return last != null && last.admitting(System.nanoTime(), staleAfterNanos);
+        long now = clock.monotonicTime();
+        if (last != null && last.admitting(now, staleAfterNanos)) {
+            return true;
+        }
+        String reason = last == null ? "unavailable"
+                : now - last.measuredAt() > staleAfterNanos ? "stale" : last.reason();
+        if (last != null && now - last.measuredAt() <= staleAfterNanos && admission.limit(last.candidate().step()) > 0) {
+            boolean allowed = admission.tryPermit(last.candidate().step(), now);
+            Sample current = sample;
+            long checked = clock.monotonicTime();
+            if (last != current || checked - last.measuredAt() > staleAfterNanos) {
+                if (current != null && current.admitting(checked, staleAfterNanos)) {
+                    return true;
+                }
+                blocked.get(current == null || checked - current.measuredAt() > staleAfterNanos ? "stale" : current.reason()).increment();
+                return false;
+            }
+            if (allowed) {
+                probeAllowed.increment();
+                if (policy == BacklogAdmission.Mode.PROGRESSIVE) {
+                    return true;
+                }
+            } else {
+                probeRejected.increment();
+            }
+        }
+        blocked.get(reason).increment();
+        return false;
+    }
+
+    private double ageMillis() {
+        Sample last = sample;
+        return last == null ? -1 : (clock.monotonicTime() - last.measuredAt()) / 1_000_000.0;
     }
 
     private long lag() {
@@ -125,40 +237,27 @@ final class KafkaBacklogGuard {
     @Scheduled(fixedDelayString = "${mall.gateway.adaptive.kafka.poll-ms}")
     void refresh() {
         try {
-            long started = System.nanoTime();
-            long cutoff = System.currentTimeMillis() - maxAge.toMillis();
-            var description = admin.describeTopics(List.of(topic)).topicNameValues().get(topic);
-            var committed = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata();
-            List<TopicPartition> partitions = description.get().partitions().stream()
-                    .map(p -> new TopicPartition(topic, p.partition())).toList();
-            var ends = offsets(partitions, OffsetSpec.latest());
-            var starts = offsets(partitions, OffsetSpec.earliest());
-            var threshold = offsets(partitions, OffsetSpec.forTimestamp(cutoff));
-            var commits = committed.get();
-            var latest = ends.get();
-            var earliest = starts.get();
-            var freshOffsets = threshold.get();
-
-            long lag = 0;
-            Map<Integer, Long> partitionLag = new HashMap<>();
-            boolean overdue = false;
-            for (TopicPartition partition : partitions) {
-                OffsetAndMetadata commit = commits.get(partition);
-                long first = earliest.get(partition).offset();
-                long next = commit == null ? first : Math.max(first, commit.offset());
-                long end = latest.get(partition).offset();
-                long fresh = freshOffsets.get(partition).offset();
-                long remaining = Math.max(0, end - next);
-                partitionLag.put(partition.partition(), remaining);
-                lag += remaining;
-                overdue |= isOverdue(next, end, fresh);
+            long started = clock.monotonicTime();
+            long now = clock.wallTime();
+            Long hardCutoff = policy == BacklogAdmission.Mode.STRICT ? null : now - hardAgeMillis;
+            var snapshot = delivery.read(now - maxAge.toMillis(), hardCutoff);
+            Sample previous = sample;
+            long completed = clock.monotonicTime();
+            if (completed - started > staleAfterNanos) {
+                delivery.invalidate();
+                failedSamples.increment();
+                sample = new Sample(0, -1, started, Map.of(), "stale");
+                return;
             }
-            int healthy = nextHealthySamples(sample, overdue || partitions.isEmpty(), started, staleAfterNanos);
-            sample = new Sample(healthy, lag, started, Map.copyOf(partitionLag));
-            for (int partition : partitionLag.keySet()) {
+            int healthy = nextHealthySamples(previous, !snapshot.ready(), completed, staleAfterNanos);
+            var state = previous != null && completed - previous.measuredAt() <= staleAfterNanos
+                    ? previous.candidate() : BacklogAdmission.State.COLD;
+            var candidate = policy == BacklogAdmission.Mode.STRICT ? BacklogAdmission.State.COLD : state.next(snapshot, healthy);
+            sample = new Sample(healthy, snapshot.lag(), started, snapshot.partitionLag(), snapshot.reason(), candidate);
+            for (int partition : snapshot.partitionLag().keySet()) {
                 if (observedPartitions.add(partition)) {
                     Gauge.builder("mall.gateway.adaptive.kafka.partition.lag", this,
-                                    guard -> guard.sample.partitionLag().getOrDefault(partition, 0L))
+                                    guard -> guard.sample.partitionLag().getOrDefault(partition, -1L))
                             .tag("partition", Integer.toString(partition)).register(metrics);
                 }
             }
@@ -172,6 +271,7 @@ final class KafkaBacklogGuard {
     }
 
     private void invalidateSample() {
+        delivery.invalidate();
         failedSamples.increment();
         Sample previous = sample;
         if (previous != null) {
@@ -183,11 +283,11 @@ final class KafkaBacklogGuard {
         return next < end && (firstFresh < 0 || next < firstFresh);
     }
 
-    static int nextHealthySamples(Sample previous, boolean overdue, long started, long staleAfter) {
+    static int nextHealthySamples(Sample previous, boolean overdue, long completed, long staleAfter) {
         if (overdue) {
             return 0;
         }
-        if (previous == null || started - previous.measuredAt() > staleAfter) {
+        if (previous == null || completed - previous.measuredAt() > staleAfter) {
             return 1;
         }
         return Math.min(HEALTHY_SAMPLES_TO_OPEN, previous.healthySamples() + 1);

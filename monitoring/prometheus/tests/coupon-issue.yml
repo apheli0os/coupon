@@ -1,0 +1,96 @@
+rule_files:
+  - ../rules/mall-alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'mall_coupon_issue_oldest_pending_ms{instance="one"}'
+        values: '70000+0x25'
+      - series: 'mall_coupon_issue_oldest_pending_ms{instance="two"}'
+        values: '70000+0x25'
+      - series: 'mall_coupon_issue_operations_total{outcome="conflict"}'
+        values: '0+1x25'
+      - series: 'mall_coupon_issue_operations_total{outcome="dispatch_failed"}'
+        values: '0+1x25'
+      - series: 'mall_coupon_issue_sample_timestamp_seconds{instance="stale"}'
+        values: '1+0x25'
+      - series: 'mall_coupon_stock_increase_oldest_pending_ms{instance="one"}'
+        values: '100000+0x25'
+      - series: 'mall_coupon_stock_increase_pending{instance="two"}'
+        values: '-1+0x25'
+      - series: 'mall_cache_events_total{job="coupon",instance="x",cache="detail",outcome="fallback_busy"}'
+        values: '0+1x25'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname="DetailCacheFallbackSaturated",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponIssueConfirmationStalled",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponIssueEvidenceConflict",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponIssueRecoveryErrors",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponIssueSamplingStale",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponStockProjectionBehind",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="CouponStockProjectionUnavailable",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 1}
+  - interval: 15s
+    input_series:
+      - series: 'mall_coupon_issue_oldest_pending_ms{instance="one"}'
+        values: '0+0x25'
+      - series: 'mall_coupon_issue_operations_total{outcome="conflict"}'
+        values: '0+0x25'
+      - series: 'mall_coupon_issue_operations_total{outcome="key_reused"}'
+        values: '0+100x25'
+      - series: 'mall_coupon_issue_sample_timestamp_seconds{instance="current"}'
+        values: '0+15x25'
+      - series: 'mall_coupon_stock_increase_oldest_pending_ms{instance="one"}'
+        values: '500+0x25'
+      - series: 'mall_coupon_stock_increase_pending{instance="two"}'
+        values: '1+0x25'
+      - series: 'mall_cache_events_total{job="coupon",instance="y",cache="detail",outcome="fallback"}'
+        values: '0+100x25'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname="DetailCacheFallbackSaturated",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponIssueConfirmationStalled",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponIssueEvidenceConflict",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponIssueRecoveryErrors",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponIssueSamplingStale",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponStockProjectionBehind",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="CouponStockProjectionUnavailable",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}

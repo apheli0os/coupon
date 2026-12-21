@@ -1,0 +1,213 @@
+import { onScopeDispose, ref, watch, type Ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { applyOrderCoupon, getOrder, quoteCoupons } from '@/api'
+import { isPurchaseSessionStorageKey, matchesPurchaseSession, RequestFailure, type PurchaseSession } from '@/api/request'
+import type { CouponQuoteItem, CouponQuoteResponse, SeckillOrder } from '@/types'
+import { classifyCheckoutFailure, isBindableQuote, isVerifiedBoundOrder } from './payConfirm'
+
+export function orderRetryDelay(error: unknown): number | null {
+  if (!(error instanceof RequestFailure) || !error.orderFallback || error.status !== 503 || error.code !== 503) return null
+  const header = error.retryAfter
+  if (header == null) return 1100
+  if (typeof header !== 'string') return null
+  const value = header.trim()
+  let delay: number
+  if (/^\d+$/.test(value)) delay = Number(value) * 1000
+  else {
+    const date = new Date(value)
+    if (!Number.isFinite(date.getTime()) || date.toUTCString() !== value) return null
+    delay = date.getTime() - Date.now()
+  }
+  return delay <= 3000 ? Math.max(1100, delay) : null
+}
+
+function backoff(ms: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, ms)
+    signal.addEventListener('abort', finish, { once: true })
+  })
+}
+
+export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refreshList: () => Promise<void>) {
+  const order = ref<SeckillOrder | null>(null)
+  const loading = ref(false)
+  let active: AbortController | undefined
+  let disposed = false
+
+  function cancelDetail() {
+    active?.abort()
+    active = undefined
+    loading.value = false
+    order.value = null
+  }
+
+  function storageChanged(event: StorageEvent) {
+    if (isPurchaseSessionStorageKey(event.key)) cancelDetail()
+  }
+
+  watch([() => auth.token, () => auth.userId, orderId], cancelDetail, { flush: 'sync' })
+  window.addEventListener('storage', storageChanged)
+  onScopeDispose(() => {
+    disposed = true
+    window.removeEventListener('storage', storageChanged)
+    cancelDetail()
+  })
+
+  async function openOrder(id: string) {
+    if (disposed) return
+    orderId.value = id
+    active?.abort()
+    const session = { userId: auth.userId, token: auth.token }
+    const controller = new AbortController()
+    active = controller
+    const current = () => active === controller && matchesPurchaseSession(session)
+    loading.value = true
+    try {
+      if (!current() || !id || id === '.' || id === '..') {
+        order.value = null
+        ElMessage.warning(!current() ? '登录状态已变更，请刷新页面' : '请输入有效订单号')
+        return
+      }
+      const read = () => getOrder(id, controller.signal, session)
+      const detail = await read().catch(async error => {
+        const delay = orderRetryDelay(error)
+        if (delay === null || !/^\d+$/.test(id) || !current()) throw error
+        await backoff(delay, controller.signal)
+        if (!current()) throw error
+        return read()
+      })
+      if (!current()) return
+      if (detail?.orderId !== id) throw new Error('订单号不匹配')
+      order.value = detail
+    } catch (error) {
+      if (!current()) return
+      order.value = null
+      if (!(error instanceof RequestFailure && error.status === 401)) {
+        ElMessage.error(error instanceof RequestFailure ? error.message : '订单查询失败，请重新查询')
+      }
+    } finally {
+      if (active === controller) {
+        if (!matchesPurchaseSession(session)) order.value = null
+        active = undefined
+        loading.value = false
+      }
+    }
+  }
+
+  return { order, loading, openOrder, cancelDetail, ...useOrderQuote(auth, order, loading, refreshList, openOrder) }
+}
+
+type Checkout = { id: string; session: PurchaseSession; controller: AbortController }
+
+function useOrderQuote(
+  auth: PurchaseSession,
+  order: Ref<SeckillOrder | null>,
+  loading: Ref<boolean>,
+  refreshList: () => Promise<void>,
+  refreshOrder: (id: string) => Promise<void>,
+) {
+  const quoteVisible = ref(false)
+  const quoting = ref(false)
+  const quote = ref<CouponQuoteResponse | null>(null)
+  const bindingId = ref('')
+  let active: Checkout | undefined
+
+  function closeQuote() {
+    const previous = active
+    active = undefined
+    previous?.controller.abort()
+    quote.value = null
+    quoting.value = false
+    bindingId.value = ''
+    quoteVisible.value = false
+  }
+
+  watch([order, loading], closeQuote, { flush: 'sync' })
+  watch(quoteVisible, visible => { if (!visible && active) closeQuote() }, { flush: 'sync' })
+  onScopeDispose(closeQuote)
+
+  function current(checkout: Checkout) {
+    if (active !== checkout) return false
+    if (order.value?.orderId === checkout.id && order.value.userId === checkout.session.userId
+      && matchesPurchaseSession(checkout.session)) return true
+    closeQuote()
+    return false
+  }
+
+  async function openQuote() {
+    const detail = order.value
+    if (loading.value || !detail || detail.status !== 0 || detail.couponId || detail.userId !== auth.userId) return
+    closeQuote()
+    const session = { userId: auth.userId, token: auth.token }
+    if (!matchesPurchaseSession(session)) return
+    const checkout = { id: detail.orderId, session, controller: new AbortController() }
+    active = checkout
+    quoteVisible.value = true
+    quoting.value = true
+    try {
+      const result = await quoteCoupons({ orderId: checkout.id }, checkout.controller.signal, session)
+      if (current(checkout)) quote.value = result
+    } catch {
+      if (current(checkout)) closeQuote()
+    } finally {
+      if (active === checkout) quoting.value = false
+    }
+  }
+
+  async function bind(item: CouponQuoteItem) {
+    const checkout = active
+    if (!checkout || !current(checkout) || bindingId.value || !quote.value?.availableCoupons.includes(item)) return
+    if (!isBindableQuote(item)) {
+      closeQuote()
+      ElMessage.warning('试算结果不完整，请重新选择优惠券。')
+      return
+    }
+    bindingId.value = item.userCouponId
+    let updated: SeckillOrder
+    try {
+      updated = await applyOrderCoupon(checkout.id, item.userCouponId, checkout.controller.signal, checkout.session)
+    } catch (error) {
+      if (!current(checkout)) return
+      const kind = classifyCheckoutFailure(error)
+      if (kind === 'auth') {
+        closeQuote()
+        ElMessage.warning('无权锁券，请核对登录状态。')
+        return
+      }
+      if (kind === 'business') {
+        bindingId.value = ''
+        ElMessage.error(error instanceof RequestFailure ? error.message : '绑定未成功，请重新选择优惠券。')
+        return
+      }
+      closeQuote()
+      ElMessage.warning(kind === 'mismatch'
+        ? '订单或优惠券信息有变化，正在刷新原订单核实。'
+        : '锁券结果未确认，正在刷新原订单核实，请核对后再支付。')
+      await Promise.all([refreshList(), refreshOrder(checkout.id)])
+      return
+    }
+    if (!current(checkout)) return
+    if (!isVerifiedBoundOrder(updated, {
+      orderId: checkout.id,
+      userId: checkout.session.userId,
+      userCouponId: item.userCouponId,
+      payAmount: item.payAmount,
+    })) {
+      closeQuote()
+      ElMessage.error('订单或优惠券信息不一致，正在刷新原订单核实')
+      await Promise.all([refreshList(), refreshOrder(checkout.id)])
+      return
+    }
+    closeQuote()
+    order.value = updated
+    ElMessage.success('优惠券已锁定到订单，请按实付金额支付')
+    await refreshList()
+  }
+
+  return { quoteVisible, quote, quoting, bindingId, openQuote, closeQuote, bind }
+}

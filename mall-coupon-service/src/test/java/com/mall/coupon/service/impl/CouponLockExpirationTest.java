@@ -41,6 +41,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -61,6 +62,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -237,6 +239,7 @@ public class CouponLockExpirationTest {
             verifyInFlightUpdate(db, database, source);
             verifyClockSkew(new Fixture(source, source, Clock.systemUTC(), false));
             verifyApplicationDeadline(source);
+            verifyCombinedPrefetchMysql(source, source, Clock.system(SHANGHAI), false);
 
             var first = new DriverManagerDataSource(url + names.get(1) + options, "root", password);
             var second = new DriverManagerDataSource(url + names.get(2) + options, "root", password);
@@ -251,13 +254,18 @@ public class CouponLockExpirationTest {
                 sharded.addCoupon(1, 8, PAST);
                 verifyNativeDeadline(sharded, true);
                 verifyShardedReplaysAndRollback(sharded);
+                verifyCombinedPrefetchMysql(logical, second, Clock.system(SHANGHAI), true);
                 var physical = new JdbcTemplate(second);
                 assertEquals(COUPON_EXPIRED, physical.queryForObject(
                         "SELECT status FROM user_coupon_3 WHERE id = 1 AND user_id = 7", Integer.class));
                 assertEquals(0, physical.queryForObject(
                         "SELECT COUNT(*) FROM coupon_settlement_3 WHERE order_id = 'boundary'", Integer.class));
+                assertEquals(1, physical.queryForObject(
+                        "SELECT COUNT(*) FROM coupon_settlement_3 WHERE order_id = 'pf-sharded-new'", Integer.class));
                 assertEquals(COUPON_UNUSED, new JdbcTemplate(first).queryForObject(
                         "SELECT status FROM user_coupon_0 WHERE id = 1 AND user_id = 8", Integer.class));
+                assertEquals(COUPON_UNUSED, new JdbcTemplate(first).queryForObject(
+                        "SELECT status FROM user_coupon_0 WHERE id = 104 AND user_id = 8", Integer.class));
             }
         } finally {
             for (var name : names) {
@@ -403,6 +411,71 @@ public class CouponLockExpirationTest {
         verify(db.cache, times(2)).evictUnusedCoupons(7L);
     }
 
+    private static void verifyCombinedPrefetchMysql(
+            DataSource source, DataSource independentSource, Clock clock, boolean sharded) {
+        var db = new Fixture(source, independentSource, clock, false, true);
+        String newOrder = sharded ? "pf-sharded-new" : "PF-SINGLE-NEW";
+        String expiredOrder = sharded ? "pf-sharded-expired" : "pf-single-expired";
+        String danglingOrder = sharded ? "pf-sharded-dangling" : "pf-single-dangling";
+        String outerOrder = sharded ? "pf-sharded-outer" : "pf-single-outer";
+        db.addCoupon(101, 7, FUTURE);
+        db.addCoupon(102, 7, PAST);
+        db.addCoupon(104, 8, FUTURE);
+        db.addCoupon(105, 7, FUTURE);
+        LocalDateTime now = LocalDateTime.now(clock);
+        db.jdbc.update("""
+                INSERT INTO coupon_settlement (
+                  id, user_id, order_id, user_coupon_id, template_id, issuer_merchant_id, order_merchant_id,
+                  status, order_amount, discount_amount, pay_amount, lock_time, create_time, update_time
+                ) VALUES (9103, 7, ?, 103, 1, 9, 9, 0, 100.00, 10.00, 90.00, ?, ?, ?)
+                """, danglingOrder, now, now, now);
+
+        clearInvocations(db.settlementWrites, db.wallet);
+        var locked = db.service.lockCoupon(request(newOrder, 101));
+        verify(db.settlementWrites, times(1)).selectLockPrefetch(eq(7L), eq(newOrder), eq(101L), any());
+        verify(db.settlementWrites, never()).selectByOrderAndCoupon(7L, newOrder, 101L);
+        verify(db.wallet, never()).selectForLock(eq(101L), eq(7L), any());
+        verify(db.wallet, never()).selectByIdAndUser(101L, 7L);
+
+        db.jdbc.update("UPDATE user_coupon SET expire_time = ? WHERE id = 101 AND user_id = 7", PAST);
+        clearInvocations(db.settlementWrites, db.wallet);
+        assertEquals(locked, db.service.lockCoupon(request(newOrder, 101)));
+        verify(db.settlementWrites, times(1)).selectLockPrefetch(eq(7L), eq(newOrder), eq(101L), any());
+        verify(db.settlementWrites, never()).selectByOrderAndCoupon(7L, newOrder, 101L);
+        verify(db.wallet, never()).selectForLock(eq(101L), eq(7L), any());
+        verify(db.wallet, never()).selectByIdAndUser(101L, 7L);
+
+        if (!sharded) {
+            String lowerOrder = newOrder.toLowerCase(Locale.ROOT);
+            clearInvocations(db.settlementWrites, db.wallet);
+            assertEquals(ResultCode.COUPON_SETTLEMENT_CONFLICT.getCode(),
+                    assertThrows(BizException.class, () -> db.service.lockCoupon(request(lowerOrder, 101))).getCode());
+            verify(db.settlementWrites, times(1)).selectLockPrefetch(eq(7L), eq(lowerOrder), eq(101L), any());
+        }
+
+        assertEquals(ResultCode.COUPON_EXPIRED.getCode(),
+                assertThrows(BizException.class, () -> db.service.lockCoupon(request(expiredOrder, 102))).getCode());
+        assertEquals(COUPON_EXPIRED, db.status(102));
+
+        assertEquals(ResultCode.COUPON_SETTLEMENT_CONFLICT.getCode(),
+                assertThrows(BizException.class, () -> db.service.lockCoupon(request(danglingOrder, 103))).getCode());
+        assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                assertThrows(BizException.class, () -> db.service.lockCoupon(request("pf-other-owner", 104))).getCode());
+
+        db.transactions.executeWithoutResult(tx -> {
+            db.service.lockCoupon(request(outerOrder, 105));
+            assertEquals(COUPON_LOCKED, db.status(105));
+            tx.setRollbackOnly();
+        });
+        assertEquals(COUPON_UNUSED, db.status(105));
+        assertEquals(0, db.jdbc.queryForObject(
+                "SELECT COUNT(*) FROM coupon_settlement WHERE user_id = 7 AND order_id = ?", Integer.class, outerOrder));
+        db.transactions.executeWithoutResult(tx -> db.service.lockCoupon(request(outerOrder, 105)));
+        assertEquals(COUPON_LOCKED, db.status(105));
+        assertEquals(1, db.jdbc.queryForObject(
+                "SELECT COUNT(*) FROM coupon_settlement WHERE user_id = 7 AND order_id = ?", Integer.class, outerOrder));
+    }
+
     private static void verifyPaidRefundAfterExpiry(Fixture db) {
         db.addCoupon(2, 7, FUTURE);
         var request = request("paid", 2);
@@ -448,6 +521,8 @@ public class CouponLockExpirationTest {
             createTables(jdbc, "_" + shard);
         }
         jdbc.execute("CREATE TABLE coupon_template (id BIGINT)");
+        jdbc.execute("CREATE TABLE coupon_claim_issue (claim_id BIGINT PRIMARY KEY)");
+        jdbc.execute("CREATE TABLE coupon_stock_operation (operation_id VARCHAR(36) PRIMARY KEY)");
         jdbc.execute("CREATE TABLE coupon_template_audit_log (id BIGINT)");
         jdbc.execute("CREATE TABLE coupon_merchant_account (user_id BIGINT)");
     }
@@ -490,6 +565,11 @@ public class CouponLockExpirationTest {
         }
 
         Fixture(DataSource source, DataSource independentSource, Clock clock, boolean initializeTables) {
+            this(source, independentSource, clock, initializeTables, false);
+        }
+
+        Fixture(DataSource source, DataSource independentSource, Clock clock,
+                boolean initializeTables, boolean combinedPrefetchEnabled) {
             jdbc = new JdbcTemplate(source);
             independent = new JdbcTemplate(independentSource);
             if (initializeTables) {
@@ -506,10 +586,14 @@ public class CouponLockExpirationTest {
             settlementWrites = mock(CouponSettlementMapper.class, delegatesTo(settlementRows));
             transactions = new TransactionTemplate(new DataSourceTransactionManager(source));
             var ids = mock(IdGenerator.class);
-            var nextId = new AtomicLong();
+            var nextId = new AtomicLong(shardedOrBaseId(combinedPrefetchEnabled));
             when(ids.nextId()).thenAnswer(call -> nextId.incrementAndGet());
             service = new CouponSettlementServiceImpl(settlementWrites, wallet, ids, transactions,
-                    mock(OrderFeignClient.class), cache, clock);
+                    mock(OrderFeignClient.class), cache, clock, null, combinedPrefetchEnabled);
+        }
+
+        private static long shardedOrBaseId(boolean combinedPrefetchEnabled) {
+            return combinedPrefetchEnabled ? 10000L : 0L;
         }
 
         void addCoupon(long id, long user, LocalDateTime deadline) {

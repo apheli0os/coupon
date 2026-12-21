@@ -60,10 +60,15 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import {
+  ElButton, ElDatePicker, ElDialog, ElForm, ElFormItem, ElInput, ElInputNumber, ElMessage, ElProgress,
+  ElTable, ElTableColumn as TableColumn, ElTag,
+} from 'element-plus'
 import { getActivityPage, createActivity, publishActivity } from '@/api'
 import { ACTIVITY_STATUS } from '@/types'
 import type { SeckillActivity, SeckillActivityCreate } from '@/types'
+
+const ElTableColumn = TableColumn<SeckillActivity>
 
 function formatDateTime(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')

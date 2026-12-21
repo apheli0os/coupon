@@ -36,8 +36,9 @@ public class SeckillController {
             return ResponseEntity.ok(R.ok(seckillService.seckill(activityId, requestId)));
         }
         SeckillReceipt receipt = seckillService.purchase(activityId, requestId);
-        return receipt.state() == SeckillReceipt.State.PROVISIONAL
-                ? ResponseEntity.accepted().body(R.ok(receipt)) : ResponseEntity.ok(R.ok(receipt));
+        boolean pending = receipt.state() == SeckillReceipt.State.PROVISIONAL
+                || receipt.state() == SeckillReceipt.State.PENDING_CONFIRMATION;
+        return pending ? ResponseEntity.accepted().body(R.ok(receipt)) : ResponseEntity.ok(R.ok(receipt));
     }
 
     @GetMapping("/{activityId}/receipt")

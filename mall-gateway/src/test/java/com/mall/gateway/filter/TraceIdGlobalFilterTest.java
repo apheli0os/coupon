@@ -21,6 +21,9 @@ class TraceIdGlobalFilterTest {
     void filter_shouldReplaceForgedTraceIdAndSetResponseHeader() {
         MockServerHttpRequest request = MockServerHttpRequest.get("/api/coupon/templates")
                 .header(TraceIdGlobalFilter.TRACE_ID_HEADER, "forged-trace-id")
+                .header("TraceParent", "forged")
+                .header("tracestate", "private")
+                .header("Baggage", "private")
                 .build();
         MockServerWebExchange exchange = MockServerWebExchange.from(request);
 
@@ -31,6 +34,9 @@ class TraceIdGlobalFilterTest {
         }).block();
 
         assertNotNull(forwarded.get());
+        for (String header : java.util.List.of("traceparent", "tracestate", "baggage")) {
+            assertFalse(forwarded.get().getRequest().getHeaders().containsKey(header));
+        }
         String reqTraceId = forwarded.get().getRequest().getHeaders().getFirst(TraceIdGlobalFilter.TRACE_ID_HEADER);
         String respTraceId = exchange.getResponse().getHeaders().getFirst(TraceIdGlobalFilter.TRACE_ID_HEADER);
         assertNotNull(reqTraceId);

@@ -7,6 +7,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
 import java.util.List;
 
 @Component
@@ -21,14 +22,20 @@ public class OrderPaidCouponSettleConsumer {
         if (messages == null || messages.isEmpty()) {
             return;
         }
+        var valid = new ArrayList<OrderPaidMessage>(messages.size());
         for (OrderPaidMessage msg : messages) {
-            if (msg == null
-                    || msg.getOrderId() == null
-                    || msg.getOrderId().isBlank()
-                    || msg.getCouponId() == null) {
-                continue;
+            if (msg != null
+                    && msg.getOrderId() != null
+                    && !msg.getOrderId().isBlank()
+                    && msg.getCouponId() != null) {
+                valid.add(msg);
             }
-            settlementService.settleByOrder(msg.getOrderId(), msg.getUserId(), msg.getCouponId());
+        }
+        if (valid.size() == 1) {
+            OrderPaidMessage only = valid.get(0);
+            settlementService.settleByOrder(only.getOrderId(), only.getUserId(), only.getCouponId());
+        } else if (valid.size() > 1) {
+            settlementService.settleBatchByOrders(valid);
         }
     }
 }

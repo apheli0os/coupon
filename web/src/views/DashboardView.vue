@@ -10,7 +10,7 @@
 
     <div class="stat-grid">
       <div class="stat-card primary"><div class="label">券模板</div><div class="value">{{ templates.length }}</div><div class="hint">已发布 {{ publishedTemplates }} 个</div></div>
-      <div class="stat-card success"><div class="label">我的优惠券</div><div class="value">{{ myCoupons.length }}</div><div class="hint">可用 {{ usableCoupons }} 张</div></div>
+      <div class="stat-card success"><div class="label">我的优惠券</div><div class="value">{{ couponCount }}</div><div class="hint">可用 {{ usableCoupons }} 张</div></div>
       <div class="stat-card warning"><div class="label">秒杀活动</div><div class="value">{{ activityCounts.total }}</div><div class="hint">进行中 {{ activityCounts.running }} 个</div></div>
       <div class="stat-card"><div class="label">累计放券</div><div class="value">{{ totalReceived.toLocaleString() }}</div><div class="hint">全平台模板 received 合计</div></div>
     </div>
@@ -52,27 +52,57 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { listTemplates, listMyCoupons, getActivityCounts } from '@/api'
+import { ElButton, ElCol, ElLink, ElRow, ElStep, ElSteps, ElTable, ElTableColumn, ElTag } from 'element-plus'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { listTemplates, pageMyCoupons, getActivityCounts } from '@/api'
+import { isPurchaseSessionStorageKey, matchesPurchaseSession } from '@/api/request'
+import { useAuthStore } from '@/stores/auth'
 import { COUPON_STATUS } from '@/types'
-import type { CouponTemplate, UserCoupon } from '@/types'
+import type { CouponTemplate } from '@/types'
 
 const loading = ref(false)
 const templates = ref<CouponTemplate[]>([])
-const myCoupons = ref<UserCoupon[]>([])
+const auth = useAuthStore()
+const session = computed(() => ({ userId: auth.userId, token: auth.token }))
+const couponCount = ref('—')
+const usableCoupons = ref('—')
+let active: AbortController | undefined
 const activityCounts = ref({ total: '0', running: '0' })
 
 const publishedTemplates = computed(() => templates.value.filter(t => t.status === 1).length)
-const usableCoupons = computed(() => myCoupons.value.filter(c => c.status === 0).length)
 const totalReceived = computed(() => templates.value.reduce((s, t) => s + (t.received || 0), 0))
 
 async function load() {
+  active?.abort()
+  const owner = session.value
+  if (!matchesPurchaseSession(owner)) return clearWallet()
+  const controller = active = new AbortController()
   loading.value = true
-  const [t, c, a] = await Promise.allSettled([listTemplates(), listMyCoupons(), getActivityCounts()])
+  const count = (status?: number) => pageMyCoupons({ pageNum: 1, pageSize: 1, status }, controller.signal, owner)
+  const [t, c, usable, a] = await Promise.allSettled([listTemplates(), count(), count(0), getActivityCounts()])
+  if (controller.signal.aborted) return
+  if (!matchesPurchaseSession(owner)) return clearWallet()
   if (t.status === 'fulfilled') templates.value = t.value || []
-  if (c.status === 'fulfilled') myCoupons.value = c.value || []
+  couponCount.value = c.status === 'fulfilled' ? String(c.value.total) : '—'
+  usableCoupons.value = usable.status === 'fulfilled' ? String(usable.value.total) : '—'
   if (a.status === 'fulfilled') activityCounts.value = a.value
   loading.value = false
 }
-onMounted(load)
+function clearWallet() {
+  active?.abort()
+  couponCount.value = usableCoupons.value = '—'
+  loading.value = false
+}
+function storageChanged(event: StorageEvent) {
+  if (isPurchaseSessionStorageKey(event.key) && !matchesPurchaseSession(session.value)) clearWallet()
+}
+watch(session, () => { clearWallet(); void load() })
+onMounted(() => {
+  window.addEventListener('storage', storageChanged)
+  void load()
+})
+onBeforeUnmount(() => {
+  active?.abort()
+  window.removeEventListener('storage', storageChanged)
+})
 </script>

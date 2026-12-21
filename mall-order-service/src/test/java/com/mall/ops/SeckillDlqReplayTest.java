@@ -1,6 +1,7 @@
 package com.mall.ops;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.message.SeckillOrderMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.MockConsumer;
@@ -134,6 +135,11 @@ class SeckillDlqReplayTest {
             assertRejected(durable);
             durable.headers().add(KafkaHeaders.DLT_ORIGINAL_TOPIC,bytes(CommonConstant.MQ_TOPIC_DURABLE_ORDER));
             SeckillDlqReplay.replay(durable,null,() -> fail("preview wrote a durable message"));
+            var isolated = new ConsumerRecord<>(OrderFailureProtocol.RETRY_DLQ, 2, 9, source.key(), value);
+            durable.headers().forEach(isolated.headers()::add);
+            assertRejected(isolated);
+            isolated.headers().add(KafkaHeaders.DLT_ORIGINAL_TOPIC, bytes(OrderFailureProtocol.RETRY_TOPIC));
+            SeckillDlqReplay.replay(isolated, null, () -> fail("preview wrote an isolated order"));
             sample.setActivityId(99L);
             var wrongKind = copy(durable, source.key(), serializer.serialize(CommonConstant.MQ_TOPIC_DURABLE_ORDER,sample));
             assertRejected(wrongKind);

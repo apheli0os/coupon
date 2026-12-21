@@ -9,7 +9,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.consumer.CouponClaimConsumer;
 import com.mall.coupon.job.CouponClaimRecoveryJob;
 import com.mall.coupon.service.CouponClaimReservations;
-import com.mall.coupon.service.CouponService;
+import com.mall.coupon.service.impl.LegacyCouponClaimProducer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
@@ -99,8 +99,8 @@ public final class CouponClaimCrashWorker {
         public boolean claim(CouponClaimMessage message) {
             boolean claimed = super.claim(message);
             if (claimed) {
-                if (!TransactionSynchronizationManager.isActualTransactionActive()) {
-                    throw new IllegalStateException("Claim must run inside the consumer transaction");
+                if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                    throw new IllegalStateException("A claim cannot span the issuer and wallet transactions");
                 }
                 trial.checkpoint(Phase.CLAIMED, message);
             }
@@ -188,7 +188,7 @@ public final class CouponClaimCrashWorker {
             }
             try {
                 UserContext.set(trial.user());
-                context.getBean(CouponService.class).claim(trial.template());
+                LegacyCouponClaimProducer.from(context).claim(trial.template());
             } finally {
                 UserContext.clear();
             }

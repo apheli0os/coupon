@@ -7,21 +7,16 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.PageResult;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
-import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
-import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.message.OrderQueryResult;
-import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.pricing.CouponPricing;
 import com.mall.common.pricing.CouponPricingResult;
 import com.mall.common.pricing.CouponPricingRule;
-import com.mall.common.util.IdGenerator;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.dto.CouponQuoteRequestDTO;
 import com.mall.coupon.domain.dto.CouponQuoteResponseDTO;
 import com.mall.coupon.domain.dto.CouponUseDTO;
-import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.model.CouponExpirationCandidate;
@@ -29,13 +24,9 @@ import com.mall.coupon.domain.model.CouponExpirationCursor;
 import com.mall.coupon.domain.vo.CouponQuoteItemVO;
 import com.mall.coupon.feign.OrderFeignClient;
 import com.mall.coupon.mapper.UserCouponMapper;
-import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponService;
-import com.mall.coupon.service.CouponTemplateService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.kafka.core.KafkaTemplate;
-import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Service;
 
 import javax.sql.DataSource;
@@ -46,100 +37,27 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CouponServiceImpl implements CouponService {
 
-    private final CouponTemplateService templateService;
+    private final CouponIssueRequests requests;
     private final UserCouponMapper userCouponMapper;
-    private final CouponClaimReservations reservations;
-    private final IdGenerator idGenerator;
     private final OrderFeignClient orderFeignClient;
-    private final BusinessMetrics metrics;
-    private final KafkaTemplate<String, Object> kafkaTemplate;
     private final UserCouponCacheService userCouponCacheService;
     private final DataSource dataSource;
 
     @Override
     @SentinelResource(value = "couponClaim", blockHandler = "claimBlockHandler")
     public void claim(Long templateId) {
-        long userId = UserContext.getRequired();
-        CouponTemplate template = templateService.getDetail(templateId);
-        if (template == null) {
-            throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
-        }
-        LocalDateTime now = LocalDateTime.now();
-        if (now.isBefore(template.getStartTime())) {
-            throw new BizException(ResultCode.COUPON_NOT_STARTED);
-        }
-        if (now.isAfter(template.getEndTime())) {
-            throw new BizException(ResultCode.COUPON_ENDED);
-        }
-
-        long userCouponId = idGenerator.nextId();
-        CouponClaimMessage message = new CouponClaimMessage();
-        message.setId(userCouponId);
-        message.setUserId(userId);
-        message.setTemplateId(templateId);
-        message.setMerchantId(template.getMerchantId());
-        message.setCouponName(template.getName());
-        message.setType(template.getType());
-        message.setDiscountValue(template.getDiscountValue());
-        message.setMaxDiscountAmount(template.getMaxDiscountAmount());
-        message.setThreshold(template.getThreshold());
-        message.setTarget(template.getTarget() == null ? Integer.valueOf(CouponEnums.TARGET_ALL) : template.getTarget());
-        message.setProductCode(template.getProductCode());
-        message.setStatus(CouponEnums.COUPON_UNUSED);
-        message.setCreateTime(now);
-        message.setUpdateTime(now);
-        LocalDateTime validUntil = now.plusDays(template.getValidDays());
-        message.setExpireTime(validUntil.isAfter(template.getEndTime()) ? template.getEndTime() : validUntil);
-
-        message.setReservationTracked(true);
-        long reserved = reservations.reserve(message, template.getPerUserLimit());
-        if (reserved != 0) {
-            if (reserved == -5) {
-                throw new BizException(ResultCode.SYSTEM_ERROR, "模板库存待核对，暂缓开放领取");
-            }
-            throw new BizException(switch ((int) reserved) {
-                case -1 -> ResultCode.COUPON_NOT_STARTED;
-                case -2 -> ResultCode.COUPON_LIMIT_EXCEEDED;
-                case -3 -> ResultCode.COUPON_SOLD_OUT;
-                default -> ResultCode.SYSTEM_ERROR;
-            });
-        }
-
-        if (!reservations.beginDispatch(message)) {
-            throw new BizException(ResultCode.MQ_SEND_FAILED);
-        }
-        try {
-            SendResult<String, Object> result = kafkaTemplate.send(
-                    CommonConstant.MQ_TOPIC_COUPON_CLAIM,
-                    String.valueOf(userCouponId), message).get(3, TimeUnit.SECONDS);
-            var metadata = result.getRecordMetadata();
-            log.debug("领券消息已投递 topic={} partition={} offset={} userId={} couponId={}",
-                    metadata.topic(), metadata.partition(), metadata.offset(), userId, userCouponId);
-        } catch (Exception e) {
-            if (reservations.releaseOrConfirmClaim(message)) {
-                log.warn("领券消息确认超时但消费端已认领，保留扣减 templateId={} userId={} couponId={}",
-                        templateId, userId, userCouponId);
-            } else {
-                log.error("领券消息发送未确认 templateId={} userId={} couponId={}",
-                        templateId, userId, userCouponId, e);
-                throw new BizException(ResultCode.MQ_SEND_FAILED);
-            }
-        }
-
-        metrics.recordCouponClaim();
-        log.info("领券预扣成功 userId={} templateId={} userCouponId={}", userId, templateId, userCouponId);
+        requests.acceptUnkeyed(templateId);
     }
 
     /** Sentinel 限流降级 */
     public void claimBlockHandler(Long templateId, BlockException e) {
-        throw new BizException(ResultCode.TOO_MANY_REQUESTS);
+        throw requests.throttled();
     }
 
     @Override
@@ -150,12 +68,13 @@ public class CouponServiceImpl implements CouponService {
                     userCouponCacheService.listUnusedCoupons(userId, LocalDateTime.now()));
             cached.sort(Comparator.comparing(
                     UserCoupon::getCreateTime,
-                    Comparator.nullsLast(Comparator.reverseOrder())));
+                    Comparator.nullsLast(Comparator.reverseOrder()))
+                    .thenComparing(UserCoupon::getId, Comparator.nullsLast(Comparator.reverseOrder())));
             return cached;
         }
         LambdaQueryWrapper<UserCoupon> query = new LambdaQueryWrapper<UserCoupon>()
                 .eq(UserCoupon::getUserId, userId)
-                .orderByDesc(UserCoupon::getCreateTime);
+                .orderByDesc(UserCoupon::getCreateTime, UserCoupon::getId);
         if (status != null) {
             query.eq(UserCoupon::getStatus, status);
         }
@@ -172,7 +91,7 @@ public class CouponServiceImpl implements CouponService {
                 .eq(status != null, UserCoupon::getStatus, status)
                 .gt(Integer.valueOf(CouponEnums.COUPON_UNUSED).equals(status),
                         UserCoupon::getExpireTime, LocalDateTime.now())
-                .orderByDesc(UserCoupon::getCreateTime);
+                .orderByDesc(UserCoupon::getCreateTime, UserCoupon::getId);
         Page<UserCoupon> page = userCouponMapper.selectPage(new Page<>(safeNum, safeSize), query);
         if (page == null) {
             return PageResult.of(safeNum, safeSize, 0L, List.of());

@@ -158,6 +158,42 @@ class OrderEventRelayTest {
         verify(mapper).acknowledgeEvents(2, rows);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void acknowledgesMultipleEventFlagsInOneTransactionPerRound() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var commits = new java.util.concurrent.atomic.AtomicInteger();
+        org.springframework.transaction.support.TransactionOperations transactions =
+                new org.springframework.transaction.support.TransactionOperations() {
+                    @Override
+                    public <T> T execute(org.springframework.transaction.support.TransactionCallback<T> action) {
+                        commits.incrementAndGet();
+                        return action.doInTransaction(null);
+                    }
+                };
+        var created = order(1, 1);
+        var paid = order(2, 2);
+        var both = order(3, 3);
+        when(mapper.pendingEvents(1, null, null, 512)).thenReturn(List.of(created));
+        when(mapper.pendingEvents(2, null, null, 512)).thenReturn(List.of(paid));
+        when(mapper.pendingEvents(3, null, null, 512)).thenReturn(List.of(both));
+        when(mapper.lockAcknowledgeableEvents(1, List.of(created))).thenReturn(List.of(created));
+        when(mapper.lockAcknowledgeableEvents(2, List.of(paid))).thenReturn(List.of(paid));
+        when(mapper.lockAcknowledgeableEvents(1, List.of(both))).thenReturn(List.of());
+        when(mapper.lockAcknowledgeableEvents(2, List.of(both))).thenReturn(List.of(both));
+        when(kafka.send(any(String.class), any(String.class), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+
+        new OrderEventRelay(mapper, kafka, transactions, 512, 32).publishPending();
+
+        assertEquals(1, commits.get());
+        verify(mapper).acknowledgeEvents(1, List.of(created));
+        verify(mapper).acknowledgeEvents(2, List.of(paid));
+        verify(mapper, never()).acknowledgeEvents(1, List.of(both));
+        verify(mapper).acknowledgeEvents(2, List.of(both));
+    }
+
     private static SeckillOrder order(int id, int flags) {
         var row = new SeckillOrder();
         row.setOrderId("%04d".formatted(id));

@@ -2,6 +2,7 @@ package com.mall.coupon;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.ResultCode;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
@@ -10,6 +11,7 @@ import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderRefundedMessage;
 import com.mall.common.exception.BizException;
+import com.mall.common.util.IdGenerator;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.controller.CouponTemplateController;
 import com.mall.coupon.consumer.CouponClaimConsumer;
@@ -21,7 +23,9 @@ import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplateIncreaseStockDTO;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponExpirationFixture;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponSettlementMapper;
 import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
@@ -33,10 +37,17 @@ import com.mall.coupon.service.CouponService;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.CouponMerchantAccess;
 import com.mall.coupon.service.CouponSettlementService;
+import com.mall.coupon.service.impl.CouponIssueHolds;
+import com.mall.coupon.service.impl.CouponIssueLedger;
+import com.mall.coupon.service.impl.CouponIssueMetrics;
+import com.mall.coupon.service.impl.CouponIssueSnapshot;
+import com.mall.coupon.service.impl.CouponIssueTransactions;
+import com.mall.coupon.service.impl.CouponIssueWallet;
 import com.mall.coupon.service.impl.CouponLockExpirationTest;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -44,7 +55,10 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.mock.mockito.SpyBean;
 import org.springframework.context.ApplicationContext;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -67,6 +81,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -75,6 +90,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @SpringBootTest(classes = CouponServiceApplication.class)
 @AutoConfigureMockMvc
 @ActiveProfiles("local")
+@Tag("container-integration")
 class CouponServiceIntegrationIT {
 
     private static final String ADMIN_ACCESS = java.util.UUID.randomUUID().toString();
@@ -211,6 +227,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void stockReceiptsSurviveConcurrentHttpRetriesAndLostRedisReplies() throws Exception {
+        new CouponStockOperationFixture(context).verify(tokenAs("740021", "ADMIN"), tokenAs("740022", "ADMIN"));
+    }
+
+    @Test
     void reconciliationRejectsCompletedClaimsAndRestoredStockWithANewerRevision() throws Exception {
         CouponReconcileRaceFixture.verify(context);
     }
@@ -259,6 +280,37 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void invalidatingColdWalletKeepsItAbsentAndStillRotatesExistingReaderTokens() {
+        long cold = 481291L;
+        long active = 481292L;
+        String coldIndex = RedisKey.userUnusedCouponZSet(cold);
+        String coldToken = RedisKey.userUnusedCouponEpoch(cold);
+        String activeIndex = RedisKey.userUnusedCouponZSet(active);
+        String activeToken = RedisKey.userUnusedCouponEpoch(active);
+        var keys = List.of(coldIndex, coldToken, activeIndex, activeToken);
+        assertEquals(0L, redis.countExistingKeys(keys));
+        try {
+            walletCache.evictIssuedWallet(cold);
+            walletCache.evictRefundWallet(cold);
+            assertEquals(0L, redis.countExistingKeys(keys));
+            redis.opsForZSet().add(coldIndex, "-1", 9_999_999_999_999L);
+            redis.opsForZSet().add(activeIndex, "-1", 9_999_999_999_999L);
+            redis.opsForValue().set(activeToken, "previous");
+            walletCache.evictIssuedWallets(List.of(cold, active));
+            assertEquals(1L, redis.countExistingKeys(keys));
+            String rotated = redis.opsForValue().get(activeToken);
+            assertNotNull(rotated);
+            assertTrue(!rotated.equals("previous"));
+            assertTrue(redis.getExpire(activeToken) > 0);
+            walletCache.evictIssuedWallet(active);
+            assertTrue(!rotated.equals(redis.opsForValue().get(activeToken)));
+            assertEquals(1L, redis.countExistingKeys(keys));
+        } finally {
+            redis.delete(keys);
+        }
+    }
+
+    @Test
     void delayedPaymentAndLockCacheActionsPreserveTheOriginalUsersReturnedCoupon() throws Exception {
         try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
             refunds.verifyWalletCacheInterleavings(walletCache);
@@ -270,6 +322,11 @@ class CouponServiceIntegrationIT {
         try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
             refunds.verifySettlementCacheRecovery(walletCache);
         }
+    }
+
+    @Test
+    void versionedClaimsReturnTheSameReceiptAcrossConcurrentRetriesAndPreserveTheSecondAllowance() throws Exception {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).exercise();
     }
 
     @Test
@@ -438,7 +495,7 @@ class CouponServiceIntegrationIT {
             recovery.recover();
             assertNull(userCouponMapper.selectById(abandoned.getId()));
             assertEquals("1", redis.opsForValue().get(RedisKey.couponStock(templateId)));
-            coupons.claim(templateId);
+            com.mall.coupon.service.impl.LegacyCouponClaimProducer.from(context).claim(templateId);
             var partition = new TopicPartition(CommonConstant.MQ_TOPIC_COUPON_CLAIM, 0);
             long acknowledged = admin.listOffsets(Map.of(partition, OffsetSpec.latest())).all().get()
                     .get(partition).offset();
@@ -641,5 +698,102 @@ class CouponServiceIntegrationIT {
         audit.setCreateTime(now);
         assertEquals(1, auditLogMapper.insert(audit));
         assertNotNull(auditLogMapper.selectById(92001L));
+    }
+
+    @Test
+    void optimisticConfirmRollsBackWholeTransactionInMysqlAndPreservesFallbackSemantics() {
+        long templateId = 98001L;
+        long missingTemplateId = 98999L;
+        var jdbc = context.getBean(JdbcTemplate.class);
+        var issueMapper = context.getBean(CouponIssueMapper.class);
+        var ledger = new CouponIssueLedger(
+                templateMapper,
+                issueMapper,
+                context.getBean(CouponIssueWallet.class),
+                context.getBean(CouponIssueHolds.class),
+                context.getBean(CouponIssueSnapshot.class),
+                context.getBean(CouponIssueTransactions.class),
+                context.getBean(IdGenerator.class),
+                context.getBean(CouponIssueMetrics.class),
+                context.getBean(CouponClaimReservations.class),
+                true);
+        var now = LocalDateTime.now();
+        try {
+            jdbc.update(
+                    "INSERT INTO coupon_template (id,name,type,discount_value,threshold,target,total,received,"
+                            + "per_user_limit,valid_days,start_time,end_time,status,create_time,update_time) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    templateId, "optimistic-confirm-it", CouponEnums.TYPE_FIXED, BigDecimal.ONE, BigDecimal.ZERO,
+                    CouponEnums.TARGET_ALL, 2, 0, 5, 1, now.minusHours(1), now.plusDays(1),
+                    CouponEnums.TEMPLATE_ACTIVE, now, now);
+            var row1 = new CouponIssue(98101L, templateId, 98201L, null, "k1", 1L, "{}", "it-opt", 0, false);
+            var row2 = new CouponIssue(98102L, templateId, 98202L, null, "k2", 1L, "{}", "it-opt", 0, false);
+            assertEquals(2, issueMapper.insert(List.of(row1, row2)));
+            var firstBuyer = List.of(row1.userId());
+            var admissionQuota = issueMapper.batchQuota(templateId, firstBuyer);
+            assertEquals(2, admissionQuota.size());
+            assertTrue(admissionQuota.contains(new CouponIssueMapper.BatchQuota(null, null, 2L)));
+            assertTrue(admissionQuota.contains(new CouponIssueMapper.BatchQuota(row1.userId(), 1L, null)));
+            assertEquals(List.of(new CouponIssueMapper.BatchQuota(null, null, 2L)),
+                    issueMapper.batchQuota(templateId, List.of(98299L)));
+            jdbc.update("UPDATE coupon_claim_issue SET accepted_at = TIMESTAMPADD(SECOND, -10, CURRENT_TIMESTAMP(3)) "
+                    + "WHERE claim_id IN (?, ?)", row1.claimId(), row2.claimId());
+
+            assertEquals(2, ledger.confirm(templateId, List.of(row1.claimId(), row2.claimId())));
+            assertEquals(2, templateMapper.selectById(templateId).getReceived());
+            assertEquals(true, issueMapper.find(row1.claimId()).delivered());
+            assertEquals(true, issueMapper.find(row2.claimId()).delivered());
+            var afterConfirmation = issueMapper.batchQuota(templateId, firstBuyer);
+            assertEquals(2, afterConfirmation.size());
+            assertTrue(afterConfirmation.contains(new CouponIssueMapper.BatchQuota(null, null, 0L)));
+            assertTrue(afterConfirmation.contains(new CouponIssueMapper.BatchQuota(row1.userId(), 1L, null)));
+
+            assertEquals(1, templateMapper.increaseTotal(templateId, 2));
+            assertEquals(0, ledger.confirm(templateId, List.of(row1.claimId())));
+            assertEquals(2, templateMapper.selectById(templateId).getReceived());
+
+            var row3 = new CouponIssue(98103L, templateId, 98203L, null, "k3", 1L, "{}", "it-opt", 0, false);
+            assertEquals(1, issueMapper.insert(List.of(row3)));
+            jdbc.update("UPDATE coupon_claim_issue SET accepted_at = TIMESTAMPADD(SECOND, -10, CURRENT_TIMESTAMP(3)) "
+                    + "WHERE claim_id = ?", row3.claimId());
+            assertEquals(1, ledger.confirm(templateId, List.of(row1.claimId(), row3.claimId())));
+            assertEquals(3, templateMapper.selectById(templateId).getReceived());
+            assertEquals(true, issueMapper.find(row3.claimId()).delivered());
+
+            assertEquals(1, templateMapper.increaseTotal(templateId, 1));
+            var row4 = new CouponIssue(98104L, templateId, 98204L, null, "k4", 1L, "{}", "it-opt", 0, false);
+            var row5 = new CouponIssue(98105L, templateId, 98205L, null, "k5", 1L, "{}", "it-opt", 0, false);
+            assertEquals(2, issueMapper.insert(List.of(row4, row5)));
+            jdbc.update("UPDATE coupon_claim_issue SET accepted_at = TIMESTAMPADD(SECOND, -10, CURRENT_TIMESTAMP(3)) "
+                    + "WHERE claim_id = ?", row4.claimId());
+            jdbc.update("UPDATE coupon_claim_issue SET accepted_at = TIMESTAMPADD(SECOND, 60, CURRENT_TIMESTAMP(3)) "
+                    + "WHERE claim_id = ?", row5.claimId());
+            assertThrows(TransientDataAccessResourceException.class,
+                    () -> ledger.confirm(templateId, List.of(row4.claimId(), row5.claimId())));
+            assertEquals(3, templateMapper.selectById(templateId).getReceived());
+            assertEquals(false, issueMapper.find(row4.claimId()).delivered());
+            assertEquals(false, issueMapper.find(row5.claimId()).delivered());
+
+            assertEquals(1, templateMapper.increaseTotal(templateId, 1));
+            assertThrows(DataIntegrityViolationException.class,
+                    () -> ledger.confirm(templateId, List.of(row4.claimId(), 98888L)));
+            assertEquals(3, templateMapper.selectById(templateId).getReceived());
+            assertEquals(false, issueMapper.find(row4.claimId()).delivered());
+
+            jdbc.update("UPDATE coupon_template SET total = ? WHERE id = ?", 3, templateId);
+            assertThrows(DataIntegrityViolationException.class,
+                    () -> ledger.confirm(templateId, List.of(row4.claimId())));
+            assertEquals(3, templateMapper.selectById(templateId).getReceived());
+            assertEquals(false, issueMapper.find(row4.claimId()).delivered());
+
+            var orphan = new CouponIssue(98106L, missingTemplateId, 98206L, null, "k6", 1L, "{}", "it-opt", 0, false);
+            assertEquals(1, issueMapper.insert(List.of(orphan)));
+            var missing = assertThrows(BizException.class,
+                    () -> ledger.confirm(missingTemplateId, List.of(orphan.claimId())));
+            assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(), missing.getCode());
+        } finally {
+            jdbc.update("DELETE FROM coupon_claim_issue WHERE template_id IN (?, ?)", templateId, missingTemplateId);
+            jdbc.update("DELETE FROM coupon_template WHERE id = ?", templateId);
+        }
     }
 }

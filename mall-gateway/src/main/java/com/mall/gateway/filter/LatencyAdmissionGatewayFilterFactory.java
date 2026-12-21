@@ -77,7 +77,8 @@ public class LatencyAdmissionGatewayFilterFactory
             }
             if (guard != null && !guard.admitting()) {
                 backlogRejected.increment();
-                return reject(exchange, HttpStatus.SERVICE_UNAVAILABLE, "订单处理暂时繁忙");
+                return reject(exchange, HttpStatus.SERVICE_UNAVAILABLE, "订单处理暂时繁忙",
+                        "seckill-buy".equals(config.metricTag));
             }
             Long activityId = activities == null ? null : activityId(exchange);
             if (activities != null && activityId == null) {
@@ -172,13 +173,18 @@ public class LatencyAdmissionGatewayFilterFactory
     }
 
     private static Mono<Void> reject(ServerWebExchange exchange, HttpStatus status, String message) {
+        return reject(exchange, status, message, false);
+    }
+
+    private static Mono<Void> reject(ServerWebExchange exchange, HttpStatus status, String message, boolean notForwarded) {
         var response = exchange.getResponse();
         response.setStatusCode(status);
         response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
         if (status != HttpStatus.BAD_REQUEST) {
             response.getHeaders().set(HttpHeaders.RETRY_AFTER, "1");
         }
-        byte[] body = ("{\"code\":" + status.value() + ",\"message\":\"" + message + "\"}")
+        String admission = notForwarded ? ",\"admission\":\"NOT_FORWARDED\"" : "";
+        byte[] body = ("{\"code\":" + status.value() + ",\"message\":\"" + message + "\"" + admission + "}")
                 .getBytes(StandardCharsets.UTF_8);
         return response.writeWith(Mono.just(response.bufferFactory().wrap(body)));
     }

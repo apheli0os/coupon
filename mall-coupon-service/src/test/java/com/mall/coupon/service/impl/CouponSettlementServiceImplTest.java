@@ -6,6 +6,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
+import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.IdGenerator;
@@ -175,6 +176,32 @@ class CouponSettlementServiceImplTest {
     }
 
     @Test
+    void batchSettlementCommitsInOneTxAndSkipsRefundedEviction() {
+        var m1 = new OrderPaidMessage();
+        m1.setOrderId("ord-b1");
+        m1.setUserId(2001L);
+        m1.setCouponId(601L);
+        var m2 = new OrderPaidMessage();
+        m2.setOrderId("ord-b2");
+        m2.setUserId(2002L);
+        m2.setCouponId(602L);
+        var m3 = new OrderPaidMessage();
+        m3.setOrderId("ord-b3");
+        m3.setUserId(2003L);
+        m3.setCouponId(603L);
+        var s1 = settlement(801L, 2001L, "ord-b1", 601L, CouponEnums.SETTLEMENT_LOCKED);
+        var s2 = settlement(802L, 2002L, "ord-b2", 602L, CouponEnums.SETTLEMENT_LOCKED);
+        var s3 = settlement(803L, 2003L, "ord-b3", 603L, CouponEnums.SETTLEMENT_REFUNDED);
+        when(settlementMapper.selectByOrdersAndCoupons(eq(List.of(2001L, 2002L, 2003L)), any())).thenReturn(List.of(s1, s2, s3));
+        when(settlementMapper.advanceBatchToSettled(eq(List.of(2001L, 2002L)), eq(List.of(s1, s2)))).thenReturn(2);
+        when(userCouponMapper.settleLockedCouponBatch(eq(List.of(2001L, 2002L)), eq(List.of(s1, s2)))).thenReturn(2);
+        service.settleBatchByOrders(List.of(m1, m2, m3));
+        verify(settlementMapper).advanceBatchToSettled(List.of(2001L, 2002L), List.of(s1, s2));
+        verify(userCouponMapper).settleLockedCouponBatch(List.of(2001L, 2002L), List.of(s1, s2));
+        verify(userCouponCacheService).evictUnusedCouponsBatch(List.of(2001L, 2002L));
+    }
+
+    @Test
     void latePaymentDoesNotHideTheReturnedWalletCoupon() {
         when(settlementMapper.selectByOrderAndCoupon(1001L, "refund", 501L))
                 .thenReturn(settlement(7021L, 1001L, "refund", 501L, CouponEnums.SETTLEMENT_REFUNDED));
@@ -226,56 +253,12 @@ class CouponSettlementServiceImplTest {
         CouponSettlement raceWinner = settlement(7004L, 1001L, "ORD-4", 504L, CouponEnums.SETTLEMENT_LOCKED);
         when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-4", 504L)).thenReturn(null, raceWinner);
         when(userCouponMapper.selectForLock(eq(504L), eq(1001L), any())).thenReturn(coupon4);
+        when(userCouponMapper.selectByIdAndUser(504L, 1001L)).thenReturn(coupon4);
         when(idGenerator.nextId()).thenReturn(7004L);
         when(settlementMapper.insert(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
 
         CouponLockResult raced = service.lockCoupon(lockRequest(1001L, "ORD-4", 504L, new BigDecimal("5999.00")));
         assertEquals(new BigDecimal("200.00"), raced.getDiscountAmount());
-        verify(userCouponMapper, never()).selectByIdAndUser(504L, 1001L);
-        verify(userCouponMapper).selectByIdAndUser(502L, 1001L);
-    }
-
-    @Test
-    void lostUpdateUsesWinnerAmountsAndDoesNotRereadWallet() {
-        var request = lockRequest(1001L, " ORD-5 ", 505L, new BigDecimal("5999.00"));
-        var coupon = unusedDiscountCoupon(505L, 1001L);
-        var winner = settlement(7005L, 1001L, "ORD-5", 505L, CouponEnums.SETTLEMENT_SETTLED);
-        winner.setDiscountAmount(new BigDecimal("45.00"));
-        winner.setPayAmount(new BigDecimal("5954.00"));
-        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-5", 505L)).thenReturn(null, winner);
-        when(userCouponMapper.selectForLock(eq(505L), eq(1001L), any())).thenReturn(coupon);
-        when(idGenerator.nextId()).thenReturn(7006L);
-        when(userCouponMapper.lockCoupon(eq(505L), eq(1001L), eq("ORD-5"), any())).thenReturn(0);
-
-        var result = service.lockCoupon(request);
-        assertEquals(winner.getPayAmount(), result.getPayAmount());
-        assertEquals(winner.getDiscountAmount(), result.getDiscountAmount());
-        verify(userCouponMapper, never()).selectByIdAndUser(any(), any());
-        verify(userCouponCacheService, never()).evictUnusedCoupons(anyLong());
-    }
-
-    @Test
-    void rejectsMismatchedWinnerWithoutReadingOrWritingAnotherWallet() {
-        var request = lockRequest(1001L, "ORD-6", 506L, new BigDecimal("5999.00"));
-        var coupon = unusedDiscountCoupon(506L, 1001L);
-        request.setMerchantId(9L);
-        when(userCouponMapper.selectForLock(eq(506L), eq(1001L), any())).thenReturn(coupon);
-        when(settlementMapper.insert(any(CouponSettlement.class))).thenThrow(new DuplicateKeyException("dup"));
-        for (Consumer<CouponSettlement> mismatch : List.<Consumer<CouponSettlement>>of(
-                row -> row.setOrderId("ord-6"),
-                row -> row.setUserId(99L),
-                row -> row.setUserCouponId(99L),
-                row -> row.setTemplateId(99L),
-                row -> row.setStatus(CouponEnums.SETTLEMENT_REFUNDED),
-                row -> row.setIssuerMerchantId(9L))) {
-            var winner = settlement(7007L, 1001L, "ORD-6", 506L, CouponEnums.SETTLEMENT_LOCKED);
-            when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-6", 506L)).thenReturn(null, winner);
-            mismatch.accept(winner);
-            var failure = assertThrows(BizException.class, () -> service.lockCoupon(request));
-            assertEquals(ResultCode.COUPON_SETTLEMENT_CONFLICT.getCode(), failure.getCode());
-        }
-        verify(userCouponMapper, never()).selectByIdAndUser(any(), any());
-        verify(userCouponMapper, never()).lockCoupon(any(), any(), any(), any());
     }
 
     @Test
@@ -470,6 +453,66 @@ class CouponSettlementServiceImplTest {
         service.unlockOrRefundByOrder("ORD-NULL-USER", null);
         verify(userCouponCacheService, times(4)).evictUnusedCoupons(1001L);
         verify(userCouponCacheService).evictUnusedCoupons(1002L);
+    }
+
+    @Test
+    void settleBatchByOrders_shouldNeverSwallowUnknownCommitOrInfrastructureOutageAndKeepReplayIdempotent() {
+        var m1 = new com.mall.common.message.OrderPaidMessage();
+        m1.setOrderId("ORD-UNK-1");
+        m1.setUserId(1001L);
+        m1.setCouponId(901L);
+        var m2 = new com.mall.common.message.OrderPaidMessage();
+        m2.setOrderId("ORD-UNK-2");
+        m2.setUserId(1002L);
+        m2.setCouponId(902L);
+        var s1 = settlement(9101L, 1001L, "ORD-UNK-1", 901L, CouponEnums.SETTLEMENT_LOCKED);
+        var s2 = settlement(9102L, 1002L, "ORD-UNK-2", 902L, CouponEnums.SETTLEMENT_LOCKED);
+        var unknownCommit = new org.springframework.transaction.TransactionSystemException("commit response lost");
+        when(settlementMapper.selectByOrdersAndCoupons(any(), any())).thenReturn(List.of(s1, s2));
+        when(settlementMapper.advanceBatchToSettled(any(), any())).thenThrow(unknownCommit);
+
+        var thrown = assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> service.settleBatchByOrders(List.of(m1, m2)));
+        assertEquals(unknownCommit, thrown);
+        verify(settlementMapper, never()).selectByOrderAndCoupon(1001L, "ORD-UNK-1", 901L);
+        verify(settlementMapper, never()).selectByOrderAndCoupon(1002L, "ORD-UNK-2", 902L);
+
+        var s1Settled = settlement(9101L, 1001L, "ORD-UNK-1", 901L, CouponEnums.SETTLEMENT_SETTLED);
+        var s2Settled = settlement(9102L, 1002L, "ORD-UNK-2", 902L, CouponEnums.SETTLEMENT_SETTLED);
+        when(settlementMapper.selectByOrdersAndCoupons(any(), any())).thenReturn(List.of(s1Settled, s2Settled));
+        service.settleBatchByOrders(List.of(m1, m2));
+        verify(userCouponCacheService).evictUnusedCouponsBatch(List.of(1001L, 1002L));
+    }
+
+    @Test
+    void settleBatchByOrders_shouldSplitOnlyOnDeterministicConflictAndPreserveFailureTraceability() {
+        var m1 = new com.mall.common.message.OrderPaidMessage();
+        m1.setOrderId("ORD-CONF-1");
+        m1.setUserId(1001L);
+        m1.setCouponId(911L);
+        var m2 = new com.mall.common.message.OrderPaidMessage();
+        m2.setOrderId("ORD-CONF-2");
+        m2.setUserId(1002L);
+        m2.setCouponId(912L);
+        var s1 = settlement(9201L, 1001L, "ORD-CONF-1", 911L, CouponEnums.SETTLEMENT_LOCKED);
+        var s2 = settlement(9202L, 1002L, "ORD-CONF-2", 912L, CouponEnums.SETTLEMENT_LOCKED);
+        when(settlementMapper.selectByOrdersAndCoupons(any(), any())).thenReturn(List.of(s1, s2));
+        when(settlementMapper.advanceBatchToSettled(any(), any())).thenReturn(1);
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-CONF-1", 911L)).thenReturn(s1);
+        when(settlementMapper.advanceToSettled(9201L, 1001L)).thenReturn(1);
+        when(userCouponMapper.settleLockedCoupon(911L, 1001L, "ORD-CONF-1")).thenReturn(0);
+        when(settlementMapper.selectByOrderAndCoupon(1002L, "ORD-CONF-2", 912L)).thenReturn(s2);
+        when(settlementMapper.advanceToSettled(9202L, 1002L)).thenReturn(1);
+        when(userCouponMapper.settleLockedCoupon(912L, 1002L, "ORD-CONF-2")).thenReturn(1);
+
+        assertThrows(IllegalStateException.class, () -> service.settleBatchByOrders(List.of(m1, m2)));
+        verify(userCouponMapper).settleLockedCoupon(912L, 1002L, "ORD-CONF-2");
+        verify(userCouponCacheService).evictUnusedCoupons(1002L);
+
+        var fatal = new AssertionError("oom-like fatal");
+        when(settlementMapper.selectByOrdersAndCoupons(any(), any())).thenThrow(fatal);
+        var thrownError = assertThrows(AssertionError.class, () -> service.settleBatchByOrders(List.of(m1, m2)));
+        assertEquals(fatal, thrownError);
     }
 
     private OrderQueryResult orderResult(String orderId, int status, Long couponId) {

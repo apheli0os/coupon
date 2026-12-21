@@ -1,0 +1,484 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.common.ResultCode;
+import com.mall.common.constants.RedisKey;
+import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.coupon.cache.UserCouponCacheService;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.service.CouponClaimReservations;
+import com.mall.coupon.service.impl.CouponIssueShardExecutor.Failures;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.LongFunction;
+
+@Service
+@Slf4j
+public class CouponIssueDelivery {
+    static final int PREFETCH_BATCH_LIMIT = 256;
+    static final String PREFETCH_GAUGE = "mall.coupon.issue.prefetch_keyed";
+    static final String PREFETCH_HIT_COUNTER = "mall.checkout.optimization.hits";
+    static final String PREFETCH_HIT_PATH = "prefetch_keyed";
+
+    private final CouponIssueLedger ledger;
+    private final CouponIssueWallet wallet;
+    private final CouponIssueSnapshot snapshots;
+    private final CouponIssueHolds holds;
+    private final CouponClaimReservations reservations;
+    private final UserCouponCacheService cache;
+    private final StringRedisTemplate redis;
+    private final CouponIssueMapper issues;
+    private final CouponIssueMetrics metrics;
+    private final CouponIssueShardExecutor executor;
+    private final boolean prefetchEnabled;
+    private volatile Counter prefetchHits;
+
+    @Autowired
+    public CouponIssueDelivery(CouponIssueLedger ledger, CouponIssueWallet wallet, CouponIssueSnapshot snapshots,
+                               CouponIssueHolds holds, CouponClaimReservations reservations,
+                               UserCouponCacheService cache, StringRedisTemplate redis, CouponIssueMapper issues,
+                               CouponIssueMetrics metrics, CouponIssueShardExecutor executor,
+                               @Value("${mall.coupon.issue.prefetch-keyed-enabled:false}") boolean prefetchEnabled) {
+        this.ledger = ledger;
+        this.wallet = wallet;
+        this.snapshots = snapshots;
+        this.holds = holds;
+        this.reservations = reservations;
+        this.cache = cache;
+        this.redis = redis;
+        this.issues = issues;
+        this.metrics = metrics;
+        this.executor = executor;
+        this.prefetchEnabled = prefetchEnabled;
+    }
+
+    public CouponIssueDelivery(CouponIssueLedger ledger, CouponIssueWallet wallet, CouponIssueSnapshot snapshots,
+                               CouponIssueHolds holds, CouponClaimReservations reservations,
+                               UserCouponCacheService cache, StringRedisTemplate redis, CouponIssueMapper issues,
+                               CouponIssueMetrics metrics, CouponIssueShardExecutor executor) {
+        this(ledger, wallet, snapshots, holds, reservations, cache, redis, issues, metrics, executor, false);
+    }
+
+    @Autowired(required = false)
+    void bindPrefetchGauge(MeterRegistry registry) {
+        registerPrefetchGauge(registry);
+    }
+
+    void registerPrefetchGauge(MeterRegistry registry) {
+        if (registry == null) {
+            return;
+        }
+        try {
+            registry.gauge(PREFETCH_GAUGE, this, delivery -> delivery.prefetchEnabled ? 1.0 : 0.0);
+        } catch (RuntimeException failure) {
+            log.warn("Coupon prefetch gauge registration failed", failure);
+        }
+        try {
+            prefetchHits = registry.counter(PREFETCH_HIT_COUNTER, "path", PREFETCH_HIT_PATH);
+        } catch (RuntimeException failure) {
+            prefetchHits = null;
+            log.warn("Coupon prefetch hit counter registration failed", failure);
+        }
+    }
+
+    public void consume(List<CouponClaimMessage> messages, boolean keyed) {
+        var batches = new TreeMap<Long, List<CouponClaimMessage>>();
+        var failures = new Failures();
+        for (var message : messages) {
+            if (message == null || message.getTemplateId() == null || message.getUserId() == null || message.getId() == null) {
+                metrics.record("conflict", 1);
+                failures.add(new DataIntegrityViolationException("Missing coupon identity"));
+                continue;
+            }
+            batches.computeIfAbsent(message.getTemplateId(), id -> new ArrayList<>()).add(message);
+        }
+        if (!batches.isEmpty()) {
+            var routes = wallet.routes();
+            batches.forEach((template, batch) -> failures.attempt(() -> consumeTemplate(template, batch, keyed, routes)));
+        }
+        failures.propagate();
+    }
+
+    private void consumeTemplate(long template, List<CouponClaimMessage> batch, boolean keyed, LongFunction<?> routes) {
+        var owners = new LinkedHashMap<Long, Long>();
+        var groups = new LinkedHashMap<Object, List<CouponClaimMessage>>();
+        var deferred = new ArrayList<CouponClaimMessage>();
+        boolean duplicateIds = false;
+        for (var message : batch) {
+            var owner = owners.putIfAbsent(message.getId(), message.getUserId());
+            if (owner != null) {
+                duplicateIds = true;
+                if (!owner.equals(message.getUserId())) {
+                    deferred.add(message);
+                    continue;
+                }
+            }
+            groups.computeIfAbsent(routes.apply(message.getUserId()), key -> new ArrayList<>()).add(message);
+        }
+        Consumer<List<CouponClaimMessage>> action = messages -> {
+            var entries = keyed ? ledger.registered(template, messages) : ledger.registerLegacy(template, messages);
+            deliverOrDefer(template, entries);
+        };
+        Map<Long, CouponIssue> prefetched = keyed && prefetchEnabled && !duplicateIds && groups.size() > 1
+                ? prefetchKeyed(template, flatten(groups.values()))
+                : Map.of();
+        var failures = new Failures();
+        failures.attempt(() -> executor.execute(groups.values(),
+                group -> process(group, prefetchedAction(template, group, prefetched, action), this::failed)));
+        for (var duplicate : deferred) {
+            failures.attempt(() -> executor.execute(List.of(List.of(duplicate)), group -> process(group, action, this::failed)));
+        }
+        failures.propagate();
+    }
+
+    private Consumer<List<CouponClaimMessage>> prefetchedAction(long template, List<CouponClaimMessage> group,
+                                                                Map<Long, CouponIssue> prefetched,
+                                                                Consumer<List<CouponClaimMessage>> fallback) {
+        var entries = slicePrefetched(group, prefetched);
+        if (entries == null) {
+            return fallback;
+        }
+        return messages -> {
+            if (messages == group) {
+                recordPrefetchHit(entries.size());
+                deliverOrDefer(template, entries);
+            } else {
+                fallback.accept(messages);
+            }
+        };
+    }
+
+    private void recordPrefetchHit(int rows) {
+        var counter = prefetchHits;
+        if (counter == null || rows <= 0) {
+            return;
+        }
+        try {
+            counter.increment(rows);
+        } catch (RuntimeException failure) {
+            log.warn("Coupon prefetch hit counter update failed", failure);
+        }
+    }
+
+    private void deliverOrDefer(long template, List<CouponIssue> entries) {
+        try {
+            deliver(template, entries);
+        } catch (CouponIssueLedger.ConfirmationClockDeferred clockDeferred) {
+            var pending = entries.stream().filter(row -> !row.delivered()).map(CouponIssue::claimId).toList();
+            int scheduled = issues.expediteClockRetry(template, pending);
+            metrics.record("confirmation_clock_rescheduled", scheduled);
+            cleanup(entries.stream().filter(CouponIssue::delivered).toList());
+        }
+    }
+
+    private static List<CouponClaimMessage> flatten(Collection<List<CouponClaimMessage>> groups) {
+        var ordered = new ArrayList<CouponClaimMessage>();
+        for (var group : groups) {
+            ordered.addAll(group);
+        }
+        return ordered;
+    }
+
+    private Map<Long, CouponIssue> prefetchKeyed(long template, List<CouponClaimMessage> ordered) {
+        var prefetched = new LinkedHashMap<Long, CouponIssue>(ordered.size());
+        executor.execute(List.of(ordered), batch -> {
+            for (int start = 0; start < batch.size(); start += PREFETCH_BATCH_LIMIT) {
+                var chunk = batch.subList(start, Math.min(batch.size(), start + PREFETCH_BATCH_LIMIT));
+                List<CouponIssue> entries;
+                try {
+                    entries = ledger.registered(template, chunk);
+                } catch (RuntimeException failure) {
+                    try {
+                        isolate(failure);
+                    } catch (RuntimeException fatal) {
+                        metrics.record("shard_failed", 1);
+                        throw fatal;
+                    }
+                    break;
+                }
+                if (!validateAndCollect(template, chunk, entries, prefetched)) {
+                    break;
+                }
+            }
+        });
+        return prefetched;
+    }
+
+    private static boolean validateAndCollect(long template, List<CouponClaimMessage> chunk,
+                                              List<CouponIssue> entries, Map<Long, CouponIssue> target) {
+        if (entries == null || entries.size() != chunk.size()) {
+            return false;
+        }
+        var expectedOwners = new HashMap<Long, Long>(chunk.size());
+        chunk.forEach(message -> expectedOwners.put(message.getId(), message.getUserId()));
+        var validated = new LinkedHashMap<Long, CouponIssue>(chunk.size());
+        for (var entry : entries) {
+            if (entry == null || entry.templateId() != template || entry.requestKey() == null) {
+                return false;
+            }
+            var owner = expectedOwners.remove(entry.claimId());
+            if (owner == null || entry.userId() != owner) {
+                return false;
+            }
+            validated.put(entry.claimId(), entry);
+        }
+        target.putAll(validated);
+        return true;
+    }
+
+    private static List<CouponIssue> slicePrefetched(List<CouponClaimMessage> group, Map<Long, CouponIssue> prefetched) {
+        if (prefetched.isEmpty()) {
+            return null;
+        }
+        var entries = new ArrayList<CouponIssue>(group.size());
+        for (var message : group) {
+            var entry = prefetched.get(message.getId());
+            if (entry == null) {
+                return null;
+            }
+            entries.add(entry);
+        }
+        return entries;
+    }
+
+    public void recover(List<CouponIssue> entries) {
+        recover(entries, this::deliver);
+    }
+
+    public void recoverLeased(List<CouponIssue> preLeaseSnapshots) {
+        recover(preLeaseSnapshots, this::deliverLeased);
+    }
+
+    private void deliverLeased(long template, List<CouponIssue> rows) {
+        try {
+            deliver(template, rows);
+        } catch (CouponIssueLedger.ConfirmationClockDeferred clockDeferred) {
+            int scheduled = issues.rescheduleLeasedClockRetry(template, rows);
+            metrics.record("recovery_clock_rescheduled", scheduled);
+        }
+    }
+
+    public boolean expediteLeased(CouponIssue preLeaseSnapshot) {
+        if (preLeaseSnapshot == null) {
+            return false;
+        }
+        if (preLeaseSnapshot.delivered()) {
+            return true;
+        }
+        long template = preLeaseSnapshot.templateId();
+        var group = List.of(preLeaseSnapshot);
+        try {
+            int credited = deliver(template, group);
+            metrics.expediteConfirmation(credited);
+            return true;
+        } catch (CouponIssueLedger.ConfirmationClockDeferred clockDeferred) {
+            int scheduled = issues.rescheduleLeasedClockRetry(template, group);
+            metrics.record("recovery_clock_rescheduled", scheduled);
+            return false;
+        } catch (RuntimeException failure) {
+            DataIntegrityViolationException conflict;
+            try {
+                conflict = isolate(failure);
+            } catch (RuntimeException transientFailure) {
+                metrics.record("shard_failed", 1);
+                throw transientFailure;
+            }
+            recordConflict(preLeaseSnapshot);
+            throw conflict;
+        }
+    }
+
+    private void recover(List<CouponIssue> entries, BiConsumer<Long, List<CouponIssue>> action) {
+        if (entries.isEmpty()) {
+            return;
+        }
+        var routes = wallet.routes();
+        var batches = new TreeMap<Long, LinkedHashMap<Object, List<CouponIssue>>>();
+        for (var entry : entries) {
+            batches.computeIfAbsent(entry.templateId(), key -> new LinkedHashMap<>())
+                    .computeIfAbsent(routes.apply(entry.userId()), key -> new ArrayList<>()).add(entry);
+        }
+        var failures = new Failures();
+        batches.forEach((template, groups) -> failures.attempt(() -> executor.execute(groups.values(),
+                group -> process(group, rows -> action.accept(template, rows), (entry, reason) -> recordConflict(entry)))));
+        failures.propagate();
+    }
+
+    private <T> void process(List<T> group, Consumer<List<T>> action, BiConsumer<T, DataIntegrityViolationException> reject) {
+        try {
+            isolateConflicts(group, action, reject);
+        } catch (RuntimeException failure) {
+            if (!(failure instanceof DataIntegrityViolationException)) {
+                metrics.record("shard_failed", 1);
+            }
+            throw failure;
+        }
+    }
+
+    private <T> void isolateConflicts(List<T> group, Consumer<List<T>> action,
+                                      BiConsumer<T, DataIntegrityViolationException> reject) {
+        try {
+            action.accept(group);
+            return;
+        } catch (RuntimeException failure) {
+            var conflict = isolate(failure);
+            if (group.size() == 1) {
+                reject.accept(group.get(0), conflict);
+                return;
+            }
+        }
+        var failures = new Failures();
+        for (var row : group) {
+            try {
+                isolateConflicts(List.of(row), action, reject);
+            } catch (DataIntegrityViolationException conflict) {
+                failures.add(conflict);
+            }
+        }
+        failures.propagate();
+    }
+
+    static DataIntegrityViolationException isolate(RuntimeException error) {
+        if (error instanceof DataIntegrityViolationException row) {
+            return row;
+        }
+        if (error instanceof BizException failure && failure.getCode() == ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode()) {
+            return new DataIntegrityViolationException("Missing template for coupon issuance", error);
+        }
+        for (Throwable source = error; source != null; source = source.getCause()) {
+            if (source instanceof SQLException sql) {
+                if ("45000".equals(sql.getSQLState()) || "HY000".equals(sql.getSQLState())
+                        && (sql.getErrorCode() == 1366 || sql.getErrorCode() == 3819)) {
+                    return new DataIntegrityViolationException("Coupon row rejected", error);
+                }
+                break;
+            }
+        }
+        throw error;
+    }
+
+    private void failed(CouponClaimMessage message, RuntimeException failure) {
+        metrics.record("conflict", 1);
+        log.error("Coupon issue could not be verified templateId={} claimId={} failure={}",
+                message.getTemplateId(), message.getId(), failure.getClass().getSimpleName());
+        throw failure;
+    }
+
+    private void recordConflict(CouponIssue entry) {
+        metrics.record("conflict", 1);
+        issues.recordFailure(entry.claimId(), "DATA_CONFLICT");
+        log.error("Issuance requires review claimId={} origin={} attempt={}",
+                entry.claimId(), entry.traceId(), entry.attempts() + 1);
+    }
+
+    private int deliver(long template, List<CouponIssue> entries) {
+        int credited = 0;
+        var pending = entries.stream().filter(entry -> !entry.delivered()).toList();
+        if (!pending.isEmpty()) {
+            var messages = pending.stream().map(snapshots::decode).toList();
+            metrics.deliveryBatch(messages.size());
+            long started = System.nanoTime();
+            wallet.materialize(messages);
+            metrics.duration("wallet", started);
+            started = System.nanoTime();
+            try {
+                var users = pending.stream().map(CouponIssue::userId).distinct().toList();
+                if (users.size() == 1) {
+                    cache.evictIssuedWallet(users.get(0));
+                } else {
+                    cache.evictIssuedWallets(users);
+                }
+            } catch (RuntimeException failure) {
+                metrics.record("cleanup_failed", 1);
+                throw failure;
+            }
+            metrics.duration("eviction", started);
+            started = System.nanoTime();
+            credited = ledger.confirm(template, pending.stream().map(CouponIssue::claimId).toList());
+            metrics.duration("confirm", started);
+            metrics.record("delivered", credited);
+            metrics.record("replayed", entries.size() - credited);
+            log.debug("Confirmed coupon batch templateId={} claims={} newCredits={}", template, entries.size(), credited);
+            if (log.isDebugEnabled()) {
+                pending.forEach(row -> log.debug("Coupon issue confirmed claimId={} origin={} attempts={}",
+                        row.claimId(), row.traceId(), row.attempts()));
+            }
+        } else {
+            metrics.record("replayed", entries.size());
+        }
+        cleanup(entries);
+        return credited;
+    }
+
+    private void cleanup(List<CouponIssue> entries) {
+        var keyed = new ArrayList<CouponIssue>();
+        var tracked = new ArrayList<CouponClaimMessage>();
+        for (var issue : entries) {
+            if (issue.requestKey() != null) {
+                keyed.add(issue);
+                continue;
+            }
+            try {
+                var message = snapshots.decode(issue);
+                if (Boolean.TRUE.equals(message.getReservationTracked())) {
+                    tracked.add(message);
+                } else {
+                    redis.opsForValue().set(RedisKey.couponClaimToken(issue.templateId(), issue.claimId()),
+                            "CONSUMED:" + issue.claimId(), Duration.ofSeconds(RedisKey.CONSUMED_TOKEN_TTL_SECONDS));
+                }
+            } catch (RuntimeException error) {
+                metrics.record("cleanup_failed", 1);
+                log.warn("Coupon cleanup pending claimId={} origin={}", issue.claimId(), issue.traceId(), error);
+            }
+        }
+        if (keyed.size() == 1) {
+            finishSingle(keyed.get(0));
+        } else if (keyed.size() > 1) {
+            try {
+                holds.finishBatch(keyed.get(0).templateId(), keyed);
+            } catch (RuntimeException error) {
+                for (var issue : keyed) {
+                    finishSingle(issue);
+                }
+            }
+        }
+        try {
+            if (tracked.size() == 1) {
+                reservations.complete(tracked.get(0));
+            } else if (!tracked.isEmpty()) {
+                reservations.completeBatch(tracked);
+            }
+        } catch (RuntimeException error) {
+            metrics.record("cleanup_failed", tracked.size());
+            log.warn("Coupon reservation cleanup pending count={}", tracked.size(), error);
+        }
+    }
+
+    private void finishSingle(CouponIssue issue) {
+        try {
+            holds.finish(issue);
+        } catch (RuntimeException error) {
+            metrics.record("cleanup_failed", 1);
+            log.warn("Coupon cleanup pending claimId={} origin={}", issue.claimId(), issue.traceId(), error);
+        }
+    }
+}

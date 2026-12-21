@@ -2,15 +2,17 @@
 \* Models CouponTemplateServiceImpl + CouponTemplateActivationJob
 \* and SeckillActivityServiceImpl + SeckillActivityActivationJob
 
-VARIABLES damaged, userQuota, issued,
+VARIABLES damaged, userQuota, issued, increaseRecorded, increaseApplied,
   now,            \* "before" | "during" | "after"
   dbStatus,       \* 0 (DRAFT) | 1 (ACTIVE) | 2 (ENDED)
   redisStatus,    \* "none" | "0" (PREHEATED) | "1" (ACTIVE) | "2" (ENDED)
   jobTickedAfter  \* BOOLEAN: ActivationJob executed at least once while now = "after"
 
-vars == <<now, dbStatus, redisStatus, jobTickedAfter, damaged, userQuota, issued>>
+base == <<now, dbStatus, redisStatus, jobTickedAfter, damaged, userQuota, issued>>
+vars == <<base, increaseRecorded, increaseApplied>>
 
 Init ==
+  /\ increaseRecorded = FALSE /\ increaseApplied = FALSE
   /\ damaged = FALSE
   /\ userQuota = FALSE /\ issued = FALSE
   /\ now = "before"
@@ -117,8 +119,21 @@ RestoreAfterReconciliation ==
   /\ damaged' = FALSE /\ redisStatus' = "0"
   /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
 
-Next == (((LifecycleStep /\ UNCHANGED damaged) \/ DetectIncompleteActiveStock \/ RestoreAfterReconciliation)
-         /\ UNCHANGED <<userQuota, issued>>) \/ FirstCoupon
+RegisterIncrease ==
+  /\ ~increaseRecorded /\ dbStatus # 2 /\ now # "after"
+  /\ increaseRecorded' = TRUE /\ UNCHANGED <<base, increaseApplied>>
+
+ConfirmIncrease ==
+  /\ increaseRecorded /\ ~increaseApplied
+  /\ (~damaged \/ dbStatus = 2 \/ now = "after")
+  /\ increaseApplied' = TRUE /\ UNCHANGED <<base, increaseRecorded>>
+
+Lifecycle == (((LifecycleStep /\ UNCHANGED damaged) \/ DetectIncompleteActiveStock \/ RestoreAfterReconciliation)
+              /\ UNCHANGED <<userQuota, issued>>) \/ FirstCoupon
+Next == (Lifecycle /\ UNCHANGED <<increaseRecorded, increaseApplied>>) \/ RegisterIncrease \/ ConfirmIncrease
+
+ProjectionRequiresIncrease == increaseApplied => increaseRecorded
+IncreasePreservesPublication == [][(RegisterIncrease \/ ConfirmIncrease) => UNCHANGED base]_vars
 
 DamagedStockStaysClosed == damaged => redisStatus \in {"review", "2"}
 PublicationPreservesQuota == issued = userQuota

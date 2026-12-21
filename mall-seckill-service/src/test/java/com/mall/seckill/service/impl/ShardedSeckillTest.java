@@ -4,6 +4,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
+import com.mall.common.exception.AdmissionBackpressureException;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.metrics.BusinessMetrics;
@@ -14,6 +15,7 @@ import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.config.SeckillAdmissionProperties.Mode;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.vo.SeckillReceipt;
+import com.mall.seckill.service.AdmissionBacklog;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.SeckillSoldOutGate;
@@ -44,6 +46,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -64,9 +67,10 @@ class ShardedSeckillTest {
     private final SeckillSoldOutGate gate = mock();
     private final SkuSales skus = mock();
     private final KafkaTemplate<String, Object> kafka = mock();
+    private final AdmissionBacklog backlog = mock();
     private final CompletableFuture<SendResult<String, Object>> send = new CompletableFuture<>();
     private final SeckillServiceImpl service = new SeckillServiceImpl(activities, reservations, admissions, ids,
-            mock(), metrics, new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate, skus, kafka);
+            mock(), metrics, new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate, skus, kafka, backlog);
     private final SeckillActivity activity = new SeckillActivity();
 
     @BeforeEach
@@ -87,6 +91,60 @@ class ShardedSeckillTest {
     @AfterEach
     void clearUser() {
         UserContext.clear();
+    }
+
+    @Test
+    void drainRejectsUnknownAndUnkeyedRequestsBeforeAnyReservationOrIdAllocation() {
+        when(backlog.draining()).thenReturn(true);
+        when(gate.isSoldOut(ACTIVITY)).thenReturn(true);
+
+        assertCode(ResultCode.PARAM_ERROR, "invalid key");
+        assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(),
+                assertThrows(AdmissionBackpressureException.class, () -> service.seckill(ACTIVITY)).getCode());
+        verifyNoInteractions(reservations, admissions);
+        assertCode(ResultCode.SECKILL_SYSTEM_BUSY, REQUEST);
+
+        verify(reservations).findRequestReceipt(ACTIVITY, USER, REQUEST);
+        verify(admissions).receipt(ACTIVITY, USER, REQUEST);
+        verify(admissions).archivedReceipt(ACTIVITY, USER, REQUEST);
+        verify(reservations, never()).reserve(any(), any(), any());
+        verify(backlog, times(2)).recordRejection();
+        verify(metrics, times(2)).recordRejected();
+        verifyNoInteractions(activities, ids, gate, skus, kafka);
+    }
+
+    @Test
+    void drainPreservesRedisFirstReplayAndArchivedReceiptTypes() {
+        when(backlog.draining()).thenReturn(true);
+        when(reservations.findRequestReceipt(ACTIVITY, USER, REQUEST)).thenReturn("legacy");
+        when(admissions.receipt(ACTIVITY, USER, "sql")).thenReturn("durable");
+        when(admissions.archivedReceipt(ACTIVITY, USER, "old")).thenReturn("archived");
+
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL), service.purchase(ACTIVITY, REQUEST));
+        verifyNoInteractions(admissions);
+        assertEquals(new SeckillReceipt("durable", SeckillReceipt.State.DURABLY_ACCEPTED), service.purchase(ACTIVITY, "sql"));
+        assertEquals(new SeckillReceipt("archived", SeckillReceipt.State.PROVISIONAL), service.purchase(ACTIVITY, "old"));
+
+        verify(backlog, never()).recordRejection();
+        verify(reservations, never()).reserve(any(), any(), any());
+        verifyNoInteractions(activities, ids, gate, skus, kafka, metrics);
+    }
+
+    @Test
+    void drainRecoversReceiptsDuringRedisOutageAndDoesNotCountAnUnknownResultAsARejection() {
+        when(backlog.draining()).thenReturn(true);
+        var unavailable = new RedisConnectionFailureException("Redis offline");
+        when(reservations.findRequestReceipt(eq(ACTIVITY), eq(USER), any())).thenThrow(unavailable);
+        when(admissions.receipt(ACTIVITY, USER, "sql")).thenReturn("durable");
+        when(admissions.archivedReceipt(ACTIVITY, USER, "old")).thenReturn("archived");
+
+        assertEquals(new SeckillReceipt("durable", SeckillReceipt.State.DURABLY_ACCEPTED), service.purchase(ACTIVITY, "sql"));
+        assertEquals(new SeckillReceipt("archived", SeckillReceipt.State.PROVISIONAL), service.purchase(ACTIVITY, "old"));
+        assertSame(unavailable, assertThrows(RedisConnectionFailureException.class, () -> service.purchase(ACTIVITY, REQUEST)));
+
+        verify(backlog, never()).recordRejection();
+        verify(reservations, never()).reserve(any(), any(), any());
+        verifyNoInteractions(activities, ids, gate, skus, kafka, metrics);
     }
 
     @Test

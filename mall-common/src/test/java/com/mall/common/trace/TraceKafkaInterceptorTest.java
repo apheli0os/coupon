@@ -1,6 +1,8 @@
 package com.mall.common.trace;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.message.SeckillOrderMessage;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -26,6 +28,28 @@ class TraceKafkaInterceptorTest {
     @AfterEach
     void tearDown() {
         MDC.clear();
+    }
+
+    @Test
+    void perMessageOriginSurvivesBatchLeadershipAndRetryWithoutLeakingTheSendersContext() {
+        var interceptor = new TraceKafkaProducerInterceptor();
+        var coupon = new CouponClaimMessage();
+        coupon.setOriginTraceId("first-request");
+        var purchase = new SeckillOrderMessage();
+        purchase.setOriginTraceId("second-request");
+        MDC.put(CommonConstant.MDC_TRACE_ID, "worker");
+        assertEquals("first-request", trace(interceptor.onSend(new ProducerRecord<>("claims", "c", coupon))));
+        assertEquals("second-request", trace(interceptor.onSend(new ProducerRecord<>("orders", "o", purchase.copy()))));
+        var replay = new ProducerRecord<Object, Object>("orders", "o", purchase);
+        replay.headers().add(CommonConstant.TRACE_ID_HEADER, "preserved".getBytes(StandardCharsets.UTF_8));
+        assertEquals("preserved", trace(interceptor.onSend(replay)));
+        coupon.setOriginTraceId("invalid / trace");
+        assertEquals("worker", trace(interceptor.onSend(new ProducerRecord<>("claims", "c", coupon))));
+        assertEquals("worker", MDC.get(CommonConstant.MDC_TRACE_ID));
+    }
+
+    private static String trace(ProducerRecord<Object, Object> record) {
+        return new String(record.headers().lastHeader(CommonConstant.TRACE_ID_HEADER).value(), StandardCharsets.UTF_8);
     }
 
     @Test

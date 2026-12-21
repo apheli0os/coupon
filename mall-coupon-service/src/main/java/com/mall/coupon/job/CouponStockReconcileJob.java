@@ -9,6 +9,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
@@ -28,7 +29,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Component
@@ -37,6 +40,7 @@ public class CouponStockReconcileJob {
     private static final Duration PENDING_TTL = Duration.ofMinutes(15);
     private static final String MISSING_MARKER = "__MISSING__";
     private static final int SCAN_BATCH_SIZE = 256;
+    private static final Pattern CLAIM_TOKEN = Pattern.compile("coupon:\\{([0-9]+)\\}:token:.*");
 
     private final CouponTemplateMapper templateMapper;
     private final UserCouponMapper userCouponMapper;
@@ -44,6 +48,7 @@ public class CouponStockReconcileJob {
     private final RedissonClient redissonClient;
     private final LuaScriptExecutor luaExecutor;
     private final BusinessMetrics businessMetrics;
+    private final CouponIssueMapper issuance;
     private final long maxAutoFixDiff;
 
     @Autowired
@@ -54,6 +59,7 @@ public class CouponStockReconcileJob {
             RedissonClient redissonClient,
             LuaScriptExecutor luaExecutor,
             BusinessMetrics businessMetrics,
+            CouponIssueMapper issuance,
             @Value("${mall.coupon.reconcile-max-autofix-diff:50}") long maxAutoFixDiff) {
         this.templateMapper = templateMapper;
         this.userCouponMapper = userCouponMapper;
@@ -61,6 +67,7 @@ public class CouponStockReconcileJob {
         this.redissonClient = redissonClient;
         this.luaExecutor = luaExecutor;
         this.businessMetrics = businessMetrics;
+        this.issuance = issuance;
         this.maxAutoFixDiff = Math.max(0L, maxAutoFixDiff);
     }
 
@@ -77,9 +84,15 @@ public class CouponStockReconcileJob {
             List<CouponTemplate> activeTemplates = templateMapper.selectList(
                     new LambdaQueryWrapper<CouponTemplate>()
                             .eq(CouponTemplate::getStatus, CouponEnums.TEMPLATE_ACTIVE));
+            if (activeTemplates.isEmpty()) {
+                return;
+            }
+            var busy = unfinishedTemplates();
             for (CouponTemplate template : activeTemplates) {
                 try {
-                    reconcileSingle(template, now);
+                    if (!busy.contains(template.getId())) {
+                        reconcileSingle(template, now, true);
+                    }
                 } catch (Exception e) {
                     log.error("优惠券模板对账异常，跳过本模板 templateId={}", template.getId(), e);
                 }
@@ -94,6 +107,49 @@ public class CouponStockReconcileJob {
     }
 
     void reconcileSingle(CouponTemplate template, LocalDateTime now) {
+        reconcileSingle(template, now, false);
+    }
+
+    private Set<Long> unfinishedTemplates() {
+        var busy = new HashSet<Long>();
+        var groups = new HashMap<Long, List<String>>();
+        int count = 0;
+        for (String key : redissonClient.getKeys().getKeysByPattern("coupon:{*}:token:*", SCAN_BATCH_SIZE)) {
+            var matcher = CLAIM_TOKEN.matcher(key);
+            if (!matcher.matches()) {
+                continue;
+            }
+            Long id = parseObservedStock(matcher.group(1));
+            if (id == null) {
+                continue;
+            }
+            if (!busy.contains(id)) {
+                groups.computeIfAbsent(id, ignored -> new ArrayList<>()).add(key);
+                if (++count == SCAN_BATCH_SIZE) {
+                    collectUnfinished(groups, busy);
+                    groups.clear();
+                    count = 0;
+                }
+            }
+        }
+        collectUnfinished(groups, busy);
+        return busy;
+    }
+
+    private void collectUnfinished(Map<Long, List<String>> groups, Set<Long> busy) {
+        groups.forEach((id, keys) -> {
+            try {
+                if (containsUnfinishedToken(keys)) {
+                    busy.add(id);
+                }
+            } catch (RuntimeException unavailable) {
+                busy.add(id);
+                log.warn("Coupon token check failed for template {}", id, unavailable);
+            }
+        });
+    }
+
+    private void reconcileSingle(CouponTemplate template, LocalDateTime now, boolean tokensScanned) {
         Long templateId = template.getId();
         RLock templateLock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
         boolean locked = false;
@@ -107,10 +163,15 @@ public class CouponStockReconcileJob {
                 return;
             }
             String revision = stringRedisTemplate.opsForValue().get(RedisKey.couponClaimRevision(templateId));
-            if (hasInFlightTokens(templateId)) {
+            if (tokensScanned ? Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimPayloads(templateId)))
+                    : hasInFlightTokens(templateId)) {
                 log.debug("优惠券模板存在在途落库凭证，跳过本轮对账 templateId={}", templateId);
                 return;
             }
+            if (issuance.pending(templateId) > 0 || hasIssuanceIndex(templateId)) {
+                return;
+            }
+            String projection = stringRedisTemplate.opsForValue().get(RedisKey.couponStockTotal(templateId));
             long dbCount = userCouponMapper.countByTemplate(templateId);
             int total = latest.getTotal() == null ? 0 : latest.getTotal();
             long expectedStock = Math.max(0L, total - dbCount);
@@ -119,18 +180,22 @@ public class CouponStockReconcileJob {
             String currentRaw = stringRedisTemplate.opsForValue().get(stockKey);
             String pendingKey = RedisKey.couponReconcilePending(templateId);
             Long parsedStock = parseObservedStock(currentRaw);
-            if (currentRaw != null && parsedStock == null) {
+            if (parsedStock == null || parsedStock < 0 || dbCount > total || latest.getReceived() == null
+                    || latest.getReceived().longValue() != dbCount) {
                 stringRedisTemplate.delete(pendingKey);
-                log.warn("优惠券 Redis 库存值非法，跳过本轮对账 templateId={} raw={}", templateId, currentRaw);
+                businessMetrics.recordCouponReconcileAlert();
+                log.warn("Coupon balance requires verification templateId={} received={} rows={} total={}",
+                        templateId, latest.getReceived(), dbCount, total);
                 return;
             }
-            String observedMarker = currentRaw == null ? MISSING_MARKER : currentRaw.trim();
-            long currentStock = parsedStock == null ? -1L : parsedStock;
+            String observedMarker = currentRaw;
+            long currentStock = parsedStock;
 
             long diff = expectedStock - currentStock;
             Map<String, String> corrections = new HashMap<>();
             boolean repairableClaims = findClaimCorrections(templateId, dbCount, corrections);
-            if (diff == 0 && repairableClaims && corrections.isEmpty()) {
+            if (diff == 0 && repairableClaims && corrections.isEmpty()
+                    && (projection == null || projection.equals(String.valueOf(total)))) {
                 stringRedisTemplate.delete(pendingKey);
                 return;
             }
@@ -152,7 +217,7 @@ public class CouponStockReconcileJob {
                 return;
             }
 
-            if (hasInFlightTokens(templateId)) {
+            if (hasInFlightTokens(templateId) || issuance.pending(templateId) > 0) {
                 log.debug("优惠券模板提交前检测到在途落库凭证，放弃本轮覆盖 templateId={}", templateId);
                 return;
             }
@@ -160,7 +225,8 @@ public class CouponStockReconcileJob {
             Duration ttl = RedisKey.activityKeyTtl(now, latest.getEndTime());
             long ttlSeconds = Math.max(1L, ttl.toSeconds());
             List<String> argv = new ArrayList<>(List.of(observedMarker, String.valueOf(expectedStock),
-                    String.valueOf(ttlSeconds), revision == null ? MISSING_MARKER : revision));
+                    String.valueOf(ttlSeconds), revision == null ? MISSING_MARKER : revision, String.valueOf(total),
+                    projection == null ? MISSING_MARKER : projection));
             corrections.forEach((user, count) -> {
                 argv.add(user);
                 argv.add(count);
@@ -168,7 +234,9 @@ public class CouponStockReconcileJob {
             long[] res = luaExecutor.parse(luaExecutor.execute(
                     LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK,
                     List.of(stockKey, RedisKey.couponClaimHash(templateId), pendingKey,
-                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimRevision(templateId)),
+                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimRevision(templateId),
+                            RedisKey.couponStockTotal(templateId), RedisKey.couponClaimsDue(templateId),
+                            RedisKey.couponClaimRequests(templateId)),
                     argv.toArray()));
             if (res[0] == 1L) {
                 businessMetrics.recordCouponReconcileAutoFix();
@@ -217,7 +285,7 @@ public class CouponStockReconcileJob {
             String revisionKey = RedisKey.couponClaimRevision(templateId);
             String revision = stringRedisTemplate.opsForValue().get(revisionKey);
             if (!RedisKey.STATUS_RECONCILE.equals(stringRedisTemplate.opsForValue().get(statusKey))
-                    || hasInFlightTokens(templateId)) {
+                    || hasInFlightTokens(templateId) || issuance.pending(templateId) > 0) {
                 throw new BizException(ResultCode.PARAM_ERROR, "仅能恢复已冻结且无在途领取的模板");
             }
             long persisted = userCouponMapper.countByTemplate(templateId);
@@ -230,8 +298,9 @@ public class CouponStockReconcileJob {
             long ttl = Math.max(1L, RedisKey.activityKeyTtl(now, template.getEndTime()).toSeconds());
             long[] restored = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH,
                     List.of(RedisKey.couponStock(templateId), statusKey, RedisKey.couponClaimHash(templateId),
-                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimsDue(templateId), revisionKey),
-                    "restore", 0, stock, ttl, revision == null ? MISSING_MARKER : revision));
+                            RedisKey.couponClaimPayloads(templateId), RedisKey.couponClaimsDue(templateId), revisionKey,
+                            RedisKey.couponStockTotal(templateId)),
+                    "restore", 0, stock, ttl, revision == null ? MISSING_MARKER : revision, template.getTotal()));
             if (restored[0] != 1) {
                 throw new BizException(ResultCode.SYSTEM_ERROR, "核对期间领券状态有变化，请重新检查");
             }
@@ -333,8 +402,14 @@ public class CouponStockReconcileJob {
         return remaining;
     }
 
+    private boolean hasIssuanceIndex(long templateId) {
+        return Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimsDue(templateId)))
+                || Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimRequests(templateId)));
+    }
+
     boolean hasInFlightTokens(Long templateId) {
-        if (Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimPayloads(templateId)))) {
+        if (Boolean.TRUE.equals(stringRedisTemplate.hasKey(RedisKey.couponClaimPayloads(templateId)))
+                || hasIssuanceIndex(templateId)) {
             return true;
         }
         String pattern = "coupon:{" + templateId + "}:token:*";
@@ -356,6 +431,7 @@ public class CouponStockReconcileJob {
 
     private boolean containsUnfinishedToken(List<String> keys) {
         List<String> states = stringRedisTemplate.opsForValue().multiGet(keys);
-        return states == null || states.stream().anyMatch(state -> state != null && !state.startsWith("CONSUMED:"));
+        return states == null || states.size() != keys.size()
+                || states.stream().anyMatch(state -> state != null && !state.startsWith("CONSUMED:"));
     }
 }

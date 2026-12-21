@@ -33,6 +33,10 @@
 </template>
 
 <script setup lang="ts">
+import {
+  ElAside, ElButton, ElContainer, ElHeader, ElIcon, ElMain, ElMenu, ElMenuItem, ElTag,
+} from 'element-plus'
+import '@/styles/workspace-components'
 import { useRoute, useRouter } from 'vue-router'
 import { DataBoard, Ticket, Wallet, Calendar, Lightning, Document, Monitor } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'

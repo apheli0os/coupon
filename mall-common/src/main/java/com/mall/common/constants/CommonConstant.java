@@ -26,6 +26,11 @@ public final class CommonConstant {
     public static final String MQ_TOPIC_DURABLE_CREATED = "seckill-created-v2";
     public static final String MQ_TOPIC_DURABLE_CANCEL = "seckill-cancel-v2";
     public static final String MQ_GROUP_DURABLE_ORDER = "order-admission-v2-group";
+    public static final String MQ_TOPIC_KAFKA_DURABLE_ORDER = "seckill-kafka-durable-v1";
+    public static final String MQ_TOPIC_KAFKA_DURABLE_ORDER_DLQ = MQ_TOPIC_KAFKA_DURABLE_ORDER + ".DLQ";
+    public static final String MQ_TOPIC_KAFKA_DURABLE_CANCEL = "seckill-kafka-durable-cancel-v1";
+    public static final String MQ_GROUP_KAFKA_DURABLE_ORDER = "order-kafka-durable-v1-group";
+    public static final String MQ_GROUP_KAFKA_DURABLE_CANCEL = "seckill-kafka-durable-cancel-v1-group";
     /** 死信队列：消费重试耗尽后的消息在这里兜底告警 */
     public static final String MQ_DLQ_SECKILL_ORDER = "%DLQ%order-seckill-consumer-group";
     public static final String MQ_GROUP_SECKILL_ORDER = "order-seckill-consumer-group";
@@ -34,6 +39,8 @@ public final class CommonConstant {
     /* ---------------- Kafka 主链路 ---------------- */
     /** 领券异步落库 topic */
     public static final String MQ_TOPIC_COUPON_CLAIM = "coupon-claim-topic";
+    public static final String MQ_TOPIC_COUPON_ISSUE = "coupon-issue-v2";
+    public static final String MQ_GROUP_COUPON_ISSUE = "coupon-issue-v2-group";
     public static final String MQ_GROUP_COUPON_CLAIM = "coupon-claim-consumer-group";
     /** 秒杀订单消费失败重试耗尽后的死信 topic */
     public static final String MQ_TOPIC_SECKILL_DLQ = "seckill-topic.DLQ";

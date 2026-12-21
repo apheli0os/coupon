@@ -1,0 +1,278 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.common.ResultCode;
+import com.mall.common.constants.RedisKey;
+import com.mall.common.exception.BizException;
+import com.mall.common.util.LuaScriptExecutor;
+import com.mall.coupon.cache.UserCouponCacheService;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponTemplateMapper;
+import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.regex.Pattern;
+
+@Component
+@RequiredArgsConstructor
+public class CouponIssueHolds {
+    private static final String SCRIPT_HOLD = "lua/coupon_issue_hold.lua";
+    private static final String SCRIPT_HOLD_BATCH = "lua/coupon_issue_hold_batch.lua";
+    private static final Pattern HOLD = Pattern.compile("ISSUE:([0-9]{1,19}):([a-f0-9]{64})");
+    private final StringRedisTemplate redis;
+    private final LuaScriptExecutor scripts;
+    private final CouponIssueMapper issues;
+    private final CouponTemplateMapper templates;
+    private final CouponIssueTransactions transactions;
+    private final UserCouponCacheService cache;
+
+    static final class BatchRefusal extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+        private final CouponIssue issue;
+
+        BatchRefusal(CouponIssue issue, BizException cause) {
+            super(cause);
+            this.issue = issue;
+        }
+
+        CouponIssue issue() {
+            return issue;
+        }
+
+        BizException refusal() {
+            return (BizException) getCause();
+        }
+    }
+
+    void reserve(CouponIssue issue, int limit, long available) {
+        String key = digest(issue);
+        var keys = keys(issue.templateId(), issue.claimId(), issue.userId(), key);
+        var reply = transition(keys, "reserve", issue.claimId(), issue.userId(), key, limit, available);
+        long response = reply[0];
+        if (response == -6) {
+            long previous = reply[1];
+            verifyOrphanTakeover(issue, previous);
+            response = transition(keys, "reserve", issue.claimId(), issue.userId(), key, limit, available, previous)[0];
+        }
+        if (response != 0) {
+            throw mapRejection(response);
+        }
+    }
+
+    void reserveBatch(List<CouponIssue> batch, int limit, long initialAvailable) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        if (batch.size() == 1) {
+            reserve(batch.get(0), limit, initialAvailable);
+            return;
+        }
+        long template = batch.get(0).templateId();
+        var digests = new String[batch.size()];
+        var keys = new ArrayList<String>(7 + batch.size() * 2);
+        addTemplateKeys(keys, template);
+        for (int i = 0; i < batch.size(); i++) {
+            var issue = batch.get(i);
+            if (issue.templateId() != template) {
+                throw new IllegalArgumentException("Batch hold reservation requires one template");
+            }
+            String key = digest(issue);
+            digests[i] = key;
+            keys.add(RedisKey.couponClaimToken(template, issue.claimId()));
+            keys.add(RedisKey.couponClaimTicket(template, issue.userId(), key));
+        }
+        var expected = new String[batch.size()];
+        Arrays.fill(expected, "");
+        var retried = new boolean[batch.size()];
+        for (int attempt = 0; attempt <= batch.size(); attempt++) {
+            var args = new Object[4 + batch.size() * 4];
+            args[0] = "reserve";
+            args[1] = batch.size();
+            args[2] = limit;
+            args[3] = initialAvailable;
+            for (int i = 0; i < batch.size(); i++) {
+                var issue = batch.get(i);
+                int base = 4 + i * 4;
+                args[base] = issue.claimId();
+                args[base + 1] = issue.userId();
+                args[base + 2] = digests[i];
+                args[base + 3] = expected[i];
+            }
+            var reply = scripts.execute(SCRIPT_HOLD_BATCH, keys, args);
+            long response = reply.size() >= 3 ? reply.get(0) : -99L;
+            if (response == 0) {
+                return;
+            }
+            int index = reply.size() >= 2 ? (int) (reply.get(1) - 1L) : -1;
+            if (response == -6) {
+                if (index < 0 || index >= batch.size() || retried[index]) {
+                    throw new BizException(ResultCode.SYSTEM_ERROR);
+                }
+                long previous = reply.get(2);
+                verifyOrphanTakeover(batch.get(index), previous);
+                retried[index] = true;
+                expected[index] = Long.toString(previous);
+                continue;
+            }
+            BizException failure = mapRejection(response);
+            if (response == -1 || response == -2 || response == -3) {
+                CouponIssue offending = index >= 0 && index < batch.size() ? batch.get(index) : batch.get(0);
+                throw new BatchRefusal(offending, failure);
+            }
+            throw failure;
+        }
+        throw new BizException(ResultCode.SYSTEM_ERROR);
+    }
+
+    private void verifyOrphanTakeover(CouponIssue issue, long previous) {
+        if (previous <= 0 || previous == issue.claimId() || !TransactionSynchronizationManager.isActualTransactionActive()
+                || templates.findForPublish(issue.templateId()) == null || issues.find(previous) != null) {
+            throw new DataIntegrityViolationException("Unverified previous coupon hold");
+        }
+    }
+
+    private static BizException mapRejection(long response) {
+        return new BizException(switch ((int) response) {
+            case -1 -> ResultCode.COUPON_NOT_STARTED;
+            case -2 -> ResultCode.COUPON_LIMIT_EXCEEDED;
+            case -3 -> ResultCode.COUPON_SOLD_OUT;
+            default -> ResultCode.SYSTEM_ERROR;
+        });
+    }
+
+    void finish(CouponIssue issue) {
+        resolve("complete", issue.templateId(), issue.claimId(), issue.userId(), digest(issue));
+    }
+
+    void finishBatch(long template, List<CouponIssue> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        if (batch.size() == 1) {
+            finish(batch.get(0));
+            return;
+        }
+        var keys = new ArrayList<String>(7 + batch.size() * 2);
+        addTemplateKeys(keys, template);
+        var args = new Object[2 + batch.size() * 3];
+        args[0] = "complete";
+        args[1] = batch.size();
+        for (int i = 0; i < batch.size(); i++) {
+            var issue = batch.get(i);
+            String key = digest(issue);
+            keys.add(RedisKey.couponClaimToken(template, issue.claimId()));
+            keys.add(RedisKey.couponClaimTicket(template, issue.userId(), key));
+            int base = 2 + i * 3;
+            args[base] = issue.claimId();
+            args[base + 1] = issue.userId();
+            args[base + 2] = key;
+        }
+        var reply = scripts.execute(SCRIPT_HOLD_BATCH, keys, args);
+        long code = reply.isEmpty() ? -99L : reply.get(0);
+        if (code != 0 && code != 1) {
+            throw new DataIntegrityViolationException("Unverified coupon hold");
+        }
+    }
+
+    public boolean recover(long template, String id) {
+        String marker = redis.<String, String>opsForHash().get(RedisKey.couponClaimPayloads(template), id);
+        if (marker == null) {
+            marker = redis.<String, String>opsForHash().get(RedisKey.couponClaimRequests(template), id);
+            if (marker == null) {
+                return recoverMissingMarker(template, id);
+            }
+        }
+        if (!marker.startsWith("ISSUE:")) {
+            return false;
+        }
+        var match = HOLD.matcher(marker);
+        if (!match.matches()) {
+            throw new DataIntegrityViolationException("Malformed coupon hold");
+        }
+        long claim = Long.parseLong(id);
+        long user = Long.parseLong(match.group(1));
+        return transactions.commit(() -> {
+            if (templates.findForPublish(template) == null) {
+                throw new DataIntegrityViolationException("Missing template for coupon hold");
+            }
+            var entry = issues.find(claim);
+            if (entry == null) {
+                resolve("abort", template, claim, user, match.group(2));
+            } else if (entry.userId() != user || entry.templateId() != template || entry.requestKey() == null
+                    || !digest(entry).equals(match.group(2))) {
+                throw new DataIntegrityViolationException("Coupon hold owner conflict");
+            } else if (entry.delivered()) {
+                cache.evictIssuedWallet(entry.userId());
+                finish(entry);
+            } else {
+                scripts.execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RETRY,
+                        List.of(RedisKey.couponClaimsDue(template)), id, 30_000);
+            }
+            return true;
+        });
+    }
+
+    private boolean recoverMissingMarker(long template, String rawId) {
+        long id;
+        try {
+            id = Long.parseLong(rawId);
+        } catch (NumberFormatException malformed) {
+            return false;
+        }
+        var current = issues.find(id);
+        if (current == null || current.templateId() != template || current.requestKey() == null || !current.delivered()) {
+            return false;
+        }
+        cache.evictIssuedWallet(current.userId());
+        finish(current);
+        return true;
+    }
+
+    private void resolve(String action, long template, long claim, long user, String key) {
+        long code = transition(keys(template, claim, user, key), action, claim, user, key, 0, 0)[0];
+        if (code != 0 && code != 1) {
+            throw new DataIntegrityViolationException("Unverified coupon hold");
+        }
+    }
+
+    private static void addTemplateKeys(List<String> keys, long template) {
+        keys.add(RedisKey.couponStock(template));
+        keys.add(RedisKey.couponClaimHash(template));
+        keys.add(RedisKey.couponStatus(template));
+        keys.add(RedisKey.couponClaimPayloads(template));
+        keys.add(RedisKey.couponClaimsDue(template));
+        keys.add(RedisKey.couponClaimRevision(template));
+        keys.add(RedisKey.couponClaimRequests(template));
+    }
+
+    private static List<String> keys(long template, long claim, long user, String key) {
+        return List.of(RedisKey.couponStock(template), RedisKey.couponClaimHash(template),
+                RedisKey.couponStatus(template), RedisKey.couponClaimPayloads(template),
+                RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template),
+                RedisKey.couponClaimRequests(template), RedisKey.couponClaimToken(template, claim),
+                RedisKey.couponClaimTicket(template, user, key));
+    }
+
+    private long[] transition(List<String> keys, Object... args) {
+        return scripts.parse(scripts.execute(SCRIPT_HOLD, keys, args));
+    }
+
+    private static String digest(CouponIssue issue) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(issue.requestKey().getBytes(StandardCharsets.US_ASCII)));
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+}

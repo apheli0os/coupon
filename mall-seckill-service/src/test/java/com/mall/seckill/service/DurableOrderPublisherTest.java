@@ -3,6 +3,7 @@ package com.mall.seckill.service;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.mapper.AdmissionMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -35,12 +36,14 @@ import static org.mockito.Mockito.when;
 class DurableOrderPublisherTest {
     private final KafkaTemplate<String, Object> kafka = mock();
     private final AdmissionMapper admissions = mock();
-    private final DurableOrderPublisher publisher = new DurableOrderPublisher(kafka, admissions, 1);
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final DurableOrderPublisher publisher = new DurableOrderPublisher(kafka, admissions, registry, 1);
     private final String topic = CommonConstant.MQ_TOPIC_DURABLE_ORDER;
 
     @AfterEach
     void shutdown() {
         publisher.destroy();
+        registry.close();
     }
 
     @Test
@@ -66,7 +69,31 @@ class DurableOrderPublisherTest {
         }
         await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> verify(kafka).send(eq(topic), eq("queued"), any()));
         verify(kafka, never()).send(eq(topic), eq("dropped"), any());
+        assertEquals(1, registry.get("mall.seckill.admission.deferred").tag("stage", "publisher").counter().count());
         verifyNoInteractions(admissions);
+    }
+
+    @Test
+    void failedLeaseCanExpediteWhileTheImmediatePublisherIsSaturated() throws InterruptedException {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        when(kafka.send(eq(topic), eq("blocked"), any())).thenAnswer(call -> {
+            entered.countDown();
+            resume.await(10, TimeUnit.SECONDS);
+            return CompletableFuture.completedFuture(null);
+        });
+        when(kafka.send(eq(topic), eq("queued"), any())).thenReturn(CompletableFuture.completedFuture(null));
+        when(kafka.send(eq(topic), eq("leased"), any())).thenThrow(new IllegalStateException("broker unavailable"));
+        try {
+            publisher.publishCommitted(List.of(message("blocked")));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            publisher.publishCommitted(List.of(message("queued")));
+            assertFalse(publisher.publishBatch(List.of(message("leased"), message("suffix"))));
+            await().atMost(Duration.ofSeconds(3)).untilAsserted(() ->
+                    verify(admissions).expediteRetry(List.of("leased", "suffix")));
+        } finally {
+            resume.countDown();
+        }
     }
 
     @Test

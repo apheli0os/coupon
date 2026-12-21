@@ -21,6 +21,8 @@ class BusinessMetricsTest {
         metrics.recordCouponReconcileAutoFix();
         metrics.recordCouponReconcileAlert();
         metrics.recordCouponBloomRejected();
+        metrics.recordBloomWarmup(true, 71);
+        metrics.recordBloomWarmup(false, 128);
         metrics.recordDuplicateSubmitRejected();
         metrics.recordLatency(Duration.ofMillis(25));
 
@@ -31,6 +33,8 @@ class BusinessMetricsTest {
         assertEquals(1.0, registry.get("mall.coupon.reconcile.autofix.total").counter().count());
         assertEquals(1.0, registry.get("mall.coupon.reconcile.alert.total").counter().count());
         assertEquals(1.0, registry.get("mall.coupon.bloom.rejected.total").counter().count());
+        assertEquals(71.0, registry.get("mall.coupon.bloom.warmup.ids").tag("operation", "submitted").counter().count());
+        assertEquals(128.0, registry.get("mall.coupon.bloom.warmup.ids").tag("operation", "skipped").counter().count());
         assertEquals(1.0, registry.get("mall.duplicate.submit.rejected.total").counter().count());
         assertEquals(1L, registry.get("mall.seckill.latency").timer().count());
     }

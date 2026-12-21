@@ -19,6 +19,16 @@ import java.util.Map;
 @Mapper
 public interface UserCouponMapper extends BaseMapper<UserCoupon> {
 
+    String ISSUANCE_USERS = "<foreach collection='users' item='u' open='(' separator=',' close=')'>#{u}</foreach>";
+
+    @Select("<script>SELECT user_id, COUNT(*) AS total FROM user_coupon WHERE template_id=#{template} AND user_id IN "
+            + ISSUANCE_USERS + " GROUP BY user_id</script>")
+    List<CouponIssueMapper.Position> issuanceCounts(@Param("template") long template, @Param("users") List<Long> users);
+
+    @Select("<script>SELECT * FROM user_coupon WHERE user_id IN " + ISSUANCE_USERS
+            + " AND id IN " + CouponIssueMapper.IDS + "</script>")
+    List<UserCoupon> issuedCoupons(@Param("users") List<Long> users, @Param("ids") List<Long> ids);
+
     @Update("UPDATE user_coupon SET status = CASE WHEN expire_time > NOW() THEN 0 ELSE 2 END, " +
             "order_id = NULL, use_time = NULL, update_time = NOW() WHERE id = #{id} AND user_id = #{userId} " +
             "AND order_id = #{orderId} AND merchant_id <=> #{issuer} AND status IN (1,3)")
@@ -68,6 +78,17 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
     @Update("UPDATE user_coupon SET status = 1, use_time = NOW(), update_time = NOW() " +
             "WHERE id = #{id} AND user_id = #{userId} AND order_id = #{orderId} AND status = 3")
     int settleLockedCoupon(@Param("id") Long id, @Param("userId") Long userId, @Param("orderId") String orderId);
+
+    @Update("""
+            <script>
+            UPDATE user_coupon SET status = 1, use_time = NOW(), update_time = NOW()
+            WHERE status = 3 AND user_id IN
+            <foreach collection="users" item="u" open="(" separator="," close=")">#{u}</foreach>
+            AND (id, user_id, order_id) IN
+            <foreach collection="rows" item="row" open="(" separator="," close=")">(#{row.userCouponId}, #{row.userId}, #{row.orderId})</foreach>
+            </script>
+            """)
+    int settleLockedCouponBatch(@Param("users") List<Long> users, @Param("rows") List<com.mall.coupon.domain.entity.CouponSettlement> rows);
 
     @Update("UPDATE user_coupon " +
             "SET status = CASE WHEN expire_time > NOW() THEN 0 ELSE 2 END, " +

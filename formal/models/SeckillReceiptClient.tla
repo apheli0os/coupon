@@ -6,21 +6,36 @@ Keys == {1, 2}
 NoKey == 0
 NoRequest == <<>>
 NoRead == [request |-> NoRequest, manual |-> FALSE, live |-> FALSE, reply |-> NoRequest]
+ReplyEvidence(status, code, backlogMessage, retryOne, fallback, marker, receipt) ==
+  [status |-> status, code |-> code, backlog |-> backlogMessage, retry |-> retryOne,
+   service |-> fallback, marker |-> marker, receipt |-> receipt]
 Evidence(status, code, backlogMessage, retryOne, fallback) ==
-  [status |-> status, code |-> code, backlog |-> backlogMessage, retry |-> retryOne, service |-> fallback]
-Refusals == {Evidence(200, 2004, FALSE, FALSE, FALSE), Evidence(503, 503, TRUE, TRUE, FALSE)}
+  ReplyEvidence(status, code, backlogMessage, retryOne, fallback, "ABSENT", FALSE)
+Refusals == {Evidence(200, 2004, FALSE, FALSE, FALSE), Evidence(503, 503, TRUE, TRUE, FALSE),
+             ReplyEvidence(503, 503, FALSE, TRUE, FALSE, "NOT_FORWARDED", FALSE)}
 Ambiguous == {Evidence(0, 0, FALSE, FALSE, FALSE), Evidence(500, 2004, FALSE, FALSE, FALSE),
               Evidence(503, 500, FALSE, FALSE, FALSE), Evidence(200, 0, FALSE, FALSE, FALSE),
               Evidence(202, 0, FALSE, FALSE, FALSE),
               Evidence(503, 503, TRUE, TRUE, TRUE), Evidence(503, 503, FALSE, TRUE, FALSE),
-              Evidence(503, 503, TRUE, FALSE, FALSE)}
-Confirmed(e) == (e.status = 200 /\ e.code = 2004)
-                \/ (e.status = 503 /\ e.code = 503 /\ e.backlog /\ e.retry /\ ~e.service)
+              Evidence(503, 503, TRUE, FALSE, FALSE),
+              ReplyEvidence(503, 503, TRUE, TRUE, FALSE, "UNKNOWN", FALSE),
+              ReplyEvidence(503, 503, TRUE, TRUE, FALSE, "NOT_FORWARDED", TRUE),
+              ReplyEvidence(503, 503, TRUE, TRUE, TRUE, "NOT_FORWARDED", FALSE),
+              ReplyEvidence(503, 503, TRUE, FALSE, FALSE, "NOT_FORWARDED", FALSE)}
+Confirmed(e) ==
+  \/ (e.status = 200 /\ e.code = 2004 /\ e.marker = "ABSENT")
+  \/ (e.status = 503 /\ e.code = 503 /\ e.retry /\ ~e.service /\ ~e.receipt
+      /\ (e.marker = "NOT_FORWARDED" \/ (e.marker = "ABSENT" /\ e.backlog)))
 VARIABLES user, saved, posted, committed, known, buying, reading, uncertain, rejected, browserSession
-vars == <<user, saved, posted, committed, known, buying, reading, uncertain, rejected, browserSession>>
+VARIABLE scheduledLookup
+VARIABLE recheckState
+client == <<user, saved, posted, committed, known, buying, reading, uncertain, rejected, browserSession>>
+vars == <<client, scheduledLookup, recheckState>>
 SessionMatches == browserSession.owner = user /\ browserSession.tokenMatches
 
 Init ==
+  /\ scheduledLookup = NoRequest
+  /\ recheckState = "NONE"
   /\ user \in Users
   /\ browserSession = [owner |-> user, tokenMatches |-> TRUE]
   /\ rejected = {}
@@ -58,6 +73,14 @@ FailureReply(e) ==
   /\ buying' = NoRequest
   /\ UNCHANGED <<user, saved, posted, committed, known, reading, browserSession>>
 
+ReceivePendingConfirmation ==
+  /\ SessionMatches
+  /\ buying # NoRequest
+  /\ buying \notin committed
+  /\ uncertain' = uncertain \cup {buying}
+  /\ buying' = NoRequest
+  /\ UNCHANGED <<user, saved, posted, committed, known, reading, rejected, browserSession>>
+
 ReceiveBuyReply ==
   /\ SessionMatches
   /\ buying \in committed /\ known' = [known EXCEPT ![user] = buying]
@@ -87,9 +110,10 @@ BeginRead(manual) ==
   /\ saved[user] # NoKey /\ known[user] = NoRequest
   /\ manual \/ <<user, saved[user]>> \notin rejected
   /\ ~manual \/ Len(posted[user]) < 2
-  /\ LET req == <<user, saved[user]>> IN
-       reading' = [request |-> req, manual |-> manual, live |-> TRUE,
-                   reply |-> IF req \in committed THEN req ELSE NoRequest]
+  /\ LET req == <<user, saved[user]>>
+         valid == IF req \in committed THEN req ELSE NoRequest
+     IN \E answer \in {valid, <<user, 3 - saved[user]>>, <<user, NoKey>>} :
+          reading' = [request |-> req, manual |-> manual, live |-> TRUE, reply |-> answer]
   /\ UNCHANGED <<user, saved, posted, committed, known, buying, uncertain, rejected, browserSession>>
 
 ReadFailed ==
@@ -98,7 +122,7 @@ ReadFailed ==
 
 ReceiveReceipt ==
   /\ SessionMatches
-  /\ reading # NoRead /\ reading.live /\ reading.reply # NoRequest
+  /\ reading # NoRead /\ reading.live /\ reading.reply = reading.request
   /\ known' = [known EXCEPT ![user] = reading.reply] /\ reading' = NoRead
   /\ UNCHANGED <<user, saved, posted, committed, buying, uncertain, rejected, browserSession>>
 
@@ -117,14 +141,71 @@ ReadWithoutChange ==
   /\ reading' = NoRead
   /\ UNCHANGED <<user, saved, posted, committed, known, buying, uncertain, rejected, browserSession>>
 
-Next ==
+ClientStep ==
   \/ \E key \in Keys : ClickBuy(key)
-  \/ \E u \in Users : ServerCommit(u) \/ ResetView(u)
-  \/ \E u \in Users, sameToken \in BOOLEAN : ReplaceSharedSession(u, sameToken)
+  \/ \E u \in Users : ServerCommit(u)
   \/ DropStaleRun
   \/ \E manual \in BOOLEAN : BeginRead(manual)
   \/ \E e \in Refusals \cup Ambiguous : FailureReply(e)
-  \/ ReceiveBuyReply \/ ReadFailed \/ ReceiveReceipt \/ ManualMiss \/ ReadWithoutChange
+  \/ ReceivePendingConfirmation \/ ReadFailed \/ ReceiveReceipt \/ ManualMiss \/ ReadWithoutChange
+
+LookupReady ==
+  scheduledLookup # NoRequest /\ SessionMatches /\ scheduledLookup = known[user]
+
+Next ==
+  \/ /\ ReceiveBuyReply
+     /\ \/ /\ scheduledLookup' = NoRequest
+           /\ recheckState' = "NONE"
+        \/ /\ scheduledLookup' = buying
+           /\ recheckState' \in IF buying \notin uncertain THEN {"NONE", "ELIGIBLE"} ELSE {"NONE"}
+  \/ /\ ClientStep
+     /\ UNCHANGED <<scheduledLookup, recheckState>>
+  \/ /\ \/ \E u \in Users : ResetView(u)
+        \/ \E u \in Users, sameToken \in BOOLEAN : ReplaceSharedSession(u, sameToken)
+     /\ scheduledLookup' = NoRequest
+     /\ recheckState' = "NONE"
+  \/ /\ scheduledLookup # NoRequest
+     /\ scheduledLookup' = NoRequest
+     /\ UNCHANGED <<client, recheckState>>
+  \/ /\ scheduledLookup = NoRequest
+     /\ recheckState # "NONE"
+     /\ SessionMatches /\ buying = NoRequest /\ ~reading.live
+     /\ known[user] # NoRequest /\ known[user] \in committed /\ known[user] \notin uncertain
+     /\ recheckState' \in
+          IF recheckState = "ELIGIBLE" THEN {"QUICK1", "NONE"}
+          ELSE IF recheckState = "QUICK1" THEN {"QUICK2", "NONE"}
+          ELSE {"NONE"}
+     /\ UNCHANGED <<client, scheduledLookup>>
+
+ScheduledLookupBound ==
+  scheduledLookup = NoRequest \/ (LookupReady /\ scheduledLookup \in committed /\ buying = NoRequest)
+
+QuickRecheckBound ==
+  recheckState = "NONE"
+    \/ (SessionMatches /\ known[user] # NoRequest /\ known[user] \in committed
+        /\ known[user] \notin uncertain /\ buying = NoRequest /\ ~reading.live)
+
+LookupCannotResubmit ==
+  [][scheduledLookup # NoRequest => UNCHANGED posted]_vars
+
+QuickRecheckCannotResubmit ==
+  [][recheckState # "NONE" => UNCHANGED <<posted, known>>]_vars
+
+QuickRecheckOnlyFromFreshAccepted ==
+  [][(recheckState = "NONE" /\ recheckState' # "NONE") =>
+      (ReceiveBuyReply /\ buying \notin uncertain /\ scheduledLookup' = buying /\ recheckState' = "ELIGIBLE")]_vars
+
+QuickRecheckTransitionOrder ==
+  [][recheckState' # recheckState =>
+      \/ (recheckState = "NONE" /\ recheckState' = "ELIGIBLE")
+      \/ (recheckState = "ELIGIBLE" /\ recheckState' \in {"QUICK1", "NONE"})
+      \/ (recheckState = "QUICK1" /\ recheckState' \in {"QUICK2", "NONE"})
+      \/ (recheckState = "QUICK2" /\ recheckState' = "NONE")]_vars
+
+MalformedReceiptCannotReplaceOrder ==
+  [][reading.live /\ reading.reply # NoRequest /\ reading.reply # reading.request =>
+      UNCHANGED <<known, posted, buying>>]_vars
+
 Spec == Init /\ [][Next]_vars
 
 OriginalKey ==
@@ -157,5 +238,5 @@ OnlyExplicitSubmissions ==
        /\ reading.request = <<user, saved[user]>>]_vars
 
 StaleReplyHasNoEffect ==
-  [][(reading # NoRead /\ reading' = NoRead /\ ~reading.live) => UNCHANGED <<posted, known, buying>>]_vars
+  [][(reading # NoRead /\ reading' = NoRead /\ ~reading.live) => UNCHANGED <<posted, known, buying, scheduledLookup, recheckState>>]_vars
 ====

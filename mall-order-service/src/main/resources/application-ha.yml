@@ -24,11 +24,6 @@ spring:
           max-idle: 16
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:19092,127.0.0.1:19093,127.0.0.1:19094}
-    consumer:
-      # HA 环境副本充足，消费并发提高；session 超时给 GC 留余量
-      properties:
-        session.timeout.ms: 20000
-        spring.json.trusted.packages: com.mall.common.message
 
 # HA 3-broker 集群（min.insync.replicas=2 + acks=all），自动建 topic 必须用 3 副本
 mall:

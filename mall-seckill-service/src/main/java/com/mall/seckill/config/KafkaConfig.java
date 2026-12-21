@@ -1,10 +1,13 @@
 package com.mall.seckill.config;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.OrderFailureProtocol;
+import com.mall.common.message.PurchaseGroups;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.autoconfigure.kafka.ConcurrentKafkaListenerContainerFactoryConfigurer;
 import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -35,6 +38,11 @@ public class KafkaConfig {
     private int replicas;
 
     @Bean
+    public PurchaseGroups purchaseGroups(@Value("${mall.kafka.hot-peer:false}") boolean peer) {
+        return new PurchaseGroups(peer);
+    }
+
+    @Bean
     @Primary
     @SuppressWarnings("unchecked")
     public KafkaTemplate<String, Object> kafkaTemplate(KafkaAutoConfiguration kafka, ProducerFactory<Object, Object> producers,
@@ -47,10 +55,56 @@ public class KafkaConfig {
         return new KafkaTemplate<>(producers, Map.of(ProducerConfig.MAX_BLOCK_MS_CONFIG, 300));
     }
 
+    @Bean("kafkaDurableKafkaTemplate")
+    @ConditionalOnProperty(name = "mall.seckill.admission.mode", havingValue = "redis-kafka-durable")
+    public KafkaTemplate<String, Object> kafkaDurableKafkaTemplate(
+            ProducerFactory<String, Object> producers,
+            KafkaDurableProperties durableProperties) {
+        int ackMs = Math.toIntExact(Math.max(500L, durableProperties.ackTimeout().toMillis()));
+        int deliveryMs = Math.max(ackMs + 500, ackMs * 2);
+        return new KafkaTemplate<>(producers, Map.of(
+                ProducerConfig.ACKS_CONFIG, "all",
+                ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true,
+                ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 5,
+                ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE,
+                ProducerConfig.REQUEST_TIMEOUT_MS_CONFIG, ackMs,
+                ProducerConfig.DELIVERY_TIMEOUT_MS_CONFIG, deliveryMs,
+                ProducerConfig.MAX_BLOCK_MS_CONFIG, Math.min(2000, ackMs)));
+    }
+
+    @Bean
+    @ConditionalOnProperty(name = "mall.seckill.admission.mode", havingValue = "redis-kafka-durable")
+    public KafkaAdmin.NewTopics kafkaDurableTopics(KafkaDurableProperties durableProperties) {
+        int durableReplicas = Math.max(replicas,
+                Math.max(KafkaDurableProperties.REQUIRED_MIN_REPLICATION_FACTOR, durableProperties.minReplicationFactor()));
+        int durableMinIsr = Math.max(KafkaDurableProperties.REQUIRED_MIN_IN_SYNC_REPLICAS, durableProperties.minInSyncReplicas());
+        return new KafkaAdmin.NewTopics(
+                TopicBuilder.name(durableProperties.topic())
+                        .partitions(partitions)
+                        .replicas(durableReplicas)
+                        .config("min.insync.replicas", Integer.toString(durableMinIsr))
+                        .config("unclean.leader.election.enable", "false")
+                        .build(),
+                TopicBuilder.name(durableProperties.topic() + ".DLQ")
+                        .partitions(partitions)
+                        .replicas(durableReplicas)
+                        .config("min.insync.replicas", Integer.toString(durableMinIsr))
+                        .config("unclean.leader.election.enable", "false")
+                        .build(),
+                TopicBuilder.name(durableProperties.cancelTopic())
+                        .partitions(partitions)
+                        .replicas(durableReplicas)
+                        .config("min.insync.replicas", Integer.toString(durableMinIsr))
+                        .config("unclean.leader.election.enable", "false")
+                        .build());
+    }
+
     @Bean
     public KafkaAdmin.NewTopics durableTopics() {
         return new KafkaAdmin.NewTopics(
                 TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_ORDER).partitions(partitions).replicas(replicas).build(),
+                TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ).partitions(partitions).replicas(replicas).build(),
+                TopicBuilder.name(OrderFailureProtocol.RETRY_TOPIC).partitions(partitions).replicas(replicas).build(),
                 TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_CREATED).partitions(partitions).replicas(replicas).build(),
                 TopicBuilder.name(CommonConstant.MQ_TOPIC_DURABLE_CANCEL).partitions(partitions).replicas(replicas).build());
     }
@@ -79,15 +133,33 @@ public class KafkaConfig {
                 .build();
     }
 
-    /** 销量累加专用批量监听工厂：同活动多单内存聚合后一次 UPDATE DB */
+    @Bean
+    public SoldConsumerHealthIndicator soldConsumerHealthIndicator(PurchaseGroups groups) {
+        return new SoldConsumerHealthIndicator(groups.sales());
+    }
+
+    @Bean("kafkaDurableCancelListenerFactory")
+    @ConditionalOnProperty(name = "mall.seckill.admission.mode", havingValue = "redis-kafka-durable")
+    public ConcurrentKafkaListenerContainerFactory<Object, Object> kafkaDurableCancelListenerFactory(
+            ConsumerFactory<Object, Object> consumerFactory,
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
+        var factory = new ConcurrentKafkaListenerContainerFactory<Object, Object>();
+        configurer.configure(factory, consumerFactory);
+        factory.setBatchListener(false);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
+        factory.setCommonErrorHandler(new DefaultErrorHandler(new FixedBackOff(1000L, FixedBackOff.UNLIMITED_ATTEMPTS)));
+        return factory;
+    }
+
     @Bean("soldBatchListenerFactory")
     public ConcurrentKafkaListenerContainerFactory<Object, Object> soldBatchListenerFactory(
             ConsumerFactory<Object, Object> consumerFactory,
-            ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
+            ConcurrentKafkaListenerContainerFactoryConfigurer configurer, SoldConsumerHealthIndicator readiness) {
         ConcurrentKafkaListenerContainerFactory<Object, Object> factory =
                 new ConcurrentKafkaListenerContainerFactory<>();
         configurer.configure(factory, consumerFactory);
         factory.setBatchListener(true);
+        factory.getContainerProperties().setConsumerRebalanceListener(readiness);
         factory.setCommonErrorHandler(new DefaultErrorHandler(new FixedBackOff(1000L, FixedBackOff.UNLIMITED_ATTEMPTS)));
         // 批量监听器必须用 BATCH ack 模式；全局 ack-mode=record 与 batch listener 冲突会在启动时抛
         // IllegalStateException: Cannot use AckMode.RECORD with a batch listener

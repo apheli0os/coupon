@@ -9,17 +9,92 @@ type Attempt = { requestId: string; orderId?: string; state?: SeckillReceiptStat
 type Run = { scope: Scope; controller: AbortController; deadline: number }
 type Operations = { buy: typeof seckillBuy; receipt: typeof seckillReceipt; result: typeof seckillResult }
 const liveOperations = { buy: seckillBuy, receipt: seckillReceipt, result: seckillResult }
+export type OrderRetryMode = 'standard' | 'quick-first' | 'quick-second'
+export type OrderRetryPlan = { delayMs: number; nextMode: OrderRetryMode }
 const maxAutoQueries = 14
 const readWindowMs = 65_000
+const quickRecheckShiftMs = 600
 const receiptUnavailable = '暂时无法查询本次回执，请重新登录或稍后重试。'
+
+const nonEmptyOrderResultKeys = new Set([
+  'orderId',
+  'receiptOrderId',
+  'releaseReason',
+  'orderStatus',
+  'stockRestored',
+  'statusDesc',
+  'totalAmount',
+])
+const optionalEmptyOrderResultKeys = new Set([
+  'productName',
+  'seckillPrice',
+  'message',
+])
+
+export function isPendingEmptyOrderResult(found: unknown): boolean {
+  if (found == null) return true
+  if (typeof found !== 'object' || Array.isArray(found)) return false
+  const proto = Object.getPrototypeOf(found)
+  if (proto !== Object.prototype && proto !== null) return false
+  for (const [key, value] of Object.entries(found)) {
+    if (nonEmptyOrderResultKeys.has(key)) {
+      if (value != null) return false
+      continue
+    }
+    if (!optionalEmptyOrderResultKeys.has(key)) return false
+    if (value == null) continue
+    if (key === 'seckillPrice') {
+      if (typeof value === 'number' && Number.isFinite(value)) continue
+      if (typeof value === 'string') continue
+      return false
+    }
+    if (typeof value !== 'string') return false
+  }
+  return true
+}
+
+export function resolveOrderRetryPlan(
+  round: number,
+  mode: OrderRetryMode,
+  randomValue = Math.random(),
+): OrderRetryPlan {
+  const safeRandom = Number.isFinite(randomValue) ? Math.min(Math.max(randomValue, 0), 0.9999999999999999) : 0
+  const jitter = Math.floor(safeRandom * 500)
+  const baseDelay = Math.min(1000 * 2 ** (round - 1), 5000) + jitter
+  if (round === 1 && mode === 'quick-first') {
+    return { delayMs: baseDelay - quickRecheckShiftMs, nextMode: 'quick-second' }
+  }
+  if (round === 2 && mode === 'quick-second') {
+    return { delayMs: baseDelay + quickRecheckShiftMs, nextMode: 'standard' }
+  }
+  return { delayMs: baseDelay, nextMode: 'standard' }
+}
+
+export function resolveNextOrderRetryMode(
+  round: number,
+  mode: OrderRetryMode,
+  succeededEmptyPending: boolean,
+): OrderRetryMode {
+  if (round === 1 && mode === 'quick-first') {
+    return succeededEmptyPending ? 'quick-first' : 'standard'
+  }
+  if (round === 2 && mode === 'quick-second') {
+    return 'quick-second'
+  }
+  return 'standard'
+}
 
 export function isConfirmedRejection(error: unknown) {
   if (!(error instanceof RequestFailure)) return false
+  if (error.hasFallbackService || ((error.status === 503 || error.admission !== undefined) && error.hasResponseData)) return false
+  if (error.admission !== undefined) {
+    return error.admission === 'NOT_FORWARDED' && error.status === 503 && error.code === 503 && error.retryAfter === '1'
+  }
   if (stopReading(error)) return true
   if (error.status === 200) return [429, 2001, 2002, 2003, 2004, 2005].includes(error.code ?? 0)
   if (error.status === 429) return error.code === 429 || (error.code == null && error.rateLimitRemaining === '0')
   return error.status === 503 && error.code === 503 && error.retryAfter === '1'
-    && !error.hasFallbackService && error.message === '订单处理暂时繁忙'
+    && error.message === '订单处理暂时繁忙'
 }
 
 function stopReading(error: unknown) {
@@ -37,8 +112,22 @@ function unknownStock(order: SeckillResult | null) {
 }
 
 function knownReceiptState(value: unknown): SeckillReceiptState | undefined {
-  if (value === 'PROVISIONAL' || value === 'DURABLY_ACCEPTED') return value
+  if (value === 'PROVISIONAL' || value === 'DURABLY_ACCEPTED'
+    || value === 'KAFKA_DURABLE_ACCEPTED' || value === 'PENDING_CONFIRMATION'
+    || value === 'RELEASED') return value
   return undefined
+}
+
+function isReleasedReceipt(state?: SeckillReceiptState) {
+  return state === 'RELEASED'
+}
+
+function isPendingConfirmation(state?: SeckillReceiptState) {
+  return state === 'PENDING_CONFIRMATION'
+}
+
+function isDurableAccepted(state?: SeckillReceiptState) {
+  return state === 'DURABLY_ACCEPTED' || state === 'KAFKA_DURABLE_ACCEPTED'
 }
 
 function readReceipt(value: SeckillReceipt | string | null): Receipt | undefined {
@@ -47,11 +136,19 @@ function readReceipt(value: SeckillReceipt | string | null): Receipt | undefined
   return { orderId, state: typeof value === 'string' ? undefined : knownReceiptState(value?.state) }
 }
 
+function matchesPending(saved: Attempt | undefined, requestId: string, found: Receipt) {
+  if (saved?.requestId !== requestId || !isPendingConfirmation(saved.state)) return true
+  return saved.orderId === found.orderId && (found.state === 'KAFKA_DURABLE_ACCEPTED'
+    || isPendingConfirmation(found.state) || isReleasedReceipt(found.state))
+}
+
 export function useSeckillAttempt(
   getScope: () => Scope,
   operations: Operations = liveOperations,
   getStorage: () => Pick<Storage, 'getItem' | 'setItem'> = () => window.sessionStorage,
   sessionMatches: typeof matchesPurchaseSession = matchesPurchaseSession,
+  alignOrderRead = import.meta.env.VITE_SECKILL_ALIGN_ORDER_READ === 'true',
+  quickRecheck = import.meta.env.VITE_SECKILL_QUICK_RECHECK === 'true',
 ) {
   const attempts = ref(new Map<string, Attempt>())
   const scope = computed(getScope)
@@ -70,17 +167,18 @@ export function useSeckillAttempt(
     return undefined
   })
   const receipt = computed(() => {
-    if (attempt.value) return attempt.value.orderId
+    if (attempt.value) return isPendingConfirmation(attempt.value.state) ? undefined : attempt.value.orderId
     try { return getStorage().getItem('mall:seckill:receipt:' + suffix.value) ?? undefined }
     catch { return undefined }
   })
-  const receiptState = computed(() => receipt.value ? attempt.value?.state : undefined)
+  const receiptState = computed(() => attempt.value?.state)
   const result = ref<SeckillResult | null>(null)
   const notice = ref('')
   const buying = ref(false)
   const checking = ref(false)
-  const canRebuy = computed(() => !awaitingStock(result.value) && (!!result.value?.releaseReason
-    || unknownStock(result.value) || (result.value?.orderStatus === 2 && result.value.stockRestored === 1)))
+  const canRebuy = computed(() => !awaitingStock(result.value) && (isReleasedReceipt(receiptState.value)
+    || !!result.value?.releaseReason || unknownStock(result.value)
+    || (result.value?.orderStatus === 2 && result.value.stockRestored === 1)))
   const enabled = computed(() => !!(scope.value.token && scope.value.activityId))
   let timer: ReturnType<typeof setTimeout> | undefined
   let active: Run | undefined
@@ -118,25 +216,38 @@ export function useSeckillAttempt(
     catch { }
   }
 
-  function retry(run: Run, round: number, next: () => void, waiting: string, stopped: string) {
-    const delay = Math.min(1000 * 2 ** (round - 1), 5000) + Math.floor(Math.random() * 500)
-    if (round > 0 && round < maxAutoQueries && Date.now() + delay < run.deadline) {
+  function retry(
+    run: Run,
+    round: number,
+    next: (nextMode: OrderRetryMode) => void,
+    waiting: string,
+    stopped: string,
+    mode: OrderRetryMode = 'standard',
+  ) {
+    const plan = resolveOrderRetryPlan(round, mode)
+    if (round > 0 && round < maxAutoQueries && Date.now() + plan.delayMs < run.deadline) {
       notice.value = waiting
       timer = setTimeout(() => {
         if (!current(run)) return
         if (Date.now() >= run.deadline) notice.value = stopped
-        else next()
-      }, delay)
+        else next(plan.nextMode)
+      }, plan.delayMs)
     } else {
       notice.value = stopped
     }
   }
 
-  async function pollOrder(run: Run, expected?: string, round = 1) {
+  async function pollOrder(run: Run, expected?: string, round = 1, retryMode: OrderRetryMode = 'standard') {
     checking.value = true
+    let emptyPending = false
     try {
       const found = await operations.result(run.scope.activityId, expected, run.controller.signal, run.scope)
       if (!current(run)) return
+      if (found && ((expected && ((found.orderId != null && found.orderId !== expected)
+        || (found.receiptOrderId != null && found.receiptOrderId !== expected)))
+        || (found.orderId != null && found.releaseReason != null))) {
+        throw new RequestFailure('查单结果与原回执不一致')
+      }
       if (found?.orderId && (!expected || found.orderId === expected)) {
         result.value = found
         if (!awaitingStock(found)) {
@@ -144,12 +255,14 @@ export function useSeckillAttempt(
           return
         }
         expected = found.orderId
-      } else if (expected && found?.receiptOrderId === expected && found.releaseReason) {
+      } else if (expected && found?.receiptOrderId === expected
+        && (found.releaseReason === 'RESERVATION_EXPIRED' || found.releaseReason === 'DISPATCH_UNCONFIRMED')) {
         result.value = found
         notice.value = found.message
         return
       } else if (!awaitingStock(result.value)) {
         result.value = null
+        emptyPending = isPendingEmptyOrderResult(found)
       }
     } catch (failure) {
       if (!current(run, failure)) return
@@ -162,22 +275,45 @@ export function useSeckillAttempt(
     }
     if (awaitingStock(result.value)) {
       const nextRound = Math.max(1, round)
-      retry(run, nextRound, () => void pollOrder(run, expected, nextRound + 1), '订单已取消，等待归还库存…',
-        '订单已取消，库存尚未确认归还，可以稍后重新查询。')
+      const awaitingMode: OrderRetryMode = nextRound === 2 && retryMode === 'quick-second' ? 'quick-second' : 'standard'
+      retry(run, nextRound, nextMode => void pollOrder(run, expected, nextRound + 1, nextMode), '订单已取消，等待归还库存…',
+        '订单已取消，库存尚未确认归还，可以稍后重新查询。', awaitingMode)
     } else {
       const state = receiptState.value
-      const waiting = state === 'DURABLY_ACCEPTED' ? '请求已持久受理，等待订单生成…'
+      const waiting = isDurableAccepted(state) ? '请求已持久受理，等待订单生成…'
         : state === 'PROVISIONAL' ? '库存暂扣处理中，正在查询订单…' : '正在确认订单状态…'
-      const stopped = state === 'DURABLY_ACCEPTED' ? '请求已持久受理，订单尚未生成。可以稍后重新查询。'
+      const stopped = isDurableAccepted(state) ? '请求已持久受理，订单尚未生成。可以稍后重新查询。'
         : expected ? '暂未查到本次订单，可以稍后重新查询。' : '暂未查到此活动的订单。'
-      retry(run, round, () => void pollOrder(run, expected, round + 1), waiting, stopped)
+      const effectiveMode = resolveNextOrderRetryMode(round, retryMode, emptyPending)
+      retry(run, round, nextMode => void pollOrder(run, expected, round + 1, nextMode), waiting, stopped, effectiveMode)
     }
   }
 
-  function followOrder(run: Run, requestId: string, found: Receipt) {
+  function followOrder(run: Run, requestId: string, found: Receipt, freshPurchase = false) {
     saveAttempt({ requestId, ...found })
+    if (isPendingConfirmation(found.state)) {
+      notice.value = '排队确认中，正在核对持久受理状态…'
+      run.deadline = Date.now() + readWindowMs
+      void pollReceipt(run, requestId, 1)
+      return
+    }
+    if (isReleasedReceipt(found.state)) {
+      notice.value = '原订单已取消释放，可重新抢购。'
+      return
+    }
     notice.value = '正在查询本次订单。'
     run.deadline = Date.now() + readWindowMs
+    if (freshPurchase && (found.state === 'KAFKA_DURABLE_ACCEPTED'
+      || (alignOrderRead && (found.state === 'PROVISIONAL' || found.state === 'DURABLY_ACCEPTED')))) {
+      const retryMode: OrderRetryMode = quickRecheck && found.state === 'KAFKA_DURABLE_ACCEPTED' ? 'quick-first' : 'standard'
+      notice.value = found.state === 'PROVISIONAL' ? '库存暂扣处理中，正在查询订单…' : '请求已持久受理，等待订单生成…'
+      timer = setTimeout(() => {
+        if (!current(run)) return
+        if (Date.now() >= run.deadline) notice.value = '订单尚未确认，可以稍后重新查询。'
+        else void pollOrder(run, found.orderId, 1, retryMode)
+      }, 200 + Math.floor(Math.random() * 150))
+      return
+    }
     void pollOrder(run, found.orderId)
   }
 
@@ -196,8 +332,15 @@ export function useSeckillAttempt(
       if (current(run)) checking.value = false
     }
     if (!current(run)) return
-    if (found) {
+    if (found && !matchesPending(attempt.value, requestId, found)) found = undefined
+    if (found && !isPendingConfirmation(found.state)) {
       followOrder(run, requestId, found)
+      return
+    }
+    if (found && isPendingConfirmation(found.state)) {
+      saveAttempt({ requestId, ...found })
+      retry(run, round, () => void pollReceipt(run, requestId, round + 1), '排队确认中，正在核对持久受理状态…',
+        '请求仍在等待持久受理确认，暂未生成订单。可重新查询或用原请求重试。')
       return
     }
     retry(run, round, () => void pollReceipt(run, requestId, round + 1), '正在查询本次抢购回执…',
@@ -226,7 +369,7 @@ export function useSeckillAttempt(
     const requestId = existing?.requestId
       ?? Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
     const run = start()
-    saveAttempt({ requestId })
+    saveAttempt(existing && isPendingConfirmation(existing.state) ? existing : { requestId })
     result.value = null
     notice.value = ''
     buying.value = true
@@ -236,20 +379,27 @@ export function useSeckillAttempt(
       const original = existing ? await operations.receipt(run.scope.activityId, requestId, signal, run.scope) : null
       if (!current(run)) return
       const priorReceipt = readReceipt(original)
-      if (priorReceipt) {
+      if (priorReceipt && !matchesPending(existing, requestId, priorReceipt)) throw new Error('原请求回执不一致')
+      if (priorReceipt && !isPendingConfirmation(priorReceipt.state)) {
         followOrder(run, requestId, priorReceipt)
         return
       }
-      if (original !== null) throw new Error('无法确认原请求回执')
+      if (original !== null && !priorReceipt) throw new Error('无法确认原请求回执')
+      if (priorReceipt) saveAttempt({ requestId, ...priorReceipt })
+      if (!priorReceipt && isPendingConfirmation(existing?.state)) {
+        void pollReceipt(run, requestId)
+        return
+      }
       submitted = true
       const found = readReceipt(await operations.buy(run.scope.activityId, requestId, signal, run.scope))
       if (!current(run)) return
       if (!found) throw new Error('未收到有效回执')
-      followOrder(run, requestId, found)
+      if (!matchesPending(attempt.value, requestId, found)) throw new Error('原请求回执不一致')
+      followOrder(run, requestId, found, !existing)
     } catch (failure) {
       if (!current(run, failure)) return
-      if ((!submitted && existing?.rejectionConfirmed)
-        || (submitted && isConfirmedRejection(failure) && (!existing || existing.rejectionConfirmed))) {
+      if (!isPendingConfirmation(attempt.value?.state) && ((!submitted && existing?.rejectionConfirmed)
+        || (submitted && isConfirmedRejection(failure) && (!existing || existing.rejectionConfirmed)))) {
         if (legacyOrder && legacyAttempt) {
           saveAttempt(legacyAttempt)
           result.value = legacyOrder

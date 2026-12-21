@@ -1,21 +1,47 @@
 package com.mall.seckill.config;
 
+import com.mall.common.constants.CommonConstant;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerGroupMetadata;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
+import org.springframework.boot.actuate.health.Status;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.core.KafkaTemplate;
 
+import java.util.List;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 class KafkaConfigTest {
+    @Test
+    void readinessWaitsForTheSalesConfirmationGroupEvenIfTheCancellationGroupIsReady() {
+        var health = new SoldConsumerHealthIndicator(CommonConstant.MQ_GROUP_SECKILL_SOLD);
+        var registry = new SimpleMeterRegistry();
+        health.bindTo(registry);
+        Consumer<?, ?> consumer = mock();
+        when(consumer.groupMetadata()).thenReturn(new ConsumerGroupMetadata("seckill-cancel-counter-group"),
+                new ConsumerGroupMetadata(CommonConstant.MQ_GROUP_SECKILL_SOLD));
+        assertEquals(Status.OUT_OF_SERVICE, health.health().getStatus());
+        health.onPartitionsAssigned(consumer, List.of());
+        assertEquals(0, registry.get("mall.seckill.sold.group.joined").gauge().value());
+        health.onPartitionsAssigned(consumer, List.of());
+        assertEquals(Status.UP, health.health().getStatus());
+        assertEquals(1, registry.get("mall.seckill.sold.group.joined").gauge().value());
+        registry.close();
+    }
+
     @Test
     void theDurableKafkaTemplateHasAnIndependentProducerWithOnlyItsOwnBlockLimit() {
         new ApplicationContextRunner()

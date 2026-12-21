@@ -2,9 +2,10 @@
 EXTENDS Naturals, FiniteSets
 
 VARIABLES after, through, pending, delivered, acknowledged, available, inserted,
-          rounds, scanning, blocked
-vars == <<after, through, pending, delivered, acknowledged, available, inserted,
-          rounds, scanning, blocked>>
+          rounds, scanning, blocked, locked, contended, scope
+relay == <<after, through, pending, delivered, acknowledged, available, inserted,
+           rounds, scanning, blocked, locked, contended>>
+vars == <<relay, scope>>
 Ids == 1..4
 First == 1..3
 PageSize == 2
@@ -14,9 +15,11 @@ Init == /\ after = 0 /\ through = 0
         /\ pending = First /\ delivered = {} /\ acknowledged = {}
         /\ available = {3, 4} /\ inserted = FALSE
         /\ rounds = 0 /\ scanning = TRUE /\ blocked = FALSE
+        /\ locked = {} /\ contended = {}
+        /\ scope \in {"disabled", "outbox"}
 Candidates == {i \in pending: i > after /\ (through = 0 \/ i <= through)}
 Page == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize}
-Ackable == Page \cap available
+Ackable == (Page \cap available) \ locked
 FullPage == Cardinality(Page) = PageSize
 Advance == IF ~FullPage
            THEN /\ after' = 0 /\ through' = 0
@@ -24,7 +27,7 @@ Advance == IF ~FullPage
                 IN IF MaxOf(Page) = ceiling
                    THEN /\ after' = 0 /\ through' = 0
                    ELSE /\ after' = MaxOf(Page) /\ through' = ceiling
-Scan == /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds + 1
+Scan == /\ scope # "idle" /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds + 1
         /\ Advance /\ \E confirmed \in SUBSET Ackable:
             /\ delivered' = delivered \cup Ackable
             /\ acknowledged' = acknowledged \cup confirmed
@@ -32,20 +35,39 @@ Scan == /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds + 1
             /\ LET blockedPage == blocked \/ confirmed # Page
                IN /\ blocked' = (after' # 0 /\ blockedPage)
                   /\ scanning' = (FullPage /\ (after' # 0 \/ ~blockedPage))
-        /\ UNCHANGED <<available, inserted>>
-NextTick == /\ (~scanning \/ rounds = MaxRounds)
+        /\ UNCHANGED <<available, inserted, locked, contended>>
+ReturnFromSweep ==
+            /\ scope # "idle" /\ (~scanning \/ rounds = MaxRounds)
+            /\ scope' = "idle"
+            /\ UNCHANGED relay
+NextTick == /\ scope = "idle"
+            /\ scope' \in {"disabled", "outbox"}
             /\ rounds' = 0 /\ scanning' = TRUE
-            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked>>
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended>>
 Insert == /\ ~inserted /\ inserted' = TRUE /\ pending' = pending \cup {4}
-          /\ UNCHANGED <<after, through, delivered, acknowledged, available, rounds, scanning, blocked>>
+          /\ UNCHANGED <<after, through, delivered, acknowledged, available, rounds, scanning, blocked, locked, contended>>
 Repair == /\ available # Ids /\ available' = Ids
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked>>
-Spec == Init /\ [][Scan \/ NextTick \/ Insert \/ Repair]_vars /\ WF_vars(Scan) /\ WF_vars(NextTick)
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked, locked, contended>>
+AcquireLock(i) ==
+          /\ i \in pending /\ i \notin contended /\ locked = {}
+          /\ locked' = {i} /\ contended' = contended \cup {i}
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked>>
+ReleaseAllLocks ==
+          /\ locked # {}
+          /\ locked' = {}
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended>>
+RelayStep == Scan \/ Insert \/ Repair \/ (\E i \in Ids : AcquireLock(i)) \/ ReleaseAllLocks
+Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ NextTick
+Spec == Init /\ [][Next]_vars
+        /\ WF_relay(Scan) /\ WF_vars(ReturnFromSweep) /\ WF_vars(NextTick) /\ WF_relay(ReleaseAllLocks)
+ScopeReleased == (scope = "outbox") ~> (scope = "idle")
+SweepOwnsScope == scanning /\ rounds < MaxRounds => scope # "idle"
 BoundedRounds == rounds \in 0..MaxRounds
 BlockedCursor == blocked => after # 0 /\ through # 0
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
+SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}
 PendingRecorded == pending \cup acknowledged = IF inserted THEN Ids ELSE First
 HealthyThirdProgress == <> (3 \in delivered)
 NewHealthyProgress == inserted ~> (4 \in delivered)
-RepairedProgress == (available = Ids) ~> (First \subseteq delivered)
+RepairedProgress == (available = Ids /\ locked = {}) ~> (First \subseteq delivered)
 ====

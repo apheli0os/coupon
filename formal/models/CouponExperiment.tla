@@ -55,4 +55,6 @@ Denominators == /\ exposed \subseteq enrolled
                 /\ enrolled \subseteq Users
                 /\ claimed \subseteq (enrolled \intersect Treatment)
 SameAccount == inFlight # NoRequest => inFlight[2] = inFlight[3]
+ClaimButtonRequiresCurrentOffer ==
+    ENABLED Send("claim") => view = session /\ session \in Treatment /\ inFlight = NoRequest
 ====

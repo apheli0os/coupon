@@ -1,0 +1,178 @@
+---- MODULE CouponIssueCommit ----
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS Capacity, PerBuyer
+Keys == 1..4
+Buyers == 1..2
+Ids == 1..4
+Buyer(k) == IF k <= 3 THEN 1 ELSE 2
+
+VARIABLES stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done, inFlight
+vars == <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done, inFlight>>
+
+Used(m) == {k \in Keys : m[k] # 0}
+Issued == Used(issuer)
+Receipt(k, buyer) == IF k \in Issued /\ Buyer(k) = buyer
+    THEN [id |-> issuer[k], delivered |-> issuer[k] \notin pending]
+    ELSE [id |-> 0, delivered |-> FALSE]
+Held == Used(hold)
+Occupied == Issued \cup Held
+ForBuyer(k) == {j \in Occupied : Buyer(k) = Buyer(j)}
+ById(m) == {m[k] : k \in Used(m)}
+FreeId(i) == i \notin (ById(issuer) \cup ById(hold) \cup inFlight)
+Admission(k) == [original |-> issuer[k],
+                 remaining |-> Capacity - received - Cardinality(pending),
+                 lastOrdinal |-> Cardinality({j \in Issued : Buyer(j) = Buyer(k)})]
+
+Init ==
+  /\ stock = Capacity
+  /\ hold = [k \in Keys |-> 0] /\ tx = {}
+  /\ issuer = [k \in Keys |-> 0] /\ pending = {}
+  /\ wallet = {} /\ evicted = {} /\ credited = {} /\ received = 0 /\ done = {}
+  /\ inFlight = {}
+
+CanBind(k,expected) ==
+  IF expected = 0 THEN k \notin Held /\ stock > 0 /\ Cardinality(ForBuyer(k)) < PerBuyer
+  ELSE hold[k] = expected
+
+CanAuthorize(k,previous) ==
+  /\ k \notin tx /\ hold[k] = previous
+  /\ previous \notin ById(issuer)
+
+Reserve(k,i) ==
+  /\ k \notin tx /\ Admission(k).original = 0 /\ FreeId(i)
+  /\ Admission(k).remaining > Cardinality(tx)
+  /\ Admission(k).lastOrdinal + Cardinality({j \in tx : Buyer(j) = Buyer(k)}) < PerBuyer
+  /\ (CanBind(k,0) \/ (k \in Held /\ CanAuthorize(k,hold[k]) /\ CanBind(k,hold[k])))
+  /\ stock' = IF k \in Held THEN stock ELSE stock - 1
+  /\ tx' = tx \cup {k} /\ hold' = [hold EXCEPT ![k] = i]
+  /\ UNCHANGED <<issuer, pending, wallet, evicted, credited, received, done, inFlight>>
+
+IssuerCommit ==
+  /\ tx # {}
+  /\ issuer' = [k \in Keys |-> IF k \in tx THEN hold[k] ELSE issuer[k]]
+  /\ pending' = pending \cup {hold[k] : k \in tx} /\ tx' = {}
+  /\ UNCHANGED <<stock, hold, wallet, evicted, credited, received, done, inFlight>>
+
+IssuerRollback ==
+  /\ tx # {} /\ tx' = {}
+  /\ UNCHANGED <<stock, hold, issuer, pending, wallet, evicted, credited, received, done, inFlight>>
+
+UndoOrphan(k) ==
+  /\ tx = {} /\ k \in Held \ Issued
+  /\ stock' = stock + 1 /\ hold' = [hold EXCEPT ![k] = 0]
+  /\ UNCHANGED <<tx, issuer, pending, wallet, evicted, credited, received, done, inFlight>>
+
+Dispatch(i) ==
+  /\ i \in ById(issuer)
+  /\ inFlight' = inFlight \cup {i}
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
+
+ExpediteDispatch(i) ==
+  /\ i \in pending
+  /\ inFlight' = inFlight \cup {i}
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
+
+CommitWallet(i) ==
+  /\ i \in pending /\ i \in inFlight
+  /\ wallet' = wallet \cup {i}
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
+
+ForgetAttempt(i) ==
+  /\ i \in inFlight /\ inFlight' = inFlight \ {i}
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
+
+EvictIndex(i) ==
+  /\ i \in wallet /\ i \notin evicted
+  /\ evicted' = evicted \cup {i}
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, credited, received, done, inFlight>>
+
+ConfirmGroup(rows) ==
+  /\ rows \subseteq evicted /\ rows \cap pending # {}
+  /\ pending' = pending \ rows
+  /\ credited' = credited \cup rows
+  /\ received' = received + Cardinality(rows \cap pending)
+  /\ UNCHANGED <<stock, hold, tx, issuer, wallet, evicted, done, inFlight>>
+
+Confirm(i) == ConfirmGroup({i})
+
+ConfirmShard(b) ==
+  LET keys == {k \in Issued : Buyer(k) = b}
+      shard == {issuer[k] : k \in keys}
+  IN ConfirmGroup(evicted \cap shard)
+
+CoalescedConfirmCommit ==
+  LET batch == evicted \cap pending
+  IN /\ Cardinality(batch) >= 2
+     /\ pending' = pending \ batch
+     /\ credited' = credited \cup batch
+     /\ received' = received + Cardinality(batch)
+     /\ UNCHANGED <<stock, hold, tx, issuer, wallet, evicted, done, inFlight>>
+
+CoalescedConfirmPartialSplit ==
+  /\ Cardinality(evicted) >= 2
+  /\ evicted \cap credited # {}
+  /\ evicted \cap pending # {}
+  /\ UNCHANGED vars
+
+DeferredConfirmation(batch) ==
+  /\ batch \subseteq evicted /\ batch \cap pending # {}
+  /\ inFlight' = inFlight \ batch
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
+
+BatchReservePrecheckFail ==
+  /\ tx = {}
+  /\ UNCHANGED vars
+
+Finish(k) ==
+  /\ k \in Held /\ issuer[k] \in credited
+  /\ hold' = [hold EXCEPT ![k] = 0]
+  /\ done' = done \cup {issuer[k]}
+  /\ UNCHANGED <<stock, tx, issuer, pending, wallet, evicted, credited, received, inFlight>>
+
+Next ==
+  \/ \E k \in Keys, i \in Ids : Reserve(k,i)
+  \/ BatchReservePrecheckFail
+  \/ IssuerCommit \/ IssuerRollback
+  \/ \E k \in Keys : UndoOrphan(k) \/ Finish(k)
+  \/ \E b \in Buyers : ConfirmShard(b)
+  \/ CoalescedConfirmCommit \/ CoalescedConfirmPartialSplit
+  \/ DeferredConfirmation(evicted \cap pending)
+  \/ \E i \in Ids : Dispatch(i) \/ ExpediteDispatch(i) \/ CommitWallet(i) \/ EvictIndex(i) \/ ForgetAttempt(i) \/ Confirm(i)
+
+Spec == Init /\ [][Next]_vars
+        /\ \A i \in Ids : WF_vars(Dispatch(i)) /\ SF_vars(CommitWallet(i)) /\ WF_vars(EvictIndex(i)) /\ WF_vars(Confirm(i))
+        /\ \A k \in Keys : WF_vars(Finish(k))
+
+OneIdentity == Cardinality(ById(issuer)) = Cardinality(Issued)
+UncommittedIsPrivate == /\ tx \subseteq (Held \ Issued)
+                        /\ {hold[k] : k \in tx} \cap ById(issuer) = {}
+                        /\ Cardinality(tx) + Cardinality(Issued) <= Capacity
+IdentityImmutable == [][\A k \in Keys : issuer[k] # 0 => issuer'[k] = issuer[k]]_vars
+CapacityConserved == stock + Cardinality(Occupied) = Capacity
+PersonalLimit == \A k \in Keys : Cardinality(ForBuyer(k)) <= PerBuyer
+QuotaMatchesIssuer == \A k \in Keys :
+    /\ Admission(k).remaining + Cardinality(Issued) = Capacity
+    /\ Admission(k).lastOrdinal <= Cardinality(ForBuyer(k))
+    /\ (Admission(k).original # 0) = (k \in Issued)
+NoDuplicateDebit == \A k \in Held \cap Issued : issuer[k] = hold[k]
+ReceiptMatchesCommit == \A k \in Keys, buyer \in Buyers :
+    LET r == Receipt(k, buyer)
+    IN /\ (r.id # 0) = (k \in Issued /\ Buyer(k) = buyer)
+       /\ (r.delivered = (r.id \in credited))
+       /\ (r.delivered => r.id \in wallet /\ r.id \in evicted)
+LateReserveRejected == \A k \in Keys :
+    /\ (k \in Held => ~CanBind(k,0))
+    /\ \A previous \in Ids \ {hold[k]} : ~CanBind(k,previous)
+    /\ (k \in Held \cap Issued => ~CanAuthorize(k,hold[k]))
+Accounting == /\ done \subseteq credited /\ credited \subseteq evicted /\ evicted \subseteq wallet /\ wallet \subseteq ById(issuer)
+              /\ pending = ById(issuer) \ credited
+              /\ received = Cardinality(credited)
+              /\ received + Cardinality(pending) = Cardinality(Issued)
+CompletionHistory == [][
+    /\ ById(issuer) \subseteq ById(issuer')
+    /\ (ById(issuer') \ ById(issuer)) \subseteq pending'
+    /\ done \subseteq done'
+]_vars
+EventuallyDelivered == []<>(ById(issuer) = done)
+====
