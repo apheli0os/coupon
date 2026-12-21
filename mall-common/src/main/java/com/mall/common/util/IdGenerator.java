@@ -2,28 +2,23 @@ package com.mall.common.util;
 
 import cn.hutool.core.lang.Snowflake;
 import cn.hutool.core.util.IdUtil;
-import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 import java.util.zip.CRC32;
 
-/**
- * 雪花算法分布式 ID 生成器。
- *
- * <p>支持两种节点分配方式：
- * 1) 显式数字配置（mall.worker-id=1..31, mall.datacenter-id=0..31），适合单机/本地联调；
- * 2) 自动分配（mall.worker-id=auto 或 K8s Pod 名称字符串）：优先通过 Redis INCR mod 1024
- *    分配全局唯一的 (workerId, datacenterId) 槽位，Redis 不可用时降级为节点名 CRC32 哈希，
- *    既避免 K8s 传 Pod 名称引发 NumberFormatException 启动崩溃，又杜绝多副本雪花 ID 撞车。</p>
- */
 @Slf4j
 @Component
 public final class IdGenerator {
@@ -31,16 +26,25 @@ public final class IdGenerator {
     private static final int MAX_SLOT = 1024;
     private static final int BIT_RANGE = 32;
 
-    @Getter
-    private final long workerId;
-    @Getter
-    private final long datacenterId;
-    private final Snowflake snowflake;
+    private static final Duration LEASE_TTL = Duration.ofSeconds(60);
+    private static final long RENEW_NANOS = Duration.ofSeconds(20).toNanos();
+    private static final DefaultRedisScript<Long> RENEW = new DefaultRedisScript<>(
+            "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) end return 0",
+            Long.class);
+    private final String owner = UUID.randomUUID().toString();
+    private final StringRedisTemplate redis;
+    private final String application;
+    private final LongSupplier nanoTime;
+    private volatile Node node;
+
+    private record Node(long worker, long dataCenter, Snowflake generator, String lease, long acquired) {
+        static Node fixed(long worker, long dataCenter) {
+            return new Node(worker, dataCenter, IdUtil.getSnowflake(worker, dataCenter), null, 0);
+        }
+    }
 
     public IdGenerator(long workerId, long datacenterId) {
-        this.workerId = Math.floorMod(workerId, BIT_RANGE);
-        this.datacenterId = Math.floorMod(datacenterId, BIT_RANGE);
-        this.snowflake = IdUtil.getSnowflake(this.workerId, this.datacenterId);
+        this(Long.toString(workerId), Long.toString(datacenterId), "mall", null, System::nanoTime);
     }
 
     @Autowired
@@ -48,13 +52,52 @@ public final class IdGenerator {
                        @Value("${mall.datacenter-id:1}") String rawDatacenterId,
                        @Value("${spring.application.name:mall}") String appName,
                        ObjectProvider<StringRedisTemplate> redisTemplateProvider) {
-        long[] resolved = resolveIds(rawWorkerId, rawDatacenterId, appName,
-                redisTemplateProvider == null ? null : redisTemplateProvider.getIfAvailable());
-        this.workerId = resolved[0];
-        this.datacenterId = resolved[1];
-        this.snowflake = IdUtil.getSnowflake(this.workerId, this.datacenterId);
-        log.info("Snowflake IdGenerator initialized app={} workerId={} datacenterId={}",
-                appName, this.workerId, this.datacenterId);
+        this(rawWorkerId, rawDatacenterId, appName,
+                redisTemplateProvider == null ? null : redisTemplateProvider.getIfAvailable(), System::nanoTime);
+    }
+
+    IdGenerator(String worker, String dataCenter, String app, StringRedisTemplate redis, LongSupplier nanoTime) {
+        this.application = app;
+        this.nanoTime = nanoTime;
+        this.redis = redis;
+        if (isNumeric(worker)) {
+            var ids = resolveIds(worker, dataCenter, app, null);
+            node = Node.fixed(ids[0], ids[1]);
+        } else {
+            Objects.requireNonNull(redis, "Automatic worker IDs require Redis");
+            node = acquire(worker);
+        }
+    }
+
+    private Node acquire(String worker) {
+        var seed = resolveIds(worker, null, application, redis);
+        long first = seed[0] + seed[1] * BIT_RANGE;
+        for (int i = 0; i < MAX_SLOT; i++) {
+            long slot = (first + i) % MAX_SLOT;
+            String key = "mall:snowflake:lease:" + application + ":" + slot;
+            long started = nanoTime.getAsLong();
+            if (Boolean.TRUE.equals(redis.opsForValue().setIfAbsent(key, owner, LEASE_TTL))) {
+                long w = slot % BIT_RANGE;
+                long d = slot / BIT_RANGE;
+                log.info("Acquired worker lease app={} worker={} dataCenter={}", application, w, d);
+                return new Node(w, d, IdUtil.getSnowflake(w, d), key, started);
+            }
+        }
+        throw new IllegalStateException("No free Snowflake worker slots for " + application);
+    }
+
+    private synchronized Node refresh(Node observed) {
+        if (observed != node) {
+            return node;
+        }
+        long started = nanoTime.getAsLong();
+        Long renewed = redis.execute(RENEW, List.of(observed.lease()), owner, Long.toString(LEASE_TTL.toMillis()));
+        if (Long.valueOf(1).equals(renewed)) {
+            node = new Node(observed.worker(), observed.dataCenter(), observed.generator(), observed.lease(), started);
+        } else {
+            node = acquire("auto");
+        }
+        return node;
     }
 
     static long[] resolveIds(String rawWorkerId, String rawDatacenterId,
@@ -66,16 +109,12 @@ public final class IdGenerator {
             return new long[]{w, d};
         }
         if (redisTemplate != null) {
-            try {
-                Long seq = redisTemplate.opsForValue().increment("mall:snowflake:worker:" + appName);
-                if (seq != null) {
-                    int slot = Math.floorMod(seq, MAX_SLOT);
-                    return new long[]{slot % BIT_RANGE, (slot / BIT_RANGE) % BIT_RANGE};
-                }
-            } catch (Exception e) {
-                log.warn("Redis 分配 Snowflake workerId 失败，降级为节点名哈希 app={} cause={}",
-                        appName, e.getMessage());
+            Long seq = redisTemplate.opsForValue().increment("mall:snowflake:worker:" + appName);
+            if (seq == null) {
+                throw new IllegalStateException("Missing Redis worker sequence");
             }
+            int slot = Math.floorMod(seq, MAX_SLOT);
+            return new long[]{slot % BIT_RANGE, slot / BIT_RANGE};
         }
         String seed = appName + ":" + (StringUtils.hasText(rawWorkerId) && !"auto".equalsIgnoreCase(rawWorkerId.trim())
                 ? rawWorkerId.trim() : UUID.randomUUID());
@@ -102,11 +141,30 @@ public final class IdGenerator {
         return true;
     }
 
+    public long getWorkerId() {
+        return node.worker();
+    }
+
+    public long getDatacenterId() {
+        return node.dataCenter();
+    }
+
     public long nextId() {
-        return snowflake.nextId();
+        Node current = node;
+        if (current.lease() == null) {
+            return current.generator().nextId();
+        }
+        if (nanoTime.getAsLong() - current.acquired() >= RENEW_NANOS) {
+            current = refresh(current);
+        }
+        long value = current.generator().nextId();
+        if (nanoTime.getAsLong() - current.acquired() >= LEASE_TTL.toNanos() / 2) {
+            throw new IllegalStateException("Worker lease cannot be confirmed for " + application);
+        }
+        return value;
     }
 
     public String nextIdStr() {
-        return String.valueOf(snowflake.nextId());
+        return String.valueOf(nextId());
     }
 }

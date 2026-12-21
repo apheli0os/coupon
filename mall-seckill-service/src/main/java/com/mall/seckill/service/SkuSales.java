@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.trace.TraceIdSupport;
 import com.mall.common.util.IdGenerator;
 import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.validation.ProductCode;
@@ -130,11 +131,34 @@ public class SkuSales {
     }
 
     public boolean returnAfterClose(long id) {
+        return returnAfterClose(id, 1);
+    }
+
+    @Transactional
+    public boolean returnCancelledAllocation(long id, long user, String order) {
+        var allocation = skus.allocation(id);
+        if (allocation == null || !allocation.closed() || allocation.legacyQuota()) {
+            throw new IllegalStateException("Waiting for closed SKU allocation " + id);
+        }
+        Boolean active = receipts.owns(id, user, order);
+        if (Boolean.FALSE.equals(active)) {
+            return false;
+        }
+        if (active != null || skus.giveBack(allocation.productCode(), 1) != 1) {
+            throw new IllegalStateException("Inconsistent SKU return for " + order);
+        }
+        receipts.recordClosedStockReturn(id, user, order);
+        return true;
+    }
+
+    boolean returnAfterClose(long id, int quantity) {
         var allocation = skus.allocation(id);
         if (allocation == null || !allocation.closed()) {
             return false;
         }
-        skus.giveBack(allocation.productCode(), 1);
+        if (skus.giveBack(allocation.productCode(), quantity) != 1) {
+            throw new IllegalStateException("Missing SKU for closed allocation " + id);
+        }
         return true;
     }
 
@@ -179,6 +203,7 @@ public class SkuSales {
             throw new BizException(ResultCode.SECKILL_SOLD_OUT);
         }
         var message = new SeckillOrderMessage();
+        message.setOriginTraceId(TraceIdSupport.currentOrNew());
         message.setOrderId(ids.nextIdStr());
         message.setUserId(user);
         message.setProductCode(sku.productCode());
@@ -199,12 +224,18 @@ public class SkuSales {
 
     @Transactional
     public boolean releasePurchase(long user, String order) {
+        var product = skus.reservedProduct(user, order);
+        if (product == null || skus.lock(product) == null) {
+            return false;
+        }
         var hold = skus.byOrder(user, order);
-        if (hold == null) {
+        if (hold == null || !product.equals(hold.productCode())) {
             return false;
         }
         if (hold.active()) {
-            skus.giveBack(hold.productCode(), hold.quantity());
+            if (skus.giveBack(hold.productCode(), hold.quantity()) != 1) {
+                throw new IllegalStateException("Missing SKU for purchase " + order);
+            }
             receipts.release(order);
         }
         return true;

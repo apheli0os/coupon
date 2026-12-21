@@ -9,6 +9,16 @@ spring:
       pool:
         size: 2
   cloud:
+    loadbalancer:
+      clients:
+        mall-seckill-query:
+          health-check:
+            path:
+              default: /actuator/health/queries
+            interval: ${MALL_LB_HEALTH_INTERVAL:2s}
+            refetch-instances: true
+            refetch-instances-interval: ${MALL_LB_DISCOVERY_INTERVAL:5s}
+            update-results-list: false
     nacos:
       discovery:
         server-addr: ${NACOS_ADDR:127.0.0.1:8848}
@@ -27,6 +37,22 @@ spring:
           uri: lb://mall-coupon-service
           predicates:
             - Path=/api/auth/**
+        - id: coupon-expedite-route
+          uri: lb://mall-coupon-service
+          predicates:
+            - Path=/api/coupon/claim/*/expedite
+            - Method=POST
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 2
+                redis-rate-limiter.burstCapacity: 4
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: couponExpediteCb
+                fallbackUri: forward:/fallback/coupon
+                statusCodes: [500, 502, 503, 504]
         - id: coupon-claim-route
           uri: lb://mall-coupon-service
           predicates:
@@ -40,7 +66,7 @@ spring:
                 key-resolver: "#{@userKeyResolver}"
             - name: CircuitBreaker
               args:
-                name: couponServiceCb
+                name: couponClaimCb
                 fallbackUri: forward:/fallback/coupon
                 statusCodes:
                   - 500
@@ -100,7 +126,7 @@ spring:
                   - 503
                   - 504
         - id: seckill-read-route
-          uri: lb://mall-seckill-service
+          uri: lb://mall-seckill-query
           predicates:
             - Path=/api/seckill/*/receipt, /api/seckill/result
             - Method=GET
@@ -142,6 +168,22 @@ spring:
                   - 502
                   - 503
                   - 504
+        - id: order-confirmed-pay-route
+          uri: lb://mall-order-service
+          predicates:
+            - Path=/api/orders/*/pay-confirmed
+            - Method=POST
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 100
+                redis-rate-limiter.burstCapacity: 200
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: orderConfirmedPayCb
+                fallbackUri: forward:/fallback/order
+                statusCodes: [500, 502, 503, 504]
         - id: order-route
           uri: lb://mall-order-service
           predicates:
@@ -197,10 +239,14 @@ mall:
       kafka:
         enabled: ${GATEWAY_ADAPTIVE_KAFKA_ENABLED:true}
         bootstrap-servers: ${KAFKA_BOOTSTRAP:127.0.0.1:9092}
-        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:seckill-topic}
-        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:order-seckill-consumer-group}
+        topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:}
+        group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:}
         max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
+        policy: ${GATEWAY_ADAPTIVE_KAFKA_POLICY:strict}
+        hard-age: ${GATEWAY_ADAPTIVE_KAFKA_HARD_AGE:3s}
+        limited-qps: ${GATEWAY_ADAPTIVE_KAFKA_LIMITED_QPS:50}
         stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:2500ms}
+        peer-enabled: ${GATEWAY_ADAPTIVE_KAFKA_PEER_ENABLED:false}
         poll-ms: ${GATEWAY_ADAPTIVE_KAFKA_POLL_MS:250}
 
 management:
@@ -216,6 +262,7 @@ management:
     distribution:
       percentiles-histogram:
         http.server.requests: true
+        jvm.gc.pause: true
     tags:
       application: ${spring.application.name}
 

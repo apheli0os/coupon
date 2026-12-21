@@ -1,12 +1,16 @@
 package com.mall.order.consumer;
 
+import com.mall.common.R;
+import com.mall.common.message.AdmissionOwner;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import org.junit.jupiter.api.Test;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.mock.env.MockPropertySource;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.core.env.StandardEnvironment;
 import org.springframework.kafka.listener.BatchListenerFailedException;
 
@@ -22,10 +26,35 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class SeckillOrderConsumerTest {
     private final OrderService orders = mock();
-    private final SeckillOrderConsumer consumer = new SeckillOrderConsumer(orders);
+    private final AdmissionFeignClient admissions = mock();
+    private final SeckillOrderConsumer consumer = new SeckillOrderConsumer(orders, admissions, new MockEnvironment());
+
+    @Test
+    void shardedRedeliveryChecksTheAuthoritativeOwnerBeforeRoutingToAnotherDatabase() {
+        var env = new MockEnvironment();
+        env.setActiveProfiles("ha", "sharding");
+        var sharded = new SeckillOrderConsumer(orders, admissions, env);
+        var message = new SeckillOrderMessage();
+        message.setDurableAdmission(true);
+        message.setOrderId("same-id");
+        message.setActivityId(10L);
+        message.setUserId(1L);
+        message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+        var wrong = message.copy();
+        wrong.setUserId(5L);
+        when(admissions.owners(List.of("same-id"))).thenReturn(R.ok(List.of(new AdmissionOwner("same-id", 1, 10))));
+        sharded.onDurableMessages(List.of(message));
+        verify(orders).createDurableSeckillOrders(List.of(message));
+        assertEquals(0, assertThrows(BatchListenerFailedException.class,
+                () -> sharded.onDurableMessages(List.of(wrong))).getIndex());
+        when(admissions.owners(List.of("same-id"))).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> sharded.onDurableMessages(List.of(message)));
+        org.mockito.Mockito.verifyNoMoreInteractions(orders);
+    }
 
     @Test
     void durableFetchDefaultsAllowRecordsToCoalesce() throws NoSuchMethodException {

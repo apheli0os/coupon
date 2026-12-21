@@ -1,6 +1,7 @@
 package com.mall.order.consumer;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.message.SeckillOrderMessage;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -16,7 +17,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class SeckillOrderDlqConsumer {
 
-    @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_DLQ, CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ},
+    @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_DLQ, CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ, OrderFailureProtocol.RETRY_DLQ},
             groupId = "seckill-order-dlq-monitor-group",
             containerFactory = "dlqKafkaListenerContainerFactory")
     public void onMessage(SeckillOrderMessage message, @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,

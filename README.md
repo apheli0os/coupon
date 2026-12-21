@@ -1,10 +1,10 @@
 # 优惠券 & 秒杀平台（mall-coupon-platform）
 
-Java 17 多模块商城项目，覆盖领券、秒杀、普通购买、支付、退款和库存核账。普通领券在 Redis 里原子登记预占与投递意图，再由 Kafka 消费者写入用户券。秒杀先在 MySQL 事务中保存原订单号并扣减活动余量，校验 Redis 投影后提交，再异步建单。买家断线重试可以凭同一个幂等键查回原号。[交易链路教程](docs/项目实战教程.md) · [秒杀回执与故障恢复](docs/秒杀回执故障恢复.md)
+Java 17 多模块商城项目，覆盖领券、秒杀、普通购买、用券、支付和退款。领取请求可以持久登记原券号，购买独立受理，确认支付时核对券号和最终金额。使用原请求键恢复领取或购买结果。[交易服务与受理模式](docs/交易服务与受理模式.md) · [数据库升级](docs/已有数据库升级与续跑.md)
 
-**这个版本能承受多大流量？** 单主机、单热门活动，开启保护的 30 秒阶梯中，200 QPS 的 6,000 笔全部受理，受理 P99 为 20 ms，订单可见 P99 为 202 ms。升至 300 QPS，9,000 次到达中有 523 次被网关拒绝。500 QPS 三轮的受理率为 43.30%～56.25%，成功受理样本的可见 P99 为 306～657 ms。旧版 Redis 预占协议曾在 900 QPS 档全部受理。[当前构建](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json) · [历史构建](perf/chain/capacity-failover-results.json)
+**历史 SQL 受理压测。** 数字仅适用于原测试构建，不能直接推算当前带券支付吞吐。 单主机、单热门活动，开启保护的 30 秒阶梯中，200 QPS 的 6,000 笔全部受理，受理 P99 为 20 ms，订单可见 P99 为 202 ms。升至 300 QPS，9,000 次到达中有 523 次被网关拒绝。500 QPS 三轮的受理率为 43.30%～56.25%，成功受理样本的可见 P99 为 306～657 ms。旧版 Redis 预占协议曾在 900 QPS 档全部受理。[原测试记录](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json) · [历史构建](perf/chain/capacity-failover-results.json)
 
-Docker Compose 单机编排用于本地 demo，HA 验证用 `docker-compose-ha.yml`，生产多机用 `k8s/` 清单。
+默认使用 `redis-sharded`。启用 `sql-durable` 或 `redis-kafka-durable` 前，请核对服务配置、消息副本和迁移条件。现有 Kubernetes 部署入口支持 `redis-sharded` 和 `sql-durable`。
 
 > **MQ 选型变更说明**：项目最初用 RocketMQ 事务消息，本机压测时 Broker 被 OOM Kill（`OOMKilled=true`），导致事务半消息超时；此前误判为「WSL2 网络兼容性问题」。现已整体切换到 Kafka，用「Redis Token + 幂等消费 + 定时对账」替代事务消息，并用定时扫描替代延迟消息关单。详见 `perf/README.md` 第 6 节。
 
@@ -44,6 +44,8 @@ mall-coupon-platform
 
 ### 3.1 优惠券领取
 
+新接口用 `Idempotency-Key` 登记领取，服务将签发流水与领取资格关联，按用户分片写入钱包。收到 `PENDING` 后用原键查询到账状态。下图说明兼容旧接口的投递路径。
+
 ```mermaid
 sequenceDiagram
     participant U as 用户
@@ -70,9 +72,9 @@ sequenceDiagram
 
 **为什么用 Lua？** 「查库存 → 判断 → 扣减」如果在客户端分多条命令执行，并发下必然超发。Lua 在 Redis 内原子执行，是单机/单 slot 内防超发的标准解法。
 
-**领券成功后为什么还要查领取状态？** 接口可以在 Kafka 确认后返回。用户券要等消费者或恢复任务写入数据库后才能查询。发送超时时，若消费者已经认领，仍按同一个券 ID 完成；若能够确认无人认领，生产者才归还名额。消费者按主键去重，模板的已领数只增加实际新增的行数。[普通领券故障恢复](docs/普通领券故障恢复.md)
+**旧接口受理后为什么还要查领取状态？** 接口可以在 Kafka 确认后返回。用户券要等消费者或恢复任务写入数据库后才能查询。发送超时时，若消费者已经认领，仍按同一个券 ID 完成；若能够确认无人认领，生产者才归还名额。消费者按主键去重，模板的已领数只增加实际新增的行数。[普通领券故障恢复](docs/普通领券故障恢复.md)
 
-### 3.2 秒杀抢购
+### 3.2 秒杀抢购（SQL 持久受理示例）
 
 ```mermaid
 sequenceDiagram
@@ -210,22 +212,29 @@ Swagger UI：<http://localhost:8081/swagger-ui.html>（8082/8083 同理）
 | --- | --- | --- | --- |
 | coupon | POST | `/api/coupon/templates` | 创建券模板 |
 | coupon | POST | `/api/coupon/templates/{id}/publish` | 发布并预热库存 |
-| coupon | POST | `/api/coupon/claim/{templateId}` | 领券 |
+| coupon | POST | `/api/coupon/claim/{templateId}` | 兼容旧版领取 |
+| coupon | POST | `/api/coupon/claim/{templateId}/requests` | 幂等登记领取 |
+| coupon | GET | `/api/coupon/claim/{templateId}/receipt` | 查询领取回执 |
+| coupon | POST | `/api/coupon/claim/{templateId}/expedite?orderId={orderId}` | 加速确认原有领券资格 |
+| coupon | POST | `/api/coupon/templates/{id}/stock-operations` | 增发库存或按原键重查 |
 | coupon | GET | `/api/coupon/my` | 我的优惠券 |
 | coupon | POST | `/api/coupon/use` | 核销优惠券 |
 | seckill | POST | `/api/seckill/activities` | 创建秒杀活动 |
 | seckill | POST | `/api/seckill/activities/{id}/publish` | 发布活动 |
 | seckill | POST | `/api/seckill/{activityId}/buy` | 抢购 |
+| seckill | GET | `/api/seckill/{activityId}/receipt` | 按购买请求键恢复订单号 |
 | seckill | GET | `/api/seckill/result?activityId=` | 查询抢购结果 |
 | order | GET | `/api/orders` | 我的订单，按状态筛选和游标分页 |
 | order | GET | `/api/orders/admin` | 管理员查询全站订单，按状态筛选和游标分页 |
 | order | GET | `/api/orders/{orderId}` | 订单详情 |
 | order | POST | `/api/orders/{orderId}/pay` | 支付 |
+| order | POST | `/api/orders/{orderId}/apply-coupon` | 绑定所选优惠券 |
+| order | POST | `/api/orders/{orderId}/pay-confirmed` | 按确认的券号和金额支付 |
 | order | POST | `/api/orders/{orderId}/cancel` | 取消 |
 
 ## 6. 一致性、容量与故障恢复
 
-- **库存和消息。** 秒杀以 SQL 受理回执和版本化 Redis 投影恢复原单，订单事务保存待发事件，消费重试按原订单号去重。普通领券使用 Redis 中独立的领取凭据。[秒杀演练](docs/秒杀回执故障恢复.md) · [领券演练](docs/普通领券故障恢复.md)
+- **库存和消息。** 结合所选受理模式核对库存、消息、订单和领取回执。订单事务保存待发事件，消费重试按原订单号核验归属。详见[分片、提交和重放](docs/交易服务与受理模式.md)。
 - **分片。** 按 `user_id` 分两库八表。实测用户 13 的查单、支付行锁、支付、用券和取消均落在同一物理表。管理员导出和订单发件箱则需遍历各片。[路由与回切](docs/订单扩分片与回切.md)
 - **流量保护。** 网关按用户限流，并按时延和积压反馈调整抢购并发；服务层使用 Sentinel。评估容量时同时看请求数、成功回执率、受理与可见 P99、窗口内落库数。[逐档原始数据](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json)
 - **故障恢复。** 单主机 100 QPS 演练中强停一个订单实例，294 ms 时已从原网关读到旧订单，45.316 秒时幸存消费者持有全部分区。3,694 个成功回执均有订单，期间 4,489 次抢购返回 503。另一次 MySQL 三节点实验中，已预热 Hikari 池在原 Router 地址恢复写入用了 9.451 秒。[订单接管](perf/chain/runs/ha-69081a5cb66c4a67b903ab040c474bcd.json) · [MySQL 自动选主](docs/MySQL自动选主与客户端恢复.md)

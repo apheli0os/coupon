@@ -6,6 +6,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import org.junit.jupiter.api.Test;
 import org.redisson.api.RLock;
@@ -60,6 +61,7 @@ class CouponStockReconcileJobTest {
         CouponTemplate tpl = new CouponTemplate();
         tpl.setId(100L);
         tpl.setTotal(10);
+        tpl.setReceived(2);
         tpl.setStatus(CouponEnums.TEMPLATE_ACTIVE);
         tpl.setEndTime(LocalDateTime.now().plusDays(1));
         when(templateMapper.selectById(100L)).thenReturn(tpl);
@@ -72,7 +74,7 @@ class CouponStockReconcileJobTest {
                 Map.of("userId", 1002L, "cnt", 1L)));
 
         CouponStockReconcileJob job = new CouponStockReconcileJob(
-                templateMapper, userCouponMapper, redis, redisson, luaExecutor, metrics, 2L);
+                templateMapper, userCouponMapper, redis, redisson, luaExecutor, metrics, mock(CouponIssueMapper.class), 2L);
 
         job.reconcileSingle(tpl, LocalDateTime.now());
         verify(valueOps).set(eq(RedisKey.couponReconcilePending(100L)), eq("UNDER"), any(Duration.class));
@@ -145,7 +147,7 @@ class CouponStockReconcileJobTest {
         when(templateMapper.selectById(100L)).thenReturn(tpl);
 
         CouponStockReconcileJob job = new CouponStockReconcileJob(
-                templateMapper, userCouponMapper, redis, redisson, luaExecutor, metrics, 50L);
+                templateMapper, userCouponMapper, redis, redisson, luaExecutor, metrics, mock(CouponIssueMapper.class), 50L);
         job.reconcileSingle(tpl, LocalDateTime.now());
         job.reconcileSingle(tpl, LocalDateTime.now());
 
@@ -159,6 +161,10 @@ class CouponStockReconcileJobTest {
         verify(luaExecutor, never()).execute(any(), any(), any());
 
         RLock jobLock = mock(RLock.class);
+        var keys = mock(org.redisson.api.RKeys.class);
+        when(redisson.getKeys()).thenReturn(keys);
+        when(keys.getKeysByPattern("coupon:{*}:token:*", 256)).thenReturn(List.of("coupon:{103}:token:7"));
+        when(valueOps.multiGet(List.of("coupon:{103}:token:7"))).thenReturn(List.of("PROCESSING:7"));
         when(redisson.getLock(RedisKey.couponReconcileJobLock())).thenReturn(jobLock);
         when(jobLock.tryLock(0, TimeUnit.SECONDS)).thenReturn(true);
         when(jobLock.isHeldByCurrentThread()).thenReturn(true);
@@ -166,7 +172,9 @@ class CouponStockReconcileJobTest {
         badTpl.setId(101L);
         CouponTemplate goodTpl = new CouponTemplate();
         goodTpl.setId(102L);
-        when(templateMapper.selectList(any())).thenReturn(List.of(badTpl, goodTpl));
+        var pendingTpl = new CouponTemplate();
+        pendingTpl.setId(103L);
+        when(templateMapper.selectList(any())).thenReturn(List.of(badTpl, goodTpl, pendingTpl));
         RLock badLock = mock(RLock.class);
         RLock goodLock = mock(RLock.class);
         when(redisson.getLock(RedisKey.couponTemplateLock(101L))).thenReturn(badLock);
@@ -175,6 +183,8 @@ class CouponStockReconcileJobTest {
         when(goodLock.tryLock(0, TimeUnit.SECONDS)).thenReturn(false);
 
         job.reconcileActiveTemplates();
+        verify(keys).getKeysByPattern("coupon:{*}:token:*", 256);
+        verify(redisson, never()).getLock(RedisKey.couponTemplateLock(103L));
         verify(goodLock).tryLock(0, TimeUnit.SECONDS);
     }
 }

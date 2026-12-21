@@ -17,6 +17,8 @@ dataSources:
 
 rules:
   - !SHARDING
+    bindingTables:
+      - user_coupon,coupon_settlement
     tables:
       coupon_template:
         actualDataNodes: ds0.coupon_template
@@ -24,6 +26,10 @@ rules:
         actualDataNodes: ds0.coupon_merchant_account
       coupon_template_audit_log:
         actualDataNodes: ds0.coupon_template_audit_log
+      coupon_claim_issue:
+        actualDataNodes: ds0.coupon_claim_issue
+      coupon_stock_operation:
+        actualDataNodes: ds0.coupon_stock_operation
       user_coupon:
         actualDataNodes: ds${0..1}.user_coupon_${0..3}
         databaseStrategy:

@@ -11,7 +11,8 @@ type RequestConfig = Parameters<AxiosInstance['request']>[0] & {
 
 export class RequestFailure extends Error {
   constructor(message: string, readonly status?: number, readonly code?: number, readonly retryAfter?: string,
-    readonly hasFallbackService = false, readonly rateLimitRemaining?: string) {
+    readonly hasFallbackService = false, readonly rateLimitRemaining?: string, readonly orderFallback = false,
+    readonly admission?: unknown, readonly hasResponseData = false) {
     super(message)
     this.name = 'RequestFailure'
   }
@@ -70,7 +71,9 @@ http.interceptors.response.use(
     if (!body || body.code !== 0) {
       const message = body?.message || (body ? '请求失败' : '服务响应格式无效')
       if (!config.suppressErrorToast && !config.signal?.aborted) ElMessage.error(message)
-      return Promise.reject(new RequestFailure(message, response.status, body?.code))
+      const admission = body && 'admission' in body ? body.admission : undefined
+      return Promise.reject(new RequestFailure(message, response.status, body?.code, undefined,
+        !!body && 'service' in body, undefined, false, admission, body?.data != null))
     }
     return response
   },
@@ -95,7 +98,8 @@ http.interceptors.response.use(
       ElMessage.error(msg)
     }
     return Promise.reject(new RequestFailure(msg, status, body?.code, headers?.['retry-after'], hasFallbackService,
-      headers?.['x-ratelimit-remaining']))
+      headers?.['x-ratelimit-remaining'], status === 503 && body?.code === 503 && body.service === 'order',
+      body?.admission, body?.data != null))
   },
 )
 

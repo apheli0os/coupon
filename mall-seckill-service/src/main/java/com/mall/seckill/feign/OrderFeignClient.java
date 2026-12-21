@@ -1,6 +1,7 @@
 package com.mall.seckill.feign;
 
 import com.mall.common.R;
+import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.seckill.feign.fallback.OrderFeignClientFallbackFactory;
 import org.springframework.cloud.openfeign.FeignClient;
@@ -19,4 +20,12 @@ public interface OrderFeignClient {
     R<OrderQueryResult> findByActivity(@RequestParam("activityId") Long activityId,
                                        @RequestParam("userId") Long userId,
                                        @RequestParam(value = "orderId", required = false) String orderId);
+
+    @GetMapping("/internal/kafka-durable/receipt")
+    R<KafkaDurableReceiptView> findKafkaDurableReceipt(@RequestParam("activityId") Long activityId,
+                                                       @RequestParam("userId") Long userId,
+                                                       @RequestParam("requestKey") String requestKey);
+
+    @GetMapping("/internal/kafka-durable/activities/{id}/record-count")
+    R<Integer> kafkaDurableRecordCount(@PathVariable("id") long id);
 }

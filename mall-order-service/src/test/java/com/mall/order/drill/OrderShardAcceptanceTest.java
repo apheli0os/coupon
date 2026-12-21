@@ -13,6 +13,8 @@ import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.service.LocalPaymentTransactions;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.service.OrderSnapshotWriter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.shardingsphere.driver.api.yaml.YamlShardingSphereDataSourceFactory;
 import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataSource;
@@ -23,6 +25,7 @@ import org.mybatis.spring.SqlSessionTemplate;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.MapPropertySource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -355,6 +358,10 @@ class OrderShardAcceptanceTest {
 
         Router(ShardingSphereDataSource source, ObjectMapper json) throws Exception {
             this.source = source;
+            context.getEnvironment().setActiveProfiles("sharding");
+            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource(
+                    "payment-read-test", Map.of("mall.order.payment.combined-read", "true")));
+            context.registerBean(MeterRegistry.class, SimpleMeterRegistry::new);
             var config = new org.apache.ibatis.session.Configuration();
             config.setMapUnderscoreToCamelCase(true);
             config.addMapper(SeckillOrderMapper.class);
@@ -374,6 +381,8 @@ class OrderShardAcceptanceTest {
             context.getBeanFactory().registerSingleton("json", json);
             context.register(Transactions.class, LocalPayments.class, LocalPaymentTransactions.class, OrderSnapshotWriter.class);
             context.refresh();
+            assertEquals(0.0, context.getBean(MeterRegistry.class)
+                    .get("mall.order.payment.combined_payment_read").gauge().value());
             payments = context.getBean(LocalPayments.class);
         }
 

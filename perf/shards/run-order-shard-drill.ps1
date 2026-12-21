@@ -91,6 +91,7 @@ try {
         $python = if ($windowsHost) { 'python.exe' } else { 'python3' }
         Invoke-BoundedCheck $python @('-B', 'sql/migration-v7-test.py', '--mysql-container', $name) 'migration'
         Invoke-BoundedCheck $python @('-B', 'sql/migration-v8-test.py', '--mysql-container', $name) 'migration-indexes'
+        Invoke-BoundedCheck $python @('-B', 'sql/migration-v12-test.py', '--mysql-container', $name) 'settlement-template-index'
     }
     foreach ($file in @("sql/init.sql", "sql/sharding-init.sql")) {
         Get-Content -Encoding UTF8 -Raw $file | & docker exec -i $name sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot --default-character-set=utf8mb4'
@@ -129,6 +130,7 @@ try {
     $resultData = Get-Content -Raw $env:MALL_SHARD_DRILL_RESULT | ConvertFrom-Json
     $resultData | Add-Member -NotePropertyName "minimumFreeHostGiB" -NotePropertyValue ([Math]::Round($minFree, 2))
     $resultData | Add-Member -NotePropertyName "verifiedV7Upgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
+    $resultData | Add-Member -NotePropertyName "verifiedSettlementTemplateIndexUpgrade" -NotePropertyValue ([bool]$VerifyUpgrade)
     $resultData | Add-Member -NotePropertyName "verifiedReconciliationIndexUpgrade" -NotePropertyValue $verifiedReconciliationIndexUpgrade
     $resultData | Add-Member -NotePropertyName "completedUtc" -NotePropertyValue ([DateTime]::UtcNow.ToString("o"))
     [IO.File]::WriteAllText($resultPath, ($resultData | ConvertTo-Json -Depth 10))

@@ -1,0 +1,1270 @@
+package com.mall.coupon.service.impl;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
+import com.mall.common.exception.CouponClaimThrottledException;
+import com.mall.common.util.IdGenerator;
+import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
+import com.mall.coupon.mapper.CouponIssueMapper.Position;
+import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.transaction.TransactionSystemException;
+
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
+import java.util.function.Supplier;
+
+import static org.awaitility.Awaitility.await;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class CouponIssueBatchLedgerTest {
+    private final CouponTemplateMapper templates = mock();
+    private final CouponIssueMapper issues = mock();
+    private final CouponIssueWallet wallet = mock();
+    private final CouponIssueHolds holds = mock();
+    private final CouponIssueTransactions transactions = mock();
+    private final CouponIssueMetrics metrics = mock();
+    private final IdGenerator ids = mock();
+    private final CouponIssueSnapshot snapshots = new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules());
+    private final CouponIssueLedger ledger = new CouponIssueLedger(templates, issues, wallet, holds, snapshots,
+            transactions, ids, metrics, mock());
+    private final CouponTemplate template = new CouponTemplate();
+    private final Request first = new Request(11, "alpha", "trace-first");
+    private final Request duplicate = new Request(11, "alpha", "trace-retry");
+    private final Request second = new Request(12, "alpha", "trace-second");
+
+    @BeforeEach
+    void setup() {
+        template.setId(17L);
+        template.setStatus(CouponEnums.TEMPLATE_ACTIVE);
+        template.setStartTime(LocalDateTime.now().minusDays(1));
+        template.setEndTime(LocalDateTime.now().plusDays(1));
+        template.setValidDays(1);
+        template.setPerUserLimit(2);
+        template.setTotal(4);
+        template.setReceived(1);
+        when(templates.findForPublish(17L)).thenReturn(template);
+        doReturn((LongFunction<Integer>) user -> 0).when(wallet).databases();
+        when(transactions.commit(any())).thenAnswer(call -> call.<Supplier<?>>getArgument(0).get());
+        var sequence = new AtomicLong(100L);
+        when(ids.nextId()).thenAnswer(call -> sequence.incrementAndGet());
+        when(issues.insert(anyList())).thenAnswer(call -> call.<List<CouponIssue>>getArgument(0).size());
+    }
+
+    @Test
+    void slowWalletReadDoesNotHoldUpDeliveryAndAdmissionRechecksQuotaUnderLock() throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var confirmed = new AtomicBoolean();
+        var batcher = new CouponIssueBatcher(ledger, metrics, 16, 32, 5000);
+        when(wallet.counts(17L, List.of(11L))).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(resume.await(8, TimeUnit.SECONDS));
+            return Map.of();
+        });
+        when(templates.lockForConfirmation(17L)).thenReturn(17L);
+        when(issues.confirm(17L, List.of(71L))).thenReturn(1);
+        when(templates.incrReceivedBy(17L, 1)).thenAnswer(call -> {
+            confirmed.set(true);
+            return 1;
+        });
+        when(issues.quota(17L, 11L, "alpha")).thenAnswer(call -> {
+            assertTrue(confirmed.get());
+            return new CouponIssueMapper.Quota(0L, 2L, null);
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var acceptance = pool.submit(() -> batcher.accept(17L, 11L, "alpha", CouponClaimThrottledException::new));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var delivery = pool.submit(() -> ledger.confirm(17L, List.of(71L)));
+            assertEquals(1, delivery.get(2, TimeUnit.SECONDS));
+            assertFalse(acceptance.isDone());
+            verify(templates, never()).findForPublish(17L);
+            resume.countDown();
+            var error = assertThrows(ExecutionException.class, () -> acceptance.get(3, TimeUnit.SECONDS));
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), ((BizException) error.getCause()).getCode());
+            verify(issues, never()).insert(anyList());
+            verifyNoInteractions(holds);
+            assertEquals(0, batcher.inflight());
+        } finally {
+            resume.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void confirmCanRunWhileWalletIsReadingButMustWaitForAnAdmissionWriteToCommit() throws Exception {
+        var beforeCommit = new CountDownLatch(1);
+        var commit = new CountDownLatch(1);
+        var inWrite = new AtomicBoolean();
+        var admission = new AtomicBoolean(true);
+        when(issues.quota(17L, 11L, "alpha")).thenReturn(new CouponIssueMapper.Quota(0L, 0L, null));
+        doAnswer(call -> {
+            if (!admission.getAndSet(false)) {
+                assertFalse(inWrite.get());
+                return call.<Supplier<?>>getArgument(0).get();
+            }
+            inWrite.set(true);
+            Object result = call.<Supplier<?>>getArgument(0).get();
+            beforeCommit.countDown();
+            assertTrue(commit.await(5, TimeUnit.SECONDS));
+            inWrite.set(false);
+            return result;
+        }).when(transactions).commit(any());
+        when(templates.lockForConfirmation(17L)).thenReturn(17L);
+        when(issues.confirm(17L, List.of(71L))).thenReturn(1);
+        when(templates.incrReceivedBy(17L, 1)).thenReturn(1);
+        var batcher = new CouponIssueBatcher(ledger, metrics, 16, 32, 5000);
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var accept = pool.submit(() -> batcher.accept(17L, 11L, "alpha", CouponClaimThrottledException::new));
+            assertTrue(beforeCommit.await(3, TimeUnit.SECONDS));
+            var confirm = pool.submit(() -> ledger.confirm(17L, List.of(71L)));
+            awaitConfirmations(ledger, 1);
+            verify(templates, never()).lockForConfirmation(17L);
+            commit.countDown();
+            assertTrue(accept.get(3, TimeUnit.SECONDS).created());
+            assertEquals(1, confirm.get(3, TimeUnit.SECONDS));
+        } finally {
+            commit.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void freshQuotaReadPreservesBuyerOrderAndWalletFloorWithOneLockedRead() {
+        var registry = new SimpleMeterRegistry();
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true"), registry);
+        var buyers = List.of(11L, 12L);
+        when(wallet.counts(17L, buyers)).thenReturn(Map.of(11L, 1L));
+        when(issues.batchQuota(17L, buyers)).thenReturn(List.of(new BatchQuota(null, null, 1L)));
+        var rows = ledger.acceptBatch(17L, List.of(first, second, duplicate));
+        assertEquals(2, rows.get(0).result().issue().userOrdinal());
+        assertEquals(1, rows.get(1).result().issue().userOrdinal());
+        assertSame(rows.get(0).result().issue(), rows.get(2).result().issue());
+        assertFalse(rows.get(2).result().created());
+        var order = inOrder(issues, wallet, templates, holds);
+        order.verify(issues).requests(eq(17L), anyList());
+        order.verify(wallet).counts(17L, buyers);
+        order.verify(templates).findForPublish(17L);
+        order.verify(issues).batchQuota(17L, buyers);
+        order.verify(issues).insert(anyList());
+        order.verify(holds).reserveBatch(anyList(), eq(2), eq(2L));
+        verify(issues, times(1)).requests(eq(17L), anyList());
+        verify(issues, never()).positions(eq(17L), anyList());
+        verify(issues, never()).pending(17L);
+        assertEquals(1, registry.get("mall.checkout.optimization.hits").tag("path", "batch_quota_read").counter().count());
+    }
+
+    @Test
+    void concurrentOriginalReceiptWinsEvenWhenSoldOutInCombinedRead() {
+        var registry = new SimpleMeterRegistry();
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true"), registry);
+        var stored = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "old", 0, true);
+        var keys = List.of(new RequestKey(11, "alpha"), new RequestKey(12, "alpha"));
+        when(issues.requests(17L, keys)).thenReturn(List.of()).thenReturn(List.of(stored));
+        when(issues.batchQuota(17L, List.of(11L, 12L))).thenReturn(List.of(
+                new BatchQuota(11L, 1L, null), new BatchQuota(null, null, 3L)));
+        var rows = ledger.acceptBatch(17L, List.of(first, second));
+        assertSame(stored, rows.get(0).result().issue());
+        assertFalse(rows.get(0).result().created());
+        assertEquals(ResultCode.COUPON_SOLD_OUT.getCode(), assertThrows(BizException.class, rows.get(1)::result).getCode());
+        verify(issues, times(2)).requests(17L, keys);
+        verify(issues, never()).insert(anyList());
+        verifyNoInteractions(holds);
+    }
+
+    @Test
+    void combinedReadUsesIssuerOrdinalAndRejectsIncompleteOrUnownedQuotaRows() {
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true"),
+                new SimpleMeterRegistry());
+        var buyers = List.of(11L, 12L);
+        var total = new BatchQuota(null, null, 1L);
+        var full = new BatchQuota(11L, 2L, null);
+        for (var broken : List.of(List.of(full), List.of(total, total), List.of(total, full, full),
+                List.of(total, new BatchQuota(13L, 1L, null)), List.of(new BatchQuota(null, null, -1L)),
+                List.of(total, new BatchQuota(12L, 0L, null)))) {
+            when(issues.batchQuota(17L, buyers)).thenReturn(broken);
+            assertThrows(DataIntegrityViolationException.class, () -> ledger.acceptBatch(17L, List.of(first, second)));
+        }
+        verify(issues, never()).insert(anyList());
+        verifyNoInteractions(holds);
+        when(issues.batchQuota(17L, buyers)).thenReturn(List.of(total, full));
+        var rows = ledger.acceptBatch(17L, List.of(first, second));
+        assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), assertThrows(BizException.class, rows.get(0)::result).getCode());
+        assertEquals(1, rows.get(1).result().issue().userOrdinal());
+    }
+
+    @Test
+    void shardedProfileCannotUseSingleDatabaseQuotaQuery() {
+        var environment = new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true");
+        environment.setActiveProfiles("sharding");
+        var registry = new SimpleMeterRegistry();
+        ledger.configureBatchQuota(environment, registry);
+        assertEquals(0, registry.get("mall.coupon.issue.batch_quota_read").gauge().value());
+        assertTrue(ledger.acceptBatch(17L, List.of(first, second)).get(0).result().created());
+        verify(issues, never()).batchQuota(eq(17L), anyList());
+        verify(issues).pending(17L);
+        verify(issues).positions(17L, List.of(11L, 12L));
+    }
+
+    @Test
+    void appliesWalletAndLedgerFloorsBeforeUsingRemainingSlotsInRequestOrder() {
+        var buyers = List.of(11L, 12L, 13L);
+        when(wallet.counts(17, buyers)).thenReturn(Map.of(11L, 1L));
+        when(issues.positions(17, buyers)).thenReturn(List.of(new Position(12, 1)));
+        when(issues.pending(17)).thenReturn(1L);
+        var results = ledger.acceptBatch(17, List.of(first, new Request(11, "Alpha", "other"), second,
+                duplicate, new Request(13, "alpha", "late")));
+        var a = results.get(0).acceptance();
+        var b = results.get(2).acceptance();
+        assertTrue(a.created());
+        assertTrue(b.created());
+        assertEquals(2L, a.issue().userOrdinal());
+        assertEquals(2L, b.issue().userOrdinal());
+        assertEquals("trace-first", a.issue().traceId());
+        assertEquals("trace-second", b.issue().traceId());
+        assertEquals("trace-first", snapshots.decode(a.issue()).getOriginTraceId());
+        assertEquals("trace-second", snapshots.decode(b.issue()).getOriginTraceId());
+        assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), assertThrows(BizException.class, results.get(1)::result).getCode());
+        assertSame(a.issue(), results.get(3).acceptance().issue());
+        assertFalse(results.get(3).acceptance().created());
+        assertEquals(ResultCode.COUPON_SOLD_OUT.getCode(), assertThrows(BizException.class, results.get(4)::result).getCode());
+        verify(templates).findForPublish(17);
+        verify(wallet).counts(17, buyers);
+        verify(issues).pending(17);
+        verify(issues).positions(17, buyers);
+        var order = inOrder(issues, holds, metrics);
+        order.verify(issues).insert(List.of(a.issue(), b.issue()));
+        order.verify(holds).reserveBatch(List.of(a.issue(), b.issue()), 2, 2L);
+        order.verify(metrics).record("accepted", 2);
+    }
+
+    @Test
+    void failedWalletDatabaseCannotGrantWithoutAUserBaselineOrBlockAnotherDatabase() {
+        doReturn((LongFunction<Long>) user -> user % 2).when(wallet).databases();
+        var unavailable = new DataAccessResourceFailureException("offline");
+        when(wallet.counts(17, List.of(11L, 13L))).thenThrow(unavailable);
+        when(wallet.counts(17, List.of(12L))).thenReturn(Map.of(12L, 1L));
+        var results = ledger.acceptBatch(17, List.of(first, second, duplicate, new Request(13, "Z", "last")));
+        assertSame(unavailable, results.get(0).failure());
+        assertSame(unavailable, results.get(2).failure());
+        assertSame(unavailable, results.get(3).failure());
+        assertEquals(2L, results.get(1).result().issue().userOrdinal());
+        verify(issues).positions(17, List.of(12L));
+        verify(issues).insert(List.of(results.get(1).result().issue()));
+        verify(metrics).record("admission_wallet_failed", 1);
+    }
+
+    @Test
+    void alreadyAcceptedBatchSkipsWalletAndTransaction() {
+        var row = new CouponIssue(50, 17, 11, null, "alpha", 1, "{}", "initial", 0, true);
+        when(issues.requests(17, List.of(new RequestKey(11, "alpha")))).thenReturn(List.of(row));
+        var results = ledger.acceptBatch(17, List.of(first, duplicate));
+        assertEquals(2, results.size());
+        results.forEach(result -> {
+            assertFalse(result.acceptance().created());
+            assertSame(row, result.acceptance().issue());
+        });
+        verifyNoInteractions(wallet, transactions, holds);
+    }
+
+    @Test
+    void lockedReplayWinsOverExpirationAndOnlyMissingBuyersNeedWalletReads() {
+        template.setStatus(CouponEnums.TEMPLATE_ENDED);
+        var a = new CouponIssue(50, 17, 11, null, "alpha", 1, "{}", "initial", 0, true);
+        var b = new CouponIssue(51, 17, 12, null, "alpha", 1, "{}", "concurrent", 0, false);
+        var keys = List.of(new RequestKey(11, "alpha"), new RequestKey(12, "alpha"), new RequestKey(13, "beta"));
+        when(issues.requests(17, keys)).thenReturn(List.of(a));
+        when(issues.requests(17, keys.subList(1, 3))).thenReturn(List.of(b));
+        var results = ledger.acceptBatch(17, List.of(first, second, new Request(13, "beta", "late")));
+        assertSame(a, results.get(0).acceptance().issue());
+        assertSame(b, results.get(1).acceptance().issue());
+        assertFalse(results.get(1).acceptance().created());
+        assertEquals(ResultCode.COUPON_ENDED.getCode(), assertThrows(BizException.class, results.get(2)::result).getCode());
+        var order = inOrder(issues, wallet, templates);
+        order.verify(issues).requests(17, keys);
+        order.verify(wallet).counts(17, List.of(12L, 13L));
+        order.verify(templates).findForPublish(17);
+        order.verify(issues).requests(17, keys.subList(1, 3));
+        verifyNoInteractions(holds);
+    }
+
+    @Test
+    void explicitRefusalRollsBackCandidatesAndRetriesOtherKeysWithTheirOwnTrace() {
+        var refusal = new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+        doAnswer(call -> {
+            List<CouponIssue> batch = call.getArgument(0);
+            throw new CouponIssueHolds.BatchRefusal(batch.get(1), refusal);
+        }).when(holds).reserveBatch(anyList(), eq(2), eq(3L));
+        when(issues.quota(17, 11, "alpha")).thenReturn(new CouponIssueMapper.Quota(0, 0, null));
+        when(issues.quota(17, 12, "beta")).thenReturn(new CouponIssueMapper.Quota(1, 0, null));
+        when(issues.quota(17, 13, "gamma")).thenReturn(new CouponIssueMapper.Quota(2, 0, null));
+        var results = ledger.acceptBatch(17, List.of(first, second, new Request(12, "beta", "retry"),
+                new Request(13, "gamma", "tail"), second));
+        assertEquals(104L, results.get(0).result().issue().claimId());
+        assertEquals("trace-first", results.get(0).result().issue().traceId());
+        assertSame(refusal, results.get(1).failure());
+        assertSame(refusal, results.get(4).failure());
+        var replacement = results.get(2).acceptance().issue();
+        assertEquals(1L, replacement.userOrdinal());
+        assertEquals(105L, replacement.claimId());
+        assertEquals("retry", replacement.traceId());
+        var tail = results.get(3).acceptance().issue();
+        assertEquals(106L, tail.claimId());
+        verify(holds).reserve(results.get(0).acceptance().issue(), 2, 3);
+        verify(holds).reserve(replacement, 2, 2);
+        verify(holds).reserve(tail, 2, 1);
+        verify(transactions, times(4)).commit(any());
+        verify(metrics).record("admission_split", 1);
+        verify(metrics, times(3)).record("accepted", 1);
+        verify(issues, never()).request(17, 12, "alpha");
+    }
+
+    @Test
+    void shortInsertNeverTouchesRedis() {
+        when(issues.insert(anyList())).thenReturn(1);
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.acceptBatch(17, List.of(first, second)));
+        verifyNoInteractions(holds);
+    }
+
+    @Test
+    void resolvedReceiptSurvivesAnUnknownCommitForNewRequests() {
+        var row = new CouponIssue(50, 17, 11, null, "alpha", 1, "{}", "original", 0, true);
+        when(issues.requests(17, List.of(new RequestKey(11, "alpha"), new RequestKey(12, "alpha")))).thenReturn(List.of(row));
+        var failure = new TransactionSystemException("lost acknowledgement");
+        doAnswer(call -> {
+            call.<Supplier<?>>getArgument(0).get();
+            throw failure;
+        }).when(transactions).commit(any());
+        var results = ledger.acceptBatch(17, List.of(first, second, duplicate));
+        assertSame(row, results.get(0).result().issue());
+        assertSame(failure, assertThrows(TransactionSystemException.class, results.get(1)::result));
+        assertFalse(results.get(2).result().created());
+        verify(transactions).commit(any());
+        verify(metrics, never()).record(eq("accepted"), org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void ambiguousRedisFailureIsNeverConvertedToPerRequestRejection() {
+        var failure = new BizException(ResultCode.SYSTEM_ERROR);
+        doThrow(failure).when(holds).reserveBatch(anyList(), eq(2), eq(3L));
+        assertSame(failure, assertThrows(BizException.class, () -> ledger.acceptBatch(17, List.of(first, second))));
+        verify(transactions).commit(any());
+        verify(metrics, never()).record(eq("admission_split"), org.mockito.ArgumentMatchers.anyInt());
+        verify(metrics, never()).record(eq("accepted"), org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    private static void awaitConfirmations(CouponIssueLedger target, int expected) {
+        await().pollInterval(Duration.ofMillis(5)).atMost(Duration.ofSeconds(2))
+                .until(() -> target.queuedConfirmations(17L) == expected);
+    }
+
+    @Test
+    void concurrentConfirmCallsForSameTemplateCoalesceIntoOneLockAndCommit() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(templates.lockForConfirmation(17L)).thenReturn(17L);
+        when(issues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> ids = call.getArgument(1);
+            if (ids.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            return ids.size();
+        });
+        when(templates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenReturn(1);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> ledger.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> ledger.confirm(17L, List.of(2L, 3L)));
+            awaitConfirmations(ledger, 1);
+            var f3 = pool.submit(() -> ledger.confirm(17L, List.of(4L)));
+            awaitConfirmations(ledger, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(2, f2.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1, f3.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            verify(templates, times(2)).lockForConfirmation(17L);
+            verify(issues).confirm(17L, List.of(2L, 3L, 4L));
+            assertEquals(0, ledger.queuedConfirmations(17L));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void acceptAndConfirmShareTemplateTurnWithoutOverlappingRowLock() throws Exception {
+        var inTransaction = new java.util.concurrent.atomic.AtomicInteger();
+        var overlapped = new java.util.concurrent.atomic.AtomicBoolean();
+        var acceptEntered = new java.util.concurrent.CountDownLatch(1);
+        var releaseAccept = new java.util.concurrent.CountDownLatch(1);
+        when(templates.findForPublish(17L)).thenAnswer(call -> {
+            if (inTransaction.incrementAndGet() > 1) {
+                overlapped.set(true);
+            }
+            acceptEntered.countDown();
+            assertTrue(releaseAccept.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            inTransaction.decrementAndGet();
+            return template;
+        });
+        when(templates.lockForConfirmation(17L)).thenAnswer(call -> {
+            if (inTransaction.incrementAndGet() > 1) {
+                overlapped.set(true);
+            }
+            inTransaction.decrementAndGet();
+            return 17L;
+        });
+        when(issues.confirm(eq(17L), anyList())).thenAnswer(call -> ((List<?>) call.getArgument(1)).size());
+        when(templates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenReturn(1);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            var acceptFuture = pool.submit(() -> ledger.acceptBatch(17, List.of(first, second)));
+            assertTrue(acceptEntered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            var c1 = pool.submit(() -> ledger.confirm(17L, List.of(10L)));
+            awaitConfirmations(ledger, 1);
+            var c2 = pool.submit(() -> ledger.confirm(17L, List.of(20L, 30L)));
+            awaitConfirmations(ledger, 2);
+            releaseAccept.countDown();
+            assertEquals(2, acceptFuture.get(5, java.util.concurrent.TimeUnit.SECONDS).size());
+            assertEquals(1, c1.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(2, c2.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertFalse(overlapped.get());
+            verify(templates, times(1)).lockForConfirmation(17L);
+            verify(issues).confirm(17L, List.of(10L, 20L, 30L));
+            assertEquals(0, ledger.queuedConfirmations(17L));
+        } finally {
+            releaseAccept.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void unknownCommitPropagatesWithoutRetryOrAcceptanceMetrics() {
+        var failure = new TransactionSystemException("unknown commit");
+        doAnswer(call -> {
+            call.<Supplier<?>>getArgument(0).get();
+            throw failure;
+        }).when(transactions).commit(any());
+        assertSame(failure, assertThrows(TransactionSystemException.class, () -> ledger.acceptBatch(17, List.of(first, second))));
+        verify(transactions).commit(any());
+        verify(issues).insert(anyList());
+        verify(metrics, never()).record(eq("accepted"), org.mockito.ArgumentMatchers.anyInt());
+    }
+
+    @Test
+    void coalescedConfirmNeverSwallowsErrorOrUnknownCommitOrInfrastructureOutage() throws Exception {
+        for (Throwable fault : List.of(
+                new TransactionSystemException("commit ack lost"),
+                new DataAccessResourceFailureException("db down"),
+                new AssertionError("fatal jvm error"))) {
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            var localTemplates = mock(CouponTemplateMapper.class);
+            var localIssues = mock(CouponIssueMapper.class);
+            var localTx = mock(CouponIssueTransactions.class);
+            var localLedger = new CouponIssueLedger(localTemplates, localIssues, wallet, holds, snapshots,
+                    localTx, ids, metrics, mock());
+            when(localTemplates.lockForConfirmation(17L)).thenReturn(17L);
+            when(localTx.commit(any())).thenAnswer(call -> {
+                var result = call.<Supplier<?>>getArgument(0).get();
+                return result;
+            });
+            when(localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+                List<Long> idsArg = call.getArgument(1);
+                if (idsArg.equals(List.of(1L))) {
+                    entered.countDown();
+                    assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                    return 1;
+                }
+                if (fault instanceof Error err) {
+                    throw err;
+                }
+                throw (RuntimeException) fault;
+            });
+            when(localTemplates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenReturn(1);
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+            try {
+                var firstCall = pool.submit(() -> localLedger.confirm(17L, List.of(1L)));
+                assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                var secondCall = pool.submit(() -> localLedger.confirm(17L, List.of(2L)));
+                awaitConfirmations(localLedger, 1);
+                var thirdCall = pool.submit(() -> localLedger.confirm(17L, List.of(3L)));
+                awaitConfirmations(localLedger, 2);
+                release.countDown();
+                assertEquals(1, firstCall.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                var ex2 = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> secondCall.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                var ex3 = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> thirdCall.get(5, java.util.concurrent.TimeUnit.SECONDS));
+                assertSame(fault, ex2.getCause());
+                assertSame(fault, ex3.getCause());
+                verify(localTemplates, times(2)).lockForConfirmation(17L);
+                assertEquals(0, localLedger.queuedConfirmations(17L));
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void clockRollbackDefersWholeTicketWithoutCreditingThePartialUpdate() {
+        var ids = List.of(5L, 6L);
+        when(templates.lockForConfirmation(17L)).thenReturn(17L);
+        when(issues.confirm(17L, ids)).thenReturn(1, 2, 0);
+        var firstRow = new CouponIssue(5L, 17L, 11L, null, "k1", 1L, "{}", "t1", 0, true);
+        var pending = new CouponIssue(6L, 17L, 12L, null, "k2", 1L, "{}", "t2", 0, false);
+        var delivered = new CouponIssue(6L, 17L, 12L, null, "k2", 1L, "{}", "t2", 0, true);
+        when(issues.entries(ids)).thenReturn(List.of(firstRow, pending)).thenReturn(List.of(firstRow, delivered));
+        when(templates.incrReceivedBy(17L, 2)).thenReturn(1);
+        assertThrows(org.springframework.dao.TransientDataAccessResourceException.class, () -> ledger.confirm(17L, ids));
+        verify(metrics).record("confirmation_clock_deferred", 1);
+        verify(templates, never()).incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt());
+        assertEquals(2, ledger.confirm(17L, ids));
+        assertEquals(0, ledger.confirm(17L, ids));
+        verify(templates).incrReceivedBy(17L, 2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void coalescedConfirmRetriesOriginalTicketsOnPartialConflictOrClockDeferral(boolean clockRegression) throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        when(templates.lockForConfirmation(17L)).thenReturn(17L);
+        when(issues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idsArg = call.getArgument(1);
+            if (idsArg.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                return 1;
+            }
+            if (idsArg.size() == 2) {
+                return 1;
+            }
+            return idsArg.equals(List.of(2L)) ? 0 : 1;
+        });
+        var deliveredTwo = new CouponIssue(2L, 17L, 11L, null, "k2", 1L, "{}", "t2", 0, true);
+        var pendingThree = new CouponIssue(3L, 17L, 12L, null, "k3", 1L, "{}", "t3", 0, false);
+        when(issues.entries(anyList())).thenAnswer(call -> {
+            List<Long> ids = call.getArgument(0);
+            if (ids.size() == 2) {
+                return clockRegression ? List.of(deliveredTwo, pendingThree) : List.of();
+            }
+            return List.of(deliveredTwo);
+        });
+        when(templates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenReturn(1);
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> ledger.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> ledger.confirm(17L, List.of(2L)));
+            awaitConfirmations(ledger, 1);
+            var f3 = pool.submit(() -> ledger.confirm(17L, List.of(3L)));
+            awaitConfirmations(ledger, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(0, f2.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(1, f3.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            verify(metrics, times(clockRegression ? 1 : 0)).record("confirmation_clock_deferred", 1);
+            verify(templates, times(4)).lockForConfirmation(17L);
+            verify(templates, times(2)).incrReceivedBy(17L, 1);
+            assertEquals(0, ledger.queuedConfirmations(17L));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private final class ConfirmTxFixture {
+        private final CouponTemplateMapper localTemplates = mock();
+        private final CouponIssueMapper localIssues = mock();
+        private final CouponIssueTransactions localTx = mock();
+        private final CouponIssueMetrics localMetrics = mock();
+        private final CouponIssueLedger target;
+        private final Map<Long, CouponIssue> rows = new HashMap<>();
+        private final Set<Long> futureAccepted = new HashSet<>();
+        private boolean templateExists = true;
+        private int total;
+        private int received;
+        private final AtomicBoolean rollbackSawCleanState = new AtomicBoolean(true);
+        private final AtomicInteger expectedReceivedOnFallback = new AtomicInteger(-1);
+        private final AtomicInteger expectedDeliveredOnFallback = new AtomicInteger(-1);
+
+        private ConfirmTxFixture(int total, int received, boolean optimistic) {
+            this.total = total;
+            this.received = received;
+            this.target = new CouponIssueLedger(localTemplates, localIssues, wallet, holds, snapshots,
+                    localTx, ids, localMetrics, mock(), optimistic);
+            when(localTx.commit(any())).thenAnswer(call -> {
+                int savedReceived = this.received;
+                var savedRows = new HashMap<>(this.rows);
+                try {
+                    return call.<Supplier<?>>getArgument(0).get();
+                } catch (Throwable failure) {
+                    this.received = savedReceived;
+                    this.rows.clear();
+                    this.rows.putAll(savedRows);
+                    throw failure;
+                }
+            });
+            when(localTemplates.lockForConfirmation(17L)).thenAnswer(call -> {
+                if (expectedReceivedOnFallback.get() >= 0 && this.received != expectedReceivedOnFallback.get()) {
+                    rollbackSawCleanState.set(false);
+                }
+                if (expectedDeliveredOnFallback.get() >= 0 && deliveredCount() != expectedDeliveredOnFallback.get()) {
+                    rollbackSawCleanState.set(false);
+                }
+                return templateExists ? 17L : null;
+            });
+            when(localTemplates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+                int delta = call.getArgument(1);
+                if (!templateExists || this.received + delta > this.total) {
+                    return 0;
+                }
+                this.received += delta;
+                return 1;
+            });
+            when(localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+                List<Long> idList = call.getArgument(1);
+                int updated = 0;
+                for (var id : new LinkedHashSet<>(idList)) {
+                    var row = this.rows.get(id);
+                    if (row != null && row.templateId() == 17L && !row.delivered() && !futureAccepted.contains(id)) {
+                        this.rows.put(id, withDelivered(row, true));
+                        updated++;
+                    }
+                }
+                return updated;
+            });
+            when(localIssues.entries(anyList())).thenAnswer(call -> {
+                List<Long> idList = call.getArgument(0);
+                return new LinkedHashSet<>(idList).stream().filter(this.rows::containsKey).map(this.rows::get).toList();
+            });
+        }
+
+        private void addRow(long claimId, long templateId, boolean delivered, boolean future) {
+            rows.put(claimId, new CouponIssue(claimId, templateId, 100L + claimId, null, "k" + claimId, 1L, "{}",
+                    "t" + claimId, 0, delivered));
+            if (future) {
+                futureAccepted.add(claimId);
+            }
+        }
+
+        private void expectCleanStateBeforeFallback(int expectedReceived, int expectedDelivered) {
+            expectedReceivedOnFallback.set(expectedReceived);
+            expectedDeliveredOnFallback.set(expectedDelivered);
+        }
+
+        private int deliveredCount() {
+            return (int) rows.values().stream().filter(CouponIssue::delivered).count();
+        }
+    }
+
+    private static CouponIssue withDelivered(CouponIssue row, boolean delivered) {
+        return new CouponIssue(row.claimId(), row.templateId(), row.userId(), row.merchantId(), row.requestKey(),
+                row.userOrdinal(), row.payload(), row.traceId(), row.attempts(), delivered);
+    }
+
+    @Test
+    void defaultLedgerKeepsLegacyThreeStatementConfirmationOrder() {
+        var fixture = new ConfirmTxFixture(4, 0, false);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, false, false);
+        assertEquals(2, fixture.target.confirm(17L, List.of(1L, 2L)));
+        var order = inOrder(fixture.localTemplates, fixture.localIssues);
+        order.verify(fixture.localTemplates).lockForConfirmation(17L);
+        order.verify(fixture.localIssues).confirm(17L, List.of(1L, 2L));
+        order.verify(fixture.localTemplates).incrReceivedBy(17L, 2);
+        verify(fixture.localTx, times(1)).commit(any());
+        verify(fixture.localIssues, never()).entries(anyList());
+        assertEquals(2, fixture.received);
+    }
+
+    @Test
+    void optimisticConfirmUsesTwoStatementsWithTemplateLockedFirst() {
+        var fixture = new ConfirmTxFixture(4, 0, true);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, false, false);
+        assertEquals(2, fixture.target.confirm(17L, List.of(1L, 2L)));
+        var order = inOrder(fixture.localTemplates, fixture.localIssues);
+        order.verify(fixture.localTemplates).incrReceivedBy(17L, 2);
+        order.verify(fixture.localIssues).confirm(17L, List.of(1L, 2L));
+        verify(fixture.localTemplates, never()).lockForConfirmation(17L);
+        verify(fixture.localIssues, never()).entries(anyList());
+        verify(fixture.localTx, times(1)).commit(any());
+        assertEquals(2, fixture.received);
+        assertEquals(2, fixture.deliveredCount());
+    }
+
+    @Test
+    void optimisticConfirmSkipsFastPathWhenSingleBatchContainsDuplicateIds() {
+        var fixture = new ConfirmTxFixture(4, 0, true);
+        fixture.addRow(1L, 17L, false, false);
+        var failure = assertThrows(DataIntegrityViolationException.class,
+                () -> fixture.target.confirm(17L, List.of(1L, 1L)));
+        assertEquals("Incomplete issuance confirmation", failure.getMessage());
+        var order = inOrder(fixture.localTemplates, fixture.localIssues);
+        order.verify(fixture.localTemplates).lockForConfirmation(17L);
+        order.verify(fixture.localIssues).confirm(17L, List.of(1L, 1L));
+        order.verify(fixture.localIssues).entries(List.of(1L, 1L));
+        verify(fixture.localTemplates, never()).incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt());
+        verify(fixture.localTx, times(1)).commit(any());
+        assertEquals(0, fixture.received);
+        assertEquals(0, fixture.deliveredCount());
+    }
+
+    @Test
+    void optimisticSingleRollsBackBeforeLegacyFallbackOnAlreadyConfirmedAndPartialHit() {
+        var alreadyDone = new ConfirmTxFixture(5, 1, true);
+        alreadyDone.addRow(1L, 17L, true, false);
+        alreadyDone.expectCleanStateBeforeFallback(1, 1);
+        assertEquals(0, alreadyDone.target.confirm(17L, List.of(1L)));
+        assertTrue(alreadyDone.rollbackSawCleanState.get());
+        assertEquals(1, alreadyDone.received);
+        verify(alreadyDone.localTx, times(2)).commit(any());
+
+        var partial = new ConfirmTxFixture(5, 1, true);
+        partial.addRow(1L, 17L, true, false);
+        partial.addRow(2L, 17L, false, false);
+        partial.expectCleanStateBeforeFallback(1, 1);
+        assertEquals(1, partial.target.confirm(17L, List.of(1L, 2L)));
+        assertTrue(partial.rollbackSawCleanState.get());
+        assertEquals(2, partial.received);
+        assertEquals(2, partial.deliveredCount());
+        verify(partial.localTx, times(2)).commit(any());
+        verify(partial.localTemplates, times(1)).lockForConfirmation(17L);
+    }
+
+    @Test
+    void optimisticSingleRollsBackOnClockDeferralCapacityExceededMissingTemplateAndMissingRow() {
+        var clock = new ConfirmTxFixture(5, 0, true);
+        clock.addRow(1L, 17L, false, false);
+        clock.addRow(2L, 17L, false, true);
+        clock.expectCleanStateBeforeFallback(0, 0);
+        assertThrows(TransientDataAccessResourceException.class, () -> clock.target.confirm(17L, List.of(1L, 2L)));
+        assertTrue(clock.rollbackSawCleanState.get());
+        assertEquals(0, clock.received);
+        assertEquals(0, clock.deliveredCount());
+        verify(clock.localMetrics).record("confirmation_clock_deferred", 1);
+        verify(clock.localTx, times(2)).commit(any());
+
+        var capacity = new ConfirmTxFixture(1, 0, true);
+        capacity.addRow(1L, 17L, false, false);
+        capacity.addRow(2L, 17L, false, false);
+        capacity.expectCleanStateBeforeFallback(0, 0);
+        assertThrows(DataIntegrityViolationException.class, () -> capacity.target.confirm(17L, List.of(1L, 2L)));
+        assertTrue(capacity.rollbackSawCleanState.get());
+        assertEquals(0, capacity.received);
+        assertEquals(0, capacity.deliveredCount());
+        verify(capacity.localTx, times(2)).commit(any());
+
+        var missingTemplate = new ConfirmTxFixture(5, 0, true);
+        missingTemplate.templateExists = false;
+        missingTemplate.addRow(1L, 17L, false, false);
+        var missingEx = assertThrows(BizException.class, () -> missingTemplate.target.confirm(17L, List.of(1L)));
+        assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(), missingEx.getCode());
+        verify(missingTemplate.localTx, times(2)).commit(any());
+
+        var missingRow = new ConfirmTxFixture(5, 0, true);
+        missingRow.addRow(1L, 17L, false, false);
+        missingRow.expectCleanStateBeforeFallback(0, 0);
+        assertThrows(DataIntegrityViolationException.class, () -> missingRow.target.confirm(17L, List.of(1L, 99L)));
+        assertTrue(missingRow.rollbackSawCleanState.get());
+        assertEquals(0, missingRow.received);
+        assertEquals(0, missingRow.deliveredCount());
+        verify(missingRow.localTx, times(2)).commit(any());
+    }
+
+    @Test
+    void optimisticMergedConfirmCoalescesInTwoStatementsWithoutTemplateSelectForUpdate() throws Exception {
+        var fixture = new ConfirmTxFixture(10, 0, true);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, false, false);
+        fixture.addRow(3L, 17L, false, false);
+        fixture.addRow(4L, 17L, false, false);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(fixture.localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idList = call.getArgument(1);
+            if (idList.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            for (var id : idList) {
+                fixture.rows.put(id, withDelivered(fixture.rows.get(id), true));
+            }
+            return idList.size();
+        });
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> fixture.target.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> fixture.target.confirm(17L, List.of(2L, 3L)));
+            awaitConfirmations(fixture.target, 1);
+            var f3 = pool.submit(() -> fixture.target.confirm(17L, List.of(4L)));
+            awaitConfirmations(fixture.target, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, TimeUnit.SECONDS));
+            assertEquals(2, f2.get(5, TimeUnit.SECONDS));
+            assertEquals(1, f3.get(5, TimeUnit.SECONDS));
+            verify(fixture.localTemplates, never()).lockForConfirmation(17L);
+            var order = inOrder(fixture.localTemplates, fixture.localIssues);
+            order.verify(fixture.localTemplates).incrReceivedBy(17L, 3);
+            order.verify(fixture.localIssues).confirm(17L, List.of(2L, 3L, 4L));
+            verify(fixture.localTx, times(2)).commit(any());
+            assertEquals(4, fixture.received);
+            assertEquals(0, fixture.target.queuedConfirmations(17L));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticMergedFallbackSplitsDirectlyToLegacyTicketsWithoutRetryAmplification() throws Exception {
+        var fixture = new ConfirmTxFixture(10, 1, true);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, true, false);
+        fixture.addRow(3L, 17L, false, false);
+        fixture.addRow(4L, 17L, false, true);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(fixture.localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idList = call.getArgument(1);
+            if (idList.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            int updated = 0;
+            for (var id : new LinkedHashSet<>(idList)) {
+                var row = fixture.rows.get(id);
+                if (row != null && !row.delivered() && !fixture.futureAccepted.contains(id)) {
+                    fixture.rows.put(id, withDelivered(row, true));
+                    updated++;
+                }
+            }
+            return updated;
+        });
+        var pool = Executors.newFixedThreadPool(4);
+        try {
+            var f1 = pool.submit(() -> fixture.target.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> fixture.target.confirm(17L, List.of(2L)));
+            awaitConfirmations(fixture.target, 1);
+            var f3 = pool.submit(() -> fixture.target.confirm(17L, List.of(3L)));
+            awaitConfirmations(fixture.target, 2);
+            var f4 = pool.submit(() -> fixture.target.confirm(17L, List.of(4L)));
+            awaitConfirmations(fixture.target, 3);
+            release.countDown();
+            assertEquals(1, f1.get(5, TimeUnit.SECONDS));
+            assertEquals(0, f2.get(5, TimeUnit.SECONDS));
+            assertEquals(1, f3.get(5, TimeUnit.SECONDS));
+            var deferred = assertThrows(ExecutionException.class, () -> f4.get(5, TimeUnit.SECONDS));
+            assertTrue(deferred.getCause() instanceof TransientDataAccessResourceException);
+            verify(fixture.localTemplates, times(3)).lockForConfirmation(17L);
+            verify(fixture.localTemplates, times(1)).incrReceivedBy(17L, 3);
+            verify(fixture.localMetrics, times(1)).record("confirmation_clock_deferred", 1);
+            verify(fixture.localTx, times(5)).commit(any());
+            assertEquals(3, fixture.received);
+            assertFalse(fixture.rows.get(4L).delivered());
+            assertEquals(0, fixture.target.queuedConfirmations(17L));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticMergedCapacityExhaustionStillAllowsOneTicketToSucceedOnSplit() throws Exception {
+        var fixture = new ConfirmTxFixture(2, 0, true);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, false, false);
+        fixture.addRow(3L, 17L, false, false);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(fixture.localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idList = call.getArgument(1);
+            if (idList.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            for (var id : idList) {
+                fixture.rows.put(id, withDelivered(fixture.rows.get(id), true));
+            }
+            return idList.size();
+        });
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> fixture.target.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> fixture.target.confirm(17L, List.of(2L)));
+            awaitConfirmations(fixture.target, 1);
+            var f3 = pool.submit(() -> fixture.target.confirm(17L, List.of(3L)));
+            awaitConfirmations(fixture.target, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, TimeUnit.SECONDS));
+            int succeeded = 0;
+            int rejected = 0;
+            for (var future : List.of(f2, f3)) {
+                try {
+                    succeeded += future.get(5, TimeUnit.SECONDS);
+                } catch (ExecutionException ex) {
+                    assertTrue(ex.getCause() instanceof DataIntegrityViolationException);
+                    rejected++;
+                }
+            }
+            assertEquals(1, succeeded);
+            assertEquals(1, rejected);
+            assertEquals(2, fixture.received);
+            assertEquals(2, fixture.deliveredCount());
+            verify(fixture.localTemplates, times(2)).lockForConfirmation(17L);
+            verify(fixture.localTx, times(4)).commit(any());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticMergedDuplicateIdsSkipOptimisticFallbackForOverlappingTickets() throws Exception {
+        var fixture = new ConfirmTxFixture(5, 0, true);
+        fixture.addRow(1L, 17L, false, false);
+        fixture.addRow(2L, 17L, false, false);
+        fixture.addRow(3L, 17L, false, false);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(fixture.localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idList = call.getArgument(1);
+            if (idList.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            int updated = 0;
+            for (var id : new LinkedHashSet<>(idList)) {
+                var row = fixture.rows.get(id);
+                if (row != null && !row.delivered()) {
+                    fixture.rows.put(id, withDelivered(row, true));
+                    updated++;
+                }
+            }
+            return updated;
+        });
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> fixture.target.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> fixture.target.confirm(17L, List.of(2L)));
+            awaitConfirmations(fixture.target, 1);
+            var f3 = pool.submit(() -> fixture.target.confirm(17L, List.of(2L, 3L)));
+            awaitConfirmations(fixture.target, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, TimeUnit.SECONDS));
+            int total = f2.get(5, TimeUnit.SECONDS) + f3.get(5, TimeUnit.SECONDS);
+            assertEquals(2, total);
+            assertEquals(3, fixture.received);
+            verify(fixture.localTemplates, times(2)).lockForConfirmation(17L);
+            verify(fixture.localTx, times(3)).commit(any());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticConfirmNeverRetriesOnUnknownCommitRollbackFailureOutageOrError() throws Exception {
+        for (Throwable fault : List.of(
+                new TransactionSystemException("commit ack lost"),
+                new DataAccessResourceFailureException("db down"),
+                new TransientDataAccessResourceException("other transient error"),
+                new AssertionError("fatal jvm error"))) {
+            var localTemplates = mock(CouponTemplateMapper.class);
+            var localIssues = mock(CouponIssueMapper.class);
+            var localTx = mock(CouponIssueTransactions.class);
+            var localLedger = new CouponIssueLedger(localTemplates, localIssues, wallet, holds, snapshots,
+                    localTx, ids, metrics, mock(), true);
+            when(localTemplates.incrReceivedBy(17L, 1)).thenReturn(1);
+            when(localIssues.confirm(17L, List.of(1L))).thenReturn(1);
+            when(localTx.commit(any())).thenAnswer(call -> {
+                call.<Supplier<?>>getArgument(0).get();
+                if (fault instanceof Error err) {
+                    throw err;
+                }
+                throw (RuntimeException) fault;
+            });
+            assertSame(fault, assertThrows(Throwable.class, () -> localLedger.confirm(17L, List.of(1L))));
+            verify(localTx, times(1)).commit(any());
+            verify(localTemplates, never()).lockForConfirmation(17L);
+        }
+
+        var rollbackTemplates = mock(CouponTemplateMapper.class);
+        var rollbackIssues = mock(CouponIssueMapper.class);
+        var rollbackTx = mock(CouponIssueTransactions.class);
+        var rollbackLedger = new CouponIssueLedger(rollbackTemplates, rollbackIssues, wallet, holds, snapshots,
+                rollbackTx, ids, metrics, mock(), true);
+        var rollbackFailure = new TransactionSystemException("rollback failed");
+        when(rollbackTemplates.incrReceivedBy(17L, 1)).thenReturn(1);
+        when(rollbackIssues.confirm(17L, List.of(1L))).thenReturn(0);
+        when(rollbackTx.commit(any())).thenAnswer(call -> {
+            assertThrows(RuntimeException.class, () -> call.<Supplier<?>>getArgument(0).get());
+            throw rollbackFailure;
+        });
+        assertSame(rollbackFailure, assertThrows(TransactionSystemException.class, () -> rollbackLedger.confirm(17L, List.of(1L))));
+        verify(rollbackTx, times(1)).commit(any());
+        verify(rollbackTemplates, never()).lockForConfirmation(17L);
+
+        var mergedTemplates = mock(CouponTemplateMapper.class);
+        var mergedIssues = mock(CouponIssueMapper.class);
+        var mergedTx = mock(CouponIssueTransactions.class);
+        var mergedLedger = new CouponIssueLedger(mergedTemplates, mergedIssues, wallet, holds, snapshots,
+                mergedTx, ids, metrics, mock(), true);
+        var mergedFault = new TransactionSystemException("merged commit unknown");
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(mergedTemplates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenReturn(1);
+        when(mergedIssues.confirm(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> idList = call.getArgument(1);
+            if (idList.equals(List.of(1L))) {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+            }
+            return idList.size();
+        });
+        when(mergedTx.commit(any())).thenAnswer(call -> {
+            int count = (int) call.<Supplier<?>>getArgument(0).get();
+            if (count == 2) {
+                throw mergedFault;
+            }
+            return count;
+        });
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var f1 = pool.submit(() -> mergedLedger.confirm(17L, List.of(1L)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var f2 = pool.submit(() -> mergedLedger.confirm(17L, List.of(2L)));
+            awaitConfirmations(mergedLedger, 1);
+            var f3 = pool.submit(() -> mergedLedger.confirm(17L, List.of(3L)));
+            awaitConfirmations(mergedLedger, 2);
+            release.countDown();
+            assertEquals(1, f1.get(5, TimeUnit.SECONDS));
+            var e2 = assertThrows(ExecutionException.class, () -> f2.get(5, TimeUnit.SECONDS));
+            var e3 = assertThrows(ExecutionException.class, () -> f3.get(5, TimeUnit.SECONDS));
+            assertSame(mergedFault, e2.getCause());
+            assertSame(mergedFault, e3.getCause());
+            verify(mergedTemplates, never()).lockForConfirmation(17L);
+            verify(mergedTx, times(2)).commit(any());
+            assertEquals(0, mergedLedger.queuedConfirmations(17L));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticAcceptAndConfirmShareTemplateTurnWithoutOverlappingRowLock() throws Exception {
+        var inTransaction = new AtomicInteger();
+        var overlapped = new AtomicBoolean();
+        var acceptEntered = new CountDownLatch(1);
+        var releaseAccept = new CountDownLatch(1);
+        var localTemplates = mock(CouponTemplateMapper.class);
+        var localIssues = mock(CouponIssueMapper.class);
+        var localTx = mock(CouponIssueTransactions.class);
+        var localLedger = new CouponIssueLedger(localTemplates, localIssues, wallet, holds, snapshots,
+                localTx, ids, metrics, mock(), true);
+        when(localTx.commit(any())).thenAnswer(call -> call.<Supplier<?>>getArgument(0).get());
+        when(localIssues.insert(anyList())).thenAnswer(call -> call.<List<CouponIssue>>getArgument(0).size());
+        when(localTemplates.findForPublish(17L)).thenAnswer(call -> {
+            if (inTransaction.incrementAndGet() > 1) {
+                overlapped.set(true);
+            }
+            acceptEntered.countDown();
+            assertTrue(releaseAccept.await(5, TimeUnit.SECONDS));
+            inTransaction.decrementAndGet();
+            return template;
+        });
+        when(localTemplates.incrReceivedBy(eq(17L), org.mockito.ArgumentMatchers.anyInt())).thenAnswer(call -> {
+            if (inTransaction.incrementAndGet() > 1) {
+                overlapped.set(true);
+            }
+            inTransaction.decrementAndGet();
+            return 1;
+        });
+        when(localIssues.confirm(eq(17L), anyList())).thenAnswer(call -> ((List<?>) call.getArgument(1)).size());
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var acceptFuture = pool.submit(() -> localLedger.acceptBatch(17, List.of(first, second)));
+            assertTrue(acceptEntered.await(5, TimeUnit.SECONDS));
+            var c1 = pool.submit(() -> localLedger.confirm(17L, List.of(10L)));
+            awaitConfirmations(localLedger, 1);
+            var c2 = pool.submit(() -> localLedger.confirm(17L, List.of(20L, 30L)));
+            awaitConfirmations(localLedger, 2);
+            releaseAccept.countDown();
+            assertEquals(2, acceptFuture.get(5, TimeUnit.SECONDS).size());
+            assertEquals(1, c1.get(5, TimeUnit.SECONDS));
+            assertEquals(2, c2.get(5, TimeUnit.SECONDS));
+            assertFalse(overlapped.get());
+            verify(localTemplates, never()).lockForConfirmation(17L);
+            verify(localTemplates, times(1)).incrReceivedBy(17L, 3);
+            verify(localIssues).confirm(17L, List.of(10L, 20L, 30L));
+            assertEquals(0, localLedger.queuedConfirmations(17L));
+        } finally {
+            releaseAccept.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void optimisticConfirmGaugeReflectsActualSwitchAndToleratesRegistrationFailures() {
+        var defaultRegistry = new SimpleMeterRegistry();
+        var optimisticRegistry = new SimpleMeterRegistry();
+        try {
+            var defaultLedger = new CouponIssueLedger(templates, issues, wallet, holds, snapshots,
+                    transactions, ids, metrics, mock());
+            var optimisticLedger = new CouponIssueLedger(templates, issues, wallet, holds, snapshots,
+                    transactions, ids, metrics, mock(), true);
+            defaultLedger.registerOptimisticConfirmGauge(defaultRegistry);
+            optimisticLedger.registerOptimisticConfirmGauge(optimisticRegistry);
+            assertEquals(0.0, defaultRegistry.get("mall.coupon.issue.optimistic_confirm").gauge().value());
+            assertEquals(1.0, optimisticRegistry.get("mall.coupon.issue.optimistic_confirm").gauge().value());
+
+            defaultLedger.bindOptimisticConfirmGauge(null);
+            defaultLedger.registerOptimisticConfirmGauge(null);
+            @SuppressWarnings("unchecked")
+            ObjectProvider<MeterRegistry> failingProvider = mock(ObjectProvider.class);
+            when(failingProvider.getIfUnique()).thenThrow(new IllegalStateException("provider failed"));
+            defaultLedger.bindOptimisticConfirmGauge(failingProvider);
+            MeterRegistry failingRegistry = mock(MeterRegistry.class);
+            doThrow(new IllegalStateException("gauge failed"))
+                    .when(failingRegistry).gauge(eq("mall.coupon.issue.optimistic_confirm"), eq(optimisticLedger), any());
+            doThrow(new IllegalStateException("counter failed"))
+                    .when(failingRegistry).counter("mall.checkout.optimization.hits", "path", "optimistic_confirm");
+            optimisticLedger.registerOptimisticConfirmGauge(failingRegistry);
+        } finally {
+            defaultRegistry.close();
+            optimisticRegistry.close();
+        }
+    }
+
+    @Test
+    void optimisticConfirmHitCounterCountsOnlyCommittedOptimisticRows() {
+        var registry = new SimpleMeterRegistry();
+        var legacyRegistry = new SimpleMeterRegistry();
+        try {
+            var fixture = new ConfirmTxFixture(10, 0, true);
+            fixture.target.registerOptimisticConfirmGauge(registry);
+            var hits = registry.get("mall.checkout.optimization.hits").tag("path", "optimistic_confirm").counter();
+            assertEquals(0.0, hits.count());
+
+            fixture.addRow(1L, 17L, false, false);
+            fixture.addRow(2L, 17L, false, false);
+            fixture.addRow(3L, 17L, false, false);
+            fixture.addRow(4L, 17L, false, false);
+            var countInsideTx = new AtomicInteger(-1);
+            doAnswer(call -> {
+                List<Long> idList = call.getArgument(1);
+                if (idList.equals(List.of(1L, 2L))) {
+                    countInsideTx.set((int) hits.count());
+                }
+                int updated = 0;
+                for (var id : new LinkedHashSet<>(idList)) {
+                    var row = fixture.rows.get(id);
+                    if (row != null && row.templateId() == 17L && !row.delivered() && !fixture.futureAccepted.contains(id)) {
+                        fixture.rows.put(id, withDelivered(row, true));
+                        updated++;
+                    }
+                }
+                return updated;
+            }).when(fixture.localIssues).confirm(eq(17L), anyList());
+
+            assertEquals(2, fixture.target.confirm(17L, List.of(1L, 2L)));
+            assertEquals(0, countInsideTx.get());
+            assertEquals(2.0, hits.count());
+
+            assertEquals(1, fixture.target.confirm(17L, List.of(1L, 3L)));
+            assertEquals(2.0, hits.count());
+
+            var commitFailure = new TransactionSystemException("commit ack lost");
+            doAnswer(call -> {
+                call.<Supplier<?>>getArgument(0).get();
+                throw commitFailure;
+            }).when(fixture.localTx).commit(any());
+            assertSame(commitFailure, assertThrows(TransactionSystemException.class,
+                    () -> fixture.target.confirm(17L, List.of(4L))));
+            assertEquals(2.0, hits.count());
+
+            var legacyFixture = new ConfirmTxFixture(4, 0, false);
+            legacyFixture.target.registerOptimisticConfirmGauge(legacyRegistry);
+            var legacyHits = legacyRegistry.get("mall.checkout.optimization.hits")
+                    .tag("path", "optimistic_confirm").counter();
+            legacyFixture.addRow(1L, 17L, false, false);
+            assertEquals(1, legacyFixture.target.confirm(17L, List.of(1L)));
+            assertEquals(0.0, legacyHits.count());
+
+            var brokenCounterFixture = new ConfirmTxFixture(4, 0, true);
+            MeterRegistry mockRegistry = mock(MeterRegistry.class);
+            Counter brokenCounter = mock(Counter.class);
+            when(mockRegistry.counter("mall.checkout.optimization.hits", "path", "optimistic_confirm"))
+                    .thenReturn(brokenCounter);
+            doThrow(new IllegalStateException("increment failed")).when(brokenCounter).increment(2.0);
+            brokenCounterFixture.target.registerOptimisticConfirmGauge(mockRegistry);
+            brokenCounterFixture.addRow(1L, 17L, false, false);
+            brokenCounterFixture.addRow(2L, 17L, false, false);
+            assertEquals(2, brokenCounterFixture.target.confirm(17L, List.of(1L, 2L)));
+            verify(brokenCounter).increment(2.0);
+        } finally {
+            registry.close();
+            legacyRegistry.close();
+        }
+    }
+}

@@ -1,0 +1,29 @@
+rule_files:
+  - ../rules/mall-alerts.yml
+evaluation_interval: 5s
+tests:
+  - interval: 5s
+    input_series:
+      - series: 'mall_seckill_kafka_durable_protection_healthy{instance="a"}'
+        values: '0 0 0 1'
+      - series: 'mall_seckill_kafka_durable_operations_total{instance="a",outcome="conflict_quarantined"}'
+        values: '0 0 1 1'
+      - series: 'mall_order_kafka_durable_consume_total{instance="b",outcome="quarantined"}'
+        values: '0 0 1 1'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname="KafkaDurableProtectionUnhealthy",alertstate="firing"}) or vector(0)'
+        eval_time: 5s
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="KafkaDurableProtectionUnhealthy",alertstate="firing"})'
+        eval_time: 10s
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(ALERTS{alertname="KafkaDurableProtectionUnhealthy",alertstate="firing"}) or vector(0)'
+        eval_time: 15s
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'count(ALERTS{alertname="KafkaDurableConflictDetected",alertstate="firing"})'
+        eval_time: 15s
+        exp_samples:
+          - {labels: '{}', value: 2}

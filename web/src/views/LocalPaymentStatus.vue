@@ -7,7 +7,14 @@
     <template v-else-if="payment">
       <span>{{ labels[payment.state] }}</span>
       <span v-if="payment.state === 'REFUNDED'">退款 ¥{{ payment.refundedAmount }}</span>
-      <el-button v-if="payment.state === 'PAID'" :loading="busy" @click="refund">申请全额退款</el-button>
+      <el-button v-if="payment.state === 'PAID'" :loading="busy" @click="confirming = true">申请全额退款</el-button>
+      <el-dialog v-model="confirming" title="全额退款" width="min(420px, 90vw)">
+        向模拟渠道申请退款 ¥{{ payment.capturedAmount }}？
+        <template #footer>
+          <el-button @click="confirming = false">取消</el-button>
+          <el-button type="primary" @click="refund">确定</el-button>
+        </template>
+      </el-dialog>
       <el-button v-if="payment.state === 'REFUND_PENDING'" link @click="load">刷新退款进度</el-button>
     </template>
     <span v-else>历史支付记录，未关联模拟渠道流水</span>
@@ -15,43 +22,51 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { onScopeDispose, ref, watch } from 'vue'
+import { ElButton, ElDialog } from 'element-plus'
 import { request } from '@/api/request'
+import type { OrderSession } from '@/composables/useOrderSession'
 import type { SeckillOrder } from '@/types'
 
 type Payment = { state: 'PAID' | 'REFUND_PENDING' | 'REFUNDED'; refundedAmount: number; capturedAmount: number }
-const props = defineProps<{ order: SeckillOrder }>()
+const props = defineProps<{ order: SeckillOrder; session: OrderSession }>()
 const labels = { PAID: '模拟渠道已扣款', REFUND_PENDING: '全额退款处理中', REFUNDED: '模拟渠道已全额退款' }
 const payment = ref<Payment | null>(null)
 const error = ref(false)
 const loaded = ref(false)
 const busy = ref(false)
+const confirming = ref(false)
 const base = '/api/orders/' + encodeURIComponent(props.order.orderId)
 let sequence = 0
+let active = true
+
+function current() {
+  return active && props.session.current() && props.order.userId === props.session.config.purchaseSession.userId
+}
 
 async function load() {
-  const current = ++sequence
+  if (!current()) return
+  const version = ++sequence
+  confirming.value = false
   try {
-    const fresh = await request<Payment | null>({ url: base + '/payment', method: 'get' })
-    if (current !== sequence) return
+    const fresh = await request<Payment | null>({ ...props.session.config, url: base + '/payment', method: 'get' })
+    if (!current() || version !== sequence) return
     payment.value = fresh
     error.value = false
   } catch {
-    if (current === sequence) error.value = true
+    if (current() && version === sequence) error.value = true
   } finally {
-    if (current === sequence) loaded.value = true
+    if (current() && version === sequence) loaded.value = true
   }
 }
 
 async function refund() {
-  if (busy.value || !payment.value) return
-  try {
-    await ElMessageBox.confirm(`向模拟渠道申请退款 ¥${payment.value.capturedAmount}？`, '全额退款', { type: 'warning' })
-  } catch { return }
+  if (!confirming.value || busy.value || payment.value?.state !== 'PAID' || !current()) return
+  confirming.value = false
   busy.value = true
   try {
-    const latest = await request<Payment>({ url: base + '/refund', method: 'post' })
+    const latest = await request<Payment>({ ...props.session.config, url: base + '/refund', method: 'post' })
+    if (!current()) return
     sequence++
     payment.value = latest
     error.value = false
@@ -63,6 +78,7 @@ async function refund() {
 }
 
 watch(() => props.order, load, { immediate: true })
+onScopeDispose(() => { active = false })
 </script>
 
 <style scoped>

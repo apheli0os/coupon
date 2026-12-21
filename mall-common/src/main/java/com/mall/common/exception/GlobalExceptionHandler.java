@@ -39,16 +39,18 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(BizException.class)
     public R<Void> handleBizException(BizException e, HttpServletRequest request, HttpServletResponse response) {
-        if (e.getCause() != null || !isCountedRejection(e.getCode(), request)) {
+        if (e.getCause() != null || !isCountedRejection(e, request)) {
             log.warn("业务异常 uri={} code={} msg={}", request.getRequestURI(), e.getCode(), e.getMessage(), e.getCause());
         }
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(e.getCode()));
         return R.fail(e.getCode(), e.getMessage());
     }
 
-    private static boolean isCountedRejection(int code, HttpServletRequest request) {
-        return code == ResultCode.DUPLICATE_SUBMIT.getCode()
-                || COUNTED_SECKILL_REJECTIONS.contains(code)
+    private static boolean isCountedRejection(BizException failure, HttpServletRequest request) {
+        return failure instanceof AdmissionBackpressureException
+                || failure instanceof CouponClaimThrottledException
+                || failure.getCode() == ResultCode.DUPLICATE_SUBMIT.getCode()
+                || COUNTED_SECKILL_REJECTIONS.contains(failure.getCode())
                 && SECKILL_BUY_PATTERN.equals(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE));
     }
 
@@ -68,6 +70,9 @@ public class GlobalExceptionHandler {
             IllegalArgumentException.class})
     public R<Void> handleParamException(Exception e, HttpServletResponse response) {
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.PARAM_ERROR.getCode()));
+        if (e instanceof HttpMessageNotReadableException || e instanceof MethodArgumentTypeMismatchException) {
+            return R.fail(ResultCode.PARAM_ERROR);
+        }
         return R.fail(ResultCode.PARAM_ERROR.getCode(), e.getMessage());
     }
 

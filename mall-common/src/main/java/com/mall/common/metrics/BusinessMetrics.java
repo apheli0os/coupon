@@ -20,6 +20,8 @@ public class BusinessMetrics {
     private final Counter couponReconcileAutoFix;
     private final Counter couponReconcileAlert;
     private final Counter couponBloomRejected;
+    private final Counter bloomWarmupWritten;
+    private final Counter bloomWarmupSkipped;
     private final Counter duplicateSubmitRejected;
     private final Timer seckillLatency;
 
@@ -38,6 +40,8 @@ public class BusinessMetrics {
                 .description("优惠券对账超阈值告警次数").register(registry);
         this.couponBloomRejected = Counter.builder("mall.coupon.bloom.rejected.total")
                 .description("优惠券模板布隆过滤器拦截次数").register(registry);
+        bloomWarmupWritten = registry.counter("mall.coupon.bloom.warmup.ids", "operation", "submitted");
+        bloomWarmupSkipped = registry.counter("mall.coupon.bloom.warmup.ids", "operation", "skipped");
         this.duplicateSubmitRejected = Counter.builder("mall.duplicate.submit.rejected.total")
                 .description("防重切面拦截重复提交次数").register(registry);
         this.seckillLatency = Timer.builder(PREFIX + "latency")
@@ -53,6 +57,9 @@ public class BusinessMetrics {
     public void recordCouponReconcileAutoFix() { couponReconcileAutoFix.increment(); }
     public void recordCouponReconcileAlert() { couponReconcileAlert.increment(); }
     public void recordCouponBloomRejected() { couponBloomRejected.increment(); }
+    public void recordBloomWarmup(boolean submitted, int ids) {
+        (submitted ? bloomWarmupWritten : bloomWarmupSkipped).increment(ids);
+    }
     public void recordDuplicateSubmitRejected() { duplicateSubmitRejected.increment(); }
     public void recordLatency(Duration duration) { seckillLatency.record(duration); }
 }

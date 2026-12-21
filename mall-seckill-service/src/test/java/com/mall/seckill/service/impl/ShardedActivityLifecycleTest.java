@@ -2,6 +2,7 @@ package com.mall.seckill.service.impl;
 
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.config.SeckillAdmissionProperties;
@@ -77,6 +78,24 @@ class ShardedActivityLifecycleTest {
         when(lock.isHeldByCurrentThread()).thenReturn(true);
         when(tx.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
         when(lua.parse(anyList())).thenCallRealMethod();
+    }
+
+    @Test
+    void kafkaCloseAfterRollbackReusesFrozenAmountAndRejectsAnUnverifiedSnapshot() {
+        var store = mock(KafkaDurableReservationStore.class);
+        var kafka = new SeckillActivityServiceImpl(activities, lua, locks, mock(), cache,
+                new TransactionTemplate(tx), ledger, durable, skus, new SeckillAdmissionProperties(Mode.REDIS_KAFKA_DURABLE),
+                gate, store, null, null);
+        activity.setStatus(1);
+        activity.setEndTime(LocalDateTime.now().minusMinutes(1));
+        when(activities.changeStatus(ID, 1, 2)).thenReturn(1);
+        when(store.close(eq(ID), any())).thenReturn(new KafkaDurableReservationStore.CloseResult("CORRUPT", 0),
+                new KafkaDurableReservationStore.CloseResult("ALREADY_CLOSED", 7));
+        assertThrows(BizException.class, () -> kafka.end(ID));
+        verifyNoInteractions(skus);
+        assertTrue(kafka.end(ID));
+        verify(skus).requireNativeAllocation(activity);
+        verify(skus).closeSharded(ID, 7);
     }
 
     @Test

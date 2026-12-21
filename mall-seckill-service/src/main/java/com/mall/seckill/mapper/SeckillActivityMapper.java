@@ -95,7 +95,7 @@ public interface SeckillActivityMapper extends BaseMapper<SeckillActivity> {
             <script>SELECT order_id, quantity FROM seckill_sold_contribution
             WHERE activity_id = #{activityId} AND order_id IN
             <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
-            FOR UPDATE</script>
+            </script>
             """)
     List<SoldContribution> contributions(@Param("activityId") long activityId, @Param("ids") List<String> ids);
 

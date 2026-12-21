@@ -4,160 +4,83 @@ import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.util.LuaScriptExecutor;
-import com.mall.coupon.cache.UserCouponCacheService;
-import com.mall.coupon.domain.entity.UserCoupon;
-import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
+import com.mall.coupon.service.impl.CouponIssueDelivery;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
+import java.util.TreeMap;
 
-/**
- * 领券异步落库消费者（批量 + 事务保护 + Token CAS 防超发）。
- *
- * <p>1) 每条消息先经 Redis token_claim.lua 原子认领，防止生产端超时回滚库存后延迟消息仍落库超发；
- * 2) 整批落库包在 {@code @Transactional} 内，确保 batchInsertIgnore 与 incrReceivedBy 原子成功/回滚，
- *    避免部分失败重投时 received 永久少计；
- * 3) 重复消费时主键冲突被 INSERT IGNORE 跳过，received 按实际新增行数累加。</p>
- */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class CouponClaimConsumer {
-
     private final UserCouponMapper userCouponMapper;
-    private final CouponTemplateMapper templateMapper;
     private final LuaScriptExecutor luaExecutor;
-    private final StringRedisTemplate stringRedisTemplate;
-    private final UserCouponCacheService userCouponCacheService;
     private final CouponClaimReservations reservations;
+    private final CouponIssueDelivery delivery;
 
-    @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_CLAIM,
-            groupId = CommonConstant.MQ_GROUP_COUPON_CLAIM)
-    @Transactional(rollbackFor = Exception.class)
+    @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_ISSUE, groupId = CommonConstant.MQ_GROUP_COUPON_ISSUE)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    public void onIssue(List<CouponClaimMessage> messages) {
+        if (messages != null && !messages.isEmpty()) {
+            delivery.consume(messages, true);
+        }
+    }
+
+    @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_CLAIM, groupId = CommonConstant.MQ_GROUP_COUPON_CLAIM)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void onMessage(List<CouponClaimMessage> messages) {
         if (messages == null || messages.isEmpty()) {
             return;
         }
-
-        List<CouponClaimMessage> validMessages = new ArrayList<>(messages.size());
-        for (CouponClaimMessage msg : messages) {
-            if (Boolean.TRUE.equals(msg.getReservationTracked())) {
-                if (reservations.claim(msg)) {
-                    validMessages.add(msg);
-                }
-                continue;
-            }
-            String tokenKey = RedisKey.couponClaimToken(msg.getTemplateId(), msg.getId());
-            long[] claimRes = luaExecutor.parse(luaExecutor.execute(
-                    LuaScriptExecutor.SCRIPT_TOKEN_CLAIM,
-                    List.of(tokenKey),
-                    String.valueOf(msg.getId()),
-                    RedisKey.TOKEN_TTL_SECONDS));
-            if (claimRes[0] != 1L) {
-                if (userCouponMapper.selectById(msg.getId()) != null) {
-                    log.info("领券记录已落库，忽略凭证已过期的重复投递 templateId={} userId={} couponId={}",
-                            msg.getTemplateId(), msg.getUserId(), msg.getId());
-                } else {
-                    log.warn("[RECONCILE-ALERT] 历史领券消息缺少可认领凭证且未落库，保留当前库存待模板对账 templateId={} userId={} couponId={}",
-                            msg.getTemplateId(), msg.getUserId(), msg.getId());
-                }
-                continue;
-            }
-            validMessages.add(msg);
-        }
-        if (validMessages.isEmpty()) {
-            return;
-        }
-
-        Map<Long, List<CouponClaimMessage>> grouped = validMessages.stream()
-                .collect(Collectors.groupingBy(CouponClaimMessage::getTemplateId));
-
-        int totalInserted = 0;
-        for (Map.Entry<Long, List<CouponClaimMessage>> entry : grouped.entrySet()) {
-            List<UserCoupon> entities = entry.getValue().stream()
-                    .map(this::toEntity)
-                    .toList();
-            int inserted = userCouponMapper.batchInsertIgnore(entities);
-            totalInserted += inserted;
-            if (inserted == 0) {
-                continue;
-            }
-            int updated = templateMapper.incrReceivedBy(entry.getKey(), inserted);
-            if (updated == 0) {
-                log.error("[ALERT] 模板已领计数触及库存上限，回滚事务以防静默超发 templateId={} inserted={}",
-                        entry.getKey(), inserted);
-                throw new IllegalStateException("模板已领计数触及库存上限 templateId=" + entry.getKey()
-                        + " inserted=" + inserted);
+        var valid = new ArrayList<CouponClaimMessage>(messages.size());
+        var tracked = new TreeMap<Long, List<CouponClaimMessage>>();
+        boolean malformed = false;
+        for (var message : messages) {
+            if (message == null || message.getTemplateId() == null || message.getId() == null || message.getUserId() == null) {
+                malformed = true;
+            } else if (message.tracksReservation()) {
+                tracked.computeIfAbsent(message.getTemplateId(), id -> new ArrayList<>()).add(message);
+            } else if (claimToken(message)) {
+                valid.add(message);
             }
         }
-        scheduleMarkTokensConsumed(validMessages);
-        log.info("领券批量落库完成 received={} valid={} inserted={}",
-                messages.size(), validMessages.size(), totalInserted);
+        for (var batch : tracked.values()) {
+            if (batch.size() > 1) {
+                valid.addAll(reservations.claimBatch(batch));
+            } else if (reservations.claim(batch.get(0))) {
+                valid.add(batch.get(0));
+            }
+        }
+        if (!valid.isEmpty()) {
+            delivery.consume(valid, false);
+        }
+        if (malformed) {
+            throw new DataIntegrityViolationException("Missing coupon reservation identity");
+        }
     }
 
-    private void scheduleMarkTokensConsumed(List<CouponClaimMessage> messages) {
-        if (TransactionSynchronizationManager.isActualTransactionActive()) {
-            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-                @Override
-                public void afterCommit() {
-                    markTokensConsumed(messages);
-                }
-            });
+    private boolean claimToken(CouponClaimMessage message) {
+        var token = RedisKey.couponClaimToken(message.getTemplateId(), message.getId());
+        long[] result = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_TOKEN_CLAIM,
+                List.of(token), String.valueOf(message.getId()), RedisKey.TOKEN_TTL_SECONDS));
+        if (result[0] == 1L) {
+            return true;
+        }
+        if (userCouponMapper.selectById(message.getId()) == null) {
+            log.warn("Claim missing legacy evidence templateId={} claimId={}", message.getTemplateId(), message.getId());
         } else {
-            markTokensConsumed(messages);
+            log.info("Ignoring a replay of an existing coupon templateId={} claimId={}", message.getTemplateId(), message.getId());
         }
-    }
-
-    private void markTokensConsumed(List<CouponClaimMessage> messages) {
-        Duration ttl = Duration.ofSeconds(RedisKey.CONSUMED_TOKEN_TTL_SECONDS);
-        for (CouponClaimMessage msg : messages) {
-            try {
-                if (Boolean.TRUE.equals(msg.getReservationTracked())) {
-                    reservations.complete(msg);
-                    continue;
-                }
-                String tokenKey = RedisKey.couponClaimToken(msg.getTemplateId(), msg.getId());
-                stringRedisTemplate.opsForValue().set(tokenKey, "CONSUMED:" + msg.getId(), ttl);
-            } catch (Exception e) {
-                log.warn("回写领券已消费凭证失败（不影响 DB 主键幂等） couponId={}", msg.getId(), e);
-            }
-        }
-        messages.stream()
-                .map(CouponClaimMessage::getUserId)
-                .distinct()
-                .forEach(userCouponCacheService::evictUnusedCoupons);
-    }
-
-    private UserCoupon toEntity(CouponClaimMessage m) {
-        UserCoupon coupon = new UserCoupon();
-        coupon.setId(m.getId());
-        coupon.setUserId(m.getUserId());
-        coupon.setTemplateId(m.getTemplateId());
-        coupon.setMerchantId(m.getMerchantId());
-        coupon.setCouponName(m.getCouponName());
-        coupon.setType(m.getType());
-        coupon.setDiscountValue(m.getDiscountValue());
-        coupon.setMaxDiscountAmount(m.getMaxDiscountAmount());
-        coupon.setThreshold(m.getThreshold());
-        coupon.setTarget(m.getTarget() == null ? Integer.valueOf(0) : m.getTarget());
-        coupon.setProductCode(m.getProductCode());
-        coupon.setStatus(m.getStatus());
-        coupon.setExpireTime(m.getExpireTime());
-        coupon.setCreateTime(m.getCreateTime());
-        coupon.setUpdateTime(m.getUpdateTime());
-        return coupon;
+        return false;
     }
 }

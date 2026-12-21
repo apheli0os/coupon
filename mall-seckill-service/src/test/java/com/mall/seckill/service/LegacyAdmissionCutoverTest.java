@@ -15,6 +15,8 @@ import com.mall.seckill.mapper.SeckillActivityMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RKeys;
+import org.redisson.api.RedissonClient;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -23,6 +25,7 @@ import org.springframework.data.redis.core.HashOperations;
 import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.SetOperations;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -31,6 +34,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -51,6 +55,9 @@ class LegacyAdmissionCutoverTest {
     private final OrderFeignClient orders = mock();
     private final LuaScriptExecutor lua = mock();
     private final StringRedisTemplate redis = mock();
+    private final RedissonClient redisson = mock();
+    private final RKeys keys = mock();
+    private final ValueOperations<String, String> values = mock();
     private final HashOperations<String, String, String> hashes = mock();
     private final SetOperations<String, String> users = mock();
     private final Cursor<Map.Entry<String, String>> owners = mock();
@@ -58,12 +65,15 @@ class LegacyAdmissionCutoverTest {
     private final PlatformTransactionManager manager = mock();
     private final AdmissionMapper.Inventory staged = new AdmissionMapper.Inventory(12, 2, 0, true);
     private final LegacyAdmissionCutover migration = new LegacyAdmissionCutover(rows, activities, inventory, orders,
-            lua, redis, skus, new TransactionTemplate(manager));
+            lua, redis, skus, new TransactionTemplate(manager), redisson);
     private final SeckillActivity campaign = new SeckillActivity();
     private final OrderQueryResult original = new OrderQueryResult();
 
     @BeforeEach
     void existingActivity() {
+        when(redisson.getKeys()).thenReturn(keys);
+        when(redis.opsForValue()).thenReturn(values);
+        when(keys.getKeysByPattern("seckill:{12}:request:*", 128)).thenReturn(List.of());
         when(manager.getTransaction(any())).thenAnswer(call -> new SimpleTransactionStatus());
         campaign.setId(12L);
         campaign.setStatus(1);
@@ -88,6 +98,46 @@ class LegacyAdmissionCutoverTest {
         when(orders.outstandingStockCountForCutover(12)).thenReturn(R.ok(1L));
         when(rows.active(12,52)).thenReturn("order");
         when(rows.activeCount(12)).thenReturn(1);
+    }
+
+    @Test
+    void archivesEvenCancelledRequestKeysAndPreservesCase() {
+        var archived = List.of(RedisKey.seckillRequestReceipt(12L, 41, "Mixed-Case"));
+        when(keys.getKeysByPattern("seckill:{12}:request:*", 128)).thenReturn(archived);
+        when(values.multiGet(archived)).thenReturn(List.of("cancelled"));
+        when(rows.lock(12)).thenReturn(null, staged);
+        when(rows.cutoverPending(12)).thenReturn(true);
+        migration.migrate(12);
+        var sequence = inOrder(rows, manager);
+        sequence.verify(rows).archiveRequests(12, List.of(new AdmissionMapper.LegacyRequest(41, "Mixed-Case", "cancelled")));
+        sequence.verify(rows).initializeCutover(12, 2);
+        sequence.verify(manager, org.mockito.Mockito.times(2)).commit(any());
+    }
+
+    @Test
+    void aBackfillRequiresMatchingAuthorityAndFlushesBoundedPages() {
+        when(rows.lock(12)).thenReturn(new AdmissionMapper.Inventory(12, 1, 4, false));
+        when(values.get(RedisKey.seckillStatus(12L))).thenReturn("D:3:2", "D:4:1");
+        assertThrows(BizException.class, () -> migration.backfillRequests(12));
+        var requests = java.util.stream.LongStream.rangeClosed(1, 129)
+                .mapToObj(user -> RedisKey.seckillRequestReceipt(12L, user, "request")).toList();
+        when(keys.getKeysByPattern("seckill:{12}:request:*", 128)).thenReturn(requests);
+        when(values.multiGet(anyList())).thenAnswer(call -> call.<List<String>>getArgument(0).stream()
+                .map(key -> "order-" + key.split(":")[3]).toList());
+        assertEquals(129, migration.backfillRequests(12));
+        verify(rows).archiveRequests(eq(12L), org.mockito.ArgumentMatchers.argThat(page -> page.size() == 128));
+        verify(rows).archiveRequests(12, List.of(new AdmissionMapper.LegacyRequest(129, "request", "order-129")));
+        verifyNoInteractions(orders, skus);
+    }
+
+    @Test
+    void missingReceiptValueBlocksMigrationBeforeTheLedgerOpens() {
+        var archived = List.of(RedisKey.seckillRequestReceipt(12L, 41, "lost"));
+        when(keys.getKeysByPattern("seckill:{12}:request:*", 128)).thenReturn(archived);
+        when(values.multiGet(archived)).thenReturn(java.util.Collections.singletonList(null));
+        assertThrows(BizException.class, () -> migration.migrate(12));
+        verify(rows, never()).initializeCutover(12, 2);
+        verify(manager).rollback(any());
     }
 
     @Test
@@ -184,7 +234,7 @@ class LegacyAdmissionCutoverTest {
         var realInventory = new AdmissionInventory(rows,activities,lua,new com.fasterxml.jackson.databind.ObjectMapper(),
                 tx,skus,mock(AdmissionBacklog.class),new AdmissionPathMetrics(new SimpleMeterRegistry()),
                 new SeckillAdmissionProperties(Mode.SQL_DURABLE),mock(),mock(),mock());
-        var retry = new LegacyAdmissionCutover(rows,activities,realInventory,orders,lua,redis,skus,tx);
+        var retry = new LegacyAdmissionCutover(rows,activities,realInventory,orders,lua,redis,skus,tx,redisson);
         when(rows.lock(12)).thenReturn(staged);
         when(rows.cutoverPending(12)).thenAnswer(i -> pending.get());
         doAnswer(i -> { pending.set(false); return null; }).when(rows).reopen(12);

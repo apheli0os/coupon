@@ -1,5 +1,6 @@
 package com.mall.seckill;
 
+import com.mall.seckill.config.KafkaDurableProperties;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -11,7 +12,7 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @EnableDiscoveryClient
 @EnableFeignClients
 @EnableScheduling
-@EnableConfigurationProperties(SeckillAdmissionProperties.class)
+@EnableConfigurationProperties({SeckillAdmissionProperties.class, KafkaDurableProperties.class})
 @SpringBootApplication(scanBasePackages = "com.mall")
 public class SeckillServiceApplication {
 

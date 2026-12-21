@@ -2,11 +2,14 @@ package com.mall.order.service.impl;
 
 import com.mall.common.R;
 import com.mall.common.ResultCode;
+import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.AdmissionOwner;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
+import com.mall.common.message.LegacyStockReturn;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.pricing.CouponPricing;
@@ -16,21 +19,23 @@ import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.seckill.SeckillReservationStore.Claim;
 import com.mall.common.util.LuaScriptExecutor;
+import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.CouponFeignClient;
 import com.mall.order.feign.AdmissionFeignClient;
+import com.mall.order.mapper.KafkaDurableRecordMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
-import org.springframework.jdbc.UncategorizedSQLException;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -48,11 +53,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class OrderServiceImpl implements OrderService {
 
     private final SeckillOrderMapper orderMapper;
@@ -65,6 +70,51 @@ public class OrderServiceImpl implements OrderService {
     private final ReleasedReservationMapper receipts;
     private final AdmissionFeignClient admissions;
     private final LocalPayments payments;
+    private final KafkaDurableRecordMapper kafkaDurableRecords;
+    private final KafkaTemplate<String, Object> kafkaTemplate;
+
+    public OrderServiceImpl(
+            SeckillOrderMapper orderMapper,
+            StringRedisTemplate stringRedisTemplate,
+            LuaScriptExecutor luaExecutor,
+            TransactionTemplate transactionTemplate,
+            OrderCommitMetrics commitMetrics,
+            CouponFeignClient couponFeignClient,
+            SeckillReservationStore reservations,
+            ReleasedReservationMapper receipts,
+            AdmissionFeignClient admissions,
+            LocalPayments payments) {
+        this(orderMapper, stringRedisTemplate, luaExecutor, transactionTemplate, commitMetrics,
+                couponFeignClient, reservations, receipts, admissions, payments, null, null);
+    }
+
+    @Autowired
+    public OrderServiceImpl(
+            SeckillOrderMapper orderMapper,
+            StringRedisTemplate stringRedisTemplate,
+            LuaScriptExecutor luaExecutor,
+            TransactionTemplate transactionTemplate,
+            OrderCommitMetrics commitMetrics,
+            CouponFeignClient couponFeignClient,
+            SeckillReservationStore reservations,
+            ReleasedReservationMapper receipts,
+            AdmissionFeignClient admissions,
+            LocalPayments payments,
+            KafkaDurableRecordMapper kafkaDurableRecords,
+            KafkaTemplate<String, Object> kafkaTemplate) {
+        this.orderMapper = orderMapper;
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.luaExecutor = luaExecutor;
+        this.transactionTemplate = transactionTemplate;
+        this.commitMetrics = commitMetrics;
+        this.couponFeignClient = couponFeignClient;
+        this.reservations = reservations;
+        this.receipts = receipts;
+        this.admissions = admissions;
+        this.payments = payments;
+        this.kafkaDurableRecords = kafkaDurableRecords;
+        this.kafkaTemplate = kafkaTemplate;
+    }
 
     @Override
     public void createSeckillOrder(SeckillOrderMessage message) {
@@ -151,26 +201,56 @@ public class OrderServiceImpl implements OrderService {
         }
         long startedNanos = System.nanoTime();
         long receivedMillis = System.currentTimeMillis();
-        Set<OrderOwner> seen = new HashSet<>();
+        Map<String, OrderOwner> owners = new HashMap<>();
         List<IndexedMessage> items = new ArrayList<>(messages.size());
         int index = 0;
         for (var message : messages) {
-            if (seen.add(new OrderOwner(message.getOrderId(), message.getUserId()))) {
+            var owner = OrderOwner.of(message);
+            var previous = owners.putIfAbsent(owner.orderId(), owner);
+            if (previous == null) {
                 items.add(new IndexedMessage(index, message));
+            } else if (!previous.equals(owner)) {
+                insertDurableBatch(items, receivedMillis, startedNanos);
+                throw new SeckillOrderBatchFailure(index, new DuplicateKeyException("Conflicting owners in order batch"));
             }
             index++;
         }
+        insertDurableBatch(items, receivedMillis, startedNanos);
+    }
+
+    private void insertDurableBatch(List<IndexedMessage> items, long receivedMillis, long startedNanos) {
         List<SeckillOrder> candidates = items.stream().map(item -> newOrder(item.message())).toList();
-        try {
-            transactionTemplate.execute(status -> orderMapper.insertBatchStrict(candidates));
-        } catch (RuntimeException failure) {
-            if (!isPerRecordSqlFailure(failure)) {
-                throw failure;
+        RuntimeException failure = tryStrictInsert(candidates);
+        if (failure instanceof DuplicateKeyException && items.size() > 1
+                && candidates.stream().allMatch(row -> row.getOrderId() != null && row.getUserId() != null)) {
+            var persisted = orderMapper.findOwnedBatch(candidates).stream()
+                    .map(row -> new OrderOwner(row.getOrderId(), row.getUserId())).collect(Collectors.toSet());
+            var fresh = items.stream().filter(item -> !persisted.contains(OrderOwner.of(item.message()))).toList();
+            if (fresh.isEmpty()) {
+                return;
             }
+            if (fresh.size() < items.size()) {
+                items = fresh;
+                failure = tryStrictInsert(fresh.stream().map(item -> newOrder(item.message())).toList());
+            }
+        }
+        if (failure != null) {
             insertDurableOrdersIndividually(items, receivedMillis, startedNanos);
             return;
         }
         items.forEach(item -> commitMetrics.record(item.message().getProducerSendMillis(), receivedMillis, startedNanos));
+    }
+
+    private RuntimeException tryStrictInsert(List<SeckillOrder> candidates) {
+        try {
+            transactionTemplate.execute(status -> orderMapper.insertBatchStrict(candidates));
+            return null;
+        } catch (RuntimeException failure) {
+            if (!SeckillOrderBatchFailure.isRecordFailure(failure)) {
+                throw failure;
+            }
+            return failure;
+        }
     }
 
     private void insertDurableOrdersIndividually(List<IndexedMessage> items, long receivedMillis, long startedNanos) {
@@ -178,7 +258,7 @@ public class OrderServiceImpl implements OrderService {
             try {
                 insertDurableOrder(item.message(), receivedMillis, startedNanos);
             } catch (RuntimeException failure) {
-                if (isPerRecordSqlFailure(failure)) {
+                if (SeckillOrderBatchFailure.isRecordFailure(failure)) {
                     throw new SeckillOrderBatchFailure(item.index(), failure);
                 }
                 throw failure;
@@ -198,11 +278,11 @@ public class OrderServiceImpl implements OrderService {
         commitMetrics.record(message.getProducerSendMillis(), receivedMillis, startedNanos);
     }
 
-    private static boolean isPerRecordSqlFailure(RuntimeException failure) {
-        return failure instanceof DataIntegrityViolationException || failure instanceof UncategorizedSQLException;
+    private record OrderOwner(String orderId, Long userId) {
+        static OrderOwner of(SeckillOrderMessage message) {
+            return new OrderOwner(message.getOrderId(), message.getUserId());
+        }
     }
-
-    private record OrderOwner(String orderId, Long userId) { }
 
     private static boolean isBatchReservation(SeckillOrderMessage message) {
         return !Boolean.TRUE.equals(message.getDurableAdmission()) && Boolean.TRUE.equals(message.getReservationTracked());
@@ -368,8 +448,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public List<SeckillOrder> findExpiredUnpaid(int limit) {
-        return orderMapper.findExpiredUnpaid(limit);
+    public List<SeckillOrder> expiredUnpaidPage(OrderSweepPage page) {
+        return orderMapper.expiredUnpaidPage(page);
     }
 
     @Override
@@ -378,8 +458,8 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
-    public List<SeckillOrder> findPendingStockRestore(int limit) {
-        return orderMapper.findPendingStockRestore(limit);
+    public List<SeckillOrder> pendingStockRestorePage(OrderSweepPage page) {
+        return orderMapper.pendingStockRestorePage(page);
     }
 
     @Override
@@ -436,11 +516,25 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    public void payConfirmed(String orderId, long userId, ConfirmedPayment confirmed) {
+        if (!StringUtils.hasText(orderId) || confirmed == null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "订单号或确认支付参数不能为空");
+        }
+        payments.payConfirmed(orderId, userId, confirmed);
+    }
+
+    @Override
     public SeckillOrder applyCoupon(String orderId, long userId, Long userCouponId) {
         if (!StringUtils.hasText(orderId) || userCouponId == null) {
             throw new BizException(ResultCode.PARAM_ERROR, "订单号或优惠券 ID 不能为空");
         }
+        if (TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("applyCoupon must not run inside an active transaction");
+        }
         SeckillOrder order = findByOrderIdForUser(orderId, userId, false);
+        if (!orderId.equals(order.getOrderId())) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
         if (!Integer.valueOf(0).equals(order.getStatus())) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
@@ -449,6 +543,9 @@ public class OrderServiceImpl implements OrderService {
                 return order;
             }
             throw new BizException(ResultCode.ORDER_COUPON_ALREADY_APPLIED);
+        }
+        if (payments.hasCharge(userId, orderId)) {
+            throw new BizException(ResultCode.ORDER_STATUS_INVALID, "订单已发起支付，无法修改优惠券");
         }
 
         CouponLockRequest lockRequest = new CouponLockRequest();
@@ -474,33 +571,99 @@ public class OrderServiceImpl implements OrderService {
             throw new BizException(lockResp.getCode(), lockResp.getMessage());
         }
         CouponLockResult lock = lockResp.getData();
-        if (lock == null) {
+        if (lock == null || !userCouponId.equals(lock.getUserCouponId())) {
             throw new BizException(ResultCode.SYSTEM_ERROR, "优惠券服务响应异常");
         }
 
-        verifyCrossPricingOrUnlock(order, userId, userCouponId, lock);
+        boolean priceMatches = matchesCouponPricing(order, lock);
+        CouponBindResult result = Objects.requireNonNull(transactionTemplate.execute(
+                status -> bindCouponUnderOrderLock(order, userId, lock, priceMatches)));
+        if (result.outcome() == CouponBindOutcome.BOUND || result.outcome() == CouponBindOutcome.REPLAYED) {
+            return result.order();
+        }
+        if (result.releaseLock()) {
+            unlockCouponQuietly(userId, orderId, userCouponId);
+        }
+        throw switch (result.outcome()) {
+            case NOT_FOUND -> new BizException(ResultCode.ORDER_NOT_FOUND);
+            case OTHER_COUPON -> new BizException(ResultCode.ORDER_COUPON_ALREADY_APPLIED);
+            case AMOUNT_MISMATCH -> new BizException(ResultCode.ORDER_AMOUNT_MISMATCH);
+            case PAYMENT_STARTED -> new BizException(ResultCode.ORDER_STATUS_INVALID, "订单已发起支付，无法修改优惠券");
+            case INVALID_STATUS -> new BizException(ResultCode.ORDER_STATUS_INVALID);
+            default -> new IllegalStateException("Unexpected coupon bind outcome: " + result.outcome());
+        };
+    }
 
+    private enum CouponBindOutcome {
+        BOUND,
+        REPLAYED,
+        NOT_FOUND,
+        OTHER_COUPON,
+        AMOUNT_MISMATCH,
+        PAYMENT_STARTED,
+        INVALID_STATUS
+    }
+
+    private record CouponBindResult(CouponBindOutcome outcome, SeckillOrder order, boolean releaseLock) {
+        private static CouponBindResult rejected(CouponBindOutcome outcome, boolean releaseLock) {
+            return new CouponBindResult(outcome, null, releaseLock);
+        }
+    }
+
+    private CouponBindResult bindCouponUnderOrderLock(
+            SeckillOrder initial,
+            long userId,
+            CouponLockResult lock,
+            boolean priceMatches) {
+        String orderId = initial.getOrderId();
+        Long userCouponId = lock.getUserCouponId();
+        SeckillOrderMapper.LockedConfirmedOrder locked = orderMapper.lockConfirmedOrder(orderId, userId);
+        if (locked == null || !orderId.equals(locked.orderId()) || !Long.valueOf(userId).equals(locked.userId())) {
+            return CouponBindResult.rejected(CouponBindOutcome.NOT_FOUND, false);
+        }
+        boolean closed = Integer.valueOf(1).equals(locked.status()) || Integer.valueOf(2).equals(locked.status());
+        if (!priceMatches) {
+            boolean releaseLock = locked.couponId() == null ? closed : !userCouponId.equals(locked.couponId());
+            return CouponBindResult.rejected(CouponBindOutcome.AMOUNT_MISMATCH, releaseLock);
+        }
+        if (userCouponId.equals(locked.couponId())) {
+            SeckillOrder latest = orderMapper.findOwned(orderId, userId);
+            if (latest == null || !orderId.equals(latest.getOrderId()) || !locked.userId().equals(latest.getUserId())
+                    || !userCouponId.equals(latest.getCouponId()) || !Objects.equals(locked.status(), latest.getStatus())
+                    || locked.payAmount() == null || latest.getPayAmount() == null
+                    || locked.payAmount().compareTo(latest.getPayAmount()) != 0) {
+                throw new BizException(ResultCode.SYSTEM_ERROR, "请重新查询原订单核对锁券结果");
+            }
+            return new CouponBindResult(CouponBindOutcome.REPLAYED, latest, false);
+        }
+        if (locked.couponId() != null) {
+            return CouponBindResult.rejected(CouponBindOutcome.OTHER_COUPON, true);
+        }
+        if (locked.totalAmount() == null || initial.getTotalAmount() == null
+                || locked.totalAmount().compareTo(initial.getTotalAmount()) != 0) {
+            return CouponBindResult.rejected(CouponBindOutcome.AMOUNT_MISMATCH, closed);
+        }
+        if (!Integer.valueOf(0).equals(locked.status())) {
+            return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, closed);
+        }
+        if (payments.hasCharge(userId, orderId)) {
+            return CouponBindResult.rejected(CouponBindOutcome.PAYMENT_STARTED, true);
+        }
+        if (!locked.payable()) {
+            return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, false);
+        }
         int updated = orderMapper.applyCoupon(
                 orderId, userId, userCouponId, lock.getDiscountAmount(), lock.getPayAmount());
         if (updated == 0) {
-            SeckillOrder latest = orderMapper.findOwned(orderId, userId);
-            if (latest != null && userCouponId.equals(latest.getCouponId())) {
-                return latest;
-            }
-            unlockCouponQuietly(userId, orderId, userCouponId);
-            if (latest != null && latest.getCouponId() != null) {
-                throw new BizException(ResultCode.ORDER_COUPON_ALREADY_APPLIED);
-            }
-            throw new BizException(ResultCode.ORDER_STATUS_INVALID);
+            return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, false);
         }
-        return orderMapper.findOwned(orderId, userId);
+        initial.setCouponId(userCouponId);
+        initial.setDiscountAmount(lock.getDiscountAmount());
+        initial.setPayAmount(lock.getPayAmount());
+        return new CouponBindResult(CouponBindOutcome.BOUND, initial, false);
     }
 
-    private void verifyCrossPricingOrUnlock(
-            SeckillOrder order,
-            long userId,
-            Long userCouponId,
-            CouponLockResult lock) {
+    private boolean matchesCouponPricing(SeckillOrder order, CouponLockResult lock) {
         CouponPricingResult verified;
         try {
             CouponPricing.requireMerchant(lock.getMerchantId(), order.getMerchantId());
@@ -514,16 +677,11 @@ public class OrderServiceImpl implements OrderService {
             verified = CouponPricing.calculate(
                     rule, order.getTotalAmount(), order.getProductCode());
         } catch (BizException ex) {
-            unlockCouponQuietly(userId, order.getOrderId(), userCouponId);
-            throw new BizException(ResultCode.ORDER_AMOUNT_MISMATCH);
+            return false;
         }
-        if (lock.getDiscountAmount() == null
-                || lock.getPayAmount() == null
-                || verified.discountAmount().compareTo(lock.getDiscountAmount()) != 0
-                || verified.payAmount().compareTo(lock.getPayAmount()) != 0) {
-            unlockCouponQuietly(userId, order.getOrderId(), userCouponId);
-            throw new BizException(ResultCode.ORDER_AMOUNT_MISMATCH);
-        }
+        return lock.getDiscountAmount() != null && lock.getPayAmount() != null
+                && verified.discountAmount().compareTo(lock.getDiscountAmount()) == 0
+                && verified.payAmount().compareTo(lock.getPayAmount()) == 0;
     }
 
     private void unlockCouponQuietly(long userId, String orderId, Long userCouponId) {
@@ -546,6 +704,9 @@ public class OrderServiceImpl implements OrderService {
             if (orderMapper.cancel(orderId, order.getUserId()) == 0) {
                 throw new BizException(ResultCode.ORDER_STATUS_INVALID);
             }
+            if (isKafkaDurableOrder(order) && kafkaDurableRecords != null) {
+                kafkaDurableRecords.markReleased(orderId, order.getUserId());
+            }
             return order;
         });
         if (cancelled != null) {
@@ -558,12 +719,112 @@ public class OrderServiceImpl implements OrderService {
         if (orderMapper.cancelExpired(order.getOrderId(), order.getUserId()) == 0) {
             return false;
         }
+        if (isKafkaDurableOrder(order) && kafkaDurableRecords != null) {
+            kafkaDurableRecords.markReleased(order.getOrderId(), order.getUserId());
+        }
         runAfterCommit(() -> tryRestoreStockQuietly(order));
         return true;
     }
 
     @Override
+    public void cancelExpiredBatch(long activity, List<SeckillOrder> orders) {
+        if (orders.isEmpty()) {
+            return;
+        }
+        boolean redis = validateReturnBatch(activity, orders);
+        if (orderMapper.cancelExpiredBatch(activity, orders) == orders.size()) {
+            if (kafkaDurableRecords != null) {
+                for (SeckillOrder order : orders) {
+                    if (isKafkaDurableOrder(order)) {
+                        kafkaDurableRecords.markReleased(order.getOrderId(), order.getUserId());
+                    }
+                }
+            }
+            runAfterCommit(() -> restoreBatch(activity, orders, redis));
+        }
+    }
+
+    @Override
+    public void restoreCancelledBatch(long activity, List<SeckillOrder> orders) {
+        if (!orders.isEmpty()) {
+            restoreBatch(activity, orders, validateReturnBatch(activity, orders));
+        }
+    }
+
+    private static boolean isKafkaDurableOrder(SeckillOrder order) {
+        return order != null && Integer.valueOf(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET).equals(order.getStockBucket());
+    }
+
+    private boolean validateReturnBatch(long activity, List<SeckillOrder> orders) {
+        var idsInBatch = new HashSet<String>();
+        Integer firstBucket = orders.get(0).getStockBucket();
+        boolean kafkaDurable = Integer.valueOf(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET).equals(firstBucket);
+        boolean redis = firstBucket != null && firstBucket >= 0;
+        for (var row : orders) {
+            Integer bucket = row.getStockBucket();
+            if (activity <= 0 || !Long.valueOf(activity).equals(row.getActivityId()) || row.getUserId() == null
+                    || !StringUtils.hasText(row.getOrderId()) || !idsInBatch.add(row.getOrderId())
+                    || bucket == null || bucket >= RedisKey.SECKILL_STOCK_BUCKETS) {
+                throw new IllegalArgumentException("Inconsistent stock return batch");
+            }
+            if (kafkaDurable) {
+                if (bucket != SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET) {
+                    throw new IllegalArgumentException("Inconsistent stock return batch");
+                }
+            } else if (bucket < SeckillOrderMessage.DURABLE_STOCK_BUCKET || (bucket >= 0) != redis) {
+                throw new IllegalArgumentException("Inconsistent stock return batch");
+            }
+        }
+        return redis;
+    }
+
+    private void restoreBatch(long activity, List<SeckillOrder> orders, boolean redis) {
+        List<SeckillOrder> regular = new ArrayList<>(orders.size());
+        for (SeckillOrder row : orders) {
+            if (isKafkaDurableOrder(row)) {
+                restoreStockForCancelledOrder(row);
+            } else {
+                regular.add(row);
+            }
+        }
+        if (regular.isEmpty()) {
+            return;
+        }
+        R<List<String>> response;
+        if (redis) {
+            var returns = regular.stream().map(row ->
+                    new LegacyStockReturn(row.getOrderId(), row.getUserId(), activity, row.getStockBucket())).toList();
+            response = admissions.releaseLegacyBatch(activity, returns);
+        } else {
+            var owners = regular.stream().map(row -> new AdmissionOwner(row.getOrderId(), row.getUserId(), activity)).toList();
+            response = admissions.releaseBatch(activity, owners);
+        }
+        if (response == null || !response.isSuccess() || response.getData() == null) {
+            throw new IllegalStateException("No stock release acknowledgement for activity " + activity);
+        }
+        var confirmed = new HashSet<>(response.getData());
+        var restored = regular.stream().filter(row -> confirmed.contains(row.getOrderId())).toList();
+        if (!restored.isEmpty()) {
+            orderMapper.markRestoredBatch(activity, restored);
+        }
+        if (restored.size() != regular.size()) {
+            throw new IllegalStateException("Unconfirmed stock returns for activity " + activity + ": " + (regular.size() - restored.size()));
+        }
+    }
+
+    @Override
     public void restoreStockForCancelledOrder(SeckillOrder order) {
+        if (isKafkaDurableOrder(order)) {
+            if (kafkaDurableRecords == null) {
+                throw new IllegalStateException("Kafka durable record mapper unavailable for " + order.getOrderId());
+            }
+            KafkaDurableRecordMapper.DurableRecord record = kafkaDurableRecords.findByOrderId(order.getOrderId());
+            if (record == null) {
+                throw new IllegalStateException("Missing kafka durable record for " + order.getOrderId());
+            }
+            restoreKafkaDurableStock(order, record);
+            return;
+        }
         int bucket = order.getStockBucket() == null ? 0 : order.getStockBucket();
         R<Boolean> result;
         if (bucket == SeckillOrderMessage.DURABLE_STOCK_BUCKET || bucket == SeckillOrderMessage.ORDINARY_STOCK) {
@@ -574,6 +835,32 @@ public class OrderServiceImpl implements OrderService {
         }
         if (result == null || !result.isSuccess() || !Boolean.TRUE.equals(result.getData())) {
             throw new IllegalStateException("Outstanding admission release " + order.getOrderId());
+        }
+        orderMapper.markStockRestored(order.getOrderId(), order.getUserId());
+    }
+
+    private void restoreKafkaDurableStock(SeckillOrder order, KafkaDurableRecordMapper.DurableRecord record) {
+        if (kafkaTemplate == null) {
+            throw new IllegalStateException("KafkaTemplate unavailable for kafka durable stock release " + order.getOrderId());
+        }
+        kafkaDurableRecords.markReleased(order.getOrderId(), order.getUserId());
+        SeckillOrderMessage cancelEvent = new SeckillOrderMessage();
+        cancelEvent.setOrderId(order.getOrderId());
+        cancelEvent.setUserId(order.getUserId());
+        cancelEvent.setActivityId(order.getActivityId());
+        cancelEvent.setStockBucket(record.stockBucket());
+        cancelEvent.setRequestKey(record.requestKey());
+        cancelEvent.setAdmissionEpoch(record.admissionEpoch());
+        cancelEvent.setAllocationSlot(record.allocationSlot());
+        cancelEvent.setAllocationVersion(record.allocationVersion());
+        try {
+            kafkaTemplate.send(CommonConstant.MQ_TOPIC_KAFKA_DURABLE_CANCEL,
+                    Long.toString(order.getActivityId()), cancelEvent).get(3, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted sending kafka durable cancel " + order.getOrderId(), interrupted);
+        } catch (Exception failure) {
+            throw new IllegalStateException("Failed sending kafka durable cancel " + order.getOrderId(), failure);
         }
         orderMapper.markStockRestored(order.getOrderId(), order.getUserId());
     }

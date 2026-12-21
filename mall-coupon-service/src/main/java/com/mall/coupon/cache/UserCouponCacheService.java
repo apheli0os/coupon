@@ -1,6 +1,10 @@
 package com.mall.coupon.cache;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.mall.common.cache.CacheReadMetrics;
+import com.mall.common.cache.CacheReadMetrics.Outcome;
 import com.mall.common.constants.RedisKey;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
@@ -16,6 +20,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ThreadLocalRandom;
 
 @Slf4j
 @Component
@@ -23,6 +28,8 @@ import java.util.List;
 public class UserCouponCacheService {
 
     private static final String EMPTY_SENTINEL = "-1";
+    private static final int MAX_INDEXED_COUPONS = 256;
+    private static final String DIRECT = "__DIRECT__";
     private static final String MISS_MARKER = "__MISS__";
     private static final String SENTINEL_SCORE = "9999999999999";
     private static final Duration CACHE_TTL = Duration.ofMinutes(30);
@@ -31,9 +38,17 @@ public class UserCouponCacheService {
 
     @SuppressWarnings("rawtypes")
     private static final DefaultRedisScript<List> READ_ZSET_SCRIPT = new DefaultRedisScript<>(
-            "if redis.call('EXISTS', KEYS[1]) == 0 then return {'" + MISS_MARKER + "'} end "
+            "local count = redis.call('ZCARD', KEYS[1]) "
+                    + "if count == 0 then "
+                    + "local epoch = redis.call('GET', KEYS[2]) "
+                    + "if not epoch or #epoch ~= #ARGV[4] then "
+                    + "epoch = ARGV[4] redis.call('SET', KEYS[2], epoch, 'EX', ARGV[5]) end "
+                    + "return {'" + MISS_MARKER + "', epoch} end "
+                    + "if count > " + MAX_INDEXED_COUPONS + " then return {'" + DIRECT + "'} end "
+                    + "if count == 1 and redis.call('ZSCORE',KEYS[1],'" + EMPTY_SENTINEL + "') then "
+                    + "return {'" + EMPTY_SENTINEL + "'} end "
                     + "redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]) "
-                    + "local items = redis.call('ZRANGE', KEYS[1], 0, -1) "
+                    + "local items = redis.call('ZRANGE', KEYS[1], 0, " + (MAX_INDEXED_COUPONS - 1) + ") "
                     + "if #items == 0 then "
                     + "redis.call('ZADD', KEYS[1], ARGV[2], '" + EMPTY_SENTINEL + "') "
                     + "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3])) "
@@ -43,16 +58,23 @@ public class UserCouponCacheService {
             List.class);
 
     private static final DefaultRedisScript<Long> EVICT_ZSET_SCRIPT = new DefaultRedisScript<>(
-            "redis.call('DEL', KEYS[1]) "
-                    + "redis.call('INCR', KEYS[2]) "
-                    + "redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1])) "
+            "redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[1], 'XX') "
+                    + "redis.call('DEL', KEYS[1]) "
                     + "return 1",
             Long.class);
 
+    private static final DefaultRedisScript<Long> EVICT_ZSET_BATCH_SCRIPT = new DefaultRedisScript<>(
+            "local ttl = ARGV[1] "
+                    + "local count = tonumber(ARGV[2]) "
+                    + "for i = 1, count do "
+                    + "redis.call('SET', KEYS[2 * i], ARGV[2 + i], 'EX', ttl, 'XX') "
+                    + "redis.call('DEL', KEYS[2 * i - 1]) "
+                    + "end "
+                    + "return count",
+            Long.class);
+
     private static final DefaultRedisScript<Long> POPULATE_ZSET_SCRIPT = new DefaultRedisScript<>(
-            "local curEpoch = redis.call('GET', KEYS[2]) or '0' "
-                    + "if curEpoch ~= ARGV[1] then return 0 end "
-                    + "redis.call('DEL', KEYS[1]) "
+            "if redis.call('GET', KEYS[2]) ~= ARGV[1] or redis.call('EXISTS', KEYS[1]) == 1 then return 0 end "
                     + "for i = 3, #ARGV - 1, 2 do "
                     + "redis.call('ZADD', KEYS[1], ARGV[i + 1], ARGV[i]) "
                     + "end "
@@ -62,42 +84,81 @@ public class UserCouponCacheService {
 
     private final StringRedisTemplate stringRedisTemplate;
     private final UserCouponMapper userCouponMapper;
+    private final CacheReadMetrics metrics;
+    private enum ReadPath { DATABASE, CHECK_EMPTY }
+
+    private final Cache<Long, ReadPath> readHints = Caffeine.newBuilder()
+            .maximumSize(10_000)
+            .expireAfterWrite(Duration.ofSeconds(30))
+            .build();
 
     public List<UserCoupon> listUnusedCoupons(Long userId, LocalDateTime now) {
         if (userId == null) {
             return List.of();
         }
+        ReadPath path = readHints.getIfPresent(userId);
+        if (path == ReadPath.DATABASE) {
+            metrics.wallet(Outcome.DIRECT);
+            var current = loadWallet(userId, now, null);
+            if (current.isEmpty()) {
+                readHints.asMap().remove(userId, path);
+            }
+            return current;
+        }
         String key = RedisKey.userUnusedCouponZSet(userId);
         String epochKey = RedisKey.userUnusedCouponEpoch(userId);
-        long nowEpoch = now.atZone(ZoneId.systemDefault()).toEpochSecond();
+        List<Long> ids = null;
+        String observedEpoch = null;
         try {
-            List<?> rawMembers = stringRedisTemplate.execute(
-                    READ_ZSET_SCRIPT,
-                    List.of(key),
-                    String.valueOf(nowEpoch),
-                    SENTINEL_SCORE,
-                    String.valueOf(EMPTY_TTL.toSeconds()));
-            if (rawMembers != null && !rawMembers.isEmpty() && !MISS_MARKER.equals(String.valueOf(rawMembers.get(0)))) {
-                List<Long> ids = parseCouponIds(rawMembers);
-                if (ids.isEmpty()) {
+            if (path == ReadPath.CHECK_EMPTY) {
+                var members = stringRedisTemplate.opsForZSet().range(key, 0, 1);
+                if (members != null && members.size() == 1 && members.contains(EMPTY_SENTINEL)) {
+                    metrics.wallet(Outcome.REMOTE);
+                    metrics.wallet(Outcome.EMPTY);
                     return List.of();
                 }
-                List<UserCoupon> hits = userCouponMapper.selectList(new LambdaQueryWrapper<UserCoupon>()
-                        .eq(UserCoupon::getUserId, userId)
-                        .in(UserCoupon::getId, ids)
-                        .eq(UserCoupon::getStatus, CouponEnums.COUPON_UNUSED)
-                        .gt(UserCoupon::getExpireTime, now)
-                        .orderByAsc(UserCoupon::getExpireTime));
-                return hits == null ? List.of() : hits;
+                readHints.asMap().remove(userId, path);
             }
-            String observedEpoch = currentEpoch(epochKey);
-            List<UserCoupon> fresh = queryUnusedFromDb(userId, now);
-            writeCacheQuietly(key, epochKey, observedEpoch, fresh);
-            return fresh;
+            long nowEpoch = now.atZone(ZoneId.systemDefault()).toEpochSecond();
+            List<?> rawMembers = stringRedisTemplate.execute(
+                    READ_ZSET_SCRIPT,
+                    List.of(key, epochKey),
+                    String.valueOf(nowEpoch),
+                    SENTINEL_SCORE,
+                    String.valueOf(EMPTY_TTL.toSeconds()), newEpoch(), String.valueOf(EPOCH_TTL_SECONDS));
+            if (rawMembers == null || rawMembers.isEmpty()) {
+                metrics.wallet(Outcome.READ_ERROR);
+            } else if (MISS_MARKER.equals(String.valueOf(rawMembers.get(0)))) {
+                if (rawMembers.size() == 2 && rawMembers.get(1) instanceof String epoch && !epoch.isBlank()) {
+                    observedEpoch = epoch;
+                } else {
+                    metrics.wallet(Outcome.INVALID);
+                }
+            } else if (rawMembers.size() > MAX_INDEXED_COUPONS || DIRECT.equals(String.valueOf(rawMembers.get(0)))) {
+                metrics.wallet(Outcome.LARGE);
+            } else {
+                ids = parseCouponIds(rawMembers);
+                metrics.wallet(ids == null ? Outcome.INVALID : Outcome.REMOTE);
+            }
         } catch (Exception e) {
+            metrics.wallet(Outcome.READ_ERROR);
             log.warn("读取用户可用券 ZSet 缓存失败，降级查询 DB userId={}", userId, e);
-            return queryUnusedFromDb(userId, now);
         }
+        if (ids != null && ids.isEmpty()) {
+            readHints.asMap().putIfAbsent(userId, ReadPath.CHECK_EMPTY);
+            metrics.wallet(Outcome.EMPTY);
+            return List.of();
+        }
+        var coupons = loadWallet(userId, now, ids);
+        if (!coupons.isEmpty()) {
+            readHints.put(userId, ReadPath.DATABASE);
+        }
+        if (observedEpoch != null && coupons.size() <= MAX_INDEXED_COUPONS) {
+            writeCacheQuietly(key, epochKey, observedEpoch, coupons);
+        } else if (observedEpoch != null) {
+            metrics.wallet(Outcome.LARGE);
+        }
+        return coupons;
     }
 
     public void evictUnusedCoupons(Long userId) {
@@ -107,6 +168,7 @@ public class UserCouponCacheService {
         try {
             evictIndex(userId);
         } catch (Exception e) {
+            metrics.wallet(Outcome.EVICTION_ERROR);
             log.warn("清理用户可用券缓存失败 userId={}", userId, e);
         }
     }
@@ -117,23 +179,123 @@ public class UserCouponCacheService {
         }
     }
 
+    public void evictIssuedWallet(long userId) {
+        if (!Long.valueOf(1L).equals(evictIndex(userId))) {
+            throw new IllegalStateException("Issued coupon wallet invalidation unconfirmed");
+        }
+    }
+
+    public void evictIssuedWallets(List<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) {
+            return;
+        }
+        if (userIds.size() == 1) {
+            evictIssuedWallet(userIds.get(0));
+            return;
+        }
+        for (Long userId : userIds) {
+            readHints.invalidate(userId);
+        }
+        if (!evictIndexBatch(userIds)) {
+            for (Long userId : userIds) {
+                evictIssuedWallet(userId);
+            }
+        }
+    }
+
+    public void evictUnusedCouponsBatch(List<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) {
+            return;
+        }
+        if (userIds.size() == 1) {
+            evictUnusedCoupons(userIds.get(0));
+            return;
+        }
+        var valid = userIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (valid.isEmpty()) {
+            return;
+        }
+        for (Long userId : valid) {
+            readHints.invalidate(userId);
+        }
+        try {
+            if (!evictIndexBatch(valid)) {
+                for (Long userId : valid) {
+                    evictUnusedCoupons(userId);
+                }
+            }
+        } catch (Exception e) {
+            metrics.wallet(Outcome.EVICTION_ERROR);
+            log.warn("批量清理用户可用券缓存失败 count={}", valid.size(), e);
+        }
+    }
+
+    private boolean evictIndexBatch(List<Long> userIds) {
+        var keys = new ArrayList<String>(userIds.size() * 2);
+        var args = new Object[userIds.size() + 2];
+        args[0] = String.valueOf(EPOCH_TTL_SECONDS);
+        args[1] = String.valueOf(userIds.size());
+        for (int index = 0; index < userIds.size(); index++) {
+            long userId = userIds.get(index);
+            keys.add(RedisKey.userUnusedCouponZSet(userId));
+            keys.add(RedisKey.userUnusedCouponEpoch(userId));
+            args[index + 2] = newEpoch();
+        }
+        try {
+            Long applied = stringRedisTemplate.execute(EVICT_ZSET_BATCH_SCRIPT, keys, args);
+            if (!Long.valueOf(userIds.size()).equals(applied)) {
+                throw new IllegalStateException("Issued coupon wallet invalidation unconfirmed");
+            }
+            return true;
+        } catch (RuntimeException failure) {
+            if (isCrossSlot(failure)) {
+                return false;
+            }
+            throw failure;
+        }
+    }
+
+    private static boolean isCrossSlot(Throwable error) {
+        for (Throwable current = error; current != null; current = current.getCause()) {
+            String message = current.getMessage();
+            if (message != null && message.contains("CROSSSLOT")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Long evictIndex(long userId) {
+        readHints.invalidate(userId);
         return stringRedisTemplate.execute(EVICT_ZSET_SCRIPT,
                 List.of(RedisKey.userUnusedCouponZSet(userId), RedisKey.userUnusedCouponEpoch(userId)),
-                String.valueOf(EPOCH_TTL_SECONDS));
+                String.valueOf(EPOCH_TTL_SECONDS), newEpoch());
     }
 
-    private String currentEpoch(String epochKey) {
-        String raw = stringRedisTemplate.opsForValue().get(epochKey);
-        return raw == null || raw.isBlank() ? "0" : raw;
+    private static String newEpoch() {
+        return Long.toString(ThreadLocalRandom.current().nextLong(1L << 60, 1L << 62));
     }
 
-    private List<UserCoupon> queryUnusedFromDb(Long userId, LocalDateTime now) {
-        List<UserCoupon> list = userCouponMapper.selectList(new LambdaQueryWrapper<UserCoupon>()
+    private List<UserCoupon> loadWallet(Long userId, LocalDateTime now, List<Long> ids) {
+        metrics.wallet(Outcome.DATABASE);
+        try {
+            return queryUnusedFromDb(userId, now, ids);
+        } catch (RuntimeException failure) {
+            metrics.wallet(Outcome.DATABASE_ERROR);
+            throw failure;
+        }
+    }
+
+    private List<UserCoupon> queryUnusedFromDb(Long userId, LocalDateTime now, List<Long> ids) {
+        var query = new LambdaQueryWrapper<UserCoupon>()
                 .eq(UserCoupon::getUserId, userId)
                 .eq(UserCoupon::getStatus, CouponEnums.COUPON_UNUSED)
                 .gt(UserCoupon::getExpireTime, now)
-                .orderByAsc(UserCoupon::getExpireTime));
+                .orderByAsc(UserCoupon::getExpireTime, UserCoupon::getId);
+        if (ids != null) {
+            query.in(UserCoupon::getId, ids);
+        }
+        List<UserCoupon> list = userCouponMapper.selectList(query);
         return list == null ? List.of() : list;
     }
 
@@ -156,8 +318,14 @@ public class UserCouponCacheService {
                     args.add(String.valueOf(score));
                 }
             }
-            stringRedisTemplate.execute(POPULATE_ZSET_SCRIPT, List.of(key, epochKey), args.toArray());
+            var applied = stringRedisTemplate.execute(POPULATE_ZSET_SCRIPT, List.of(key, epochKey), args.toArray());
+            if (Long.valueOf(0).equals(applied)) {
+                metrics.wallet(Outcome.STALE_FILL);
+            } else if (!Long.valueOf(1).equals(applied)) {
+                metrics.wallet(Outcome.WRITE_ERROR);
+            }
         } catch (Exception e) {
+            metrics.wallet(Outcome.WRITE_ERROR);
             log.warn("回填用户可用券 ZSet 缓存失败 key={}", key, e);
         }
     }
@@ -170,9 +338,13 @@ public class UserCouponCacheService {
                 continue;
             }
             try {
-                ids.add(Long.valueOf(member));
+                long id = Long.parseLong(member);
+                if (id <= 0) {
+                    return null;
+                }
+                ids.add(id);
             } catch (NumberFormatException ignored) {
-                log.warn("忽略异常 ZSet 成员 member={}", member);
+                return null;
             }
         }
         return ids;

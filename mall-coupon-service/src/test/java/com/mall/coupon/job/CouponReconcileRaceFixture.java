@@ -14,6 +14,7 @@ import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponTemplateService;
@@ -146,7 +147,7 @@ public final class CouponReconcileRaceFixture {
         assertNotNull(beforeRevision);
         var paused = new PausedReconcileScript(redis);
         var review = new CouponStockReconcileJob(templates, coupons, redis, context.getBean(RedissonClient.class),
-                paused, context.getBean(BusinessMetrics.class), 50);
+                paused, context.getBean(BusinessMetrics.class), context.getBean(CouponIssueMapper.class), 50);
         var executor = Executors.newSingleThreadExecutor();
         var result = executor.submit(() -> review.reconcileSingle(template, now));
         try {

@@ -2,6 +2,10 @@ server:
   port: ${SERVER_PORT:8081}
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 4
   application:
     name: mall-coupon-service
   cloud:
@@ -47,6 +51,9 @@ spring:
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
       properties:
         enable.idempotence: true
+        linger.ms: 5
+        batch.size: 65536
+        max.block.ms: 500
         max.in.flight.requests.per.connection: 5
         interceptor.classes: com.mall.common.trace.TraceKafkaProducerInterceptor
     consumer:
@@ -55,13 +62,15 @@ spring:
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
       properties:
         spring.json.trusted.packages: com.mall.common.message
+        fetch.min.bytes: 16384
+        fetch.max.wait.ms: 30
       enable-auto-commit: false
       auto-offset-reset: earliest
       max-poll-records: 200
     listener:
       ack-mode: batch
       type: batch
-      concurrency: 4
+      concurrency: 2
   jackson:
     date-format: yyyy-MM-dd HH:mm:ss
     time-zone: GMT+8
@@ -93,8 +102,11 @@ management:
       enabled: true
   metrics:
     distribution:
+      slo:
+        mall.internal.http: 20ms,50ms,100ms,250ms,500ms,1s,3s
       percentiles-histogram:
         http.server.requests: true
+        jvm.gc.pause: true
     tags:
       application: ${spring.application.name}
 

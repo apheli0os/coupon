@@ -45,12 +45,12 @@ groups:
           summary: "秒杀 p99 延迟超过 500ms"
 
       - alert: CouponClaimStalled
-        expr: rate(mall_coupon_claim_success_total[5m]) == 0
+        expr: (sum(increase(mall_coupon_claim_success_total[5m])) == 0) and (sum(increase(http_server_requests_seconds_count{application="mall-coupon-service",method="POST",uri=~"/api/coupon/claim/.+"}[5m])) > 0)
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "领券成功数 10 分钟为零"
-          description: "检查 Kafka 消费者是否积压、券模板是否都已发完"
+          summary: "领券预扣或受理计数 10 分钟无增长"
+          description: "核对请求拒绝、模板余量和投递情况，实际到账另查发行确认"
 
       - alert: CouponStockReconcileDriftAlert
         expr: increase(mall_coupon_reconcile_alert_total[5m]) > 0
@@ -67,6 +67,14 @@ groups:
         annotations:
           summary: "优惠券库存对账频繁自动修复"
           description: "15 分钟内连续多次触发对账自动修复，需排查扣减或补偿链路"
+
+      - alert: PaymentRecoveryWriteFailure
+        expr: sum by (operation) (increase(mall_order_recovery_write_failures_total[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "支付或退款恢复写回失败"
+          description: "核查 {{ $labels.operation }} 的数据库连接、渠道凭证、商户账本与退款消息待办，按原订单号确认最终状态"
 
       - alert: CouponRefundDeadLetterWriteFailed
         expr: sum(increase(mall_coupon_refund_dlq_total{result="failed"}[5m])) > 0
@@ -133,3 +141,166 @@ groups:
         annotations:
           summary: "Kafka 分区 ISR 不足 2"
           description: "min.insync.replicas=2 不满足，acks=all 生产将失败（单机 demo 可忽略）"
+
+  - name: mall-durable-admission
+    rules:
+      - alert: OrderChainFrequentRebalances
+        expr: max by (application, instance, consumer_group) (label_replace(increase(kafka_consumer_coordinator_rebalance_total{client_id=~"consumer-(order-admission-v2|order-seckill-consumer|seckill-sold-counter)-group(-peer)?-[0-9]+"}[5m]), "consumer_group", "$1", "client_id", "consumer-(.+-group(-peer)?)-[0-9]+")) >= 4
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.application }} 实例 {{ $labels.instance }} 的 {{ $labels.consumer_group }} 频繁再均衡"
+          description: "核对滚动发布、心跳、长时间 GC 及 broker 连接。检查已分配分区和待确认回执，必要时回调消费者会话超时"
+      - alert: AdmissionBacklogUnavailable
+        expr: (mall_seckill_admission_backlog_healthy == 0) and on(instance) (mall_seckill_admission_backlog_enforcing == 1)
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "实例 {{ $labels.instance }} 的受理积压检查未恢复"
+          description: "核对最老待确认回执、采样异常和建单消费位点，恢复前保留原请求键"
+      - alert: AdmissionRecordIsolated
+        expr: max(mall_seckill_admission_isolated_scopes) > 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "建单失败导致部分活动暂停受理"
+          description: "关联 seckill_admission_isolation 与待确认回执，按死信分区和位点定位失败原因"
+      - alert: RepeatedIsolatedOrderRetry
+        expr: sum(increase(mall_seckill_admission_isolated_retries_total[5m])) >= 3
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "隔离建单持续重试"
+          description: "核对消费组 order-admission-v2-retry-group 和 seckill-admission-v2.retry.DLQ，勿将故障订单反复送回主主题"
+      - alert: DurablePublisherDeferred
+        expr: sum by (stage) (increase(mall_seckill_admission_deferred_total[5m])) > 0
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "投递任务转入 SQL 租约恢复，阶段 {{ $labels.stage }}"
+      - alert: AdmissionRetryUpdateFailed
+        expr: sum(increase(mall_seckill_admission_expedite_errors_total[5m])) > 0
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: "回执重试时间更新失败，请核对数据库连接池和投递租约"
+      - alert: AdmissionQueueOverflow
+        expr: sum by (reason) (rate(mall_seckill_admission_queue_overflow_total[2m])) > 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "活动排队持续触及保护阈值，原因 {{ $labels.reason }}"
+      - alert: OrderSweepFailures
+        expr: sum by (stage) (increase(mall_order_sweep_failed_total[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "关单或库存补偿失败，阶段 {{ $labels.stage }}"
+          description: "核对过期未支付订单、stock_restored=0 的取消单和库存服务可用性"
+      - alert: OrderSweepSustainedBacklog
+        expr: sum by (stage) (increase(mall_order_sweep_saturated_total[5m])) >= 3
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "扫描多次用满单轮预算，阶段 {{ $labels.stage }}"
+
+  - name: mall-delivery-health
+    rules:
+      - record: mall:delivery_assigned_partitions:sum
+        expr: sum by (application, instance, consumer_group) (label_replace(kafka_consumer_coordinator_assigned_partitions{client_id=~"consumer-(order-admission-v2-group(-peer)?|order-seckill-consumer-group|order-kafka-durable-v1-group|seckill-sold-counter-group(-peer)?)-[0-9]+"}, "consumer_group", "$1", "client_id", "consumer-(.+)-[0-9]+"))
+      - alert: PurchasePartitionsConcentrated
+        expr: (count by (application, consumer_group) (mall:delivery_assigned_partitions:sum) > 1) and (count by (application, consumer_group) (mall:delivery_assigned_partitions:sum > 0) == 1)
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "消费组 {{ $labels.consumer_group }} 多个实例中仅有一个持有分区"
+          description: "按组核对每实例分区数、并发设置及活跃副本数。检查是否存在可以查单但没有消费分区的空闲副本。"
+      - alert: PurchaseDeliveryUnavailable
+        expr: max by (stage) (mall_gateway_delivery_ready) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "交易阶段 {{ $labels.stage }} 无完整可用的消费组"
+      - alert: PurchaseEntryUnavailable
+        expr: max(mall_gateway_adaptive_kafka_admitting) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "所有网关的抢购入口均未完全开放，请检查消费进度及试探放行量"
+      - alert: PurchasePeerDegraded
+        expr: (mall_gateway_delivery_ready == 0) and on (stage, instance) (max by (stage, instance) (mall_gateway_delivery_ready) == 1)
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "备用容量不足，检查 {{ $labels.group }} 的分区归属和位点"
+      - alert: PurchaseSamplingFailed
+        expr: increase(mall_gateway_adaptive_kafka_sample_errors_total[2m]) >= 3 or increase(mall_gateway_delivery_sample_errors_total[2m]) >= 3 or mall_gateway_adaptive_kafka_sample_age_ms > 5000
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "网关 {{ $labels.instance }} 的交易证据连续采集失败或过期"
+
+  - name: mall-coupon-issuance
+    rules:
+      - alert: CouponIssueConfirmationStalled
+        expr: max(mall_coupon_issue_oldest_pending_ms) > 60000
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "领券发行已超过一分钟未完成到账确认"
+          description: "检查用户分片写入、发行库提交、回查冲突和恢复租约"
+      - alert: CouponIssueEvidenceConflict
+        expr: sum(increase(mall_coupon_issue_operations_total{outcome="conflict"}[5m])) > 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "领券出现归属、额度或历史凭据冲突"
+      - alert: CouponIssueSamplingStale
+        expr: time() - mall_coupon_issue_sample_timestamp_seconds > 90
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "实例 {{ $labels.instance }} 的领券积压数据过期"
+      - alert: CouponIssueRecoveryErrors
+        expr: sum by (outcome) (increase(mall_coupon_issue_operations_total{outcome=~"cleanup_failed|recovery_error|dispatch_failed|reindexed"}[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "领券 {{ $labels.outcome }} 发生异常，按原领取号核对"
+      - alert: CouponStockProjectionBehind
+        expr: max(mall_coupon_stock_increase_oldest_pending_ms) > 60000
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "增发已入账，库存投影仍未确认"
+      - alert: CouponStockProjectionUnavailable
+        expr: mall_coupon_stock_increase_pending < 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "增发恢复任务无法确认待办数量"
+      - alert: DetailCacheFallbackSaturated
+        expr: sum by (job, instance) (increase(mall_cache_events_total{cache="detail",outcome="fallback_busy"}[5m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "实例 {{ $labels.instance }} 的详情缓存降级回源已达到并发上限"
+          description: "检查 Redis 读失败、数据库连接池和详情请求错误率，避免直接放大回源流量"
+
+  - name: mall-kafka-durable
+    interval: 5s
+    rules:
+      - alert: KafkaDurableProtectionUnhealthy
+        expr: mall_seckill_kafka_durable_protection_healthy == 0
+        for: 10s
+        labels: {severity: critical}
+        annotations:
+          summary: "Kafka durable topic protection failed on {{ $labels.instance }}"
+      - alert: KafkaDurableConflictDetected
+        expr: |
+          increase(mall_seckill_kafka_durable_operations_total{outcome=~"conflict_quarantined|redis_mark_acked_diverged|fence_mismatch"}[5m]) > 0
+          or increase(mall_order_kafka_durable_consume_total{outcome=~"quarantined|missing_reservation_recovered"}[5m]) > 0
+        for: 0s
+        labels: {severity: critical}
+        annotations:
+          summary: "Kafka durable {{ $labels.outcome }} detected on {{ $labels.instance }}"

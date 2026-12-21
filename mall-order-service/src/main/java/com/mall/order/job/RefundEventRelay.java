@@ -28,6 +28,8 @@ public class RefundEventRelay {
     private final Counter acknowledged;
     private final Counter failed;
     private final Counter missingOrder;
+    private final Counter backoffFailures;
+    private final Counter ackFailures;
 
     public RefundEventRelay(LocalPaymentMapper payments, SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
                             MeterRegistry meters) {
@@ -37,6 +39,8 @@ public class RefundEventRelay {
         acknowledged = meters.counter(METRIC, "result", "ack");
         failed = meters.counter(METRIC, "result", "failed");
         missingOrder = meters.counter(METRIC, "result", "missing_order");
+        backoffFailures = meters.counter("mall.order.recovery.write.failures", "operation", "refund_backoff");
+        ackFailures = meters.counter("mall.order.recovery.write.failures", "operation", "refund_ack");
     }
 
     @Scheduled(fixedDelayString = "${mall.local-payments.refund-relay-ms:1000}")
@@ -45,7 +49,7 @@ public class RefundEventRelay {
         for (var task : payments.dueRefundEvents()) {
             var event = resolve(task);
             if (event == null) {
-                payments.retryRefundEvent(task.userId(), task.orderId());
+                persistOutcome(task.userId(), task.orderId(), false);
             } else {
                 events.add(event);
             }
@@ -54,11 +58,21 @@ public class RefundEventRelay {
         var sends = events.stream().map(this::send).toList();
         for (int index = 0; index < events.size(); index++) {
             var event = events.get(index);
-            if (sends.get(index).join()) {
-                payments.deliveredRefund(event.getUserId(), event.getOrderId());
+            persistOutcome(event.getUserId(), event.getOrderId(), sends.get(index).join());
+        }
+    }
+
+    private void persistOutcome(long userId, String orderId, boolean sent) {
+        try {
+            if (sent) {
+                payments.deliveredRefund(userId, orderId);
             } else {
-                payments.retryRefundEvent(event.getUserId(), event.getOrderId());
+                payments.retryRefundEvent(userId, orderId);
             }
+        } catch (RuntimeException failure) {
+            log.warn("Refund event write failed orderId={} acknowledged={} cause={}",
+                    orderId, sent, failure.getClass().getSimpleName());
+            (sent ? ackFailures : backoffFailures).increment();
         }
     }
 

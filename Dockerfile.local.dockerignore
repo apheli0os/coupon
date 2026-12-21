@@ -1,0 +1,5 @@
+**
+!mall-gateway/target/*.jar
+!mall-coupon-service/target/*.jar
+!mall-order-service/target/*.jar
+!mall-seckill-service/target/*.jar

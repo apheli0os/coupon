@@ -172,6 +172,8 @@ public final class CouponExpirationFixture {
             jdbc.execute("CREATE TABLE coupon_settlement_" + i + " (user_id BIGINT)");
         }
         jdbc.execute("CREATE TABLE coupon_template (id BIGINT)");
+        jdbc.execute("CREATE TABLE coupon_claim_issue (claim_id BIGINT PRIMARY KEY)");
+        jdbc.execute("CREATE TABLE coupon_stock_operation (operation_id VARCHAR(36) PRIMARY KEY)");
         jdbc.execute("CREATE TABLE coupon_template_audit_log (id BIGINT)");
         jdbc.execute("CREATE TABLE coupon_merchant_account (user_id BIGINT)");
     }
@@ -483,7 +485,7 @@ public final class CouponExpirationFixture {
     }
 
     private CouponServiceImpl service(UserCouponMapper mapper) {
-        return new CouponServiceImpl(null, mapper, null, null, null, null, null, null, logical);
+        return new CouponServiceImpl(null, mapper, null, null, logical);
     }
 
     private record Row(long id, long user, LocalDateTime expiry, int status) {

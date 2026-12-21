@@ -2,7 +2,9 @@
 EXTENDS Naturals, FiniteSets
 CONSTANTS Users, Total
 VARIABLES phase, owners, orderStatus, remaining, inFlight, imported, available, projected, pending, waitingFinish
-vars == <<phase, owners, orderStatus, remaining, inFlight, imported, available, projected, pending, waitingFinish>>
+VARIABLES oldKeys, sourceKeys, archivedKeys
+vars == <<phase, owners, orderStatus, remaining, inFlight, imported, available, projected, pending, waitingFinish,
+          oldKeys, sourceKeys, archivedKeys>>
 Eligible(user) == orderStatus[user] \in {"unpaid", "paid"}
 OrderOwners == {u \in Users : Eligible(u)}
 Init ==
@@ -11,6 +13,7 @@ Init ==
   /\ remaining \in 0..Total /\ inFlight \in BOOLEAN
   /\ imported = {} /\ available = 0 /\ projected = FALSE
   /\ pending = FALSE /\ waitingFinish = FALSE
+  /\ oldKeys \in SUBSET Users /\ sourceKeys = oldKeys /\ archivedKeys = {}
 Freeze ==
   /\ phase = "legacy" /\ phase' = "frozen"
   /\ UNCHANGED <<owners, orderStatus, remaining, inFlight, imported, available, projected, pending, waitingFinish>>
@@ -39,7 +42,18 @@ FinishRetry ==
 EndExpired ==
   /\ phase = "staged" /\ pending /\ phase' = "ended" /\ pending' = FALSE
   /\ UNCHANGED <<owners, orderStatus, remaining, inFlight, imported, available, projected, waitingFinish>>
-Next == Freeze \/ CommitLedger \/ Install \/ LoseProjection \/ Publish \/ BeginRetry \/ FinishRetry \/ EndExpired \/ UNCHANGED vars
+ArchiveAndCommit ==
+  /\ CommitLedger /\ sourceKeys = oldKeys
+  /\ archivedKeys' = sourceKeys /\ UNCHANGED <<sourceKeys, oldKeys>>
+LoseRedisKeys ==
+  /\ phase \in {"staged", "managed", "ended"}
+  /\ sourceKeys' \in SUBSET sourceKeys
+  /\ UNCHANGED <<phase, owners, orderStatus, remaining, inFlight, imported, available, projected, pending, waitingFinish,
+                  oldKeys, archivedKeys>>
+Next == ArchiveAndCommit \/ LoseRedisKeys \/ UNCHANGED vars
+        \/ ((Freeze \/ Install \/ LoseProjection \/ Publish \/ BeginRetry \/ FinishRetry \/ EndExpired)
+             /\ UNCHANGED <<oldKeys, sourceKeys, archivedKeys>>)
+PreserveLegacyKeys == phase \in {"staged", "managed", "ended"} => archivedKeys = oldKeys
 EvidenceMatches == phase \in {"staged", "managed", "ended"} => imported = OrderOwners /\ imported = owners /\ ~inFlight
 Conserved == phase \in {"staged", "managed", "ended"} => available + Cardinality(imported) = Total
 ClosedBeforeProof == phase \in {"legacy", "frozen"} => available = 0 /\ imported = {}

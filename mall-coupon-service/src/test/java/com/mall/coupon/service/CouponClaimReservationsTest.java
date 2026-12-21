@@ -10,6 +10,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.RedisScript;
 
 import java.util.List;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -23,6 +24,37 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class CouponClaimReservationsTest {
+    @Test
+    void boundsTrackedLuaBatchesAndPreservesTokenIdentityAndOrder() {
+        var scripts = mock(LuaScriptExecutor.class);
+        var reservations = new CouponClaimReservations(scripts, mock(), new ObjectMapper());
+        var messages = IntStream.range(0, 200).mapToObj(i -> {
+            var row = new CouponClaimMessage();
+            row.setTemplateId(20L);
+            row.setId(9007199254740993L + i);
+            return row;
+        }).toList();
+        when(scripts.execute(eq(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RESOLVE), anyList(), any(Object[].class)))
+                .thenAnswer(call -> {
+                    List<String> keys = call.getArgument(1);
+                    var args = (Object[]) call.getRawArguments()[2];
+                    assertTrue(keys.size() <= 66);
+                    assertEquals(keys.size(), args.length);
+                    assertEquals(RedisKey.couponClaimPayloads(20L), keys.get(0));
+                    assertEquals(RedisKey.couponClaimsDue(20L), keys.get(1));
+                    for (int i = 2; i < args.length; i++) {
+                        assertEquals(RedisKey.couponClaimToken(20L, (Long) args[i]), keys.get(i));
+                    }
+                    return java.util.Collections.nCopies(keys.size() - 2, 1L);
+                });
+        assertEquals(messages, reservations.claimBatch(messages));
+        reservations.completeBatch(messages);
+        verify(scripts, org.mockito.Mockito.times(8))
+                .execute(eq(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RESOLVE), anyList(), any(Object[].class));
+        messages.get(199).setTemplateId(21L);
+        assertThrows(IllegalArgumentException.class, () -> reservations.claimBatch(messages));
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     void preservesSnowflakeIdAndBindsRecoveryToTheOriginalTemplate() throws Exception {

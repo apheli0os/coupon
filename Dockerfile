@@ -16,4 +16,4 @@ COPY --from=builder /build/${MODULE}/target/${MODULE}-1.0.0-SNAPSHOT.jar /app/ap
 # 以 root 运行保证本地/生产可启动。生产可改为预建可写日志目录 + JAVA_OPTS 指定 -Duser.home。
 EXPOSE 8080 8081 8082 8083
 ENV JAVA_OPTS="-Xms256m -Xmx512m -XX:+UseG1GC"
-ENTRYPOINT ["sh", "-c", "java $JAVA_OPTS -jar /app/app.jar"]
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]

@@ -1,0 +1,66 @@
+---- MODULE KafkaFenceReadSharing ----
+EXTENDS Naturals
+
+Tickets == 1..3
+Partitions == 1..2
+Watermarks == [p \in Partitions |-> 0]
+VARIABLES logEnd, issued, requestedAt, cutoff, captured, syncedThrough, observed, answers, reporting
+vars == <<logEnd, issued, requestedAt, cutoff, captured, syncedThrough, observed, answers, reporting>>
+
+Init ==
+    /\ logEnd = Watermarks /\ issued = 0
+    /\ requestedAt = [i \in Tickets |-> Watermarks]
+    /\ cutoff = 0 /\ captured = Watermarks
+    /\ syncedThrough = 0 /\ observed = Watermarks
+    /\ answers = [i \in Tickets |-> Watermarks]
+    /\ reporting = {}
+
+Append(p) ==
+    /\ logEnd[p] < 2
+    /\ logEnd' = [logEnd EXCEPT ![p] = @ + 1]
+    /\ UNCHANGED <<issued, requestedAt, cutoff, captured, syncedThrough, observed, answers, reporting>>
+
+Issue ==
+    /\ issued < 3 /\ issued' = issued + 1
+    /\ requestedAt' = [requestedAt EXCEPT ![issued + 1] = logEnd]
+    /\ UNCHANGED <<logEnd, cutoff, captured, syncedThrough, observed, answers, reporting>>
+
+Start ==
+    /\ cutoff = 0 /\ syncedThrough < issued
+    /\ cutoff' = issued /\ captured' = logEnd
+    /\ UNCHANGED <<logEnd, issued, requestedAt, syncedThrough, observed, answers, reporting>>
+
+Complete(parts) ==
+    /\ cutoff > 0 /\ cutoff' = 0
+    /\ IF parts = Partitions THEN
+           /\ syncedThrough' = cutoff /\ observed' = captured
+       ELSE UNCHANGED <<syncedThrough, observed>>
+    /\ UNCHANGED <<logEnd, issued, requestedAt, captured, answers, reporting>>
+
+Reply(i) ==
+    /\ i <= syncedThrough /\ answers[i] = Watermarks
+    /\ answers' = [answers EXCEPT ![i] = [p \in Partitions |-> observed[p] + 1]]
+    /\ reporting' = reporting \cup {i}
+    /\ UNCHANGED <<logEnd, issued, requestedAt, cutoff, captured, syncedThrough, observed>>
+
+FinishMeasurement(i) ==
+    /\ i \in reporting
+    /\ reporting' = reporting \ {i}
+    /\ UNCHANGED <<logEnd, issued, requestedAt, cutoff, captured, syncedThrough, observed, answers>>
+
+Next ==
+    \/ Issue \/ Start
+    \/ \E p \in Partitions : Append(p)
+    \/ \E parts \in SUBSET Partitions : Complete(parts)
+    \/ \E i \in Tickets : Reply(i)
+    \/ \E i \in Tickets : FinishMeasurement(i)
+
+Spec == Init /\ [][Next]_vars
+FreshRead == \A i \in Tickets : answers[i] # Watermarks =>
+    /\ i <= syncedThrough
+    /\ \A p \in Partitions : answers[i][p] >= requestedAt[i][p] + 1
+NoEarlyJoin == cutoff = 0 \/ (syncedThrough < cutoff /\ cutoff <= issued)
+MeasuredAfterDecision == \A i \in reporting : answers[i] # Watermarks /\ i <= syncedThrough
+StableReply == \A i \in Tickets : answers[i] # Watermarks => answers'[i] = answers[i]
+NoRewriteDuringMeasurement == [][StableReply]_vars
+====

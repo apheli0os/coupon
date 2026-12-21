@@ -7,6 +7,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
+import com.mall.common.idempotent.NoDuplicateSubmit;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.cache.CouponTemplateBloomFilter;
@@ -15,7 +16,9 @@ import com.mall.coupon.domain.dto.CouponTemplatePageQueryDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.vo.CouponStockReceipt;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.CouponStockOperations;
 import com.mall.coupon.service.CouponTemplateAuditService;
 import com.mall.coupon.service.CouponMerchantAccess;
 import com.mall.coupon.service.CouponTemplateService;
@@ -52,6 +55,7 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     private final CouponTemplateBloomFilter bloomFilter;
     private final CouponTemplateAuditService auditService;
     private final CouponMerchantAccess access;
+    private final CouponStockOperations stockOperations;
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -199,47 +203,17 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     }
 
     @Override
+    @NoDuplicateSubmit(unlockOnFinish = true)
     public void increaseStock(Long templateId, int delta) {
-        if (delta <= 0) {
-            throw new BizException(ResultCode.PARAM_ERROR, "增发数量必须大于 0");
+        stockOperations.increase(templateId, delta, null);
+    }
+
+    @Override
+    public CouponStockReceipt increaseStock(Long templateId, int delta, String requestKey) {
+        if (requestKey == null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "须提供 Idempotency-Key");
         }
-        RLock lock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
-        boolean locked = false;
-        try {
-            locked = lock.tryLock(3, 10, TimeUnit.SECONDS);
-            if (!locked) {
-                throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
-            }
-            LocalDateTime now = LocalDateTime.now();
-            transactionTemplate.executeWithoutResult(txStatus -> {
-                CouponTemplate t = templateMapper.selectById(templateId);
-                if (t == null) {
-                    throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
-                }
-                if (Integer.valueOf(CouponEnums.TEMPLATE_ENDED).equals(t.getStatus())
-                        || !t.getEndTime().isAfter(now)) {
-                    throw new BizException(ResultCode.COUPON_ENDED, "活动已结束，无法增发库存");
-                }
-                int updated = templateMapper.increaseTotal(templateId, delta);
-                if (updated == 0) {
-                    throw new BizException(ResultCode.COUPON_ENDED, "活动已结束，无法增发库存");
-                }
-            });
-            luaExecutor.execute(
-                    LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT,
-                    List.of(RedisKey.couponStock(templateId)),
-                    delta);
-            multiLevelCache.invalidate(RedisKey.couponTemplateCache(templateId));
-            auditService.record(templateId, "INCREASE_STOCK", "delta=" + delta);
-            log.info("优惠券模板动态增发库存成功 templateId={} delta={}", templateId, delta);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
-        } finally {
-            if (locked && lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
-        }
+        return stockOperations.increase(templateId, delta, requestKey);
     }
 
     @Override
@@ -309,7 +283,7 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     private long publishInventory(long template, String phase, boolean fresh, int total, long ttl) {
         List<String> keys = List.of(RedisKey.couponStock(template), RedisKey.couponStatus(template),
                 RedisKey.couponClaimHash(template), RedisKey.couponClaimPayloads(template),
-                RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template));
+                RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template), RedisKey.couponStockTotal(template));
         long[] result = luaExecutor.parse(luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH,
                 keys, phase, fresh ? 1 : 0, total, ttl));
         if (result[0] != 1) {

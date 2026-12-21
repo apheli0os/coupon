@@ -1,5 +1,6 @@
 package com.mall.seckill.service;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -8,6 +9,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
@@ -15,16 +18,23 @@ final class ActivityBatchCoalescer<T, R> {
     private final ConcurrentHashMap<Long, ArrayDeque<Waiter<T, R>>> queues = new ConcurrentHashMap<>();
 
     R submit(long activityId, T item, int batchSize, Function<List<T>, List<R>> process) {
+        return submit(activityId, item, batchSize, 192, Duration.ofSeconds(2), process);
+    }
+
+    R submit(long activityId, T item, int batchSize, int capacity, Duration timeout, Function<List<T>, List<R>> process) {
         var waiter = new Waiter<T, R>(item);
         queues.compute(activityId, (id, queue) -> {
             if (queue == null) {
                 waiter.turn.complete(Turn.INITIAL);
                 return new ArrayDeque<>();
             }
+            if (queue.size() >= capacity) {
+                throw new QueueRejected(false);
+            }
             queue.addLast(waiter);
             return queue;
         });
-        Turn turn = awaitTurn(activityId, waiter);
+        Turn turn = awaitTurn(activityId, waiter, timeout);
         if (turn == Turn.INITIAL || turn == Turn.PROMOTED) {
             lead(activityId, waiter, turn, batchSize, process);
         }
@@ -54,9 +64,30 @@ final class ActivityBatchCoalescer<T, R> {
         return count.get();
     }
 
-    private Turn awaitTurn(long activityId, Waiter<T, R> waiter) {
+    static final class QueueRejected extends CancellationException {
+        private final boolean timedOut;
+
+        QueueRejected(boolean timedOut) {
+            this.timedOut = timedOut;
+        }
+
+        boolean timedOut() {
+            return timedOut;
+        }
+    }
+
+    private Turn awaitTurn(long activityId, Waiter<T, R> waiter, Duration timeout) {
         try {
-            return waiter.turn.get();
+            return waiter.turn.get(timeout.toNanos(), TimeUnit.NANOSECONDS);
+        } catch (TimeoutException timeoutReached) {
+            queues.computeIfPresent(activityId, (id, queue) -> {
+                if (queue.remove(waiter)) {
+                    waiter.result.completeExceptionally(new QueueRejected(true));
+                    waiter.turn.complete(Turn.MEMBER);
+                }
+                return queue;
+            });
+            return waiter.turn.join();
         } catch (InterruptedException interrupted) {
             try {
                 queues.computeIfPresent(activityId, (id, queue) -> {

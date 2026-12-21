@@ -41,6 +41,14 @@ public class KafkaTopicConfig {
     }
 
     @Bean
+    public NewTopic couponIssueTopic() {
+        return TopicBuilder.name(CommonConstant.MQ_TOPIC_COUPON_ISSUE)
+                .partitions(partitions)
+                .replicas(replicas)
+                .build();
+    }
+
+    @Bean
     public NewTopic seckillCancelTopic() {
         return TopicBuilder.name(CommonConstant.MQ_TOPIC_SECKILL_CANCEL)
                 .partitions(partitions)

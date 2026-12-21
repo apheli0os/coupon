@@ -5,6 +5,7 @@ import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplatePageQueryDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
+import com.mall.coupon.domain.vo.CouponStockReceipt;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -27,6 +28,8 @@ public interface CouponTemplateService {
     List<CouponTemplate> listAll();
 
     void increaseStock(Long templateId, int delta);
+
+    CouponStockReceipt increaseStock(Long templateId, int delta, String requestKey);
 
     void terminate(Long templateId);
 

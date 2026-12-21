@@ -6,7 +6,9 @@ import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.mall.common.PageResult;
 import com.mall.common.ResultCode;
 import com.mall.common.cache.MultiLevelCache;
+import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
@@ -16,11 +18,16 @@ import com.mall.coupon.domain.dto.CouponTemplatePageQueryDTO;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.mapper.CouponStockOperationMapper;
+import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.CouponStockOperations;
 import com.mall.coupon.service.CouponTemplateAuditService;
 import com.mall.coupon.service.CouponMerchantAccess;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -68,6 +75,9 @@ class CouponTemplateServiceImplTest {
     private LuaScriptExecutor luaExecutor;
     private CouponTemplateBloomFilter bloomFilter;
     private CouponTemplateAuditService auditService;
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final CouponStockOperationMapper operations = mock();
+    private final CouponTemplateAuditLogMapper audits = mock();
     private CouponTemplateServiceImpl service;
 
     @BeforeEach
@@ -102,11 +112,20 @@ class CouponTemplateServiceImplTest {
         when(bloomFilter.mightContain(anyLong())).thenReturn(true);
         auditService = mock(CouponTemplateAuditService.class);
         var access = mock(CouponMerchantAccess.class);
+        when(access.issuerForManagement()).thenReturn(null);
         when(access.visibleTemplates()).thenAnswer(inv -> new LambdaQueryWrapper<CouponTemplate>());
+        var stock = new CouponStockOperations(operations, mock(), templateMapper, audits, access, idGenerator,
+                redissonClient, transactionTemplate, luaExecutor, multiLevelCache, registry);
         service = new CouponTemplateServiceImpl(
                 templateMapper, stringRedisTemplate, redissonClient,
                 idGenerator, multiLevelCache, transactionTemplate, luaExecutor,
-                bloomFilter, auditService, access);
+                bloomFilter, auditService, access, stock);
+    }
+
+    @AfterEach
+    void clearContext() {
+        registry.close();
+        UserContext.clear();
     }
 
     @Test
@@ -248,25 +267,40 @@ class CouponTemplateServiceImplTest {
 
     @Test
     void increaseStock_shouldUpdateDbIncrementPresentRedisAndInvalidateCache() {
+        UserContext.set(81L, CommonConstant.ROLE_ADMIN);
         CouponTemplate active = new CouponTemplate();
         active.setId(1001L);
+        active.setTotal(100);
+        active.setReceived(7);
         active.setStatus(CouponEnums.TEMPLATE_ACTIVE);
         active.setEndTime(LocalDateTime.now().plusDays(1));
-        when(templateMapper.selectById(1001L)).thenReturn(active);
-        when(templateMapper.increaseTotal(1001L, 50)).thenReturn(1);
+        when(templateMapper.findForPublish(1001L)).thenReturn(active);
+        when(templateMapper.increaseTotal(1001L, 50)).thenAnswer(call -> {
+            active.setTotal(150);
+            return 1;
+        });
+        when(operations.lastTotal(1001L)).thenReturn(100);
+        when(operations.insert(any(), anyString())).thenReturn(1);
+        when(audits.insert(any(CouponTemplateAuditLog.class))).thenReturn(1);
+        when(luaExecutor.execute(anyString(), anyList(), any(Object[].class))).thenReturn(List.of(1L, 143L));
+        when(operations.applied(anyString())).thenReturn(1);
 
         service.increaseStock(1001L, 50);
 
         verify(templateMapper).increaseTotal(1001L, 50);
-        verify(luaExecutor).execute(
-                eq(LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT),
-                eq(List.of(RedisKey.couponStock(1001L))),
-                eq(50));
+        verify(luaExecutor).execute(eq(LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT),
+                eq(List.of(RedisKey.couponStock(1001L), RedisKey.couponStatus(1001L), RedisKey.couponClaimHash(1001L),
+                        RedisKey.couponClaimPayloads(1001L), RedisKey.couponClaimsDue(1001L), RedisKey.couponClaimRevision(1001L),
+                        RedisKey.couponStockTotal(1001L))),
+                eq("apply"), eq(100), eq(150), eq(150), eq(7), eq(1), anyLong());
+        verify(operations).applied(anyString());
+        verify(audits).insert(any(CouponTemplateAuditLog.class));
         verify(multiLevelCache).invalidate(RedisKey.couponTemplateCache(1001L));
     }
 
     @Test
     void increaseStock_shouldRejectInvalidDeltaAndEndedTemplate() {
+        UserContext.set(81L, CommonConstant.ROLE_ADMIN);
         BizException badDelta = assertThrows(BizException.class, () -> service.increaseStock(1001L, 0));
         assertEquals(ResultCode.PARAM_ERROR.getCode(), badDelta.getCode());
 
@@ -274,7 +308,7 @@ class CouponTemplateServiceImplTest {
         ended.setId(1002L);
         ended.setStatus(CouponEnums.TEMPLATE_ENDED);
         ended.setEndTime(LocalDateTime.now().plusDays(1));
-        when(templateMapper.selectById(1002L)).thenReturn(ended);
+        when(templateMapper.findForPublish(1002L)).thenReturn(ended);
 
         BizException endedEx = assertThrows(BizException.class, () -> service.increaseStock(1002L, 10));
         assertEquals(ResultCode.COUPON_ENDED.getCode(), endedEx.getCode());

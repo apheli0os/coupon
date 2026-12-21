@@ -144,6 +144,8 @@ class ProductCodeWriteTest {
         when(rows.lock(old)).thenReturn(historical);
         when(rows.byRequest(7L, "replay")).thenReturn(new SkuInventoryMapper.Hold("old-order", old, 1, false));
         when(rows.byOrder(7L, "old-order")).thenReturn(new SkuInventoryMapper.Hold("old-order", old, 1, true));
+        when(rows.reservedProduct(7L, "old-order")).thenReturn(old);
+        when(rows.giveBack(old, 1)).thenReturn(1);
 
         assertEquals(old, sales.get(old).productCode());
         assertEquals("old-order", sales.buy(old, 1, "replay", 7L));

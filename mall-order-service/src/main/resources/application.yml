@@ -43,6 +43,8 @@ spring:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
       properties:
+        linger.ms: 1
+        batch.size: 65536
         spring.json.add.type.headers: true
         interceptor.classes: com.mall.common.trace.TraceKafkaProducerInterceptor
     consumer:
@@ -51,6 +53,8 @@ spring:
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
       properties:
         spring.json.trusted.packages: com.mall.common.message
+        session.timeout.ms: ${MALL_KAFKA_CONSUMER_SESSION_TIMEOUT_MS:12000}
+        heartbeat.interval.ms: ${MALL_KAFKA_CONSUMER_HEARTBEAT_INTERVAL_MS:3000}
       enable-auto-commit: false
       auto-offset-reset: earliest
     listener:
@@ -71,6 +75,15 @@ mybatis-plus:
       id-type: assign_id
 
 mall:
+  seckill:
+    admission:
+      mode: ${SECKILL_ADMISSION_MODE:redis-sharded}
+    kafka-durable:
+      topic: ${MALL_SECKILL_KAFKA_DURABLE_TOPIC:seckill-kafka-durable-v1}
+      cancel-topic: ${MALL_SECKILL_KAFKA_DURABLE_CANCEL_TOPIC:seckill-kafka-durable-cancel-v1}
+      min-replication-factor: ${MALL_SECKILL_KAFKA_DURABLE_MIN_REPLICATION_FACTOR:3}
+      min-in-sync-replicas: ${MALL_SECKILL_KAFKA_DURABLE_MIN_IN_SYNC_REPLICAS:2}
+      enforce-topic-protection: ${MALL_SECKILL_KAFKA_DURABLE_ENFORCE_TOPIC_PROTECTION:true}
   order:
     outbox-poll-ms: ${MALL_ORDER_OUTBOX_POLL_MS:25}
   worker-id: ${WORKER_ID:3}
@@ -89,8 +102,11 @@ management:
       enabled: true
   metrics:
     distribution:
+      slo:
+        mall.internal.http: 20ms,50ms,100ms,250ms,500ms,1s,3s
       percentiles-histogram:
         http.server.requests: true
+        jvm.gc.pause: true
     tags:
       application: ${spring.application.name}
 

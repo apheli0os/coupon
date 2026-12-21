@@ -2,10 +2,12 @@ package com.mall.seckill.service.impl;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
+import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.seckill.config.SeckillAdmissionProperties;
@@ -14,15 +16,18 @@ import com.mall.seckill.domain.entity.SeckillActivity;
 import com.mall.seckill.domain.validation.ProductCode;
 import com.mall.seckill.domain.vo.SeckillActivityPage;
 import com.mall.seckill.domain.vo.SeckillActivityCounts;
+import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.KafkaDurableAdmissionService;
 import com.mall.seckill.service.SkuSales;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.SeckillSoldOutGate;
-import lombok.RequiredArgsConstructor;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -32,9 +37,9 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 @Service
-@RequiredArgsConstructor
 public class SeckillActivityServiceImpl implements SeckillActivityService {
 
     private static final int PAGE_SIZE = 50;
@@ -54,6 +59,89 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     private final SkuSales skus;
     private final SeckillAdmissionProperties admissionMode;
     private final SeckillSoldOutGate soldOutGate;
+    private final Supplier<KafkaDurableReservationStore> kafkaDurableStore;
+    private final Supplier<KafkaDurableAdmissionService> kafkaDurableAdmission;
+    private final Supplier<OrderFeignClient> orderFeignClient;
+
+    public SeckillActivityServiceImpl(
+            SeckillActivityMapper activityMapper,
+            LuaScriptExecutor lua,
+            RedissonClient redissonClient,
+            IdGenerator idGenerator,
+            MultiLevelCache multiLevelCache,
+            TransactionTemplate transactionTemplate,
+            AdmissionMapper admissions,
+            AdmissionInventory inventory,
+            SkuSales skus,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate) {
+        this(activityMapper, lua, redissonClient, idGenerator, multiLevelCache, transactionTemplate,
+                admissions, inventory, skus, admissionMode, soldOutGate,
+                (KafkaDurableReservationStore) null, (KafkaDurableAdmissionService) null, (OrderFeignClient) null);
+    }
+
+    @Autowired
+    public SeckillActivityServiceImpl(
+            SeckillActivityMapper activityMapper,
+            LuaScriptExecutor lua,
+            RedissonClient redissonClient,
+            IdGenerator idGenerator,
+            MultiLevelCache multiLevelCache,
+            TransactionTemplate transactionTemplate,
+            AdmissionMapper admissions,
+            AdmissionInventory inventory,
+            SkuSales skus,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate,
+            ObjectProvider<KafkaDurableReservationStore> kafkaDurableStore,
+            ObjectProvider<KafkaDurableAdmissionService> kafkaDurableAdmission,
+            ObjectProvider<OrderFeignClient> orderFeignClient) {
+        this.activityMapper = activityMapper;
+        this.lua = lua;
+        this.redissonClient = redissonClient;
+        this.idGenerator = idGenerator;
+        this.multiLevelCache = multiLevelCache;
+        this.transactionTemplate = transactionTemplate;
+        this.admissions = admissions;
+        this.inventory = inventory;
+        this.skus = skus;
+        this.admissionMode = admissionMode;
+        this.soldOutGate = soldOutGate;
+        this.kafkaDurableStore = kafkaDurableStore == null ? () -> null : kafkaDurableStore::getIfAvailable;
+        this.kafkaDurableAdmission = kafkaDurableAdmission == null ? () -> null : kafkaDurableAdmission::getIfAvailable;
+        this.orderFeignClient = orderFeignClient == null ? () -> null : orderFeignClient::getIfAvailable;
+    }
+
+    public SeckillActivityServiceImpl(
+            SeckillActivityMapper activityMapper,
+            LuaScriptExecutor lua,
+            RedissonClient redissonClient,
+            IdGenerator idGenerator,
+            MultiLevelCache multiLevelCache,
+            TransactionTemplate transactionTemplate,
+            AdmissionMapper admissions,
+            AdmissionInventory inventory,
+            SkuSales skus,
+            SeckillAdmissionProperties admissionMode,
+            SeckillSoldOutGate soldOutGate,
+            KafkaDurableReservationStore kafkaDurableStore,
+            KafkaDurableAdmissionService kafkaDurableAdmission,
+            OrderFeignClient orderFeignClient) {
+        this.activityMapper = activityMapper;
+        this.lua = lua;
+        this.redissonClient = redissonClient;
+        this.idGenerator = idGenerator;
+        this.multiLevelCache = multiLevelCache;
+        this.transactionTemplate = transactionTemplate;
+        this.admissions = admissions;
+        this.inventory = inventory;
+        this.skus = skus;
+        this.admissionMode = admissionMode;
+        this.soldOutGate = soldOutGate;
+        this.kafkaDurableStore = () -> kafkaDurableStore;
+        this.kafkaDurableAdmission = () -> kafkaDurableAdmission;
+        this.orderFeignClient = () -> orderFeignClient;
+    }
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -101,6 +189,10 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                     throw new BizException(ResultCode.PARAM_ERROR, "活动已结束，无法发布");
                 }
                 AdmissionMapper.Inventory current = admissions.lock(activityId);
+                if (admissionMode.redisKafkaDurable()) {
+                    publishKafkaDurable(activity, now, current);
+                    return;
+                }
                 if (admissionMode.redisSharded()) {
                     publishSharded(activity, now, current);
                     return;
@@ -130,6 +222,39 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             if (locked && lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
+        }
+    }
+
+    private void publishKafkaDurable(SeckillActivity activity, LocalDateTime now, AdmissionMapper.Inventory current) {
+        long id = activity.getId();
+        int previous = activity.getStatus();
+        KafkaDurableReservationStore kdStore = kafkaDurableStore.get();
+        OrderFeignClient orderClient = orderFeignClient.get();
+        if (current != null || kdStore == null || orderClient == null) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        }
+        if (previous != 0 || !Integer.valueOf(0).equals(activity.getSoldCount())) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "已有活动丢失状态禁止通过 publish 重置");
+        }
+        R<Integer> recorded = orderClient.kafkaDurableRecordCount(id);
+        if (recorded == null || !recorded.isSuccess() || recorded.getData() == null || recorded.getData() > 0) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动已有持久受理记录或核对不可用，禁止重建库存");
+        }
+        skus.requireNativeAllocation(activity);
+        Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
+        String runId = kdStore.currentServerRunId();
+        boolean openNow = !now.isBefore(activity.getStartTime());
+        try {
+            kdStore.publish(id, activity.getTotalStock(), 1L, ttl, openNow, runId);
+        } catch (IllegalStateException conflict) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动库存状态异常，禁止重置");
+        }
+        KafkaDurableAdmissionService admission = kafkaDurableAdmission.get();
+        if (admission != null) {
+            admission.seedActivityZero(id);
+        }
+        if (openNow && activityMapper.changeStatus(id, 0, 1) != 1) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
         }
     }
 
@@ -179,6 +304,8 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             var current = admissions.lock(id);
             if (current != null) {
                 skus.close(id, current.remaining());
+            } else if (admissionMode.redisKafkaDurable() && (!preserveDraft || activity.getStatus() == 1)) {
+                return closeKafkaDurable(activity, now);
             } else if (admissionMode.redisSharded() && (!preserveDraft || activity.getStatus() == 1)) {
                 return closeSharded(activity, now);
             } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
@@ -189,10 +316,34 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
             }
             return activityMapper.changeStatus(id, activity.getStatus(), 2) == 1;
         }));
-        if (ended && admissionMode.redisSharded()) {
+        if (ended && (admissionMode.redisSharded() || admissionMode.redisKafkaDurable())) {
             invalidateActivity(id);
         }
         return ended;
+    }
+
+    private boolean closeKafkaDurable(SeckillActivity activity, LocalDateTime now) {
+        KafkaDurableReservationStore kdStore = kafkaDurableStore.get();
+        if (kdStore == null) {
+            return false;
+        }
+        long id = activity.getId();
+        Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
+        KafkaDurableReservationStore.CloseResult result = kdStore.close(id, ttl);
+        if ("PENDING_WORK".equals(result.status()) || "NOT_OWNED".equals(result.status())) {
+            soldOutGate.clear(id);
+            return false;
+        }
+        if (!("CLOSED".equals(result.status()) || "ALREADY_CLOSED".equals(result.status()))
+                || result.remaining() < 0 || result.remaining() > activity.getTotalStock()) {
+            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        }
+        skus.requireNativeAllocation(activity);
+        if (activityMapper.changeStatus(id, activity.getStatus(), 2) != 1) {
+            return false;
+        }
+        skus.closeSharded(id, result.remaining());
+        return true;
     }
 
     private boolean closeSharded(SeckillActivity activity, LocalDateTime now) {
@@ -223,6 +374,9 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
                 return false;
             }
             var current = admissions.lock(id);
+            if (admissionMode.redisKafkaDurable()) {
+                return current == null && activateKafkaDurable(activity, now);
+            }
             if (admissionMode.redisSharded()) {
                 return current == null && activateSharded(activity, now);
             }
@@ -239,6 +393,20 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         if (activated) {
             invalidateActivity(id);
         }
+    }
+
+    private boolean activateKafkaDurable(SeckillActivity activity, LocalDateTime now) {
+        KafkaDurableReservationStore kdStore = kafkaDurableStore.get();
+        if (kdStore == null || activity.getSoldCount() != 0) {
+            return false;
+        }
+        long id = activity.getId();
+        Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
+        String runId = kdStore.currentServerRunId();
+        if (!kdStore.activate(id, ttl, runId)) {
+            return false;
+        }
+        return activityMapper.changeStatus(id, 0, 1) == 1;
     }
 
     private boolean activateSharded(SeckillActivity activity, LocalDateTime now) {

@@ -12,6 +12,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.mock.http.MockHttpInputMessage;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
@@ -32,6 +34,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class GlobalExceptionHandlerTest {
+    @Test
+    void parameterBindingDoesNotEchoRequestContent() {
+        var error = new HttpMessageNotReadableException("unreadable delta: original-request", new MockHttpInputMessage(new byte[0]));
+        var response = new MockHttpServletResponse();
+        var reply = new GlobalExceptionHandler().handleParamException(error, response);
+        assertEquals(400, reply.getCode());
+        assertEquals(ResultCode.PARAM_ERROR.getMessage(), reply.getMessage());
+        assertEquals("400", response.getHeader("X-Mall-Business-Code"));
+    }
+
     private static final String BUY = "/api/seckill/42/buy";
     private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
     private final GlobalExceptionHandler handler = new GlobalExceptionHandler();
@@ -62,6 +74,36 @@ class GlobalExceptionHandlerTest {
         assertEquals(code.getMessage(), result.getMessage());
         assertEquals(Integer.toString(code.getCode()), response.getHeader(BUSINESS_CODE_HEADER));
         assertTrue(captured.list.isEmpty());
+    }
+
+    @Test
+    void countedCouponThrottlesHaveTheSameResponseAndRetainUnexpectedExceptions() {
+        request.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/api/coupon/claim/{templateId}/requests");
+        var throttle = new CouponClaimThrottledException();
+        assertEquals(429, handler.handleBizException(throttle, request, response).getCode());
+        assertEquals("429", response.getHeader(BUSINESS_CODE_HEADER));
+        assertTrue(captured.list.isEmpty());
+        handler.handleBizException(new BizException(ResultCode.TOO_MANY_REQUESTS), request, response);
+        throttle.initCause(new IllegalStateException("unexpected"));
+        handler.handleBizException(throttle, request, response);
+        assertEquals(2, captured.list.size());
+    }
+
+    @Test
+    void onlyMeteredBackpressureSkipsPerRequestWarningsForBusyResponses() {
+        var rejection = new AdmissionBackpressureException();
+        var result = handler.handleBizException(rejection, request, response);
+
+        assertEquals(2006, result.getCode());
+        assertEquals(rejection.getMessage(), result.getMessage());
+        assertEquals("2006", response.getHeader(BUSINESS_CODE_HEADER));
+        assertTrue(captured.list.isEmpty());
+
+        handler.handleBizException(new BizException(ResultCode.SECKILL_SYSTEM_BUSY), request, response);
+        rejection.initCause(new IllegalStateException("unexpected cause"));
+        handler.handleBizException(rejection, request, response);
+        assertEquals(2, captured.list.size());
+        assertEquals("unexpected cause", captured.list.get(1).getThrowableProxy().getMessage());
     }
 
     @Test

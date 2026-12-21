@@ -1,8 +1,10 @@
 import { request, requestEnvelope, RequestFailure, getToken, type PurchaseSession } from './request'
+import type { OrderSession } from '@/composables/useOrderSession'
 import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
-  UserCoupon, CouponQuoteResponse,
+  UserCoupon, CouponQuoteResponse, UserCouponPageQuery, CouponClaimReceipt, StockIncreaseReceipt,
   SeckillActivity, SeckillActivityCreate, SeckillReceipt, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
+  PayConfirmedRequest,
 } from '@/types'
 
 export async function demoLogin(userId: string | number, role = 'USER', secret = ''): Promise<string> {
@@ -24,21 +26,99 @@ export function health(port = 8080): Promise<unknown> {
 export const listTemplates = () => request<CouponTemplate[]>({ url: '/api/coupon/templates', method: 'get' })
 export const getTemplate = (id: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
   request<CouponTemplate>({ url: `/api/coupon/templates/${id}`, method: 'get', signal, purchaseSession })
-export const pageTemplates = (params: CouponTemplatePageQuery) => request<PageResult<CouponTemplate>>({ url: '/api/coupon/templates/page', method: 'get', params })
+export const pageTemplates = (params: CouponTemplatePageQuery, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
+  request<PageResult<CouponTemplate>>({ url: '/api/coupon/templates/page', method: 'get', params, signal, purchaseSession })
 export const createTemplate = (data: CouponTemplateCreate) => request<string>({ url: '/api/coupon/templates', method: 'post', data })
 export const publishTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/publish`, method: 'post' })
 export const bindMerchantAccount = (user: string, merchant: string) => request<string>({
   url: `/api/coupon/templates/merchant-accounts/${encodeURIComponent(user)}/${encodeURIComponent(merchant)}/credentials`, method: 'post',
 })
-export const increaseTemplateStock = (id: string, delta: number) => request<void>({ url: `/api/coupon/templates/${id}/increase-stock`, method: 'post', data: { delta } })
 export const terminateTemplate = (id: string) => request<void>({ url: `/api/coupon/templates/${id}/terminate`, method: 'post' })
 
-export const claimCoupon = (templateId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
-  request<void>({ url: `/api/coupon/claim/${templateId}`, method: 'post', signal, purchaseSession })
+function validId(id: unknown): id is string {
+  return typeof id === 'string' && id.trim().length > 0
+}
+
+export function isClaimReceipt(data: unknown): data is CouponClaimReceipt {
+  return data != null && typeof data === 'object' && 'claimId' in data && validId(data.claimId)
+    && 'userCouponId' in data && validId(data.userCouponId)
+    && 'state' in data && (data.state === 'PENDING' || data.state === 'DELIVERED')
+}
+
+export function isStockReceipt(data: unknown): data is StockIncreaseReceipt {
+  return data != null && typeof data === 'object' && 'operationId' in data && validId(data.operationId)
+    && 'total' in data && typeof data.total === 'number' && Number.isSafeInteger(data.total) && data.total >= 0
+    && 'state' in data && (data.state === 'PENDING' || data.state === 'APPLIED')
+}
+
+function couponOperation(key: string, signal: AbortSignal, purchaseSession: PurchaseSession) {
+  if (typeof key !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(key)) throw new Error('操作标识无效')
+  return {
+    params: { receiptVersion: 2 }, headers: { 'Idempotency-Key': key },
+    signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
+  }
+}
+
+export async function claimCoupon(templateId: string, key: string, signal: AbortSignal, session: PurchaseSession) {
+  const response = await requestEnvelope<unknown>({
+    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/requests`, method: 'post', ...couponOperation(key, signal, session),
+  })
+  if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
+  throw new RequestFailure('领取回执格式或状态无效', response.status)
+}
+
+export async function getClaimReceipt(templateId: string, key: string, signal: AbortSignal, session: PurchaseSession) {
+  const response = await requestEnvelope<unknown>({
+    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/receipt`, method: 'get', ...couponOperation(key, signal, session),
+  })
+  if (response.status === 200) {
+    if (response.data.data == null) return null
+    if (isClaimReceipt(response.data.data)) return response.data.data
+  }
+  throw new RequestFailure('领取状态查询结果无效', response.status)
+}
+
+export function validOrderId(id: unknown): id is string {
+  return typeof id === 'string' && id.length > 0 && id.length <= 64
+    && id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)
+}
+
+export async function expediteClaimReceipt(
+  templateId: string, orderId: string, key: string, signal: AbortSignal, session: PurchaseSession,
+) {
+  if (typeof key !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(key)) throw new Error('操作标识无效')
+  if (!validOrderId(orderId)) throw new Error('订单号无效')
+  const response = await requestEnvelope<unknown>({
+    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/expedite`,
+    method: 'post',
+    params: { orderId },
+    headers: { 'Idempotency-Key': key },
+    signal,
+    purchaseSession: session,
+    suppressErrorToast: true,
+    timeout: 5000,
+  })
+  if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
+  throw new RequestFailure('加速回执格式或状态无效', response.status)
+}
+
+export async function increaseTemplateStock(id: string, delta: number, key: string, signal: AbortSignal, session: PurchaseSession) {
+  const response = await requestEnvelope<unknown>({
+    url: `/api/coupon/templates/${encodeURIComponent(id)}/stock-operations`, method: 'post', data: { delta },
+    ...couponOperation(key, signal, session),
+  })
+  if (response.status === 200 && isStockReceipt(response.data.data)) return response.data.data
+  throw new RequestFailure('增发回执格式或状态无效', response.status)
+}
+
+export const pageMyCoupons = (params: UserCouponPageQuery, signal: AbortSignal, purchaseSession: PurchaseSession) =>
+  request<PageResult<UserCoupon>>({ url: '/api/coupon/my/page', method: 'get', params, signal, purchaseSession })
 export const listMyCoupons = (status?: number) => request<UserCoupon[]>({
   url: '/api/coupon/my', method: 'get', params: status === undefined ? {} : { status },
 })
-export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string }) => request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data })
+export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string },
+  signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
+  request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data, signal, purchaseSession })
 export const useCoupon = (data: { userCouponId: string; orderId: string; orderAmount?: number }) =>
   request<void>({ url: '/api/coupon/use', method: 'post', data })
 
@@ -51,10 +131,29 @@ export const getActivityPage = (activeOnly: boolean, beforeId?: string) =>
 export const getActivity = (id: string) => request<SeckillActivity>({ url: `/api/seckill/activities/${id}`, method: 'get' })
 export const createActivity = (data: SeckillActivityCreate) => request<string>({ url: '/api/seckill/activities', method: 'post', data })
 export const publishActivity = (id: string) => request<void>({ url: `/api/seckill/activities/${id}/publish`, method: 'post' })
+function validKafkaOffset(value: unknown) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0
+  return typeof value === 'string' && /^(0|[1-9]\d{0,18})$/.test(value) && BigInt(value) <= 9223372036854775807n
+}
+
+function validAllocation(value: unknown) {
+  if (typeof value !== 'string') return false
+  const parts = /^([1-9]\d{0,18}):([1-9]\d{0,9}):([1-9]\d{0,9})$/.exec(value)
+  return !!parts && BigInt(parts[1]) <= 9223372036854775807n
+    && Number(parts[2]) <= 2147483647 && Number(parts[3]) <= 2147483647
+}
+
 function isSeckillReceipt(data: unknown): data is SeckillReceipt {
-  return data != null && typeof data === 'object' && 'orderId' in data && 'state' in data
-    && typeof data.orderId === 'string' && !!data.orderId
-    && (data.state === 'PROVISIONAL' || data.state === 'DURABLY_ACCEPTED')
+  if (data == null || typeof data !== 'object' || !('orderId' in data) || !validId(data.orderId)
+    || data.orderId.length > 64 || !('state' in data)) return false
+  if (data.state === 'PROVISIONAL' || data.state === 'DURABLY_ACCEPTED') return true
+  if (!('protocolVersion' in data) || data.protocolVersion !== 'redis-kafka-durable-v1') return false
+  if (data.state === 'PENDING_CONFIRMATION' || data.state === 'RELEASED') return true
+  return data.state === 'KAFKA_DURABLE_ACCEPTED'
+    && 'partition' in data && typeof data.partition === 'number'
+    && Number.isInteger(data.partition) && data.partition >= 0 && data.partition <= 2147483647
+    && 'offset' in data && validKafkaOffset(data.offset)
+    && 'allocationToken' in data && validAllocation(data.allocationToken)
 }
 
 export async function seckillBuy(activityId: string, requestId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {
@@ -63,8 +162,11 @@ export async function seckillBuy(activityId: string, requestId?: string, signal?
     signal, purchaseSession, suppressErrorToast: true,
   })
   const receipt = response.data.data
-  if (response.status === 200 && typeof receipt === 'string' && receipt) return receipt
-  if (isSeckillReceipt(receipt) && response.status === (receipt.state === 'PROVISIONAL' ? 202 : 200)) return receipt
+  if (response.status === 200 && validId(receipt)) return receipt
+  if (isSeckillReceipt(receipt)) {
+    const pendingStatus = receipt.state === 'PROVISIONAL' || receipt.state === 'PENDING_CONFIRMATION' ? 202 : 200
+    if (response.status === pendingStatus) return receipt
+  }
   throw new RequestFailure('抢购回执格式或状态无效', response.status)
 }
 export const seckillResult = (activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<SeckillResult>({
@@ -79,18 +181,45 @@ export async function seckillReceipt(activityId: string, requestId: string, sign
   const receipt = response.data.data
   if (response.status === 200) {
     if (receipt == null) return null
-    if ((typeof receipt === 'string' && receipt) || isSeckillReceipt(receipt)) return receipt
+    if (validId(receipt) || isSeckillReceipt(receipt)) return receipt
   }
   throw new RequestFailure('查询回执格式或状态无效', response.status)
 }
 
-export const listOrders = (params: OrderListQuery, allOrders: boolean) => request<OrderListPage>({
-  url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,
+export const listOrders = (params: OrderListQuery, allOrders: boolean, session: OrderSession) => request<OrderListPage>({
+  ...session.config, url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,
 })
-export const getOrder = (orderId: string) => request<SeckillOrder>({ url: `/api/orders/${encodeURIComponent(orderId)}`, method: 'get' })
-export const applyOrderCoupon = (orderId: string, userCouponId: string) => request<SeckillOrder>({ url: `/api/orders/${encodeURIComponent(orderId)}/apply-coupon`, method: 'post', data: { userCouponId } })
-export const payOrder = (orderId: string) => request<void>({ url: `/api/orders/${encodeURIComponent(orderId)}/pay`, method: 'post' })
-export const cancelOrder = (orderId: string) => request<void>({ url: `/api/orders/${encodeURIComponent(orderId)}/cancel`, method: 'post' })
+export const getOrder = (orderId: string, signal: AbortSignal, purchaseSession: PurchaseSession) => request<SeckillOrder>({
+  url: `/api/orders/${encodeURIComponent(orderId)}`, method: 'get', signal, purchaseSession, suppressErrorToast: true,
+})
+async function checkoutWrite<T>(config: Parameters<typeof requestEnvelope>[0]): Promise<T> {
+  const response = await requestEnvelope<T>({ ...config, method: 'post', suppressErrorToast: true })
+  if (response.status !== 200) throw new RequestFailure('请核实原订单状态', response.status, response.data.code)
+  return response.data.data
+}
+
+export const applyOrderCoupon = (orderId: string, userCouponId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
+  checkoutWrite<SeckillOrder>({
+    url: `/api/orders/${encodeURIComponent(orderId)}/apply-coupon`, data: { userCouponId }, signal, purchaseSession,
+  })
+export const payOrder = (orderId: string, session: OrderSession) =>
+  request<void>({ ...session.config, url: `/api/orders/${encodeURIComponent(orderId)}/pay`, method: 'post' })
+export const payOrderConfirmed = (orderId: string, payload: PayConfirmedRequest, session: OrderSession) => {
+  if (!validOrderId(orderId)) return Promise.reject(new Error('订单号无效'))
+  if (typeof payload.expectedPayAmount !== 'string' || !/^\d+\.\d{2}$/.test(payload.expectedPayAmount)) {
+    return Promise.reject(new Error('支付金额格式无效'))
+  }
+  if (payload.expectedCouponId !== 'NONE' && !/^[1-9]\d{0,18}$/.test(payload.expectedCouponId)) {
+    return Promise.reject(new Error('优惠券标识格式无效'))
+  }
+  return checkoutWrite<void>({
+    ...session.config,
+    url: `/api/orders/${encodeURIComponent(orderId)}/pay-confirmed`,
+    data: { expectedPayAmount: payload.expectedPayAmount, expectedCouponId: payload.expectedCouponId },
+  })
+}
+export const cancelOrder = (orderId: string, session: OrderSession) =>
+  request<void>({ ...session.config, url: `/api/orders/${encodeURIComponent(orderId)}/cancel`, method: 'post' })
 
 export { getToken }
 export type { R }

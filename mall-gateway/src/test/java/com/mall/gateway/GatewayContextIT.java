@@ -3,6 +3,7 @@ package com.mall.gateway;
 import com.mall.gateway.controller.GatewayFallbackController;
 import com.mall.gateway.filter.AuthGlobalFilter;
 import com.mall.gateway.filter.TraceIdGlobalFilter;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -16,6 +17,7 @@ import org.testcontainers.utility.DockerImageName;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 @SpringBootTest(classes = GatewayApplication.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@Tag("container-integration")
 class GatewayContextIT {
 
     private static final GenericContainer<?> REDIS =

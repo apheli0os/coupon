@@ -2,12 +2,15 @@
 EXTENDS Naturals
 
 VARIABLES lateScenario, redisUp, wallet, index, delayed, lateApplied, lost, redisAck, sourceCommit
-vars == <<lateScenario, redisUp, wallet, index, delayed, lateApplied, lost, redisAck, sourceCommit>>
+VARIABLES readPhase, dbAttempts, bypassIndex
+walletVars == <<lateScenario, redisUp, wallet, index, delayed, lateApplied, lost, redisAck, sourceCommit>>
+vars == <<walletVars, readPhase, dbAttempts, bypassIndex>>
 
 Init ==
     /\ lateScenario \in BOOLEAN /\ redisUp \in BOOLEAN
     /\ wallet = "available" /\ index = "absent" /\ delayed = FALSE /\ lateApplied = FALSE
     /\ lost = FALSE /\ redisAck = FALSE /\ sourceCommit = FALSE
+    /\ readPhase = "idle" /\ dbAttempts = 0 /\ bypassIndex = FALSE
 
 BindOriginal ==
     /\ wallet = "available"
@@ -55,12 +58,24 @@ RecoverRedis ==
     /\ ~redisUp /\ redisUp' = TRUE
     /\ UNCHANGED <<lateScenario, wallet, index, delayed, lateApplied, lost, redisAck, sourceCommit>>
 
-Next == BindOriginal \/ CommitRefund \/ LoseAfterDb \/ AcknowledgeRefundIndex \/ CommitSource
-        \/ Refresh \/ ApplyDelayedInvalidation \/ Reuse \/ RecoverRedis
+StartRead ==
+    /\ readPhase \in {"idle", "done", "sqlError"} /\ dbAttempts' = 0
+    /\ bypassIndex' \in BOOLEAN
+    /\ readPhase' \in IF redisUp /\ index # "absent" /\ ~bypassIndex' THEN {"byIndex", "byUser"} ELSE {"byUser"}
+    /\ UNCHANGED walletVars
+ReadWallet ==
+    /\ readPhase \in {"byIndex", "byUser"}
+    /\ dbAttempts' = dbAttempts + 1 /\ readPhase' \in {"done", "sqlError"}
+    /\ UNCHANGED <<walletVars, bypassIndex>>
+WalletStep == BindOriginal \/ CommitRefund \/ LoseAfterDb \/ AcknowledgeRefundIndex \/ CommitSource
+              \/ Refresh \/ ApplyDelayedInvalidation \/ Reuse \/ RecoverRedis
+Next == (WalletStep /\ UNCHANGED <<readPhase, dbAttempts, bypassIndex>>) \/ StartRead \/ ReadWallet
+SingleSqlAttempt == dbAttempts <= 1 /\ (readPhase = "sqlError" => ~ENABLED ReadWallet)
+DirectReadUsesDatabase == bypassIndex => readPhase # "byIndex" /\ (readPhase = "done" => dbAttempts = 1)
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(BindOriginal) /\ WF_vars(CommitRefund)
-        /\ WF_vars(RecoverRedis) /\ WF_vars(AcknowledgeRefundIndex) /\ WF_vars(CommitSource)
-        /\ WF_vars(Refresh) /\ WF_vars(ApplyDelayedInvalidation) /\ WF_vars(Reuse)
+Spec == Init /\ [][Next]_vars /\ WF_walletVars(BindOriginal) /\ WF_walletVars(CommitRefund)
+        /\ WF_walletVars(RecoverRedis) /\ WF_walletVars(AcknowledgeRefundIndex) /\ WF_walletVars(CommitSource)
+        /\ WF_walletVars(Refresh) /\ WF_walletVars(ApplyDelayedInvalidation) /\ WF_walletVars(Reuse)
 
 CommitRequiresCache == sourceCommit => redisAck /\ wallet \in {"returned", "reused"}
 VisibleAfterCommit == (sourceCommit /\ wallet = "returned") => index # "hidden"

@@ -46,6 +46,14 @@ Cancel(c,u) ==
   /\ IF c \in closed THEN /\ lateReturns' = lateReturns \cup {<<c,u>>} /\ UNCHANGED assigned
      ELSE /\ assigned' = [assigned EXCEPT ![c] = @ + 1] /\ UNCHANGED lateReturns
   /\ UNCHANGED <<free,open,closing,closed,pending,ordinary>>
+CancelBatch(c,users) ==
+  /\ LET matched == sales \cap ({c} \X users) IN
+       /\ matched # {}
+       /\ sales' = sales \ matched /\ returned' = returned \cup matched
+       /\ IF c \in closed
+             THEN /\ free' = free + Cardinality(matched) /\ UNCHANGED assigned
+             ELSE /\ assigned' = [assigned EXCEPT ![c] = @ + Cardinality(matched)] /\ UNCHANGED free
+  /\ UNCHANGED <<open,closing,closed,pending,ordinary,lateReturns>>
 CreditLate(c,u) ==
   /\ <<c,u>> \in lateReturns
   /\ lateReturns' = lateReturns \ {<<c,u>>} /\ free' = free + 1
@@ -54,6 +62,7 @@ Next ==
   \/ \E c \in Campaigns, q \in 1..Total : Allocate(c,q)
   \/ \E c \in Campaigns, u \in Customers : Reserve(c,u) \/ Commit(c,u) \/ Release(c,u) \/ Cancel(c,u) \/ CreditLate(c,u)
   \/ \E c \in Campaigns : StopAdmission(c) \/ Close(c)
+  \/ \E c \in Campaigns, users \in SUBSET Customers : CancelBatch(c,users)
   \/ \E u \in Customers : OrdinaryBuy(u) \/ CancelOrdinary(u)
   \/ UNCHANGED vars
 QuotaUnits == {p \in Campaigns \X (1..Total) : p[2] <= assigned[p[1]]}

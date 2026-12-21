@@ -1,0 +1,57 @@
+package com.mall.seckill.consumer;
+
+import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.KafkaDurableReservationStore;
+import com.mall.seckill.service.KafkaDurableMetrics;
+import com.mall.seckill.service.SeckillSoldOutGate;
+import com.mall.seckill.service.SkuSales;
+import lombok.RequiredArgsConstructor;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+
+@Component
+@RequiredArgsConstructor
+@ConditionalOnProperty(name = "mall.seckill.admission.mode", havingValue = "redis-kafka-durable")
+public class KafkaDurableCancelConsumer {
+
+    private final KafkaDurableReservationStore store;
+    private final SeckillSoldOutGate soldOutGate;
+    private final KafkaDurableMetrics metrics;
+    private final SkuSales skus;
+
+    @KafkaListener(
+            topics = CommonConstant.MQ_TOPIC_KAFKA_DURABLE_CANCEL,
+            groupId = CommonConstant.MQ_GROUP_KAFKA_DURABLE_CANCEL,
+            containerFactory = "kafkaDurableCancelListenerFactory")
+    public void onCancel(SeckillOrderMessage message) {
+        if (message == null || message.getActivityId() == null || message.getUserId() == null
+                || message.getOrderId() == null || message.getRequestKey() == null
+                || message.getAdmissionEpoch() == null || message.getAllocationSlot() == null
+                || message.getAllocationVersion() == null || message.getStockBucket() == null) {
+            throw new IllegalStateException("Incomplete Kafka durable cancellation");
+        }
+        String outcome = store.release(
+                message.getActivityId(),
+                message.getStockBucket(),
+                message.getUserId(),
+                message.getRequestKey(),
+                message.getOrderId(),
+                message.getAdmissionEpoch(),
+                message.getAllocationSlot(),
+                message.getAllocationVersion(),
+                "ORDER_CANCELLED");
+        if ("RETURN_TO_SKU".equals(outcome)) {
+            if (skus.returnCancelledAllocation(message.getActivityId(), message.getUserId(), message.getOrderId())) {
+                metrics.record("returned_after_close");
+            }
+        } else if ("RELEASED".equals(outcome)) {
+            soldOutGate.clear(message.getActivityId());
+            metrics.record("released");
+        } else if (!"ALREADY_RELEASED".equals(outcome)) {
+            metrics.record("release_unconfirmed");
+            throw new IllegalStateException("Unconfirmed Kafka durable cancellation " + outcome);
+        }
+    }
+}
