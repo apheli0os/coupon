@@ -16,6 +16,7 @@ public class SeckillOrderMessage implements Serializable {
     private static final long serialVersionUID = 1L;
     public static final int DURABLE_STOCK_BUCKET = -1;
     public static final int ORDINARY_STOCK = -2;
+    public static final int KAFKA_DURABLE_STOCK_BUCKET = -3;
 
     private String orderId;
     private Long userId;
@@ -31,6 +32,14 @@ public class SeckillOrderMessage implements Serializable {
     private Long producerSendMillis;
     private Boolean reservationTracked;
     private Boolean durableAdmission;
+    private String originTraceId;
+    private String requestKey;
+    private String admissionProtocol;
+    private Long admissionEpoch;
+    private Integer allocationSlot;
+    private Integer allocationVersion;
+    private Long allocationSeq;
+    private String allocationSignature;
 
     public SeckillOrderMessage copy() {
         var copy = new SeckillOrderMessage();
@@ -47,6 +56,14 @@ public class SeckillOrderMessage implements Serializable {
         copy.producerSendMillis = producerSendMillis;
         copy.reservationTracked = reservationTracked;
         copy.durableAdmission = durableAdmission;
+        copy.originTraceId = originTraceId;
+        copy.requestKey = requestKey;
+        copy.admissionProtocol = admissionProtocol;
+        copy.admissionEpoch = admissionEpoch;
+        copy.allocationSlot = allocationSlot;
+        copy.allocationVersion = allocationVersion;
+        copy.allocationSeq = allocationSeq;
+        copy.allocationSignature = allocationSignature;
         return copy;
     }
 }

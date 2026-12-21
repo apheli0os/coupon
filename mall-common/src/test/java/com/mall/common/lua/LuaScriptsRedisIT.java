@@ -3,13 +3,17 @@ package com.mall.common.lua;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.util.LuaScriptExecutor;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.redisson.Redisson;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
@@ -30,13 +34,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Tag("container-integration")
 class LuaScriptsRedisIT {
 
     private static final GenericContainer<?> REDIS =
@@ -79,6 +86,54 @@ class LuaScriptsRedisIT {
         if (keys != null && !keys.isEmpty()) {
             redisTemplate.delete(keys);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {16, 17, 32})
+    void durablePipelineKeepsOrderAndBatchValidatesLastRowBeforeMutatingAnyReservation(int count) {
+        var store = new KafkaDurableReservationStore(luaExecutor, redisTemplate, new ObjectMapper().findAndRegisterModules());
+        String server = store.currentServerRunId();
+        var ttl = Duration.ofMinutes(5);
+        store.publish(73L, count, 1L, ttl, true, server);
+        var messages = new ArrayList<SeckillOrderMessage>();
+        for (int i = 0; i < count; i++) {
+            var message = new SeckillOrderMessage();
+            message.setOrderId("kafka-" + i);
+            message.setUserId(701L + i);
+            message.setActivityId(73L);
+            message.setRequestKey("key-" + i);
+            var hold = store.reserve(message, message.getRequestKey(), ttl, server, 0);
+            assertEquals(KafkaDurableReservationStore.ReserveOutcome.RESERVED, hold.outcome());
+            message.setAdmissionEpoch(hold.epoch());
+            message.setAllocationSlot(hold.slot());
+            message.setAllocationVersion(hold.version());
+            message.setStockBucket(hold.bucket());
+            store.updateSignedPayload(73L, message.getOrderId(), message);
+            messages.add(message);
+        }
+        var snapshot = store.readBatch(73L, messages.stream().map(SeckillOrderMessage::getOrderId).toList());
+        assertEquals(count, snapshot.meta().totalStock());
+        assertEquals(messages, snapshot.snapshots().stream().map(KafkaDurableReservationStore.ReservationSnapshot::message).toList());
+        assertNull(store.readBatch(73L, List.of("kafka-0", "absent")));
+        var last = messages.get(count - 1);
+        assertThrows(IllegalArgumentException.class, () -> store.completeBatch(73L, java.util.Collections.nCopies(33, last)));
+        assertThrows(IllegalArgumentException.class, () -> store.readBatch(73L, java.util.Collections.nCopies(33, last.getOrderId())));
+        var bad = last.copy();
+        bad.setAllocationVersion(17);
+        messages.set(count - 1, bad);
+        assertFalse(store.completeBatch(73L, messages));
+        assertEquals(KafkaDurableReservationStore.ReservationState.RESERVED_PENDING, store.findReservation(73L, "kafka-0").state());
+        assertEquals((long) count, redisTemplate.opsForZSet().size(RedisKey.seckillKafkaDurableDue(73L)));
+        messages.set(count - 1, last);
+        assertTrue(store.completeBatch(73L, messages));
+        assertTrue(store.completeBatch(73L, messages));
+        assertEquals(0L, redisTemplate.opsForZSet().size(RedisKey.seckillKafkaDurableDue(73L)));
+        assertEquals("RELEASED", store.release(73L, last.getStockBucket(), last.getUserId(), last.getRequestKey(),
+                last.getOrderId(), 1L, last.getAllocationSlot(), 1, "CANCELLED"));
+        assertFalse(store.completeBatch(73L, messages));
+        assertEquals("NOOP", store.complete(73L, last.getUserId(), last.getRequestKey(), last.getOrderId(),
+                1L, last.getAllocationSlot(), 1));
+        assertEquals(KafkaDurableReservationStore.ReservationState.RELEASED, store.findReservation(73L, last.getOrderId()).state());
     }
 
     @Test
@@ -150,6 +205,26 @@ class LuaScriptsRedisIT {
         assertEquals(1L, luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK, keys,
                 "8", 8, 60, "claim-2", "1", "1", "3", "0").get(0));
         assertEquals(java.util.Map.of("1", "1", "2", "3"), redisTemplate.opsForHash().entries(keys.get(1)));
+    }
+
+    @Test
+    void trackedBatchesSkipMissingAndReservedTokensAndFinishOnlyOwnedClaims() {
+        var payload = RedisKey.couponClaimPayloads(20L);
+        var due = RedisKey.couponClaimsDue(20L);
+        long first = 9007199254740993L;
+        var tokens = List.of(payload, due, RedisKey.couponClaimToken(20L, first),
+                RedisKey.couponClaimToken(20L, first + 1), RedisKey.couponClaimToken(20L, first + 2));
+        redisTemplate.opsForHash().put(payload, Long.toString(first), "ok");
+        redisTemplate.opsForHash().put(payload, Long.toString(first + 2), "reserved");
+        redisTemplate.opsForValue().set(tokens.get(2), "DISPATCHING:" + first);
+        redisTemplate.opsForValue().set(tokens.get(4), "RESERVED:" + (first + 2));
+        var script = LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RESOLVE;
+        assertEquals(List.of(1L, 0L, 0L), luaExecutor.execute(script, tokens, "claimBatch", 30000, first, first + 1, first + 2));
+        assertEquals(List.of(1L, 0L, 0L), luaExecutor.execute(script, tokens, "completeBatch", 300, first, first + 1, first + 2));
+        assertEquals(List.of(0L, 0L, 0L), luaExecutor.execute(script, tokens, "claimBatch", 30000, first, first + 1, first + 2));
+        assertEquals("CONSUMED:" + first, redisTemplate.opsForValue().get(tokens.get(2)));
+        assertEquals("RESERVED:" + (first + 2), redisTemplate.opsForValue().get(tokens.get(4)));
+        assertEquals(1L, redisTemplate.opsForHash().size(payload));
     }
 
     @Test
@@ -332,21 +407,193 @@ class LuaScriptsRedisIT {
         assertEquals(2L, compRetry[1]);
         assertEquals("2", redisTemplate.opsForValue().get(stockKey));
 
-        long[] incrPresent = luaExecutor.parse(luaExecutor.execute(
-                LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT,
-                List.of(stockKey),
-                5));
+        var inventory = stockKeys(tplId);
+        var script = LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT;
+        assertEquals(List.of(-3L, 0L), luaExecutor.execute(script, List.of(stockKey), 5));
+        assertEquals(List.of(1L, 2L), luaExecutor.execute(script, inventory, "bind", 3, 8, 3, 0, 1, 600));
+        long[] incrPresent = luaExecutor.parse(luaExecutor.execute(script, inventory, "apply", 3, 8, 8, 0, 1, 600));
         assertEquals(1L, incrPresent[0]);
         assertEquals(7L, incrPresent[1]);
         assertEquals("7", redisTemplate.opsForValue().get(stockKey));
 
         String absentStockKey = RedisKey.couponStock(9999L);
-        long[] incrAbsent = luaExecutor.parse(luaExecutor.execute(
-                LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT,
-                List.of(absentStockKey),
-                5));
-        assertEquals(0L, incrAbsent[0]);
+        long[] incrAbsent = luaExecutor.parse(luaExecutor.execute(script, stockKeys(9999L), "apply", 3, 8, 8, 0, 1, 600));
+        assertEquals(-1L, incrAbsent[0]);
         assertNull(redisTemplate.opsForValue().get(absentStockKey));
+        assertEquals(RedisKey.STATUS_RECONCILE, redisTemplate.opsForValue().get(RedisKey.couponStatus(9999L)));
+    }
+
+    private static List<String> stockKeys(long id) {
+        return List.of(RedisKey.couponStock(id), RedisKey.couponStatus(id), RedisKey.couponClaimHash(id),
+                RedisKey.couponClaimPayloads(id), RedisKey.couponClaimsDue(id), RedisKey.couponClaimRevision(id),
+                RedisKey.couponStockTotal(id));
+    }
+
+    @Test
+    void repeatedIncreasesKeepConcurrentClaimsAndTheirReleaseExactlyOnce() throws Exception {
+        long id = 5161;
+        var keys = stockKeys(id);
+        var script = LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT;
+        assertEquals(List.of(1L, 40L), luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH, keys, "prepare", 1, 40, 120));
+        assertEquals(List.of(1L, 40L), luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_PUBLISH, keys, "activate", 0, 0, 120));
+        var start = new CountDownLatch(1);
+        var attempts = new ArrayList<Future<Long>>();
+        var pool = Executors.newFixedThreadPool(4);
+        try {
+            for (long i = 1; i <= 16; i++) {
+                long buyer = i;
+                long coupon = buyer + 1000;
+                attempts.add(pool.submit(() -> {
+                    start.await();
+                    var claim = List.of(keys.get(0), keys.get(2), keys.get(1), RedisKey.couponClaimToken(id, coupon),
+                            keys.get(3), keys.get(4), keys.get(5));
+                    return luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM, claim, buyer, 1, coupon, "snapshot", 1000).get(0);
+                }));
+                attempts.add(pool.submit(() -> {
+                    start.await();
+                    return luaExecutor.execute(script, keys, "apply", 40, 45, 45, 0, 1, 120).get(0);
+                }));
+            }
+            start.countDown();
+            for (int i = 0; i < attempts.size(); i++) {
+                assertEquals(i % 2 == 0 ? 0L : 1L, attempts.get(i).get(10, TimeUnit.SECONDS));
+            }
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        assertEquals("29", redisTemplate.opsForValue().get(keys.get(0)));
+        assertEquals("45", redisTemplate.opsForValue().get(keys.get(6)));
+        assertEquals(16L, redisTemplate.opsForHash().size(keys.get(2)));
+        assertEquals(16L, redisTemplate.opsForHash().size(keys.get(3)));
+        assertTrue(redisTemplate.getExpire(keys.get(0)) > 0);
+        assertTrue(redisTemplate.getExpire(keys.get(6)) > 0);
+        var release = List.of(RedisKey.couponClaimToken(id, 1001L), keys.get(3), keys.get(4), keys.get(0), keys.get(2),
+                RedisKey.couponRollbackGuard(id, 1001L));
+        assertEquals(1L, luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RESOLVE, release, "release", 1001, 1, 1, 60, 60).get(0));
+        assertEquals(0L, luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_CLAIM_RESOLVE, release, "release", 1001, 1, 1, 60, 60).get(0));
+        assertEquals(List.of(1L, 30L), luaExecutor.execute(script, keys, "apply", 40, 45, 45, 0, 1, 120));
+    }
+
+    @Test
+    void preheatReorderingReconciliationAndLostMarkersNeverAddTwice() {
+        var keys = stockKeys(5162L);
+        var values = redisTemplate.opsForValue();
+        var increase = LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT;
+        var publish = LuaScriptExecutor.SCRIPT_COUPON_PUBLISH;
+        assertEquals(List.of(1L, 0L), luaExecutor.execute(increase, keys, "apply", 1, 3, 3, 0, 0, 120));
+        assertNull(values.get(keys.get(0)));
+        assertEquals(List.of(1L, 3L), luaExecutor.execute(publish, keys, "prepare", 1, 3, 120));
+        assertEquals(List.of(-2L, 3L), luaExecutor.execute(increase, keys, "apply", 5, 13, 13, 0, 0, 120));
+        assertEquals(List.of(1L, 5L), luaExecutor.execute(increase, keys, "apply", 3, 5, 13, 0, 0, 120));
+        assertEquals(List.of(1L, 5L), luaExecutor.execute(publish, keys, "prepare", 1, 13, 120));
+        assertEquals("5", values.get(keys.get(6)));
+        assertEquals(List.of(1L, 13L), luaExecutor.execute(increase, keys, "apply", 5, 13, 13, 0, 0, 120));
+        assertEquals(List.of(1L, 13L), luaExecutor.execute(increase, keys, "apply", 3, 5, 13, 0, 0, 120));
+        assertEquals("0", values.get(keys.get(1)));
+        assertEquals(List.of(1L, 13L), luaExecutor.execute(publish, keys, "activate", 0, 0, 120));
+        var correct = List.of(keys.get(0), keys.get(2), RedisKey.couponReconcilePending(5162L), keys.get(3), keys.get(5), keys.get(6));
+        assertEquals(List.of(0L, 0L), luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK,
+                correct, 13, 5, 120, "__MISSING__", 5, 5));
+        assertEquals(List.of(1L, 15L), luaExecutor.execute(LuaScriptExecutor.SCRIPT_COUPON_RECONCILE_STOCK,
+                correct, 13, 15, 120, "__MISSING__", 15, 13));
+        assertEquals(List.of(1L, 15L), luaExecutor.execute(increase, keys, "apply", 13, 15, 15, 0, 1, 120));
+        redisTemplate.delete(keys.get(6));
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(increase, keys, "apply", 13, 15, 15, 0, 1, 120));
+        assertEquals("15", values.get(keys.get(0)));
+        assertEquals("RECONCILE", values.get(keys.get(1)));
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(publish, keys, "restore", 0, 15, 120, "__MISSING__"));
+        assertEquals(List.of(1L, 15L), luaExecutor.execute(publish, keys, "restore", 0, 15, 120, "__MISSING__", 15));
+        assertEquals(List.of(1L, 15L), luaExecutor.execute(increase, keys, "apply", 13, 15, 15, 0, 1, 120));
+        assertEquals("15", values.get(keys.get(6)));
+    }
+
+    @Test
+    void invalidOrUnexplainedStockCannotBeRecreatedByAnIncrement() {
+        var keys = stockKeys(5163L);
+        var values = redisTemplate.opsForValue();
+        var increase = LuaScriptExecutor.SCRIPT_COUPON_STOCK_INCR_IF_PRESENT;
+        for (var corrupt : List.of("-1", "1.5", "3e0", "2147483648", "7")) {
+            values.multiSet(Map.of(keys.get(0), corrupt, keys.get(1), "1", keys.get(6), "10"));
+            assertEquals(List.of(-1L, 0L), luaExecutor.execute(increase, keys, "apply", 10, 12, 12, 4, 1, 120));
+            assertEquals(corrupt, values.get(keys.get(0)));
+            assertEquals("RECONCILE", values.get(keys.get(1)));
+        }
+        values.multiSet(Map.of(keys.get(0), "5", keys.get(1), "1", keys.get(6), "10"));
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(increase, keys, "verify", 12, 13, 13, 4, 1, 120));
+        assertEquals("5", values.get(keys.get(0)));
+        redisTemplate.delete(keys);
+        assertEquals(List.of(-1L, 0L), luaExecutor.execute(increase, keys, "apply", 12, 13, 13, 4, 1, 120));
+        assertNull(values.get(keys.get(0)));
+        assertNull(values.get(keys.get(6)));
+        assertEquals("RECONCILE", values.get(keys.get(1)));
+    }
+
+    @Test
+    void invalidRedisStateDoesNotPublishAReceiptOrPoisonHealthyReturns() {
+        long activity = 53;
+        var keys = new ArrayList<String>();
+        var args = new ArrayList<String>();
+        var owners = RedisKey.seckillReservationOwners(activity);
+        for (int i = 0; i < 6; i++) {
+            String user = Integer.toString(i + 1);
+            String order = "return-" + user;
+            var stock = RedisKey.seckillStockBucket(activity, i);
+            redisTemplate.opsForValue().set(stock, i == 1 ? "1.5" : "0");
+            redisTemplate.opsForHash().put(owners, user, order);
+            keys.addAll(List.of(stock, RedisKey.seckillUsers(activity), RedisKey.seckillOrderRollbackGuard(activity, order),
+                    RedisKey.seckillOrderToken(activity, order), owners, RedisKey.seckillReservationsDue(activity),
+                    RedisKey.seckillReservation(activity, order), RedisKey.seckillStatus(activity)));
+            args.addAll(List.of(user, order, "60", "open"));
+        }
+        redisTemplate.opsForHash().put(keys.get(19), "wrong", "type");
+        redisTemplate.opsForValue().set(keys.get(26), "pending");
+        redisTemplate.opsForHash().put(keys.get(34), "wrong", "type");
+        assertEquals(List.of(0L, -1L, -1L, -1L, -1L, 0L),
+                luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, args.toArray()));
+        assertEquals(List.of(1L, -1L, -1L, -1L, -1L, 1L),
+                luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, args.toArray()));
+        assertNull(redisTemplate.opsForValue().get(keys.get(10)));
+        assertNull(redisTemplate.opsForValue().get(keys.get(18)));
+        assertEquals(4L, redisTemplate.opsForHash().size(owners));
+        redisTemplate.opsForValue().set(keys.get(8), "0");
+        redisTemplate.delete(List.of(keys.get(19), keys.get(26), keys.get(34)));
+        assertEquals(List.of(1L, 0L, 0L, 0L, 0L, 1L),
+                luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, args.toArray()));
+        assertEquals(0L, redisTemplate.opsForHash().size(owners));
+        for (int i = 0; i < 6; i++) {
+            assertEquals("1", redisTemplate.opsForValue().get(keys.get(i * 8)));
+        }
+    }
+
+    @Test
+    void cancellationBatchProtectsRebuysAndCanReplayAfterALostResponse() {
+        var keys = new ArrayList<String>();
+        var args = new ArrayList<String>();
+        var owners = RedisKey.seckillReservationOwners(42L);
+        for (int i = 0; i < 4; i++) {
+            var order = "900719925474099" + i;
+            var user = String.valueOf(40 + i);
+            var stock = RedisKey.seckillStockBucket(42L, i);
+            if (i != 2) {
+                redisTemplate.opsForValue().set(stock, "0");
+            }
+            redisTemplate.opsForHash().put(owners, user, i == 1 ? "rebuy" : order);
+            keys.addAll(List.of(stock, RedisKey.seckillUsers(42L), RedisKey.seckillOrderRollbackGuard(42L, order),
+                    RedisKey.seckillOrderToken(42L, order), owners, RedisKey.seckillReservationsDue(42L),
+                    RedisKey.seckillReservation(42L, order), RedisKey.seckillStatus(42L)));
+            args.addAll(List.of(user, order, "60", i == 3 ? "closed" : "open"));
+        }
+        assertEquals(List.of(0L, 1L, -1L, 2L),
+                luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, args.toArray()));
+        assertEquals(List.of(1L, 1L, -1L, 2L),
+                luaExecutor.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, args.toArray()));
+        assertEquals("rebuy", redisTemplate.opsForHash().get(owners, "41"));
+        assertEquals("9007199254740992", redisTemplate.opsForHash().get(owners, "42"));
+        assertEquals("1", redisTemplate.opsForValue().get(keys.get(0)));
+        assertEquals("0", redisTemplate.opsForValue().get(keys.get(8)));
+        assertEquals("1", redisTemplate.opsForValue().get(keys.get(24)));
     }
 
     @Test

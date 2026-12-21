@@ -53,6 +53,8 @@ class SkuSalesTest {
         assertEquals("order",shop.buy("S",2,"key",11));
         assertThrows(BizException.class, () -> shop.buy("S",3,"key",11));
         verify(admissions).accept(eq(0L),eq(11L),eq("key"),eq("order"),contains("\"merchantId\":7"));
+        when(rows.reservedProduct(11,"order")).thenReturn("S");
+        when(rows.giveBack("S",2)).thenReturn(1);
         when(rows.byOrder(11,"order")).thenReturn(new SkuInventoryMapper.Hold("order","S",2,true),
                 new SkuInventoryMapper.Hold("order","S",2,false));
         assertTrue(shop.releasePurchase(11,"order"));
@@ -79,9 +81,35 @@ class SkuSalesTest {
                 new SkuInventoryMapper.Allocation("S",4,true,false));
         shop.close(1,3);
         shop.close(1,3);
+        when(rows.giveBack("S",1)).thenReturn(1);
         shop.returnAfterClose(1);
         verify(rows).giveBack("S",3);
         verify(rows).giveBack("S",1);
+    }
+
+    @Test
+    void cancelledAllocationReturnsOnceAndWaitsForClosedQuota() {
+        when(rows.allocation(11)).thenReturn(new SkuInventoryMapper.Allocation("S", 3, false, false),
+                new SkuInventoryMapper.Allocation("S", 3, true, true),
+                new SkuInventoryMapper.Allocation("S", 3, true, false));
+        assertThrows(IllegalStateException.class, () -> shop.returnCancelledAllocation(11, 9, "o"));
+        assertThrows(IllegalStateException.class, () -> shop.returnCancelledAllocation(11, 9, "o"));
+        when(admissions.owns(11, 9, "o")).thenReturn(null, false);
+        when(rows.giveBack("S", 1)).thenReturn(1);
+        assertTrue(shop.returnCancelledAllocation(11, 9, "o"));
+        assertFalse(shop.returnCancelledAllocation(11, 9, "o"));
+        verify(rows).giveBack("S", 1);
+        verify(admissions).recordClosedStockReturn(11, 9, "o");
+    }
+
+    @Test
+    void missingSkuAndActiveReceiptCannotBeReturned() {
+        when(rows.allocation(11)).thenReturn(new SkuInventoryMapper.Allocation("S", 3, true, false));
+        when(admissions.owns(11, 9, "o")).thenReturn(true, (Boolean) null);
+        assertThrows(IllegalStateException.class, () -> shop.returnCancelledAllocation(11, 9, "o"));
+        assertThrows(IllegalStateException.class, () -> shop.returnCancelledAllocation(11, 9, "o"));
+        verify(rows).giveBack("S", 1);
+        verify(admissions, never()).recordClosedStockReturn(11, 9, "o");
     }
 
     @Test

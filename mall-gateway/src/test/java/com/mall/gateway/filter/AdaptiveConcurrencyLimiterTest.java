@@ -204,7 +204,7 @@ class AdaptiveConcurrencyLimiterTest {
         for (int index = 1; index <= 3; index++) {
             long now = index * 250L;
             int healthy = KafkaBacklogGuard.nextHealthySamples(previous, false, now, freshness);
-            previous = new KafkaBacklogGuard.Sample(healthy, 0, now, java.util.Map.of());
+            previous = new KafkaBacklogGuard.Sample(healthy, 0, now, java.util.Map.of(), "recovering");
             assertEquals(index == 3, previous.admitting(now, freshness));
         }
         assertEquals(0, KafkaBacklogGuard.nextHealthySamples(previous, true, 1000, freshness));

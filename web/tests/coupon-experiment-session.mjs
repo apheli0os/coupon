@@ -4,26 +4,38 @@ import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createPinia } from 'pinia'
 import { createServer, transformWithEsbuild } from 'vite'
-import { createRenderer, defineComponent, h } from 'vue'
+import { createRenderer } from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 
 let server, Offer, http, useAuth
 const messages = []
-const filename = fileURLToPath(new URL('../src/views/CouponExperimentOffer.vue', import.meta.url))
 const root = fileURLToPath(new URL('..', import.meta.url))
-const file = readFileSync(filename, 'utf8')
+
+async function component(name) {
+  const filename = fileURLToPath(new URL('../src/views/' + name + '.vue', import.meta.url))
+  const file = readFileSync(filename, 'utf8')
+  const script = compileScript(parse(file, { filename }).descriptor, { id: name, inlineTemplate: true })
+  return (await transformWithEsbuild(script.content, filename + '.ts', { loader: 'ts' })).code
+}
 
 before(async () => {
-  const script = compileScript(parse(file, { filename }).descriptor, { id: 'offer-test', inlineTemplate: true })
-  const render = (await transformWithEsbuild(script.content, filename + '.ts', { loader: 'ts' })).code
+  const render = await component('CouponExperimentOffer')
+  const claimAction = await component('CouponClaimAction')
   server = await createServer({ root, configFile: false, appType: 'custom',
     plugins: [{ name: 'offer-test', enforce: 'pre',
       resolveId(id) {
         if (id === 'virtual:offer' || id === 'element-plus') return '\0' + id
+        if (id.endsWith('/CouponClaimAction.vue')) return '\0virtual:claim-action'
       },
       load(id) {
         if (id === '\0virtual:offer') return render
-        if (id === '\0element-plus') return 'export const ElMessage = { success: text => globalThis.offerTestMessages.push(text), error() {}, warning() {} }'
+        if (id === '\0virtual:claim-action') return claimAction
+        if (id === '\0element-plus') return [
+          "import { defineComponent, h } from 'vue'",
+          "export const ElButton = defineComponent({ setup(_, { slots }) { return () => h('button', slots.default?.()) } })",
+          'export const ElMessageBox = { confirm: async () => true }',
+          'export const ElMessage = { success: text => globalThis.offerTestMessages.push(text), error() {}, warning() {} }',
+        ].join('\n')
       } }],
     resolve: { alias: { '@': fileURLToPath(new URL('../src', import.meta.url)) } },
     ssr: { noExternal: ['element-plus'] }, optimizeDeps: { noDiscovery: true, include: [] },
@@ -58,21 +70,24 @@ function button(node) {
 }
 const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)) }
 const assignment = '/api/orders/experiments/assignment', exposure = '/api/orders/experiments/trial/exposure'
-const template = '/api/coupon/templates/123', claim = '/api/coupon/claim/123'
+const template = '/api/coupon/templates/123', claim = '/api/coupon/claim/123/requests'
 
 async function fixture(t, blocked, initial = 'A') {
   const observations = [], calls = []
   let release
   const waiting = new Promise(done => { release = done })
   const shared = new Map()
-  const storage = { getItem: key => shared.get(key) ?? null }
+  const storage = { getItem: key => shared.get(key) ?? null, setItem: (key, value) => shared.set(key, value) }
   function change(user) {
     shared.set('mall_admin_uid', user)
     shared.set('mall_admin_token', user + '-token')
     shared.set('mall_admin_role', 'USER')
   }
   change(initial)
-  const browser = new EventTarget()
+  const browser = Object.assign(new EventTarget(), { navigator: { locks: { request: async (_, options, operation) => {
+    assert.equal(options.signal.aborted, false)
+    return operation()
+  } } } })
   const page = Object.assign(new EventTarget(), { visibilityState: 'visible' })
   class Observer {
     constructor(fn) { this.show = () => fn([{ isIntersecting: true }]); observations.push(this) }
@@ -92,13 +107,17 @@ async function fixture(t, blocked, initial = 'A') {
     assert.ok(config.signal)
     calls.push([config.url, user])
     if (config.url === blocked && user === 'A') await waiting
+    if (config.url === claim) {
+      assert.equal(config.params.receiptVersion, 2)
+      assert.match(config.headers.get('Idempotency-Key'), /^[a-f0-9]{32}$/)
+    }
     const data = config.url === assignment ? { experimentId: 'trial', treatment: user === 'A', templateId: user === 'A' ? '123' : null }
-      : config.url === template ? { id: '123', name: 'Offer', status: 1 } : null
+      : config.url === template ? { id: '123', name: 'Offer', status: 1 }
+        : config.url === claim ? { claimId: '1', userCouponId: '9007199254740993', state: 'DELIVERED' } : null
     return { status: 200, statusText: 'OK', headers: {}, config, data: { code: 0, data } }
   }
   const host = element('surface'), pinia = createPinia(), app = renderer.createApp(Offer)
   app.use(pinia)
-  app.component('ElButton', defineComponent({ setup(_, { slots }) { return () => h('button', slots.default?.()) } }))
   app.mount(host)
   let mounted = true
   function unmount() { if (mounted) { app.unmount(); mounted = false } }
@@ -122,7 +141,7 @@ test('treatment uses its bound session for all four endpoints and observers reco
   observer.show(); await settle()
   await button(x.host).props.onClick()
   assert.deepEqual(x.calls, [[assignment, 'A'], [template, 'A'], [exposure, 'A'], [claim, 'A']])
-  assert.equal(messages.length, 1)
+  assert.deepEqual(messages, ['优惠券已到账'])
 })
 
 for (const delayed of [assignment, template, exposure, claim]) {
@@ -164,5 +183,16 @@ test('unmount aborts a pending claim and ignores a queued observer callback', as
   void button(x.host).props.onClick()
   await settle(); x.unmount(); observer.show(); x.release(); await settle()
   assert.deepEqual(x.calls, [[assignment, 'A'], [template, 'A'], [claim, 'A']])
+  assert.deepEqual(messages, [])
+})
+
+test('a role change disables a stale offer before the parent renders again', async t => {
+  const x = await fixture(t)
+  const stale = button(x.host)
+  x.auth.role = 'ADMIN'
+  await stale.props.onClick()
+  await settle()
+  assert.equal(button(x.host), undefined)
+  assert.deepEqual(x.calls, [[assignment, 'A'], [template, 'A']])
   assert.deepEqual(messages, [])
 })

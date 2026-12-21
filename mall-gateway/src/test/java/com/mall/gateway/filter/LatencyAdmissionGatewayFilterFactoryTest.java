@@ -120,8 +120,11 @@ class LatencyAdmissionGatewayFilterFactoryTest {
 
                 when(guard.admitting()).thenReturn(false);
                 var backlogged = buy("/api/seckill/43/buy");
-                buy.filter(backlogged, exchange -> Mono.empty()).block();
+                buy.filter(backlogged, exchange -> Mono.error(new AssertionError("Backlogged purchase forwarded"))).block();
                 assertEquals(HttpStatus.SERVICE_UNAVAILABLE, backlogged.getResponse().getStatusCode());
+                assertEquals("1", backlogged.getResponse().getHeaders().getFirst("Retry-After"));
+                assertEquals("{\"code\":503,\"message\":\"订单处理暂时繁忙\",\"admission\":\"NOT_FORWARDED\"}",
+                        backlogged.getResponse().getBodyAsString().block());
                 for (String path : new String[]{"/api/seckill/42/receipt", "/api/seckill/result"}) {
                     var lookup = get(path);
                     read.filter(lookup, exchange -> Mono.empty()).block();
@@ -297,9 +300,10 @@ class LatencyAdmissionGatewayFilterFactoryTest {
     void receiptAndResultRoutePrecedesGeneralSeckillAndUsesAnIndependentCircuitBreaker() throws Exception {
         var yaml = new YamlPropertySourceLoader().load("gateway", new ClassPathResource("application.yml")).get(0);
         String routes = "spring.cloud.gateway.routes";
-        String buy = routes + "[3]";
-        String read = routes + "[4]";
+        String buy = routes + "[4]";
+        String read = routes + "[5]";
         assertEquals("seckill-buy-route", yaml.getProperty(buy + ".id"));
+        assertEquals("lb://mall-seckill-service", yaml.getProperty(buy + ".uri"));
         assertEquals("RequestRateLimiter", yaml.getProperty(buy + ".filters[0].name"));
         String admission = buy + ".filters[1].args.";
         assertEquals("${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}", yaml.getProperty(admission + "initial"));
@@ -308,11 +312,14 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}", yaml.getProperty(admission + "activityMaximum"));
         assertEquals("seckillBuyCb", yaml.getProperty(buy + ".filters[2].args.name"));
         assertEquals("seckill-read-route", yaml.getProperty(read + ".id"));
+        assertEquals("lb://mall-seckill-query", yaml.getProperty(read + ".uri"));
+        assertEquals("/actuator/health/queries",
+                yaml.getProperty("spring.cloud.loadbalancer.clients.mall-seckill-query.health-check.path.default"));
         assertEquals("Path=/api/seckill/*/receipt, /api/seckill/result", yaml.getProperty(read + ".predicates[0]"));
         assertEquals("Method=GET", yaml.getProperty(read + ".predicates[1]"));
         assertEquals("seckillReadCb", yaml.getProperty(read + ".filters[1].args.name"));
         assertEquals(false, yaml.getProperty(read + ".filters[0].args.checkBacklog"));
-        assertEquals("seckill-route", yaml.getProperty(routes + "[5].id"));
+        assertEquals("seckill-route", yaml.getProperty(routes + "[6].id"));
     }
 
     @ParameterizedTest

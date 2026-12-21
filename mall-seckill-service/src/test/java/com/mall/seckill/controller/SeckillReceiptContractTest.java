@@ -68,6 +68,21 @@ class SeckillReceiptContractTest {
                 .andExpect(jsonPath("$.data.state").value("DURABLY_ACCEPTED"));
     }
 
+    @Test
+    void typedPurchaseReturnsOkForKafkaDurableAcceptedAndAcceptedForPendingConfirmation() throws Exception {
+        when(service.purchase(42L, "k-ok")).thenReturn(SeckillReceipt.kafkaDurableAccepted(ORDER, 1, 77L, "1:1:1"));
+        when(service.purchase(42L, "k-pend")).thenReturn(SeckillReceipt.pendingConfirmation(ORDER));
+
+        mvc.perform(post(BUY).param("receiptVersion", "2").header(KEY, "k-ok"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("KAFKA_DURABLE_ACCEPTED"))
+                .andExpect(jsonPath("$.data.partition").value(1))
+                .andExpect(jsonPath("$.data.offset").value(77));
+        mvc.perform(post(BUY).param("receiptVersion", "2").header(KEY, "k-pend"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.state").value("PENDING_CONFIRMATION"));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"3", "", "02", " 2", "1,2"})
     void rejectsUnsupportedVersionsBeforeInvokingEitherContract(String version) throws Exception {

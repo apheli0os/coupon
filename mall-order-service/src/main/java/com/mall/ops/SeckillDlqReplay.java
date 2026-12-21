@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.trace.TraceIdSupport;
@@ -56,12 +57,17 @@ public final class SeckillDlqReplay {
     }
 
     public static void main(String[] args) throws Exception {
-        boolean durable = args.length > 0 && "--durable".equals(args[0]);
-        if (durable) {
+        String source = args.length == 0 ? SOURCE : switch (args[0]) {
+            case "--durable" -> CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ;
+            case "--isolated" -> OrderFailureProtocol.RETRY_DLQ;
+            default -> SOURCE;
+        };
+        if (!SOURCE.equals(source)) {
             args = Arrays.copyOfRange(args, 1, args.length);
         }
         if (args.length != 3 && (args.length != 5 || !"--execute".equals(args[3]))) {
-            throw new IllegalArgumentException("Usage: SeckillDlqReplay [--durable] client.properties partition offset [--execute expectedOrderId]");
+            throw new IllegalArgumentException("Usage: SeckillDlqReplay [--durable|--isolated] client.properties partition offset"
+                    + " [--execute expectedOrderId]");
         }
         int partition = Integer.parseInt(args[1]);
         long offset = Long.parseLong(args[2]);
@@ -85,7 +91,7 @@ public final class SeckillDlqReplay {
         readerConfig.setProperty("max.partition.fetch.bytes", "65536");
         try (Consumer<byte[], byte[]> consumer = new KafkaConsumer<>(readerConfig, new ByteArrayDeserializer(), new ByteArrayDeserializer())) {
             ConsumerRecord<byte[], byte[]> record = read(consumer,
-                    new TopicPartition(durable ? CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ : SOURCE, partition), offset);
+                    new TopicPartition(source, partition), offset);
             replay(record, args.length == 5 ? args[4] : null, () -> newProducer(connection));
         }
     }
@@ -124,9 +130,13 @@ public final class SeckillDlqReplay {
 
     static void replay(ConsumerRecord<byte[], byte[]> record, String expectedId,
                        Supplier<Producer<byte[], byte[]>> producerFactory) throws Exception {
-        boolean durable = CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ.equals(record.topic());
-        require(durable || SOURCE.equals(record.topic()), "Unexpected source topic");
-        String target = durable ? CommonConstant.MQ_TOPIC_DURABLE_ORDER : TARGET;
+        String target = switch (record.topic()) {
+            case CommonConstant.MQ_TOPIC_DURABLE_ORDER_DLQ -> CommonConstant.MQ_TOPIC_DURABLE_ORDER;
+            case OrderFailureProtocol.RETRY_DLQ -> OrderFailureProtocol.RETRY_TOPIC;
+            case SOURCE -> TARGET;
+            default -> throw new IllegalArgumentException("Unexpected source topic");
+        };
+        boolean durable = !TARGET.equals(target);
         require(target.equals(headerText(record, KafkaHeaders.DLT_ORIGINAL_TOPIC)), "Unexpected original topic");
         byte[] partition = header(record, KafkaHeaders.DLT_ORIGINAL_PARTITION);
         byte[] offset = header(record, KafkaHeaders.DLT_ORIGINAL_OFFSET);

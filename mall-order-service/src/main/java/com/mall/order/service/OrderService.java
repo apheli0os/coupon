@@ -2,6 +2,8 @@ package com.mall.order.service;
 
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
 
 import java.util.List;
@@ -16,11 +18,17 @@ public interface OrderService {
 
     void createDurableSeckillOrders(List<SeckillOrderMessage> messages);
 
-    /** 定时扫描超时未支付订单 */
-    List<SeckillOrder> findExpiredUnpaid(int limit);
+    default List<SeckillOrder> findExpiredUnpaid(int limit) {
+        return expiredUnpaidPage(OrderSweepPage.first(limit));
+    }
 
-    /** 扫描已取消但尚未归还 Redis 库存的订单 */
-    List<SeckillOrder> findPendingStockRestore(int limit);
+    List<SeckillOrder> expiredUnpaidPage(OrderSweepPage page);
+
+    default List<SeckillOrder> findPendingStockRestore(int limit) {
+        return pendingStockRestorePage(OrderSweepPage.first(limit));
+    }
+
+    List<SeckillOrder> pendingStockRestorePage(OrderSweepPage page);
 
     SeckillOrder findByActivityAndUser(Long activityId, Long userId);
 
@@ -37,12 +45,18 @@ public interface OrderService {
 
     void pay(String orderId, long userId);
 
+    void payConfirmed(String orderId, long userId, ConfirmedPayment confirmed);
+
     SeckillOrder applyCoupon(String orderId, long userId, Long userCouponId);
 
     void cancel(String orderId, long userId, boolean isAdmin);
 
     /** 系统定时关单（无 HTTP 用户上下文，包含库存归还） */
     boolean cancelExpired(SeckillOrder order);
+
+    void cancelExpiredBatch(long activity, List<SeckillOrder> orders);
+
+    void restoreCancelledBatch(long activity, List<SeckillOrder> orders);
 
     /** 对已取消订单幂等归还 Redis 库存并回写 stock_restored=1 */
     void restoreStockForCancelledOrder(SeckillOrder order);

@@ -1,5 +1,9 @@
 <template>
-  <div class="page">
+  <div v-if="expired" class="page" role="alert">
+    登录状态已变更，请刷新页面后核对订单。
+    <el-button @click="reload">刷新页面</el-button>
+  </div>
+  <div v-else class="page">
     <div class="page-header">
       <h1 class="page-title">订单</h1>
     </div>
@@ -16,7 +20,7 @@
         </el-select>
         <el-button @click="refreshList">刷新列表</el-button>
         <OrderExportButton v-if="auth.isAdmin && scope === 'all'" :key="auth.userId + ':' + statusFilter"
-          :user-id="auth.userId" :status="statusFilter === 'all' ? undefined : statusFilter" />
+          :session="session" :status="statusFilter === 'all' ? undefined : statusFilter" />
       </div>
       <el-table :data="orders" v-loading="listLoading" row-key="orderId" empty-text="暂无订单">
         <el-table-column label="订单号" prop="orderId" min-width="185" />
@@ -53,6 +57,7 @@
           <el-input v-model="orderId" placeholder="输入订单号" clearable @keyup.enter="search">
             <template #append><el-button @click="search" :loading="loading">查询</el-button></template>
           </el-input>
+          <el-button v-if="loading || order" link @click="cancelDetail">{{ loading ? '取消查询' : '关闭详情' }}</el-button>
         </div>
       </el-col>
       <el-col :xs="24" :md="14">
@@ -69,7 +74,9 @@
               <el-descriptions-item label="订单总额">¥{{ order.totalAmount }}</el-descriptions-item>
               <el-descriptions-item label="优惠券">{{ order.couponId || '未使用' }}</el-descriptions-item>
               <el-descriptions-item label="优惠立减">-¥{{ order.discountAmount ?? 0 }}</el-descriptions-item>
-              <el-descriptions-item label="实付金额" :span="2"><span class="payable">¥{{ order.payAmount ?? order.totalAmount }}</span></el-descriptions-item>
+              <el-descriptions-item label="实付金额" :span="2">
+                <span class="payable">{{ order.payAmount != null ? '¥' + order.payAmount : (order.couponId ? '待刷新核对' : '¥' + order.totalAmount) }}</span>
+              </el-descriptions-item>
               <el-descriptions-item label="状态"><el-tag :type="statusTag(order.status)">{{ ORDER_STATUS[order.status] ?? order.status }}</el-tag></el-descriptions-item>
               <el-descriptions-item label="用户">{{ order.userId }}</el-descriptions-item>
               <el-descriptions-item label="创建时间">{{ fmt(order.createTime) }}</el-descriptions-item>
@@ -78,19 +85,84 @@
                 {{ order.stockRestored === 1 ? '已归还' : '待确认' }}
               </el-descriptions-item>
             </el-descriptions>
-            <LocalPaymentStatus v-if="order.userId === auth.userId && order.status !== 0"
-              :key="order.orderId" :order="order" />
+            <LocalPaymentStatus v-if="!loading && order.userId === auth.userId && order.status !== 0"
+              :key="order.orderId" :order="order" :session="session" />
+            <div v-if="ownPendingOrder && !order.couponId && (pendingItems.length > 0 || storageError || greenNotice)"
+              class="green-channel-panel" role="status">
+              <div class="green-channel-head">
+                <b>已受理待到账优惠券</b>
+                <el-tag size="small" :type="greenTagType">{{ greenStatusLabel }}</el-tag>
+              </div>
+              <p v-if="storageError" class="green-channel-text">{{ storageError }}</p>
+              <div v-for="item in pendingItems" :key="item.templateId" class="green-pending-row">
+                <div class="green-pending-info">
+                  <span>模板 {{ item.templateId }}</span>
+                  <span class="code">券号 {{ item.userCouponId }}</span>
+                </div>
+                <div class="green-pending-actions">
+                  <el-button type="primary" size="small"
+                    :loading="greenBusy && activeTemplateId === item.templateId"
+                    :disabled="greenBusy || greenBinding || paying || bindingId !== ''"
+                    @click="startExpedite(item.templateId)">立即使用</el-button>
+                  <el-button size="small" link
+                    :disabled="greenBusy || greenBinding || paying || bindingId !== ''"
+                    @click="startRefreshReceipt(item.templateId)">刷新回执</el-button>
+                </div>
+              </div>
+              <p v-if="greenNotice" class="green-channel-text">{{ greenNotice }}</p>
+              <div v-if="greenStatus === 'ready' && readyQuote" class="coupon-item coupon-available">
+                <div class="coupon-main">
+                  <el-tag type="success" size="small" effect="dark">已到账可确认</el-tag>
+                  <span class="coupon-name">{{ readyQuote.couponName }}</span>
+                  <span class="text-muted">{{ ruleText(readyQuote) }}</span>
+                </div>
+                <div class="coupon-amount">
+                  <div>立减 <b class="discount">-¥{{ readyQuote.discountAmount }}</b></div>
+                  <div>折后实付 <b class="payable">¥{{ readyQuote.payAmount }}</b></div>
+                </div>
+                <el-button type="primary" size="small" :loading="greenBinding" :disabled="paying || bindingId !== ''"
+                  @click="confirmBind">确认用券并锁价</el-button>
+              </div>
+              <div v-if="showSkipCouponAction" class="green-channel-skip">
+                <el-button size="small" :disabled="greenBinding || paying || bindingId !== ''" @click="skipAndPay">
+                  暂不使用券，继续付款
+                </el-button>
+              </div>
+            </div>
             <div class="toolbar" style="margin-top:16px">
-              <el-button v-if="ownPendingOrder && !order.couponId" type="primary" @click="openQuote">选择优惠券</el-button>
-              <el-button v-if="ownPendingOrder" type="primary" :loading="acting" @click="act('pay')">支付订单</el-button>
+              <el-button v-if="ownPendingOrder && !order.couponId" type="primary" :disabled="paying || greenBinding || bindingId !== ''" @click="openQuoteSafe">选择优惠券</el-button>
+              <el-button v-if="ownPendingOrder" type="primary" :loading="paying" :disabled="greenBinding || bindUncertain || bindingId !== ''" @click="requestPayConfirm">支付订单</el-button>
               <el-button v-if="order.status === 0 && (ownPendingOrder || auth.isAdmin)"
-                :loading="acting" @click="act('cancel')">取消订单</el-button>
+                :loading="acting" :disabled="paying || greenBinding || bindingId !== ''" @click="act('cancel')">取消订单</el-button>
               <el-button @click="openOrder(order.orderId)">刷新</el-button>
             </div>
           </template>
         </div>
       </el-col>
     </el-row>
+
+    <el-dialog v-model="confirmVisible" title="确认支付" width="min(460px, 92vw)" :close-on-click-modal="!paying"
+      :close-on-press-escape="!paying" :show-close="!paying" @close="closePayConfirm">
+      <div v-if="paySnapshot">
+        <el-descriptions :column="1" border>
+          <el-descriptions-item label="订单号"><span class="code">{{ paySnapshot.orderId }}</span></el-descriptions-item>
+          <el-descriptions-item label="商品">{{ paySnapshot.productName }}</el-descriptions-item>
+          <el-descriptions-item label="优惠券">
+            {{ paySnapshot.expectedCouponId === 'NONE' ? '不使用优惠券' : paySnapshot.expectedCouponId }}
+          </el-descriptions-item>
+          <el-descriptions-item label="确认实付">
+            <span class="payable">¥{{ paySnapshot.expectedPayAmount }}</span>
+          </el-descriptions-item>
+        </el-descriptions>
+        <p class="pay-confirm-hint text-muted">提交时会再次核对上述实付金额和优惠券；若发生变动，将暂停支付并为您刷新订单。</p>
+      </div>
+      <template #footer>
+        <el-button :disabled="paying" @click="closePayConfirm">取消</el-button>
+        <el-button type="primary" :loading="paying" @click="confirmPay">
+          确认支付{{ paySnapshot ? ' ¥' + paySnapshot.expectedPayAmount : '' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="quoteVisible" title="收银台 · 选择优惠券" width="820px">
       <div v-loading="quoting">
@@ -115,7 +187,7 @@
               <div>折后实付 <b class="payable">¥{{ item.payAmount }}</b></div>
             </div>
             <el-button type="primary" size="small" :loading="bindingId === item.userCouponId"
-              :disabled="bindingId !== '' && bindingId !== item.userCouponId" @click="bind(item.userCouponId)">使用此券</el-button>
+              :disabled="greenBinding || paying || (bindingId !== '' && bindingId !== item.userCouponId)" @click="bind(item)">使用此券</el-button>
           </div>
           <h4>不可用优惠券</h4>
           <div v-if="quote.unavailableCoupons.length === 0" class="text-muted">无</div>
@@ -135,19 +207,95 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { getOrder, listOrders, payOrder, cancelOrder, quoteCoupons, applyOrderCoupon } from '@/api'
+import {
+  ElButton, ElCol, ElDescriptions, ElDescriptionsItem, ElDialog, ElInput, ElMessage, ElOption,
+  ElRadioButton, ElRadioGroup, ElRow, ElSelect, ElTable, ElTableColumn as TableColumn, ElTag,
+} from 'element-plus'
+import { listOrders, cancelOrder } from '@/api'
+import { useOrderDetail } from '@/composables/useOrderDetail'
+import { useOrderGreenChannel } from '@/composables/useOrderGreenChannel'
+import { useOrderPayConfirm } from '@/composables/useOrderPayConfirm'
+import { useOrderSession } from '@/composables/useOrderSession'
 import { useAuthStore } from '@/stores/auth'
 import OrderExportButton from './OrderExportButton.vue'
 import LocalPaymentStatus from './LocalPaymentStatus.vue'
 import { ORDER_STATUS, COUPON_TARGET } from '@/types'
-import type { SeckillOrder, CouponQuoteResponse, CouponQuoteItem, OrderListItem } from '@/types'
+import type { CouponQuoteItem, OrderListItem } from '@/types'
+
+const ElTableColumn = TableColumn<OrderListItem>
 
 const route = useRoute()
 const auth = useAuthStore()
+const { session, expired } = useOrderSession(auth)
 const orderId = ref(typeof route.query.orderId === 'string' ? route.query.orderId.trim() : '')
-const order = ref<SeckillOrder | null>(null)
+const { order, loading, openOrder, cancelDetail, quoteVisible, quote, quoting, bindingId, openQuote, closeQuote, bind } =
+  useOrderDetail(auth, orderId, refreshList)
+function notify(kind: 'success' | 'warning' | 'error', text: string) {
+  if (kind === 'success') ElMessage.success(text)
+  else if (kind === 'warning') ElMessage.warning(text)
+  else ElMessage.error(text)
+}
+const {
+  pendingItems,
+  storageError,
+  activeTemplateId,
+  status: greenStatus,
+  notice: greenNotice,
+  busy: greenBusy,
+  binding: greenBinding,
+  bindUncertain,
+  readyQuote,
+  refreshReceipt,
+  expedite,
+  confirmBind,
+  skipCoupon,
+  cancel: cancelGreenChannel,
+} = useOrderGreenChannel(auth, order, loading, refreshList, notify, openOrder)
+const {
+  confirmVisible,
+  paying,
+  snapshot: paySnapshot,
+  requestPayConfirm,
+  closePayConfirm,
+  confirmPay,
+} = useOrderPayConfirm(session, order, loading, {
+  refreshOrder: openOrder,
+  refreshList,
+  onBeforeConfirm: () => {
+    closeQuote()
+    if (greenStatus.value === 'expediting' || greenStatus.value === 'polling' || greenStatus.value === 'requoting') {
+      cancelGreenChannel()
+    }
+  },
+  onNotify: notify,
+})
 const ownPendingOrder = computed(() => order.value?.status === 0 && order.value.userId === auth.userId)
+const greenStatusLabel = computed(() => {
+  if (greenStatus.value === 'expediting') return '加速中'
+  if (greenStatus.value === 'polling') return '等待到账'
+  if (greenStatus.value === 'requoting') return '重新试算'
+  if (greenStatus.value === 'ready') return '待确认绑定'
+  if (greenStatus.value === 'unavailable') return '暂不可用'
+  if (greenStatus.value === 'conflict') return '记录冲突'
+  if (greenStatus.value === 'error') return '核对失败'
+  if (greenStatus.value === 'skipped') return '已暂不使用'
+  if (greenStatus.value === 'waiting') return '待到账'
+  return '可加速'
+})
+const greenTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
+  if (greenStatus.value === 'ready') return 'success'
+  if (greenStatus.value === 'expediting' || greenStatus.value === 'polling' || greenStatus.value === 'requoting' || greenStatus.value === 'waiting') return 'warning'
+  if (greenStatus.value === 'conflict' || greenStatus.value === 'error') return 'danger'
+  return 'info'
+})
+const showSkipCouponAction = computed(() =>
+  greenStatus.value === 'expediting'
+  || greenStatus.value === 'polling'
+  || greenStatus.value === 'requoting'
+  || greenStatus.value === 'waiting'
+  || greenStatus.value === 'unavailable'
+  || greenStatus.value === 'conflict'
+  || greenStatus.value === 'error')
 const scope = ref<'mine' | 'all'>('mine')
 const statusFilter = ref<number | 'all'>('all')
 const orders = ref<OrderListItem[]>([])
@@ -155,29 +303,31 @@ const nextCursor = ref<string | null>(null)
 const listLoading = ref(false)
 const listError = ref(false)
 let listRequest = 0
-let detailRequest = 0
-let quoteRequest = 0
-const loading = ref(false)
 const acting = ref(false)
-const quoteVisible = ref(false)
-const quoting = ref(false)
-const quote = ref<CouponQuoteResponse | null>(null)
-const bindingId = ref('')
+
+function reload() { window.location.reload() }
+watch(expired, () => {
+  listRequest++
+  orders.value = []
+  nextCursor.value = null
+  cancelDetail()
+}, { flush: 'sync' })
 
 function fmt(v?: string) { return v ? v.replace('T', ' ').slice(0, 19) : '-' }
 function statusTag(status: number) { return status === 1 ? 'success' : status === 0 ? 'warning' : 'info' }
 async function fetchPage(cursor?: string) {
+  if (!session.current()) return
   const request = ++listRequest
   listError.value = false
   listLoading.value = true
   try {
     const status = statusFilter.value === 'all' ? undefined : statusFilter.value
-    const page = await listOrders({ status, cursor }, scope.value === 'all')
-    if (request !== listRequest) return
+    const page = await listOrders({ status, cursor }, scope.value === 'all', session)
+    if (!session.current() || request !== listRequest) return
     orders.value = cursor ? [...orders.value, ...page.records] : page.records
     nextCursor.value = page.nextCursor
   } catch {
-    if (request === listRequest) listError.value = true
+    if (session.current() && request === listRequest) listError.value = true
   } finally {
     if (request === listRequest) listLoading.value = false
   }
@@ -203,66 +353,57 @@ async function search() {
   if (!id) { ElMessage.warning('请输入订单号'); return }
   await openOrder(id)
 }
-async function openOrder(id: string) {
-  const request = ++detailRequest
-  orderId.value = id
-  if (order.value?.orderId !== id) order.value = null
-  loading.value = true
-  try {
-    const detail = await getOrder(id)
-    if (request === detailRequest) order.value = detail
-  } catch {
-    if (request === detailRequest) order.value = null
-  } finally {
-    if (request === detailRequest) loading.value = false
-  }
+function openQuoteSafe() {
+  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  closePayConfirm()
+  cancelGreenChannel()
+  void openQuote()
 }
-async function act(op: 'pay' | 'cancel') {
+function startExpedite(templateId: string) {
+  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  closePayConfirm()
+  closeQuote()
+  void expedite(templateId)
+}
+function startRefreshReceipt(templateId: string) {
+  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  closePayConfirm()
+  closeQuote()
+  void refreshReceipt(templateId)
+}
+function skipAndPay() {
+  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  closeQuote()
+  skipCoupon()
+  requestPayConfirm()
+}
+async function act(op: 'cancel') {
   const id = order.value?.orderId
-  if (!id) return
+  if (!id || loading.value || acting.value || paying.value || greenBinding.value || bindingId.value !== '' || !session.current()) return
   acting.value = true
   try {
-    if (op === 'pay') await payOrder(id)
-    else await cancelOrder(id)
-    ElMessage.success(op === 'pay' ? '支付成功' : '订单已取消')
+    await cancelOrder(id, session)
+    if (!session.current()) return
+    closeQuote()
+    closePayConfirm()
+    cancelGreenChannel()
+    ElMessage.success('订单已取消')
     await Promise.all([refreshList(), order.value?.orderId === id ? openOrder(id) : undefined])
+  } catch {
+    session.current()
   } finally { acting.value = false }
 }
-async function openQuote() {
-  if (!order.value) return
-  const request = ++quoteRequest
-  quoteVisible.value = true
-  quoting.value = true
-  quote.value = null
-  try {
-    const result = await quoteCoupons({ orderId: order.value.orderId })
-    if (request === quoteRequest) quote.value = result
-  } finally {
-    if (request === quoteRequest) quoting.value = false
-  }
-}
-async function bind(userCouponId: string) {
-  const id = order.value?.orderId
-  if (!id) return
-  bindingId.value = userCouponId
-  try {
-    const updated = await applyOrderCoupon(id, userCouponId)
-    if (order.value?.orderId === id) order.value = updated
-    quoteVisible.value = false
-    ElMessage.success('优惠券已锁定到订单，请按实付金额支付')
-    await refreshList()
-  } finally { bindingId.value = '' }
-}
 onMounted(() => {
+  if (!session.current()) return
   void refreshList()
   if (orderId.value) void search()
 })
 watch(() => route.query.orderId, (nextOrderId) => {
+  if (!session.current()) return
   const nextId = typeof nextOrderId === 'string' ? nextOrderId.trim() : ''
-  if (nextId && nextId !== orderId.value) {
-    void openOrder(nextId)
-  }
-})
+  if (nextId) void openOrder(nextId)
+  else cancelDetail()
+}, { flush: 'sync' })
 </script>
 
 <style scoped>
@@ -281,4 +422,12 @@ watch(() => route.query.orderId, (nextOrderId) => {
 .coupon-name { font-weight: 600; }
 .coupon-amount { text-align: right; font-size: 13px; line-height: 1.7; }
 .unavailable-reason { color: var(--el-color-danger); font-size: 13px; }
+.green-channel-panel { margin-top: 14px; padding: 12px; border-radius: 6px; border: 1px solid var(--el-border-color-lighter); background: var(--el-fill-color-lighter); }
+.green-channel-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.green-pending-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 0; flex-wrap: wrap; }
+.green-pending-info { display: flex; align-items: center; gap: 10px; font-size: 13px; flex-wrap: wrap; }
+.green-pending-actions { display: flex; align-items: center; gap: 6px; }
+.green-channel-text { margin: 6px 0; font-size: 13px; color: var(--el-text-color-secondary); }
+.green-channel-skip { margin-top: 8px; display: flex; justify-content: flex-end; }
+.pay-confirm-hint { margin: 12px 0 0; font-size: 12px; }
 </style>

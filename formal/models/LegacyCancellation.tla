@@ -40,6 +40,10 @@ ReleaseImported ==
     /\ response' = TRUE
     /\ UNCHANGED <<phase, order, legacyHeld, captured, acknowledged>>
 
+UnconfirmedInBatch ==
+    /\ order = "cancelled" /\ ~acknowledged /\ response' = FALSE
+    /\ UNCHANGED <<phase, order, legacyHeld, captured, sqlHeld, available, acknowledged>>
+
 LoseResponse ==
     /\ response /\ response' = FALSE
     /\ UNCHANGED <<phase, order, legacyHeld, captured, sqlHeld, available, acknowledged>>
@@ -58,7 +62,7 @@ Repurchase ==
     /\ UNCHANGED <<phase, order, legacyHeld, captured, acknowledged, response>>
 
 Next == Cancel \/ StartCutover \/ CommitLedger \/ RetryCutover \/ ReleaseLegacy \/ ReleaseImported
-        \/ LoseResponse \/ MarkRestored \/ Reopen \/ Repurchase \/ UNCHANGED vars
+        \/ LoseResponse \/ MarkRestored \/ UnconfirmedInBatch \/ Reopen \/ Repurchase \/ UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 Conserved == phase \in {"staged", "open"} => available + (IF sqlHeld = "none" THEN 0 ELSE 1) = 1
 ConfirmedRelease == acknowledged => (IF phase \in {"staged", "open"} THEN sqlHeld # "old" ELSE ~legacyHeld)

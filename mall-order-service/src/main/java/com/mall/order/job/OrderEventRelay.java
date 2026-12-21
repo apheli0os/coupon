@@ -5,11 +5,16 @@ import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.service.OrderDbCategory;
+import com.mall.order.service.OrderDbContext;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,32 +23,62 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Slf4j
 @Component
-public final class OrderEventRelay {
+public final class OrderEventRelay implements DisposableBean {
 
     private final SeckillOrderMapper orders;
     private final KafkaTemplate<String, Object> kafka;
+    private final TransactionOperations transactions;
     private final int pageSize;
     private final int maxRounds;
+    private final boolean skipLocked;
     private final Map<Integer, Cursor> cursors = new HashMap<>();
     private final Set<Integer> blockedSweeps = new HashSet<>();
+    private final AtomicBoolean wakeScheduled = new AtomicBoolean();
+    private volatile OrderDbContext dbContext;
+    private final ExecutorService wakeExecutor = Executors.newSingleThreadExecutor(task -> {
+        Thread worker = new Thread(task, "order-event-relay-wake");
+        worker.setDaemon(true);
+        return worker;
+    });
 
     public OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
+                           int pageSize, int maxRounds) {
+        this(orders, kafka, TransactionOperations.withoutTransaction(), pageSize, maxRounds, false);
+    }
+
+    @Autowired
+    public OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
+                           TransactionOperations transactions,
                            @Value("${mall.order.outbox-page-size:512}") int pageSize,
                            @Value("${mall.order.outbox-max-rounds:32}") int maxRounds) {
+        this(orders, kafka, transactions, pageSize, maxRounds, true);
+    }
+
+    OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
+                    TransactionOperations transactions, int pageSize, int maxRounds, boolean skipLocked) {
         if (pageSize < 1 || maxRounds < 1) {
             throw new IllegalArgumentException("Outbox page size and max rounds must be positive");
         }
         this.orders = orders;
         this.kafka = kafka;
+        this.transactions = transactions;
         this.pageSize = pageSize;
         this.maxRounds = maxRounds;
+        this.skipLocked = skipLocked;
     }
 
     private record Cursor(String after, String through) { }
+
+    private record PendingDispatch(int flags, Event event, int expected, List<CompletableFuture<SeckillOrder>> sends) { }
+
+    private record PendingAck(int flags, int flag, List<SeckillOrder> rows) { }
 
     private enum Event {
         CREATED(1, CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED),
@@ -59,23 +94,98 @@ public final class OrderEventRelay {
         }
     }
 
-    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
-    public synchronized void publishPending() {
-        var scanning = new ArrayList<>(List.of(1, 2, 3, 4, 5));
-        for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
-            scanning.removeIf(flags -> !publishPage(flags));
+    @Autowired(required = false)
+    void configureDbContext(OrderDbContext dbContext) {
+        this.dbContext = dbContext;
+    }
+
+    public void wake() {
+        if (!wakeExecutor.isShutdown() && wakeScheduled.compareAndSet(false, true)) {
+            try {
+                wakeExecutor.execute(() -> {
+                    wakeScheduled.set(false);
+                    try {
+                        publishPending();
+                    } catch (RuntimeException failure) {
+                        log.warn("Immediate order event relay sweep failed", failure);
+                    }
+                });
+            } catch (RuntimeException rejected) {
+                wakeScheduled.set(false);
+            }
         }
     }
 
-    private boolean publishPage(int flags) {
-        var rows = nextPage(flags);
-        for (Event event : Event.values()) {
-            if ((flags & event.flag) != 0 && !publish(rows, event)) {
-                blockedSweeps.add(flags);
+    @Override
+    public void destroy() {
+        wakeExecutor.shutdownNow();
+    }
+
+    @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
+    public synchronized void publishPending() {
+        OrderDbContext context = dbContext;
+        if (context != null) {
+            context.run(OrderDbCategory.OUTBOX, this::publishPendingBody);
+            return;
+        }
+        publishPendingBody();
+    }
+
+    private void publishPendingBody() {
+        var scanning = new ArrayList<>(List.of(1, 2, 3, 4, 5));
+        for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
+            scanning = publishRound(scanning);
+        }
+    }
+
+    private ArrayList<Integer> publishRound(List<Integer> scanning) {
+        var pageSizes = new HashMap<Integer, Integer>(scanning.size());
+        var dispatches = new ArrayList<PendingDispatch>();
+        for (int flags : scanning) {
+            var rows = nextPage(flags);
+            pageSizes.put(flags, rows.size());
+            if (rows.isEmpty()) {
+                continue;
+            }
+            for (Event event : Event.values()) {
+                if ((flags & event.flag) != 0) {
+                    dispatches.add(new PendingDispatch(flags, event, rows.size(), dispatch(rows, event)));
+                }
             }
         }
-        boolean blockedWrap = !cursors.containsKey(flags) && blockedSweeps.remove(flags);
-        return rows.size() == pageSize && !blockedWrap;
+        var acknowledgments = new ArrayList<PendingAck>(dispatches.size());
+        for (var item : dispatches) {
+            var acknowledged = item.sends().stream().map(CompletableFuture::join).filter(java.util.Objects::nonNull).toList();
+            if (!acknowledged.isEmpty()) {
+                acknowledgments.add(new PendingAck(item.flags(), item.event().flag, acknowledged));
+            }
+            if (acknowledged.size() != item.expected()) {
+                blockedSweeps.add(item.flags());
+            }
+        }
+        if (!acknowledgments.isEmpty()) {
+            transactions.executeWithoutResult(status -> {
+                for (var ack : acknowledgments) {
+                    List<SeckillOrder> target = skipLocked
+                            ? orders.lockAcknowledgeableEvents(ack.flag(), ack.rows())
+                            : ack.rows();
+                    if (target != null && !target.isEmpty()) {
+                        orders.acknowledgeEvents(ack.flag(), target);
+                    }
+                    if (target == null || target.size() < ack.rows().size()) {
+                        blockedSweeps.add(ack.flags());
+                    }
+                }
+            });
+        }
+        var next = new ArrayList<Integer>(scanning.size());
+        for (int flags : scanning) {
+            boolean blockedWrap = !cursors.containsKey(flags) && blockedSweeps.remove(flags);
+            if (pageSizes.getOrDefault(flags, 0) == pageSize && !blockedWrap) {
+                next.add(flags);
+            }
+        }
+        return next;
     }
 
     private List<SeckillOrder> nextPage(int flags) {
@@ -96,8 +206,8 @@ public final class OrderEventRelay {
         return rows;
     }
 
-    private boolean publish(List<SeckillOrder> rows, Event event) {
-        List<CompletableFuture<SeckillOrder>> sends = new ArrayList<>();
+    private List<CompletableFuture<SeckillOrder>> dispatch(List<SeckillOrder> rows, Event event) {
+        List<CompletableFuture<SeckillOrder>> sends = new ArrayList<>(rows.size());
         for (SeckillOrder row : rows) {
             if ((row.getEventFlags() & event.flag) == 0) {
                 continue;
@@ -115,11 +225,7 @@ public final class OrderEventRelay {
                 log.warn("Order event {} awaiting retry for {}", event, row.getOrderId(), error);
             }
         }
-        var acknowledged = sends.stream().map(CompletableFuture::join).filter(java.util.Objects::nonNull).toList();
-        if (!acknowledged.isEmpty()) {
-            orders.acknowledgeEvents(event.flag, acknowledged);
-        }
-        return acknowledged.size() == rows.size();
+        return sends;
     }
 
     private static String partitionKey(SeckillOrder row, Event event) {
@@ -146,7 +252,8 @@ public final class OrderEventRelay {
     }
 
     private String topic(SeckillOrder row, Event event) {
-        if (row.getStockBucket() == null || row.getStockBucket() >= 0) {
+        Integer bucket = row.getStockBucket();
+        if (bucket == null || bucket >= 0 || bucket == SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET) {
             return event.topic;
         }
         return switch (event) {

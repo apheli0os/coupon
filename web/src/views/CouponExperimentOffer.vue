@@ -2,15 +2,16 @@
   <div ref="surface">
     <slot />
     <div v-if="offer" ref="promotion">
-      <el-button link type="primary" :loading="claiming" @click="claim">领取推荐券 · {{ offer.name }}</el-button>
+      <CouponClaimAction :template-id="offer.template.id" :offer-name="offer.template.name"
+        :session="offer.session" :eligible="offer.eligible" @delivered="emit('delivered')" />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { claimCoupon, getTemplate } from '@/api'
+import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { getTemplate } from '@/api'
+import CouponClaimAction from './CouponClaimAction.vue'
 import { isPurchaseSessionStorageKey, matchesPurchaseSession, request, type PurchaseSession } from '@/api/request'
 import { useAuthStore } from '@/stores/auth'
 import type { CouponTemplate } from '@/types'
@@ -22,10 +23,10 @@ interface Assignment {
 }
 
 const auth = useAuthStore()
+const emit = defineEmits<{ delivered: [] }>()
 const surface = ref<HTMLElement | null>(null)
 const promotion = ref<HTMLElement | null>(null)
-const offer = ref<CouponTemplate | null>(null)
-const claiming = ref(false)
+const offer = shallowRef<{ template: CouponTemplate; session: PurchaseSession; eligible: () => boolean } | null>(null)
 
 interface Visit {
   session: PurchaseSession
@@ -46,7 +47,6 @@ function clearVisit() {
   old?.controller.abort()
   old?.observer?.disconnect()
   offer.value = null
-  claiming.value = false
 }
 
 function current(visit: Visit) {
@@ -76,20 +76,6 @@ async function exposure() {
   }
 }
 
-async function claim() {
-  const visit = active
-  if (!visit || !current(visit) || !visit.assignment?.treatment || !offer.value || claiming.value) return
-  claiming.value = true
-  try {
-    await claimCoupon(offer.value.id, visit.controller.signal, visit.session)
-    if (current(visit)) ElMessage.success('领券申请已提交，可刷新查看到账情况')
-  } catch {
-    current(visit)
-  } finally {
-    if (active === visit) claiming.value = false
-  }
-}
-
 async function load() {
   clearVisit()
   const session = { userId: auth.userId, token: auth.token }
@@ -105,7 +91,9 @@ async function load() {
       if (!assignment.templateId) return
       const template = await getTemplate(assignment.templateId, visit.controller.signal, session)
       if (!current(visit) || !template || template.id !== assignment.templateId || template.status !== 1) return
-      offer.value = template
+      const eligible = () => active === visit && visit.assignment?.treatment === true
+        && auth.role === 'USER' && auth.userId === session.userId && auth.token === session.token
+      offer.value = { template, session, eligible }
     }
     await nextTick()
     const target = assignment.treatment ? promotion.value : surface.value

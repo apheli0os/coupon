@@ -1,4 +1,33 @@
 local op, id = ARGV[1], ARGV[2]
+if op == 'claimBatch' or op == 'completeBatch' then
+  if #KEYS ~= #ARGV or #KEYS < 3 or #KEYS > 66 or not tonumber(ARGV[2]) or tonumber(ARGV[2]) <= 0 then
+    return redis.error_reply('Invalid claim batch')
+  end
+  local result = {}
+  local t = redis.call('TIME')
+  local deadline = t[1] * 1000 + math.floor(t[2] / 1000) + tonumber(ARGV[2])
+  for i = 3, #KEYS do
+    local member = ARGV[i]
+    local current = redis.call('GET', KEYS[i])
+    local processing = 'PROCESSING:' .. member
+    local consumed = 'CONSUMED:' .. member
+    local changed = 0
+    if redis.call('HEXISTS', KEYS[1], member) == 1 then
+      if op == 'claimBatch' and (current == member or current == 'DISPATCHING:' .. member or current == processing) then
+        redis.call('SET', KEYS[i], processing)
+        redis.call('ZADD', KEYS[2], deadline, member)
+        changed = 1
+      elseif op == 'completeBatch' and (current == processing or current == consumed) then
+        redis.call('SET', KEYS[i], consumed, 'EX', ARGV[2])
+        redis.call('HDEL', KEYS[1], member)
+        redis.call('ZREM', KEYS[2], member)
+        changed = 1
+      end
+    end
+    result[#result+1] = changed
+  end
+  return result
+end
 local state = redis.call('GET', KEYS[1])
 local reserved = 'RESERVED:' .. id
 local dispatching = 'DISPATCHING:' .. id

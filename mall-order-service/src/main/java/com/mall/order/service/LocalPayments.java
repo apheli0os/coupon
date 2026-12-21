@@ -2,6 +2,7 @@ package com.mall.order.service;
 
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
+import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Charge;
 import com.mall.order.domain.dto.LocalPayment.Comparison;
 import com.mall.order.domain.dto.LocalPayment.Event;
@@ -10,7 +11,8 @@ import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.domain.dto.LocalPayment.Statement;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
-import lombok.RequiredArgsConstructor;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,19 +21,41 @@ import java.util.HashMap;
 import java.util.TreeSet;
 
 @Service
-@RequiredArgsConstructor
 public class LocalPayments {
 
     private final LocalPaymentTransactions transactions;
     private final LocalPaymentMapper payments;
     private final SeckillOrderMapper orders;
+    private final LocalCaptureBatcher captures;
+
+    public LocalPayments(LocalPaymentTransactions transactions, LocalPaymentMapper payments, SeckillOrderMapper orders,
+                         Environment environment, MeterRegistry registry) {
+        this.transactions = transactions;
+        this.payments = payments;
+        this.orders = orders;
+        captures = new LocalCaptureBatcher(transactions, environment, registry);
+    }
 
     public void pay(String orderId, long userId) {
-        transactions.capture(userId, orderId, null);
+        captures.capture(userId, orderId);
+        requirePaid(orderId, userId);
+    }
+
+    public void payConfirmed(String orderId, long userId, ConfirmedPayment confirmed) {
+        captures.captureConfirmed(userId, orderId, confirmed);
+        requirePaid(orderId, userId);
+    }
+
+    private void requirePaid(String orderId, long userId) {
         Ledger result = deliver(userId, orderId);
         if (result.state() != State.PAID) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID, "该笔渠道交易已退款，请查看订单支付记录");
         }
+    }
+
+    @Transactional(readOnly = true)
+    public boolean hasCharge(long userId, String orderId) {
+        return payments.charge(userId, orderId) != null;
     }
 
     public Ledger refund(String orderId, long userId) {

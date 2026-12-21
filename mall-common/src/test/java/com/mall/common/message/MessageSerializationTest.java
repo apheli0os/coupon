@@ -14,6 +14,18 @@ class MessageSerializationTest {
     private final ObjectMapper mapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
     @Test
+    void reservationTrackingRemainsOptInWithoutAddingAWireField() throws Exception {
+        var original = mapper.readValue("{}", CouponClaimMessage.class);
+        assertFalse(original.tracksReservation());
+        original.setReservationTracked(false);
+        assertFalse(original.tracksReservation());
+        original.setReservationTracked(true);
+        var wire = mapper.writeValueAsString(original);
+        assertFalse(mapper.readTree(wire).has("tracksReservation"));
+        assertTrue(mapper.readValue(wire, CouponClaimMessage.class).tracksReservation());
+    }
+
+    @Test
     void couponClaimMessage_jsonRoundTrip_shouldPreserveAllFields() throws Exception {
         CouponClaimMessage msg = new CouponClaimMessage();
         msg.setId(123456L);

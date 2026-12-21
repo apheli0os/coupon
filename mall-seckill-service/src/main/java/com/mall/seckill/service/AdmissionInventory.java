@@ -4,7 +4,10 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.exception.AdmissionBackpressureException;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.AdmissionOwner;
+import com.mall.common.message.LegacyStockReturn;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.SeckillReservationStore.RequestIdentity;
@@ -26,6 +29,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -53,6 +57,7 @@ public final class AdmissionInventory {
     private final DurableOrderPublisher publisher;
     private final SeckillReservationStore reservations;
     private final ActivityBatchCoalescer<AcceptRequest, Outcome> coalescer = new ActivityBatchCoalescer<>();
+    private final ActivityBatchCoalescer<RequestKey, SeckillReceipt> replays = new ActivityBatchCoalescer<>();
 
     int activeBatcherCount() {
         return coalescer.activeCount();
@@ -66,44 +71,91 @@ public final class AdmissionInventory {
         return key == null ? null : admissions.receipt(id, user, key);
     }
 
+    public String archivedReceipt(long id, long user, String key) {
+        return key == null ? null : admissions.archivedReceipt(id, user, key);
+    }
+
+    public List<AdmissionOwner> owners(List<String> orders) {
+        if (orders == null || orders.isEmpty() || orders.size() > 256
+                || orders.stream().anyMatch(order -> order == null || order.isBlank() || order.length() > 64)) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        return admissions.owners(orders);
+    }
+
     public record AdmissionResult(SeckillReceipt receipt, boolean newlyAccepted) { }
 
     public AdmissionResult accept(SeckillOrderMessage message, String key) {
         long started = System.nanoTime();
         long id = message.getActivityId();
-        try {
-            backlog.requireCapacity();
-        } catch (BizException failure) {
-            String existing = receipt(id, message.getUserId(), key);
-            if (existing != null) {
-                return new AdmissionResult(new SeckillReceipt(existing, DURABLY_ACCEPTED), false);
-            }
-            if (key != null) {
-                try {
-                    String legacy = reservations.findRequestReceipt(id, message.getUserId(), key);
-                    if (legacy != null) {
-                        return new AdmissionResult(new SeckillReceipt(legacy, PROVISIONAL), false);
-                    }
-                } catch (DataAccessException unavailable) {
-                    throw failure;
-                }
-            }
-            throw failure;
-        }
-
         var request = new AcceptRequest(message, key == null ? null : new RequestKey(message.getUserId(), key), started);
+        BizException failure = backlog.capacityRejection(id);
+        if (failure != null) {
+            return replayOrReject(id, request.key(), failure, true);
+        }
         Outcome outcome;
         try {
-            outcome = coalescer.submit(id, request, admissionMode.batchSize(), batch -> acceptBatch(id, batch));
+            outcome = coalescer.submit(id, request, admissionMode.batchSize(), admissionMode.queueCapacity(),
+                    admissionMode.queueTimeout(), batch -> acceptBatch(id, batch));
+        } catch (ActivityBatchCoalescer.QueueRejected full) {
+            metrics.overflow(full.timedOut());
+            return replayOrReject(id, request.key(), busy(), false);
         } catch (CancellationException interrupted) {
             throw busy();
         }
         return outcome.result();
     }
 
+    private AdmissionResult replayOrReject(long id, RequestKey key, BizException failure, boolean backpressure) {
+        if (key != null) {
+            try {
+                var receipt = replays.submit(id, key, admissionMode.batchSize(), admissionMode.queueCapacity(),
+                        admissionMode.queueTimeout(), keys -> replayOnly(id, keys));
+                if (receipt != null) {
+                    return new AdmissionResult(receipt, false);
+                }
+            } catch (ActivityBatchCoalescer.QueueRejected full) {
+                metrics.replayOverflow(full.timedOut());
+                throw AdmissionBackpressureException.replayUnavailable();
+            } catch (CancellationException interrupted) {
+                throw busy();
+            }
+        }
+        if (backpressure) {
+            backlog.recordRejection();
+        }
+        throw failure;
+    }
+
+    private List<SeckillReceipt> replayOnly(long id, List<RequestKey> keys) {
+        metrics.replayed(keys.size());
+        var distinct = keys.stream().distinct().toList();
+        var found = new HashMap<RequestKey, SeckillReceipt>();
+        for (var row : admissions.keyedReceipts(id, distinct)) {
+            var key = new RequestKey(row.userId(), row.requestKey());
+            if (row.provisional()) {
+                found.putIfAbsent(key, new SeckillReceipt(row.orderId(), PROVISIONAL));
+            } else {
+                found.put(key, new SeckillReceipt(row.orderId(), DURABLY_ACCEPTED));
+            }
+        }
+        var missing = distinct.stream().filter(key -> !found.containsKey(key))
+                .map(key -> new RequestIdentity(key.userId(), key.key())).toList();
+        if (!missing.isEmpty()) {
+            try {
+                reservations.findRequestReceipts(id, missing).forEach((key, order) ->
+                        found.put(new RequestKey(key.userId(), key.requestId()), new SeckillReceipt(order, PROVISIONAL)));
+            } catch (DataAccessException | IllegalStateException unavailable) {
+                log.debug("Legacy receipts unavailable for activity {}", id, unavailable);
+            }
+        }
+        return keys.stream().map(found::get).toList();
+    }
+
     private List<Outcome> acceptBatch(long id, List<AcceptRequest> batch) {
         var timing = metrics.start();
         LegacyLookup legacy = lookupLegacyReceipts(id, batch);
+        timing.legacyRead();
         var attempted = new AtomicReference<BatchDecision>();
         BatchDecision committed;
         try {
@@ -174,6 +226,8 @@ public final class AdmissionInventory {
         for (var existing : admissions.existingReceipts(id, users, keys)) {
             if (existing.activeOwner()) {
                 state.dbActiveUsers.add(existing.userId());
+            } else if (existing.provisional()) {
+                state.archivedReceipts.put(new RequestKey(existing.userId(), existing.requestKey()), existing.orderId());
             } else {
                 state.priorReceipts.put(new RequestKey(existing.userId(), existing.requestKey()), existing.orderId());
             }
@@ -197,6 +251,7 @@ public final class AdmissionInventory {
     private final class BatchState {
         private final LegacyLookup legacy;
         private final Map<RequestKey, String> priorReceipts = new HashMap<>();
+        private final Map<RequestKey, String> archivedReceipts = new HashMap<>();
         private final Map<RequestKey, String> stagedReceipts = new HashMap<>();
         private final HashSet<Long> dbActiveUsers = new HashSet<>();
         private final HashSet<Long> stagedUsers = new HashSet<>();
@@ -214,8 +269,9 @@ public final class AdmissionInventory {
                     return replay;
                 }
             }
-            BizException capacity = backlog.capacityRejection();
+            BizException capacity = backlog.capacityRejection(request.message().getActivityId());
             if (capacity != null) {
+                backlog.recordRejection();
                 return new Rejected(capacity, false);
             }
             if (availability instanceof ClosedBatch closed) {
@@ -236,6 +292,10 @@ public final class AdmissionInventory {
             String staged = stagedReceipts.get(request.key());
             if (staged != null) {
                 return new Accepted(new SeckillReceipt(staged, DURABLY_ACCEPTED), false, true);
+            }
+            String archived = archivedReceipts.get(request.key());
+            if (archived != null) {
+                return new Accepted(new SeckillReceipt(archived, PROVISIONAL), false, false);
             }
             if (legacy.phase() == LegacyPhase.UNAVAILABLE) {
                 return new Rejected(busy(), false);
@@ -365,34 +425,132 @@ public final class AdmissionInventory {
         return Boolean.TRUE.equals(transactions.execute(tx -> releaseLocked(admissions.lock(id), id, user, order)));
     }
 
+    public List<String> releaseBatch(long id, List<AdmissionOwner> requests) {
+        if (id <= 0 || requests == null || requests.isEmpty() || requests.size() > 500) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        var owners = new HashMap<String, Long>();
+        for (var owner : requests) {
+            if (owner == null || owner.activityId() != id || owner.orderId() == null || owner.orderId().isBlank()) {
+                throw new BizException(ResultCode.PARAM_ERROR);
+            }
+            var prior = owners.putIfAbsent(owner.orderId(), owner.userId());
+            if (prior != null && prior != owner.userId()) {
+                throw new BizException(ResultCode.PARAM_ERROR);
+            }
+        }
+        return Objects.requireNonNull(transactions.execute(tx -> releaseBatchLocked(id, owners)));
+    }
+
+    private List<String> releaseBatchLocked(long id, Map<String, Long> owners) {
+        return releaseBatchLocked(id, owners, admissions.lock(id));
+    }
+
+    private List<String> releaseBatchLocked(long id, Map<String, Long> owners, AdmissionMapper.Inventory inventory) {
+        if (inventory == null) {
+            return List.of();
+        }
+        var confirmed = new ArrayList<String>();
+        var active = new ArrayList<String>();
+        for (var row : admissions.lockReceipts(id, owners.keySet())) {
+            if (Long.valueOf(row.userId()).equals(owners.get(row.orderId()))) {
+                confirmed.add(row.orderId());
+                if (row.active()) {
+                    active.add(row.orderId());
+                }
+            }
+        }
+        if (!active.isEmpty()) {
+            if (admissions.releaseBatch(id, active) != active.size()) {
+                throw new IllegalStateException("Receipt release count changed under lock");
+            }
+            int next = Math.addExact(inventory.remaining(), active.size());
+            admissions.advance(id, next, inventory.frozen());
+            boolean closed = skus.returnAfterClose(id, active.size());
+            if (!closed && !inventory.frozen()) {
+                project(activities.selectById(id).getEndTime(), inventory, "change", inventory.revision() + 1, next);
+            }
+        }
+        return List.copyOf(confirmed);
+    }
+
     public boolean releaseLegacy(long id, long user, String order, int bucket) {
         if (id <= 0 || bucket < 0 || bucket >= RedisKey.SECKILL_STOCK_BUCKETS) {
             return false;
         }
-        return Boolean.TRUE.equals(transactions.execute(tx -> {
+        return !releaseLegacyBatch(id, List.of(new LegacyStockReturn(order, user, id, bucket))).isEmpty();
+    }
+
+    public List<String> releaseLegacyBatch(long id, List<LegacyStockReturn> requests) {
+        if (requests == null || requests.isEmpty() || requests.size() > 500) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        var unique = new LinkedHashMap<String, LegacyStockReturn>();
+        for (var request : requests) {
+            if (request == null || !request.validFor(id)) {
+                throw new BizException(ResultCode.PARAM_ERROR);
+            }
+            var previous = unique.putIfAbsent(request.orderId(), request);
+            if (previous != null && !previous.equals(request)) {
+                throw new BizException(ResultCode.PARAM_ERROR);
+            }
+        }
+        return Objects.requireNonNull(transactions.execute(tx -> {
             var activity = activities.findForPublish(id);
             if (activity == null) {
-                return false;
+                return List.of();
             }
             AdmissionMapper.Inventory inventory = admissions.lock(id);
             if (inventory != null) {
-                return releaseLocked(inventory, id, user, order);
+                if (unique.size() == 1) {
+                    var item = unique.values().iterator().next();
+                    return releaseLocked(inventory, id, item.userId(), item.orderId()) ? List.of(item.orderId()) : List.of();
+                }
+                var owners = new HashMap<String, Long>();
+                unique.forEach((order, request) -> owners.put(order, request.userId()));
+                return releaseBatchLocked(id, owners, inventory);
             }
-            List<String> keys = List.of(RedisKey.seckillStockBucket(id, bucket), RedisKey.seckillUsers(id),
+            boolean afterClose = admissionMode.redisSharded() && Integer.valueOf(2).equals(activity.getStatus());
+            var items = List.copyOf(unique.values());
+            var confirmed = new ArrayList<String>();
+            for (int start = 0; start < items.size(); start += 100) {
+                restoreRedisPage(id, items.subList(start, Math.min(start + 100, items.size())), afterClose, confirmed);
+            }
+            return List.copyOf(confirmed);
+        }));
+    }
+
+    private void restoreRedisPage(long id, List<LegacyStockReturn> items, boolean afterClose, List<String> confirmed) {
+        var keys = new ArrayList<String>(items.size() * 8);
+        var arguments = new ArrayList<Object>(items.size() * 4);
+        for (var item : items) {
+            String order = item.orderId();
+            Collections.addAll(keys, RedisKey.seckillStockBucket(id, item.bucket()), RedisKey.seckillUsers(id),
                     RedisKey.seckillOrderRollbackGuard(id, order), RedisKey.seckillOrderToken(id, order),
                     RedisKey.seckillReservationOwners(id), RedisKey.seckillReservationsDue(id),
                     RedisKey.seckillReservation(id, order), RedisKey.seckillStatus(id));
-            boolean afterClose = admissionMode.redisSharded() && Integer.valueOf(2).equals(activity.getStatus());
-            long code = lua.parse(lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys,
-                    Long.toString(user), order, RedisKey.ROLLBACK_GUARD_TTL_SECONDS, afterClose ? "closed" : "open"))[0];
-            if (code == 0 || code == 2) {
-                soldOutGate.clear(id);
+            Collections.addAll(arguments, Long.toString(item.userId()), order, RedisKey.ROLLBACK_GUARD_TTL_SECONDS,
+                    afterClose ? "closed" : "open");
+        }
+        var results = lua.execute(LuaScriptExecutor.SCRIPT_SECKILL_CANCEL_ROLLBACK, keys, arguments.toArray());
+        if (results.size() != (items.size() == 1 ? 2 : items.size())) {
+            throw new IllegalStateException("Incomplete Redis stock release results");
+        }
+        boolean returned = false;
+        for (int i = 0; i < items.size(); i++) {
+            var item = items.get(i);
+            long code = results.get(i);
+            if (code == 2 && admissions.owns(id, item.userId(), item.orderId()) == null && skus.returnAfterClose(id)) {
+                admissions.recordClosedStockReturn(id, item.userId(), item.orderId());
             }
-            if (code == 2 && admissions.owns(id, user, order) == null && skus.returnAfterClose(id)) {
-                admissions.recordClosedStockReturn(id, user, order);
+            if (code == 0 || code == 1 || code == 2) {
+                confirmed.add(item.orderId());
+                returned |= code != 1;
             }
-            return code == 0 || code == 1 || code == 2;
-        }));
+        }
+        if (returned) {
+            soldOutGate.clear(id);
+        }
     }
 
     private boolean releaseLocked(AdmissionMapper.Inventory inventory, long id, long user, String order) {
@@ -405,12 +563,11 @@ public final class AdmissionInventory {
         }
         if (active) {
             int next = inventory.remaining() + 1;
-            SeckillActivity activity = activities.selectById(id);
             admissions.release(order);
             admissions.advance(id, next, inventory.frozen());
-            skus.returnAfterClose(id);
-            if (!inventory.frozen()) {
-                project(activity.getEndTime(), inventory, "change", inventory.revision() + 1, next);
+            boolean closed = skus.returnAfterClose(id);
+            if (!closed && !inventory.frozen()) {
+                project(activities.selectById(id).getEndTime(), inventory, "change", inventory.revision() + 1, next);
             }
         }
         return true;

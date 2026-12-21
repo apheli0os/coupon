@@ -19,7 +19,12 @@ public final class TraceIdGlobalFilter implements GlobalFilter, Ordered {
         String traceId = UUID.randomUUID().toString().replace("-", "");
         exchange.getResponse().getHeaders().set(TRACE_ID_HEADER, traceId);
         ServerWebExchange mutated = exchange.mutate()
-                .request(builder -> builder.headers(headers -> headers.set(TRACE_ID_HEADER, traceId)))
+                .request(builder -> builder.headers(headers -> {
+                    headers.remove("traceparent");
+                    headers.remove("tracestate");
+                    headers.remove("baggage");
+                    headers.set(TRACE_ID_HEADER, traceId);
+                }))
                 .build();
         return chain.filter(mutated);
     }

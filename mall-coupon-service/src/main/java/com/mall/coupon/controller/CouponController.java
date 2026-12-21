@@ -2,19 +2,25 @@ package com.mall.coupon.controller;
 
 import com.mall.common.PageResult;
 import com.mall.common.R;
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
 import com.mall.coupon.domain.dto.CouponQuoteRequestDTO;
 import com.mall.coupon.domain.dto.CouponQuoteResponseDTO;
 import com.mall.coupon.domain.dto.CouponUseDTO;
 import com.mall.coupon.domain.entity.UserCoupon;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.service.CouponService;
+import com.mall.coupon.service.impl.CouponIssueExpediteService;
+import com.mall.coupon.service.impl.CouponIssueRequests;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
-import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -24,16 +30,74 @@ import java.util.List;
 @Tag(name = "用户优惠券")
 @RestController
 @RequestMapping("/api/coupon")
-@RequiredArgsConstructor
 public class CouponController {
 
     private final CouponService couponService;
+    private final CouponIssueRequests requests;
+    private final CouponIssueExpediteService expediteService;
+
+    @Autowired
+    public CouponController(CouponService couponService, CouponIssueRequests requests,
+                            CouponIssueExpediteService expediteService) {
+        this.couponService = couponService;
+        this.requests = requests;
+        this.expediteService = expediteService;
+    }
+
+    public CouponController(CouponService couponService, CouponIssueRequests requests) {
+        this(couponService, requests, null);
+    }
 
     @Operation(summary = "领取优惠券")
     @PostMapping("/claim/{templateId}")
-    public R<Void> claim(@PathVariable Long templateId) {
-        couponService.claim(templateId);
-        return R.ok();
+    public R<?> claim(@PathVariable Long templateId,
+                      @RequestParam(required = false) String receiptVersion,
+                      @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        boolean versioned = versioned(receiptVersion);
+        if (!versioned && key == null) {
+            couponService.claim(templateId);
+            return R.ok();
+        }
+        var receipt = requests.accept(templateId, key);
+        return versioned ? R.ok(receipt) : R.ok();
+    }
+
+    @PostMapping("/claim/{templateId}/requests")
+    public R<CouponClaimReceipt> requestCoupon(@PathVariable Long templateId,
+            @RequestParam(defaultValue = "2") String receiptVersion, @RequestHeader("Idempotency-Key") String key) {
+        if (!versioned(receiptVersion)) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        return R.ok(requests.accept(templateId, key));
+    }
+
+    @GetMapping("/claim/{templateId}/receipt")
+    public R<CouponClaimReceipt> claimReceipt(@PathVariable Long templateId,
+            @RequestParam(defaultValue = "2") String receiptVersion, @RequestHeader("Idempotency-Key") String key) {
+        if (!versioned(receiptVersion)) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        return R.ok(requests.lookup(templateId, key));
+    }
+
+    @PostMapping("/claim/{templateId}/expedite")
+    public R<CouponClaimReceipt> expedite(@PathVariable Long templateId,
+            @RequestParam("orderId") String orderId,
+            @RequestHeader("Idempotency-Key") String key) {
+        if (expediteService == null) {
+            throw new BizException(ResultCode.SYSTEM_ERROR);
+        }
+        return R.ok(expediteService.expedite(templateId, key, orderId));
+    }
+
+    private static boolean versioned(String version) {
+        if ("2".equals(version)) {
+            return true;
+        }
+        if (version == null || "1".equals(version)) {
+            return false;
+        }
+        throw new BizException(ResultCode.PARAM_ERROR);
     }
 
     @Operation(summary = "我的优惠券")

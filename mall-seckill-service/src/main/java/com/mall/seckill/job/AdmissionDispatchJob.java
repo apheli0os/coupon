@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 
 @Slf4j
@@ -40,16 +41,20 @@ public class AdmissionDispatchJob {
                 return;
             }
             var messages = new ArrayList<SeckillOrderMessage>(batch.size());
+            var isolated = new HashSet<String>();
             for (var row : batch) {
                 try {
                     var message = json.readValue(row.payload(), SeckillOrderMessage.class);
                     message.setOrderId(row.orderId());
                     messages.add(message);
+                    if (row.isolated()) {
+                        isolated.add(row.orderId());
+                    }
                 } catch (RuntimeException | JsonProcessingException failure) {
                     log.error("Admission dispatch awaiting retry for {}", row.orderId(), failure);
                 }
             }
-            if (!publisher.publishBatch(messages) || batch.size() < BATCH_SIZE) {
+            if (!publisher.publishBatch(messages, isolated) || batch.size() < BATCH_SIZE) {
                 return;
             }
         }

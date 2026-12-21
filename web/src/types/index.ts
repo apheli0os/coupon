@@ -58,6 +58,24 @@ export interface CouponTemplatePageQuery {
   productCode?: string
 }
 
+export interface CouponClaimReceipt {
+  claimId: string
+  userCouponId: string
+  state: 'PENDING' | 'DELIVERED'
+}
+
+export interface StockIncreaseReceipt {
+  operationId: string
+  total: number
+  state: 'PENDING' | 'APPLIED'
+}
+
+export interface UserCouponPageQuery {
+  pageNum: number
+  pageSize: number
+  status?: number
+}
+
 export interface UserCoupon {
   merchantId?: string | null
   id: string
@@ -126,11 +144,15 @@ export interface SeckillActivityCreate {
   endTime: string
 }
 
-export type SeckillReceiptState = 'PROVISIONAL' | 'DURABLY_ACCEPTED'
+export type SeckillReceiptState = 'PROVISIONAL' | 'DURABLY_ACCEPTED' | 'KAFKA_DURABLE_ACCEPTED' | 'PENDING_CONFIRMATION' | 'RELEASED'
 
 export interface SeckillReceipt {
   orderId: string
   state: SeckillReceiptState
+  protocolVersion?: string
+  partition?: number
+  offset?: number | string
+  allocationToken?: string
 }
 
 export interface SeckillResult {
@@ -177,6 +199,11 @@ export interface OrderListPage {
 export interface OrderListQuery {
   status?: number
   cursor?: string
+}
+
+export interface PayConfirmedRequest {
+  expectedPayAmount: string
+  expectedCouponId: string
 }
 
 export const COUPON_STATUS: Record<number, string> = { 0: '草稿', 1: '进行中', 2: '已结束' }

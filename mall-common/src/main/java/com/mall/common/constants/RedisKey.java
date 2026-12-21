@@ -19,6 +19,10 @@ public final class RedisKey {
         return "coupon:{" + templateId + "}:stock";
     }
 
+    public static String couponStockTotal(Long templateId) {
+        return "coupon:{" + templateId + "}:stock:total";
+    }
+
     /** 用户已领数量 Hash: field=userId, value=count */
     public static String couponClaimHash(Long templateId) {
         return "coupon:{" + templateId + "}:claims";
@@ -47,8 +51,20 @@ public final class RedisKey {
         return "coupon:{" + templateId + "}:claim:payloads";
     }
 
+    public static String couponClaimRequests(long templateId) {
+        return "coupon:{" + templateId + "}:claim:requests";
+    }
+
+    public static String couponClaimTicket(long templateId, long user, String digest) {
+        return "coupon:{" + templateId + "}:claim:ticket:" + user + ":" + digest;
+    }
+
     public static String couponClaimsDue(Long templateId) {
         return "coupon:{" + templateId + "}:claim:due";
+    }
+
+    public static String couponClaimsCursor(long templateId) {
+        return "coupon:{" + templateId + "}:claim:cursor";
     }
 
     public static String couponClaimRevision(Long templateId) {
@@ -149,6 +165,58 @@ public final class RedisKey {
 
     public static String seckillReservationsDue(Long activityId) {
         return "seckill:{" + activityId + "}:reservations:due";
+    }
+
+    public static String seckillKafkaDurableMeta(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:meta";
+    }
+
+    public static String seckillKafkaDurableSlot(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:slot";
+    }
+
+    public static String seckillKafkaDurableReclaimedSlots(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:slot:reclaimed";
+    }
+
+    public static String seckillKafkaDurableSlotVersions(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:slot:ver";
+    }
+
+    public static String seckillKafkaDurableSlotOwners(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:slot:owners";
+    }
+
+    public static String seckillKafkaDurableSeq(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:seq";
+    }
+
+    public static String seckillKafkaDurableUsers(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:users";
+    }
+
+    public static String seckillKafkaDurableOwners(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:owners";
+    }
+
+    public static String seckillKafkaDurableRequest(Long activityId, long userId, String requestKey) {
+        return "seckill:{" + activityId + "}:kd:req:" + userId + ":" + requestKey;
+    }
+
+    public static String seckillKafkaDurableReservation(Long activityId, String orderId) {
+        return "seckill:{" + activityId + "}:kd:res:" + orderId;
+    }
+
+    public static String seckillKafkaDurableDue(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:due";
+    }
+
+    public static String seckillKafkaDurableQuarantine(Long activityId) {
+        return "seckill:{" + activityId + "}:kd:quarantine";
+    }
+
+    public static String seckillKafkaDurableCatalog() {
+        return "seckill:{kd}:catalog";
     }
 
     /** 关单归还库存幂等键（按 orderId 防止宕机重试时误撤用户重新下单的新订单） */

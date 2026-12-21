@@ -6,6 +6,12 @@ metadata:
   namespace: mall
 spec:
   replicas: 2
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: coupon-service
@@ -18,6 +24,14 @@ spec:
         prometheus.io/port: "8081"
         prometheus.io/path: "/actuator/prometheus"
     spec:
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: coupon-service
       containers:
         - name: coupon-service
           image: registry.example.com/mall/coupon-service:1.0.0
@@ -31,7 +45,6 @@ spec:
             - secretRef:
                 name: mall-service-auth
           env:
-            # auto 模式由 IdGenerator 通过 Redis INCR mod 1024 为每个 Pod 分配唯一雪花节点号
             - name: WORKER_ID
               value: "auto"
             - name: POD_NAME
@@ -57,18 +70,30 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8081
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8081
-            initialDelaySeconds: 20
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8081
-            initialDelaySeconds: 40
             periodSeconds: 20
+            timeoutSeconds: 3
 
 ---
 apiVersion: apps/v1
@@ -78,6 +103,12 @@ metadata:
   namespace: mall
 spec:
   replicas: 4
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: seckill-service
@@ -90,6 +121,14 @@ spec:
         prometheus.io/port: "8082"
         prometheus.io/path: "/actuator/prometheus"
     spec:
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: seckill-service
       volumes:
         - name: activity-list-scratch
           emptyDir:
@@ -118,6 +157,8 @@ spec:
                   fieldPath: metadata.name
             - name: MALL_SECKILL_LEGACY_LIST_DIRECTORY
               value: /var/lib/mall-activity-lists
+            - name: SPRING_KAFKA_LISTENER_CONCURRENCY
+              value: "2"
             - name: DB_URL
               value: "jdbc:mysql://mysql.mall.svc.cluster.local:3306/mall_seckill?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai"
             - name: DB_USER
@@ -139,18 +180,30 @@ spec:
               cpu: "2"
               memory: 2Gi
               ephemeral-storage: 3Gi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8082
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8082
-            initialDelaySeconds: 20
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8082
-            initialDelaySeconds: 40
             periodSeconds: 20
+            timeoutSeconds: 3
 
 ---
 apiVersion: v1
@@ -172,6 +225,12 @@ metadata:
   namespace: mall
 spec:
   replicas: 3
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: order-service
@@ -184,6 +243,14 @@ spec:
         prometheus.io/port: "8083"
         prometheus.io/path: "/actuator/prometheus"
     spec:
+      terminationGracePeriodSeconds: 75
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: order-service
       volumes:
         - name: order-exports
           persistentVolumeClaim:
@@ -210,6 +277,8 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: SPRING_KAFKA_LISTENER_CONCURRENCY
+              value: "3"
             - name: MALL_ORDER_EXPORT_DIRECTORY
               value: /var/lib/mall-shared/exports
             - name: DB_URL
@@ -231,15 +300,27 @@ spec:
             limits:
               cpu: "1"
               memory: 1Gi
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sleep", "5"]
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8083
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8083
-            initialDelaySeconds: 20
-            periodSeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8083
-            initialDelaySeconds: 40
             periodSeconds: 20
+            timeoutSeconds: 3

@@ -8,6 +8,9 @@ let server
 let useSeckillAttempt
 let RequestFailure
 let isConfirmedRejection
+let isPendingEmptyOrderResult
+let resolveOrderRetryPlan
+let resolveNextOrderRetryMode
 let api
 let seckillApi
 
@@ -21,6 +24,9 @@ before(async () => {
   const recovery = await server.ssrLoadModule('/src/composables/useSeckillAttempt.ts')
   useSeckillAttempt = recovery.useSeckillAttempt
   isConfirmedRejection = recovery.isConfirmedRejection
+  isPendingEmptyOrderResult = recovery.isPendingEmptyOrderResult
+  resolveOrderRetryPlan = recovery.resolveOrderRetryPlan
+  resolveNextOrderRetryMode = recovery.resolveNextOrderRetryMode
   api = await server.ssrLoadModule('/src/api/request.ts')
   seckillApi = await server.ssrLoadModule('/src/api/index.ts')
   RequestFailure = api.RequestFailure
@@ -30,18 +36,20 @@ after(async () => { await server?.close() })
 const attemptKey = 'mall:seckill:attempt:7:11'
 const initialScope = { userId: '7', activityId: '11', token: 'session' }
 const originalId = '2127279010135285760'
+const kafkaReceipt = { orderId: originalId, state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+  partition: 1, offset: 42, allocationToken: '1:2:1' }
 const flush = async () => {
   for (let i = 0; i < 8; i++) await Promise.resolve()
 }
 
-function fixture(t, endpoints, pending) {
+function fixture(t, endpoints, pending, alignOrderRead, quickRecheck) {
   const state = ref({ ...initialScope })
   const store = new Map(pending ? [[attemptKey, JSON.stringify(pending)]] : [])
   const lifetime = effectScope()
   const view = lifetime.run(() => useSeckillAttempt(() => state.value, endpoints, () => ({
     getItem: key => store.get(key) ?? null,
     setItem: (key, value) => store.set(key, value),
-  }), endpoints ? () => true : undefined))
+  }), endpoints ? () => true : undefined, alignOrderRead, quickRecheck))
   t.after(() => lifetime.stop())
   return { view, state, store, lifetime }
 }
@@ -291,7 +299,17 @@ test('same-key receipt polling distinguishes a durable response from an older se
 
 test('Axios fetch and the purchase view only stop recovery for confirmed purchase rejections', async t => {
   const backlog = { code: 503, message: '订单处理暂时繁忙' }, retry = { 'Retry-After': '1' }
+  const marked = { code: 503, message: '队列暂满', admission: 'NOT_FORWARDED' }
   const cases = [
+    [503, marked, retry, true],
+    [503, marked, {}, false],
+    [503, { ...marked, service: null }, retry, false],
+    [503, { ...marked, data: { orderId: originalId } }, retry, false],
+    [503, { ...backlog, admission: null }, retry, false],
+    [503, { ...backlog, admission: 'FORWARDED' }, retry, false],
+    [503, { ...marked, code: 429 }, retry, false],
+    [429, { ...marked, code: 429 }, retry, false],
+    [200, { ...marked, code: 2004 }, retry, false],
     [503, { code: 503, service: 'seckill', message: '服务暂时繁忙，请稍后重试' }, {}, false],
     [503, { ...backlog, service: 'seckill' }, retry, false],
     [503, { code: 503, message: '服务暂时繁忙，请稍后重试' }, retry, false],
@@ -416,7 +434,7 @@ test('a genuine gateway refusal on a manual retry cannot discard the earlier unk
     const path = new URL(request.url).pathname
     calls.push([request.method, path, request.headers.get('Idempotency-Key')])
     if (path.endsWith('/receipt')) return response(200, { code: 0, data: ++reads === 3 ? originalId : null })
-    if (path.endsWith('/buy')) return response(503, { code: 503, message: '订单处理暂时繁忙' }, { 'Retry-After': '1' })
+    if (path.endsWith('/buy')) return response(503, { code: 503, message: '队列暂满', admission: 'NOT_FORWARDED' }, { 'Retry-After': '1' })
     return response(200, { code: 0, data: { orderId: originalId, orderStatus: 0 } })
   })
   const { view, store } = fixture(t, undefined, { requestId: key })
@@ -564,4 +582,657 @@ test('a storage change aborts the old request and same-tab token refresh resumes
     ['GET', 'Bearer session', 'original-key'], ['GET', 'Bearer refreshed-a', 'original-key'], ['GET', 'Bearer refreshed-a', null],
   ])
   assert.equal(view.result.value.orderId, originalId)
+})
+
+test('opt-in first reads align typed purchases without changing provisional status or delaying recovery', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const status of ['PROVISIONAL', 'DURABLY_ACCEPTED', 'KAFKA_DURABLE_ACCEPTED']) {
+    for (const aligned of [false, true]) {
+      const seen = []
+      const { view, lifetime } = fixture(t, {
+        buy: async () => ({ orderId: originalId, state: status }),
+        result: async (_, id) => { seen.push(id); return { orderId: id, orderStatus: 0 } },
+      }, undefined, aligned)
+      await view.buy()
+      const delayed = aligned || status === 'KAFKA_DURABLE_ACCEPTED'
+      assert.equal(view.receiptState.value, status)
+      if (delayed) assert.match(view.notice.value, status === 'PROVISIONAL' ? /暂扣/ : /持久受理/)
+      t.mock.timers.tick(199)
+      assert.equal(seen.length, delayed ? 0 : 1)
+      t.mock.timers.tick(150)
+      await flush()
+      assert.deepEqual(seen, [originalId])
+      lifetime.stop()
+    }
+    const reads = []
+    const { lifetime } = fixture(t, {
+      receipt: async () => ({ orderId: originalId, state: status }),
+      result: async (_, id) => { reads.push(id); return { orderId: id } },
+    }, { requestId: 'recover' }, true)
+    await flush()
+    assert.deepEqual(reads, [originalId])
+    lifetime.stop()
+  }
+})
+
+test('a fresh Kafka acceptance is saved before its first staggered order lookup', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const calls = []
+  const { view, store } = fixture(t, {
+    buy: async () => ({ orderId: originalId, state: 'KAFKA_DURABLE_ACCEPTED' }),
+    result: async (activity, order) => {
+      calls.push([activity, order])
+      return calls.length === 1 ? null : { orderId: order, orderStatus: 0 }
+    },
+  })
+  await view.buy()
+  assert.equal(JSON.parse(store.get(attemptKey)).orderId, originalId)
+  t.mock.timers.tick(199)
+  assert.equal(calls.length, 0)
+  t.mock.timers.tick(150)
+  await flush()
+  assert.deepEqual(calls, [['11', originalId]])
+  assert.equal(view.result.value, null)
+  t.mock.timers.tick(1500)
+  await flush()
+  assert.equal(view.result.value.orderId, originalId)
+  assert.equal(calls.length, 2)
+})
+
+test('manual lookup, account switch and disposal supersede a scheduled Kafka order read', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const action of ['manual', 'switch', 'dispose', 'timeout']) {
+    let reads = 0
+    const { view, state, lifetime } = fixture(t, {
+      buy: async () => ({ orderId: originalId, state: 'KAFKA_DURABLE_ACCEPTED' }),
+      result: async () => { reads++; return { orderId: originalId, orderStatus: 0 } },
+    })
+    await view.buy()
+    if (action === 'manual') await view.query()
+    if (action === 'switch') state.value = { ...initialScope, userId: '8' }
+    if (action === 'dispose') lifetime.stop()
+    if (action === 'timeout') t.mock.timers.setTime(Date.now() + 65_000)
+    t.mock.timers.tick(350)
+    await flush()
+    assert.equal(reads, action === 'manual' ? 1 : 0, action)
+  }
+})
+
+test('Kafka receipt proof is checked on both purchase and recovery without rounding large offsets', async t => {
+  let payload
+  useOfflineFetch(t, async () => response(200, { code: 0, data: payload }))
+  for (const change of [{ protocolVersion: undefined }, { protocolVersion: 'v2' }, { orderId: ' ' },
+    { partition: -1 }, { partition: 1.25 }, { partition: 2147483648 }, { offset: -1 }, { offset: '00' },
+    { offset: Number.MAX_SAFE_INTEGER + 1 }, { offset: '9223372036854775808' }, { offset: undefined },
+    { allocationToken: undefined }, { allocationToken: '1:0:2' }, { allocationToken: '1:2:2147483648' },
+    { allocationToken: '9223372036854775808:1:1' }]) {
+    payload = { ...kafkaReceipt, ...change }
+    await assert.rejects(seckillApi.seckillBuy('11', 'original-key'), { name: 'RequestFailure' })
+    await assert.rejects(seckillApi.seckillReceipt('11', 'original-key'), { name: 'RequestFailure' })
+  }
+  for (const offset of [0, '0', Number.MAX_SAFE_INTEGER, '9223372036854775807']) {
+    payload = { ...kafkaReceipt, partition: 0, offset }
+    assert.deepEqual(await seckillApi.seckillBuy('11', 'original-key'), payload)
+    assert.deepEqual(await seckillApi.seckillReceipt('11', 'original-key'), payload)
+  }
+})
+
+test('conflicting lookup identities cannot change the receipt or open a second purchase', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  for (const conflict of [
+    { orderId: 'other', receiptOrderId: originalId, releaseReason: 'RESERVATION_EXPIRED' },
+    { orderId: originalId, receiptOrderId: 'other', orderStatus: 2, stockRestored: 1 },
+    { orderId: originalId, receiptOrderId: originalId, releaseReason: 'DISPATCH_UNCONFIRMED' },
+    { receiptOrderId: originalId, releaseReason: 'unexpected' },
+  ]) {
+    let requests = 0
+    const { view, lifetime } = fixture(t, {
+      result: async (_, id) => {
+        assert.equal(id, originalId)
+        return ++requests === 1 ? conflict : { orderId: originalId, orderStatus: 0 }
+      },
+    }, { requestId: 'key', orderId: originalId, state: 'KAFKA_DURABLE_ACCEPTED' })
+    await flush()
+    assert.equal(view.result.value, null)
+    assert.equal(view.canRebuy.value, false)
+    t.mock.timers.tick(1500)
+    await flush()
+    assert.equal(view.result.value.orderId, originalId)
+    lifetime.stop()
+  }
+})
+
+test('an incomplete Kafka success recovers by the same key before any order lookup', async t => {
+  const calls = []
+  useOfflineFetch(t, async request => {
+    const path = new URL(request.url).pathname
+    calls.push([request.method, path, request.headers.get('Idempotency-Key')])
+    if (request.method === 'POST') return response(200, { code: 0, data: { ...kafkaReceipt, offset: undefined } })
+    if (path.endsWith('/receipt')) return response(200, { code: 0, data: kafkaReceipt })
+    return response(200, { code: 0, data: { orderId: originalId, orderStatus: 0 } })
+  })
+  const { view } = fixture(t)
+  await view.buy()
+  await turn()
+  const key = calls[0][2]
+  assert.ok(key)
+  assert.deepEqual(calls, [['POST', '/api/seckill/11/buy', key], ['GET', '/api/seckill/11/receipt', key],
+    ['GET', '/api/seckill/result', null]])
+  assert.equal(view.result.value.orderId, originalId)
+})
+
+test('a pending order cannot be replaced or released by a different receipt on recovery or a manual retry', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const pending = { requestId: 'pending-key', orderId: originalId, state: 'PENDING_CONFIRMATION' }
+  let reply = { ...kafkaReceipt, orderId: 'other' }
+  let requests = 0
+  let orders = 0
+  const { view, store } = fixture(t, {
+    receipt: async (activity, key) => {
+      assert.equal(key, pending.requestId)
+      return reply
+    },
+    buy: async () => { requests++; return { ...kafkaReceipt, orderId: 'other' } },
+    result: async () => { orders++; return { orderId: originalId } },
+  }, pending)
+  await flush()
+  for (const data of [{ ...reply, state: 'RELEASED' }, { orderId: originalId, state: 'PROVISIONAL' }, null]) {
+    reply = data
+    await view.buy()
+    await flush()
+    assert.deepEqual(JSON.parse(store.get(attemptKey)), pending)
+    assert.equal(view.canRebuy.value, false)
+    assert.equal(view.receipt.value, undefined)
+  }
+  assert.equal(requests, 0)
+  assert.equal(orders, 0)
+  reply = pending
+  await view.buy()
+  await flush()
+  assert.equal(requests, 1)
+  assert.equal(orders, 0)
+  assert.deepEqual(JSON.parse(store.get(attemptKey)), pending)
+  reply = kafkaReceipt
+  await view.query()
+  await flush()
+  assert.equal(orders, 1)
+  assert.equal(view.result.value.orderId, originalId)
+})
+
+test('kafka durable PENDING_CONFIRMATION polls same-key receipt and only accepts on KAFKA_DURABLE_ACCEPTED', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const calls = []
+  let receiptPolls = 0
+  useOfflineFetch(t, async request => {
+    const url = new URL(request.url)
+    calls.push([request.method, url.pathname, request.headers.get('Idempotency-Key')])
+    if (url.pathname.endsWith('/buy')) {
+      return response(202, { code: 0, data: { orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' } })
+    }
+    if (url.pathname.endsWith('/receipt')) {
+      receiptPolls++
+      if (receiptPolls === 1) {
+        return response(200, { code: 0, data: { orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' } })
+      }
+      return response(200, { code: 0, data: kafkaReceipt })
+    }
+    return response(200, { code: 0, data: { orderId: originalId, orderStatus: 0 } })
+  })
+  const { view } = fixture(t)
+  await view.buy()
+  await turn()
+  assert.equal(view.receipt.value, undefined)
+  assert.equal(view.receiptState.value, 'PENDING_CONFIRMATION')
+  assert.match(view.notice.value, /排队确认中/)
+  t.mock.timers.tick(2000)
+  await turn()
+  assert.equal(view.receipt.value, originalId)
+  assert.equal(view.receiptState.value, 'KAFKA_DURABLE_ACCEPTED')
+  assert.equal(view.result.value.orderId, originalId)
+  const key = calls[0][2]
+  assert.equal(calls[1][1], '/api/seckill/11/receipt')
+  assert.equal(calls[1][2], key)
+  assert.equal(calls[2][1], '/api/seckill/11/receipt')
+  assert.equal(calls[2][2], key)
+})
+
+test('kafka durable RELEASED receipt preserves original orderId and enables rebuy with a fresh key', async t => {
+  const keys = []
+  useOfflineFetch(t, async request => {
+    const url = new URL(request.url)
+    if (url.pathname.endsWith('/receipt')) {
+      return response(200, { code: 0, data: { ...kafkaReceipt, state: 'RELEASED', partition: 0, offset: 5 } })
+    }
+    if (url.pathname.endsWith('/buy')) {
+      keys.push(request.headers.get('Idempotency-Key'))
+      return response(200, { code: 0, data: { ...kafkaReceipt, orderId: 'ORD-REB-2', partition: 0, offset: 6 } })
+    }
+    return response(200, { code: 0, data: { orderId: 'ORD-REB-2', orderStatus: 0 } })
+  })
+  const { view } = fixture(t, undefined, { requestId: 'released-key-1' })
+  await turn()
+  assert.equal(view.receipt.value, originalId)
+  assert.equal(view.receiptState.value, 'RELEASED')
+  assert.equal(view.canRebuy.value, true)
+  await view.buy()
+  await turn()
+  assert.equal(keys.length, 1)
+  assert.notEqual(keys[0], 'released-key-1')
+  assert.equal(view.receipt.value, 'ORD-REB-2')
+  assert.equal(view.receiptState.value, 'KAFKA_DURABLE_ACCEPTED')
+})
+
+test('quick recheck pure helpers bound jitter, shift only retries 1 and 2, and reject non-empty responses', () => {
+  assert.equal(isPendingEmptyOrderResult(null), true)
+  assert.equal(isPendingEmptyOrderResult(undefined), true)
+  assert.equal(isPendingEmptyOrderResult({}), true)
+  assert.equal(isPendingEmptyOrderResult({ message: '订单尚未生成' }), true)
+  assert.equal(isPendingEmptyOrderResult({ productName: 'Phone', seckillPrice: 99, message: 'pending' }), true)
+  assert.equal(isPendingEmptyOrderResult({ productName: 'Phone', seckillPrice: '99.00', message: 'pending' }), true)
+  assert.equal(isPendingEmptyOrderResult(Object.assign(Object.create(null), { message: 'pending' })), true)
+  assert.equal(isPendingEmptyOrderResult({ orderId: null, receiptOrderId: null, releaseReason: null,
+    orderStatus: null, stockRestored: null, statusDesc: null, totalAmount: null, message: 'pending' }), true)
+  assert.equal(isPendingEmptyOrderResult([]), false)
+  assert.equal(isPendingEmptyOrderResult([null]), false)
+  assert.equal(isPendingEmptyOrderResult(new Date()), false)
+  assert.equal(isPendingEmptyOrderResult({ code: 500, message: 'err' }), false)
+  assert.equal(isPendingEmptyOrderResult({ error: 'boom' }), false)
+  assert.equal(isPendingEmptyOrderResult({ status: 503 }), false)
+  assert.equal(isPendingEmptyOrderResult({ data: null }), false)
+  assert.equal(isPendingEmptyOrderResult({ orderId: originalId, message: '订单已生成' }), false)
+  assert.equal(isPendingEmptyOrderResult({ receiptOrderId: originalId, message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ releaseReason: 'RESERVATION_EXPIRED', message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ orderStatus: 2, message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ stockRestored: 0, message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ statusDesc: '待支付', message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ totalAmount: 99, message: 'x' }), false)
+  assert.equal(isPendingEmptyOrderResult({ message: 500 }), false)
+  assert.equal(isPendingEmptyOrderResult({ productName: 123 }), false)
+  assert.equal(isPendingEmptyOrderResult({ seckillPrice: Number.NaN }), false)
+  assert.equal(isPendingEmptyOrderResult({ seckillPrice: {} }), false)
+  assert.equal(isPendingEmptyOrderResult('unexpected'), false)
+
+  assert.deepEqual(resolveOrderRetryPlan(1, 'standard', 0), { delayMs: 1000, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'standard', 0.999999), { delayMs: 1499, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'quick-first', 0), { delayMs: 400, nextMode: 'quick-second' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'quick-first', 0.999999), { delayMs: 899, nextMode: 'quick-second' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'quick-first', 1), { delayMs: 899, nextMode: 'quick-second' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'quick-first', -1), { delayMs: 400, nextMode: 'quick-second' })
+  assert.deepEqual(resolveOrderRetryPlan(1, 'quick-first', Number.NaN), { delayMs: 400, nextMode: 'quick-second' })
+  assert.deepEqual(resolveOrderRetryPlan(2, 'quick-second', 0), { delayMs: 2600, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(2, 'quick-second', 0.999999), { delayMs: 3099, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(2, 'standard', 0), { delayMs: 2000, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(3, 'standard', 0), { delayMs: 4000, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(3, 'standard', 0.999999), { delayMs: 4499, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(4, 'standard', 0), { delayMs: 5000, nextMode: 'standard' })
+  assert.deepEqual(resolveOrderRetryPlan(4, 'standard', 0.999999), { delayMs: 5499, nextMode: 'standard' })
+
+  assert.equal(resolveNextOrderRetryMode(1, 'quick-first', true), 'quick-first')
+  assert.equal(resolveNextOrderRetryMode(1, 'quick-first', false), 'standard')
+  assert.equal(resolveNextOrderRetryMode(2, 'quick-second', true), 'quick-second')
+  assert.equal(resolveNextOrderRetryMode(2, 'quick-second', false), 'quick-second')
+  assert.equal(resolveNextOrderRetryMode(3, 'standard', true), 'standard')
+})
+
+test('quick recheck shifts only fresh Kafka empty-pending retries 1 and 2 on mocked clock and keeps limits', async t => {
+  for (const [rand, initial, r1, r2, r3, r4] of [
+    [0, 200, 400, 2600, 4000, 5000],
+    [0.999999, 349, 899, 3099, 4499, 5499],
+  ]) {
+    await t.test(`rand=${rand}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => rand)
+      let buys = 0
+      let reads = 0
+      const { view, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async (_activity, id) => {
+          assert.equal(id, originalId)
+          reads++
+          return reads === 1 ? { message: '订单尚未生成' } : null
+        },
+      }, undefined, false, true)
+      await view.buy()
+      await flush()
+      assert.equal(buys, 1)
+      t.mock.timers.tick(initial - 1)
+      await flush()
+      assert.equal(reads, 0)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 1)
+      t.mock.timers.tick(r1 - 1)
+      await flush()
+      assert.equal(reads, 1)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 2)
+      t.mock.timers.tick(r2 - 1)
+      await flush()
+      assert.equal(reads, 2)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 3)
+      t.mock.timers.tick(r3 - 1)
+      await flush()
+      assert.equal(reads, 3)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 4)
+      t.mock.timers.tick(r4 - 1)
+      await flush()
+      assert.equal(reads, 4)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 5)
+      for (let i = 0; i < 15; i++) {
+        t.mock.timers.tick(5500)
+        await flush()
+      }
+      assert.equal(buys, 1)
+      assert.ok(reads > 5 && reads <= 14)
+      lifetime.stop()
+    })
+  }
+})
+
+test('quick recheck defaults off and keeps standard backoff cadence', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.mock.method(Math, 'random', () => 0)
+  let reads = 0
+  const { view } = fixture(t, {
+    buy: async () => kafkaReceipt,
+    result: async () => { reads++; return { message: '订单尚未生成' } },
+  })
+  await view.buy()
+  t.mock.timers.tick(200)
+  await flush()
+  assert.equal(reads, 1)
+  t.mock.timers.tick(999)
+  await flush()
+  assert.equal(reads, 1)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(reads, 2)
+  t.mock.timers.tick(1999)
+  await flush()
+  assert.equal(reads, 2)
+  t.mock.timers.tick(1)
+  await flush()
+  assert.equal(reads, 3)
+})
+
+test('quick recheck does not accelerate round 1 errors, rate limits, cancellations, releases, or contradictions', async t => {
+  const cases = [
+    ['error', async () => { throw new RequestFailure('boom', 500, 500) }, true, false],
+    ['rate-limit', async () => { throw new RequestFailure('too many', 429, 429) }, true, false],
+    ['auth-stop', async () => { throw new RequestFailure('forbidden', 403, 403) }, false, false],
+    ['awaiting-stock', async () => ({ orderId: originalId, orderStatus: 2, stockRestored: 0 }), true, false],
+    ['expired', async () => ({ receiptOrderId: originalId, releaseReason: 'RESERVATION_EXPIRED', message: '已释放' }), false, false],
+    ['wrong-order', async () => ({ orderId: 'other', orderStatus: 0 }), true, false],
+    ['contradiction', async () => ({ orderId: originalId, receiptOrderId: originalId, releaseReason: 'DISPATCH_UNCONFIRMED' }), true, false],
+    ['unexpected-release', async () => ({ receiptOrderId: originalId, releaseReason: 'unexpected' }), true, false],
+    ['partial-receipt', async () => ({ receiptOrderId: originalId, message: 'pending' }), true, false],
+    ['partial-status', async () => ({ orderStatus: 0, message: 'pending' }), true, false],
+    ['partial-status-desc', async () => ({ statusDesc: '待支付', message: 'pending' }), true, false],
+    ['partial-total-amount', async () => ({ totalAmount: 99, message: 'pending' }), true, false],
+    ['array-payload', async () => [], true, false],
+    ['error-envelope', async () => ({ code: 500, message: 'boom' }), true, false],
+    ['error-field', async () => ({ error: 'upstream_timeout' }), true, false],
+    ['non-object', async () => 'unexpected', true, false],
+    ['round2-rate-limit', async count => {
+      if (count === 1) return { message: '订单尚未生成' }
+      throw new RequestFailure('too many', 429, 429)
+    }, true, true],
+    ['round2-awaiting-stock', async count => count === 1
+      ? { message: '订单尚未生成' }
+      : { orderId: originalId, orderStatus: 2, stockRestored: 0 }, true, true],
+    ['round2-contradiction', async count => count === 1
+      ? { message: '订单尚未生成' }
+      : { orderId: 'other', orderStatus: 0 }, true, true],
+  ]
+  for (const [name, respond, expectsRetry, quickFirst] of cases) {
+    await t.test(name, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => 0)
+      let buys = 0
+      let reads = 0
+      const { view, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async () => respond(++reads),
+      }, undefined, false, true)
+      await view.buy()
+      t.mock.timers.tick(200)
+      await flush()
+      assert.equal(reads, 1)
+      if (!expectsRetry) {
+        t.mock.timers.tick(10_000)
+        await flush()
+        assert.equal(reads, 1)
+        assert.equal(buys, 1)
+        lifetime.stop()
+        return
+      }
+      const firstDelay = quickFirst ? 400 : 1000
+      t.mock.timers.tick(firstDelay - 1)
+      await flush()
+      assert.equal(reads, 1)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 2)
+      const secondDelay = quickFirst ? 2600 : 2000
+      t.mock.timers.tick(secondDelay - 1)
+      await flush()
+      assert.equal(reads, 2)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 3)
+      assert.equal(buys, 1)
+      lifetime.stop()
+    })
+  }
+})
+
+test('quick recheck never applies to non-Kafka states, recovery, manual query, refresh, or switched sessions', async t => {
+  for (const state of ['PROVISIONAL', 'DURABLY_ACCEPTED']) {
+    await t.test(`fresh-${state}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => 0)
+      let reads = 0
+      const { view, lifetime } = fixture(t, {
+        buy: async () => ({ orderId: originalId, state }),
+        result: async () => { reads++; return { message: 'pending' } },
+      }, undefined, true, true)
+      await view.buy()
+      t.mock.timers.tick(200)
+      await flush()
+      assert.equal(reads, 1)
+      t.mock.timers.tick(999)
+      await flush()
+      assert.equal(reads, 1)
+      t.mock.timers.tick(1)
+      await flush()
+      assert.equal(reads, 2)
+      lifetime.stop()
+    })
+  }
+
+  await t.test('recovery-receipt', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(Math, 'random', () => 0)
+    let reads = 0
+    const { lifetime } = fixture(t, {
+      receipt: async () => kafkaReceipt,
+      result: async () => { reads++; return { message: 'pending' } },
+    }, { requestId: 'old-key' }, false, true)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(999)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(reads, 2)
+    lifetime.stop()
+  })
+
+  await t.test('existing-key-buy-prior-receipt', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(Math, 'random', () => 0)
+    let reads = 0
+    let buys = 0
+    const { view, lifetime } = fixture(t, {
+      receipt: async () => kafkaReceipt,
+      buy: async () => { buys++; return kafkaReceipt },
+      result: async () => { reads++; return { message: 'pending' } },
+    }, { requestId: 'prior-key', rejectionConfirmed: true }, false, true)
+    await flush()
+    await view.buy()
+    await flush()
+    assert.equal(buys, 0)
+    assert.equal(reads, 1)
+    t.mock.timers.tick(999)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(reads, 2)
+    lifetime.stop()
+  })
+
+  await t.test('pending-confirmation-to-kafka-recovery', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(Math, 'random', () => 0)
+    let receiptPolls = 0
+    let reads = 0
+    const { view, lifetime } = fixture(t, {
+      buy: async () => ({ orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' }),
+      receipt: async () => (++receiptPolls === 1
+        ? { orderId: originalId, state: 'PENDING_CONFIRMATION', protocolVersion: 'redis-kafka-durable-v1' }
+        : kafkaReceipt),
+      result: async () => { reads++; return { message: 'pending' } },
+    }, undefined, false, true)
+    await view.buy()
+    await flush()
+    t.mock.timers.tick(1000)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(999)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(reads, 2)
+    lifetime.stop()
+  })
+
+  await t.test('refresh-restore', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    t.mock.method(Math, 'random', () => 0)
+    let reads = 0
+    const { lifetime } = fixture(t, {
+      result: async () => { reads++; return { message: 'pending' } },
+    }, { requestId: 'saved-key', orderId: originalId, state: 'KAFKA_DURABLE_ACCEPTED' }, false, true)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(999)
+    await flush()
+    assert.equal(reads, 1)
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(reads, 2)
+    lifetime.stop()
+  })
+
+  for (const action of ['manual', 'switch', 'dispose', 'deadline']) {
+    await t.test(`supersede-${action}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      t.mock.method(Math, 'random', () => 0)
+      let reads = 0
+      let buys = 0
+      const { view, state, lifetime } = fixture(t, {
+        buy: async () => { buys++; return kafkaReceipt },
+        result: async () => { reads++; return { message: '订单尚未生成' } },
+      }, undefined, false, true)
+      await view.buy()
+      t.mock.timers.tick(200)
+      await flush()
+      assert.equal(reads, 1)
+      if (action === 'manual') {
+        await view.query()
+        await flush()
+        assert.equal(reads, 2)
+        t.mock.timers.tick(999)
+        await flush()
+        assert.equal(reads, 2)
+        t.mock.timers.tick(1)
+        await flush()
+        assert.equal(reads, 3)
+      } else if (action === 'switch') {
+        state.value = { ...initialScope, userId: '8', token: 'other' }
+        t.mock.timers.tick(5000)
+        await flush()
+        assert.equal(reads, 1)
+      } else if (action === 'dispose') {
+        lifetime.stop()
+        t.mock.timers.tick(5000)
+        await flush()
+        assert.equal(reads, 1)
+      } else {
+        t.mock.timers.setTime(Date.now() + 65_000)
+        t.mock.timers.tick(400)
+        await flush()
+        assert.equal(reads, 1)
+        assert.match(view.notice.value, /订单尚未生成/)
+      }
+      assert.equal(buys, 1)
+      lifetime.stop()
+    })
+  }
+})
+
+test('quick recheck works on real wall clock and does not speed up failures', async t => {
+  t.mock.method(Math, 'random', () => 0)
+  const times = []
+  let buys = 0
+  const start = Date.now()
+  const { view, lifetime } = fixture(t, {
+    buy: async () => { buys++; return kafkaReceipt },
+    result: async () => {
+      times.push(Date.now() - start)
+      return times.length === 1 ? { message: '订单尚未生成' } : { orderId: originalId, orderStatus: 0 }
+    },
+  }, undefined, false, true)
+  await view.buy()
+  await new Promise(resolve => setTimeout(resolve, 900))
+  await flush()
+  assert.equal(buys, 1)
+  assert.equal(times.length, 2)
+  assert.ok(times[0] >= 180, `first read too early: ${times[0]}`)
+  assert.ok(times[1] - times[0] >= 370 && times[1] - times[0] < 900, `quick retry elapsed unexpected: ${times[1] - times[0]}`)
+  assert.equal(view.result.value.orderId, originalId)
+  lifetime.stop()
+
+  const failureTimes = []
+  let failureBuys = 0
+  const failureStart = Date.now()
+  const failing = fixture(t, {
+    buy: async () => { failureBuys++; return kafkaReceipt },
+    result: async () => {
+      failureTimes.push(Date.now() - failureStart)
+      if (failureTimes.length === 1) throw new RequestFailure('rate limit', 429, 429)
+      return { orderId: originalId, orderStatus: 0 }
+    },
+  }, undefined, false, true)
+  await failing.view.buy()
+  await new Promise(resolve => setTimeout(resolve, 900))
+  await flush()
+  assert.equal(failureBuys, 1)
+  assert.equal(failureTimes.length, 1)
+  await new Promise(resolve => setTimeout(resolve, 500))
+  await flush()
+  assert.equal(failureTimes.length, 2)
+  assert.ok(failureTimes[1] - failureTimes[0] >= 950, `failure retry accelerated: ${failureTimes[1] - failureTimes[0]}`)
+  assert.equal(failing.view.result.value.orderId, originalId)
+  failing.lifetime.stop()
 })

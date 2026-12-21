@@ -22,6 +22,8 @@ rules:
     tables:
       - ds0.coupon_experiment
       - ds0.coupon_experiment_slot
+      - ds0.seckill_kafka_durable_record
+      - ds0.seckill_kafka_durable_quarantine
   - !SHARDING
     tables:
       coupon_experiment_member:

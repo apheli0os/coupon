@@ -1,12 +1,14 @@
 package com.mall.gateway.config;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.cloud.gateway.filter.GatewayFilter;
 import org.springframework.cloud.gateway.filter.factory.RequestRateLimiterGatewayFilterFactory;
 import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
 import org.springframework.cloud.gateway.filter.ratelimit.RedisRateLimiter;
 import org.springframework.cloud.gateway.route.Route;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactory;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -33,9 +35,37 @@ class GatewayRateLimitConfigTest {
 
     @Test
     void eachConfiguredRateLimitedRouteHasItsOwnUserBudget() {
-        var routes = List.of("coupon-claim-route", "coupon-route", "seckill-buy-route", "seckill-route", "order-route");
+        var routes = List.of("coupon-claim-route", "coupon-expedite-route", "coupon-route", "seckill-buy-route",
+                "seckill-route", "order-confirmed-pay-route", "order-route");
         long keys = routes.stream().map(route -> resolve(route, "/same/path", "42", null)).distinct().count();
-        assertEquals(5, keys);
+        assertEquals(routes.size(), keys);
+    }
+
+    @Test
+    void checkoutWritesHaveDedicatedBudgetsAndBreakersBeforeWildcardRoutes() throws Exception {
+        var yaml = new YamlPropertySourceLoader().load("gateway", new ClassPathResource("application.yml")).get(0);
+        record DedicatedRoute(int index, String name, String path, String breaker, String next, int rate, int burst) { }
+        for (var route : List.of(
+                new DedicatedRoute(1, "coupon-expedite-route", "/api/coupon/claim/*/expedite",
+                        "couponExpediteCb", "coupon-claim-route", 2, 4),
+                new DedicatedRoute(7, "order-confirmed-pay-route", "/api/orders/*/pay-confirmed",
+                        "orderConfirmedPayCb", "order-route", 100, 200))) {
+            String root = "spring.cloud.gateway.routes[" + route.index() + "]";
+            String next = "spring.cloud.gateway.routes[" + (route.index() + 1) + "]";
+            assertEquals(route.name(), yaml.getProperty(root + ".id"));
+            assertEquals(route.next(), yaml.getProperty(next + ".id"));
+            assertEquals(yaml.getProperty(next + ".uri"), yaml.getProperty(root + ".uri"));
+            assertEquals("Path=" + route.path(), yaml.getProperty(root + ".predicates[0]"));
+            assertEquals("Method=POST", yaml.getProperty(root + ".predicates[1]"));
+            assertEquals("RequestRateLimiter", yaml.getProperty(root + ".filters[0].name"));
+            String args = root + ".filters[0].args.";
+            assertEquals("#{@userKeyResolver}", yaml.getProperty(args + "key-resolver"));
+            assertEquals(route.rate(), yaml.getProperty(args + "redis-rate-limiter.replenishRate"));
+            assertEquals(route.burst(), yaml.getProperty(args + "redis-rate-limiter.burstCapacity"));
+            assertEquals("CircuitBreaker", yaml.getProperty(root + ".filters[1].name"));
+            assertEquals(route.breaker(), yaml.getProperty(root + ".filters[1].args.name"));
+            assertNotEquals(route.breaker(), yaml.getProperty(next + ".filters[1].args.name"));
+        }
     }
 
     @Test

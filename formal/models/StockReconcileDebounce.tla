@@ -4,6 +4,7 @@ EXTENDS Naturals
 CONSTANTS Total, MaxAutoFix
 
 VARIABLES
+  unconfirmed,
   dbCount,
   redisStock,
   inFlightToken,
@@ -18,7 +19,7 @@ VARIABLES
   lastDriftAbs,
   claimDrift
 
-vars == <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount, lastAction, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
+vars == <<unconfirmed, dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount, lastAction, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
 
 ExpectedStock == Total - dbCount
 
@@ -33,6 +34,7 @@ AbsDiff ==
   ELSE redisStock - ExpectedStock
 
 Init ==
+  /\ unconfirmed = 0
   /\ dbCount = 0
   /\ redisStock = Total
   /\ inFlightToken = 0
@@ -179,9 +181,15 @@ ReconcileRound2Alert ==
   /\ lastDriftAbs' = AbsDiff
   /\ UNCHANGED <<claimDrift, dbCount, redisStock, inFlightToken, phase, observedStock, autoFixCount>>
 
-Next ==
+SkipBusyTemplate ==
+  /\ phase = "IDLE" /\ inFlightToken > 0
+  /\ lastAction' = "SHARED_SCAN_SKIP" /\ lastHadInFlight' = TRUE
+  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount,
+                  alertCount, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
+
+GeneralStep ==
+  \/ SkipBusyTemplate
   \/ ClaimPreDeduct
-  \/ ConsumerCommit
   \/ SimulateUnderDrift
   \/ SimulateOverDrift
   \/ SimulateUserDrift
@@ -191,6 +199,21 @@ Next ==
   \/ CommitRound2AutoFix
   \/ AbortRound2OnCasMismatch
   \/ ReconcileRound2Alert
+
+ConfirmWallet ==
+  /\ unconfirmed > 0
+  /\ unconfirmed' = unconfirmed - 1
+  /\ lastAction' = "CONFIRM"
+  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock,
+                 autoFixCount, alertCount, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
+
+Next ==
+  \/ ConsumerCommit /\ unconfirmed' = unconfirmed + 1
+  \/ ConfirmWallet
+  \/ GeneralStep /\ UNCHANGED unconfirmed
+     /\ (unconfirmed = 0 \/ lastAction' \notin {"AUTOFIX", "OBSERVE", "ALERT", "ROUND1"})
+
+NoRepairDuringPartialCommit == unconfirmed \in 0..dbCount /\ (lastAction = "AUTOFIX" => unconfirmed = 0)
 
 NoFixWhileTokenInFlight ==
   (lastAction \in {"AUTOFIX", "ALERT"}) => ~lastHadInFlight

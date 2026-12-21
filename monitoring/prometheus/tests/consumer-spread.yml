@@ -1,0 +1,45 @@
+rule_files:
+  - ../rules/mall-alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="a",client_id="consumer-order-admission-v2-group-1"}'
+        values: '4+0x25'
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="a",client_id="consumer-order-admission-v2-group-2"}'
+        values: '4+0x12 0+0x12'
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="b",client_id="consumer-order-admission-v2-group-3"}'
+        values: '0+0x12 4+0x12'
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="c",client_id="consumer-order-admission-v2-group-peer-1"}'
+        values: '8+0x25'
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="b",client_id="consumer-order-admission-v2-retry-group-1"}'
+        values: '8+0x25'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname="PurchasePartitionsConcentrated",alertstate="firing"}) or vector(0)'
+        eval_time: 1m
+        exp_samples:
+          - {labels: '{}', value: 0}
+      - expr: 'sum(ALERTS{alertname="PurchasePartitionsConcentrated",consumer_group="order-admission-v2-group",alertstate="firing"}) or vector(0)'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{}', value: 1}
+      - expr: 'sum(mall:delivery_assigned_partitions:sum{consumer_group="order-admission-v2-group",instance="a"})'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{}', value: 8}
+      - expr: 'sum(ALERTS{alertname="PurchasePartitionsConcentrated",alertstate="firing"}) or vector(0)'
+        eval_time: 4m
+        exp_samples:
+          - {labels: '{}', value: 0}
+
+  - interval: 15s
+    input_series:
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="a",client_id="consumer-order-kafka-durable-v1-group-1"}'
+        values: '8+0x15'
+      - series: 'kafka_consumer_coordinator_assigned_partitions{application="mall-order-service",instance="b",client_id="consumer-order-kafka-durable-v1-group-2"}'
+        values: '0+0x15'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname="PurchasePartitionsConcentrated",consumer_group="order-kafka-durable-v1-group",alertstate="firing"}) or vector(0)'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{}', value: 1}

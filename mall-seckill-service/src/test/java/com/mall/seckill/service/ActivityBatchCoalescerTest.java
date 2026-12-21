@@ -23,6 +23,30 @@ class ActivityBatchCoalescerTest {
     private final ActivityBatchCoalescer<String, String> coalescer = new ActivityBatchCoalescer<>();
 
     @Test
+    void fullQueueRejectsNewWorkAndOnlyUnassignedWaitersCanExpire() throws Exception {
+        var held = new Gate();
+        var leader = launch("first", batch -> {
+            held.pause();
+            return batch;
+        });
+        held.awaitEntered();
+        try {
+            var waiting = enqueue("second", List::copyOf, 1);
+            assertFalse(assertThrows(ActivityBatchCoalescer.QueueRejected.class, () ->
+                    coalescer.submit(1, "full", 2, 1, Duration.ofSeconds(1), List::copyOf)).timedOut());
+            assertTrue(assertThrows(ActivityBatchCoalescer.QueueRejected.class, () ->
+                    coalescer.submit(1, "late", 2, 2, Duration.ofMillis(25), List::copyOf)).timedOut());
+            assertEquals(1, coalescer.queuedCount(1));
+            held.resume();
+            assertEquals("first", leader.result());
+            assertEquals("second", waiting.result());
+            assertEquals(0, coalescer.activeCount());
+        } finally {
+            held.resume();
+        }
+    }
+
+    @Test
     void handsOffBoundedFifoBatchesAndRetiresTheActivity() throws Exception {
         var firstBatch = new Gate();
         var secondBatch = new Gate();

@@ -6,8 +6,16 @@ import org.springframework.data.redis.core.ValueOperations;
 
 import java.util.HashSet;
 import java.util.Set;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.time.Duration;
+import org.springframework.data.redis.core.script.RedisScript;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.any;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -41,6 +49,41 @@ class IdGeneratorTest {
         long[] ids = IdGenerator.resolveIds("coupon-service-7d9b8c-abcde", "1", "mall-coupon-service", null);
         assertTrue(ids[0] >= 0 && ids[0] < 32);
         assertTrue(ids[1] >= 0 && ids[1] < 32);
+    }
+
+    @Test
+    void sequenceWrapSkipsAnOccupiedSlotAndLostLeaseRequiresReassignment() {
+        var redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock();
+        var clock = new AtomicLong();
+        when(redis.opsForValue()).thenReturn(ops);
+        when(ops.increment("mall:snowflake:worker:orders")).thenReturn(1025L, 3L);
+        when(ops.setIfAbsent(eq("mall:snowflake:lease:orders:1"), anyString(), eq(Duration.ofSeconds(60)))).thenReturn(false);
+        when(ops.setIfAbsent(eq("mall:snowflake:lease:orders:2"), anyString(), eq(Duration.ofSeconds(60)))).thenReturn(true);
+        when(ops.setIfAbsent(eq("mall:snowflake:lease:orders:3"), anyString(), eq(Duration.ofSeconds(60)))).thenReturn(true);
+        when(redis.execute(org.mockito.ArgumentMatchers.<RedisScript<Long>>any(), eq(List.of("mall:snowflake:lease:orders:2")),
+                anyString(), eq("60000"))).thenReturn(1L, 0L);
+        var ids = new IdGenerator("auto", "1", "orders", redis, clock::get);
+        assertEquals(2, ids.getWorkerId());
+        assertEquals(0, ids.getDatacenterId());
+        clock.addAndGet(Duration.ofSeconds(21).toNanos());
+        assertTrue(ids.nextId() > 0);
+        assertEquals(2, ids.getWorkerId());
+        clock.addAndGet(Duration.ofSeconds(21).toNanos());
+        assertTrue(ids.nextIdStr().matches("[0-9]+"));
+        assertEquals(3, ids.getWorkerId());
+    }
+
+    @Test
+    void autoNeverIssuesIdsWithoutAnAcknowledgedLease() {
+        var redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock();
+        when(redis.opsForValue()).thenReturn(ops);
+        when(ops.increment(anyString())).thenReturn(1L);
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(false);
+        assertThrows(IllegalStateException.class, () -> new IdGenerator("auto", "1", "orders", redis, System::nanoTime));
+        when(ops.increment(anyString())).thenThrow(new IllegalStateException("unavailable"));
+        assertThrows(IllegalStateException.class, () -> new IdGenerator("auto", "1", "orders", redis, System::nanoTime));
     }
 
     @Test

@@ -54,6 +54,12 @@ public interface SkuInventoryMapper {
     Hold byRequest(@Param("user") long user, @Param("key") String key);
 
     @Select("""
+            SELECT JSON_UNQUOTE(JSON_EXTRACT(payload,'$.productCode'))
+            FROM seckill_admission_receipt WHERE activity_id=0 AND user_id=#{user} AND order_id=#{order}
+            """)
+    String reservedProduct(@Param("user") long user, @Param("order") String order);
+
+    @Select("""
             SELECT order_id,JSON_UNQUOTE(JSON_EXTRACT(payload,'$.productCode')) AS product_code,
             CAST(JSON_EXTRACT(payload,'$.quantity') AS SIGNED) AS quantity,active
             FROM seckill_admission_receipt WHERE activity_id=0 AND user_id=#{user} AND order_id=#{order} FOR UPDATE

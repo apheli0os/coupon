@@ -7,6 +7,7 @@ import com.mall.common.exception.BizException;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.dto.CouponTemplateIncreaseStockDTO;
 import com.mall.coupon.domain.entity.CouponTemplateAuditLog;
+import com.mall.coupon.domain.vo.CouponStockReceipt;
 import com.mall.coupon.job.CouponStockReconcileJob;
 import com.mall.coupon.service.CouponMerchantAccess;
 import com.mall.coupon.service.CouponTemplateAuditService;
@@ -56,6 +57,44 @@ class MerchantTemplateManagementTest {
         verify(templates).terminate(101L);
         verify(templates).listAudits(101L);
         verifyNoMoreInteractions(templates);
+    }
+
+    @Test
+    void dedicatedStockOperationsRouteCannotFallBackToAKeylessIncrease() {
+        var request = new CouponTemplateIncreaseStockDTO();
+        request.setDelta(7);
+        var receipt = new CouponStockReceipt("operation", 107, CouponStockReceipt.State.APPLIED);
+        when(templates.increaseStock(101L, 7, "client-key")).thenReturn(receipt);
+        assertEquals(400, assertThrows(BizException.class, () -> management.stockOperation(101L, request, null, null)).getCode());
+        assertEquals(400, assertThrows(BizException.class, () -> management.stockOperation(101L, request, "client key", "2")).getCode());
+        assertEquals(400, assertThrows(BizException.class, () -> management.stockOperation(101L, request, "client-key", "1")).getCode());
+        verifyNoInteractions(templates);
+        assertSame(receipt, management.stockOperation(101L, request, "client-key", null).getData());
+        assertSame(receipt, management.stockOperation(101L, request, "client-key", "2").getData());
+        verify(templates, times(2)).increaseStock(101L, 7, "client-key");
+        verifyNoMoreInteractions(templates);
+    }
+
+    @Test
+    void stockReceiptVersionRequiresAKeyAndAlwaysRechecksManagementAccess() {
+        var request = new CouponTemplateIncreaseStockDTO();
+        request.setDelta(17);
+        var receipt = new CouponStockReceipt("operation", 117, CouponStockReceipt.State.PENDING);
+        when(templates.increaseStock(101L, 17, "key")).thenReturn(receipt);
+        doThrow(new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND)).when(access).requireManagement(202L);
+        assertEquals(1001, assertThrows(BizException.class, () -> management.increaseStock(202L, request, "key", "2")).getCode());
+        assertEquals(1001, assertThrows(BizException.class, () -> management.increaseStock(202L, request, null, "2")).getCode());
+        assertEquals(400, assertThrows(BizException.class, () -> management.increaseStock(101L, request, null, "2")).getCode());
+        assertEquals(400, assertThrows(BizException.class, () -> management.increaseStock(101L, request, " ", "2")).getCode());
+        assertEquals(400, assertThrows(BizException.class, () -> management.increaseStock(101L, request, "key", "3")).getCode());
+        verifyNoInteractions(templates);
+        assertEquals(receipt, management.increaseStock(101L, request, "key", "2").getData());
+        assertNull(management.increaseStock(101L, request, "key", null).getData());
+        assertNull(management.increaseStock(101L, request, null, "1").getData());
+        assertNull(management.increaseStock(101L, request, null, null).getData());
+        verify(templates, times(2)).increaseStock(101L, 17, "key");
+        verify(templates, times(2)).increaseStock(101L, 17);
+        verify(access, times(7)).requireManagement(101L);
     }
 
     @Test

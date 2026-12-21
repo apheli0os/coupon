@@ -1,5 +1,7 @@
 package com.mall.common.trace;
 
+import com.mall.common.constants.CommonConstant;
+import org.slf4j.MDC;
 import org.springframework.util.StringUtils;
 
 import java.util.UUID;
@@ -10,6 +12,10 @@ public final class TraceIdSupport {
     private static final Pattern VALID_TRACE_ID = Pattern.compile("^[a-zA-Z0-9_-]{1,64}$");
 
     private TraceIdSupport() {
+    }
+
+    public static String currentOrNew() {
+        return normalizeOrCreate(MDC.get(CommonConstant.MDC_TRACE_ID));
     }
 
     public static boolean isValid(String candidate) {

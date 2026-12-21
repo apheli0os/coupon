@@ -14,14 +14,16 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { getToken, request } from '@/api/request'
+import { ElButton, ElDatePicker, ElMessage } from 'element-plus'
+import { PurchaseSessionChanged, request } from '@/api/request'
+import type { OrderSession } from '@/composables/useOrderSession'
 
 type Snapshot = { id: string; state: 'RUNNING' | 'READY' | 'FAILED'; bytes: string | number; scope: string }
 type SavePicker = (options: { suggestedName: string }) => Promise<FileSystemFileHandle>
-const props = defineProps<{ userId: string; status?: number }>()
+const props = defineProps<{ session: OrderSession; status?: number }>()
 const base = '/api/orders/admin/exports'
-const key = 'order-export:' + props.userId + ':' + (props.status ?? 'all')
+const config = props.session.config
+const key = 'order-export:' + config.purchaseSession.userId + ':' + (props.status ?? 'all')
 const snapshot = ref<Snapshot>()
 const range = ref<[string, string] | null>(null)
 const busy = ref(false)
@@ -39,11 +41,21 @@ let active = true
 onMounted(() => { if (sessionStorage.getItem(key)) void refresh() })
 onUnmounted(() => { active = false; window.clearTimeout(poll) })
 
+function current() {
+  return active && props.session.current()
+}
+
+function checkDownload() {
+  if (!current()) throw new PurchaseSessionChanged()
+}
+
 async function start() {
+  if (busy.value || !current()) return
   busy.value = true
   try {
-    const result = await request<Snapshot>({ url: base, method: 'POST',
+    const result = await request<Snapshot>({ ...config, url: base, method: 'POST',
       params: { status: props.status, fromTime: range.value?.[0], untilTime: range.value?.[1] } })
+    if (!props.session.current()) return
     sessionStorage.setItem(key, result.id)
     if (active) { snapshot.value = result; await refresh() }
   } catch { } finally { busy.value = false }
@@ -51,15 +63,16 @@ async function start() {
 
 async function refresh() {
   window.clearTimeout(poll)
+  if (!current()) return
   const id = sessionStorage.getItem(key)
   if (!id) return
   try {
-    const result = await request<Snapshot>({ url: base + '/' + id })
-    if (!active) return
+    const result = await request<Snapshot>({ ...config, url: base + '/' + id })
+    if (!current()) return
     snapshot.value = result
     if (result.state === 'RUNNING') poll = window.setTimeout(refresh, 1500)
   } catch (error) {
-    if (error instanceof Error && error.message.includes('已过期')) {
+    if (current() && error instanceof Error && error.message.includes('已过期')) {
       sessionStorage.removeItem(key)
       snapshot.value = undefined
     }
@@ -67,10 +80,11 @@ async function refresh() {
 }
 
 async function discard() {
-  if (!snapshot.value) return
+  if (busy.value || !snapshot.value || !current()) return
   busy.value = true
   try {
-    await request({ url: base + '/' + snapshot.value.id, method: 'DELETE' })
+    await request({ ...config, url: base + '/' + snapshot.value.id, method: 'DELETE' })
+    if (!current()) return
     sessionStorage.removeItem(key)
     snapshot.value = undefined
   } catch { await refresh() } finally { busy.value = false }
@@ -79,14 +93,16 @@ async function discard() {
 async function readChunk(id: string, offset: number, remaining: number): Promise<ArrayBuffer> {
   const url = base + '/' + id + '/content?offset=' + offset
   for (let attempt = 0; attempt < 3; attempt++) {
+    checkDownload()
     try {
-      const res = await fetch(url, { headers: { Authorization: 'Bearer ' + getToken() }, cache: 'no-store' })
+      const res = await fetch(url, { headers: { Authorization: 'Bearer ' + config.purchaseSession.token },
+        signal: config.signal, cache: 'no-store' })
       if (!res.ok || !res.headers.get('Content-Type')?.startsWith('application/octet-stream')) throw new Error('快照下载失败')
       const bytes = await res.arrayBuffer()
       if (bytes.byteLength !== Math.min(remaining, 512 * 1024)) throw new Error('收到的文件分片长度不符')
       return bytes
     } catch (error) {
-      if (attempt === 2) throw error
+      if (!current() || attempt === 2) throw error
       await new Promise(resolve => window.setTimeout(resolve, 500 * (attempt + 1)))
     }
   }
@@ -95,7 +111,7 @@ async function readChunk(id: string, offset: number, remaining: number): Promise
 
 async function download() {
   const item = snapshot.value
-  if (!item) return
+  if (busy.value || !item || !current()) return
   const name = 'orders-' + item.id + '.jsonl'
   const size = Number(item.bytes)
   const picker = (window as Window & { showSaveFilePicker?: SavePicker }).showSaveFilePicker
@@ -103,16 +119,22 @@ async function download() {
   let stream: FileSystemWritableFileStream | undefined
   busy.value = true
   try {
-    if (picker) stream = await (await picker.call(window, { suggestedName: name })).createWritable()
+    if (picker) {
+      const handle = await picker.call(window, { suggestedName: name })
+      checkDownload()
+      stream = await handle.createWritable()
+    }
     const parts: ArrayBuffer[] = []
     let offset = 0
     while (offset < size) {
       const bytes = await readChunk(item.id, offset, size - offset)
+      checkDownload()
       if (stream) await stream.write(bytes)
       else parts.push(bytes)
       offset += bytes.byteLength
       progress.value = '已下载 ' + Math.floor(offset * 100 / size) + '%'
     }
+    checkDownload()
     if (stream) await stream.close()
     else {
       const url = URL.createObjectURL(new Blob(parts, { type: 'application/x-ndjson' }))
@@ -124,7 +146,7 @@ async function download() {
     }
   } catch (error) {
     if (stream) await stream.abort().catch(() => {})
-    if (!(error instanceof DOMException && error.name === 'AbortError')) ElMessage.error('下载中断，可重新下载同一个快照')
+    if (current() && !(error instanceof DOMException && error.name === 'AbortError')) ElMessage.error('下载中断，可重新下载同一个快照')
   } finally { busy.value = false; progress.value = '' }
 }
 </script>

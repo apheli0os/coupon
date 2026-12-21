@@ -15,6 +15,9 @@ public interface CouponTemplateMapper extends BaseMapper<CouponTemplate> {
     @Select("SELECT * FROM coupon_template WHERE id = #{id} FOR UPDATE")
     CouponTemplate findForPublish(@Param("id") long id);
 
+    @Select("SELECT id FROM coupon_template WHERE id = #{id} FOR UPDATE")
+    Long lockForConfirmation(@Param("id") long id);
+
     /** 条件自增已领数量，防止 DB 层超发（保留供同步场景使用） */
     @Update("UPDATE coupon_template SET received = received + 1 " +
             "WHERE id = #{id} AND received < total")

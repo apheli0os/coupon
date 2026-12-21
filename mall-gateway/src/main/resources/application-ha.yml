@@ -1,4 +1,11 @@
 spring:
+  data:
+    redis:
+      sentinel:
+        master: mallredis
+        nodes: ${REDIS_SENTINELS:127.0.0.1:26381,127.0.0.1:26382,127.0.0.1:26383}
+      password: ${REDIS_PASSWORD:mallRedis2026}
+      database: 0
   cloud:
     loadbalancer:
       configurations: health-check

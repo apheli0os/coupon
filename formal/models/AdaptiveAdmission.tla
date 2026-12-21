@@ -82,9 +82,10 @@ Rotate(n, sample, consecutive) ==
        /\ lastEvent' = "Control"
        /\ UNCHANGED <<inFlight, healthySamples, fresh>>
 
-Observe(n, healthy, consecutive, timely) ==
+Observe(n, ordersReady, salesReady, consecutive, timely) ==
     /\ healthySamples' = [healthySamples EXCEPT ![n] =
-         IF ~healthy THEN 0 ELSE IF ~consecutive THEN 1 ELSE IF @ < 3 THEN @ + 1 ELSE 3]
+         IF ~(timely /\ ordersReady /\ salesReady) THEN 0
+         ELSE IF ~fresh[n] \/ ~consecutive THEN 1 ELSE IF @ < 3 THEN @ + 1 ELSE 3]
     /\ fresh' = [fresh EXCEPT ![n] = timely]
     /\ lastEvent' = "Control"
     /\ UNCHANGED <<inFlight, limit, windowOutcomes, streak>>
@@ -92,14 +93,15 @@ Observe(n, healthy, consecutive, timely) ==
 ExpireSample(n) ==
     /\ fresh[n]
     /\ fresh' = [fresh EXCEPT ![n] = FALSE]
+    /\ healthySamples' = [healthySamples EXCEPT ![n] = 0]
     /\ lastEvent' = "Control"
-    /\ UNCHANGED <<inFlight, limit, healthySamples, windowOutcomes, streak>>
+    /\ UNCHANGED <<inFlight, limit, windowOutcomes, streak>>
 
 Next ==
     \/ \E n \in Nodes, r \in Requests : Admit(n, r)
     \/ \E n \in Nodes, r \in Requests, result \in Outcomes : Complete(n, r, result)
     \/ \E n \in Nodes, sample \in Samples, consecutive \in BOOLEAN : Rotate(n, sample, consecutive)
-    \/ \E n \in Nodes, healthy, consecutive, timely \in BOOLEAN : Observe(n, healthy, consecutive, timely)
+    \/ \E n \in Nodes, ordersReady, salesReady, consecutive, timely \in BOOLEAN : Observe(n, ordersReady, salesReady, consecutive, timely)
     \/ \E n \in Nodes : ExpireSample(n)
 
 Spec == Init /\ [][Next]_vars
@@ -114,6 +116,8 @@ TypeOK ==
     /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control"}
 
 CapacityBound == \A n \in Nodes : Cardinality(inFlight[n]) <= MaxLimit
+OnlyFreshHealth == \A n \in Nodes : ~fresh[n] => healthySamples[n] = 0
+NewStreakAfterExpiry == [][\A n \in Nodes : ~fresh[n] /\ fresh'[n] => healthySamples'[n] <= 1]_vars
 
 AuthorizedAdmission ==
     \A n \in Nodes : (inFlight'[n] \ inFlight[n] # {}) =>

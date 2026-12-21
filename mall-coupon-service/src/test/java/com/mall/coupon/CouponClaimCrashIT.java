@@ -1,5 +1,6 @@
 package com.mall.coupon;
 
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -18,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+@Tag("container-integration")
 class CouponClaimCrashIT {
     @TempDir Path scratch;
     private enum Phase { RESERVED, CLAIMED, COMMITTED }

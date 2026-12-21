@@ -1,0 +1,95 @@
+---- MODULE OptionalCouponCheckout ----
+EXTENDS Naturals
+
+VARIABLES order, claim, wallet, fast, choice, bound, shown, charge, commits
+vars == <<order, claim, wallet, fast, choice, bound, shown, charge, commits>>
+Due == IF bound THEN 70 ELSE 80
+
+Init ==
+    /\ order = "new" /\ claim = "none"
+    /\ wallet = FALSE /\ fast = FALSE /\ bound = FALSE
+    /\ choice = "none" /\ shown = 0 /\ charge = 0 /\ commits = 0
+
+Buy ==
+    /\ order = "new"
+    /\ order' \in {"open", "rejected"}
+    /\ UNCHANGED <<claim, wallet, fast, choice, bound, shown, charge, commits>>
+
+Claim ==
+    /\ claim = "none" /\ order \in {"new", "open"}
+    /\ claim' \in {"pending", "ineligible", "existing"}
+    /\ wallet' = (claim' = "existing")
+    /\ UNCHANGED <<order, fast, choice, bound, shown, charge, commits>>
+
+ChooseCoupon ==
+    /\ order = "open" /\ charge = 0 /\ ~bound
+    /\ claim \in {"pending", "delivered", "existing"}
+    /\ choice' = "coupon" /\ shown' = 0
+    /\ UNCHANGED <<order, claim, wallet, fast, bound, charge, commits>>
+
+Expedite ==
+    /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
+    /\ ~fast /\ charge = 0
+    /\ fast' = TRUE
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+Materialize ==
+    /\ claim = "pending" /\ ~wallet
+    /\ wallet' = TRUE
+    /\ UNCHANGED <<order, claim, fast, choice, bound, shown, charge, commits>>
+
+ConfirmDelivery ==
+    /\ claim = "pending" /\ wallet
+    /\ claim' = "delivered" /\ commits' = commits + 1
+    /\ UNCHANGED <<order, wallet, fast, choice, bound, shown, charge>>
+
+FinishFast ==
+    /\ fast
+    /\ fast' = FALSE
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+ChoosePlain ==
+    /\ order = "open" /\ charge = 0 /\ ~bound
+    /\ choice' = "plain" /\ shown' = 80
+    /\ UNCHANGED <<order, claim, wallet, fast, bound, charge, commits>>
+
+Bind ==
+    /\ order = "open" /\ charge = 0 /\ ~bound
+    /\ wallet /\ claim \in {"delivered", "existing"}
+    /\ bound' = TRUE
+    /\ UNCHANGED <<order, claim, wallet, fast, choice, shown, charge, commits>>
+
+ReviewDiscount ==
+    /\ order = "open" /\ charge = 0 /\ bound
+    /\ choice' = "coupon" /\ shown' = Due
+    /\ UNCHANGED <<order, claim, wallet, fast, bound, charge, commits>>
+
+Capture ==
+    /\ order = "open" /\ charge = 0
+    /\ shown = Due /\ (bound = (choice = "coupon"))
+    /\ charge' = Due
+    /\ UNCHANGED <<order, claim, wallet, fast, choice, bound, shown, commits>>
+
+PostPayment ==
+    /\ order = "open" /\ charge > 0
+    /\ order' = "paid"
+    /\ UNCHANGED <<claim, wallet, fast, choice, bound, shown, charge, commits>>
+
+Close ==
+    /\ order = "open"
+    /\ order' = IF charge = 0 THEN "closed" ELSE "refundDue"
+    /\ UNCHANGED <<claim, wallet, fast, choice, bound, shown, charge, commits>>
+
+Next == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ Materialize \/ ConfirmDelivery
+        \/ FinishFast \/ ChoosePlain \/ Bind \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close
+Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery) /\ WF_vars(FinishFast)
+
+NoDoubleCredit == commits = (IF claim = "delivered" THEN 1 ELSE 0)
+PaidOnlyAsConfirmed == charge > 0 => (charge = shown /\ charge = Due /\ (bound = (choice = "coupon")))
+BindingRequiresWallet == bound => (wallet /\ claim \in {"existing", "delivered"})
+NoCouponDependency == order = "new" => ENABLED Buy
+PlainCheckoutAvailable == (order = "open" /\ ~bound /\ charge = 0) => ENABLED ChoosePlain
+NoSilentBinding == [][(Materialize \/ ConfirmDelivery \/ FinishFast) => UNCHANGED <<bound, choice, shown, charge>>]_vars
+NoLatePriceChange == [][charge > 0 => UNCHANGED <<bound, charge, shown>>]_vars
+NoLostClaim == (claim = "pending") ~> (claim = "delivered")
+====

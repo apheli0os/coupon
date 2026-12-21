@@ -19,6 +19,7 @@ import com.mall.seckill.feign.fallback.OrderFeignClientFallbackFactory;
 import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.AdmissionInventory.AdmissionResult;
+import com.mall.seckill.service.KafkaDurableAdmissionService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -69,13 +70,30 @@ class SeckillServiceImplTest {
         seckillService = new SeckillServiceImpl(
                 activityService, reservations, admissions,
                 idGenerator, orderFeignClient, metrics, new SeckillAdmissionProperties(Mode.SQL_DURABLE),
-                mock(), mock(), mock());
+                mock(), mock(), mock(), mock());
         UserContext.set(1001L);
     }
 
     @AfterEach
     void tearDown() {
         UserContext.clear();
+    }
+
+    @Test
+    void failedWorkerLeaseStillAllowsSqlReplayWithACachedActivity() {
+        when(activityService.getDetail(2001L)).thenReturn(activeActivity(2001L));
+        var failure = new IllegalStateException("worker lease unavailable");
+        when(idGenerator.nextIdStr()).thenThrow(failure);
+        when(admissions.receipt(2001L, 1001L, "accepted")).thenReturn("original");
+        when(admissions.archivedReceipt(2001L, 1001L, "archived")).thenReturn("legacy");
+        assertEquals(new SeckillReceipt("original", SeckillReceipt.State.DURABLY_ACCEPTED),
+                seckillService.purchase(2001L, "accepted"));
+        assertEquals(new SeckillReceipt("legacy", SeckillReceipt.State.PROVISIONAL),
+                seckillService.purchase(2001L, "archived"));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> seckillService.purchase(2001L, "new")));
+        assertSame(failure, assertThrows(IllegalStateException.class, () -> seckillService.purchase(2001L, null)));
+        verify(admissions, org.mockito.Mockito.never()).accept(any(), any());
+        verifyNoInteractions(reservations, metrics);
     }
 
     @Test
@@ -182,6 +200,7 @@ class SeckillServiceImplTest {
         assertSame(unavailable, assertThrows(RedisSystemException.class, () -> seckillService.purchase(2001L, null)));
 
         verify(admissions).receipt(2001L, 1001L, "key");
+        verify(admissions).archivedReceipt(2001L, 1001L, "key");
         verifyNoMoreInteractions(admissions);
         verifyNoInteractions(reservations, idGenerator, metrics);
     }
@@ -211,8 +230,17 @@ class SeckillServiceImplTest {
     void aMissingSqlReceiptChecksLegacyRedisOnceAndReturnsNoReceipt() {
         assertNull(seckillService.lookupReceipt(2001L, "key"));
         verify(admissions).receipt(2001L, 1001L, "key");
+        verify(admissions).archivedReceipt(2001L, 1001L, "key");
         verify(reservations).findRequestReceipt(2001L, 1001L, "key");
         verifyNoMoreInteractions(admissions, reservations);
+    }
+
+    @Test
+    void archivedReceiptSurvivesLossOfTheRedisRequestKey() {
+        when(admissions.archivedReceipt(2001L, 1001L, "key")).thenReturn("cancelled");
+        assertEquals(new SeckillReceipt("cancelled", SeckillReceipt.State.PROVISIONAL),
+                seckillService.lookupReceipt(2001L, "key"));
+        verifyNoInteractions(reservations);
     }
 
     @Test
@@ -354,6 +382,39 @@ class SeckillServiceImplTest {
 
         BizException error = assertThrows(BizException.class, () -> seckillService.result(2001L, "current"));
         assertEquals(ResultCode.SYSTEM_ERROR.getCode(), error.getCode());
+    }
+
+    @Test
+    void kafkaDurablePurchaseFallbacksUsePurchaseFlowWhileExternalLookupUsesLookupFlow() {
+        var durableAdmission = mock(KafkaDurableAdmissionService.class);
+        var durableService = new SeckillServiceImpl(
+                activityService, reservations, admissions,
+                idGenerator, orderFeignClient, metrics,
+                new SeckillAdmissionProperties(Mode.REDIS_KAFKA_DURABLE),
+                mock(), mock(), mock(), mock(), durableAdmission);
+        SeckillReceipt expected = SeckillReceipt.kafkaDurableAccepted("ORD-1", 0, 5L, "1:1:1");
+        when(durableAdmission.lookupReceiptForPurchase(2001L, 1001L, "k-redis")).thenReturn(expected);
+        when(durableAdmission.lookupReceiptForPurchase(2001L, 1001L, "k-ended")).thenReturn(expected);
+        when(durableAdmission.lookupReceiptForPurchase(2001L, 1001L, "k-id")).thenReturn(expected);
+        when(durableAdmission.lookupReceipt(2001L, 1001L, "k-ext")).thenReturn(expected);
+
+        when(activityService.getDetail(2001L)).thenThrow(new RedisConnectionFailureException("redis down"));
+        assertSame(expected, durableService.purchase(2001L, "k-redis"));
+
+        org.mockito.Mockito.doReturn(endedActivity()).when(activityService).getDetail(2001L);
+        assertSame(expected, durableService.purchase(2001L, "k-ended"));
+
+        org.mockito.Mockito.doReturn(activeActivity(2001L)).when(activityService).getDetail(2001L);
+        when(idGenerator.nextIdStr()).thenThrow(new IllegalStateException("id unavailable"));
+        assertSame(expected, durableService.purchase(2001L, "k-id"));
+
+        assertSame(expected, durableService.lookupReceipt(2001L, "k-ext"));
+
+        verify(durableAdmission).lookupReceiptForPurchase(2001L, 1001L, "k-redis");
+        verify(durableAdmission).lookupReceiptForPurchase(2001L, 1001L, "k-ended");
+        verify(durableAdmission).lookupReceiptForPurchase(2001L, 1001L, "k-id");
+        verify(durableAdmission).lookupReceipt(2001L, 1001L, "k-ext");
+        verifyNoMoreInteractions(durableAdmission);
     }
 
     private SeckillActivity endedActivity() {

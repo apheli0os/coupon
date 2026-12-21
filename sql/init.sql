@@ -86,6 +86,7 @@ CREATE TABLE IF NOT EXISTS mall_coupon.coupon_settlement (
     PRIMARY KEY (id),
     UNIQUE KEY uk_order_coupon (order_id, user_coupon_id),
     KEY idx_user_order (user_id, order_id),
+    KEY idx_settlement_template (template_id),
     KEY idx_status_lock_time (status, lock_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -109,6 +110,57 @@ CREATE TABLE IF NOT EXISTS mall_coupon.coupon_template_audit_log (
     PRIMARY KEY (id),
     KEY idx_template_time (template_id, create_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS mall_coupon.coupon_claim_issue (
+    claim_id BIGINT NOT NULL,
+    template_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    merchant_id BIGINT NULL,
+    request_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    user_ordinal BIGINT NOT NULL,
+    payload JSON NOT NULL,
+    trace_id VARCHAR(64) CHARACTER SET ascii NULL,
+    accepted_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    retry_at DATETIME(3) NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    last_failure VARCHAR(48) CHARACTER SET ascii NULL,
+    delivered_at DATETIME(3) NULL,
+    PRIMARY KEY (claim_id),
+    UNIQUE KEY uk_issue_request (template_id, user_id, request_key),
+    UNIQUE KEY uk_issue_ordinal (template_id, user_id, user_ordinal),
+    KEY idx_issue_pending (template_id, delivered_at, claim_id),
+    KEY idx_issue_recovery (retry_at, claim_id),
+    KEY idx_issue_age (delivered_at, accepted_at),
+    CHECK (user_ordinal > 0 AND attempts >= 0),
+    CHECK ((delivered_at IS NULL AND retry_at IS NOT NULL)
+        OR (delivered_at IS NOT NULL AND retry_at IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS mall_coupon.coupon_stock_operation (
+    operation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    template_id BIGINT NOT NULL,
+    request_key VARBINARY(64) NOT NULL,
+    operator_id BIGINT NOT NULL,
+    operator_role VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    merchant_id BIGINT NULL,
+    delta INT NOT NULL,
+    before_total INT NOT NULL,
+    after_total INT NOT NULL,
+    state VARCHAR(8) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'PENDING',
+    retry_at DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP(3),
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    applied_at DATETIME(3) NULL,
+    PRIMARY KEY (operation_id),
+    UNIQUE KEY uk_stock_request (template_id,request_key),
+    UNIQUE KEY uk_stock_total (template_id,after_total),
+    KEY idx_stock_due (state,retry_at,operation_id),
+    KEY idx_stock_age (state,created_at),
+    CHECK (delta > 0 AND before_total >= 0 AND after_total = before_total + delta),
+    CHECK ((operator_role = _ascii'ADMIN' AND merchant_id IS NULL)
+        OR (operator_role = _ascii'MERCHANT' AND merchant_id IS NOT NULL)),
+    CHECK ((state = _ascii'PENDING' AND retry_at IS NOT NULL AND applied_at IS NULL)
+        OR (state = _ascii'APPLIED' AND retry_at IS NULL AND applied_at IS NOT NULL))
+) ENGINE=InnoDB;
 
 -- ----------------------------
 -- 秒杀活动
@@ -198,6 +250,26 @@ CREATE TABLE IF NOT EXISTS mall_seckill.seckill_admission_receipt (
     KEY idx_admission_audit (activity_id, active)
 ) ENGINE=InnoDB;
 
+CREATE TABLE IF NOT EXISTS mall_seckill.seckill_legacy_request (
+    activity_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    request_key VARBINARY(64) NOT NULL,
+    order_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    archived_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (activity_id, user_id, request_key)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS mall_seckill.seckill_admission_isolation (
+    order_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    activity_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    dlq_partition INT NOT NULL,
+    dlq_offset BIGINT NOT NULL,
+    observed_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (order_id),
+    KEY idx_isolation_observed (observed_at)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS mall_order.local_channel_charge (
     user_id BIGINT NOT NULL,
     order_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -265,6 +337,60 @@ CREATE TABLE IF NOT EXISTS mall_order.seckill_release_receipt (
     reason VARCHAR(32) NOT NULL,
     recorded_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, activity_id, order_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS mall_order.seckill_kafka_durable_record (
+    order_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    activity_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    request_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    admission_epoch BIGINT NOT NULL,
+    allocation_slot INT NOT NULL,
+    allocation_version INT NOT NULL,
+    allocation_seq BIGINT NOT NULL DEFAULT 1,
+    stock_bucket INT NOT NULL DEFAULT 0,
+    allocation_sig CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    state VARCHAR(16) CHARACTER SET ascii NOT NULL,
+    active_user BIGINT GENERATED ALWAYS AS (IF(state = _ascii'CREATED', user_id, NULL)) STORED,
+    active_slot INT GENERATED ALWAYS AS (IF(state = _ascii'CREATED', allocation_slot, NULL)) STORED,
+    kafka_partition INT NULL,
+    kafka_offset BIGINT NULL,
+    quarantine_reason VARCHAR(64) CHARACTER SET ascii NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (order_id),
+    UNIQUE KEY uk_kd_request (activity_id, user_id, request_key),
+    UNIQUE KEY uk_kd_slot_version (activity_id, admission_epoch, allocation_slot, allocation_version),
+    UNIQUE KEY uk_kd_active_buyer (activity_id, active_user),
+    UNIQUE KEY uk_kd_active_slot (activity_id, active_slot),
+    KEY idx_kd_activity_state (activity_id, state),
+    KEY idx_kd_activity_seq (activity_id, allocation_seq),
+    CHECK (admission_epoch >= 1 AND allocation_slot >= 1 AND allocation_version >= 1 AND allocation_seq >= 1),
+    CHECK (state IN (_ascii'CREATED', _ascii'RELEASED', _ascii'QUARANTINED'))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS mall_order.seckill_kafka_durable_quarantine (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    order_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    activity_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    request_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    admission_epoch BIGINT NOT NULL,
+    allocation_slot INT NOT NULL,
+    allocation_version INT NOT NULL,
+    allocation_seq BIGINT NOT NULL DEFAULT 1,
+    stock_bucket INT NOT NULL DEFAULT 0,
+    allocation_sig CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    kafka_partition INT NOT NULL,
+    kafka_offset BIGINT NOT NULL,
+    quarantine_reason VARCHAR(64) CHARACTER SET ascii NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_kd_quarantine_coord (kafka_partition, kafka_offset),
+    KEY idx_kd_quarantine_activity (activity_id, created_at),
+    KEY idx_kd_quarantine_order (order_id),
+    KEY idx_kd_quarantine_request (activity_id, user_id, request_key),
+    CHECK (kafka_partition >= 0 AND kafka_offset >= 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS mall_order.seckill_order (

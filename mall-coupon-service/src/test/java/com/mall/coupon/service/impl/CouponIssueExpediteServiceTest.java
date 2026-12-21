@@ -1,0 +1,631 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.common.R;
+import com.mall.common.ResultCode;
+import com.mall.common.context.UserContext;
+import com.mall.common.exception.BizException;
+import com.mall.common.exception.CouponClaimThrottledException;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.message.OrderQueryResult;
+import com.mall.coupon.controller.CouponController;
+import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
+import com.mall.coupon.feign.OrderFeignClient;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponIssueMapper.ExpediteState;
+import com.mall.coupon.mapper.CouponIssueMapper.ReceiptStatus;
+import com.mall.coupon.mapper.CouponIssueMapper.TemplateSummary;
+import com.mall.coupon.service.CouponService;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.distribution.DistributionStatisticConfig;
+import io.micrometer.core.instrument.distribution.pause.PauseDetector;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.web.bind.annotation.RequestParam;
+
+import java.lang.reflect.Constructor;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class CouponIssueExpediteServiceTest {
+    private static final long TEMPLATE_ID = 44L;
+    private static final long BUYER_ID = 31L;
+    private static final long CLAIM_ID = 1_820_000_000_000_000_123L;
+    private static final long MERCHANT_ID = 77L;
+    private static final String KEY = "req-key-1";
+    private static final String ORDER_ID = "ORD20261220001";
+    private static final String OTHER_ORDER_ID = "ORD20261220002";
+
+    private final CouponIssueMapper issues = mock();
+    private final CouponIssueSnapshot snapshots = mock();
+    private final CouponIssueDelivery delivery = mock();
+    private final OrderFeignClient orderFeignClient = mock();
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private CouponIssueExpediteService service;
+
+    @BeforeEach
+    void setUp() {
+        UserContext.set(BUYER_ID);
+        service = newService(true, 2, 8, 1500L, 8);
+    }
+
+    @AfterEach
+    void tearDown() {
+        UserContext.clear();
+        if (service != null) {
+            service.close();
+        }
+        registry.close();
+    }
+
+    private CouponIssueExpediteService newService(
+            boolean enabled, int concurrency, int queueCapacity, long timeoutMs, int entryMaxConcurrency) {
+        return new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, registry,
+                enabled, concurrency, queueCapacity, timeoutMs, entryMaxConcurrency);
+    }
+
+    private ExpediteState state(boolean delivered, boolean quarantined, boolean recoveryLeased,
+                                boolean clockDeferred, int attempts) {
+        return new ExpediteState(CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, KEY, 1L, "{}",
+                "trace-1", attempts, delivered, quarantined, recoveryLeased, clockDeferred);
+    }
+
+    private CouponClaimMessage snapshot(Long id, Long templateId, Long userId, Long merchantId,
+                                        Integer type, LocalDateTime createTime, Integer status,
+                                        LocalDateTime expireTime, BigDecimal threshold,
+                                        Integer target, String productCode) {
+        var message = new CouponClaimMessage();
+        message.setId(id);
+        message.setTemplateId(templateId);
+        message.setUserId(userId);
+        message.setMerchantId(merchantId);
+        message.setCouponName("test-coupon");
+        message.setType(type);
+        message.setDiscountValue(new BigDecimal("10.00"));
+        message.setThreshold(threshold);
+        message.setTarget(target);
+        message.setProductCode(productCode);
+        message.setStatus(status);
+        message.setCreateTime(createTime);
+        message.setExpireTime(expireTime);
+        return message;
+    }
+
+    private CouponClaimMessage validSnapshot() {
+        return snapshot(CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, CouponEnums.TYPE_FIXED,
+                LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"),
+                CouponEnums.TARGET_PRODUCT, "SKU-1");
+    }
+
+    private OrderQueryResult order(String orderId, long userId, int status, Long couponId, Long merchantId,
+                                   BigDecimal totalAmount, String productCode) {
+        var order = new OrderQueryResult();
+        order.setOrderId(orderId);
+        order.setUserId(userId);
+        order.setStatus(status);
+        order.setCouponId(couponId);
+        order.setMerchantId(merchantId);
+        order.setTotalAmount(totalAmount);
+        order.setProductCode(productCode);
+        return order;
+    }
+
+    private void stubValidPrerequisites(ExpediteState current) {
+        stubValidPrerequisites(current, ORDER_ID);
+    }
+
+    private void stubValidPrerequisites(ExpediteState current, String orderId) {
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID, MERCHANT_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(current);
+        when(snapshots.decode(current.issue())).thenReturn(validSnapshot());
+        when(orderFeignClient.getOrder(orderId, BUYER_ID)).thenReturn(R.ok(order(
+                orderId, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+    }
+
+    private double counter(String outcome) {
+        return registry.get(CouponIssueExpediteService.OPERATIONS_METRIC).tag("outcome", outcome).counter().count();
+    }
+
+    @Test
+    void springConstructorsAndControllerMappingAreUnambiguous() throws Exception {
+        long controllerAutowired = Arrays.stream(CouponController.class.getConstructors())
+                .filter(c -> c.isAnnotationPresent(Autowired.class)).count();
+        assertEquals(1L, controllerAutowired);
+        Constructor<CouponController> controllerCtor = CouponController.class.getConstructor(
+                CouponService.class, CouponIssueRequests.class, CouponIssueExpediteService.class);
+        assertTrue(controllerCtor.isAnnotationPresent(Autowired.class));
+        assertEquals(1, CouponIssueExpediteService.class.getConstructors().length);
+        assertTrue(CouponIssueExpediteService.class.getConstructors()[0].isAnnotationPresent(Autowired.class));
+        var method = CouponController.class.getMethod("expedite", Long.class, String.class, String.class);
+        var post = method.getAnnotation(PostMapping.class);
+        assertEquals("/claim/{templateId}/expedite", post.value()[0]);
+        assertEquals("orderId", method.getParameters()[1].getAnnotation(RequestParam.class).value());
+        assertEquals("Idempotency-Key", method.getParameters()[2].getAnnotation(RequestHeader.class).value());
+        var legacy = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> legacy.expedite(TEMPLATE_ID, ORDER_ID, KEY)).getCode());
+        var wired = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
+        stubValidPrerequisites(state(true, false, false, false, 0));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), wired.expedite(TEMPLATE_ID, ORDER_ID, KEY).getData());
+    }
+
+    @Test
+    void rejectsUnauthenticatedAndInvalidInputsBeforeTouchingDependencies() {
+        UserContext.clear();
+        assertEquals(ResultCode.UNAUTHORIZED.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+        UserContext.set(BUYER_ID);
+        assertEquals(ResultCode.PARAM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(0L, KEY, ORDER_ID)).getCode());
+        assertEquals(ResultCode.PARAM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, "bad key", ORDER_ID)).getCode());
+        assertEquals(ResultCode.PARAM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, " ")).getCode());
+        assertEquals(ResultCode.PARAM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, "x".repeat(65))).getCode());
+        verify(issues, never()).templateSummary(anyLong());
+        verify(issues, never()).expediteState(anyLong(), anyLong(), anyString());
+        verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void entrySemaphoreRejectsOverloadBeforeAnyDatabaseOrFeignCall() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 2000L, 1);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            assertThrows(CouponClaimThrottledException.class, () -> service.expedite(TEMPLATE_ID, "other-key", OTHER_ORDER_ID));
+            assertEquals(1.0, counter("rejected"));
+            verify(issues, never()).templateSummary(TEMPLATE_ID + 1);
+            verify(issues, never()).expediteState(TEMPLATE_ID, BUYER_ID, "other-key");
+            verify(orderFeignClient, never()).getOrder(OTHER_ORDER_ID, BUYER_ID);
+
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void disabledSwitchReturnsOwnReadOnlyStatusWithoutFeignOrWorker() {
+        service.close();
+        service = newService(false, 1, 1, 500L, 2);
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY))
+                .thenReturn(new ReceiptStatus(CLAIM_ID, false), new ReceiptStatus(CLAIM_ID, true), null);
+
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(ResultCode.NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+        assertEquals(3.0, counter("disabled"));
+        verify(issues, never()).templateSummary(anyLong());
+        verify(issues, never()).expediteState(anyLong(), anyLong(), anyString());
+        verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void rejectsMissingOrMismatchedTemplateIssueAndSnapshotIdentity() {
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(null);
+        assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID + 1, MERCHANT_ID));
+        assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID, MERCHANT_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(null);
+        assertEquals(ResultCode.NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        var badClaimId = new ExpediteState(0L, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, KEY, 1L, "{}",
+                "trace-1", 0, false, false, false, false);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(badClaimId);
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        var foreign = new ExpediteState(CLAIM_ID, TEMPLATE_ID, BUYER_ID + 1, MERCHANT_ID, KEY, 1L, "{}",
+                "trace-1", 0, false, false, false, false);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(foreign);
+        assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        var current = state(false, false, false, false, 0);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(current);
+        when(snapshots.decode(current.issue())).thenReturn(snapshot(
+                CLAIM_ID + 1, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, CouponEnums.TYPE_FIXED,
+                LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_ALL, null));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(snapshots.decode(current.issue())).thenReturn(snapshot(
+                CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, null,
+                LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_ALL, null));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(snapshots.decode(current.issue())).thenReturn(snapshot(
+                CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, CouponEnums.TYPE_FIXED,
+                null, CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_ALL, null));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        verify(delivery, never()).expediteLeased(any());
+        verify(orderFeignClient, never()).applyCoupon(anyString(), anyLong(), anyLong());
+    }
+
+    @Test
+    void validatesExpiryStatusOrderStateMerchantThresholdAndProductUsingPricingRules() {
+        var current = state(false, false, false, false, 0);
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID, MERCHANT_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(current);
+
+        when(snapshots.decode(current.issue())).thenReturn(snapshot(
+                CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, CouponEnums.TYPE_FIXED,
+                LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_USED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_ALL, null));
+        assertEquals(ResultCode.COUPON_SETTLEMENT_CONFLICT.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(snapshots.decode(current.issue())).thenReturn(snapshot(
+                CLAIM_ID, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, CouponEnums.TYPE_FIXED,
+                LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().minusSeconds(1), new BigDecimal("50.00"), CouponEnums.TARGET_ALL, null));
+        assertEquals(ResultCode.COUPON_EXPIRED.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        when(snapshots.decode(current.issue())).thenReturn(validSnapshot());
+
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenThrow(new IllegalStateException("feign down"));
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 1, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 0, 999L, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.ORDER_COUPON_ALREADY_APPLIED.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID + 1, new BigDecimal("100.00"), "SKU-1")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.COUPON_MERCHANT_MISMATCH.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-OTHER")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.COUPON_PRODUCT_NOT_MATCHED.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        doReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("49.99"), "SKU-1")))
+                .when(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        assertEquals(ResultCode.COUPON_THRESHOLD_NOT_MET.getCode(),
+                assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+
+        verify(delivery, never()).expediteLeased(any());
+        verify(orderFeignClient, never()).applyCoupon(anyString(), anyLong(), anyLong());
+    }
+
+    @Test
+    void deliversPendingIssueOnDedicatedWorkerWithoutBindingCoupon() {
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var workerThread = new AtomicReference<String>();
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            workerThread.set(Thread.currentThread().getName());
+            return true;
+        });
+
+        var receipt = service.expedite(TEMPLATE_ID, KEY, ORDER_ID);
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), receipt);
+        assertTrue(workerThread.get().startsWith("coupon-issue-expedite-"));
+        assertEquals(0, service.inFlightCount());
+        assertEquals(0, service.entryInFlightCount());
+        assertEquals(1.0, counter("delivered"));
+        verify(orderFeignClient, never()).applyCoupon(anyString(), anyLong(), anyLong());
+    }
+
+    @Test
+    void sameOrderCoalescesValidationWhileDifferentOrderValidatesIndependently() throws Exception {
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current, ORDER_ID);
+        when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID)).thenReturn(R.ok(order(
+                OTHER_ORDER_ID, BUYER_ID, 1, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var leader = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            var duplicate = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (counter("coalesced") < 1.0 && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                    assertThrows(BizException.class, () -> service.expedite(TEMPLATE_ID, KEY, OTHER_ORDER_ID)).getCode());
+
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), leader.get(5, TimeUnit.SECONDS));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), duplicate.get(5, TimeUnit.SECONDS));
+            verify(orderFeignClient, times(1)).getOrder(ORDER_ID, BUYER_ID);
+            verify(orderFeignClient, times(1)).getOrder(OTHER_ORDER_ID, BUYER_ID);
+            assertEquals(0, service.entryInFlightCount());
+            assertEquals(0, service.inFlightCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void respectsQuarantineClockRollbackAndActiveRecoveryLease() {
+        stubValidPrerequisites(state(false, true, false, false, 1));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(1.0, counter("quarantined"));
+
+        stubValidPrerequisites(state(false, false, false, true, 0));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(1.0, counter("clock_deferred"));
+
+        stubValidPrerequisites(state(false, false, true, false, 1));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(1.0, counter("leased"));
+
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void timeoutKeepsWorkerInFlightUntilRealCompletionAndReleasesLeaseOnTransientFailure() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 120L, 4);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        stubValidPrerequisites(current, OTHER_ORDER_ID);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var deliveries = new AtomicInteger();
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            deliveries.incrementAndGet();
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            throw new DataAccessResourceFailureException("db transient");
+        });
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(new ReceiptStatus(CLAIM_ID, false));
+
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), first.get(5, TimeUnit.SECONDS));
+            assertEquals(1, service.inFlightCount());
+            assertEquals(0, service.entryInFlightCount());
+
+            var second = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, OTHER_ORDER_ID)));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), second.get(5, TimeUnit.SECONDS));
+            assertEquals(1, service.inFlightCount());
+            assertEquals(1, deliveries.get());
+
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (service.inFlightCount() > 0 && System.nanoTime() < deadline) {
+                Thread.yield();
+            }
+            assertEquals(0, service.inFlightCount());
+            verify(issues).releaseExpediteLease(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0, 2);
+            assertEquals(1.0, counter("failed"));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void postFailureChecksActualStateAndBrokenMetricsDoNotBreakCompletionOrCleanup() {
+        var brokenCounter = mock(Counter.class);
+        var brokenTimer = mock(Timer.class);
+        doThrow(new IllegalStateException("counter broken")).when(brokenCounter).increment();
+        doThrow(new IllegalStateException("timer broken")).when(brokenTimer).record(anyLong(), any());
+        var brokenRegistry = new SimpleMeterRegistry() {
+            @Override
+            protected Counter newCounter(Meter.Id id) {
+                return brokenCounter;
+            }
+
+            @Override
+            protected Timer newTimer(Meter.Id id, DistributionStatisticConfig cfg, PauseDetector pause) {
+                return brokenTimer;
+            }
+        };
+        try (var resilient = new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, brokenRegistry, true, 1, 1, 1000L, 4)) {
+            var current = state(false, false, false, false, 0);
+            stubValidPrerequisites(current);
+            when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+            when(delivery.expediteLeased(current.issue()))
+                    .thenThrow(new DataAccessResourceFailureException("post-confirm error"));
+            when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY))
+                    .thenReturn(new ReceiptStatus(CLAIM_ID, true));
+
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), resilient.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(0, resilient.inFlightCount());
+            assertEquals(0, resilient.entryInFlightCount());
+            verify(issues).releaseExpediteLease(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0, 2);
+            verify(brokenTimer, timeout(5000).times(2)).record(anyLong(), any());
+        } finally {
+            brokenRegistry.close();
+        }
+        assertEquals(2, CouponIssueExpediteService.releaseBackoffSeconds(0));
+        assertEquals(3, CouponIssueExpediteService.releaseBackoffSeconds(1));
+        assertEquals(5, CouponIssueExpediteService.releaseBackoffSeconds(10));
+    }
+
+    @Test
+    void leaseAcquisitionExceptionNeverReleasesLeaseOrInvokesDelivery() {
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0))
+                .thenThrow(new DataAccessResourceFailureException("connection reset"));
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY))
+                .thenReturn(new ReceiptStatus(CLAIM_ID, false), new ReceiptStatus(CLAIM_ID, true));
+
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(2.0, counter("failed"));
+        assertEquals(0, service.inFlightCount());
+        assertEquals(0, service.entryInFlightCount());
+        verify(issues, never()).releaseExpediteLease(anyLong(), anyLong(), anyString(), anyLong(), anyInt(), anyInt());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void dataConflictDoesNotReleaseLeaseAndQuarantinesInDelivery() {
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue()))
+                .thenThrow(new DataIntegrityViolationException("conflict"));
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY))
+                .thenReturn(new ReceiptStatus(CLAIM_ID, false));
+
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        verify(issues, never()).releaseExpediteLease(anyLong(), anyLong(), anyString(), anyLong(), anyInt(), anyInt());
+
+        var ledger = mock(CouponIssueLedger.class);
+        var wallet = mock(CouponIssueWallet.class);
+        var localSnapshots = mock(CouponIssueSnapshot.class);
+        var holds = mock(CouponIssueHolds.class);
+        var metrics = new CouponIssueMetrics(registry);
+        var executor = new CouponIssueShardExecutor(1);
+        try {
+            var localDelivery = new CouponIssueDelivery(ledger, wallet, localSnapshots, holds, mock(),
+                    mock(), mock(), issues, metrics, executor);
+            var issue = current.issue();
+            when(localSnapshots.decode(issue)).thenReturn(new CouponClaimMessage());
+            when(ledger.confirm(TEMPLATE_ID, List.of(CLAIM_ID)))
+                    .thenThrow(new DataIntegrityViolationException("corrupt row"));
+            assertThrows(DataIntegrityViolationException.class, () -> localDelivery.expediteLeased(issue));
+            verify(issues).recordFailure(CLAIM_ID, "DATA_CONFLICT");
+            verify(holds, never()).finish(issue);
+            assertFalse(localDelivery.expediteLeased(null));
+            assertTrue(localDelivery.expediteLeased(state(true, false, false, false, 0).issue()));
+        } finally {
+            executor.close();
+        }
+    }
+
+    @Test
+    void lowCardinalityMetricsAndClosedPoolFallback() {
+        assertEquals(0L, registry.getMeters().stream()
+                .flatMap(m -> m.getId().getTags().stream())
+                .filter(tag -> List.of("claimId", "userId", "orderId", "templateId", "requestKey").contains(tag.getKey()))
+                .count());
+        assertEquals(10L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
+        assertEquals(2L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
+        MeterRegistry isolated = new SimpleMeterRegistry();
+        try (var closed = new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, isolated, true, 1, 1, 500L, 4)) {
+            closed.close();
+            stubValidPrerequisites(state(false, false, false, false, 0));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), closed.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(1.0, isolated.get(CouponIssueExpediteService.OPERATIONS_METRIC)
+                    .tag("outcome", "rejected").counter().count());
+        } finally {
+            isolated.close();
+        }
+    }
+
+    private <T> T runAsBuyer(java.util.function.Supplier<T> task) {
+        UserContext.set(BUYER_ID);
+        try {
+            return task.get();
+        } finally {
+            UserContext.clear();
+        }
+    }
+}

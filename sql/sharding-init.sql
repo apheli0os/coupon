@@ -18,8 +18,12 @@ SELECT id,name,type,discount_value,max_discount_amount,threshold,target,product_
  start_time,end_time,status,create_time,update_time,merchant_id FROM mall_coupon.coupon_template;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_merchant_account LIKE mall_coupon.coupon_merchant_account;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_audit_log LIKE mall_coupon.coupon_template_audit_log;
+CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_claim_issue LIKE mall_coupon.coupon_claim_issue;
+CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_stock_operation LIKE mall_coupon.coupon_stock_operation;
 CREATE TABLE IF NOT EXISTS mall_order_0.seckill_release_receipt LIKE mall_order.seckill_release_receipt;
 CREATE TABLE IF NOT EXISTS mall_order_1.seckill_release_receipt LIKE mall_order.seckill_release_receipt;
+CREATE TABLE IF NOT EXISTS mall_order_0.seckill_kafka_durable_record LIKE mall_order.seckill_kafka_durable_record;
+CREATE TABLE IF NOT EXISTS mall_order_0.seckill_kafka_durable_quarantine LIKE mall_order.seckill_kafka_durable_quarantine;
 CREATE TABLE IF NOT EXISTS mall_order_0.local_channel_charge LIKE mall_order.local_channel_charge;
 CREATE TABLE IF NOT EXISTS mall_order_1.local_channel_charge LIKE mall_order.local_channel_charge;
 CREATE TABLE IF NOT EXISTS mall_order_0.order_payment_ledger LIKE mall_order.order_payment_ledger;
