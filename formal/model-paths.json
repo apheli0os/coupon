@@ -64,7 +64,8 @@
     "cache/MultiLevelCache.java": ["CacheFillFence"],
     "cache/ConditionalCacheWrites.java": ["CacheFillFence"],
     "trace/TraceKafkaProducerInterceptor.java": ["MessageOrigin"],
-    "trace/TraceIdSupport.java": ["MessageOrigin"]
+    "trace/TraceIdSupport.java": ["MessageOrigin"],
+    "config/LocalAdmissionLimit.java": ["ServiceAdmissionPolicy"]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
     "cache/CouponTemplateBloomFilter.java": ["TemplateBloomWarmup"],
@@ -92,7 +93,7 @@
     "mapper/UserCouponMapper.java": ["CouponLifecycle", "RefundWalletVisibility", "MerchantCouponRefund", "CouponIssueCommit"],
     "service/CouponClaimReservations.java": ["CouponClaimRecovery", "CouponClaimRecoveryQueue", "CouponIssueCommit"],
     "service/impl/CouponExpirationRoutes.java": ["CouponLifecycle"],
-    "service/impl/CouponServiceImpl.java": ["CouponLifecycle", "CouponClaimRecovery", "SettlementSweep", "MerchantCouponRefund", "RefundWalletVisibility", "CouponIssueCommit"],
+    "service/impl/CouponServiceImpl.java": ["CouponLifecycle", "CouponClaimRecovery", "SettlementSweep", "MerchantCouponRefund", "RefundWalletVisibility", "CouponIssueCommit", "ServiceAdmissionPolicy"],
     "service/impl/CouponSettlementServiceImpl.java": ["SettlementSweep", "CouponLifecycle", "MerchantCouponRefund", "RefundWalletVisibility"],
     "service/impl/CouponTemplateServiceImpl.java": ["ActivityTemplateLifecycle", "CouponClaimRecovery", "CouponStockIncrease"],
     "controller/CouponController.java": ["CouponIssueCommit", "CouponExpedite"],
@@ -107,17 +108,18 @@
     "service/impl/CouponIssueDelivery.java": ["CouponIssueCommit", "CouponIssueScheduling", "CouponConfirmationClock", "CouponExpedite"],
     "service/impl/CouponIssueShardExecutor.java": ["CouponIssueScheduling"],
     "service/impl/CouponIssueTransactions.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueRequests.java": ["CouponIssueCommit", "CouponIssueScheduling"],
+    "service/impl/CouponIssueRequests.java": ["CouponIssueCommit", "CouponIssueScheduling", "ServiceAdmissionPolicy"],
     "service/impl/CouponIssueSnapshot.java": ["CouponIssueCommit"],
     "service/impl/CouponIssueWallet.java": ["CouponIssueCommit"],
     "service/impl/CouponIssueHolds.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueMetrics.java": ["CouponIssueCommit", "ClockRollbackBacklog", "CouponConfirmationClock"],
+    "service/impl/CouponIssueMetrics.java": ["CouponIssueCommit", "ClockRollbackBacklog", "CouponConfirmationClock", "ServiceAdmissionPolicy"],
     "controller/CouponTemplateController.java": ["CouponStockIncrease"],
     "service/CouponTemplateService.java": ["CouponStockIncrease"],
     "mapper/CouponStockOperationMapper.java": ["CouponStockIncrease"],
     "service/CouponStockOperations.java": ["CouponStockIncrease"],
     "job/CouponStockRecoveryJob.java": ["CouponStockIncrease"],
-    "domain/vo/CouponStockReceipt.java": ["CouponStockIncrease"]
+    "domain/vo/CouponStockReceipt.java": ["CouponStockIncrease"],
+    "config/SentinelConfig.java": ["ServiceAdmissionPolicy"]
   },
   "mall-gateway/src/main/java/com/mall/gateway": {
     "GatewayApplication.java": ["ReceiptReadRouting", "InstanceSelection"],
@@ -125,11 +127,11 @@
     "config/SeckillServiceLoadBalancer.java": ["InstanceSelection"],
     "config/AwaitHealthyInstance.java": ["InstanceSelection"],
     "config/GatewayRateLimitConfig.java": ["GatewayRouteQuota"],
-    "filter/AdaptiveConcurrencyLimiter.java": ["AdaptiveAdmission"],
+    "filter/AdaptiveConcurrencyLimiter.java": ["AdaptiveAdmission", "AdaptiveFeedback", "GatewayActivityAdmission"],
     "filter/BacklogAdmission.java": ["ProgressiveBacklog"],
     "filter/KafkaDeliveryMonitor.java": ["DeliveryCoverage", "ProgressiveBacklog"],
     "filter/KafkaBacklogGuard.java": ["DeliveryCoverage", "AdaptiveAdmission", "ReceiptBackpressure", "RedisKafkaDurable", "ProgressiveBacklog"],
-    "filter/LatencyAdmissionGatewayFilterFactory.java": ["AdaptiveAdmission", "GatewayActivityAdmission", "ReceiptBackpressure"]
+    "filter/LatencyAdmissionGatewayFilterFactory.java": ["AdaptiveAdmission", "GatewayActivityAdmission", "ReceiptBackpressure", "AdaptiveFeedback"]
   },
   "mall-order-service/src/main/resources": {
     "application.yml": ["ConsumerTakeover", "RedisKafkaDurable"],
@@ -202,7 +204,8 @@
     "service/SeckillSoldOutGate.java": ["SeckillProtocol", "SeckillAdmission"],
     "service/SkuSales.java": ["KafkaDurableClose", "SharedSkuInventory", "MessageOrigin"],
     "service/impl/SeckillActivityServiceImpl.java": ["KafkaDurableClose", "ActivityExpiryScan", "ActivityTemplateLifecycle", "ManagedPreheat", "SharedSkuInventory", "RedisKafkaDurable"],
-    "service/impl/SeckillServiceImpl.java": ["SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "ReceiptBackpressure", "SeckillReceiptClient", "MessageOrigin", "RedisKafkaDurable"]
+    "service/impl/SeckillServiceImpl.java": ["SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "ReceiptBackpressure", "SeckillReceiptClient", "MessageOrigin", "RedisKafkaDurable"],
+    "config/SentinelConfig.java": ["ServiceAdmissionPolicy"]
   },
   "scripts": {
     "refund_coupon_db.py": ["RefundDlqRegistry", "RefundWalletVisibility"],
@@ -240,6 +243,10 @@
     "sharding.yaml": ["CouponIssueCommit", "CouponStockIncrease", "CouponSettlementRouting"]
   },
   "mall-gateway/src/main/resources": {
-    "application.yml": ["CouponIssueCommit", "ReceiptReadRouting", "CouponExpedite", "OptionalCouponCheckout"]
+    "application.yml": ["CouponIssueCommit", "ReceiptReadRouting", "CouponExpedite", "OptionalCouponCheckout", "AdaptiveAdmission", "GatewayActivityAdmission", "GatewayRouteQuota", "ProgressiveBacklog"]
+  },
+  "docker/ha/nacos": {
+    "seckill-sentinel-flow.json": ["ServiceAdmissionPolicy"],
+    "coupon-sentinel-flow.json": ["ServiceAdmissionPolicy"]
   }
 }

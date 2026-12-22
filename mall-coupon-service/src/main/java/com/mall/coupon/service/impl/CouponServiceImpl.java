@@ -57,7 +57,7 @@ public class CouponServiceImpl implements CouponService {
 
     /** Sentinel 限流降级 */
     public void claimBlockHandler(Long templateId, BlockException e) {
-        throw requests.throttled();
+        throw requests.sentinelBlocked();
     }
 
     @Override

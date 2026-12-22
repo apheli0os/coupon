@@ -44,12 +44,13 @@ class GatewayRateLimitConfigTest {
     @Test
     void checkoutWritesHaveDedicatedBudgetsAndBreakersBeforeWildcardRoutes() throws Exception {
         var yaml = new YamlPropertySourceLoader().load("gateway", new ClassPathResource("application.yml")).get(0);
-        record DedicatedRoute(int index, String name, String path, String breaker, String next, int rate, int burst) { }
+        record DedicatedRoute(int index, String name, String path, String breaker, int breakerFilterIndex,
+                              String next, int nextBreakerFilterIndex, int rate, int burst) { }
         for (var route : List.of(
                 new DedicatedRoute(1, "coupon-expedite-route", "/api/coupon/claim/*/expedite",
-                        "couponExpediteCb", "coupon-claim-route", 2, 4),
+                        "couponExpediteCb", 1, "coupon-claim-route", 2, 3, 6),
                 new DedicatedRoute(7, "order-confirmed-pay-route", "/api/orders/*/pay-confirmed",
-                        "orderConfirmedPayCb", "order-route", 100, 200))) {
+                        "orderConfirmedPayCb", 2, "order-route", 2, 100, 200))) {
             String root = "spring.cloud.gateway.routes[" + route.index() + "]";
             String next = "spring.cloud.gateway.routes[" + (route.index() + 1) + "]";
             assertEquals(route.name(), yaml.getProperty(root + ".id"));
@@ -62,9 +63,11 @@ class GatewayRateLimitConfigTest {
             assertEquals("#{@userKeyResolver}", yaml.getProperty(args + "key-resolver"));
             assertEquals(route.rate(), yaml.getProperty(args + "redis-rate-limiter.replenishRate"));
             assertEquals(route.burst(), yaml.getProperty(args + "redis-rate-limiter.burstCapacity"));
-            assertEquals("CircuitBreaker", yaml.getProperty(root + ".filters[1].name"));
-            assertEquals(route.breaker(), yaml.getProperty(root + ".filters[1].args.name"));
-            assertNotEquals(route.breaker(), yaml.getProperty(next + ".filters[1].args.name"));
+            String breakerFilter = root + ".filters[" + route.breakerFilterIndex() + "]";
+            String nextBreakerFilter = next + ".filters[" + route.nextBreakerFilterIndex() + "]";
+            assertEquals("CircuitBreaker", yaml.getProperty(breakerFilter + ".name"));
+            assertEquals(route.breaker(), yaml.getProperty(breakerFilter + ".args.name"));
+            assertNotEquals(route.breaker(), yaml.getProperty(nextBreakerFilter + ".args.name"));
         }
     }
 

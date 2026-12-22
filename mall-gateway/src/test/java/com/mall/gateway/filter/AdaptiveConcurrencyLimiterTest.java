@@ -34,13 +34,147 @@ class AdaptiveConcurrencyLimiterTest {
     }
 
     @Test
-    void reducesAfterTwoSlowWindowsAndRecoversAfterOneCleanWindow() {
+    void reducesGentlyAfterTwoBusySlowWindowsAndRecoversAfterOneCleanWindow() {
         recordSlowWindow();
         assertEquals(10, endWindow());
         recordSlowWindow();
-        assertEquals(8, endWindow());
-        record(limiter, 100, 20, SUCCESS);
         assertEquals(9, endWindow());
+        record(limiter, 100, 20, SUCCESS);
+        assertEquals(10, endWindow());
+    }
+
+    @Test
+    void stableExternalDelayDoesNotCauseRepeatedCutsEvenUnderDemand() {
+        record(limiter, 100, 120, SUCCESS);
+        assertEquals(10, endWindow());
+        record(limiter, 100, 120, SUCCESS);
+        assertEquals(10, endWindow());
+        for (int i = 0; i < 6; i++) {
+            recordBurst(limiter, 8, 120);
+            record(limiter, 92, 120, SUCCESS);
+            assertEquals(i == 0 ? 10 : 9, endWindow());
+        }
+        record(limiter, 100, 201, SUCCESS);
+        assertEquals(7, endWindow());
+    }
+
+    @Test
+    void baselineAdaptsOnlyUnderLightHealthyLoadAndCannotOverrideTheHardBound() {
+        record(limiter, 100, 80, SUCCESS);
+        assertEquals(10, endWindow());
+        assertEquals(80.0, limiter.baselineMillis());
+        assertEquals(120.0, limiter.thresholdMillis());
+        record(limiter, 100, 96, SUCCESS);
+        assertEquals(10, endWindow());
+        assertEquals(82.0, limiter.baselineMillis());
+        assertEquals(123.0, limiter.thresholdMillis());
+        for (int i = 0; i < 3; i++) {
+            recordBurst(limiter, 8, 120);
+            record(limiter, 92, 120, SUCCESS);
+            assertEquals(10, endWindow());
+            assertEquals(82.0, limiter.baselineMillis());
+        }
+        for (int i = 0; i < 2; i++) {
+            record(limiter, 94, 50, SUCCESS);
+            record(limiter, 6, 210, SUCCESS);
+            assertEquals(i == 0 ? 10 : 8, endWindow());
+        }
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(8, endWindow());
+        assertTrue(Double.isNaN(limiter.baselineMillis()));
+        assertEquals(100.0, limiter.thresholdMillis());
+    }
+
+    @Test
+    void throughputUsesActualElapsedTimeAndRisingCompletionsPreventSoftCuts() {
+        recordSlowWindow();
+        assertEquals(10, endWindow());
+        assertEquals(10.0, limiter.successfulRate());
+        recordBurst(limiter, 8, 120);
+        record(limiter, 124, 120, SUCCESS);
+        time.addAndGet(Duration.ofSeconds(12).toNanos());
+        assertEquals(10, limiter.limit());
+        assertEquals(11.0, limiter.successfulRate());
+        record(limiter, 10, 500, NEUTRAL);
+        record(limiter, 5, 0, FAILURE);
+        record(limiter, 95, 20, SUCCESS);
+        assertEquals(10, endWindow());
+        assertEquals(9.5, limiter.successfulRate());
+    }
+
+    @Test
+    void ineffectiveExpansionPausesForTwoWindowsThenAllowsAnotherProbe() {
+        for (int expected : new int[]{11, 11, 11, 12}) {
+            recordBurst(limiter, 10, 20);
+            record(limiter, 90, 20, SUCCESS);
+            assertEquals(expected, endWindow());
+        }
+    }
+
+    @Test
+    void shadowTracksActualInFlightAndNeverBypassesHardBounds() {
+        for (int i = 0; i < 10; i++) {
+            assertTrue(limiter.tryAcquire());
+        }
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.OBSERVED, limiter.acquire(10, 11, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, limiter.acquire(10, 11, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.OBSERVED, limiter.acquire(10, 15, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, limiter.acquire(10, 15, true));
+        assertEquals(12, limiter.inFlight());
+        for (int i = 0; i < 12; i++) {
+            limiter.complete(0, NEUTRAL);
+        }
+        assertEquals(0, limiter.inFlight());
+    }
+
+    @Test
+    void exactFivePercentSlowAndOccasionalOutliersDoNotReduceOrInflateTheLimit() {
+        for (int i = 0; i < 3; i++) {
+            record(limiter, 95, 20, SUCCESS);
+            record(limiter, 5, 101, SUCCESS);
+            assertEquals(10, endWindow());
+        }
+        record(limiter, 100, 20, SUCCESS);
+        assertEquals(10, endWindow());
+        recordBurst(limiter, 8, 20);
+        record(limiter, 92, 20, SUCCESS);
+        assertEquals(11, endWindow());
+    }
+
+    @Test
+    void onlyAStrictMajorityAboveDoubleTargetTriggersImmediateLatencyReduction() {
+        record(limiter, 50, 201, SUCCESS);
+        record(limiter, 50, 200, SUCCESS);
+        assertEquals(10, endWindow());
+        assertEquals(10, endWindow());
+        record(limiter, 51, 201, SUCCESS);
+        record(limiter, 49, 20, SUCCESS);
+        assertEquals(8, endWindow());
+    }
+
+    @Test
+    void aServerAtCapacityNeedsAtLeastTwentySamplesEvenIfManyRequestsFail() {
+        recordBurst(limiter, 8, 20);
+        record(limiter, 11, 0, FAILURE);
+        assertEquals(10, endWindow());
+        recordBurst(limiter, 8, 20);
+        record(limiter, 10, 20, SUCCESS);
+        record(limiter, 2, 0, FAILURE);
+        assertEquals(8, endWindow());
+        recordBurst(limiter, 8, 20);
+        record(limiter, 12, 20, SUCCESS);
+        assertEquals(9, endWindow());
+    }
+
+    @Test
+    void aStaleWindowCannotChangeCapacityAfterAnIdlePeriod() {
+        record(limiter, 100, 0, FAILURE);
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(10, endWindow());
+        recordBurst(limiter, 10, 20);
+        record(limiter, 90, 20, SUCCESS);
+        time.addAndGet(WINDOW.toNanos());
+        assertEquals(10, endWindow());
     }
 
     @Test
@@ -105,7 +239,7 @@ class AdaptiveConcurrencyLimiterTest {
         recordSlowWindow();
         assertEquals(10, endWindow());
         recordSlowWindow();
-        assertEquals(8, endWindow());
+        assertEquals(9, endWindow());
     }
 
     @Test
@@ -115,8 +249,11 @@ class AdaptiveConcurrencyLimiterTest {
         var decreasing = new AdaptiveConcurrencyLimiter(
                 new AdaptiveConcurrencyLimiter.Policy(3, 4, 4, WINDOW, 100, Duration.ofMillis(100)), time::get);
         int[] expectedLimits = {71, 75, 75};
+        int count = 100;
         for (int expected : expectedLimits) {
-            record(recovering, 100, 20, SUCCESS);
+            recordBurst(recovering, 64, 20);
+            record(recovering, count - 64, 20, SUCCESS);
+            count += 10;
             record(decreasing, 100, 0, FAILURE);
             time.addAndGet(WINDOW.toNanos());
             assertEquals(expected, recovering.limit());
@@ -138,6 +275,7 @@ class AdaptiveConcurrencyLimiterTest {
 
     @Test
     void concurrentAcquisitionsStayWithinCapacityAndRecordEveryCompletion() throws Exception {
+        recordBurst(limiter, 10, 20);
         var workers = Executors.newFixedThreadPool(16);
         try {
             var acquisitions = workers.invokeAll(Collections.nCopies(32, (Callable<Boolean>) limiter::tryAcquire));
@@ -215,14 +353,25 @@ class AdaptiveConcurrencyLimiterTest {
     }
 
     private void recordSlowWindow() {
-        record(limiter, 98, 20, SUCCESS);
-        record(limiter, 2, 110, SUCCESS);
+        recordBurst(limiter, 8, 20);
+        record(limiter, 86, 20, SUCCESS);
+        record(limiter, 6, 110, SUCCESS);
     }
 
     private void recordHealthyWindowWithFailure() {
-        record(limiter, 198, 20, SUCCESS);
+        recordBurst(limiter, 8, 20);
+        record(limiter, 190, 20, SUCCESS);
         record(limiter, 1, 80, SUCCESS);
         record(limiter, 1, 0, FAILURE);
+    }
+
+    private static void recordBurst(AdaptiveConcurrencyLimiter target, int count, long millis) {
+        for (int i = 0; i < count; i++) {
+            assertTrue(target.tryAcquire());
+        }
+        for (int i = 0; i < count; i++) {
+            target.complete(Duration.ofMillis(millis).toNanos(), SUCCESS);
+        }
     }
 
     private static void record(AdaptiveConcurrencyLimiter limiter, int count, long millis,

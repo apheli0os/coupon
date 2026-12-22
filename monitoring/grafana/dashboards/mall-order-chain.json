@@ -93,7 +93,12 @@
         {
           "refId": "C",
           "expr": "sum by (reason) (rate(mall_gateway_adaptive_rejected_total{route=\"seckill-buy\"}[$__rate_interval]))",
-          "legendFormat": "准入拒绝/s · {{reason}}"
+          "legendFormat": "网关自适应拒绝/s · {{reason}}"
+        },
+        {
+          "refId": "D",
+          "expr": "sum by (kind) (rate(mall_seckill_sentinel_rejections_total[$__rate_interval]))",
+          "legendFormat": "秒杀 Sentinel 拒绝/s · {{kind}}"
         }
       ]
     },
@@ -169,9 +174,17 @@
       "id": 5,
       "title": "建单消费组各分区未提交记录数",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 18 },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      },
       "fieldConfig": {
-        "defaults": { "unit": "short", "min": 0 },
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
         "overrides": []
       },
       "targets": [
@@ -187,9 +200,17 @@
       "title": "秒杀数据库连接池 · 等待与占用",
       "description": "等待量、活跃连接和上限来自同一次 Prometheus 抓取。等待量持续上升且活跃连接贴近上限时，结合获取连接耗时和库存锁等待排查。",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 26 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
       "fieldConfig": {
-        "defaults": { "unit": "short", "min": 0 },
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
         "overrides": []
       },
       "targets": [
@@ -215,9 +236,17 @@
       "title": "秒杀数据库连接池 · 获取耗时均值",
       "description": "覆盖连接池的全部成功获取操作，包括受理事务外的数据库访问。",
       "type": "timeseries",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 26 },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
       "fieldConfig": {
-        "defaults": { "unit": "ms", "min": 0 },
+        "defaults": {
+          "unit": "ms",
+          "min": 0
+        },
         "overrides": []
       },
       "targets": [
@@ -225,6 +254,256 @@
           "refId": "A",
           "expr": "1000 * rate(hikaricp_connections_acquire_seconds_sum{application=\"mall-seckill-service\"}[$__rate_interval]) / rate(hikaricp_connections_acquire_seconds_count{application=\"mall-seckill-service\"}[$__rate_interval])",
           "legendFormat": "{{instance}} · {{pool}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "领券加速 · 回退原因",
+      "description": "入口许可不足时客户端按原请求键查券。工作队列拒绝时服务返回待到账。加速未完成仍可由普通发券路径交付，不能计作抢购或支付失败。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 34
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(mall_coupon_issue_expedite_rejections_total{reason=\"entry_permit\"}[$__rate_interval]))",
+          "legendFormat": "入口并发已满/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(mall_coupon_issue_expedite_rejections_total{reason=\"worker_queue\"}[$__rate_interval]))",
+          "legendFormat": "执行器拒绝/s"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "领券加速 · 分阶段 P95",
+      "description": "订单校验、工作队列和交付的样本范围不同。请求总耗时包含等待，不应直接累加分位数。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 34
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.95, sum by (le, phase) (rate(mall_coupon_issue_expedite_duration_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "{{phase}}"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "交易网关 · 路由在途数与当前限额",
+      "description": "各实例独立控制并发。降额后允许已有请求自然完成，短时在途数可能高于新限额。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 42
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mall_gateway_adaptive_inflight{route=~\"seckill-buy|coupon-claim|order-confirmed-pay\"}",
+          "legendFormat": "{{instance}} {{route}} 在途"
+        },
+        {
+          "refId": "B",
+          "expr": "mall_gateway_adaptive_limit{route=~\"seckill-buy|coupon-claim|order-confirmed-pay\"}",
+          "legendFormat": "{{instance}} {{route}} 限额"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "网关并发拒绝 · 按路由和活动范围拆分",
+      "description": "activity 表示单场活动没有可用名额，route 表示整个路由满载。这里是网关并发拒绝的明细，统计拒绝总量时不要重复相加。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 42
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, scope) (rate(mall_gateway_adaptive_saturated_total[$__rate_interval]))",
+          "legendFormat": "{{route}} {{scope}}"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "普通领券 · 服务拒绝原因",
+      "description": "Sentinel 入口限流、合批在途名额已满和排队超时分别计数。三项合计对应服务返回的业务 429；不包含网关和加速请求。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 50
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(mall_coupon_issue_operations_total{outcome=~\"sentinel_rejected|admission_overflow|admission_timeout\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "并发影子观测 · 超额但已转发",
+      "description": "影子模式下单笔最多计一次。实际拒绝和 Kafka 试探另行统计。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, scope) (rate(mall_gateway_adaptive_would_reject_total[$__rate_interval]))",
+          "legendFormat": "{{route}} {{scope}}"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "网关成功响应 · 学习基线和慢请求阈值",
+      "description": "基线来自低负载健康窗口的平均耗时。尚未学到基线时使用配置目标。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 58
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mall_gateway_adaptive_baseline_ms",
+          "legendFormat": "{{instance}} {{route}} 基线"
+        },
+        {
+          "refId": "B",
+          "expr": "mall_gateway_adaptive_threshold_ms",
+          "legendFormat": "{{instance}} {{route}} 阈值"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "网关最近有效窗口 · 成功响应速率",
+      "description": "只统计该路由的下游成功响应。最终支付和核销需要单独核对。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mall_gateway_adaptive_success_rate",
+          "legendFormat": "{{instance}} {{route}}"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "领券加速 · 提前返回和超时",
+      "description": "提前返回待到账后仍可继续交付。检查查券次数和最终到账延迟，避免仅根据接口耗时判断改善。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 66
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(mall_coupon_issue_expedite_operations_total{outcome=~\"wait_deferred|timeout\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
         }
       ]
     }

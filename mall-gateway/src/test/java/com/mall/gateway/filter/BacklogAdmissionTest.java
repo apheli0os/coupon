@@ -55,6 +55,18 @@ class BacklogAdmissionTest {
     }
 
     @Test
+    void negativeLagOrContradictoryHardStopCannotOpenOrEaseAdmission() {
+        State open = State.COLD.next(ready, 3);
+        State limited = open.next(slow, 0);
+        assertEquals(Step.COLD, limited.next(observation(-1, 0, true, false, false), 0).step());
+        assertEquals(Step.COLD, limited.next(observation(0, -1, true, false, false), 0).step());
+        assertEquals(Step.COLD, open.next(observation(-1, 0, true, true, false), 3).step());
+        assertEquals(Step.PAUSED, limited.next(observation(0, 0, true, true, true), 3).step());
+        assertEquals(Step.LIMITED, limited.next(observation(10, 2, true, false, false), 3).step());
+        assertEquals(Step.COLD, State.COLD.next(observation(0, 0, true, false, false), 3).step());
+    }
+
+    @Test
     void perInstancePermitSpacingIsSharedBetweenStepsAndDoesNotBankIdleTime() {
         var policy = new BacklogAdmission(50);
         assertFalse(policy.tryPermit(Step.COLD, 0));

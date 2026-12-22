@@ -1,0 +1,62 @@
+---- MODULE AdaptiveFeedback ----
+EXTENDS Naturals
+
+VARIABLES limit, base, previous, raisedAt, cooldown, slow, cutAt, decision
+vars == <<limit, base, previous, raisedAt, cooldown, slow, cutAt, decision>>
+Initial == 10
+Floor == 4
+Ceiling == 15
+Target == 100
+Threshold == IF base * 3 > Target * 2 THEN (base * 3) \div 2 ELSE Target
+Better(rate, prior) == prior > 0 /\ rate * 100 >= prior * 103
+Init ==
+  /\ limit = Initial /\ base = 0 /\ previous = 0 /\ raisedAt = 0
+  /\ cooldown = 0 /\ slow = FALSE /\ cutAt = 0 /\ decision = "init"
+
+Learn(ms) ==
+  /\ base' = IF base = 0 THEN ms ELSE (7 * base + ms) \div 8
+  /\ decision' = "learn" /\ slow' = FALSE /\ cutAt' = 0
+  /\ previous' = 0 /\ raisedAt' = 0 /\ cooldown' = 0
+  /\ UNCHANGED limit
+
+Sample(rate, ms, hotOnly) ==
+  LET plateau == raisedAt > 0 /\ ~Better(rate, raisedAt)
+      wait == IF plateau THEN 2 ELSE cooldown
+      severe == ms > Target * 2
+      sameDelay == cutAt > 0 /\ ms * 100 >= cutAt * 95 /\ ms * 100 < cutAt * 120
+      mild == ms > Threshold /\ ~severe /\ ~Better(rate, previous) /\ ~sameDelay
+      reduce == ~hotOnly /\ (severe \/ (mild /\ slow))
+      grow == ms <= 70 /\ wait = 0 /\ limit < Ceiling
+      smaller == IF severe THEN (limit * 4) \div 5 ELSE (limit * 9) \div 10
+      larger == limit + ((limit + 9) \div 10)
+  IN /\ previous' = rate
+     /\ slow' = ~hotOnly /\ mild /\ ~slow
+     /\ limit' = IF reduce THEN (IF smaller < Floor THEN Floor ELSE smaller)
+                 ELSE IF grow THEN (IF larger > Ceiling THEN Ceiling ELSE larger)
+                 ELSE limit
+     /\ decision' = CASE reduce -> "cut" [] grow -> "raise"
+                      [] OTHER -> IF hotOnly THEN "isolate" ELSE "hold"
+     /\ raisedAt' = IF grow THEN rate ELSE 0
+     /\ cooldown' = IF reduce \/ wait = 0 THEN 0 ELSE wait - 1
+     /\ cutAt' = IF reduce THEN ms ELSE IF ms <= Target THEN 0 ELSE cutAt
+     /\ UNCHANGED base
+
+Gap ==
+  /\ decision' = "reset" /\ base' = 0 /\ slow' = FALSE /\ cooldown' = 0
+  /\ previous' = 0 /\ cutAt' = 0 /\ raisedAt' = 0 /\ UNCHANGED limit
+
+Next ==
+  \/ Gap
+  \/ \E ms \in {60, 90} : Learn(ms)
+  \/ \E rate \in {100, 105}, ms \in {40, 120, 160, 220}, isolated \in BOOLEAN :
+       Sample(rate, ms, isolated)
+
+Bounds == limit \in Floor..Ceiling /\ Threshold \in Target..150 /\ cooldown \in 0..2
+NoDoubleCut == [][decision' = "isolate" => limit' = limit]_vars
+HoldAfterFlatGrowth ==
+  [][(raisedAt > 0 /\ ~Better(previous', raisedAt)) => limit' <= limit]_vars
+GapResetsHistory ==
+  [][decision' = "reset" => (limit' = limit /\ ~slow' /\ raisedAt' = 0 /\ cutAt' = 0)]_vars
+MildCutsNeedEvidence ==
+  [][(limit' < limit /\ cutAt' <= 200) => (slow /\ ~Better(previous', previous) /\ cutAt' > Threshold)]_vars
+====

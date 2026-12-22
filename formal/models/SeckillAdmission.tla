@@ -1,8 +1,8 @@
 ---- MODULE SeckillAdmission ----
 EXTENDS Naturals, FiniteSets
 CONSTANTS Requests, OrderIds, Total
-VARIABLES mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery
-vars == <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery>>
+VARIABLES mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery, lastBlocked
+vars == <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery, lastBlocked>>
 
 None == [id |-> 0, state |-> "NONE"]
 NoStage == [key |-> 0, ids |-> [k \in {} |-> 0], exhausted |-> {}, op |-> "NONE"]
@@ -30,13 +30,14 @@ Init ==
   /\ mirror = Projection(0, Total)
   /\ staged = NoStage /\ lastReply = Reply(0, None) /\ soldOut = {}
   /\ delivery = [published |-> {}, batch |-> {}, isolating |-> FALSE]
+  /\ lastBlocked = 0
 
 Reserve(k, id) ==
   /\ mode = "REDIS" /\ CanReserve(k, id)
   /\ receipt' = [receipt EXCEPT ![k] = [id |-> id, state |-> "PROVISIONAL"]]
   /\ active' = active \cup {k} /\ pending' = pending \cup {k}
   /\ remaining' = remaining - 1 /\ lastReply' = Reply(k, receipt'[k])
-  /\ UNCHANGED <<mode, orders, released, revision, mirror, staged, soldOut, delivery>>
+  /\ UNCHANGED <<mode, orders, released, revision, mirror, staged, soldOut, delivery, lastBlocked>>
 
 ReturnStock(k) ==
   /\ active' = active \ {k} /\ released' = released \cup {k}
@@ -46,13 +47,13 @@ ReturnStock(k) ==
 Expire(k) ==
   /\ mode = "REDIS" /\ k \in active \ orders
   /\ ReturnStock(k)
-  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply>>
+  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply, lastBlocked>>
 
 Cutover ==
   /\ mode = "REDIS" /\ pending = {}
   /\ mode' = "SQL_LEGACY"
   /\ mirror' = Projection(revision, remaining)
-  /\ UNCHANGED <<receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery, lastBlocked>>
 
 EligibleBatch(S, ids) ==
   /\ 1 <= Cardinality(S) /\ Cardinality(S) <= remaining
@@ -65,12 +66,12 @@ StagePurchase(S, ids, exhausted) ==
   /\ exhausted # {} => Cardinality(S) = remaining
   /\ staged' = [key |-> 0, ids |-> ids, exhausted |-> exhausted, op |-> "PURCHASE"]
   /\ mirror' = Projection(revision + 1, remaining - Cardinality(S))
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply, soldOut, delivery, lastBlocked>>
 
 RepairMissingProjection ==
   /\ SqlAdmission /\ staged = NoStage /\ mirror.kind = "MISSING"
   /\ mirror' = Projection(revision, remaining)
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery, lastBlocked>>
 
 CommitPurchase ==
   /\ staged.op = "PURCHASE"
@@ -81,23 +82,23 @@ CommitPurchase ==
        /\ \E k \in S : lastReply' = Reply(k, receipt'[k])
        /\ remaining' = remaining - Cardinality(S) /\ soldOut' = soldOut \cup staged.exhausted
   /\ revision' = revision + 1 /\ staged' = NoStage
-  /\ UNCHANGED <<mode, orders, released, mirror, delivery>>
+  /\ UNCHANGED <<mode, orders, released, mirror, delivery, lastBlocked>>
 
 StageRelease(k) ==
   /\ SqlAdmission /\ staged = NoStage /\ k \in active \cap orders
   /\ staged' = [key |-> k, ids |-> NoStage.ids, exhausted |-> {}, op |-> "RELEASE"]
   /\ mirror' = IF SafeProjection THEN Projection(revision + 1, remaining + 1) ELSE mirror
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, lastReply, soldOut, delivery, lastBlocked>>
 
 CommitRelease ==
   /\ staged.op = "RELEASE"
   /\ ReturnStock(staged.key)
   /\ revision' = revision + 1 /\ staged' = NoStage
-  /\ UNCHANGED <<mode, receipt, orders, mirror, lastReply>>
+  /\ UNCHANGED <<mode, receipt, orders, mirror, lastReply, lastBlocked>>
 
 Abort ==
   /\ staged # NoStage /\ staged' = NoStage
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, lastReply, soldOut, delivery, lastBlocked>>
 
 Promote ==
   /\ SqlAdmission
@@ -105,27 +106,27 @@ Promote ==
        mirror' \in {Projection(sequence, stock),
                      [kind |-> "MISSING", revision |-> 0, remaining |-> 0],
                      [kind |-> "BLOCKED", revision |-> 0, remaining |-> 0]}
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery, lastBlocked>>
 
 CreateLegacy(k) ==
   /\ mode = "REDIS" /\ k \in pending \cap active
   /\ orders' = orders \cup {k}
-  /\ UNCHANGED <<mode, receipt, active, pending, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery, lastBlocked>>
 
 Publish(k) ==
   /\ SqlAdmission /\ k \in pending \ delivery.published
   /\ delivery' = [delivery EXCEPT !.published = @ \cup {k}]
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 FetchBatch(S) ==
   /\ delivery.batch = {} /\ S # {} /\ S \subseteq delivery.published
   /\ delivery' = [delivery EXCEPT !.batch = S]
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 PersistBatch(S) ==
   /\ orders' = orders \cup S
   /\ delivery' = [delivery EXCEPT !.batch = {}, !.isolating = FALSE]
-  /\ UNCHANGED <<mode, receipt, active, pending, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, pending, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 InsertStrictBatch ==
   /\ delivery.batch # {} /\ ~delivery.isolating /\ delivery.batch \cap orders = {}
@@ -134,7 +135,7 @@ InsertStrictBatch ==
 RollbackStrictBatch ==
   /\ delivery.batch # {} /\ ~delivery.isolating
   /\ delivery' = [delivery EXCEPT !.isolating = TRUE]
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 RebatchFresh ==
   /\ delivery.isolating /\ delivery.batch \cap orders # {}
@@ -144,7 +145,7 @@ RetryPublication(k) ==
   /\ k \in delivery.published \cap pending
   /\ k \notin delivery.batch
   /\ delivery' = [delivery EXCEPT !.published = @ \ {k}]
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 RetryRecords ==
   /\ delivery.isolating
@@ -155,22 +156,26 @@ RetryRecords ==
 Confirm(k) ==
   /\ k \in orders /\ pending' = pending \ {k}
   /\ delivery' = [delivery EXCEPT !.published = @ \ {k}]
-  /\ UNCHANGED <<mode, receipt, active, orders, released, remaining, revision, mirror, staged, lastReply, soldOut>>
+  /\ UNCHANGED <<mode, receipt, active, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, lastBlocked>>
 
 CancelLegacy(k) ==
   /\ mode = "REDIS" /\ k \in active \cap orders
   /\ ReturnStock(k)
-  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply>>
+  /\ UNCHANGED <<mode, receipt, orders, revision, mirror, staged, lastReply, lastBlocked>>
 
 Replay(k, value) ==
   /\ value # None /\ lastReply' = Reply(k, value)
-  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, soldOut, delivery>>
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, soldOut, delivery, lastBlocked>>
+
+BlockBeforeBusiness(k) ==
+  /\ lastBlocked' = k
+  /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery>>
 
 Next ==
   \/ \E k \in Requests, id \in OrderIds : Reserve(k, id)
   \/ \E S \in SUBSET Requests : \E ids \in [S -> OrderIds] :
        \E exhausted \in SUBSET {k \in Requests \ S : BatchReceipt(k) = None} : StagePurchase(S, ids, exhausted)
-  \/ \E k \in Requests : Expire(k) \/ StageRelease(k) \/ CreateLegacy(k) \/ Confirm(k) \/ CancelLegacy(k) \/ Publish(k)
+  \/ \E k \in Requests : Expire(k) \/ StageRelease(k) \/ CreateLegacy(k) \/ Confirm(k) \/ CancelLegacy(k) \/ Publish(k) \/ BlockBeforeBusiness(k)
   \/ \E k \in Requests :
        \/ SqlAdmission /\ Replay(k, BatchReceipt(k))
        \/ SqlAdmission /\ Replay(k, FallbackReceipt(k))
@@ -208,4 +213,10 @@ StrictFailureIsAtomic == [][(~delivery.isolating /\ delivery.isolating') => orde
 ReplayPreservesOrders == [][delivery.isolating => orders \subseteq orders']_vars
 FailedPublishRemainsRecoverable == [][\A k \in delivery.published \cap pending :
   k \notin delivery'.published => k \in orders' \/ k \in pending']_vars
+BlockedDoesNotMutateAdmission ==
+  [][lastBlocked' # lastBlocked =>
+       /\ remaining' = remaining
+       /\ active' = active
+       /\ orders' = orders
+       /\ receipt' = receipt]_vars
 ====

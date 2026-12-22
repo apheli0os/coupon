@@ -20,7 +20,10 @@ import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.TopicPartitionInfo;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 
+import java.lang.reflect.Constructor;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -232,6 +235,69 @@ class KafkaBacklogGuardTest {
         assertThrows(IllegalArgumentException.class, () -> new KafkaBacklogGuard("localhost:1", SQL, ORDERS,
                 Duration.ofMillis(750), Duration.ofSeconds(10), "sql-durable", false, metrics,
                 "progressive", Duration.ofMillis(750), 50));
+    }
+
+    @Test
+    void springPolicyDefaultsToProgressiveWhileLegacyConstructorStaysStrict() {
+        Constructor<?> autowired = null;
+        for (Constructor<?> constructor : KafkaBacklogGuard.class.getDeclaredConstructors()) {
+            if (constructor.isAnnotationPresent(Autowired.class)) {
+                autowired = constructor;
+            }
+        }
+        assertTrue(autowired != null);
+        Value value = autowired.getParameters()[8].getAnnotation(Value.class);
+        assertEquals("${mall.gateway.adaptive.kafka.policy:progressive}", value.value());
+        broker(SQL, ORDERS);
+        committed.set(10);
+        hardBoundary = 3;
+        var guard = guard(SQL, ORDERS);
+        refreshThreeTimes(guard);
+        assertTrue(guard.admitting());
+        committed.set(6);
+        guard.refresh();
+        assertFalse(guard.admitting());
+        assertEquals(0, metrics.get("mall.gateway.adaptive.kafka.probes").tag("decision", "allow").counter().count());
+        assertEquals(0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+        guard.close();
+    }
+
+    @Test
+    void sampleTimestampInTheFutureIsTreatedAsStaleAndBlocksAdmission() {
+        broker(SQL, ORDERS);
+        committed.set(10);
+        var guard = policyGuard("progressive");
+        refreshThreeTimes(guard);
+        assertTrue(guard.admitting());
+        clock.add(Duration.ofSeconds(-1));
+        assertFalse(guard.admitting());
+        assertEquals(0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+        assertEquals(1, metrics.get("mall.gateway.adaptive.kafka.blocked").tag("reason", "stale").counter().count());
+        clock.add(Duration.ofSeconds(1));
+        assertTrue(guard.admitting());
+        guard.close();
+    }
+
+    @Test
+    void staleGapDuringRefreshResetsCandidateAndRequiresThreeFreshSamples() {
+        broker(SQL, ORDERS);
+        committed.set(10);
+        hardBoundary = 3;
+        var guard = policyGuard("progressive");
+        refreshThreeTimes(guard);
+        committed.set(6);
+        guard.refresh();
+        assertEquals(50, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+        clock.add(Duration.ofSeconds(11));
+        committed.set(10);
+        guard.refresh();
+        assertFalse(guard.admitting());
+        assertEquals(0, metrics.get("mall.gateway.adaptive.kafka.candidate.qps").gauge().value());
+        guard.refresh();
+        assertFalse(guard.admitting());
+        guard.refresh();
+        assertTrue(guard.admitting());
+        guard.close();
     }
 
     @Test

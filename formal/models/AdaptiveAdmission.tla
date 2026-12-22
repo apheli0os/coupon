@@ -2,6 +2,7 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Nodes, Requests, MinLimit, MaxLimit
+InitialLimit == MinLimit + ((MaxLimit - MinLimit) \div 2)
 VARIABLES inFlight, limit, healthySamples, fresh, windowOutcomes, streak, lastEvent
 
 vars == <<inFlight, limit, healthySamples, fresh, windowOutcomes, streak, lastEvent>>
@@ -18,7 +19,7 @@ Outcomes == CountedOutcomes \cup {"Neutral"}
 
 Init ==
     /\ inFlight = [n \in Nodes |-> {}]
-    /\ limit = [n \in Nodes |-> MaxLimit]
+    /\ limit = [n \in Nodes |-> InitialLimit]
     /\ healthySamples = [n \in Nodes |-> 0]
     /\ fresh = [n \in Nodes |-> FALSE]
     /\ windowOutcomes = [n \in Nodes |-> {}]
@@ -43,20 +44,25 @@ Complete(n, r, result) ==
     /\ UNCHANGED <<limit, healthySamples, fresh, streak>>
 
 Samples ==
-    {<<0,0,0,0>>, <<99,0,0,0>>, <<100,0,0,0>>, <<99,1,0,0>>,
-     <<98,2,0,0>>, <<98,0,2,0>>, <<0,0,0,100>>, <<90,0,0,10>>,
-     <<99,0,0,1>>, <<198,1,0,1>>, <<0,0,0,99>>}
+    {<<0,0,0,0,0>>, <<99,0,0,0,0>>, <<100,0,0,0,0>>, <<99,1,0,0,0>>,
+     <<98,2,0,0,0>>, <<95,0,5,0,5>>, <<94,0,6,0,0>>, <<50,0,50,0,50>>,
+     <<49,0,51,0,51>>, <<0,0,0,100,0>>, <<90,0,0,10,0>>, <<99,0,0,1,0>>,
+     <<198,1,0,1,0>>, <<0,0,0,99,0>>, <<17,0,0,2,0>>, <<18,0,0,2,0>>,
+     <<20,0,0,0,0>>}
 
-Classify(sample) ==
+Classify(sample, nearCapacity, consecutive) ==
     LET fast == sample[1]
         moderate == sample[2]
         slow == sample[3]
         failed == sample[4]
+        severe == sample[5]
         success == fast + moderate + slow
         total == success + failed
-    IN IF total < 100 THEN "Low"
-       ELSE IF failed * 10 >= total THEN "Failure"
-       ELSE IF slow * 100 > success THEN "Slow"
+        required == IF nearCapacity THEN 20 ELSE 100
+    IN IF ~consecutive \/ total < required THEN "Low"
+       ELSE IF failed * 10 >= total \/ severe * 2 > success THEN "Failure"
+       ELSE IF severe * 20 > success THEN "HardTail"
+       ELSE IF nearCapacity /\ slow * 20 > success THEN "Slow"
        ELSE IF failed * 100 >= total \/ (moderate + slow) * 100 > success THEN "Mixed"
        ELSE IF slow = 0 /\ failed = 0 THEN "Clean" ELSE "Healthy"
 
@@ -64,10 +70,14 @@ Recorded(sample) ==
     {kind \in CountedOutcomes :
         IF kind = "Success" THEN sample[1] + sample[2] + sample[3] > 0 ELSE sample[4] > 0}
 
-Rotate(n, sample, consecutive) ==
-    LET kind == Classify(sample)
+Rotate(n, sample, consecutive, nearCapacity) ==
+    LET measured == Classify(sample, nearCapacity, consecutive)
+        decision == IF measured = "HardTail" THEN "Slow" ELSE measured
+        canGrow == nearCapacity \/ limit[n] < InitialLimit
+        ceiling == IF nearCapacity THEN MaxLimit ELSE InitialLimit
+        kind == IF ~canGrow /\ decision \in {"Clean", "Healthy"} THEN "Mixed" ELSE decision
         previous == IF consecutive THEN streak[n] ELSE "None"
-        reduced == (limit[n] * 4) \div 5
+        reduced == IF measured = "Slow" THEN (limit[n] * 9) \div 10 ELSE (limit[n] * 4) \div 5
         raised == limit[n] + ((limit[n] + 9) \div 10)
     IN /\ windowOutcomes[n] = Recorded(sample)
        /\ windowOutcomes' = [windowOutcomes EXCEPT ![n] = {}]
@@ -75,7 +85,7 @@ Rotate(n, sample, consecutive) ==
             IF kind = "Failure" \/ (kind = "Slow" /\ previous = "Slow")
             THEN IF reduced < MinLimit THEN MinLimit ELSE reduced
             ELSE IF kind = "Clean" \/ (kind = "Healthy" /\ previous = "Healthy")
-                 THEN IF raised > MaxLimit THEN MaxLimit ELSE raised
+                 THEN IF raised > ceiling THEN ceiling ELSE raised
                  ELSE @]
        /\ streak' = [streak EXCEPT ![n] =
             IF consecutive /\ kind \in {"Healthy", "Slow"} /\ previous # kind THEN kind ELSE "None"]
@@ -100,7 +110,8 @@ ExpireSample(n) ==
 Next ==
     \/ \E n \in Nodes, r \in Requests : Admit(n, r)
     \/ \E n \in Nodes, r \in Requests, result \in Outcomes : Complete(n, r, result)
-    \/ \E n \in Nodes, sample \in Samples, consecutive \in BOOLEAN : Rotate(n, sample, consecutive)
+    \/ \E n \in Nodes, sample \in Samples, consecutive, nearCapacity \in BOOLEAN :
+         Rotate(n, sample, consecutive, nearCapacity)
     \/ \E n \in Nodes, ordersReady, salesReady, consecutive, timely \in BOOLEAN : Observe(n, ordersReady, salesReady, consecutive, timely)
     \/ \E n \in Nodes : ExpireSample(n)
 

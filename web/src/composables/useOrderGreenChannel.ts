@@ -376,6 +376,11 @@ export function useOrderGreenChannel(
         notice.value = '登录状态已变更或无权限加速，请重新登录后再试。'
         return
       }
+      if (error instanceof RequestFailure && error.status === 200 && error.code === 429) {
+        busy.value = false
+        schedulePoll(run)
+        return
+      }
       if (code === 409 || code === 400 || (error instanceof RequestFailure && error.status === 200 && error.code != null && error.code !== 0)) {
         status.value = 'unavailable'
         notice.value = error instanceof RequestFailure && error.message

@@ -4,10 +4,10 @@ EXTENDS Naturals
 Signals == {"healthy", "draining", "growing", "hard", "noOrders", "noSales", "unavailable", "stale"}
 Faults == {"noOrders", "noSales", "unavailable", "stale"}
 Modes == {"strict", "shadow", "progressive"}
-VARIABLES mode, signal, step, streak, quiet, warmed
-vars == <<mode, signal, step, streak, quiet, warmed>>
+VARIABLES mode, signal, step, streak, quiet, warmed, sampleTick
+vars == <<mode, signal, step, streak, quiet, warmed, sampleTick>>
 Init == /\ mode \in Modes /\ step = "cold" /\ signal = "unavailable"
-        /\ streak = 0 /\ quiet = 2 /\ warmed = FALSE
+        /\ streak = 0 /\ quiet = 2 /\ warmed = FALSE /\ sampleTick = FALSE
 
 NextStep(s,n) ==
     IF s \in Faults THEN "cold"
@@ -22,6 +22,7 @@ Sample(s) ==
     /\ streak' = IF s = "healthy" THEN IF streak < 3 THEN streak + 1 ELSE 3 ELSE 0
     /\ step' = NextStep(s,streak')
     /\ warmed' = IF s \in Faults THEN FALSE ELSE warmed \/ streak' = 3
+    /\ sampleTick' = ~sampleTick
     /\ UNCHANGED <<mode,quiet>>
 
 Full == streak = 3
@@ -31,9 +32,9 @@ Admit == Full \/ (mode = "progressive" /\ Candidate)
 
 Attempt ==
     /\ quiet' = IF mode # "strict" /\ Candidate THEN 0 ELSE quiet
-    /\ UNCHANGED <<mode, signal, step, streak, warmed>>
+    /\ UNCHANGED <<mode, signal, step, streak, warmed, sampleTick>>
 Tick == /\ quiet < 2 /\ quiet' = quiet + 1
-        /\ UNCHANGED <<mode, signal, step, streak, warmed>>
+        /\ UNCHANGED <<mode, signal, step, streak, warmed, sampleTick>>
 Next == Attempt \/ Tick \/ \E s \in Signals : Sample(s)
 Spec == Init /\ [][Next]_vars
 
@@ -44,7 +45,12 @@ FullRequiresThree == (step = "open") = Full /\ (Full => signal = "healthy")
 NoBurst == Admit /\ ~Full => quiet >= Spacing
 NoTimeCreditOnSample == [][(step' # step) => quiet' = quiet]_vars
 FirstAfterGapIsCold ==
-    [][(signal \in Faults /\ signal' \notin Faults) => (streak' <= 1 /\ step' = "cold" /\ ~Admit')]_vars
-NoReopenWhileOld == [][(step = "paused" /\ signal' \in {"draining", "growing"}) => step' = "paused"]_vars
+    [][(sampleTick' # sampleTick /\ signal \in Faults /\ signal' \notin Faults) => (streak' <= 1 /\ step' = "cold" /\ ~Admit')]_vars
+NoReopenWhileOld ==
+    [][(sampleTick' # sampleTick /\ step = "paused" /\ signal' \in {"draining", "growing", "hard"}) => step' = "paused"]_vars
+DrainingEases ==
+    [][(sampleTick' # sampleTick /\ step \in {"probe", "limited"} /\ signal' = "draining") => step' = "limited"]_vars
+GrowingTightens ==
+    [][(sampleTick' # sampleTick /\ step \in {"probe", "limited"} /\ signal' = "growing") => step' = "probe"]_vars
 Recovery == (warmed /\ signal = "healthy" /\ ~Full) => (step = IF streak = 1 THEN "probe" ELSE "limited")
 ====

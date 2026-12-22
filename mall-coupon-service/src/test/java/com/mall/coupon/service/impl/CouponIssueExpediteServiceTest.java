@@ -27,6 +27,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -43,6 +44,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -97,6 +99,14 @@ class CouponIssueExpediteServiceTest {
         return new CouponIssueExpediteService(
                 issues, snapshots, delivery, orderFeignClient, registry,
                 enabled, concurrency, queueCapacity, timeoutMs, entryMaxConcurrency);
+    }
+
+    private CouponIssueExpediteService newService(
+            boolean enabled, int concurrency, int queueCapacity, long timeoutMs,
+            int entryMaxConcurrency, long deliveryWaitMs) {
+        return new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, registry,
+                enabled, concurrency, queueCapacity, timeoutMs, entryMaxConcurrency, deliveryWaitMs);
     }
 
     private ExpediteState state(boolean delivered, boolean quarantined, boolean recoveryLeased,
@@ -162,6 +172,22 @@ class CouponIssueExpediteServiceTest {
         return registry.get(CouponIssueExpediteService.OPERATIONS_METRIC).tag("outcome", outcome).counter().count();
     }
 
+    private double rejectionCounter(String reason) {
+        return registry.get(CouponIssueExpediteService.REJECTIONS_METRIC).tag("reason", reason).counter().count();
+    }
+
+    private long timerCount(String phase) {
+        return registry.get(CouponIssueExpediteService.DURATION_METRIC).tag("phase", phase).timer().count();
+    }
+
+    private void awaitTimerCount(String phase, long expected) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (timerCount(phase) < expected && System.nanoTime() < deadline) {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+        }
+        assertEquals(expected, timerCount(phase));
+    }
+
     @Test
     void springConstructorsAndControllerMappingAreUnambiguous() throws Exception {
         long controllerAutowired = Arrays.stream(CouponController.class.getConstructors())
@@ -172,6 +198,10 @@ class CouponIssueExpediteServiceTest {
         assertTrue(controllerCtor.isAnnotationPresent(Autowired.class));
         assertEquals(1, CouponIssueExpediteService.class.getConstructors().length);
         assertTrue(CouponIssueExpediteService.class.getConstructors()[0].isAnnotationPresent(Autowired.class));
+        var expediteParams = CouponIssueExpediteService.class.getConstructors()[0].getParameters();
+        assertEquals(11, expediteParams.length);
+        assertEquals("${mall.coupon.issue.expedite.delivery-wait-ms:120}",
+                expediteParams[10].getAnnotation(Value.class).value());
         var method = CouponController.class.getMethod("expedite", Long.class, String.class, String.class);
         var post = method.getAnnotation(PostMapping.class);
         assertEquals("/claim/{templateId}/expedite", post.value()[0]);
@@ -227,6 +257,8 @@ class CouponIssueExpediteServiceTest {
 
             assertThrows(CouponClaimThrottledException.class, () -> service.expedite(TEMPLATE_ID, "other-key", OTHER_ORDER_ID));
             assertEquals(1.0, counter("rejected"));
+            assertEquals(1.0, rejectionCounter("entry_permit"));
+            assertEquals(0.0, rejectionCounter("worker_queue"));
             verify(issues, never()).templateSummary(TEMPLATE_ID + 1);
             verify(issues, never()).expediteState(TEMPLATE_ID, BUYER_ID, "other-key");
             verify(orderFeignClient, never()).getOrder(OTHER_ORDER_ID, BUYER_ID);
@@ -395,6 +427,10 @@ class CouponIssueExpediteServiceTest {
         assertEquals(0, service.inFlightCount());
         assertEquals(0, service.entryInFlightCount());
         assertEquals(1.0, counter("delivered"));
+        assertEquals(1L, timerCount("request"));
+        assertEquals(1L, timerCount("order_validation"));
+        assertEquals(1L, timerCount("worker_queue"));
+        awaitTimerCount("worker", 1L);
         verify(orderFeignClient, never()).applyCoupon(anyString(), anyLong(), anyLong());
     }
 
@@ -536,7 +572,7 @@ class CouponIssueExpediteServiceTest {
             assertEquals(0, resilient.inFlightCount());
             assertEquals(0, resilient.entryInFlightCount());
             verify(issues).releaseExpediteLease(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0, 2);
-            verify(brokenTimer, timeout(5000).times(2)).record(anyLong(), any());
+            verify(brokenTimer, timeout(5000).times(4)).record(anyLong(), any());
         } finally {
             brokenRegistry.close();
         }
@@ -605,8 +641,9 @@ class CouponIssueExpediteServiceTest {
                 .flatMap(m -> m.getId().getTags().stream())
                 .filter(tag -> List.of("claimId", "userId", "orderId", "templateId", "requestKey").contains(tag.getKey()))
                 .count());
-        assertEquals(10L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
-        assertEquals(2L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
+        assertEquals(11L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
+        assertEquals(2L, registry.find(CouponIssueExpediteService.REJECTIONS_METRIC).counters().size());
+        assertEquals(4L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
         MeterRegistry isolated = new SimpleMeterRegistry();
         try (var closed = new CouponIssueExpediteService(
                 issues, snapshots, delivery, orderFeignClient, isolated, true, 1, 1, 500L, 4)) {
@@ -615,8 +652,316 @@ class CouponIssueExpediteServiceTest {
             assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), closed.expedite(TEMPLATE_ID, KEY, ORDER_ID));
             assertEquals(1.0, isolated.get(CouponIssueExpediteService.OPERATIONS_METRIC)
                     .tag("outcome", "rejected").counter().count());
+            assertEquals(1.0, isolated.get(CouponIssueExpediteService.REJECTIONS_METRIC)
+                    .tag("reason", "worker_queue").counter().count());
+            assertEquals(0.0, isolated.get(CouponIssueExpediteService.REJECTIONS_METRIC)
+                    .tag("reason", "entry_permit").counter().count());
         } finally {
             isolated.close();
+        }
+    }
+
+    @Test
+    void workerQueueRejectionRecordsAggregateAndQueueReasonWithoutExtraDelivery() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 2000L, 4);
+        long secondClaimId = CLAIM_ID + 1;
+        long thirdClaimId = CLAIM_ID + 2;
+        String secondKey = "req-key-2";
+        String thirdKey = "req-key-3";
+        String thirdOrderId = "ORD20261220003";
+        var firstState = state(false, false, false, false, 0);
+        var secondState = new ExpediteState(secondClaimId, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, secondKey, 1L, "{}",
+                "trace-2", 0, false, false, false, false);
+        var thirdState = new ExpediteState(thirdClaimId, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, thirdKey, 1L, "{}",
+                "trace-3", 0, false, false, false, false);
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID, MERCHANT_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(firstState);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, secondKey)).thenReturn(secondState);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, thirdKey)).thenReturn(thirdState);
+        when(snapshots.decode(firstState.issue())).thenReturn(validSnapshot());
+        when(snapshots.decode(secondState.issue())).thenReturn(snapshot(secondClaimId, TEMPLATE_ID, BUYER_ID, MERCHANT_ID,
+                CouponEnums.TYPE_FIXED, LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_PRODUCT, "SKU-1"));
+        when(snapshots.decode(thirdState.issue())).thenReturn(snapshot(thirdClaimId, TEMPLATE_ID, BUYER_ID, MERCHANT_ID,
+                CouponEnums.TYPE_FIXED, LocalDateTime.now().minusMinutes(1), CouponEnums.COUPON_UNUSED,
+                LocalDateTime.now().plusHours(1), new BigDecimal("50.00"), CouponEnums.TARGET_PRODUCT, "SKU-1"));
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenReturn(R.ok(order(
+                ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID)).thenReturn(R.ok(order(
+                OTHER_ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        when(orderFeignClient.getOrder(thirdOrderId, BUYER_ID)).thenReturn(R.ok(order(
+                thirdOrderId, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, secondKey, secondClaimId, 0)).thenReturn(1);
+        when(delivery.expediteLeased(firstState.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        when(delivery.expediteLeased(secondState.issue())).thenReturn(true);
+
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+            var second = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, secondKey, OTHER_ORDER_ID)));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (service.queuedCount() < 1 && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            }
+            assertEquals(1, service.queuedCount());
+            assertEquals(2, service.inFlightCount());
+
+            assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
+                    service.expedite(TEMPLATE_ID, thirdKey, thirdOrderId));
+            assertEquals(1.0, counter("rejected"));
+            assertEquals(1.0, rejectionCounter("worker_queue"));
+            assertEquals(0.0, rejectionCounter("entry_permit"));
+            assertEquals(3L, timerCount("order_validation"));
+            verify(issues, never()).leaseForExpedite(TEMPLATE_ID, BUYER_ID, thirdKey, thirdClaimId, 0);
+            verify(delivery, never()).expediteLeased(thirdState.issue());
+
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+            assertEquals(CouponClaimReceipt.of(secondClaimId, true), second.get(5, TimeUnit.SECONDS));
+            assertEquals(2L, timerCount("worker_queue"));
+            awaitTimerCount("worker", 2L);
+            assertEquals(0, service.inFlightCount());
+            assertEquals(0, service.entryInFlightCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void brokenRejectionMetricsDoNotBreakEntryOrWorkerRejectionHandling() throws Exception {
+        var brokenCounter = mock(Counter.class);
+        var brokenTimer = mock(Timer.class);
+        doThrow(new IllegalStateException("counter broken")).when(brokenCounter).increment();
+        doThrow(new IllegalStateException("timer broken")).when(brokenTimer).record(anyLong(), any());
+        var brokenRegistry = new SimpleMeterRegistry() {
+            @Override
+            protected Counter newCounter(Meter.Id id) {
+                return brokenCounter;
+            }
+
+            @Override
+            protected Timer newTimer(Meter.Id id, DistributionStatisticConfig cfg, PauseDetector pause) {
+                return brokenTimer;
+            }
+        };
+        try (var resilient = new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, brokenRegistry, true, 1, 1, 2000L, 1)) {
+            var current = state(false, false, false, false, 0);
+            stubValidPrerequisites(current);
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+            when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+                return true;
+            });
+            var pool = Executors.newSingleThreadExecutor();
+            try {
+                var first = pool.submit(() -> runAsBuyer(() -> resilient.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertThrows(CouponClaimThrottledException.class,
+                        () -> resilient.expedite(TEMPLATE_ID, "other-key", OTHER_ORDER_ID));
+                release.countDown();
+                assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+            }
+            resilient.close();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), resilient.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(0, resilient.inFlightCount());
+            assertEquals(0, resilient.entryInFlightCount());
+        } finally {
+            brokenRegistry.close();
+        }
+    }
+
+    @Test
+    void deliveryWaitDeferralReturnsPendingWithoutCancelingOrDuplicatingWork() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 1500L, 4, 80L);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        stubValidPrerequisites(current, OTHER_ORDER_ID);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var deliveries = new AtomicInteger();
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            deliveries.incrementAndGet();
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), first.get(5, TimeUnit.SECONDS));
+            assertEquals(1.0, counter("wait_deferred"));
+            assertEquals(0.0, counter("timeout"));
+            assertEquals(1, service.inFlightCount());
+            assertEquals(0, service.entryInFlightCount());
+
+            var second = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, OTHER_ORDER_ID)));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), second.get(5, TimeUnit.SECONDS));
+            assertEquals(1.0, counter("coalesced"));
+            assertEquals(2.0, counter("wait_deferred"));
+            assertEquals(0.0, counter("timeout"));
+            assertEquals(1, service.inFlightCount());
+            assertEquals(1, deliveries.get());
+
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (service.inFlightCount() > 0 && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            }
+            assertEquals(0, service.inFlightCount());
+            assertEquals(1.0, counter("delivered"));
+            assertEquals(1, deliveries.get());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void deliveryWaitBudgetSubtractsRequestElapsedAndNeverHidesFullTimeout() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 1500L, 4, 60L);
+        var current = state(false, false, false, false, 0);
+        var release = new CountDownLatch(1);
+        var entered = new CountDownLatch(1);
+        when(issues.templateSummary(TEMPLATE_ID)).thenReturn(new TemplateSummary(TEMPLATE_ID, MERCHANT_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(current);
+        when(snapshots.decode(current.issue())).thenReturn(validSnapshot());
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenAnswer(call -> {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(90));
+            return R.ok(order(ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+        });
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+
+        try {
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(1.0, counter("wait_deferred"));
+            assertEquals(0.0, counter("timeout"));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (service.inFlightCount() > 0 && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            }
+        }
+
+        MeterRegistry fullTimeoutRegistry = new SimpleMeterRegistry();
+        var fullTimeoutRelease = new CountDownLatch(1);
+        var fullTimeoutEntered = new CountDownLatch(1);
+        try (var tight = new CouponIssueExpediteService(
+                issues, snapshots, delivery, orderFeignClient, fullTimeoutRegistry, true, 1, 1, 120L, 4, 50L)) {
+            when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID)).thenAnswer(call -> {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(150));
+                return R.ok(order(OTHER_ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+            });
+            when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+                fullTimeoutEntered.countDown();
+                assertTrue(fullTimeoutRelease.await(5, TimeUnit.SECONDS));
+                return true;
+            });
+
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), tight.expedite(TEMPLATE_ID, KEY, OTHER_ORDER_ID));
+            assertEquals(1.0, fullTimeoutRegistry.get(CouponIssueExpediteService.OPERATIONS_METRIC)
+                    .tag("outcome", "timeout").counter().count());
+            assertEquals(0.0, fullTimeoutRegistry.get(CouponIssueExpediteService.OPERATIONS_METRIC)
+                    .tag("outcome", "wait_deferred").counter().count());
+            assertTrue(fullTimeoutEntered.await(5, TimeUnit.SECONDS));
+        } finally {
+            fullTimeoutRelease.countDown();
+            fullTimeoutRegistry.close();
+        }
+    }
+
+    @Test
+    void deliveryWaitIsCappedAtTimeoutAndRejectsNonPositiveValue() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> newService(true, 1, 1, 1000L, 4, 0L));
+        assertThrows(IllegalArgumentException.class, () -> newService(true, 1, 1, 1000L, 4, -5L));
+
+        service.close();
+        service = newService(true, 1, 1, 100L, 4, 1500L);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+
+        try {
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(1.0, counter("timeout"));
+            assertEquals(0.0, counter("wait_deferred"));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (service.inFlightCount() > 0 && System.nanoTime() < deadline) {
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(5));
+            }
+        }
+    }
+
+    @Test
+    void entryTimeoutKeepsThrottledSemanticsWithoutUnconfirmedReceipt() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 200L, 4, 40L);
+        var lookupEntered = new CountDownLatch(1);
+        var lookupRelease = new CountDownLatch(1);
+        when(issues.templateSummary(TEMPLATE_ID)).thenAnswer(call -> {
+            lookupEntered.countDown();
+            assertTrue(lookupRelease.await(5, TimeUnit.SECONDS));
+            return null;
+        });
+
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var leader = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(lookupEntered.await(5, TimeUnit.SECONDS));
+
+            assertThrows(CouponClaimThrottledException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+            assertEquals(1.0, counter("coalesced"));
+            assertEquals(1.0, counter("timeout"));
+            assertEquals(0.0, counter("wait_deferred"));
+
+            lookupRelease.countDown();
+            assertThrows(Exception.class, () -> leader.get(5, TimeUnit.SECONDS));
+        } finally {
+            lookupRelease.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
         }
     }
 

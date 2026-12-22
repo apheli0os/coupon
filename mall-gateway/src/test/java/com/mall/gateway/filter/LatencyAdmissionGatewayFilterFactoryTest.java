@@ -1,6 +1,8 @@
 package com.mall.gateway.filter;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.micrometer.core.instrument.MockClock;
+import io.micrometer.core.instrument.simple.SimpleConfig;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -179,6 +181,143 @@ class LatencyAdmissionGatewayFilterFactoryTest {
     }
 
     @Test
+    void singleActivityPressureDoesNotAlsoCutSiblingBudget() {
+        var clock = new MockClock();
+        try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            config.setActivityInitial(5);
+            config.setActivityMaximum(6);
+            config.setWindow(Duration.ofSeconds(2));
+            var filter = factory.apply(config);
+            for (int i = 0; i < 100; i++) {
+                filter.filter(buy("/api/seckill/42/buy"), exchange -> {
+                    exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+                    return Mono.empty();
+                }).block();
+            }
+            clock.add(Duration.ofSeconds(2));
+            assertEquals(8.0, registry.get("mall.gateway.adaptive.limit").gauge().value());
+            var held = new ArrayList<Disposable>();
+            try {
+                for (int i = 0; i < 4; i++) {
+                    held.add(filter.filter(buy("/api/seckill/42/buy"), exchange -> Mono.never()).subscribe());
+                }
+                var hot = buy("/api/seckill/42/buy");
+                filter.filter(hot, exchange -> Mono.error(new AssertionError())).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, hot.getResponse().getStatusCode());
+                for (int i = 0; i < 4; i++) {
+                    held.add(filter.filter(buy("/api/seckill/43/buy"), exchange -> Mono.never()).subscribe());
+                }
+                assertEquals(8.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+            } finally {
+                held.forEach(Disposable::dispose);
+            }
+        }
+    }
+
+    @Test
+    void shadowCountsEachWouldRejectOnceAndKeepsHardLimitsAndBacklogProtection() {
+        try (var registry = new SimpleMeterRegistry()) {
+            KafkaBacklogGuard guard = mock(KafkaBacklogGuard.class);
+            when(guard.admitting()).thenReturn(true);
+            var beans = new StaticListableBeanFactory();
+            beans.addBean("guard", guard);
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    beans.getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            config.setMode("shadow");
+            config.setCheckBacklog(true);
+            config.setMinimum(2);
+            config.setInitial(3);
+            config.setMaximum(5);
+            config.setActivityInitial(2);
+            config.setActivityMaximum(4);
+            var filter = factory.apply(config);
+            assertEquals(1.0, registry.get("mall.gateway.adaptive.mode").tag("mode", "shadow").gauge().value());
+            assertEquals(0.0, registry.get("mall.gateway.adaptive.enforcing").gauge().value());
+            var held = new ArrayList<Disposable>();
+            try {
+                for (int id : new int[]{42, 42, 42, 42, 43}) {
+                    var request = buy("/api/seckill/" + id + "/buy");
+                    held.add(filter.filter(request, exchange -> Mono.never()).subscribe());
+                    assertNull(request.getResponse().getStatusCode());
+                }
+                assertEquals(5.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+                for (int id : new int[]{42, 44}) {
+                    var request = buy("/api/seckill/" + id + "/buy");
+                    filter.filter(request, exchange -> Mono.error(new AssertionError())).block();
+                    assertEquals(HttpStatus.TOO_MANY_REQUESTS, request.getResponse().getStatusCode());
+                }
+            } finally {
+                held.forEach(Disposable::dispose);
+            }
+            assertEquals(2.0, registry.get("mall.gateway.adaptive.would.reject").tag("scope", "activity").counter().count());
+            assertEquals(1.0, registry.get("mall.gateway.adaptive.would.reject").tag("scope", "route").counter().count());
+            assertEquals(2.0, registry.get("mall.gateway.adaptive.rejected").tag("reason", "concurrency").counter().count());
+            assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+            when(guard.admitting()).thenReturn(false);
+            var blocked = buy("/api/seckill/42/buy");
+            filter.filter(blocked, exchange -> Mono.error(new AssertionError())).block();
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, blocked.getResponse().getStatusCode());
+            assertEquals(1.0, registry.get("mall.gateway.adaptive.rejected").tag("reason", "backlog").counter().count());
+            config.setMode("disabled");
+            assertThrows(IllegalArgumentException.class, () -> factory.apply(config));
+        }
+    }
+
+    @Test
+    void sharedWriteBudgetTracksDownstreamRejectionsAndLeavesRoomForAnotherActivity() {
+        var clock = new MockClock();
+        try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            config.setInitial(6);
+            config.setActivityInitial(5);
+            config.setActivityMaximum(7);
+            config.setWindow(Duration.ofSeconds(2));
+            var filter = factory.apply(config);
+            var limit = registry.get("mall.gateway.adaptive.limit").tag("route", "seckill-buy").gauge();
+            assertEquals(6.0, limit.value());
+            for (int i = 0; i < 100; i++) {
+                var rejected = buy("/api/seckill/" + (100 + i) + "/buy");
+                filter.filter(rejected, exchange -> {
+                    exchange.getResponse().setStatusCode(HttpStatus.OK);
+                    exchange.getResponse().getHeaders().set("X-Mall-Business-Code", "429");
+                    return Mono.empty();
+                }).block();
+                assertEquals(HttpStatus.OK, rejected.getResponse().getStatusCode());
+            }
+            clock.add(Duration.ofSeconds(2));
+            assertEquals(4.0, limit.value());
+            var pending = new ArrayList<Disposable>();
+            try {
+                for (int i = 0; i < 3; i++) {
+                    pending.add(filter.filter(buy("/api/seckill/42/buy"), exchange -> Mono.never()).subscribe());
+                }
+                var hot = buy("/api/seckill/42/buy");
+                filter.filter(hot, exchange -> Mono.error(new AssertionError())).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, hot.getResponse().getStatusCode());
+                var sibling = buy("/api/seckill/43/buy");
+                pending.add(filter.filter(sibling, exchange -> Mono.never()).subscribe());
+                assertNull(sibling.getResponse().getStatusCode());
+                var overflow = buy("/api/seckill/44/buy");
+                filter.filter(overflow, exchange -> Mono.error(new AssertionError())).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, overflow.getResponse().getStatusCode());
+                for (String scope : new String[]{"activity", "route"}) {
+                    assertEquals(1.0, registry.get("mall.gateway.adaptive.saturated").tag("scope", scope).counter().count());
+                }
+                assertEquals(2.0, registry.get("mall.gateway.adaptive.rejected").tag("reason", "concurrency").counter().count());
+            } finally {
+                pending.forEach(Disposable::dispose);
+            }
+            assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+        }
+    }
+
+    @Test
     void explicitActivityPolicyReservesRouteCapacityForASibling() {
         var registry = new SimpleMeterRegistry();
         try {
@@ -305,11 +444,12 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         assertEquals("seckill-buy-route", yaml.getProperty(buy + ".id"));
         assertEquals("lb://mall-seckill-service", yaml.getProperty(buy + ".uri"));
         assertEquals("RequestRateLimiter", yaml.getProperty(buy + ".filters[0].name"));
+        assertEquals("${GATEWAY_ADAPTIVE_MODE:enforce}", yaml.getProperty(buy + ".filters[1].args.mode"));
         String admission = buy + ".filters[1].args.";
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}", yaml.getProperty(admission + "initial"));
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_MAX:768}", yaml.getProperty(admission + "maximum"));
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:256}", yaml.getProperty(admission + "activityInitial"));
-        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}", yaml.getProperty(admission + "activityMaximum"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_INITIAL:96}", yaml.getProperty(admission + "initial"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_MAX:128}", yaml.getProperty(admission + "maximum"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:64}", yaml.getProperty(admission + "activityInitial"));
+        assertEquals("${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:96}", yaml.getProperty(admission + "activityMaximum"));
         assertEquals("seckillBuyCb", yaml.getProperty(buy + ".filters[2].args.name"));
         assertEquals("seckill-read-route", yaml.getProperty(read + ".id"));
         assertEquals("lb://mall-seckill-query", yaml.getProperty(read + ".uri"));
@@ -328,6 +468,8 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         "ON_COMPLETE, 201, 0, SUCCESS",
         "ON_COMPLETE, , , SUCCESS",
         "ON_COMPLETE, 200, 500, FAILURE",
+        "ON_COMPLETE, 200, 429, FAILURE",
+        "ON_COMPLETE, 429, 429, FAILURE",
         "ON_COMPLETE, 200, 9002, FAILURE",
         "ON_COMPLETE, 200, 2004, NEUTRAL",
         "ON_COMPLETE, 200, 2005, NEUTRAL",

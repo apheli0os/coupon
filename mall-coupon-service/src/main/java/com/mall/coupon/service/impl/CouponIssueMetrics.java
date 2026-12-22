@@ -41,7 +41,7 @@ public final class CouponIssueMetrics {
         Gauge.builder("mall.coupon.issue.sample.duration.ms", this, view -> view.sampleDuration).register(registry);
         Gauge.builder("mall.coupon.issue.sample.timestamp.seconds", this, view -> view.sampledAt).register(registry);
         for (var outcome : List.of("accepted", "key_reused", "delivered", "replayed", "conflict", "dispatch_failed",
-                "cleanup_failed", "recovery_error", "retry", "sampling_error", "reindexed", "throttled",
+                "cleanup_failed", "recovery_error", "retry", "sampling_error", "reindexed", "throttled", "sentinel_rejected",
                 "admission_overflow", "admission_timeout", "admission_split", "admission_wallet_failed", "shard_failed",
                 "confirmation_clock_deferred", "confirmation_clock_rescheduled", "recovery_clock_rescheduled")) {
             counters.put(outcome, registry.counter("mall.coupon.issue.operations", "outcome", outcome));

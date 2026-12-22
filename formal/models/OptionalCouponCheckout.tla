@@ -7,7 +7,7 @@ Due == IF bound THEN 70 ELSE 80
 
 Init ==
     /\ order = "new" /\ claim = "none"
-    /\ wallet = FALSE /\ fast = FALSE /\ bound = FALSE
+    /\ wallet = FALSE /\ fast = "idle" /\ bound = FALSE
     /\ choice = "none" /\ shown = 0 /\ charge = 0 /\ commits = 0
 
 Buy ==
@@ -29,8 +29,21 @@ ChooseCoupon ==
 
 Expedite ==
     /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
-    /\ ~fast /\ charge = 0
-    /\ fast' = TRUE
+    /\ fast = "idle" /\ charge = 0
+    /\ fast' = "active"
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+ExpediteThrottled ==
+    /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
+    /\ fast = "idle" /\ charge = 0
+    /\ fast' = "throttled"
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+QueryReceipt ==
+    /\ order = "open" /\ choice = "coupon" /\ charge = 0
+    /\ claim \in {"pending", "delivered"}
+    /\ fast = "throttled"
+    /\ fast' = "idle"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 Materialize ==
@@ -44,8 +57,8 @@ ConfirmDelivery ==
     /\ UNCHANGED <<order, wallet, fast, choice, bound, shown, charge>>
 
 FinishFast ==
-    /\ fast
-    /\ fast' = FALSE
+    /\ fast = "active"
+    /\ fast' = "idle"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 ChoosePlain ==
@@ -80,16 +93,21 @@ Close ==
     /\ order' = IF charge = 0 THEN "closed" ELSE "refundDue"
     /\ UNCHANGED <<claim, wallet, fast, choice, bound, shown, charge, commits>>
 
-Next == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ Materialize \/ ConfirmDelivery
-        \/ FinishFast \/ ChoosePlain \/ Bind \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close
-Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery) /\ WF_vars(FinishFast)
+Next == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ ExpediteThrottled \/ QueryReceipt
+        \/ Materialize \/ ConfirmDelivery \/ FinishFast \/ ChoosePlain \/ Bind
+        \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close
+Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery)
+        /\ WF_vars(FinishFast) /\ WF_vars(QueryReceipt)
 
 NoDoubleCredit == commits = (IF claim = "delivered" THEN 1 ELSE 0)
 PaidOnlyAsConfirmed == charge > 0 => (charge = shown /\ charge = Due /\ (bound = (choice = "coupon")))
 BindingRequiresWallet == bound => (wallet /\ claim \in {"existing", "delivered"})
 NoCouponDependency == order = "new" => ENABLED Buy
 PlainCheckoutAvailable == (order = "open" /\ ~bound /\ charge = 0) => ENABLED ChoosePlain
-NoSilentBinding == [][(Materialize \/ ConfirmDelivery \/ FinishFast) => UNCHANGED <<bound, choice, shown, charge>>]_vars
+ThrottledCanQuery ==
+    (fast = "throttled" /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
+        => ENABLED QueryReceipt
+NoSilentBinding == [][(Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ FinishFast \/ QueryReceipt) => UNCHANGED <<bound, choice, shown, charge>>]_vars
 NoLatePriceChange == [][charge > 0 => UNCHANGED <<bound, charge, shown>>]_vars
 NoLostClaim == (claim = "pending") ~> (claim = "delivered")
 ====

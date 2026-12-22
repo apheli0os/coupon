@@ -14,10 +14,12 @@ VARIABLES
   inFlight,
   waiters,
   timedOut,
+  waitDeferred,
   budgetUsed,
   wallet,
   evicted,
-  credited
+  credited,
+  lastRejection
 
 vars == <<
   issueState,
@@ -30,10 +32,12 @@ vars == <<
   inFlight,
   waiters,
   timedOut,
+  waitDeferred,
   budgetUsed,
   wallet,
   evicted,
-  credited
+  credited,
+  lastRejection
 >>
 
 Init ==
@@ -47,10 +51,12 @@ Init ==
   /\ inFlight = FALSE
   /\ waiters = 0
   /\ timedOut = FALSE
+  /\ waitDeferred = FALSE
   /\ budgetUsed = 0
   /\ wallet = FALSE
   /\ evicted = FALSE
   /\ credited = 0
+  /\ lastRejection = "NONE"
 
 RecoveryLease ==
   /\ issueState = "PENDING"
@@ -60,12 +66,12 @@ RecoveryLease ==
   /\ ~clockDeferred
   /\ ~quarantined
   /\ recoveryLeased' = TRUE
-  /\ UNCHANGED <<issueState, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 RecoveryExpire ==
   /\ recoveryLeased
   /\ recoveryLeased' = FALSE
-  /\ UNCHANGED <<issueState, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 RecoveryQuarantine ==
   /\ recoveryLeased
@@ -73,7 +79,7 @@ RecoveryQuarantine ==
   /\ ~quarantined
   /\ quarantined' = TRUE
   /\ recoveryLeased' = FALSE
-  /\ UNCHANGED <<issueState, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 OtherInstanceAcquire ==
   /\ issueState = "PENDING"
@@ -83,23 +89,23 @@ OtherInstanceAcquire ==
   /\ ~clockDeferred
   /\ ~quarantined
   /\ otherLeaseActive' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 OtherInstanceRelease ==
   /\ otherLeaseActive
   /\ otherLeaseActive' = FALSE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ClockRollback ==
   /\ issueState = "PENDING"
   /\ ~clockDeferred
   /\ clockDeferred' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ClockRecover ==
   /\ clockDeferred
   /\ clockDeferred' = FALSE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ExpediteStart ==
   /\ issueState = "PENDING"
@@ -114,7 +120,7 @@ ExpediteStart ==
   /\ leaseOwned' = FALSE
   /\ waiters' = 1
   /\ budgetUsed' = budgetUsed + 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, timedOut, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, timedOut, waitDeferred, wallet, evicted, credited, lastRejection>>
 
 ExpediteAcquireLease ==
   /\ inFlight
@@ -127,7 +133,7 @@ ExpediteAcquireLease ==
   /\ ~otherLeaseActive
   /\ leaseOwned' = TRUE
   /\ expediteLeased' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ExpediteAcquireError ==
   /\ inFlight
@@ -135,8 +141,9 @@ ExpediteAcquireError ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, wallet, evicted, credited, lastRejection>>
 
 ExpediteAcquireBlocked ==
   /\ inFlight
@@ -145,26 +152,40 @@ ExpediteAcquireBlocked ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, wallet, evicted, credited, lastRejection>>
 
 ExpediteCoalesce ==
   /\ inFlight
   /\ waiters < MaxWaiters
   /\ waiters' = waiters + 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
-ExpediteReject ==
+ExpediteRejectEntryPermit ==
+  /\ issueState = "PENDING"
+  /\ lastRejection' = "ENTRY_PERMIT"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
+ExpediteRejectWorkerQueue ==
   /\ issueState = "PENDING"
   /\ budgetUsed = MaxBudget
-  /\ UNCHANGED vars
+  /\ lastRejection' = "WORKER_QUEUE"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
 ExpediteTimeout ==
   /\ inFlight
   /\ waiters > 0
   /\ waiters' = waiters - 1
   /\ timedOut' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
+
+ExpediteWaitDefer ==
+  /\ inFlight
+  /\ waiters > 0
+  /\ waiters' = waiters - 1
+  /\ waitDeferred' = TRUE
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, timedOut, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ExpediteMaterialize ==
   /\ inFlight
@@ -174,7 +195,7 @@ ExpediteMaterialize ==
   /\ ~quarantined
   /\ ~wallet
   /\ wallet' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, evicted, credited, lastRejection>>
 
 ExpediteEvict ==
   /\ inFlight
@@ -185,7 +206,7 @@ ExpediteEvict ==
   /\ wallet
   /\ ~evicted
   /\ evicted' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, credited, lastRejection>>
 
 ExpediteConfirm ==
   /\ inFlight
@@ -203,8 +224,9 @@ ExpediteConfirm ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted>>
+  /\ UNCHANGED <<recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, lastRejection>>
 
 ExpediteClockDefer ==
   /\ inFlight
@@ -216,8 +238,9 @@ ExpediteClockDefer ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited, lastRejection>>
 
 ExpediteConflict ==
   /\ inFlight
@@ -230,8 +253,9 @@ ExpediteConflict ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, clockDeferred, otherLeaseActive, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, clockDeferred, otherLeaseActive, wallet, evicted, credited, lastRejection>>
 
 ExpediteFailRelease ==
   /\ inFlight
@@ -242,8 +266,9 @@ ExpediteFailRelease ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited, lastRejection>>
 
 ExpediteFailKeepLease ==
   /\ inFlight
@@ -253,14 +278,15 @@ ExpediteFailKeepLease ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, wallet, evicted, credited, lastRejection>>
 
 ExpediteLeaseExpire ==
   /\ expediteLeased
   /\ ~inFlight
   /\ expediteLeased' = FALSE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ExpediteFinishAfterExternal ==
   /\ inFlight
@@ -268,21 +294,22 @@ ExpediteFinishAfterExternal ==
   /\ inFlight' = FALSE
   /\ waiters' = 0
   /\ timedOut' = FALSE
+  /\ waitDeferred' = FALSE
   /\ leaseOwned' = FALSE
   /\ expediteLeased' = FALSE
   /\ budgetUsed' = budgetUsed - 1
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, otherLeaseActive, wallet, evicted, credited, lastRejection>>
 
 KafkaMaterialize ==
   /\ ~wallet
   /\ wallet' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, evicted, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, evicted, credited, lastRejection>>
 
 KafkaEvict ==
   /\ wallet
   /\ ~evicted
   /\ evicted' = TRUE
-  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, budgetUsed, wallet, credited>>
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, credited, lastRejection>>
 
 KafkaConfirm ==
   /\ issueState = "PENDING"
@@ -296,7 +323,7 @@ KafkaConfirm ==
   /\ expediteLeased' = FALSE
   /\ otherLeaseActive' = FALSE
   /\ leaseOwned' = FALSE
-  /\ UNCHANGED <<quarantined, clockDeferred, inFlight, waiters, timedOut, budgetUsed, wallet, evicted>>
+  /\ UNCHANGED <<quarantined, clockDeferred, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, lastRejection>>
 
 KafkaReplayAfterDelivered ==
   /\ issueState = "DELIVERED"
@@ -317,8 +344,10 @@ Next ==
   \/ ExpediteAcquireError
   \/ ExpediteAcquireBlocked
   \/ ExpediteCoalesce
-  \/ ExpediteReject
+  \/ ExpediteRejectEntryPermit
+  \/ ExpediteRejectWorkerQueue
   \/ ExpediteTimeout
+  \/ ExpediteWaitDefer
   \/ ExpediteMaterialize
   \/ ExpediteEvict
   \/ ExpediteConfirm
@@ -346,10 +375,12 @@ TypeOk ==
   /\ inFlight \in BOOLEAN
   /\ waiters \in 0..MaxWaiters
   /\ timedOut \in BOOLEAN
+  /\ waitDeferred \in BOOLEAN
   /\ budgetUsed \in 0..MaxBudget
   /\ wallet \in BOOLEAN
   /\ evicted \in BOOLEAN
   /\ credited \in 0..2
+  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE"}
 
 DeliveredAtMostOnce == credited <= 1
 
@@ -367,6 +398,8 @@ LeaseOwnedImpliesHeld ==
 
 TimeoutKeepsInFlight == timedOut => inFlight
 
+WaitDeferKeepsInFlight == waitDeferred => inFlight
+
 BudgetBounded == budgetUsed <= MaxBudget
 
 BudgetMatchesInFlight == budgetUsed = IF inFlight THEN 1 ELSE 0
@@ -383,4 +416,20 @@ AcquireErrorNeverReleases ==
       => (expediteLeased' = expediteLeased
           /\ otherLeaseActive' = otherLeaseActive
           /\ recoveryLeased' = recoveryLeased))]_vars
+
+RejectionPreservesIssueAndBudget ==
+  [][((lastRejection' # lastRejection) /\ (lastRejection' \in {"ENTRY_PERMIT", "WORKER_QUEUE"}))
+      => (credited' = credited
+          /\ budgetUsed' = budgetUsed
+          /\ issueState' = issueState
+          /\ inFlight' = inFlight
+          /\ leaseOwned' = leaseOwned)]_vars
+
+WaitDeferPreservesWorkAndBudget ==
+  [][(waitDeferred' /\ ~waitDeferred)
+      => (inFlight'
+          /\ budgetUsed' = budgetUsed
+          /\ issueState' = issueState
+          /\ credited' = credited
+          /\ timedOut' = timedOut)]_vars
 ====

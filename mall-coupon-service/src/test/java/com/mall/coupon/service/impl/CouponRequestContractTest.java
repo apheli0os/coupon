@@ -139,6 +139,8 @@ class CouponRequestContractTest {
             verify(kafka).send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, Long.toString(ID), message);
             assertEquals(2, registry.get("mall.coupon.issue.operations").tag("outcome", "key_reused").counter().count());
             assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "throttled").counter().count());
+            assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "admission_overflow").counter().count());
+            assertEquals(0, registry.get("mall.coupon.issue.operations").tag("outcome", "sentinel_rejected").counter().count());
             var sizes = registry.get("mall.coupon.issue.batch.size").tag("phase", "admission").summary();
             assertEquals(2, sizes.count());
             assertEquals(3, sizes.totalAmount());
@@ -178,5 +180,8 @@ class CouponRequestContractTest {
         assertEquals(401, assertThrows(BizException.class, () -> requests.lookup(44, "A")).getCode());
         assertEquals(429, assertThrows(BizException.class, () -> requests.blocked(44, "A", null)).getCode());
         assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "throttled").counter().count());
+        assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "sentinel_rejected").counter().count());
+        assertEquals(0, registry.get("mall.coupon.issue.operations").tag("outcome", "admission_overflow").counter().count());
+        assertEquals(0, registry.get("mall.coupon.issue.operations").tag("outcome", "admission_timeout").counter().count());
     }
 }

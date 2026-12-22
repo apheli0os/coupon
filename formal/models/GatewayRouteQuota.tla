@@ -4,9 +4,11 @@ EXTENDS Naturals
 Gateways == {"g1", "g2"}
 Routes == {"buy", "query"}
 Principals == {<<"user", "1">>, <<"user", "2">>, <<"ip", "1">>}
-Wallets == Routes \X Principals
+ExpediteBuyer == <<"user", "1">>
+Wallets == (Routes \X Principals) \cup {<<"expedite", ExpediteBuyer>>}
 Key(route, principal) == <<route, principal>>
-Burst(route) == IF route = "buy" THEN 1 ELSE 2
+Burst(route) == CASE route = "buy" -> 1 [] route = "expedite" -> 6 [] OTHER -> 2
+RefillSize(route) == IF route = "expedite" THEN 3 ELSE 1
 
 VARIABLES tokens, outstanding, last
 vars == <<tokens, outstanding, last>>
@@ -17,7 +19,7 @@ Init ==
 
 Request(g, r, p) ==
   LET key == Key(r, p)
-      allow == IF r \in Routes THEN tokens[key] > 0 ELSE FALSE
+      allow == IF key \in Wallets THEN tokens[key] > 0 ELSE FALSE
   IN /\ last' = [gateway |-> g, route |-> r, principal |-> p, outcome |-> IF allow THEN "admit" ELSE "deny"]
      /\ IF allow
         THEN /\ tokens' = [tokens EXCEPT ![key] = @ - 1]
@@ -26,14 +28,18 @@ Request(g, r, p) ==
 
 Refill(r, p) ==
   LET key == Key(r, p)
+      missing == Burst(r) - tokens[key]
+      added == IF missing < RefillSize(r) THEN missing ELSE RefillSize(r)
   IN /\ tokens[key] < Burst(r)
-     /\ tokens' = [tokens EXCEPT ![key] = @ + 1]
-     /\ outstanding' = [outstanding EXCEPT ![<<r, p>>] = @ - 1]
+     /\ tokens' = [tokens EXCEPT ![key] = @ + added]
+     /\ outstanding' = [outstanding EXCEPT ![<<r, p>>] = @ - added]
      /\ last' = [gateway |-> "none", route |-> r, principal |-> p, outcome |-> "refill"]
 
 Next ==
   \/ \E g \in Gateways, r \in Routes \cup {"unmatched"}, p \in Principals : Request(g, r, p)
   \/ \E r \in Routes, p \in Principals : Refill(r, p)
+  \/ \E g \in Gateways : Request(g, "expedite", ExpediteBuyer)
+  \/ Refill("expedite", ExpediteBuyer)
 Spec == Init /\ [][Next]_vars
 
 SharedBudget ==

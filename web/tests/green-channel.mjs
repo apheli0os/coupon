@@ -196,6 +196,7 @@ test('expediteClaimReceipt and payOrderConfirmed enforce exact HTTP contracts wi
   const payCall = h.calls[1]
   assert.equal(payCall.method, 'POST')
   assert.equal(payCall.path, '/api/orders/ORD-2026-AB12/pay-confirmed')
+  assert.deepEqual(payCall.params, { receiptVersion: '2' })
   assert.deepEqual(JSON.parse(payCall.bodyText), { expectedPayAmount: '12.30', expectedCouponId: 'NONE' })
 
   await assert.rejects(
@@ -806,4 +807,259 @@ test('SeckillView loads templates lazily with search/pagination and OrdersView u
   assert.match(ordersSrc, /openQuoteSafe/)
   assert.match(ordersSrc, /startExpedite/)
   assert.match(ordersSrc, /startRefreshReceipt/)
+  assert.match(ordersSrc, /order\.status !== 0 && order\.status !== 3/)
+  assert.match(ordersSrc, /已扣款，商户确认中，请勿重复支付。/)
+  assert.match(ordersSrc, /order\.value\?\.status !== 0/)
+})
+
+test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty data, and rejects malformed or mismatched receipts', async t => {
+  const cases = [
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' }, kind: 'warning', pattern: /已扣款，商户确认中/ },
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PAID' }, kind: 'success', pattern: /^支付成功$/ },
+    { body: null, kind: 'success', pattern: /^支付成功$/ },
+    { body: { orderId: 'OTHER-ORDER', paymentStatus: 'CAPTURED', merchantStatus: 'PAID' }, kind: 'warning', pattern: /未确认/ },
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'FAILED', merchantStatus: 'PENDING' }, kind: 'warning', pattern: /未确认/ },
+  ]
+  let idx = 0
+  const h = setupHarness(t, () => jsonResponse(cases[idx].body))
+  const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+  const page = h.scope.run(() => useOrderSession(h.auth))
+  const refreshes = []
+  const listRefreshes = []
+  const notices = []
+  const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+    refreshOrder: async id => { refreshes.push(id) },
+    refreshList: async () => { listRefreshes.push(1) },
+    onNotify: (kind, text) => { notices.push([kind, text]) },
+  }))
+  for (idx = 0; idx < cases.length; idx++) {
+    const before = h.calls.length
+    assert.equal(pay.requestPayConfirm(), true)
+    await pay.confirmPay()
+    assert.equal(h.calls.length, before + 1)
+    assert.deepEqual(h.calls[before].params, { receiptVersion: '2' })
+    assert.equal(pay.confirmVisible.value, false)
+    assert.equal(notices.at(-1)[0], cases[idx].kind)
+    assert.match(notices.at(-1)[1], cases[idx].pattern)
+    if (cases[idx].kind !== 'success') assert.doesNotMatch(notices.at(-1)[1], /支付成功/)
+    assert.equal(refreshes.length, before + 1)
+    assert.equal(listRefreshes.length, before + 1)
+  }
+})
+
+test('late PENDING payment receipt after account switch or dispose is ignored without toast or refresh', async t => {
+  for (const trigger of ['account', 'dispose']) {
+    const gate = deferred()
+    const h = setupHarness(t, async () => {
+      await gate.promise
+      return jsonResponse({ orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' })
+    })
+    const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+    const page = h.scope.run(() => useOrderSession(h.auth))
+    const refreshes = []
+    const listRefreshes = []
+    const notices = []
+    const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+      refreshOrder: async id => { refreshes.push(id) },
+      refreshList: async () => { listRefreshes.push(1) },
+      onNotify: (kind, text) => { notices.push([kind, text]) },
+    }))
+    assert.equal(pay.requestPayConfirm(), true)
+    const inflight = pay.confirmPay()
+    await settle()
+    if (trigger === 'account') h.switchUser('2002')
+    else h.scope.stop()
+    gate.resolve()
+    await inflight
+    assert.deepEqual(notices, [], trigger)
+    assert.deepEqual(refreshes, [], trigger)
+    assert.deepEqual(listRefreshes, [], trigger)
+    h.scope.stop()
+  }
+})
+
+const throttledResponse = () => new Response(JSON.stringify({ code: 429, data: null, message: '加速通道繁忙' }), {
+  status: 200,
+  headers: { 'Content-Type': 'application/json' },
+})
+
+const availableQuote = () => ({
+  availableCoupons: [{
+    userCouponId,
+    templateId,
+    couponName: '满100减20',
+    type: 1,
+    discountValue: 20,
+    threshold: 100,
+    target: 0,
+    expireTime: '2026-12-31T00:00:00',
+    discountAmount: 20,
+    payAmount: 80,
+    available: true,
+  }],
+  unavailableCoupons: [],
+})
+
+function assertNoMutationCalls(calls, label) {
+  assert.equal(calls.filter(c => c.path.endsWith('/expedite')).length, 1, label)
+  assert.equal(calls.filter(c => c.path.endsWith('/apply-coupon')).length, 0, label)
+  assert.equal(calls.filter(c => c.path.endsWith('/pay-confirmed')).length, 0, label)
+}
+
+test('expedite HTTP 200 code 429 falls back to read-only polling with original key until delivered', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let receiptCalls = 0
+  const h = setupHarness(t, call => {
+    if (call.path.endsWith('/expedite')) return throttledResponse()
+    if (call.path.endsWith('/receipt')) {
+      receiptCalls++
+      return jsonResponse(receiptCalls === 1 ? pendingReceipt : deliveredReceipt)
+    }
+    if (call.path === '/api/coupon/quote') return jsonResponse(availableQuote())
+    return jsonResponse(null)
+  })
+  h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+  const order = ref(makeOrder())
+  const green = h.scope.run(() => useOrderGreenChannel(h.auth, order, ref(false), async () => {}))
+  await green.expedite(templateId)
+  assert.equal(green.status.value, 'polling')
+  assert.equal(h.calls.filter(c => c.path.endsWith('/expedite'))[0].key, originalKey)
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 0)
+  assertNoMutationCalls(h.calls, 'initial')
+
+  t.mock.timers.tick(800)
+  await settle()
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 1)
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt'))[0].key, originalKey)
+  assert.equal(green.status.value, 'polling')
+
+  t.mock.timers.tick(1600)
+  await settle()
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 2)
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt'))[1].key, originalKey)
+  assert.equal(h.calls.filter(c => c.path === '/api/coupon/quote').length, 1)
+  assertNoMutationCalls(h.calls, 'delivered')
+  assert.equal(order.value.couponId, undefined)
+  assert.equal(green.status.value, 'ready')
+  assert.equal(green.readyQuote.value.payAmount, 80)
+  assert.equal(h.readClaim(buyer, templateId).receipt.state, 'DELIVERED')
+})
+
+test('expedite HTTP 200 code 429 stops polling after bounded pending budget', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = setupHarness(t, call => {
+    if (call.path.endsWith('/expedite')) return throttledResponse()
+    if (call.path.endsWith('/receipt')) return jsonResponse(pendingReceipt)
+    return jsonResponse(null)
+  })
+  h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+  const green = h.scope.run(() => useOrderGreenChannel(h.auth, ref(makeOrder()), ref(false), async () => {}))
+  await green.expedite(templateId)
+  assert.equal(green.status.value, 'polling')
+
+  const delays = [800, 1600, 3200, 6000]
+  for (let i = 0; i < delays.length; i++) {
+    t.mock.timers.tick(delays[i])
+    await settle()
+    assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, i + 1)
+    assert.equal(h.calls.filter(c => c.path.endsWith('/receipt'))[i].key, originalKey)
+  }
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(10000)
+    await settle()
+  }
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 4)
+  assertNoMutationCalls(h.calls, 'exhausted')
+  assert.equal(green.status.value, 'waiting')
+})
+
+test('expedite HTTP 200 code 429 polling cancels on account switch, order switch, skip, and scope dispose', async t => {
+  for (const trigger of ['account', 'order', 'skip', 'dispose']) {
+    await t.test(trigger, async sub => {
+      sub.mock.timers.enable({ apis: ['setTimeout'] })
+      const h = setupHarness(sub, call => {
+        if (call.path.endsWith('/expedite')) return throttledResponse()
+        if (call.path.endsWith('/receipt')) return jsonResponse(deliveredReceipt)
+        return jsonResponse({ availableCoupons: [], unavailableCoupons: [] })
+      })
+      h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+      const order = ref(makeOrder())
+      const green = h.scope.run(() => useOrderGreenChannel(h.auth, order, ref(false), async () => {}))
+      await green.expedite(templateId)
+      assert.equal(green.status.value, 'polling', trigger)
+      if (trigger === 'account') h.switchUser('2002')
+      else if (trigger === 'order') order.value = makeOrder({ orderId: 'ORD-2026-NEW9' })
+      else if (trigger === 'skip') green.skipCoupon()
+      else h.scope.stop()
+      for (let i = 0; i < 4; i++) {
+        sub.mock.timers.tick(10000)
+        await settle()
+      }
+      assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 0, trigger)
+      assert.equal(h.calls.filter(c => c.path === '/api/coupon/quote').length, 0, trigger)
+      assertNoMutationCalls(h.calls, trigger)
+    })
+  }
+})
+
+test('expedite non-429 business errors keep existing handling without auto-polling', async t => {
+  const cases = [
+    { status: 200, code: 400, message: '参数错误', expectedStatus: 'unavailable' },
+    { status: 200, code: 409, message: '暂不满足使用条件', expectedStatus: 'unavailable' },
+    { status: 200, code: 1004, message: '优惠券已抢光', expectedStatus: 'unavailable' },
+    { status: 200, code: 500, message: '系统异常', expectedStatus: 'unavailable' },
+    { status: 200, code: 401, message: '未登录', expectedStatus: 'error' },
+    { status: 200, code: 403, message: '无权限', expectedStatus: 'error' },
+    { status: 404, code: 404, message: '不支持', expectedStatus: 'waiting' },
+  ]
+  for (const item of cases) {
+    const label = `${item.status}/${item.code}`
+    await t.test(label, async sub => {
+      sub.mock.timers.enable({ apis: ['setTimeout'] })
+      const h = setupHarness(sub, call => {
+        if (call.path.endsWith('/expedite')) {
+          return new Response(JSON.stringify({ code: item.code, data: null, message: item.message }), {
+            status: item.status,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (call.path.endsWith('/receipt')) return jsonResponse(deliveredReceipt)
+        return jsonResponse(null)
+      })
+      h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+      const green = h.scope.run(() => useOrderGreenChannel(h.auth, ref(makeOrder()), ref(false), async () => {}))
+      await green.expedite(templateId)
+      assert.equal(green.status.value, item.expectedStatus, label)
+      sub.mock.timers.tick(10000)
+      await settle()
+      assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 0, label)
+      assertNoMutationCalls(h.calls, label)
+    })
+  }
+})
+
+test('expedite HTTP 401 clears token and cancels without polling or duplicate side effects', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const h = setupHarness(t, call => {
+    if (call.path.endsWith('/expedite')) {
+      return new Response(JSON.stringify({ code: 401, data: null, message: '未登录' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (call.path.endsWith('/receipt')) return jsonResponse(deliveredReceipt)
+    return jsonResponse(null)
+  })
+  h.browser.location = { hash: '' }
+  h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+  const green = h.scope.run(() => useOrderGreenChannel(h.auth, ref(makeOrder()), ref(false), async () => {}))
+  await green.expedite(templateId)
+  assert.equal(h.storage.getItem('mall_admin_token'), null)
+  assert.equal(green.status.value, 'idle')
+  assert.equal(green.readyQuote.value, null)
+  t.mock.timers.tick(10000)
+  await settle()
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 0)
+  assertNoMutationCalls(h.calls, 'http-401')
+  assert.equal(h.browser.location.hash, '#/login')
 })
