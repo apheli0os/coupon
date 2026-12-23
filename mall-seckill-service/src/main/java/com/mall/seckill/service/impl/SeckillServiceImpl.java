@@ -548,7 +548,12 @@ public class SeckillServiceImpl implements SeckillService {
         if (!(e instanceof FlowException flowException)) {
             return "other";
         }
-        FlowRule rule = flowException.getRule();
+        FlowRule rule;
+        try {
+            rule = flowException.getRule();
+        } catch (RuntimeException unavailableRule) {
+            return "other";
+        }
         if (rule == null) {
             return "other";
         }
