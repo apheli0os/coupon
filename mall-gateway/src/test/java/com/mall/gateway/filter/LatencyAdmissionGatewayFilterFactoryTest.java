@@ -183,7 +183,8 @@ class LatencyAdmissionGatewayFilterFactoryTest {
     @Test
     void singleActivityPressureDoesNotAlsoCutSiblingBudget() {
         var clock = new MockClock();
-        try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+        var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+        try {
             var factory = new LatencyAdmissionGatewayFilterFactory(registry,
                     new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
             var config = buyConfig();
@@ -214,12 +215,15 @@ class LatencyAdmissionGatewayFilterFactoryTest {
             } finally {
                 held.forEach(Disposable::dispose);
             }
+        } finally {
+            registry.close();
         }
     }
 
     @Test
     void shadowCountsEachWouldRejectOnceAndKeepsHardLimitsAndBacklogProtection() {
-        try (var registry = new SimpleMeterRegistry()) {
+        var registry = new SimpleMeterRegistry();
+        try {
             KafkaBacklogGuard guard = mock(KafkaBacklogGuard.class);
             when(guard.admitting()).thenReturn(true);
             var beans = new StaticListableBeanFactory();
@@ -264,13 +268,16 @@ class LatencyAdmissionGatewayFilterFactoryTest {
             assertEquals(1.0, registry.get("mall.gateway.adaptive.rejected").tag("reason", "backlog").counter().count());
             config.setMode("disabled");
             assertThrows(IllegalArgumentException.class, () -> factory.apply(config));
+        } finally {
+            registry.close();
         }
     }
 
     @Test
     void sharedWriteBudgetTracksDownstreamRejectionsAndLeavesRoomForAnotherActivity() {
         var clock = new MockClock();
-        try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+        var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+        try {
             var factory = new LatencyAdmissionGatewayFilterFactory(registry,
                     new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
             var config = buyConfig();
@@ -314,6 +321,8 @@ class LatencyAdmissionGatewayFilterFactoryTest {
                 pending.forEach(Disposable::dispose);
             }
             assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+        } finally {
+            registry.close();
         }
     }
 
