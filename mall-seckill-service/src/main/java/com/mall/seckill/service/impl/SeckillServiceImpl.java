@@ -2,6 +2,9 @@ package com.mall.seckill.service.impl;
 
 import com.alibaba.csp.sentinel.annotation.SentinelResource;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
+import com.alibaba.csp.sentinel.slots.block.RuleConstant;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowException;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRule;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
@@ -42,6 +45,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
@@ -66,6 +70,7 @@ public class SeckillServiceImpl implements SeckillService {
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final AdmissionBacklog backlog;
     private final Supplier<KafkaDurableAdmissionService> kafkaDurableAdmission;
+    private final AtomicBoolean metricFailureLogged = new AtomicBoolean();
 
     public SeckillServiceImpl(
             SeckillActivityService activityService,
@@ -507,7 +512,7 @@ public class SeckillServiceImpl implements SeckillService {
      * 包装成 UndeclaredThrowableException，最终误报 500 而不是 429。
      */
     public String seckillBlockHandler(Long activityId, BlockException e) {
-        metrics.recordRejected();
+        recordSentinelBlock(e);
         throw new BizException(ResultCode.TOO_MANY_REQUESTS);
     }
 
@@ -516,8 +521,47 @@ public class SeckillServiceImpl implements SeckillService {
     }
 
     public SeckillReceipt purchaseBlockHandler(Long activityId, String requestId, BlockException e) {
-        metrics.recordRejected();
+        recordSentinelBlock(e);
         throw new BizException(ResultCode.TOO_MANY_REQUESTS);
+    }
+
+    private void recordSentinelBlock(BlockException e) {
+        try {
+            metrics.recordRejected();
+        } catch (RuntimeException failure) {
+            warnMetricFailure("seckill rejection", failure);
+        }
+        try {
+            metrics.recordSentinelRejected(sentinelRejectionKind(e));
+        } catch (RuntimeException failure) {
+            warnMetricFailure("sentinel rejection", failure);
+        }
+    }
+
+    private void warnMetricFailure(String metric, RuntimeException failure) {
+        if (metricFailureLogged.compareAndSet(false, true)) {
+            log.warn("Failed to record {} metric: {}", metric, failure.getClass().getSimpleName());
+        }
+    }
+
+    private static String sentinelRejectionKind(BlockException e) {
+        if (!(e instanceof FlowException flowException)) {
+            return "other";
+        }
+        FlowRule rule;
+        try {
+            rule = flowException.getRule();
+        } catch (RuntimeException unavailableRule) {
+            return "other";
+        }
+        if (rule == null) {
+            return "other";
+        }
+        return switch (rule.getGrade()) {
+            case RuleConstant.FLOW_GRADE_QPS -> "qps";
+            case RuleConstant.FLOW_GRADE_THREAD -> "concurrency";
+            default -> "other";
+        };
     }
 
     @Override

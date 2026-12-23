@@ -1,5 +1,10 @@
 package com.mall.seckill.service.impl;
 
+import com.alibaba.csp.sentinel.slots.block.BlockException;
+import com.alibaba.csp.sentinel.slots.block.RuleConstant;
+import com.alibaba.csp.sentinel.slots.block.degrade.DegradeException;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowException;
+import com.alibaba.csp.sentinel.slots.block.flow.FlowRule;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
@@ -20,6 +25,7 @@ import com.mall.seckill.service.SeckillActivityService;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.AdmissionInventory.AdmissionResult;
 import com.mall.seckill.service.KafkaDurableAdmissionService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,6 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
@@ -415,6 +422,76 @@ class SeckillServiceImplTest {
         verify(durableAdmission).lookupReceiptForPurchase(2001L, 1001L, "k-id");
         verify(durableAdmission).lookupReceipt(2001L, 1001L, "k-ext");
         verifyNoMoreInteractions(durableAdmission);
+    }
+
+    @Test
+    void sentinelBlockHandlersClassifyFlowGradesAndCountOnceEach() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        BusinessMetrics realMetrics = new BusinessMetrics(registry);
+        SeckillServiceImpl meteredService = new SeckillServiceImpl(
+                activityService, reservations, admissions,
+                idGenerator, orderFeignClient, realMetrics, new SeckillAdmissionProperties(Mode.SQL_DURABLE),
+                mock(), mock(), mock(), mock());
+
+        FlowException qps = flowExceptionWithGrade(RuleConstant.FLOW_GRADE_QPS);
+        FlowException concurrency = flowExceptionWithGrade(RuleConstant.FLOW_GRADE_THREAD);
+        FlowException unknownGrade = flowExceptionWithGrade(99);
+        FlowException missingRule = new FlowException("seckill");
+        BlockException degrade = new DegradeException("seckill");
+
+        assertTooManyRequests(() -> meteredService.seckillBlockHandler(2001L, qps));
+        assertTooManyRequests(() -> meteredService.keyedSeckillBlockHandler(2001L, "req-1", concurrency));
+        assertTooManyRequests(() -> meteredService.purchaseBlockHandler(2001L, "req-2", unknownGrade));
+        assertTooManyRequests(() -> meteredService.seckillBlockHandler(2001L, missingRule));
+        assertTooManyRequests(() -> meteredService.keyedSeckillBlockHandler(2001L, "req-3", degrade));
+        assertTooManyRequests(() -> meteredService.purchaseBlockHandler(2001L, "req-4", null));
+
+        assertEquals(6.0, registry.get("mall.seckill.rejected.total").counter().count());
+        assertEquals(1.0, registry.get("mall.seckill.sentinel.rejections").tag("kind", "qps").counter().count());
+        assertEquals(1.0, registry.get("mall.seckill.sentinel.rejections").tag("kind", "concurrency").counter().count());
+        assertEquals(4.0, registry.get("mall.seckill.sentinel.rejections").tag("kind", "other").counter().count());
+        verifyNoInteractions(activityService, reservations, admissions, idGenerator, orderFeignClient);
+    }
+
+    @Test
+    void sentinelBlockHandlersDoNotDoubleCountWhenDelegatingOrInvokedDirectly() {
+        FlowException qps = flowExceptionWithGrade(RuleConstant.FLOW_GRADE_QPS);
+
+        assertTooManyRequests(() -> seckillService.seckillBlockHandler(2001L, qps));
+        assertTooManyRequests(() -> seckillService.keyedSeckillBlockHandler(2001L, "req-1", qps));
+        assertTooManyRequests(() -> seckillService.purchaseBlockHandler(2001L, "req-2", qps));
+
+        verify(metrics, org.mockito.Mockito.times(3)).recordRejected();
+        verify(metrics, org.mockito.Mockito.times(3)).recordSentinelRejected("qps");
+        verifyNoMoreInteractions(metrics);
+        verifyNoInteractions(activityService, reservations, admissions, idGenerator, orderFeignClient);
+    }
+
+    @Test
+    void sentinelBlockHandlersPreserve429WhenMetricRecordingThrows() {
+        FlowException concurrency = flowExceptionWithGrade(RuleConstant.FLOW_GRADE_THREAD);
+        doThrow(new IllegalStateException("aggregate metric failed")).when(metrics).recordRejected();
+        doThrow(new IllegalStateException("sentinel metric failed")).when(metrics).recordSentinelRejected("concurrency");
+
+        assertTooManyRequests(() -> seckillService.seckillBlockHandler(2001L, concurrency));
+        assertTooManyRequests(() -> seckillService.keyedSeckillBlockHandler(2001L, "req-1", concurrency));
+        assertTooManyRequests(() -> seckillService.purchaseBlockHandler(2001L, "req-2", concurrency));
+
+        verify(metrics, org.mockito.Mockito.times(3)).recordRejected();
+        verify(metrics, org.mockito.Mockito.times(3)).recordSentinelRejected("concurrency");
+        verifyNoMoreInteractions(metrics);
+        verifyNoInteractions(activityService, reservations, admissions, idGenerator, orderFeignClient);
+    }
+
+    private static FlowException flowExceptionWithGrade(int grade) {
+        FlowRule rule = new FlowRule("seckill");
+        rule.setGrade(grade);
+        return new FlowException("seckill", rule);
+    }
+
+    private static void assertTooManyRequests(org.junit.jupiter.api.function.Executable call) {
+        BizException error = assertThrows(BizException.class, call);
+        assertEquals(ResultCode.TOO_MANY_REQUESTS.getCode(), error.getCode());
     }
 
     private SeckillActivity endedActivity() {

@@ -17,25 +17,28 @@ final class BacklogAdmission {
         static final State COLD = new State(Step.COLD, 0, 0);
 
         State next(KafkaDeliveryMonitor.Snapshot observation, int healthy) {
-            if (!observation.covered()) {
+            if (!observation.covered() || observation.lag() < 0 || observation.salesLag() < 0) {
                 return COLD;
             }
-            if (healthy == 3) {
-                return new State(Step.OPEN, observation.lag(), observation.salesLag());
+            if (observation.ready() && !observation.hardStop()) {
+                if (healthy == 3) {
+                    return new State(Step.OPEN, observation.lag(), observation.salesLag());
+                }
+                if (step == Step.COLD) {
+                    return COLD;
+                }
+                Step next = healthy == 1 ? Step.PROBE : Step.LIMITED;
+                return new State(next, observation.lag(), observation.salesLag());
             }
             if (step == Step.COLD) {
                 return COLD;
             }
-            Step next;
-            if (observation.ready()) {
-                next = healthy == 1 ? Step.PROBE : Step.LIMITED;
-            } else if (observation.hardStop() || step == Step.PAUSED) {
-                next = Step.PAUSED;
-            } else {
-                boolean draining = observation.lag() <= orderLag && observation.salesLag() <= salesLag
-                        && (observation.lag() < orderLag || observation.salesLag() < salesLag);
-                next = step == Step.OPEN || draining ? Step.LIMITED : Step.PROBE;
+            if (observation.hardStop() || step == Step.PAUSED) {
+                return new State(Step.PAUSED, observation.lag(), observation.salesLag());
             }
+            boolean draining = observation.lag() <= orderLag && observation.salesLag() <= salesLag
+                    && (observation.lag() < orderLag || observation.salesLag() < salesLag);
+            Step next = step == Step.OPEN || draining ? Step.LIMITED : Step.PROBE;
             return new State(next, observation.lag(), observation.salesLag());
         }
     }

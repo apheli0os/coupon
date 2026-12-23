@@ -45,8 +45,8 @@ spring:
           filters:
             - name: RequestRateLimiter
               args:
-                redis-rate-limiter.replenishRate: 2
-                redis-rate-limiter.burstCapacity: 4
+                redis-rate-limiter.replenishRate: 3
+                redis-rate-limiter.burstCapacity: 6
                 key-resolver: "#{@userKeyResolver}"
             - name: CircuitBreaker
               args:
@@ -64,6 +64,17 @@ spring:
                 redis-rate-limiter.replenishRate: 30
                 redis-rate-limiter.burstCapacity: 60
                 key-resolver: "#{@userKeyResolver}"
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_COUPON_CLAIM_ENABLED:${GATEWAY_ADAPTIVE_ENABLED:true}}
+                metricTag: coupon-claim
+                mode: ${GATEWAY_ADAPTIVE_MODE:enforce}
+                checkBacklog: false
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_COUPON_CLAIM_INITIAL:64}
+                maximum: ${GATEWAY_ADAPTIVE_COUPON_CLAIM_MAX:128}
+                window: ${GATEWAY_ADAPTIVE_COUPON_CLAIM_WINDOW:2s}
+                target: ${GATEWAY_ADAPTIVE_COUPON_CLAIM_TARGET:500ms}
             - name: CircuitBreaker
               args:
                 name: couponClaimCb
@@ -107,13 +118,14 @@ spring:
               args:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
                 metricTag: seckill-buy
+                mode: ${GATEWAY_ADAPTIVE_MODE:enforce}
                 checkBacklog: true
                 perActivity: ${GATEWAY_ADAPTIVE_SECKILL_PER_ACTIVITY:true}
                 minimum: 4
-                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:384}
-                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:768}
-                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:256}
-                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:512}
+                initial: ${GATEWAY_ADAPTIVE_SECKILL_INITIAL:96}
+                maximum: ${GATEWAY_ADAPTIVE_SECKILL_MAX:128}
+                activityInitial: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_INITIAL:64}
+                activityMaximum: ${GATEWAY_ADAPTIVE_SECKILL_ACTIVITY_MAX:96}
                 window: ${GATEWAY_ADAPTIVE_SECKILL_WINDOW:2s}
                 target: ${GATEWAY_ADAPTIVE_SECKILL_TARGET:100ms}
             - name: CircuitBreaker
@@ -135,6 +147,7 @@ spring:
               args:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
                 metricTag: seckill-read
+                mode: ${GATEWAY_ADAPTIVE_MODE:enforce}
                 checkBacklog: false
                 minimum: 4
                 initial: ${GATEWAY_ADAPTIVE_READ_INITIAL:128}
@@ -179,6 +192,17 @@ spring:
                 redis-rate-limiter.replenishRate: 100
                 redis-rate-limiter.burstCapacity: 200
                 key-resolver: "#{@userKeyResolver}"
+            - name: LatencyAdmission
+              args:
+                enabled: ${GATEWAY_ADAPTIVE_ORDER_CONFIRMED_PAY_ENABLED:${GATEWAY_ADAPTIVE_ENABLED:true}}
+                metricTag: order-confirmed-pay
+                mode: ${GATEWAY_ADAPTIVE_MODE:enforce}
+                checkBacklog: false
+                minimum: 4
+                initial: ${GATEWAY_ADAPTIVE_ORDER_CONFIRMED_PAY_INITIAL:32}
+                maximum: ${GATEWAY_ADAPTIVE_ORDER_CONFIRMED_PAY_MAX:128}
+                window: ${GATEWAY_ADAPTIVE_ORDER_CONFIRMED_PAY_WINDOW:2s}
+                target: ${GATEWAY_ADAPTIVE_ORDER_CONFIRMED_PAY_TARGET:250ms}
             - name: CircuitBreaker
               args:
                 name: orderConfirmedPayCb
@@ -198,6 +222,7 @@ spring:
               args:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
                 metricTag: order-admin-list
+                mode: ${GATEWAY_ADAPTIVE_MODE:enforce}
                 onlyGetPath: /api/orders/admin
                 minimum: 4
                 initial: ${GATEWAY_ADAPTIVE_ADMIN_INITIAL:64}
@@ -242,7 +267,7 @@ mall:
         topic: ${GATEWAY_ADAPTIVE_KAFKA_TOPIC:}
         group: ${GATEWAY_ADAPTIVE_KAFKA_GROUP:}
         max-age: ${GATEWAY_ADAPTIVE_KAFKA_MAX_AGE:750ms}
-        policy: ${GATEWAY_ADAPTIVE_KAFKA_POLICY:strict}
+        policy: ${GATEWAY_ADAPTIVE_KAFKA_POLICY:progressive}
         hard-age: ${GATEWAY_ADAPTIVE_KAFKA_HARD_AGE:3s}
         limited-qps: ${GATEWAY_ADAPTIVE_KAFKA_LIMITED_QPS:50}
         stale-after: ${GATEWAY_ADAPTIVE_KAFKA_STALE_AFTER:2500ms}

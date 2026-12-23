@@ -1,8 +1,8 @@
 [
   {
     "resource": "couponClaim",
-    "count": 200,
-    "grade": 1,
+    "count": 128,
+    "grade": 0,
     "limitApp": "default",
     "strategy": 0,
     "controlBehavior": 0

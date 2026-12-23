@@ -16,6 +16,9 @@ public class BusinessMetrics {
     private final Counter seckillSuccess;
     private final Counter seckillSoldOut;
     private final Counter seckillRejected;
+    private final Counter sentinelRejectedQps;
+    private final Counter sentinelRejectedConcurrency;
+    private final Counter sentinelRejectedOther;
     private final Counter couponClaimSuccess;
     private final Counter couponReconcileAutoFix;
     private final Counter couponReconcileAlert;
@@ -32,6 +35,9 @@ public class BusinessMetrics {
                 .description("秒杀库存不足次数").register(registry);
         this.seckillRejected = Counter.builder(PREFIX + "rejected.total")
                 .description("被限流/重复购买拒绝的次数").register(registry);
+        this.sentinelRejectedQps = registry.counter(PREFIX + "sentinel.rejections", "kind", "qps");
+        this.sentinelRejectedConcurrency = registry.counter(PREFIX + "sentinel.rejections", "kind", "concurrency");
+        this.sentinelRejectedOther = registry.counter(PREFIX + "sentinel.rejections", "kind", "other");
         this.couponClaimSuccess = Counter.builder("mall.coupon.claim.success.total")
                 .description("领券成功数").register(registry);
         this.couponReconcileAutoFix = Counter.builder("mall.coupon.reconcile.autofix.total")
@@ -53,6 +59,15 @@ public class BusinessMetrics {
     public void recordSuccess() { seckillSuccess.increment(); }
     public void recordSoldOut() { seckillSoldOut.increment(); }
     public void recordRejected() { seckillRejected.increment(); }
+    public void recordSentinelRejected(String kind) {
+        if ("qps".equals(kind)) {
+            sentinelRejectedQps.increment();
+        } else if ("concurrency".equals(kind)) {
+            sentinelRejectedConcurrency.increment();
+        } else {
+            sentinelRejectedOther.increment();
+        }
+    }
     public void recordCouponClaim() { couponClaimSuccess.increment(); }
     public void recordCouponReconcileAutoFix() { couponReconcileAutoFix.increment(); }
     public void recordCouponReconcileAlert() { couponReconcileAlert.increment(); }

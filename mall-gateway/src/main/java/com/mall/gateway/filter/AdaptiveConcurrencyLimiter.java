@@ -9,13 +9,17 @@ import java.util.function.LongSupplier;
 final class AdaptiveConcurrencyLimiter {
 
     private static final long RETIRED = Long.MIN_VALUE;
+    private static final int SATURATED_MIN_SAMPLES = 20;
+    private static final long NO_PRESSURE = -1;
+    private static final long SHARED = -2;
+    private static final double MIN_GAIN = 1.03;
 
     enum Outcome {
         SUCCESS, FAILURE, NEUTRAL
     }
 
     enum Acquisition {
-        ACQUIRED, SATURATED, RETIRED
+        ACQUIRED, OBSERVED, SATURATED, RETIRED
     }
 
     record Policy(int minimum, int initial, int maximum, Duration window, int minSamples, Duration target) {
@@ -36,17 +40,22 @@ final class AdaptiveConcurrencyLimiter {
     private final AtomicLong admissionState;
     private final AtomicBoolean rotating = new AtomicBoolean();
     private final AtomicReference<Window> window;
-    private volatile int healthyWindows;
-    private volatile int slowWindows;
+    private int healthyWindows;
+    private int slowWindows;
+    private int growthCooldown;
+    private double rateBeforeGrowth;
+    private double latencyBeforeCut;
+    private volatile double baselineNanos = Double.NaN;
+    private volatile double successfulRate = Double.NaN;
 
     AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock) {
         this.policy = policy;
         this.clock = clock;
         this.admissionState = new AtomicLong(packAdmissionState(policy.initial(), 0));
-        this.window = new AtomicReference<>(Window.empty(clock.getAsLong()));
         this.targetNanos = policy.target().toNanos();
         this.windowNanos = policy.window().toNanos();
         this.recoveryNanos = targetNanos / 10 * 7 + targetNanos % 10 * 7 / 10;
+        this.window = new AtomicReference<>(Window.empty(clock.getAsLong(), targetNanos));
     }
 
     boolean tryAcquire() {
@@ -54,6 +63,14 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     Acquisition acquire() {
+        return acquire(Integer.MAX_VALUE);
+    }
+
+    Acquisition acquire(int ceiling) {
+        return acquire(ceiling, ceiling, false);
+    }
+
+    Acquisition acquire(int ceiling, int hardCeiling, boolean shadow) {
         rotate(clock.getAsLong());
         long current;
         int inFlight;
@@ -65,11 +82,12 @@ final class AdaptiveConcurrencyLimiter {
             }
             inFlight = inFlight(current);
             limit = currentLimit(current);
-            if (inFlight >= limit) {
+            if (inFlight >= policy.maximum() || inFlight >= hardCeiling
+                    || !shadow && (inFlight >= limit || inFlight >= ceiling)) {
                 return Acquisition.SATURATED;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(limit, inFlight + 1)));
-        return Acquisition.ACQUIRED;
+        return inFlight >= limit || inFlight >= ceiling ? Acquisition.OBSERVED : Acquisition.ACQUIRED;
     }
 
     boolean retireIfIdle() {
@@ -88,11 +106,33 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     void complete(long elapsedNanos, Outcome outcome) {
-        if (!release() || outcome == Outcome.NEUTRAL) {
+        complete(elapsedNanos, outcome, SHARED);
+    }
+
+    void complete(long elapsedNanos, Outcome outcome, long source) {
+        int outstanding = release();
+        if (outstanding == 0 || outcome == Outcome.NEUTRAL) {
             return;
         }
         rotate(clock.getAsLong());
-        window.updateAndGet(current -> current.record(outcome, elapsedNanos, recoveryNanos, targetNanos));
+        window.updateAndGet(current -> current.record(outcome, Math.max(0, elapsedNanos),
+                recoveryNanos, targetNanos, outstanding, source));
+    }
+
+    double baselineMillis() {
+        return baselineNanos / 1_000_000.0;
+    }
+
+    double thresholdMillis() {
+        return window.get().threshold() / 1_000_000.0;
+    }
+
+    double successfulRate() {
+        return successfulRate;
+    }
+
+    int maximum() {
+        return policy.maximum();
     }
 
     int limit() {
@@ -104,17 +144,17 @@ final class AdaptiveConcurrencyLimiter {
         return inFlight(admissionState.get());
     }
 
-    private boolean release() {
+    private int release() {
         long current;
         int inFlight;
         do {
             current = admissionState.get();
             inFlight = inFlight(current);
             if (inFlight == 0) {
-                return false;
+                return 0;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(currentLimit(current), inFlight - 1)));
-        return true;
+        return inFlight;
     }
 
     private static long packAdmissionState(int limit, int inFlight) {
@@ -134,42 +174,96 @@ final class AdaptiveConcurrencyLimiter {
             return;
         }
         try {
-            long elapsed = now - window.get().start();
-            if (elapsed < windowNanos) {
-                return;
-            }
-            adjustLimit(window.getAndSet(Window.empty(now)), elapsed - windowNanos < windowNanos);
+            Window sample;
+            long elapsed;
+            double nextBaseline;
+            do {
+                sample = window.get();
+                elapsed = now - sample.start();
+                if (elapsed < windowNanos) {
+                    return;
+                }
+                nextBaseline = estimateBaseline(sample, elapsed);
+            } while (!window.compareAndSet(sample, Window.empty(now, threshold(nextBaseline))));
+            baselineNanos = nextBaseline;
+            adjustLimit(sample, elapsed);
         } finally {
             rotating.set(false);
         }
     }
 
-    private void adjustLimit(Window sample, boolean consecutive) {
+    private double estimateBaseline(Window sample, long elapsed) {
+        if (elapsed - windowNanos >= windowNanos) {
+            return Double.NaN;
+        }
+        if (sample.success() < policy.minSamples() || sample.failed() * 100 >= sample.total()
+                || sample.slow() * 20 > sample.success()
+                || sample.peak() * 5L >= currentLimit(admissionState.get()) * 4L) {
+            return baselineNanos;
+        }
+        double mean = Math.min(targetNanos, sample.duration() / sample.success());
+        return Double.isNaN(baselineNanos) ? mean : baselineNanos + (mean - baselineNanos) / 8.0;
+    }
+
+    private long threshold(double baseline) {
+        return Double.isNaN(baseline) ? targetNanos : Math.max(targetNanos, (long) (baseline * 1.5));
+    }
+
+    private synchronized void adjustLimit(Window sample, long elapsed) {
         long overTarget = sample.slow();
         long overRecovery = overTarget + sample.moderate();
-        long success = overRecovery + sample.fast();
+        long success = sample.success();
         long failed = sample.failed();
-        long samples = success + failed;
-        if (samples < policy.minSamples()) {
+        long samples = sample.total();
+        int limit = currentLimit(admissionState.get());
+        boolean nearCapacity = sample.peak() * 5L >= limit * 4L;
+        int required = nearCapacity ? SATURATED_MIN_SAMPLES : policy.minSamples();
+        if (samples < required || elapsed - windowNanos >= windowNanos) {
             slowWindows = 0;
             healthyWindows = 0;
+            rateBeforeGrowth = 0;
+            growthCooldown = 0;
+            latencyBeforeCut = 0;
+            successfulRate = Double.NaN;
             return;
         }
-        if (failed * 10 >= samples) {
-            decrease();
-        } else if (overTarget * 100 > success) {
+        double previousRate = successfulRate;
+        successfulRate = success * 1_000_000_000.0 / elapsed;
+        if (rateBeforeGrowth > 0 && nearCapacity && successfulRate < rateBeforeGrowth * MIN_GAIN) {
+            growthCooldown = 2;
+        }
+        rateBeforeGrowth = 0;
+        boolean singleActivity = sample.pressureSource() >= 0;
+        boolean emergency = failed * 10 >= samples || sample.severe() * 2 > success;
+        boolean absoluteTail = sample.severe() * 20 > success;
+        boolean improving = previousRate > 0 && successfulRate >= previousRate * MIN_GAIN;
+        double mean = success == 0 ? 0 : sample.duration() / success;
+        boolean unchangedDelay = latencyBeforeCut > 0 && mean >= latencyBeforeCut * 0.95
+                && mean < latencyBeforeCut * 1.2;
+        if (!singleActivity && emergency) {
+            decrease(true, mean);
+        } else if (!singleActivity && (absoluteTail
+                || nearCapacity && sample.elevated() * 20 > success && !improving && !unchangedDelay)) {
             healthyWindows = 0;
-            slowWindows = consecutive ? slowWindows + 1 : 0;
+            slowWindows++;
             if (slowWindows == 2) {
-                decrease();
+                decrease(absoluteTail, mean);
             }
         } else {
             slowWindows = 0;
-            if (failed * 100 < samples && overRecovery * 100 <= success) {
-                healthyWindows = consecutive ? healthyWindows + 1 : 0;
+            if (overTarget * 20 <= success) {
+                latencyBeforeCut = 0;
+            }
+            if (growthCooldown > 0) {
+                growthCooldown--;
+                healthyWindows = 0;
+                return;
+            }
+            if ((nearCapacity || limit < policy.initial()) && failed * 100 < samples && overRecovery * 100 <= success) {
+                healthyWindows++;
                 boolean clean = overTarget == 0 && failed == 0;
                 if (clean || healthyWindows == 2) {
-                    recover();
+                    recover(nearCapacity);
                 }
             } else {
                 healthyWindows = 0;
@@ -177,17 +271,25 @@ final class AdaptiveConcurrencyLimiter {
         }
     }
 
-    private void decrease() {
+    private synchronized void decrease(boolean urgent, double mean) {
         int limit = currentLimit(admissionState.get());
-        setLimit(Math.max(policy.minimum(), (int) (limit * 4L / 5)));
+        long reduced = urgent ? limit * 4L / 5 : limit * 9L / 10;
+        setLimit(Math.max(policy.minimum(), (int) reduced));
+        latencyBeforeCut = mean;
+        growthCooldown = 0;
         healthyWindows = 0;
         slowWindows = 0;
     }
 
-    private void recover() {
+    private synchronized void recover(boolean nearCapacity) {
         int limit = currentLimit(admissionState.get());
         long step = (limit + 9L) / 10;
-        setLimit((int) Math.min(policy.maximum(), limit + step));
+        int ceiling = nearCapacity ? policy.maximum() : policy.initial();
+        int next = (int) Math.min(ceiling, limit + step);
+        if (nearCapacity && next > limit) {
+            rateBeforeGrowth = successfulRate;
+        }
+        setLimit(next);
         healthyWindows = 0;
     }
 
@@ -195,22 +297,32 @@ final class AdaptiveConcurrencyLimiter {
         admissionState.getAndUpdate(current -> (current & RETIRED) | packAdmissionState(limit, inFlight(current)));
     }
 
-    private record Window(long start, long fast, long moderate, long slow, long failed) {
-        private static Window empty(long start) {
-            return new Window(start, 0, 0, 0, 0);
+    private record Window(long start, long threshold, long success, long moderate, long slow, long elevated,
+                          long severe, long failed, int peak, double duration, long pressureSource) {
+        private static Window empty(long start, long threshold) {
+            return new Window(start, threshold, 0, 0, 0, 0, 0, 0, 0, 0, NO_PRESSURE);
         }
 
-        private Window record(Outcome outcome, long elapsed, long recovery, long target) {
+        private long total() {
+            return success + failed;
+        }
+
+        private long markPressure(long source) {
+            return pressureSource == NO_PRESSURE || source == pressureSource ? source : SHARED;
+        }
+
+        private Window record(Outcome outcome, long elapsed, long recovery, long target, int outstanding, long source) {
+            int highWater = Math.max(peak, outstanding);
             if (outcome == Outcome.FAILURE) {
-                return new Window(start, fast, moderate, slow, failed + 1);
+                return new Window(start, threshold, success, moderate, slow, elevated, severe, failed + 1,
+                        highWater, duration, markPressure(source));
             }
-            if (elapsed > target) {
-                return new Window(start, fast, moderate, slow + 1, failed);
-            }
-            if (elapsed > recovery) {
-                return new Window(start, fast, moderate + 1, slow, failed);
-            }
-            return new Window(start, fast + 1, moderate, slow, failed);
+            boolean above = elapsed > target;
+            return new Window(start, threshold, success + 1,
+                    !above && elapsed > recovery ? moderate + 1 : moderate,
+                    above ? slow + 1 : slow, elapsed > threshold ? elevated + 1 : elevated,
+                    above && elapsed - target > target ? severe + 1 : severe, failed,
+                    highWater, duration + elapsed, elapsed > threshold ? markPressure(source) : pressureSource);
         }
     }
 }

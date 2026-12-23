@@ -130,9 +130,16 @@ Finish(k) ==
   /\ done' = done \cup {issuer[k]}
   /\ UNCHANGED <<stock, tx, issuer, pending, wallet, evicted, credited, received, inFlight>>
 
+RejectionReasons == {"sentinel", "queueFull", "queueTimeout"}
+
+RejectBeforeReservation(reason) ==
+  /\ reason \in RejectionReasons
+  /\ UNCHANGED vars
+
 Next ==
   \/ \E k \in Keys, i \in Ids : Reserve(k,i)
   \/ BatchReservePrecheckFail
+  \/ \E reason \in RejectionReasons : RejectBeforeReservation(reason)
   \/ IssuerCommit \/ IssuerRollback
   \/ \E k \in Keys : UndoOrphan(k) \/ Finish(k)
   \/ \E b \in Buyers : ConfirmShard(b)
@@ -175,4 +182,6 @@ CompletionHistory == [][
     /\ done \subseteq done'
 ]_vars
 EventuallyDelivered == []<>(ById(issuer) = done)
+RejectionPreservesExistingWork ==
+  \A reason \in RejectionReasons : ENABLED RejectBeforeReservation(reason)
 ====

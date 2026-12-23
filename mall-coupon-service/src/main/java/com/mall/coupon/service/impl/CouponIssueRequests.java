@@ -73,10 +73,15 @@ public class CouponIssueRequests {
     }
 
     public CouponClaimReceipt blocked(long template, String key, BlockException failure) {
-        throw throttled();
+        throw sentinelBlocked();
     }
 
-    CouponClaimThrottledException throttled() {
+    CouponClaimThrottledException sentinelBlocked() {
+        metrics.record("sentinel_rejected", 1);
+        return throttled();
+    }
+
+    private CouponClaimThrottledException throttled() {
         metrics.record("throttled", 1);
         return new CouponClaimThrottledException();
     }

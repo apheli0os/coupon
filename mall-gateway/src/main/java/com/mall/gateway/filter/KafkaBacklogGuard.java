@@ -45,7 +45,7 @@ final class KafkaBacklogGuard {
         }
 
         boolean admitting(long now, long staleAfter) {
-            return healthySamples == HEALTHY_SAMPLES_TO_OPEN && now - measuredAt <= staleAfter;
+            return healthySamples == HEALTHY_SAMPLES_TO_OPEN && isFresh(measuredAt, now, staleAfter);
         }
 
         Sample unavailable() {
@@ -88,7 +88,7 @@ final class KafkaBacklogGuard {
             @Value("${mall.seckill.admission.mode:${SECKILL_ADMISSION_MODE:redis-sharded}}") String mode,
             @Value("${mall.gateway.adaptive.kafka.peer-enabled:false}") boolean peerEnabled,
             MeterRegistry metrics,
-            @Value("${mall.gateway.adaptive.kafka.policy:strict}") String configuredPolicy,
+            @Value("${mall.gateway.adaptive.kafka.policy:progressive}") String configuredPolicy,
             @Value("${mall.gateway.adaptive.kafka.hard-age:3s}") Duration hardAge,
             @Value("${mall.gateway.adaptive.kafka.limited-qps:50}") int limitedQps) {
         policy = BacklogAdmission.Mode.parse(configuredPolicy);
@@ -186,7 +186,7 @@ final class KafkaBacklogGuard {
     private double candidateLimit() {
         Sample last = sample;
         long now = clock.monotonicTime();
-        if (last == null || now - last.measuredAt() > staleAfterNanos) {
+        if (last == null || !isFresh(last.measuredAt(), now, staleAfterNanos)) {
             return 0;
         }
         return last.admitting(now, staleAfterNanos) ? -1 : admission.limit(last.candidate().step());
@@ -198,17 +198,19 @@ final class KafkaBacklogGuard {
         if (last != null && last.admitting(now, staleAfterNanos)) {
             return true;
         }
-        String reason = last == null ? "unavailable"
-                : now - last.measuredAt() > staleAfterNanos ? "stale" : last.reason();
-        if (last != null && now - last.measuredAt() <= staleAfterNanos && admission.limit(last.candidate().step()) > 0) {
+        boolean fresh = last != null && isFresh(last.measuredAt(), now, staleAfterNanos);
+        String reason = last == null ? "unavailable" : fresh ? last.reason() : "stale";
+        if (fresh && admission.limit(last.candidate().step()) > 0) {
             boolean allowed = admission.tryPermit(last.candidate().step(), now);
             Sample current = sample;
             long checked = clock.monotonicTime();
-            if (last != current || checked - last.measuredAt() > staleAfterNanos) {
+            if (last != current || !isFresh(last.measuredAt(), checked, staleAfterNanos)) {
                 if (current != null && current.admitting(checked, staleAfterNanos)) {
                     return true;
                 }
-                blocked.get(current == null || checked - current.measuredAt() > staleAfterNanos ? "stale" : current.reason()).increment();
+                String currentReason = current == null ? "unavailable"
+                        : isFresh(current.measuredAt(), checked, staleAfterNanos) ? current.reason() : "stale";
+                blocked.get(currentReason).increment();
                 return false;
             }
             if (allowed) {
@@ -243,14 +245,16 @@ final class KafkaBacklogGuard {
             var snapshot = delivery.read(now - maxAge.toMillis(), hardCutoff);
             Sample previous = sample;
             long completed = clock.monotonicTime();
-            if (completed - started > staleAfterNanos) {
+            if (!isFresh(started, completed, staleAfterNanos)) {
                 delivery.invalidate();
                 failedSamples.increment();
                 sample = new Sample(0, -1, started, Map.of(), "stale");
                 return;
             }
-            int healthy = nextHealthySamples(previous, !snapshot.ready(), completed, staleAfterNanos);
-            var state = previous != null && completed - previous.measuredAt() <= staleAfterNanos
+            boolean unhealthy = !snapshot.ready() || snapshot.hardStop() || !snapshot.covered()
+                    || snapshot.lag() < 0 || snapshot.salesLag() < 0;
+            int healthy = nextHealthySamples(previous, unhealthy, completed, staleAfterNanos);
+            var state = previous != null && isFresh(previous.measuredAt(), completed, staleAfterNanos)
                     ? previous.candidate() : BacklogAdmission.State.COLD;
             var candidate = policy == BacklogAdmission.Mode.STRICT ? BacklogAdmission.State.COLD : state.next(snapshot, healthy);
             sample = new Sample(healthy, snapshot.lag(), started, snapshot.partitionLag(), snapshot.reason(), candidate);
@@ -283,11 +287,15 @@ final class KafkaBacklogGuard {
         return next < end && (firstFresh < 0 || next < firstFresh);
     }
 
+    static boolean isFresh(long measuredAt, long now, long staleAfter) {
+        return now >= measuredAt && now - measuredAt <= staleAfter;
+    }
+
     static int nextHealthySamples(Sample previous, boolean overdue, long completed, long staleAfter) {
         if (overdue) {
             return 0;
         }
-        if (previous == null || completed - previous.measuredAt() > staleAfter) {
+        if (previous == null || !isFresh(previous.measuredAt(), completed, staleAfter)) {
             return 1;
         }
         return Math.min(HEALTHY_SAMPLES_TO_OPEN, previous.healthySamples() + 1);
