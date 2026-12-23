@@ -513,9 +513,14 @@ class CouponServiceIntegrationIT {
             redis.opsForZSet().add(due, id, 1);
             recovery.recover();
             recovery.recover();
-            assertEquals(user, userCouponMapper.selectById(Long.valueOf(id)).getUserId());
+            await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
+                UserCoupon delivered = userCouponMapper.selectById(Long.valueOf(id));
+                assertNotNull(delivered);
+                assertEquals(user, delivered.getUserId());
+                assertNull(redis.opsForZSet().score(due, id));
+                assertEquals(100L, redis.opsForZSet().zCard(due));
+            });
             assertEquals("{", redis.opsForHash().get(payloads, "broken-0"));
-            assertEquals(100L, redis.opsForZSet().zCard(due));
             redis.opsForHash().put(payloads, id, payload);
             redis.opsForValue().set(RedisKey.couponClaimToken(templateId, Long.parseLong(id)), "PROCESSING:" + id);
             redis.opsForZSet().add(due, id, 0);

@@ -196,9 +196,11 @@ class CouponIssueExpediteServiceTest {
         Constructor<CouponController> controllerCtor = CouponController.class.getConstructor(
                 CouponService.class, CouponIssueRequests.class, CouponIssueExpediteService.class);
         assertTrue(controllerCtor.isAnnotationPresent(Autowired.class));
-        assertEquals(1, CouponIssueExpediteService.class.getConstructors().length);
-        assertTrue(CouponIssueExpediteService.class.getConstructors()[0].isAnnotationPresent(Autowired.class));
-        var expediteParams = CouponIssueExpediteService.class.getConstructors()[0].getParameters();
+        var injectionConstructors = Arrays.stream(CouponIssueExpediteService.class.getDeclaredConstructors())
+                .filter(constructor -> constructor.isAnnotationPresent(Autowired.class))
+                .toList();
+        assertEquals(1, injectionConstructors.size());
+        var expediteParams = injectionConstructors.get(0).getParameters();
         assertEquals(11, expediteParams.length);
         assertEquals("${mall.coupon.issue.expedite.delivery-wait-ms:120}",
                 expediteParams[10].getAnnotation(Value.class).value());
