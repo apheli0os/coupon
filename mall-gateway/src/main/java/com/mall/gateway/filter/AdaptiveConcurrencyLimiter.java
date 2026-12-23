@@ -83,7 +83,7 @@ final class AdaptiveConcurrencyLimiter {
             inFlight = inFlight(current);
             limit = currentLimit(current);
             if (inFlight >= policy.maximum() || inFlight >= hardCeiling
-                    || (!shadow && (inFlight >= limit || inFlight >= ceiling))) {
+                    || !shadow && (inFlight >= limit || inFlight >= ceiling)) {
                 return Acquisition.SATURATED;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(limit, inFlight + 1)));
