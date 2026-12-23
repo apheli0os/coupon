@@ -7,6 +7,7 @@ import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.ConfirmedPaymentRequest;
+import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.domain.dto.OrderApplyCouponDTO;
 import com.mall.order.domain.dto.OrderListPage;
 import com.mall.order.domain.entity.SeckillOrder;
@@ -128,7 +129,7 @@ public class OrderController {
     }
 
     @Operation(summary = "确认金额支付订单")
-    @PostMapping("/{orderId}/pay-confirmed")
+    @PostMapping(value = "/{orderId}/pay-confirmed", params = "!receiptVersion")
     @NoDuplicateSubmit(unlockOnFinish = true)
     public R<Void> payConfirmed(
             @PathVariable String orderId,
@@ -139,6 +140,17 @@ public class OrderController {
                 request == null ? null : request.getExpectedCouponId());
         orderService.payConfirmed(orderId, userId, confirmed);
         return R.ok();
+    }
+
+    @Operation(summary = "确认扣款并查询本次商户入账进度")
+    @PostMapping(value = "/{orderId}/pay-confirmed", params = "receiptVersion=2")
+    @NoDuplicateSubmit(unlockOnFinish = true)
+    public R<Receipt> payWithReceipt(@PathVariable String orderId, @RequestBody ConfirmedPaymentRequest request) {
+        long userId = UserContext.getRequired();
+        ConfirmedPayment confirmed = ConfirmedPayment.parse(
+                request == null ? null : request.getExpectedPayAmount(),
+                request == null ? null : request.getExpectedCouponId());
+        return R.ok(orderService.payWithReceipt(orderId, userId, confirmed));
     }
 
     @PostMapping("/{orderId}/apply-coupon")

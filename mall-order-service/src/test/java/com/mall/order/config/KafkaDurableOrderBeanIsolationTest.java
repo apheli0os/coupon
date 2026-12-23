@@ -161,18 +161,20 @@ class KafkaDurableOrderBeanIsolationTest {
         var durable = runnerWithOrderYaml().withPropertyValues("SECKILL_ADMISSION_MODE=redis-kafka-durable");
         durable.withPropertyValues(LIMIT + 32).run(context -> assertThat(context).hasFailed());
         var ordered = durable.withPropertyValues("mall.order.kafka-durable.batch-enabled=true");
-        for (int bad : List.of(-1, 0, 15, 17, 31, 33)) {
+        for (int bad : List.of(-1, 0, 15, 17, 31, 33, 96, 257, 512)) {
             ordered.withPropertyValues(LIMIT + bad).run(context -> assertThat(context).hasFailed());
         }
-        ordered.withPropertyValues(LIMIT + 32).run(context -> {
-            assertNull(context.getStartupFailure());
-            assertEquals(32, context.getBean(MeterRegistry.class).get(LIMIT_METRIC).gauge().value());
-            var batch = records(32);
-            var service = context.getBean(KafkaDurableOrderService.class);
-            when(service.tryCreateBatch(eq(batch), any())).thenReturn(true);
-            context.getBean(KafkaDurableOrderConsumer.OrderedBatch.class).accept(batch);
-            verify(service).tryCreateBatch(eq(batch), any());
-        });
+        for (int limit : List.of(32, 64, 128, 256)) {
+            ordered.withPropertyValues(LIMIT + limit, "mall.order.kafka-durable.batch-redis=true").run(context -> {
+                assertNull(context.getStartupFailure());
+                assertEquals(limit, context.getBean(MeterRegistry.class).get(LIMIT_METRIC).gauge().value());
+                var batch = records(limit);
+                var service = context.getBean(KafkaDurableOrderService.class);
+                when(service.tryCreateBatch(eq(batch), any())).thenReturn(true);
+                context.getBean(KafkaDurableOrderConsumer.OrderedBatch.class).accept(batch);
+                verify(service).tryCreateBatch(eq(batch), any());
+            });
+        }
     }
 
     @Test
@@ -398,6 +400,40 @@ class KafkaDurableOrderBeanIsolationTest {
         return IntStream.range(0, size)
                 .mapToObj(i -> new ConsumerRecord<>("topic", 2, 10L + i, "42", new SeckillOrderMessage()))
                 .toList();
+    }
+
+    @Test
+    void repeatedIdentityIsReconciledInPlaceAndFreshNeighborsStayBatched() {
+        var service = mock(KafkaDurableOrderService.class);
+        var rows = records(16);
+        for (int i = 0; i < rows.size(); i++) {
+            var message = rows.get(i).value();
+            message.setActivityId(42L);
+            message.setOrderId("order-" + i);
+            message.setUserId(i == 8 ? 1L : i + 1L);
+            message.setAllocationSlot(i + 1);
+        }
+        when(service.tryCreateBatch(any(), any())).thenReturn(false, true, true);
+        var registry = new SimpleMeterRegistry();
+        try {
+            var listener = new KafkaDurableOrderConsumer.OrderedBatch(new KafkaDurableOrderConsumer(service), registry);
+            listener.accept(rows);
+            var sequence = inOrder(service);
+            sequence.verify(service).tryCreateBatch(eq(rows), any());
+            sequence.verify(service).tryCreateBatch(eq(rows.subList(0, 8)), any());
+            sequence.verify(service).consume(same(rows.get(8).value()), eq(2), eq(18L), any());
+            sequence.verify(service).tryCreateBatch(eq(rows.subList(9, 16)), any());
+            sequence.verifyNoMoreInteractions();
+            assertEquals(1.0, registry.get("mall.order.kafka_durable.identity_splits").counter().count());
+            when(service.tryCreateBatch(any(), any())).thenReturn(false, true);
+            when(service.consume(same(rows.get(8).value()), eq(2), eq(18L), any()))
+                    .thenThrow(new DataAccessResourceFailureException("unconfirmed"));
+            var failure = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows));
+            assertEquals(8, failure.getIndex());
+            verify(service, times(1)).tryCreateBatch(eq(rows.subList(9, 16)), any());
+        } finally {
+            registry.close();
+        }
     }
 
     @Test

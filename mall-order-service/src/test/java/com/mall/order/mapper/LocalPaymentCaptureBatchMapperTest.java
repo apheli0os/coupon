@@ -32,19 +32,23 @@ class LocalPaymentCaptureBatchMapperTest {
         BoundSql lockSql = locks.getBoundSql(parameters);
         BoundSql eligibilitySql = eligibility.getBoundSql(parameters);
         String key = "(order_id = ? AND user_id = ? AND CAST(order_id AS BINARY) = CAST(? AS BINARY))";
-        String pairedOrders = "( " + key + " OR " + key + " )";
+        String userIn = "user_id IN ( ? , ? )";
+        String pairedOrders = userIn + " AND ( " + key + " OR " + key + " )";
 
         assertTrue(sql(lockSql).contains("FROM seckill_order FORCE INDEX (PRIMARY) WHERE " + pairedOrders + " ORDER BY order_id FOR UPDATE"));
-        assertTrue(sql(eligibilitySql).contains("FROM local_channel_charge FORCE INDEX (PRIMARY) WHERE (user_id, order_id) IN"));
+        assertTrue(sql(eligibilitySql).contains("FROM local_channel_charge FORCE INDEX (PRIMARY) WHERE " + userIn + " AND (user_id, order_id) IN"));
         assertTrue(sql(eligibilitySql).contains("WHERE status = 0 AND create_time > DATE_SUB(NOW(), INTERVAL 15 MINUTE) AND " + pairedOrders));
         assertFalse(sql(eligibilitySql).contains("FOR UPDATE"));
         assertFalse(locks.isUseCache());
         assertFalse(eligibility.isUseCache());
         assertTrue(locks.isFlushCacheRequired());
         assertTrue(eligibility.isFlushCacheRequired());
-        var orderKeys = List.of(FIRST.orderId(), FIRST.userId(), FIRST.orderId(), SECOND.orderId(), SECOND.userId(), SECOND.orderId());
+        var orderKeys = List.of(FIRST.userId(), SECOND.userId(),
+                FIRST.orderId(), FIRST.userId(), FIRST.orderId(), SECOND.orderId(), SECOND.userId(), SECOND.orderId());
         assertEquals(orderKeys, bindings(lockSql));
-        assertEquals(List.of(FIRST.userId(), FIRST.orderId(), SECOND.userId(), SECOND.orderId(),
+        assertEquals(List.of(FIRST.userId(), SECOND.userId(),
+                FIRST.userId(), FIRST.orderId(), SECOND.userId(), SECOND.orderId(),
+                FIRST.userId(), SECOND.userId(),
                 FIRST.orderId(), FIRST.userId(), FIRST.orderId(), SECOND.orderId(), SECOND.userId(), SECOND.orderId(), 2),
                 bindings(eligibilitySql));
     }

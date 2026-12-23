@@ -209,7 +209,10 @@ public class KafkaDurableAdmissionService {
             long minSeq) {
         long started = System.nanoTime();
         try {
-            ReserveResult result = store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
+            int lanes = protectionGuard.activityPartitions();
+            ReserveResult result = lanes > 1
+                    ? store.reserve(message, requestId, receiptTtl, liveRunId, minSeq, lanes)
+                    : store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
             durableMetrics.recordStageNanos(
                     AdmissionFlow.PURCHASE, AdmissionStage.REDIS_RESERVE, StageOutcome.OK, System.nanoTime() - started);
             return result;
@@ -377,7 +380,9 @@ public class KafkaDurableAdmissionService {
         long ackStart = System.nanoTime();
         RecordMetadata metadata;
         try (var attempt = tracing == null ? TraceOperation.DISABLED : tracing.send()) {
-            int partition = protectionGuard.orderPartition(activityId);
+            int partition = protectionGuard.activityPartitions() > 1
+                    ? protectionGuard.orderPartition(activityId, userId)
+                    : protectionGuard.orderPartition(activityId);
             SendResult<String, Object> result = kafkaTemplate
                     .send(properties.topic(), partition, Long.toString(activityId), message)
                     .get(properties.ackTimeout().toMillis(), TimeUnit.MILLISECONDS);
@@ -446,7 +451,10 @@ public class KafkaDurableAdmissionService {
             long startNanos,
             String successMetric,
             AdmissionFlow flow) {
-        if (!protectionGuard.isProtected() || partition != protectionGuard.orderPartition(activityId)) {
+        int expectedPartition = protectionGuard.activityPartitions() > 1
+                ? protectionGuard.orderPartition(activityId, userId)
+                : protectionGuard.orderPartition(activityId);
+        if (!protectionGuard.isProtected() || partition != expectedPartition) {
             durableMetrics.record("pending_unknown");
             return SeckillReceipt.pendingConfirmation(message.getOrderId());
         }
@@ -656,7 +664,10 @@ public class KafkaDurableAdmissionService {
         if (persisted != null) {
             return persisted;
         }
-        if (partition < 0 || offset < 0L || token == null || partition != protectionGuard.orderPartition(activityId)) {
+        int expectedPartition = protectionGuard.activityPartitions() > 1
+                ? protectionGuard.orderPartition(activityId, userId)
+                : protectionGuard.orderPartition(activityId);
+        if (partition < 0 || offset < 0L || token == null || partition != expectedPartition) {
             return SeckillReceipt.pendingConfirmation(orderId);
         }
         ArbitrationResult arbitration = arbitrateWithFlow(

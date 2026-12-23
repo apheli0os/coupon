@@ -13,9 +13,12 @@ Init == /\ db = [r \in Rows |-> 0]
         /\ file = <<>>
         /\ received = [r \in Readers |-> <<>>] /\ leased = FALSE
 
-Mutate == \E r \in Rows :
-            /\ db' = [db EXCEPT ![r] = 1 - @]
+Mutate == \E r \in Rows, status \in {0, 1, 2, 3} :
+            /\ db' = [db EXCEPT ![r] = status]
             /\ UNCHANGED <<view, state, file, received, leased>>
+
+PendingSnapshotPreserved ==
+    \A r \in Rows : (r <= Len(file) /\ view[r] = 3) => file[r] = 3
 
 Begin == /\ state = "new"
          /\ view' = db

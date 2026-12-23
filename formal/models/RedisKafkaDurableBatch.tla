@@ -86,7 +86,8 @@ StrictBatchWrite ==
 CommittedPrefixIsDistinct ==
     [][consumeCursor' > consumeCursor + 1 =>
         LET segment == consumeCursor..(consumeCursor' - 1)
-        IN /\ Cardinality(segment) <= 32
+        IN /\ Cardinality(segment) <= 256
+           /\ (Cardinality(segment) > 32 => Cardinality(segment) % 32 = 0)
            /\ Cardinality({kafkaLog[i].user : i \in segment}) = Cardinality(segment)
            /\ Cardinality({kafkaLog[i].slot : i \in segment}) = Cardinality(segment)
            /\ Cardinality({kafkaLog[i].oid : i \in segment}) = Cardinality(segment)]_vars

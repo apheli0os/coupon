@@ -62,7 +62,7 @@ public class OrderExportService {
     public record Snapshot(UUID id, String state, long bytes, String scope) { }
 
     public Snapshot start(long owner, Integer status, LocalDateTime fromTime, LocalDateTime untilTime) throws IOException {
-        if (status != null && (status < 0 || status > 2)) {
+        if (status != null && (status < 0 || status > 3)) {
             throw new BizException(ResultCode.PARAM_ERROR, "无效的订单状态");
         }
         if (fromTime != null && untilTime != null && !fromTime.isBefore(untilTime)) {

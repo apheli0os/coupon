@@ -7,6 +7,7 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.KafkaDurableCredential;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.KafkaDurableReservationStore.ActivityMeta;
+import com.mall.common.seckill.KafkaDurableReservationStore.ReservationBatch;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationSnapshot;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationState;
 import com.mall.order.consumer.KafkaDurableOrderConsumer;
@@ -33,18 +34,23 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -76,6 +82,11 @@ class KafkaDurableOrderTransactionTest {
 
     @BeforeEach
     void connect() {
+        rebuildConsumer();
+        when(reservations.readMeta(anyLong())).thenReturn(new ActivityMeta("redis-kafka-durable", 1, 16, "run-a"));
+    }
+
+    private void rebuildConsumer() {
         var config = new MybatisConfiguration(new Environment("orders", new SpringManagedTransactionFactory(), database.source()));
         config.addMapper(SeckillOrderMapper.class);
         config.addMapper(KafkaDurableRecordMapper.class);
@@ -87,7 +98,6 @@ class KafkaDurableOrderTransactionTest {
                 reservations, new TransactionTemplate(transactions), new InternalServiceKey(key, env), registry);
         service.configureCombinedCheck(env);
         listener = new KafkaDurableOrderConsumer.OrderedBatch(new KafkaDurableOrderConsumer(service), registry);
-        when(reservations.readMeta(anyLong())).thenReturn(new ActivityMeta("redis-kafka-durable", 1, 16, "run-a"));
     }
 
     @AfterEach
@@ -102,6 +112,86 @@ class KafkaDurableOrderTransactionTest {
         listener.accept(records(length));
         verifyRows(16);
         assertEquals(16 / length, transactions.commits);
+    }
+
+    @Test
+    void lostReplyAfterLargeCommitReplaysFromFirstOffsetAndPreservesOriginalOrders() {
+        var rows = largePoll(64, 64);
+        transactions.loseReplyAt = 1;
+        var failure = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows));
+        assertEquals(0, failure.getIndex());
+        assertInstanceOf(TransactionSystemException.class, failure.getCause());
+        verifyRows(64);
+        verify(reservations, never()).completeBatch(anyLong(), anyList());
+        verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
+        var original = database.jdbc().queryForList("SELECT * FROM seckill_order ORDER BY user_id");
+        rebuildConsumer();
+        useLargeSegments(64);
+        listener.accept(rows);
+        verifyRows(64);
+        assertEquals(2, transactions.commits);
+        assertEquals(1, registry.get("mall.order.kafka_durable.replay_batches").counter().count());
+        assertEquals(0, registry.get("mall.order.kafka_durable.created_batches").counter().count());
+        assertEquals(original, database.jdbc().queryForList("SELECT * FROM seckill_order ORDER BY user_id"));
+        assertEquals(64, registry.get("mall.order.kafka_durable.consume").tag("outcome", "idempotent_replay").counter().count());
+    }
+
+    @Test
+    void replayRequiresEveryOriginalCoordinateAndPriceAndNeverRecreatesAPaidOrder() {
+        var rows = largePoll(64, 64);
+        listener.accept(rows);
+        var jdbc = database.jdbc();
+        assertEquals(1, jdbc.update("UPDATE seckill_order SET status=1, event_flags=0 WHERE user_id=1"));
+        assertTrue(service.tryReconcileBatch(rows));
+        assertEquals(1, jdbc.queryForObject("SELECT status FROM seckill_order WHERE user_id=1", Integer.class));
+        var shifted = new ArrayList<>(rows);
+        shifted.set(63, new ConsumerRecord<>("orders", 0, 77L, "42", rows.get(63).value()));
+        assertFalse(service.tryReconcileBatch(shifted));
+        assertEquals(1, jdbc.update("UPDATE seckill_order SET seckill_price=2.99 WHERE user_id=64"));
+        assertFalse(service.tryReconcileBatch(rows));
+        assertEquals(1, jdbc.update("UPDATE seckill_order SET seckill_price=2.50 WHERE user_id=64"));
+        jdbc.update("INSERT INTO seckill_kafka_durable_quarantine SELECT * FROM seckill_kafka_durable_record WHERE user_id=63");
+        assertFalse(service.tryReconcileBatch(rows));
+        verify(reservations, times(4)).completeBatch(anyLong(), anyList());
+        assertEquals(1, transactions.commits);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {16, 32, 64, 128, 256})
+    void samePartitionPollAmortizesCommitsWithoutExpandingRedisCommands(int limit) {
+        var rows = largePoll(256, limit);
+        listener.accept(rows);
+        verifyRows(256);
+        int commits = 256 / limit;
+        assertEquals(commits, transactions.commits);
+        assertEquals(commits, registry.get("mall.order.kafka_durable.created_batches").counter().count());
+        assertEquals(commits, registry.get("mall.order.kafka_durable.above_half_limit_batches").counter().count());
+        verify(reservations, times(Math.max(8, commits))).completeBatch(anyLong(), anyList());
+    }
+
+    @Test
+    void partialFinalChunkAndFailedSecondTransactionKeepExactReplayBoundary() {
+        var rows = largePoll(99, 64);
+        database.jdbc().execute("ALTER TABLE seckill_order ADD CONSTRAINT reject_second CHECK(user_id <> 95)");
+        var failed = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows));
+        assertEquals(64, failed.getIndex());
+        verifyRows(64);
+        verify(reservations, times(2)).completeBatch(anyLong(), anyList());
+        database.jdbc().execute("ALTER TABLE seckill_order DROP CONSTRAINT reject_second");
+        listener.accept(rows.subList(failed.getIndex(), rows.size()));
+        assertEquals(3, transactions.commits);
+        verifyRows(99);
+    }
+
+    @Test
+    void replayInTheMiddleDoesNotFragmentUnrelatedOrdersIntoSingleCommits() {
+        var rows = new ArrayList<>(records(16));
+        rows.set(8, new ConsumerRecord<>("orders", 0, 8L, "42", rows.get(0).value().copy()));
+        listener.accept(rows);
+        verifyRows(15);
+        assertEquals(0, database.jdbc().queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_quarantine", Integer.class));
+        assertEquals(1, registry.get("mall.order.kafka_durable.consume").tag("outcome", "idempotent_replay").counter().count());
+        assertEquals(3, transactions.commits);
     }
 
     @Test
@@ -164,6 +254,47 @@ class KafkaDurableOrderTransactionTest {
         assertEquals(20, registry.get("mall.order.kafka_durable.consume").tag("outcome", "idempotent_replay").counter().count());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 4})
+    void restartFromBrokerOffsetPreservesPaidAndCancelledOrdersAcrossChangedBatchBoundaries(int brokerOffset) {
+        var rows = records(16);
+        listener.accept(rows.subList(0, 4));
+        transactions.loseReplyAt = 2;
+        var failure = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows.subList(4, 8)));
+        assertEquals(0, failure.getIndex());
+        assertInstanceOf(TransactionSystemException.class, failure.getCause());
+        verifyRows(8);
+        var jdbc = database.jdbc();
+        assertEquals(2, jdbc.update("""
+                UPDATE seckill_order SET status=1, discount_amount=0.50, pay_amount=2.00, event_flags=0
+                WHERE user_id IN (1, 5)
+                """));
+        assertEquals(2, jdbc.update("""
+                UPDATE seckill_order SET status=2, stock_restored=1, event_flags=0 WHERE user_id IN (3, 7)
+                """));
+        String existing = "SELECT * FROM seckill_order WHERE user_id <= 8 ORDER BY user_id";
+        String allocations = "SELECT * FROM seckill_kafka_durable_record WHERE user_id <= 8 ORDER BY user_id";
+        var savedOrders = jdbc.queryForList(existing);
+        var savedAllocations = jdbc.queryForList(allocations);
+
+        rebuildConsumer();
+        listener.accept(rows.subList(brokerOffset, 6));
+        listener.accept(rows.subList(6, 12));
+        listener.accept(rows.subList(12, 16));
+        assertEquals(savedOrders, jdbc.queryForList(existing));
+        assertEquals(savedAllocations, jdbc.queryForList(allocations));
+        assertEquals(16, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_order", Integer.class));
+        assertEquals(16, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record", Integer.class));
+        assertEquals(8, jdbc.queryForObject("""
+                SELECT COUNT(*) FROM seckill_order o JOIN seckill_kafka_durable_record r ON o.order_id=r.order_id
+                WHERE o.user_id BETWEEN 9 AND 16 AND o.user_id=r.user_id AND o.activity_id=r.activity_id
+                  AND r.kafka_offset=o.user_id-1 AND r.state='CREATED' AND o.status=0 AND o.event_flags=1
+                """, Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_quarantine", Integer.class));
+        assertEquals(8 - brokerOffset, registry.get("mall.order.kafka_durable.consume")
+                .tag("outcome", "idempotent_replay").counter().count());
+    }
+
     private void verifyRows(int expected) {
         assertEquals(expected, database.jdbc().queryForObject("SELECT COUNT(*) FROM seckill_order", Integer.class));
         assertEquals(expected, database.jdbc().queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record", Integer.class));
@@ -175,7 +306,37 @@ class KafkaDurableOrderTransactionTest {
     }
 
     private List<ConsumerRecord<String, SeckillOrderMessage>> records(int length) {
-        return IntStream.rangeClosed(1, 16).mapToObj(id -> {
+        return records(16, length);
+    }
+
+    private List<ConsumerRecord<String, SeckillOrderMessage>> largePoll(int count, int limit) {
+        var rows = records(count, count);
+        var meta = new ActivityMeta("redis-kafka-durable", 1, count, "run-a");
+        when(reservations.readMeta(42L)).thenReturn(meta);
+        when(reservations.readBatch(anyLong(), anyList())).thenAnswer(call -> {
+            List<String> ids = call.getArgument(1);
+            assertTrue(ids.size() <= KafkaDurableReservationStore.MAX_BATCH_SIZE);
+            return new ReservationBatch(meta, ids.stream().map(id -> reservations.findReservation(42L, id)).toList());
+        });
+        when(reservations.completeBatch(anyLong(), anyList())).thenAnswer(call -> {
+            List<SeckillOrderMessage> messages = call.getArgument(1);
+            assertTrue(messages.size() <= KafkaDurableReservationStore.MAX_BATCH_SIZE);
+            assertTrue(transactions.commits > 0);
+            return true;
+        });
+        useLargeSegments(limit);
+        return rows;
+    }
+
+    private void useLargeSegments(int limit) {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.order.kafka-durable.batch-redis", "true")
+                .withProperty("mall.order.kafka-durable.segment-limit", Integer.toString(limit)));
+        listener = new KafkaDurableOrderConsumer.OrderedBatch(new KafkaDurableOrderConsumer(service), registry, limit);
+    }
+
+    private List<ConsumerRecord<String, SeckillOrderMessage>> records(int count, int length) {
+        return IntStream.rangeClosed(1, count).mapToObj(id -> {
             long activity = 42 + (id - 1) / length % 2;
             var message = new SeckillOrderMessage();
             message.setActivityId(activity);

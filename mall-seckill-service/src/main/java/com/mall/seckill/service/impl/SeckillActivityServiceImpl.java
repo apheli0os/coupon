@@ -7,6 +7,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.cache.MultiLevelCache;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.exception.BizException;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
@@ -61,6 +62,8 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
     private final SeckillSoldOutGate soldOutGate;
     private final Supplier<KafkaDurableReservationStore> kafkaDurableStore;
     private final Supplier<KafkaDurableAdmissionService> kafkaDurableAdmission;
+    @org.springframework.beans.factory.annotation.Value("${mall.seckill.kafka-durable.activity-partitions:1}")
+    private int kafkaDurableActivityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
     private final Supplier<OrderFeignClient> orderFeignClient;
 
     public SeckillActivityServiceImpl(
@@ -245,7 +248,11 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         String runId = kdStore.currentServerRunId();
         boolean openNow = !now.isBefore(activity.getStartTime());
         try {
-            kdStore.publish(id, activity.getTotalStock(), 1L, ttl, openNow, runId);
+            if (kafkaDurableActivityPartitions > 1) {
+                kdStore.publish(id, activity.getTotalStock(), 1L, ttl, openNow, runId, kafkaDurableActivityPartitions);
+            } else {
+                kdStore.publish(id, activity.getTotalStock(), 1L, ttl, openNow, runId);
+            }
         } catch (IllegalStateException conflict) {
             throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY, "活动库存状态异常，禁止重置");
         }

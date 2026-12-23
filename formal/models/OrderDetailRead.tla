@@ -125,17 +125,27 @@ InvalidQuote ==
   /\ phase = "done" /\ visible = live /\ checkout \in {"loading", "ready"}
   /\ CloseQuote
 
+PendingStates == <<"posting0", "posting1", "posting2", "posting3", "posting4">>
+InPosting == \E i \in 1..5 : payState = PendingStates[i]
+
+PostingRead(i) ==
+  /\ phase = "done" /\ visible = live /\ live = origin
+  /\ payState = PendingStates[i]
+  /\ payState' \in {PendingStates[i+1], "paid", "reversed"}
+  /\ UNCHANGED <<detail, cart, expedite>>
+
 PayOutcome(outcome) ==
   /\ phase = "done" /\ visible = live /\ payState = "confirming"
-  /\ IF outcome = "ok"
-     THEN /\ payState' = "paid"
+  /\ IF outcome \in {"ok", "captured"}
+     THEN /\ payState' = IF outcome = "captured" THEN PendingStates[1] ELSE "paid"
           /\ UNCHANGED <<detail, cart, expedite>>
      ELSE RefreshOriginalOrder
 
 Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuote \/ CloseQuote
         \/ (\E g \in 1..generation : QuoteEvent(g))
         \/ StartExpedite \/ ExpediteDeliver \/ SkipCoupon \/ ConfirmPay \/ UnknownBind \/ InvalidQuote
-        \/ (\E outcome \in {"ok", "mismatch", "unknown", "systemEnvelope", "pendingDuplicate", "accepted"} : PayOutcome(outcome))
+        \/ (\E outcome \in {"ok", "captured", "mismatch", "unknown", "systemEnvelope", "pendingDuplicate", "accepted"} : PayOutcome(outcome))
+        \/ (\E i \in 1..4 : PostingRead(i))
         \/ (phase = "cancelled" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 BoundedReads == attempts \in 1..2
@@ -149,6 +159,9 @@ BindCurrentOnly == [][writes' # writes =>
 StaleQuoteIgnored == [][(\E g \in 1..generation : g # generation /\ QuoteEvent(g)) => UNCHANGED cart]_vars
 GreenMatchesDetail == (expedite = "idle" /\ payState = "none") \/ (phase = "done" /\ visible = live)
 PayOnlyWhenClosed == payState = "confirming" => checkout = "closed" /\ expedite # "waiting"
+PendingOwnsOrder == InPosting => (visible = origin /\ live = origin /\ checkout = "closed")
+NoRepaymentWhilePosting == [][InPosting => (payState' # "confirming" /\ UNCHANGED writes)]_vars
+CapturedIsNotPosted == [][PayOutcome("captured") => payState' = PendingStates[1]]_vars
 AmbiguousMutationRequiresRead == [][
     (UnknownBind \/ PayOutcome("systemEnvelope") \/ PayOutcome("pendingDuplicate") \/ PayOutcome("unknown") \/ PayOutcome("accepted"))
     => (phase' = "inFlight" /\ visible' = NoOwner /\ checkout' = "closed" /\ payState' = "none"

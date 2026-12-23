@@ -20,6 +20,8 @@ import com.mall.common.seckill.ReleaseReason;
 import com.mall.common.seckill.SeckillReservationStore.Claim;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.LocalPayment.Delivery;
+import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.CouponFeignClient;
@@ -30,9 +32,13 @@ import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.service.OrderCommitMetrics;
 import com.mall.order.service.OrderService;
+import com.mall.order.service.OrderShardRouting;
 import com.mall.order.service.SeckillOrderBatchFailure;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -50,6 +56,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -72,6 +79,27 @@ public class OrderServiceImpl implements OrderService {
     private final LocalPayments payments;
     private final KafkaDurableRecordMapper kafkaDurableRecords;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private volatile boolean sharded;
+    private volatile boolean shardGrouped;
+    private volatile boolean combinedPaymentRead;
+    private volatile LocalCouponBindBatcher couponBindBatcher;
+
+    @Autowired(required = false)
+    void configureOptimizations(Environment environment, ObjectProvider<MeterRegistry> registryProvider) {
+        if (environment == null) {
+            sharded = false;
+            shardGrouped = false;
+            combinedPaymentRead = false;
+            couponBindBatcher = null;
+            return;
+        }
+        sharded = OrderShardRouting.sharded(environment);
+        shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
+        combinedPaymentRead = !sharded
+                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+        MeterRegistry registry = registryProvider == null ? null : registryProvider.getIfAvailable();
+        couponBindBatcher = new LocalCouponBindBatcher(this::tryBindCouponBatch, environment, registry);
+    }
 
     public OrderServiceImpl(
             SeckillOrderMapper orderMapper,
@@ -524,6 +552,14 @@ public class OrderServiceImpl implements OrderService {
     }
 
     @Override
+    public Receipt payWithReceipt(String orderId, long userId, ConfirmedPayment confirmed) {
+        if (!StringUtils.hasText(orderId) || confirmed == null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "订单号或确认支付参数不能为空");
+        }
+        return payments.payWithReceipt(orderId, userId, confirmed);
+    }
+
+    @Override
     public SeckillOrder applyCoupon(String orderId, long userId, Long userCouponId) {
         if (!StringUtils.hasText(orderId) || userCouponId == null) {
             throw new BizException(ResultCode.PARAM_ERROR, "订单号或优惠券 ID 不能为空");
@@ -531,9 +567,21 @@ public class OrderServiceImpl implements OrderService {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("applyCoupon must not run inside an active transaction");
         }
-        SeckillOrder order = findByOrderIdForUser(orderId, userId, false);
-        if (!orderId.equals(order.getOrderId())) {
-            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        SeckillOrder order;
+        boolean precheckCharged;
+        if (combinedPaymentRead) {
+            SeckillOrderMapper.OwnedOrderPrecheck precheck = orderMapper.findOwnedWithCharge(orderId, userId);
+            if (precheck == null || !orderId.equals(precheck.orderId()) || !Long.valueOf(userId).equals(precheck.userId())) {
+                throw new BizException(ResultCode.ORDER_NOT_FOUND);
+            }
+            order = precheck.toOrder();
+            precheckCharged = precheck.charged();
+        } else {
+            order = findByOrderIdForUser(orderId, userId, false);
+            if (!orderId.equals(order.getOrderId())) {
+                throw new BizException(ResultCode.ORDER_NOT_FOUND);
+            }
+            precheckCharged = false;
         }
         if (!Integer.valueOf(0).equals(order.getStatus())) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
@@ -544,7 +592,7 @@ public class OrderServiceImpl implements OrderService {
             }
             throw new BizException(ResultCode.ORDER_COUPON_ALREADY_APPLIED);
         }
-        if (payments.hasCharge(userId, orderId)) {
+        if (combinedPaymentRead ? precheckCharged : payments.hasCharge(userId, orderId)) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID, "订单已发起支付，无法修改优惠券");
         }
 
@@ -576,8 +624,17 @@ public class OrderServiceImpl implements OrderService {
         }
 
         boolean priceMatches = matchesCouponPricing(order, lock);
-        CouponBindResult result = Objects.requireNonNull(transactionTemplate.execute(
-                status -> bindCouponUnderOrderLock(order, userId, lock, priceMatches)));
+        LocalCouponBindBatcher batcher = couponBindBatcher;
+        CouponBindResult result;
+        if (priceMatches && batcher != null) {
+            result = batcher.bind(new LocalCouponBindBatcher.BindRequest(order, userId, lock),
+                    req -> Objects.requireNonNull(transactionTemplate.execute(
+                            status -> bindCouponUnderOrderLock(req.order(), req.userId(), req.lock(), true))),
+                    OrderServiceImpl::applyBoundResult);
+        } else {
+            result = Objects.requireNonNull(transactionTemplate.execute(
+                    status -> bindCouponUnderOrderLock(order, userId, lock, priceMatches)));
+        }
         if (result.outcome() == CouponBindOutcome.BOUND || result.outcome() == CouponBindOutcome.REPLAYED) {
             return result.order();
         }
@@ -610,6 +667,81 @@ public class OrderServiceImpl implements OrderService {
         }
     }
 
+    private static CouponBindResult applyBoundResult(LocalCouponBindBatcher.BindRequest request) {
+        SeckillOrder initial = request.order();
+        CouponLockResult lock = request.lock();
+        initial.setCouponId(lock.getUserCouponId());
+        initial.setDiscountAmount(lock.getDiscountAmount());
+        initial.setPayAmount(lock.getPayAmount());
+        return new CouponBindResult(CouponBindOutcome.BOUND, initial, false);
+    }
+
+    boolean tryBindCouponBatch(List<LocalCouponBindBatcher.BindRequest> requests) {
+        if (!shardGrouped || requests == null || requests.size() < 2
+                || requests.size() > LocalCouponBindBatcher.BATCH_LIMIT) {
+            return false;
+        }
+        var expectedByOrder = new HashMap<String, LocalCouponBindBatcher.BindRequest>();
+        var seenLowercase = new HashSet<String>();
+        var seenCoupons = new HashSet<Long>();
+        var deliveries = new ArrayList<Delivery>(requests.size());
+        for (var request : requests) {
+            if (request == null || request.order() == null || request.lock() == null) {
+                return false;
+            }
+            String orderId = request.order().getOrderId();
+            Long couponId = request.lock().getUserCouponId();
+            BigDecimal expectedTotal = request.order().getTotalAmount();
+            BigDecimal discount = request.lock().getDiscountAmount();
+            BigDecimal pay = request.lock().getPayAmount();
+            if (request.userId() <= 0L || couponId == null || couponId <= 0L
+                    || orderId == null || orderId.isBlank() || orderId.length() > 64
+                    || orderId.chars().anyMatch(ch -> ch > 0x7f)
+                    || expectedTotal == null || discount == null || pay == null
+                    || !seenLowercase.add(orderId.toLowerCase(Locale.ROOT))
+                    || !seenCoupons.add(couponId)
+                    || expectedByOrder.putIfAbsent(orderId, request) != null) {
+                return false;
+            }
+            deliveries.add(new Delivery(request.userId(), orderId));
+        }
+        if (!OrderShardRouting.sameTableShard(sharded, deliveries)) {
+            return false;
+        }
+        return Boolean.TRUE.equals(transactionTemplate.execute(status -> {
+            var remaining = new HashMap<>(expectedByOrder);
+            var binds = new ArrayList<SeckillOrderMapper.BatchCouponBind>(deliveries.size());
+            for (var locked : orderMapper.lockPaymentBatch(deliveries)) {
+                var pending = remaining.remove(locked.orderId());
+                if (pending == null || !Long.valueOf(pending.userId()).equals(locked.userId())
+                        || !Integer.valueOf(0).equals(locked.status()) || locked.couponId() != null
+                        || !locked.payable() || locked.totalAmount() == null
+                        || locked.totalAmount().compareTo(pending.order().getTotalAmount()) != 0) {
+                    return false;
+                }
+                binds.add(new SeckillOrderMapper.BatchCouponBind(
+                        locked.orderId(), pending.userId(), pending.lock().getUserCouponId(),
+                        pending.lock().getDiscountAmount(), pending.lock().getPayAmount()));
+            }
+            if (!remaining.isEmpty() || !isCouponBindBatchEligible(deliveries, binds.size())) {
+                return false;
+            }
+            if (orderMapper.applyCouponBatch(binds) != binds.size()) {
+                status.setRollbackOnly();
+                return false;
+            }
+            return true;
+        }));
+    }
+
+    private boolean isCouponBindBatchEligible(List<Delivery> deliveries, int expectedCount) {
+        if (!sharded) {
+            return payments.canBindCouponBatch(deliveries, expectedCount);
+        }
+        return payments.countBatchCharges(deliveries) == 0
+                && orderMapper.countBindableBatch(deliveries) == expectedCount;
+    }
+
     private CouponBindResult bindCouponUnderOrderLock(
             SeckillOrder initial,
             long userId,
@@ -621,7 +753,9 @@ public class OrderServiceImpl implements OrderService {
         if (locked == null || !orderId.equals(locked.orderId()) || !Long.valueOf(userId).equals(locked.userId())) {
             return CouponBindResult.rejected(CouponBindOutcome.NOT_FOUND, false);
         }
-        boolean closed = Integer.valueOf(1).equals(locked.status()) || Integer.valueOf(2).equals(locked.status());
+        boolean closed = Integer.valueOf(1).equals(locked.status())
+                || Integer.valueOf(2).equals(locked.status())
+                || Integer.valueOf(3).equals(locked.status());
         if (!priceMatches) {
             boolean releaseLock = locked.couponId() == null ? closed : !userCouponId.equals(locked.couponId());
             return CouponBindResult.rejected(CouponBindOutcome.AMOUNT_MISMATCH, releaseLock);
@@ -642,6 +776,9 @@ public class OrderServiceImpl implements OrderService {
         if (locked.totalAmount() == null || initial.getTotalAmount() == null
                 || locked.totalAmount().compareTo(initial.getTotalAmount()) != 0) {
             return CouponBindResult.rejected(CouponBindOutcome.AMOUNT_MISMATCH, closed);
+        }
+        if (Integer.valueOf(3).equals(locked.status())) {
+            return CouponBindResult.rejected(CouponBindOutcome.PAYMENT_STARTED, true);
         }
         if (!Integer.valueOf(0).equals(locked.status())) {
             return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, closed);
@@ -947,6 +1084,7 @@ public class OrderServiceImpl implements OrderService {
             case 0 -> "待支付";
             case 1 -> "已支付";
             case 2 -> "已取消";
+            case 3 -> "已扣款待入账";
             default -> "未知状态";
         };
     }

@@ -33,6 +33,9 @@ function backoff(ms: number, signal: AbortSignal) {
   })
 }
 
+const pendingPollDelayMs = 1500
+const maxPendingPolls = 4
+
 export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refreshList: () => Promise<void>) {
   const order = ref<SeckillOrder | null>(null)
   const loading = ref(false)
@@ -58,6 +61,30 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     cancelDetail()
   })
 
+  async function pollPendingOrder(id: string, session: PurchaseSession, controller: AbortController) {
+    const current = () => active === controller && matchesPurchaseSession(session) && !controller.signal.aborted
+    try {
+      for (let attempt = 0; attempt < maxPendingPolls; attempt++) {
+        await backoff(pendingPollDelayMs, controller.signal)
+        if (!current()) return
+        let next: SeckillOrder
+        try {
+          next = await getOrder(id, controller.signal, session)
+        } catch {
+          return
+        }
+        if (!current() || next?.orderId !== id) return
+        order.value = next
+        if (next.status !== 3) {
+          void refreshList()
+          return
+        }
+      }
+    } finally {
+      if (active === controller) active = undefined
+    }
+  }
+
   async function openOrder(id: string) {
     if (disposed) return
     orderId.value = id
@@ -66,6 +93,7 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     const controller = new AbortController()
     active = controller
     const current = () => active === controller && matchesPurchaseSession(session)
+    let polling = false
     loading.value = true
     try {
       if (!current() || !id || id === '.' || id === '..') {
@@ -84,6 +112,10 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
       if (!current()) return
       if (detail?.orderId !== id) throw new Error('订单号不匹配')
       order.value = detail
+      if (detail.status === 3 && current()) {
+        polling = true
+        void pollPendingOrder(id, session, controller)
+      }
     } catch (error) {
       if (!current()) return
       order.value = null
@@ -92,8 +124,12 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
       }
     } finally {
       if (active === controller) {
-        if (!matchesPurchaseSession(session)) order.value = null
-        active = undefined
+        if (!matchesPurchaseSession(session)) {
+          order.value = null
+          active = undefined
+        } else if (!polling) {
+          active = undefined
+        }
         loading.value = false
       }
     }

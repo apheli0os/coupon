@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -57,9 +58,16 @@ class OrderListServiceTest {
                 .encodeToString("2026-01-02T03:04:05\n102 103".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(
                 BizException.class, () -> service.pageAll(null, 20, spaceOrderCursor)).getCode());
-        assertThrows(BizException.class, () -> service.pageForUser(1001L, 3, 20, null));
+        assertThrows(BizException.class, () -> service.pageForUser(1001L, 4, 20, null));
         assertThrows(BizException.class, () -> service.pageForUser(1001L, null, 51, null));
         verifyNoInteractions(mapper);
+    }
+
+    @Test
+    void canFilterPendingMerchantPostings() {
+        when(mapper.findPage(1001L, 3, null, null, 21)).thenReturn(List.of());
+        assertEquals(List.of(), ids(service.pageForUser(1001L, 3, 20, null)));
+        verify(mapper).findPage(1001L, 3, null, null, 21);
     }
 
     private static List<String> ids(OrderListPage page) {

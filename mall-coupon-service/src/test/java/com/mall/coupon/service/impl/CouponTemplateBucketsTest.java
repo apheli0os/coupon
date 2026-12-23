@@ -1,0 +1,243 @@
+package com.mall.coupon.service.impl;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
+import com.mall.common.exception.CouponClaimThrottledException;
+import com.mall.common.util.IdGenerator;
+import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponTemplateBucketMapper;
+import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.ibatis.executor.statement.StatementHandler;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.plugin.Interceptor;
+import org.apache.ibatis.plugin.Intercepts;
+import org.apache.ibatis.plugin.Invocation;
+import org.apache.ibatis.plugin.Signature;
+import org.junit.jupiter.api.Test;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.env.MockEnvironment;
+
+import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class CouponTemplateBucketsTest {
+
+    @Intercepts(@Signature(type = StatementHandler.class, method = "prepare", args = {Connection.class, Integer.class}))
+    private static final class SqlCounter implements Interceptor {
+        private final AtomicInteger templateLocks = new AtomicInteger();
+        private final AtomicInteger bucketLocks = new AtomicInteger();
+        private final AtomicInteger pendingScans = new AtomicInteger();
+
+        void reset() {
+            templateLocks.set(0);
+            bucketLocks.set(0);
+            pendingScans.set(0);
+        }
+
+        @Override
+        public Object intercept(Invocation invocation) throws Throwable {
+            String sql = ((StatementHandler) invocation.getTarget()).getBoundSql().getSql();
+            if (sql.contains("FROM coupon_template ") && sql.contains("FOR UPDATE")) {
+                templateLocks.incrementAndGet();
+            }
+            if (sql.contains("FROM coupon_template_bucket") && sql.contains("FOR UPDATE")) {
+                bucketLocks.incrementAndGet();
+            }
+            if (sql.contains("COUNT(*)") && sql.contains("coupon_claim_issue")) {
+                pendingScans.incrementAndGet();
+            }
+            return invocation.proceed();
+        }
+    }
+
+    @Test
+    void stripedBucketsEliminateTemplateRowLocksAndPendingScansWhileConservingQuotaAndRollingBackFailures() throws Exception {
+        var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000", "sa", "");
+        var registry = new SimpleMeterRegistry();
+        try (var keeper = db.getConnection(); var ddl = keeper.createStatement()) {
+            ddl.execute("CREATE TABLE coupon_template(id BIGINT PRIMARY KEY, merchant_id BIGINT, total INT, received INT, status INT,"
+                    + "per_user_limit INT, valid_days INT, start_time TIMESTAMP, end_time TIMESTAMP, update_time TIMESTAMP)");
+            ddl.execute("CREATE TABLE coupon_claim_issue(claim_id BIGINT PRIMARY KEY, template_id BIGINT, user_id BIGINT,"
+                    + "merchant_id BIGINT, request_key VARCHAR(64), user_ordinal BIGINT, payload VARCHAR(4096),"
+                    + "trace_id VARCHAR(64), attempts INT DEFAULT 0, delivered_at TIMESTAMP, retry_at TIMESTAMP,"
+                    + "UNIQUE(template_id,user_id,request_key), UNIQUE(template_id,user_id,user_ordinal))");
+            ddl.execute("CREATE TABLE coupon_template_bucket(template_id BIGINT NOT NULL, bucket_id INT NOT NULL,"
+                    + "quota INT NOT NULL, issued INT NOT NULL DEFAULT 0, confirmed INT NOT NULL DEFAULT 0,"
+                    + "PRIMARY KEY(template_id, bucket_id),"
+                    + "CHECK(bucket_id >= 0 AND quota >= 0 AND issued >= 0 AND confirmed >= 0"
+                    + " AND issued <= quota AND confirmed <= issued))");
+            var jdbc = new JdbcTemplate(db);
+            jdbc.update("INSERT INTO coupon_template VALUES(77, 10, 40, 0, ?, 2, 7, DATEADD('DAY',-1,NOW()), DATEADD('DAY',1,NOW()), NOW())",
+                    CouponEnums.TEMPLATE_ACTIVE);
+
+            var counter = new SqlCounter();
+            var config = new MybatisConfiguration(new Environment("buckets", new SpringManagedTransactionFactory(), db));
+            config.setMapUnderscoreToCamelCase(true);
+            config.addMapper(CouponTemplateMapper.class);
+            config.addMapper(CouponIssueMapper.class);
+            config.addMapper(CouponTemplateBucketMapper.class);
+            config.addInterceptor(counter);
+            var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
+            var templates = session.getMapper(CouponTemplateMapper.class);
+            var issues = session.getMapper(CouponIssueMapper.class);
+            var bucketMapper = session.getMapper(CouponTemplateBucketMapper.class);
+            var tx = new CouponIssueTransactions(new DataSourceTransactionManager(db));
+            var buckets = new CouponTemplateBuckets(bucketMapper, templates, issues, tx, 8);
+            var wallet = mock(CouponIssueWallet.class);
+            var holds = mock(CouponIssueHolds.class);
+            var ids = mock(IdGenerator.class);
+            var seq = new AtomicLong(500);
+            when(ids.nextId()).thenAnswer(call -> seq.incrementAndGet());
+            doReturn((LongFunction<Integer>) buyer -> Math.floorMod(buyer, 8)).when(wallet).databases();
+
+            var ledger = new CouponIssueLedger(templates, issues, wallet, holds,
+                    new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules()),
+                    tx, ids, new CouponIssueMetrics(registry), mock());
+            ledger.attachTemplateBuckets(buckets);
+
+            assertTrue(buckets.ensureProvisioned(77L));
+            assertEquals(40L, buckets.sumQuota(77L));
+            assertEquals(8, buckets.listBuckets(77L).size());
+
+            var seenAvailable = new ArrayList<Long>();
+            doAnswer(inv -> {
+                seenAvailable.add(inv.getArgument(2, Long.class));
+                return null;
+            }).when(holds).reserveBatch(anyList(), anyInt(), anyLong());
+
+            counter.reset();
+            for (int b = 0; b < 8; b++) {
+                var batch = new ArrayList<Request>();
+                for (int k = 0; k < 5; k++) {
+                    long uid = (long) k * 8 + b + 8;
+                    batch.add(new Request(uid, "k-" + uid, "t-" + uid));
+                }
+                var outcomes = ledger.acceptBucketBatch(77L, b, batch);
+                assertEquals(5, outcomes.size());
+                assertTrue(outcomes.stream().allMatch(o -> o.acceptance() != null && o.acceptance().created()));
+            }
+            assertEquals(8, seenAvailable.size());
+            assertTrue(seenAvailable.stream().allMatch(v -> v == 40L));
+            assertEquals(0, counter.templateLocks.get());
+            assertEquals(0, counter.pendingScans.get());
+            assertEquals(8, counter.bucketLocks.get());
+            assertEquals(40L, buckets.sumIssued(77L));
+            assertEquals(40, jdbc.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue WHERE template_id=77", Integer.class));
+
+            var soldOut = ledger.acceptBucketBatch(77L, 0, List.of(new Request(800L, "over", "t-over")));
+            assertEquals(ResultCode.COUPON_SOLD_OUT.getCode(), ((BizException) soldOut.get(0).failure()).getCode());
+
+            tx.commit(() -> {
+                assertEquals(1, templates.increaseTotal(77L, 8));
+                buckets.distributeIncrease(77L, 8);
+                return null;
+            });
+            assertEquals(48L, buckets.sumQuota(77L));
+
+            assertTrue(buckets.transferQuota(77L, 1, 0, 1));
+            assertEquals(48L, buckets.sumQuota(77L));
+            assertFalse(buckets.transferQuota(77L, 1, 0, 1));
+
+            doThrow(new IllegalStateException("redis hold unknown"))
+                    .when(holds).reserveBatch(anyList(), anyInt(), anyLong());
+            var failBatch = List.of(new Request(808L, "f1", "tf1"), new Request(816L, "f2", "tf2"));
+            assertThrows(IllegalStateException.class, () -> ledger.acceptBucketBatch(77L, 0, failBatch));
+            assertEquals(40L, buckets.sumIssued(77L));
+            assertEquals(40, jdbc.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue WHERE template_id=77", Integer.class));
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void shardedFixtureRunsParallelStripedBucketsBidirectionalTransfersAndShardedBatchQuota() throws Exception {
+        try (var fixture = new IssueShardFixture(false)) {
+            fixture.createTemplate(801L, 32);
+            var env = new MockEnvironment()
+                    .withProperty("mall.coupon.issue.batch-quota-read", "true")
+                    .withProperty("mall.coupon.issue.sharding-batch-quota-read", "true");
+            env.setActiveProfiles("sharding");
+            fixture.ledger.configureBatchQuota(env, fixture.counters);
+            assertEquals(1.0, fixture.counters.get("mall.coupon.issue.batch_quota_read").gauge().value());
+
+            var buckets = new CouponTemplateBuckets(fixture.bucketMapper, fixture.templates, fixture.issues, fixture.tx, 8);
+            fixture.ledger.attachTemplateBuckets(buckets);
+            var batcher = new CouponIssueBatcher(fixture.ledger, fixture.metrics, 32, 128, 2000);
+            batcher.configureBucketCount(8);
+
+            var entered = new CountDownLatch(2);
+            var release = new CountDownLatch(1);
+            doAnswer(inv -> {
+                entered.countDown();
+                assertTrue(release.await(5, TimeUnit.SECONDS));
+                return null;
+            }).when(fixture.holds).reserve(org.mockito.ArgumentMatchers.any(CouponIssue.class), anyInt(), anyLong());
+
+            var pool = Executors.newFixedThreadPool(4);
+            try {
+                Future<?> b0 = pool.submit(() -> batcher.accept(801L, 8L, "b0-u8", CouponClaimThrottledException::new));
+                Future<?> b1 = pool.submit(() -> batcher.accept(801L, 9L, "b1-u9", CouponClaimThrottledException::new));
+                assertTrue(entered.await(3, TimeUnit.SECONDS));
+                assertEquals(2, batcher.activeLaneCount());
+                release.countDown();
+                b0.get(5, TimeUnit.SECONDS);
+                b1.get(5, TimeUnit.SECONDS);
+                assertEquals(0, batcher.activeLaneCount());
+                assertEquals(2L, buckets.sumIssued(801L));
+
+                var t1 = pool.submit(() -> buckets.transferQuota(801L, 2, 3, 1));
+                var t2 = pool.submit(() -> buckets.transferQuota(801L, 3, 2, 1));
+                assertTrue(t1.get(5, TimeUnit.SECONDS));
+                assertTrue(t2.get(5, TimeUnit.SECONDS));
+                assertEquals(32L, buckets.sumQuota(801L));
+            } finally {
+                release.countDown();
+                pool.shutdownNow();
+                assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+            }
+
+            fixture.createTemplate(802L, 16);
+            fixture.ledger.attachTemplateBuckets(null);
+            var shardedQuotaBatch = List.of(
+                    new Request(1L, "sq-1", "t1"),
+                    new Request(5L, "sq-5", "t5"));
+            var shardedOutcomes = fixture.ledger.acceptBatch(802L, shardedQuotaBatch);
+            assertEquals(2, shardedOutcomes.size());
+            assertTrue(shardedOutcomes.stream().allMatch(o -> o.acceptance() != null && o.acceptance().created()));
+            assertEquals(1.0, fixture.counters.get("mall.checkout.optimization.hits").tag("path", "batch_quota_read").counter().count());
+        }
+    }
+}

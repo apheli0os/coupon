@@ -59,10 +59,12 @@ public class LocalPaymentSqlMetrics implements Interceptor {
 
     private static Map<String, Counter> registerReads(MeterRegistry registry) {
         try {
+            Counter combined = registry.counter(READS, "path", "combined");
             return Map.of(
                     jdbcSql(LocalPaymentMapper.CHANNEL + LocalPaymentMapper.OWNED), registry.counter(READS, "path", "charge"),
                     jdbcSql(LocalPaymentMapper.MERCHANT + LocalPaymentMapper.OWNED), registry.counter(READS, "path", "ledger"),
-                    jdbcSql(LocalPaymentMapper.CONFIRMATION), registry.counter(READS, "path", "combined"));
+                    jdbcSql(LocalPaymentMapper.CONFIRMATION), combined,
+                    jdbcSql(LocalPaymentMapper.DETAIL), combined);
         } catch (RuntimeException ignored) {
             return Map.of();
         }

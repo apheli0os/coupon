@@ -163,8 +163,11 @@ ExpediteCoalesce ==
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited, lastRejection>>
 
 ExpediteRejectEntryPermit ==
-  /\ issueState = "PENDING"
   /\ lastRejection' = "ENTRY_PERMIT"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
+ReadOnlyFallback ==
+  /\ lastRejection' = IF issueState = "DELIVERED" THEN "READ_HIT" ELSE "READ_PENDING"
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
 ExpediteRejectWorkerQueue ==
@@ -345,6 +348,7 @@ Next ==
   \/ ExpediteAcquireBlocked
   \/ ExpediteCoalesce
   \/ ExpediteRejectEntryPermit
+  \/ ReadOnlyFallback
   \/ ExpediteRejectWorkerQueue
   \/ ExpediteTimeout
   \/ ExpediteWaitDefer
@@ -380,13 +384,16 @@ TypeOk ==
   /\ wallet \in BOOLEAN
   /\ evicted \in BOOLEAN
   /\ credited \in 0..2
-  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE"}
+  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE", "READ_HIT", "READ_PENDING"}
 
 DeliveredAtMostOnce == credited <= 1
 
 DeliveredMatchesState == (issueState = "DELIVERED") = (credited = 1)
 
 DeliveredImpliesMaterialized == (issueState = "DELIVERED") => (wallet /\ evicted)
+ReceiptHitRequiresCredit == issueState = "DELIVERED" => (credited = 1 /\ ~ENABLED ExpediteStart)
+ReadHitIsCommitted == lastRejection = "READ_HIT" => (credited = 1 /\ wallet /\ evicted)
+LookupCannotIssue == [][ReadOnlyFallback => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased>>]_vars
 
 NoLeaseOverlap ==
   /\ ~(recoveryLeased /\ expediteLeased)

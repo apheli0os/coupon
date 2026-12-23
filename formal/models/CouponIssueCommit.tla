@@ -184,4 +184,5 @@ CompletionHistory == [][
 EventuallyDelivered == []<>(ById(issuer) = done)
 RejectionPreservesExistingWork ==
   \A reason \in RejectionReasons : ENABLED RejectBeforeReservation(reason)
+TemplateUpperBoundHolds == stock <= Capacity - received
 ====

@@ -185,11 +185,6 @@ CREATE TABLE IF NOT EXISTS mall_seckill.seckill_activity (
     KEY idx_product (product_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀活动';
 
--- ----------------------------
--- 秒杀订单
--- uk_activity_user_active 仅对有效订单（status=0/1）生效，取消单 active_flag=NULL，
--- 既保证 MQ 重复消费幂等，又允许取消/超时关单后用户重新抢购而不触发唯一键死锁。
--- ----------------------------
 CREATE TABLE IF NOT EXISTS mall_seckill.seckill_sold_contribution (
     activity_id BIGINT NOT NULL,
     order_id VARCHAR(64) NOT NULL,
@@ -407,11 +402,11 @@ CREATE TABLE IF NOT EXISTS mall_order.seckill_order (
     discount_amount DECIMAL(12,2)   NOT NULL DEFAULT 0.00,
     pay_amount      DECIMAL(12,2)   DEFAULT NULL,
     stock_bucket    INT             NOT NULL DEFAULT 0 COMMENT '预扣命中的库存桶，超时关单按桶归还',
-    status          TINYINT         NOT NULL DEFAULT 0 COMMENT '0=待支付 1=已支付 2=已取消',
+    status          TINYINT         NOT NULL DEFAULT 0 COMMENT '0=待支付 1=已支付 2=已取消 3=已扣款待入账',
     event_flags     TINYINT UNSIGNED NOT NULL DEFAULT 0,
     KEY idx_pending_events (event_flags, order_id),
     stock_restored  TINYINT         NOT NULL DEFAULT 0 COMMENT '取消后Redis库存是否已归还: 0=未归还 1=已归还',
-    active_flag     TINYINT         GENERATED ALWAYS AS (CASE WHEN status IN (0, 1) THEN 1 ELSE NULL END) STORED COMMENT '有效订单标志',
+    active_flag     TINYINT         GENERATED ALWAYS AS (CASE WHEN status IN (0, 1, 3) THEN 1 ELSE NULL END) STORED COMMENT '有效订单标志',
     create_time     DATETIME        NOT NULL,
     pay_time        DATETIME(6)     DEFAULT NULL,
     PRIMARY KEY (order_id),

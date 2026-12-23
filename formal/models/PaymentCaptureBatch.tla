@@ -7,21 +7,33 @@ Orders == 1..2
 Workers == 1..MaxWorkers
 Order(i) == IF i = 3 THEN 1 ELSE i
 Keys(group) == {Order(i) : i \in group}
-VARIABLES phase, fifo, batches, workerLimit, charged, writes, expired, valid, uncertain, withdrawn, merchant
-VARIABLES confirmed, stale
-protocol == <<confirmed, stale>>
-vars == <<phase, fifo, batches, workerLimit, charged, writes, expired, valid, uncertain, withdrawn, merchant, protocol>>
-Matches(i) == i \notin confirmed \/ i \notin stale
-SameProtocol(group) == group \subseteq confirmed \/ group \cap confirmed = {}
+VARIABLES phase, fifo, batches, workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant
+VARIABLES mode, stale, activeGuard
+protocol == <<mode, stale, activeGuard>>
+vars == <<phase, fifo, batches, workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant, protocol>>
+NeedsSnapshot(i) == mode[i] \in {"confirmed", "deferred"}
+Matches(i) == ~NeedsSnapshot(i) \/ i \notin stale
+SameProtocol(group) == \A a, b \in group : mode[a] = mode[b]
+
+ModeSamples == {
+    <<[i \in Tickets |-> "legacy"], {}>>,
+    <<[i \in Tickets |-> "confirmed"], {}>>,
+    <<[i \in Tickets |-> "confirmed"], {2}>>,
+    <<[i \in Tickets |-> "deferred"], {}>>,
+    <<[i \in Tickets |-> "deferred"], {2}>>,
+    <<[i \in Tickets |-> "deferred"], {3}>>,
+    <<[i \in Tickets |-> IF i = 3 THEN "legacy" ELSE "confirmed"], {1}>>,
+    <<[i \in Tickets |-> IF i = 3 THEN "confirmed" ELSE "deferred"], {}>>
+}
 
 Init ==
     /\ phase = [i \in Tickets |-> "waiting"] /\ fifo = <<1, 2, 3>>
     /\ batches = [w \in Workers |-> {}] /\ workerLimit \in Workers
-    /\ charged = {} /\ writes = [k \in Orders |-> 0] /\ expired = {}
+    /\ charged = {} /\ debited = {} /\ published = {} /\ writes = [k \in Orders |-> 0] /\ expired = {}
     /\ valid \in {Tickets, {1, 2}, {1, 3}}
-    /\ \E sample \in {<<{}, {}>>, <<Tickets, {}>>, <<Tickets, {2}>>, <<Tickets, {3}>>,
-                      <<{1, 2}, {1}>>, <<{1, 3}, {}>>} :
-           confirmed = sample[1] /\ stale = sample[2]
+    /\ \E sample \in ModeSamples :
+           mode = sample[1] /\ stale = sample[2]
+    /\ activeGuard \in IF \E i \in Tickets : mode[i] = "deferred" THEN {TRUE, FALSE} ELSE {TRUE}
     /\ uncertain = {} /\ withdrawn = {} /\ merchant = {}
 
 SetPhase(group, state) == [i \in Tickets |-> IF i \in group THEN state ELSE phase[i]]
@@ -32,7 +44,7 @@ Reserve(w) ==
            /\ fifo' = Tail(fifo)
            /\ batches' = [batches EXCEPT ![w] = {i}]
            /\ phase' = SetPhase({i}, "leader")
-    /\ UNCHANGED <<workerLimit, charged, writes, expired, valid, uncertain, withdrawn, merchant>>
+    /\ UNCHANGED <<workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant>>
 
 Take(w, n) ==
     /\ Cardinality(batches[w]) = 1
@@ -43,61 +55,86 @@ Take(w, n) ==
            /\ batches' = [batches EXCEPT ![w] = group]
            /\ fifo' = SubSeq(fifo, n + 1, Len(fifo))
            /\ phase' = SetPhase(group, "claimed")
-    /\ UNCHANGED <<workerLimit, charged, writes, expired, valid, uncertain, withdrawn, merchant>>
+    /\ UNCHANGED <<workerLimit, charged, debited, published, writes, expired, valid, uncertain, withdrawn, merchant>>
 
 Withdraw(i) ==
     /\ i \in Waiting /\ withdrawn' = withdrawn \cup {i}
     /\ phase' = SetPhase({i}, "single")
     /\ fifo' = SelectSeq(fifo, LAMBDA ticket: ticket # i)
-    /\ UNCHANGED <<batches, workerLimit, charged, writes, expired, valid, uncertain, merchant>>
+    /\ UNCHANGED <<batches, workerLimit, charged, debited, published, writes, expired, valid, uncertain, merchant>>
 
 Expire(k) ==
-    /\ k \notin expired /\ expired' = expired \cup {k}
-    /\ UNCHANGED <<phase, fifo, batches, workerLimit, charged, writes, valid, uncertain, withdrawn, merchant>>
+    /\ k \notin expired /\ k \notin debited /\ expired' = expired \cup {k}
+    /\ UNCHANGED <<phase, fifo, batches, workerLimit, charged, debited, published, writes, valid, uncertain, withdrawn, merchant>>
 
 Eligible(group) ==
     /\ \A i \in group : Matches(i)
     /\ group \subseteq valid /\ Cardinality(Keys(group)) = Cardinality(group)
     /\ Keys(group) \cap (expired \cup charged) = {}
 
-Record(keys) ==
+Record(keys, isDeferred) ==
     /\ charged' = charged \cup keys
+    /\ debited' = IF isDeferred THEN debited \cup keys ELSE debited
     /\ writes' = [k \in Orders |-> IF k \in keys THEN writes[k] + 1 ELSE writes[k]]
 
 Finish(w, outcome) ==
     /\ LET group == batches[w] IN
            /\ group # {}
            /\ \A i \in group : phase[i] = "claimed"
-           /\ batches' = [batches EXCEPT ![w] = {}]
-           /\ IF outcome = "fallback" THEN
-                 /\ ~Eligible(group) /\ phase' = SetPhase(group, "single")
-                 /\ UNCHANGED <<charged, writes, uncertain>>
-              ELSE
-                 /\ IF outcome = "rollback" THEN UNCHANGED <<charged, writes>>
-                    ELSE /\ Eligible(group) /\ Record(Keys(group))
-                 /\ IF outcome = "ack" THEN
-                       /\ phase' = SetPhase(group, "success") /\ UNCHANGED uncertain
-                    ELSE
-                       /\ phase' = SetPhase(group, "failed") /\ uncertain' = uncertain \cup group
+           /\ LET isDeferred == \E i \in group : mode[i] = "deferred" IN
+                  /\ batches' = [batches EXCEPT ![w] = {}]
+                  /\ IF outcome = "fallback" THEN
+                        /\ ~Eligible(group) /\ phase' = SetPhase(group, "single")
+                        /\ UNCHANGED <<charged, debited, published, writes, uncertain>>
+                     ELSE
+                        /\ IF outcome = "rollback" \/ (isDeferred /\ ~activeGuard) THEN
+                              /\ UNCHANGED <<charged, debited, published, writes>>
+                              /\ phase' = SetPhase(group, "failed")
+                              /\ uncertain' = uncertain \cup group
+                           ELSE
+                              /\ Eligible(group) /\ Record(Keys(group), isDeferred)
+                              /\ IF outcome = "ack" THEN
+                                    /\ phase' = SetPhase(group, "success")
+                                    /\ published' = IF isDeferred THEN published \cup Keys(group) ELSE published
+                                    /\ UNCHANGED uncertain
+                                 ELSE
+                                    /\ phase' = SetPhase(group, "failed")
+                                    /\ uncertain' = uncertain \cup group
+                                    /\ UNCHANGED published
     /\ UNCHANGED <<fifo, workerLimit, expired, valid, withdrawn, merchant>>
 
 Single(i) ==
     /\ phase[i] = "single"
-    /\ IF i \notin valid \/ ~Matches(i) \/ (Order(i) \in expired \ charged) THEN
-          /\ phase' = SetPhase({i}, "failed") /\ UNCHANGED <<charged, writes>>
-       ELSE
-          /\ phase' = SetPhase({i}, "success") /\ Record({Order(i)} \ charged)
+    /\ LET isDeferred == mode[i] = "deferred"
+           k == Order(i) IN
+           IF i \notin valid \/ ~Matches(i) \/ (k \in expired \ charged) \/ (isDeferred /\ k \notin charged /\ ~activeGuard) THEN
+              /\ phase' = SetPhase({i}, "failed") /\ UNCHANGED <<charged, debited, published, writes>>
+           ELSE
+              /\ phase' = SetPhase({i}, "success")
+              /\ Record({k} \ charged, isDeferred /\ k \notin charged)
+              /\ published' = IF isDeferred /\ k \notin charged THEN published \cup {k} ELSE published
     /\ UNCHANGED <<fifo, batches, workerLimit, expired, valid, uncertain, withdrawn, merchant>>
 
 Deliver(k) ==
-    /\ k \in charged \ merchant /\ merchant' = merchant \cup {k}
-    /\ UNCHANGED <<phase, fifo, batches, workerLimit, charged, writes, expired, valid, uncertain, withdrawn>>
+    /\ k \in charged \ merchant
+    /\ merchant' = merchant \cup {k}
+    /\ debited' = debited \ {k}
+    /\ UNCHANGED <<phase, fifo, batches, workerLimit, charged, published, writes, expired, valid, uncertain, withdrawn>>
+
+BulkDeliver ==
+    /\ Cardinality(charged \ merchant) = 2
+    /\ merchant' = merchant \cup charged
+    /\ debited' = {}
+    /\ UNCHANGED <<phase, fifo, batches, workerLimit, charged, published, writes, expired, valid, uncertain, withdrawn>>
+
+BulkOnlyFromPending == [][Cardinality(merchant' \ merchant) > 1 =>
+    (merchant' \ merchant = charged \ merchant /\ UNCHANGED <<writes, charged>>)]_vars
 
 Advance == \/ \E w \in Workers : Reserve(w)
            \/ \E w \in Workers, n \in 0..1 : Take(w, n)
            \/ \E i \in Tickets : Withdraw(i) \/ Single(i)
            \/ \E w \in Workers, result \in {"ack", "lostAck", "rollback", "fallback"} : Finish(w, result)
-Next == (Advance \/ \E k \in Orders : Expire(k) \/ Deliver(k)) /\ UNCHANGED protocol
+Next == (Advance \/ BulkDeliver \/ \E k \in Orders : Expire(k) \/ Deliver(k)) /\ UNCHANGED protocol
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance /\ UNCHANGED protocol)
         /\ (\A k \in Orders : WF_vars(Deliver(k) /\ UNCHANGED protocol))
 Assigned == UNION {batches[w] : w \in Workers}
@@ -111,11 +148,16 @@ FifoConsistent == /\ Waiting = {fifo[i] : i \in 1..Len(fifo)}
                   /\ Cardinality(Waiting) = Len(fifo)
 OwnedSuccess == \A i \in Tickets : phase[i] = "success" => i \in valid /\ Order(i) \in charged
 SnapshotSafety == /\ \A w \in Workers : SameProtocol(batches[w])
-                  /\ \A i \in confirmed : phase[i] = "success" => i \notin stale
+                  /\ \A i \in Tickets : (NeedsSnapshot(i) /\ phase[i] = "success") => i \notin stale
                   /\ \A k \in charged : \E i \in valid : Order(i) = k /\ Matches(i)
                                          /\ (phase[i] = "success" \/ i \in uncertain)
+DeferredSafety == /\ debited \subseteq (charged \ merchant)
+                  /\ (debited # {} => activeGuard)
+                  /\ published \subseteq charged
+                  /\ (published # {} => activeGuard)
+                  /\ debited \cap expired = {}
 NoDuplicate == /\ merchant \subseteq charged
                /\ \A k \in Orders : writes[k] = (IF k \in charged THEN 1 ELSE 0)
 Resolves == <>(\A i \in Tickets : phase[i] \in {"success", "failed"})
-Recovers == \A k \in Orders : (k \in charged) ~> (k \in merchant)
+Recovers == \A k \in Orders : (k \in charged) ~> (k \in merchant /\ k \notin debited)
 ====

@@ -2,9 +2,9 @@ package com.mall.order.consumer;
 
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
-import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.trace.LocalTracing;
 import com.mall.common.trace.TraceOperation;
+import com.mall.order.domain.model.DurableOrderBatch;
 import com.mall.order.job.OrderEventRelay;
 import com.mall.order.service.KafkaDurableOrderService;
 import com.mall.order.service.KafkaDurableOrderService.Outcome;
@@ -22,6 +22,7 @@ import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -85,8 +86,8 @@ public class KafkaDurableOrderConsumer {
         }
 
         public OrderedBatch(KafkaDurableOrderConsumer consumer, MeterRegistry registry, int limit) {
-            if (limit != DEFAULT_SEGMENT_SIZE && limit != KafkaDurableReservationStore.MAX_BATCH_SIZE) {
-                throw new IllegalArgumentException("Kafka durable segment size must be 16 or 32");
+            if (!DurableOrderBatch.supportsLimit(limit)) {
+                throw new IllegalArgumentException("Kafka durable segment size must be 16, 32, 64, 128 or 256");
             }
             this.consumer = consumer;
             var counters = new HashMap<String, Counter>();
@@ -101,7 +102,9 @@ public class KafkaDurableOrderConsumer {
                     registerCounter(registry, "mall.order.kafka_durable.extended_batches"),
                     registerCounter(registry, "mall.order.kafka_durable.extended_orders"),
                     registerCounter(registry, "mall.order.kafka_durable.extended_splits"),
-                    registerCounter(registry, "mall.order.kafka_durable.activity_splits"));
+                    registerCounter(registry, "mall.order.kafka_durable.activity_splits"),
+                    registerCounter(registry, "mall.order.kafka_durable.identity_splits"),
+                    registerCounter(registry, "mall.order.kafka_durable.above_half_limit_batches"));
             if (registry != null) {
                 try {
                     registry.gauge("mall.order.kafka_durable.segment_limit", plan, SegmentPlan::limit);
@@ -124,10 +127,13 @@ public class KafkaDurableOrderConsumer {
     }
 
     private record SegmentPlan(int limit, Counter fallbacks, Counter extendedBatches, Counter extendedOrders,
-            Counter splits, Counter activitySplits) {
-        private static final SegmentPlan DEFAULT = new SegmentPlan(DEFAULT_SEGMENT_SIZE, null, null, null, null, null);
+            Counter splits, Counter activitySplits, Counter identitySplits, Counter aboveHalfLimit) {
+        private static final SegmentPlan DEFAULT = new SegmentPlan(DEFAULT_SEGMENT_SIZE, null, null, null, null, null, null, null);
 
         private void committed(int size) {
+            if (size > limit / 2) {
+                increment(aboveHalfLimit);
+            }
             if (size > DEFAULT_SEGMENT_SIZE) {
                 increment(extendedBatches);
                 if (extendedOrders != null) {
@@ -186,18 +192,32 @@ public class KafkaDurableOrderConsumer {
     private void dispatch(List<ConsumerRecord<String, SeckillOrderMessage>> records, SegmentPlan plan, Delivery delivery) {
         int next = 0;
         int splitEnd = 0;
+        int reconcileAt = -1;
         while (next < records.size()) {
-            int limit = next < splitEnd ? Math.min(next + DEFAULT_SEGMENT_SIZE, splitEnd)
-                    : Math.min(next + plan.limit(), records.size());
             try {
+                if (next == reconcileAt) {
+                    handleOne(records.get(next), delivery);
+                    next++;
+                    reconcileAt = -1;
+                    continue;
+                }
+                int limit = next < splitEnd ? Math.min(next + DEFAULT_SEGMENT_SIZE, splitEnd)
+                        : Math.min(next + plan.limit(), records.size());
+                if (reconcileAt > next) {
+                    limit = reconcileAt;
+                }
                 int end = activityEnd(records, next, limit);
                 if (end < limit) {
                     increment(plan.activitySplits());
                 }
-                int size = end - next;
+                int size = DurableOrderBatch.prefixSize(end - next);
+                end = next + size;
                 if (size > 1 && durableOrderService.tryCreateBatch(records.subList(next, end), delivery)) {
                     plan.committed(size);
                     wakeRelay();
+                    next = end;
+                } else if (size > 1 && plan.limit() > DurableOrderBatch.REDIS_CHUNK
+                        && durableOrderService.tryReconcileBatch(records.subList(next, end))) {
                     next = end;
                 } else if (size > DEFAULT_SEGMENT_SIZE) {
                     increment(plan.splits());
@@ -205,6 +225,12 @@ public class KafkaDurableOrderConsumer {
                 } else {
                     if (size > 1) {
                         increment(plan.fallbacks());
+                        int duplicate = firstRepeatedIdentity(records, next, end);
+                        if (duplicate < end) {
+                            increment(plan.identitySplits());
+                            reconcileAt = duplicate;
+                            continue;
+                        }
                     }
                     while (next < end) {
                         handleOne(records.get(next), delivery);
@@ -215,6 +241,22 @@ public class KafkaDurableOrderConsumer {
                 throw new BatchListenerFailedException("Unconfirmed Kafka durable order", failure, next);
             }
         }
+    }
+
+    private static int firstRepeatedIdentity(List<ConsumerRecord<String, SeckillOrderMessage>> records, int start, int end) {
+        var buyers = new HashSet<Long>();
+        var orders = new HashSet<String>();
+        var slots = new HashSet<Integer>();
+        for (int i = start; i < end; i++) {
+            var message = records.get(i).value();
+            if (message.getUserId() == null || message.getOrderId() == null || message.getAllocationSlot() == null) {
+                return end;
+            }
+            if (!buyers.add(message.getUserId()) || !orders.add(message.getOrderId()) || !slots.add(message.getAllocationSlot())) {
+                return i;
+            }
+        }
+        return end;
     }
 
     private static int activityEnd(List<ConsumerRecord<String, SeckillOrderMessage>> records, int start, int limit) {

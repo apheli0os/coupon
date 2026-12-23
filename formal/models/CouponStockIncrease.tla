@@ -110,4 +110,5 @@ OutOfOrderDefers ==
 ImmutableReceipts == [][\A k \in Registered : ledger'[k] = ledger[k]]_vars
 OnlyReviewedRecovery == [][(phase = "frozen" /\ phase' \in Live) => ReviewedRecovery]_vars
 StableProjectionCompletes == (<>[](phase # "frozen")) => (<>[](pending = {}))
+BucketDistributionSafe == total >= Initial /\ issued + held <= total
 ====

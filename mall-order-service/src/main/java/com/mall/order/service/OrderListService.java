@@ -35,7 +35,7 @@ public class OrderListService {
         if (limit < 1 || limit > MAX_LIMIT) {
             throw new BizException(ResultCode.PARAM_ERROR, "无效的订单状态或每页数量");
         }
-        if (status != null && (status < 0 || status > 2)) {
+        if (status != null && (status < 0 || status > 3)) {
             throw new BizException(ResultCode.PARAM_ERROR, "无效的订单状态或每页数量");
         }
 

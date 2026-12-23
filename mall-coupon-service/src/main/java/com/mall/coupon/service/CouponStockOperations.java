@@ -19,12 +19,14 @@ import com.mall.coupon.mapper.CouponStockOperationMapper.Operation;
 import com.mall.coupon.mapper.CouponStockOperationMapper.Work;
 import com.mall.coupon.mapper.CouponTemplateAuditLogMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.service.impl.CouponTemplateBuckets;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.TransactionException;
@@ -55,6 +57,12 @@ public final class CouponStockOperations {
     private final LuaScriptExecutor scripts;
     private final MultiLevelCache cache;
     private final MeterRegistry metrics;
+    private volatile CouponTemplateBuckets templateBuckets;
+
+    @Autowired(required = false)
+    void attachTemplateBuckets(CouponTemplateBuckets buckets) {
+        templateBuckets = buckets;
+    }
 
     private record Actor(long userId, String role, Long merchantId) { }
 
@@ -159,6 +167,10 @@ public final class CouponStockOperations {
         }
         if (templates.increaseTotal(id, delta) != 1) {
             throw new BizException(ResultCode.COUPON_ENDED, "活动已结束，无法增发库存");
+        }
+        CouponTemplateBuckets buckets = templateBuckets;
+        if (buckets != null) {
+            buckets.distributeIncrease(id, delta);
         }
         if (operations.insert(operation, key) != 1) {
             throw new IllegalStateException("Stock operation not persisted");

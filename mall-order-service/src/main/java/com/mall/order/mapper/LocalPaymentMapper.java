@@ -3,6 +3,7 @@ package com.mall.order.mapper;
 import com.mall.order.domain.dto.LocalPayment.Charge;
 import com.mall.order.domain.dto.LocalPayment.ConfirmationRead;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
+import com.mall.order.domain.dto.LocalPayment.DetailRead;
 import com.mall.order.domain.dto.LocalPayment.Ledger;
 import com.mall.order.domain.dto.LocalPayment.Reason;
 import com.mall.order.domain.dto.LocalPayment.State;
@@ -24,6 +25,50 @@ public interface LocalPaymentMapper {
 
     record BatchCharge(long userId, String orderId, BigDecimal amount) { }
 
+    record PostingRow(long userId, String orderId, BigDecimal capturedAmount, LocalDateTime capturedAt) { }
+
+    String POSTING_KEYS = """
+            <foreach collection="rows" item="row" separator="," open="(" close=")">
+                (#{row.userId}, #{row.orderId})
+            </foreach>
+            """;
+    String POSTING_USERS = """
+            <foreach collection="rows" item="row" separator="," open="(" close=")">
+                #{row.userId}
+            </foreach>
+            """;
+    String BATCH_USERS = """
+            <foreach collection="orders" item="order" separator="," open="(" close=")">
+                #{order.userId}
+            </foreach>
+            """;
+
+    @Select("""
+            <script>
+            SELECT c.user_id,c.order_id,c.captured_amount,c.captured_at
+            FROM local_channel_charge c
+            LEFT JOIN order_payment_ledger l ON l.user_id=c.user_id AND l.order_id=c.order_id
+            WHERE c.refunded_at IS NULL AND c.next_attempt IS NOT NULL AND l.order_id IS NULL
+              AND c.user_id IN """ + POSTING_USERS + " AND (c.user_id,c.order_id) IN "
+            + POSTING_KEYS + "</script>")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    List<PostingRow> postingRows(@Param("rows") List<Delivery> rows);
+
+    @Insert("""
+            <script>
+            INSERT INTO order_payment_ledger(user_id, order_id, captured_amount, paid_at, state, reason) VALUES
+            <foreach collection="rows" item="row" separator=",">
+                (#{row.userId},#{row.orderId},#{row.capturedAmount},#{row.capturedAt},'PAID','SETTLED')
+            </foreach>
+            </script>
+            """)
+    int enterPosted(@Param("rows") List<PostingRow> rows);
+
+    @Update("<script>UPDATE local_channel_charge SET next_attempt=NULL WHERE refunded_at IS NULL "
+            + "AND next_attempt IS NOT NULL AND user_id IN " + POSTING_USERS
+            + " AND (user_id,order_id) IN " + POSTING_KEYS + "</script>")
+    int acknowledgePosted(@Param("rows") List<PostingRow> rows);
+
     String OWNED = " WHERE user_id = #{userId} AND order_id = #{orderId}";
     String PAGE = " WHERE user_id = #{userId} AND order_id > #{after} ORDER BY order_id LIMIT #{limit}";
     String CHANNEL = "SELECT order_id, captured_amount, captured_at, refunded_at FROM local_channel_charge";
@@ -34,12 +79,19 @@ public interface LocalPaymentMapper {
             + "FROM local_channel_charge c LEFT JOIN order_payment_ledger l "
             + "ON c.user_id = l.user_id AND c.order_id = l.order_id "
             + "WHERE c.user_id = #{userId} AND c.order_id = #{orderId}";
+    String DETAIL = "SELECT o.order_id AS owned_order_id, l.order_id AS ledger_order_id, l.captured_amount, "
+            + "l.paid_at, l.refunded_amount, l.refunded_at, l.state, l.reason "
+            + "FROM seckill_order o LEFT JOIN order_payment_ledger l "
+            + "ON l.user_id = #{userId} AND l.order_id = #{orderId} "
+            + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";
     String CAPTURE_IF_PAYABLE = "INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
             + "SELECT user_id, order_id, #{amount}, NOW(6) + INTERVAL 5 SECOND "
             + "FROM seckill_order FORCE INDEX (PRIMARY) "
             + "WHERE order_id = #{orderId} AND user_id = #{userId} "
             + "AND CAST(order_id AS BINARY) = CAST(#{orderId} AS BINARY) "
             + "AND status = 0 AND create_time > " + SeckillOrderMapper.PAYMENT_CUTOFF;
+    String CAPTURE_IF_ABSENT = "INSERT IGNORE INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
+            + "VALUES(#{userId}, #{orderId}, #{amount}, NOW(6) + INTERVAL 5 SECOND)";
 
     @Select(CHANNEL + OWNED)
     Charge charge(@Param("userId") long userId, @Param("orderId") String orderId);
@@ -63,11 +115,27 @@ public interface LocalPaymentMapper {
     })
     ConfirmationRead confirmation(@Param("userId") long userId, @Param("orderId") String orderId);
 
+    @Select(DETAIL)
+    @ConstructorArgs({
+            @Arg(column = "owned_order_id", javaType = String.class),
+            @Arg(column = "ledger_order_id", javaType = String.class),
+            @Arg(column = "captured_amount", javaType = BigDecimal.class),
+            @Arg(column = "paid_at", javaType = LocalDateTime.class),
+            @Arg(column = "refunded_amount", javaType = BigDecimal.class),
+            @Arg(column = "refunded_at", javaType = LocalDateTime.class),
+            @Arg(column = "state", javaType = State.class),
+            @Arg(column = "reason", javaType = Reason.class)
+    })
+    DetailRead detail(@Param("userId") long userId, @Param("orderId") String orderId);
+
     @Insert("""
             INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt)
             VALUES(#{userId}, #{orderId}, #{amount}, NOW(6) + INTERVAL 5 SECOND)
             """)
     int capture(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
+
+    @Insert(CAPTURE_IF_ABSENT)
+    int captureIfAbsent(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
 
     @Insert(CAPTURE_IF_PAYABLE)
     int captureIfPayable(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
@@ -76,7 +144,8 @@ public interface LocalPaymentMapper {
             <script>
             SELECT NOT EXISTS (
                 SELECT 1 FROM local_channel_charge FORCE INDEX (PRIMARY)
-                WHERE (user_id, order_id) IN
+                WHERE user_id IN """ + BATCH_USERS + """
+                  AND (user_id, order_id) IN
                 <foreach collection="orders" item="order" open="(" separator="," close=")">
                     (#{order.userId}, #{order.orderId})
                 </foreach>
@@ -86,6 +155,34 @@ public interface LocalPaymentMapper {
             + SeckillOrderMapper.PAYMENT_BATCH_KEYS + ") = #{expectedCount}</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
     boolean canCaptureBatch(@Param("orders") List<Delivery> orders, @Param("expectedCount") int expectedCount);
+
+    @Select("""
+            <script>
+            SELECT COUNT(*) FROM local_channel_charge FORCE INDEX (PRIMARY)
+            WHERE user_id IN """ + BATCH_USERS + """
+              AND (user_id, order_id) IN
+            <foreach collection="orders" item="order" open="(" separator="," close=")">
+                (#{order.userId}, #{order.orderId})
+            </foreach>
+            </script>""")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    int countBatchCharges(@Param("orders") List<Delivery> orders);
+
+    @Select("""
+            <script>
+            SELECT NOT EXISTS (
+                SELECT 1 FROM local_channel_charge FORCE INDEX (PRIMARY)
+                WHERE user_id IN """ + BATCH_USERS + """
+                  AND (user_id, order_id) IN
+                <foreach collection="orders" item="order" open="(" separator="," close=")">
+                    (#{order.userId}, #{order.orderId})
+                </foreach>
+            ) AND (
+                SELECT COUNT(*) FROM seckill_order FORCE INDEX (PRIMARY)
+                WHERE status = 0 AND coupon_id IS NULL AND create_time > """ + " " + SeckillOrderMapper.PAYMENT_CUTOFF + " AND "
+            + SeckillOrderMapper.PAYMENT_BATCH_KEYS + ") = #{expectedCount}</script>")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    boolean canBindCouponBatch(@Param("orders") List<Delivery> orders, @Param("expectedCount") int expectedCount);
 
     @Insert("""
             <script>
@@ -137,6 +234,10 @@ public interface LocalPaymentMapper {
 
     @Select("SELECT user_id, order_id FROM local_channel_charge WHERE next_attempt <= NOW(6) ORDER BY next_attempt, user_id, order_id LIMIT 50")
     List<Delivery> due();
+
+    @Select("SELECT TIMESTAMPDIFF(SECOND,next_attempt,NOW(6)) FROM local_channel_charge " +
+            "WHERE next_attempt <= NOW(6) ORDER BY next_attempt LIMIT 1")
+    Long overdueDeliverySeconds();
 
     @Select(CHANNEL + PAGE)
     List<Charge> channelPage(@Param("userId") long userId, @Param("after") String after, @Param("limit") int limit);

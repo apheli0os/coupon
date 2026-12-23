@@ -107,6 +107,12 @@ public class KafkaDurableReservationStore {
     }
 
     public long publish(long activityId, int totalStock, long epoch, Duration ttl, boolean openNow, String runId) {
+        return publish(activityId, totalStock, epoch, ttl, openNow, runId,
+                KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS);
+    }
+
+    public long publish(long activityId, int totalStock, long epoch, Duration ttl, boolean openNow, String runId, int lanes) {
+        KafkaDurablePartitioning.requireValidActivityPartitions(lanes, KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS);
         List<String> keys = stockKeys(activityId);
         keys.add(RedisKey.seckillStatus(activityId));
         keys.add(RedisKey.seckillKafkaDurableMeta(activityId));
@@ -118,9 +124,13 @@ public class KafkaDurableReservationStore {
         keys.add(RedisKey.seckillKafkaDurableUsers(activityId));
         keys.add(RedisKey.seckillKafkaDurableOwners(activityId));
         keys.add(RedisKey.seckillKafkaDurableDue(activityId));
-        List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
+        List<String> res = lanes == 1
+                ? lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
                 "publish", RedisKey.SECKILL_STOCK_BUCKETS, totalStock, epoch,
-                Math.max(1L, ttl.toSeconds()), openNow ? "1" : "0", runId);
+                Math.max(1L, ttl.toSeconds()), openNow ? "1" : "0", runId)
+                : lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
+                "publish", RedisKey.SECKILL_STOCK_BUCKETS, totalStock, epoch,
+                Math.max(1L, ttl.toSeconds()), openNow ? "1" : "0", runId, lanes);
         if (res.size() < 2 || !"OK".equals(res.get(0))) {
             throw new IllegalStateException("Kafka durable publish failed: " + res);
         }
@@ -165,18 +175,31 @@ public class KafkaDurableReservationStore {
             Duration receiptTtl,
             String expectedRunId,
             long minExpectedSeq) {
+        return reserve(message, requestKey, receiptTtl, expectedRunId, minExpectedSeq,
+                KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS);
+    }
+
+    public ReserveResult reserve(
+            SeckillOrderMessage message,
+            String requestKey,
+            Duration receiptTtl,
+            String expectedRunId,
+            long minExpectedSeq,
+            int lanes) {
         Objects.requireNonNull(message, "message is required");
         Objects.requireNonNull(requestKey, "requestKey is required");
         Objects.requireNonNull(expectedRunId, "expectedRunId is required");
+        KafkaDurablePartitioning.requireValidActivityPartitions(lanes, KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS);
         long activityId = message.getActivityId();
         long userId = message.getUserId();
         String orderId = message.getOrderId();
         String payload = encode(message);
+        int lane = KafkaDurablePartitioning.buyerLane(userId, lanes);
         List<String> keys = stockKeys(activityId);
         keys.add(RedisKey.seckillStatus(activityId));
         keys.add(RedisKey.seckillKafkaDurableMeta(activityId));
         keys.add(RedisKey.seckillKafkaDurableSlot(activityId));
-        keys.add(RedisKey.seckillKafkaDurableReclaimedSlots(activityId));
+        keys.add(RedisKey.seckillKafkaDurableReclaimedSlots(activityId, lane));
         keys.add(RedisKey.seckillKafkaDurableSlotVersions(activityId));
         keys.add(RedisKey.seckillKafkaDurableSlotOwners(activityId));
         keys.add(RedisKey.seckillKafkaDurableSeq(activityId));
@@ -288,15 +311,31 @@ public class KafkaDurableReservationStore {
             int slot,
             int version,
             String reason) {
+        return release(activityId, bucket, userId, requestKey, orderId, epoch, slot, version, reason,
+                KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS);
+    }
+
+    public String release(
+            long activityId,
+            int bucket,
+            long userId,
+            String requestKey,
+            String orderId,
+            long epoch,
+            int slot,
+            int version,
+            String reason,
+            int lanes) {
         if (bucket < 0 || bucket >= RedisKey.SECKILL_STOCK_BUCKETS) {
             return "MISMATCH";
         }
+        int lane = slot >= 1 ? KafkaDurablePartitioning.slotLane(slot, lanes) : 0;
         List<String> keys = List.of(
                 RedisKey.seckillStockBucket(activityId, bucket),
                 RedisKey.seckillKafkaDurableUsers(activityId),
                 RedisKey.seckillKafkaDurableOwners(activityId),
                 RedisKey.seckillKafkaDurableSlotOwners(activityId),
-                RedisKey.seckillKafkaDurableReclaimedSlots(activityId),
+                RedisKey.seckillKafkaDurableReclaimedSlots(activityId, lane),
                 RedisKey.seckillKafkaDurableReservation(activityId, orderId),
                 RedisKey.seckillKafkaDurableRequest(activityId, userId, requestKey),
                 RedisKey.seckillKafkaDurableDue(activityId),
@@ -312,7 +351,8 @@ public class KafkaDurableReservationStore {
         return "SLOT_VERSION_CONFLICT".equals(marker) || "REQUEST_KEY_CONFLICT".equals(marker)
                 || "ACTIVE_SLOT_CONFLICT".equals(marker) || "ACTIVE_BUYER_CONFLICT".equals(marker)
                 || "ORDER_ID_IDENTITY_CONFLICT".equals(marker) || "RESERVATION_QUARANTINED".equals(marker)
-                || "REQUEST_KEY_ORDER_CONFLICT".equals(marker) || "ALLOCATION_CONFLICT".equals(marker);
+                || "REQUEST_KEY_ORDER_CONFLICT".equals(marker) || "ALLOCATION_CONFLICT".equals(marker)
+                || "PARTITION_OWNERSHIP_CONFLICT".equals(marker);
     }
 
     public void recordQuarantine(long activityId, String orderId, String reason) {

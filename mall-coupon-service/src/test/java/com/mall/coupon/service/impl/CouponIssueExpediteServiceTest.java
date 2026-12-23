@@ -30,6 +30,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -62,6 +63,9 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class CouponIssueExpediteServiceTest {
     private static final long TEMPLATE_ID = 44L;
@@ -189,6 +193,48 @@ class CouponIssueExpediteServiceTest {
     }
 
     @Test
+    void springSelectsReceiptShortcutOnlyOnExplicitOptIn() throws Exception {
+        var controller = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        stubValidPrerequisites(state(true, false, false, false, 0));
+        String url = "/api/coupon/claim/{id}/expedite";
+        mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID)
+                        .param("preferReceipt", "true").header("Idempotency-Key", KEY))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
+        verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+        mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID).header("Idempotency-Key", KEY))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
+        verify(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+    }
+
+    @Test
+    void receiptPreferenceReturnsOnlyOwnedDeliveryWithoutOrderOrTemplateLookup() {
+        var controller = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(state(true, false, false, false, 0));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), controller.expediteIfPending(TEMPLATE_ID, ORDER_ID, KEY).getData());
+        assertEquals(1.0, counter("receipt_hit"));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, "other")).thenReturn(state(true, false, false, false, 0));
+        assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, "other", ORDER_ID)).getCode());
+        verify(issues, never()).templateSummary(anyLong());
+        verify(snapshots, never()).decode(any());
+        verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void receiptPreferenceRequiresValidatedOrderBeforeAcceleratingPendingClaim() {
+        var pending = state(false, false, false, false, 0);
+        stubValidPrerequisites(pending);
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenReturn(R.ok(order(
+                ORDER_ID, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        assertEquals(ResultCode.NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
     void springConstructorsAndControllerMappingAreUnambiguous() throws Exception {
         long controllerAutowired = Arrays.stream(CouponController.class.getConstructors())
                 .filter(c -> c.isAnnotationPresent(Autowired.class)).count();
@@ -235,6 +281,46 @@ class CouponIssueExpediteServiceTest {
         verify(issues, never()).expediteState(anyLong(), anyLong(), anyString());
         verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
         verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void saturatedEntryAllowsBoundedReadOnlyFallbackWithoutStartingAnotherDelivery() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 2000L, 1);
+        var validating = new CountDownLatch(1);
+        var reading = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.templateSummary(TEMPLATE_ID)).thenAnswer(call -> {
+            validating.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return null;
+        });
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY)).thenAnswer(call -> {
+            reading.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return new ReceiptStatus(CLAIM_ID, true);
+        });
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var leader = workers.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(validating.await(2, TimeUnit.SECONDS));
+            var lookup = workers.submit(() -> runAsBuyer(() -> service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            assertThrows(CouponClaimThrottledException.class, () -> service.expediteIfPending(TEMPLATE_ID, "another", ORDER_ID));
+            verify(issues, never()).receiptStatus(TEMPLATE_ID, BUYER_ID, "another");
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), lookup.get(2, TimeUnit.SECONDS));
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> leader.get(2, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof BizException);
+            assertEquals(1, counter("receipt_fallback"));
+            assertEquals(1, counter("receipt_hit"));
+            verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+            verify(delivery, never()).expediteLeased(any());
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -643,7 +729,7 @@ class CouponIssueExpediteServiceTest {
                 .flatMap(m -> m.getId().getTags().stream())
                 .filter(tag -> List.of("claimId", "userId", "orderId", "templateId", "requestKey").contains(tag.getKey()))
                 .count());
-        assertEquals(11L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
+        assertEquals(13L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
         assertEquals(2L, registry.find(CouponIssueExpediteService.REJECTIONS_METRIC).counters().size());
         assertEquals(4L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
         MeterRegistry isolated = new SimpleMeterRegistry();
@@ -939,7 +1025,7 @@ class CouponIssueExpediteServiceTest {
     @Test
     void entryTimeoutKeepsThrottledSemanticsWithoutUnconfirmedReceipt() throws Exception {
         service.close();
-        service = newService(true, 1, 1, 200L, 4, 40L);
+        service = newService(true, 1, 1, 3000L, 4, 40L);
         var lookupEntered = new CountDownLatch(1);
         var lookupRelease = new CountDownLatch(1);
         when(issues.templateSummary(TEMPLATE_ID)).thenAnswer(call -> {
@@ -955,8 +1041,8 @@ class CouponIssueExpediteServiceTest {
 
             assertThrows(CouponClaimThrottledException.class, () -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
             assertEquals(1.0, counter("coalesced"));
-            assertEquals(1.0, counter("timeout"));
-            assertEquals(0.0, counter("wait_deferred"));
+            assertEquals(0.0, counter("timeout"));
+            assertEquals(1.0, counter("wait_deferred"));
 
             lookupRelease.countDown();
             assertThrows(Exception.class, () -> leader.get(5, TimeUnit.SECONDS));

@@ -292,6 +292,49 @@ class KafkaDurableFenceFollowerTest {
     }
 
     @Test
+    void blockedReleaseLookupDoesNotSerializeOtherBuyersOrAuthorizeAStaleReplay() throws Exception {
+        var partition = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        var node = new Node(1, "b1", 9092);
+        mock.updatePartitions(TOPIC, List.of(new PartitionInfo(TOPIC, 0, node, new Node[]{node}, new Node[]{node})));
+        mock.updateBeginningOffsets(Map.of(partition, 0L));
+        mock.updateEndOffsets(Map.of(partition, 2L));
+        mock.schedulePollTask(() -> {
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "42", signed(42, "old", 10, "a", 1, 1, 1, 1)));
+            mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 1, "42", signed(42, "other", 11, "b", 1, 2, 1, 2)));
+        });
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(2), mock, false);
+        var checking = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var slow = workers.submit(() -> follower.inspectExisting(42, "new", 10, "c", 1, 1, 2, previous -> {
+                checking.countDown();
+                try {
+                    assertTrue(resume.await(5, TimeUnit.SECONDS));
+                    return true;
+                } catch (InterruptedException interrupted) {
+                    throw new AssertionError(interrupted);
+                }
+            }));
+            assertTrue(checking.await(2, TimeUnit.SECONDS));
+            var independent = workers.submit(() -> follower.arbitrate(42, "other", 11, "b", 1, 2, 1, 0, 1, null));
+            assertEquals(ArbitrationOutcome.WINNER, independent.get(2, TimeUnit.SECONDS).outcome());
+            assertEquals("RELEASE_CHECK_IN_PROGRESS", follower.inspectExisting(42, "new", 10, "c", 1, 1, 2, e -> false).reason());
+            mock.updateEndOffsets(Map.of(partition, 3L));
+            mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 2, "42", signed(42, "new", 10, "c", 1, 1, 2, 3))));
+            assertEquals(3L, follower.syncAndGetMaxSeq(42));
+            resume.countDown();
+            assertEquals("ACTIVITY_HISTORY_CHANGED", slow.get(2, TimeUnit.SECONDS).reason());
+            assertEquals(ArbitrationOutcome.WINNER, follower.arbitrate(42, "new", 10, "c", 1, 1, 2, 0, 2, null).outcome());
+        } finally {
+            resume.countDown();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void signedRecordsOnTwoPartitionsDoNotFormAnActivityOrder() {
         var p0 = new TopicPartition(TOPIC, 0);
         var p1 = new TopicPartition(TOPIC, 1);

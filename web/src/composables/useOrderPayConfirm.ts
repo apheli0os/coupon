@@ -87,14 +87,18 @@ export function useOrderPayConfirm(
     }
     paying.value = true
     try {
-      await payOrderConfirmed(
+      const receipt = await payOrderConfirmed(
         snap.orderId,
         { expectedPayAmount: snap.expectedPayAmount, expectedCouponId: snap.expectedCouponId },
         session,
       )
       if (disposed || !session.current()) return
       clearDialog()
-      notify('success', '支付成功')
+      if (receipt?.merchantStatus === 'PENDING') {
+        notify('warning', '已扣款，商户确认中，请勿重复支付。')
+      } else {
+        notify('success', '支付成功')
+      }
       await Promise.all([
         actions.refreshList(),
         order.value?.orderId === snap.orderId ? actions.refreshOrder(snap.orderId) : undefined,

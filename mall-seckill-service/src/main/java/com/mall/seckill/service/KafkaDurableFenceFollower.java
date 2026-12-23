@@ -3,6 +3,7 @@ package com.mall.seckill.service;
 import com.mall.common.config.InternalServiceKey;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.KafkaDurableCredential;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.seckill.config.KafkaDurableProperties;
 import com.mall.seckill.service.KafkaDurableMetrics.AdmissionFlow;
 import com.mall.seckill.service.KafkaDurableMetrics.AdmissionStage;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntFunction;
 import java.util.function.Predicate;
 
 @Slf4j
@@ -62,6 +64,7 @@ public class KafkaDurableFenceFollower {
         private final Map<String, CommittedEntry> original = new HashMap<>();
         private final Map<Integer, List<CommittedEntry>> bySlot = new HashMap<>();
         private final Map<Long, List<CommittedEntry>> byBuyer = new HashMap<>();
+        private long highestOffset = -1;
         private boolean inconsistent;
 
         ActivityLog(int partition) {
@@ -78,6 +81,11 @@ public class KafkaDurableFenceFollower {
                 inconsistent |= !existing.equals(row);
                 return;
             }
+            if (row.offset() <= highestOffset) {
+                inconsistent = true;
+                return;
+            }
+            highestOffset = row.offset();
             CommittedEntry first = original.putIfAbsent(row.orderId(), row);
             if (first != null && matchesIdentity(first, row.activityId(), row.orderId(), row.userId(),
                     row.requestKey(), row.epoch(), row.slot(), row.version())) {
@@ -176,27 +184,55 @@ public class KafkaDurableFenceFollower {
         long syncAndGetMaxSeq(long activityId);
     }
 
+    private record ActivityLaneKey(long activityId, int lane) { }
+
+    private static final class PartitionLane {
+        final int partition;
+        final Consumer<String, SeckillOrderMessage> consumer;
+        final Map<ActivityLaneKey, ActivityLog> entries = new HashMap<>();
+        boolean assigned;
+
+        PartitionLane(int partition, Consumer<String, SeckillOrderMessage> consumer) {
+            this.partition = partition;
+            this.consumer = consumer;
+        }
+    }
+
     private final String topic;
     private final Duration syncTimeout;
     private final Consumer<String, SeckillOrderMessage> consumer;
     private final boolean ownsConsumer;
     private final InternalServiceKey internalServiceKey;
+    private final IntFunction<Consumer<String, SeckillOrderMessage>> partitionConsumerFactory;
+    private final ConcurrentHashMap<Integer, PartitionLane> partitionLanes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, AtomicLong> maxSeqByActivity = new ConcurrentHashMap<>();
-    private final Map<Long, ActivityLog> entriesByActivity = new HashMap<>();
-    private final Set<String> confirmedReleasedOrders = new HashSet<>();
+    private final Map<ActivityLaneKey, ActivityLog> entriesByActivity = new HashMap<>();
+    private final Set<CommittedEntry> confirmedReleasedOrders = ConcurrentHashMap.newKeySet();
+    private final Set<CommittedEntry> releaseChecks = ConcurrentHashMap.newKeySet();
     private final Set<TopicPartition> assigned = new HashSet<>();
     private final AtomicLong requested = new AtomicLong();
     private long syncedThrough;
+    private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
+    private volatile int topicPartitions = KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS;
     private volatile ReadSharing sharing;
     private volatile KafkaDurableMetrics durableMetrics;
 
     private record ReadSharing(boolean enabled, Counter syncs, Counter shared) { }
 
     @Autowired
-    void configureReadSharing(@Value("${mall.seckill.kafka-durable.share-queued-reads:false}") boolean enabled,
+    void configureReadSharing(@Value("${mall.seckill.kafka-durable.share-queued-reads:true}") boolean enabled,
                               MeterRegistry registry) {
         sharing = new ReadSharing(enabled, registry.counter("mall.seckill.kafka_durable.fence_syncs"),
                 registry.counter("mall.seckill.kafka_durable.fence_shared_reads"));
+    }
+
+    @Autowired
+    void configurePartitioning(
+            @Value("${mall.seckill.kafka-durable.activity-partitions:1}") int activityPartitions,
+            @Value("${mall.kafka.topic.partitions:8}") int topicPartitions) {
+        KafkaDurablePartitioning.requireValidActivityPartitions(activityPartitions, topicPartitions);
+        this.activityPartitions = activityPartitions;
+        this.topicPartitions = topicPartitions;
     }
 
     @Autowired(required = false)
@@ -209,7 +245,8 @@ public class KafkaDurableFenceFollower {
             KafkaDurableProperties properties,
             InternalServiceKey internalServiceKey,
             @Value("${spring.kafka.bootstrap-servers:localhost:9092}") String bootstrapServers) {
-        this(properties.topic(), properties.ackTimeout(), createConsumer(bootstrapServers), true, internalServiceKey);
+        this(properties.topic(), properties.ackTimeout(), createConsumer(bootstrapServers), true, internalServiceKey,
+                partition -> createConsumer(bootstrapServers));
     }
 
     public KafkaDurableFenceFollower(
@@ -217,7 +254,7 @@ public class KafkaDurableFenceFollower {
             Duration syncTimeout,
             Consumer<String, SeckillOrderMessage> consumer,
             boolean ownsConsumer) {
-        this(topic, syncTimeout, consumer, ownsConsumer, null);
+        this(topic, syncTimeout, consumer, ownsConsumer, null, null);
     }
 
     public KafkaDurableFenceFollower(
@@ -226,11 +263,22 @@ public class KafkaDurableFenceFollower {
             Consumer<String, SeckillOrderMessage> consumer,
             boolean ownsConsumer,
             InternalServiceKey internalServiceKey) {
+        this(topic, syncTimeout, consumer, ownsConsumer, internalServiceKey, null);
+    }
+
+    KafkaDurableFenceFollower(
+            String topic,
+            Duration syncTimeout,
+            Consumer<String, SeckillOrderMessage> consumer,
+            boolean ownsConsumer,
+            InternalServiceKey internalServiceKey,
+            IntFunction<Consumer<String, SeckillOrderMessage>> partitionConsumerFactory) {
         this.topic = topic;
         this.syncTimeout = syncTimeout;
         this.consumer = consumer;
         this.ownsConsumer = ownsConsumer;
         this.internalServiceKey = internalServiceKey;
+        this.partitionConsumerFactory = partitionConsumerFactory;
     }
 
     private static Consumer<String, SeckillOrderMessage> createConsumer(String bootstrapServers) {
@@ -294,6 +342,9 @@ public class KafkaDurableFenceFollower {
     }
 
     public long syncAndGetMaxSeq(long activityId) {
+        if (usePartitionLanes()) {
+            return syncActivityPartitionLanes(activityId);
+        }
         var policy = sharing;
         long ticket = policy != null && policy.enabled() ? requested.incrementAndGet() : 0;
         long waitStart = System.nanoTime();
@@ -362,49 +413,8 @@ public class KafkaDurableFenceFollower {
                 || requestKey == null || requestKey.isBlank() || epoch < 1L || slot < 1 || version < 1) {
             return ArbitrationResult.notFound("INVALID_CANDIDATE_ARGS");
         }
-        AdmissionFlow resolvedFlow = flow == null ? AdmissionFlow.PURCHASE : flow;
-        long waitStart = System.nanoTime();
-        long lockWaitNanos = 0L;
-        long syncNanos = -1L;
-        long decideNanos = -1L;
-        StageOutcome syncOutcome = StageOutcome.ERROR;
-        StageOutcome decideOutcome = null;
-        try {
-            synchronized (this) {
-                long acquired = System.nanoTime();
-                lockWaitNanos = acquired - waitStart;
-                long syncStart = acquired;
-                try {
-                    syncPartitions(partition, offset + 1L);
-                    syncNanos = System.nanoTime() - syncStart;
-                    syncOutcome = StageOutcome.OK;
-                } catch (RuntimeException unavailable) {
-                    syncNanos = System.nanoTime() - syncStart;
-                    log.warn("Kafka durable fence arbitration sync failed activityId={} orderId={}", activityId, orderId, unavailable);
-                    return ArbitrationResult.unknown(unavailable.getClass().getSimpleName());
-                }
-                long decideStart = System.nanoTime();
-                ArbitrationResult result;
-                ActivityLog ledger = entriesByActivity.get(activityId);
-                if (ledger == null) {
-                    result = ArbitrationResult.notFound("EMPTY_LEDGER");
-                } else if (ledger.inconsistent || partition != ledger.partition) {
-                    result = ArbitrationResult.unknown("ACTIVITY_PARTITION_CONFLICT");
-                } else {
-                    CommittedEntry atTarget = ledger.offsets.get(offset);
-                    if (atTarget == null || !matchesIdentity(atTarget, activityId, orderId, userId, requestKey, epoch, slot, version)) {
-                        result = ArbitrationResult.notFound("COORD_MISMATCH_OR_MISSING");
-                    } else {
-                        result = decide(ledger, activityId, orderId, userId, requestKey, epoch, slot, version, releasedChecker);
-                    }
-                }
-                decideNanos = System.nanoTime() - decideStart;
-                decideOutcome = arbitrationStageOutcome(result.outcome());
-                return result;
-            }
-        } finally {
-            recordArbitrationMetrics(resolvedFlow, lockWaitNanos, syncOutcome, syncNanos, decideOutcome, decideNanos);
-        }
+        return evaluate(flow, new Candidate(activityId, orderId, userId, requestKey, epoch, slot, version),
+                partition, offset, releasedChecker);
     }
 
     public ArbitrationResult inspectExisting(
@@ -433,6 +443,61 @@ public class KafkaDurableFenceFollower {
                 || epoch < 1L || slot < 1 || version < 1) {
             return ArbitrationResult.notFound("INVALID_CANDIDATE_ARGS");
         }
+        return evaluate(flow, new Candidate(activityId, orderId, userId, requestKey, epoch, slot, version),
+                null, -1L, releasedChecker);
+    }
+
+    private record Candidate(long activityId, String orderId, long userId, String requestKey, long epoch, int slot, int version) {
+        boolean matches(CommittedEntry row) {
+            return row != null && matchesIdentity(row, activityId, orderId, userId, requestKey, epoch, slot, version);
+        }
+    }
+
+    private boolean usePartitionLanes() {
+        return activityPartitions > 1 && partitionConsumerFactory != null;
+    }
+
+    private PartitionLane laneForPartition(int partition) {
+        return partitionLanes.computeIfAbsent(partition, p -> new PartitionLane(p, partitionConsumerFactory.apply(p)));
+    }
+
+    private long syncActivityPartitionLanes(long activityId) {
+        long started = System.nanoTime();
+        StageOutcome outcome = StageOutcome.ERROR;
+        try {
+            for (int partition : KafkaDurablePartitioning.activityPartitions(activityId, activityPartitions, topicPartitions)) {
+                PartitionLane lane = laneForPartition(partition);
+                synchronized (lane) {
+                    syncSinglePartitionLane(lane, -1L);
+                }
+            }
+            outcome = StageOutcome.SYNC;
+            AtomicLong observed = maxSeqByActivity.get(activityId);
+            return observed == null ? 0L : observed.get();
+        } finally {
+            KafkaDurableMetrics metrics = durableMetrics;
+            if (metrics != null) {
+                metrics.recordStageNanos(AdmissionFlow.PURCHASE, AdmissionStage.FENCE_PRE_SYNC, outcome,
+                        System.nanoTime() - started);
+            }
+        }
+    }
+
+    private ArbitrationResult evaluate(AdmissionFlow flow, Candidate candidate, Integer partition, long offset,
+                                       Predicate<CommittedEntry> releasedChecker) {
+        if (activityPartitions > 1) {
+            int expectedPartition = KafkaDurablePartitioning.orderPartition(
+                    candidate.activityId(), candidate.userId(), activityPartitions, topicPartitions);
+            if (!KafkaDurablePartitioning.matchesOwnership(
+                    candidate.activityId(), candidate.userId(), candidate.slot(), expectedPartition,
+                    activityPartitions, topicPartitions)
+                    || partition != null && partition != expectedPartition) {
+                return ArbitrationResult.loser(candidate.orderId(), "PARTITION_OWNERSHIP_CONFLICT");
+            }
+            if (usePartitionLanes()) {
+                return evaluatePartitionLane(flow, candidate, expectedPartition, partition != null, offset, releasedChecker);
+            }
+        }
         AdmissionFlow resolvedFlow = flow == null ? AdmissionFlow.PURCHASE : flow;
         long waitStart = System.nanoTime();
         long lockWaitNanos = 0L;
@@ -441,31 +506,67 @@ public class KafkaDurableFenceFollower {
         StageOutcome syncOutcome = StageOutcome.ERROR;
         StageOutcome decideOutcome = null;
         try {
+            long decideStart;
+            Decision decision;
             synchronized (this) {
                 long acquired = System.nanoTime();
                 lockWaitNanos = acquired - waitStart;
-                long syncStart = acquired;
                 try {
-                    syncPartitions(null, -1L);
-                    syncNanos = System.nanoTime() - syncStart;
+                    syncPartitions(partition, offset + 1L);
                     syncOutcome = StageOutcome.OK;
                 } catch (RuntimeException unavailable) {
-                    syncNanos = System.nanoTime() - syncStart;
-                    log.warn("Kafka durable fence inspect sync failed activityId={} orderId={}", activityId, orderId, unavailable);
+                    log.warn("Kafka durable fence sync failed activityId={} orderId={}",
+                            candidate.activityId(), candidate.orderId(), unavailable);
                     return ArbitrationResult.unknown(unavailable.getClass().getSimpleName());
+                } finally {
+                    syncNanos = System.nanoTime() - acquired;
                 }
-                long decideStart = System.nanoTime();
-                ArbitrationResult result;
-                ActivityLog ledger = entriesByActivity.get(activityId);
-                if (ledger == null) {
-                    result = ArbitrationResult.notFound("EMPTY_LEDGER");
-                } else {
-                    result = decide(ledger, activityId, orderId, userId, requestKey, epoch, slot, version, releasedChecker);
-                }
-                decideNanos = System.nanoTime() - decideStart;
-                decideOutcome = arbitrationStageOutcome(result.outcome());
-                return result;
+                decideStart = System.nanoTime();
+                decision = prepareDecision(entriesByActivity, candidate, partition, offset);
             }
+            ArbitrationResult result = resolveDecision(this, entriesByActivity, candidate, decision, releasedChecker);
+            decideNanos = System.nanoTime() - decideStart;
+            decideOutcome = arbitrationStageOutcome(result.outcome());
+            return result;
+        } finally {
+            recordArbitrationMetrics(resolvedFlow, lockWaitNanos, syncOutcome, syncNanos, decideOutcome, decideNanos);
+        }
+    }
+
+    private ArbitrationResult evaluatePartitionLane(AdmissionFlow flow, Candidate candidate, int targetPartition,
+                                                    boolean requireCoord, long offset,
+                                                    Predicate<CommittedEntry> releasedChecker) {
+        AdmissionFlow resolvedFlow = flow == null ? AdmissionFlow.PURCHASE : flow;
+        PartitionLane lane = laneForPartition(targetPartition);
+        long waitStart = System.nanoTime();
+        long lockWaitNanos = 0L;
+        long syncNanos = -1L;
+        long decideNanos = -1L;
+        StageOutcome syncOutcome = StageOutcome.ERROR;
+        StageOutcome decideOutcome = null;
+        try {
+            long decideStart;
+            Decision decision;
+            synchronized (lane) {
+                long acquired = System.nanoTime();
+                lockWaitNanos = acquired - waitStart;
+                try {
+                    syncSinglePartitionLane(lane, requireCoord ? offset + 1L : -1L);
+                    syncOutcome = StageOutcome.OK;
+                } catch (RuntimeException unavailable) {
+                    log.warn("Kafka durable fence lane sync failed activityId={} orderId={} partition={}",
+                            candidate.activityId(), candidate.orderId(), targetPartition, unavailable);
+                    return ArbitrationResult.unknown(unavailable.getClass().getSimpleName());
+                } finally {
+                    syncNanos = System.nanoTime() - acquired;
+                }
+                decideStart = System.nanoTime();
+                decision = prepareDecision(lane.entries, candidate, requireCoord ? targetPartition : null, offset);
+            }
+            ArbitrationResult result = resolveDecision(lane, lane.entries, candidate, decision, releasedChecker);
+            decideNanos = System.nanoTime() - decideStart;
+            decideOutcome = arbitrationStageOutcome(result.outcome());
+            return result;
         } finally {
             recordArbitrationMetrics(resolvedFlow, lockWaitNanos, syncOutcome, syncNanos, decideOutcome, decideNanos);
         }
@@ -504,71 +605,111 @@ public class KafkaDurableFenceFollower {
         return StageOutcome.ERROR;
     }
 
-    private ArbitrationResult decide(ActivityLog ledger, long activityId, String orderId, long userId,
-            String requestKey, long epoch, int slot, int version, Predicate<CommittedEntry> releasedChecker) {
-        if (ledger.inconsistent) {
-            return ArbitrationResult.unknown("ACTIVITY_PARTITION_CONFLICT");
+    private record Decision(ArbitrationResult result, List<CommittedEntry> earlier, int slotCount, int buyerCount) {
+        static Decision immediate(ArbitrationResult result) {
+            return new Decision(result, List.of(), 0, 0);
         }
-        CommittedEntry first = ledger.original.get(orderId);
-        if (first != null && !matchesIdentity(first, activityId, orderId, userId, requestKey, epoch, slot, version)) {
-            return ArbitrationResult.loser(first.orderId(), "ORDER_ID_IDENTITY_CONFLICT");
-        }
-        long before = first == null ? Long.MAX_VALUE : first.offset();
-        for (CommittedEntry entry : ledger.bySlot.getOrDefault(slot, List.of())) {
-            if (entry.offset() < before) {
-                ArbitrationResult conflict = checkConflict(entry, userId, requestKey, epoch, slot, version, releasedChecker);
-                if (conflict != null) {
-                    return conflict;
-                }
-            }
-        }
-        for (CommittedEntry entry : ledger.byBuyer.getOrDefault(userId, List.of())) {
-            if (entry.offset() < before && entry.slot() != slot) {
-                ArbitrationResult conflict = checkConflict(entry, userId, requestKey, epoch, slot, version, releasedChecker);
-                if (conflict != null) {
-                    return conflict;
-                }
-            }
-        }
-        return first == null ? ArbitrationResult.notFound("ORDER_NOT_IN_KAFKA")
-                : ArbitrationResult.winner(first.partition(), first.offset(), orderId);
     }
 
-    private ArbitrationResult checkConflict(
-            CommittedEntry earlier,
-            long userId,
-            String requestKey,
-            long epoch,
-            int slot,
-            int version,
-            Predicate<CommittedEntry> releasedChecker) {
-        if (earlier.epoch() == epoch && earlier.slot() == slot && earlier.version() == version) {
+    private ActivityLaneKey laneKey(long activityId, long userId) {
+        int lane = activityPartitions > 1 ? KafkaDurablePartitioning.buyerLane(userId, activityPartitions) : 0;
+        return new ActivityLaneKey(activityId, lane);
+    }
+
+    private Decision prepareDecision(Map<ActivityLaneKey, ActivityLog> logs, Candidate candidate, Integer partition, long offset) {
+        ActivityLog ledger = logs.get(laneKey(candidate.activityId(), candidate.userId()));
+        if (ledger == null) {
+            return Decision.immediate(ArbitrationResult.notFound("EMPTY_LEDGER"));
+        }
+        if (ledger.inconsistent || partition != null && partition != ledger.partition) {
+            return Decision.immediate(ArbitrationResult.unknown("ACTIVITY_PARTITION_CONFLICT"));
+        }
+        if (partition != null && !candidate.matches(ledger.offsets.get(offset))) {
+            return Decision.immediate(ArbitrationResult.notFound("COORD_MISMATCH_OR_MISSING"));
+        }
+        CommittedEntry first = ledger.original.get(candidate.orderId());
+        if (first != null && !candidate.matches(first)) {
+            return Decision.immediate(ArbitrationResult.loser(first.orderId(), "ORDER_ID_IDENTITY_CONFLICT"));
+        }
+        ArbitrationResult result = first == null ? ArbitrationResult.notFound("ORDER_NOT_IN_KAFKA")
+                : ArbitrationResult.winner(first.partition(), first.offset(), first.orderId());
+        var slots = ledger.bySlot.getOrDefault(candidate.slot(), List.of());
+        var buyers = ledger.byBuyer.getOrDefault(candidate.userId(), List.of());
+        long before = first == null ? Long.MAX_VALUE : first.offset();
+        if ((slots.isEmpty() || slots.get(0).offset() >= before) && (buyers.isEmpty() || buyers.get(0).offset() >= before)) {
+            return Decision.immediate(result);
+        }
+        var earlier = new ArrayList<CommittedEntry>();
+        for (var entry : slots) {
+            if (entry.offset() < before) {
+                earlier.add(entry);
+            }
+        }
+        for (var entry : buyers) {
+            if (entry.offset() < before && entry.slot() != candidate.slot()) {
+                earlier.add(entry);
+            }
+        }
+        return new Decision(result, List.copyOf(earlier), slots.size(), buyers.size());
+    }
+
+    private ArbitrationResult resolveDecision(Object monitor, Map<ActivityLaneKey, ActivityLog> logs,
+                                              Candidate candidate, Decision decision,
+                                              Predicate<CommittedEntry> releasedChecker) {
+        if (decision.earlier().isEmpty()) {
+            return decision.result();
+        }
+        ArbitrationResult result = decision.result();
+        for (var earlier : decision.earlier()) {
+            var conflict = checkConflict(earlier, candidate, releasedChecker);
+            if (conflict != null) {
+                result = conflict;
+                break;
+            }
+        }
+        synchronized (monitor) {
+            ActivityLog ledger = logs.get(laneKey(candidate.activityId(), candidate.userId()));
+            if (ledger.inconsistent) {
+                return ArbitrationResult.unknown("ACTIVITY_PARTITION_CONFLICT");
+            }
+            if (decision.result().outcome() == ArbitrationOutcome.NOT_FOUND
+                    && (ledger.original.containsKey(candidate.orderId())
+                    || ledger.bySlot.getOrDefault(candidate.slot(), List.of()).size() != decision.slotCount()
+                    || ledger.byBuyer.getOrDefault(candidate.userId(), List.of()).size() != decision.buyerCount())) {
+                return ArbitrationResult.unknown("ACTIVITY_HISTORY_CHANGED");
+            }
+            return result;
+        }
+    }
+
+    private ArbitrationResult checkConflict(CommittedEntry earlier, Candidate candidate, Predicate<CommittedEntry> releasedChecker) {
+        if (earlier.epoch() == candidate.epoch() && earlier.slot() == candidate.slot() && earlier.version() == candidate.version()) {
             return ArbitrationResult.loser(earlier.orderId(), "SLOT_VERSION_CONFLICT");
         }
-        if (earlier.userId() == userId && earlier.requestKey().equals(requestKey)) {
+        if (earlier.userId() == candidate.userId() && earlier.requestKey().equals(candidate.requestKey())) {
             return ArbitrationResult.loser(earlier.orderId(), "REQUEST_KEY_CONFLICT");
         }
-        if (earlier.slot() == slot || earlier.userId() == userId) {
-            if (confirmedReleasedOrders.contains(earlier.orderId())) {
-                return null;
-            }
-            if (releasedChecker == null) {
-                return ArbitrationResult.unknown("RELEASE_CHECKER_MISSING");
-            }
-            boolean released;
-            try {
-                released = releasedChecker.test(earlier);
-            } catch (RuntimeException unavailable) {
-                return ArbitrationResult.unknown("RELEASE_CHECK_UNAVAILABLE");
-            }
-            if (released) {
-                confirmedReleasedOrders.add(earlier.orderId());
-                return null;
-            }
-            return ArbitrationResult.loser(earlier.orderId(),
-                    earlier.slot() == slot ? "ACTIVE_SLOT_CONFLICT" : "ACTIVE_BUYER_CONFLICT");
+        if (confirmedReleasedOrders.contains(earlier)) {
+            return null;
         }
-        return null;
+        if (releasedChecker == null) {
+            return ArbitrationResult.unknown("RELEASE_CHECKER_MISSING");
+        }
+        if (!releaseChecks.add(earlier)) {
+            return ArbitrationResult.unknown("RELEASE_CHECK_IN_PROGRESS");
+        }
+        try {
+            if (confirmedReleasedOrders.contains(earlier) || releasedChecker.test(earlier)) {
+                confirmedReleasedOrders.add(earlier);
+                return null;
+            }
+        } catch (RuntimeException unavailable) {
+            return ArbitrationResult.unknown("RELEASE_CHECK_UNAVAILABLE");
+        } finally {
+            releaseChecks.remove(earlier);
+        }
+        return ArbitrationResult.loser(earlier.orderId(),
+                earlier.slot() == candidate.slot() ? "ACTIVE_SLOT_CONFLICT" : "ACTIVE_BUYER_CONFLICT");
     }
 
     private void syncPartitions(Integer requiredPartition, long requiredNextOffset) {
@@ -599,12 +740,43 @@ public class KafkaDurableFenceFollower {
             Duration pollBudget = left.compareTo(Duration.ofMillis(100)) > 0 ? Duration.ofMillis(100) : left;
             ConsumerRecords<String, SeckillOrderMessage> records = consumer.poll(pollBudget);
             for (ConsumerRecord<String, SeckillOrderMessage> record : records) {
-                ingestRecord(record);
+                ingestRecord(entriesByActivity, record);
             }
         }
     }
 
-    private void ingestRecord(ConsumerRecord<String, SeckillOrderMessage> record) {
+    private void syncSinglePartitionLane(PartitionLane lane, long requiredNextOffset) {
+        long deadlineNanos = System.nanoTime() + syncTimeout.toNanos();
+        TopicPartition tp = new TopicPartition(topic, lane.partition);
+        if (!lane.assigned) {
+            lane.consumer.assign(List.of(tp));
+            lane.consumer.seekToBeginning(List.of(tp));
+            lane.assigned = true;
+        }
+        long target;
+        if (requiredNextOffset > 0L) {
+            target = requiredNextOffset;
+        } else {
+            Map<TopicPartition, Long> ends = lane.consumer.endOffsets(List.of(tp), remaining(deadlineNanos));
+            if (ends == null || ends.get(tp) == null || ends.get(tp) < 0L) {
+                throw new IllegalStateException("Incomplete Kafka durable lane end offsets for " + tp);
+            }
+            target = ends.get(tp);
+        }
+        while (target > 0L && lane.consumer.position(tp) < target) {
+            Duration left = remaining(deadlineNanos);
+            if (left.isZero() || left.isNegative()) {
+                throw new IllegalStateException("Timed out synchronizing Kafka durable fence lane " + tp);
+            }
+            Duration pollBudget = left.compareTo(Duration.ofMillis(100)) > 0 ? Duration.ofMillis(100) : left;
+            ConsumerRecords<String, SeckillOrderMessage> records = lane.consumer.poll(pollBudget);
+            for (ConsumerRecord<String, SeckillOrderMessage> record : records) {
+                ingestRecord(lane.entries, record);
+            }
+        }
+    }
+
+    private void ingestRecord(Map<ActivityLaneKey, ActivityLog> logs, ConsumerRecord<String, SeckillOrderMessage> record) {
         SeckillOrderMessage msg = record.value();
         if (msg == null || msg.getActivityId() == null) {
             return;
@@ -617,6 +789,12 @@ public class KafkaDurableFenceFollower {
                 && msg.getAllocationVersion() != null && msg.getAllocationVersion() >= 1;
         if (internalServiceKey != null && (!hasIdentity
                 || !KafkaDurableCredential.verify(internalServiceKey.value(), msg, MAX_REASONABLE_STOCK))) {
+            return;
+        }
+        if (hasIdentity && activityPartitions > 1
+                && !KafkaDurablePartitioning.matchesOwnership(
+                msg.getActivityId(), msg.getUserId(), msg.getAllocationSlot(), record.partition(),
+                activityPartitions, topicPartitions)) {
             return;
         }
         if (msg.getAllocationSeq() != null && msg.getAllocationSeq() > 0L) {
@@ -637,7 +815,8 @@ public class KafkaDurableFenceFollower {
                     seq,
                     record.partition(),
                     record.offset());
-            entriesByActivity.computeIfAbsent(msg.getActivityId(), key -> new ActivityLog(record.partition())).append(entry);
+            ActivityLaneKey key = laneKey(msg.getActivityId(), msg.getUserId());
+            logs.computeIfAbsent(key, ignored -> new ActivityLog(record.partition())).append(entry);
         }
     }
 
@@ -707,6 +886,16 @@ public class KafkaDurableFenceFollower {
             } catch (RuntimeException ignored) {
                 log.debug("Ignoring Kafka durable fence consumer close failure");
             }
+            for (PartitionLane lane : partitionLanes.values()) {
+                synchronized (lane) {
+                    try {
+                        lane.consumer.close(Duration.ofSeconds(1));
+                    } catch (RuntimeException ignored) {
+                        log.debug("Ignoring Kafka durable fence lane close failure");
+                    }
+                }
+            }
+            partitionLanes.clear();
         }
     }
 }

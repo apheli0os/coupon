@@ -41,9 +41,12 @@ if action == 'publish' then
   local ttlSeconds = integer(ARGV[5])
   local openNow = ARGV[6]
   local runId = ARGV[7]
+  local lanes = ARGV[8] and integer(ARGV[8]) or 1
   if not bucketCount or bucketCount < 1 or not totalStock or totalStock < 1
       or not positiveLong(epoch) or not ttlSeconds or ttlSeconds < 1
       or (openNow ~= '0' and openNow ~= '1') or not runId or #runId == 0
+      or not lanes or (lanes ~= 1 and lanes ~= 2 and lanes ~= 4 and lanes ~= 8)
+      or bucketCount % lanes ~= 0
       or #KEYS ~= bucketCount + 10 then
     return {'ERR', 'INVALID_ARGS'}
   end
@@ -99,11 +102,16 @@ if action == 'publish' then
   local phase = openNow == '1' and '1' or '0'
   redis.call('SET', statusKey, 'K:' .. phase .. ':' .. epoch, 'EX', ttlSeconds)
   redis.call('HSET', metaKey, 'mode', 'redis-kafka-durable', 'epoch', epoch,
-    'totalStock', tostring(totalStock), 'runId', runId)
+    'totalStock', tostring(totalStock), 'runId', runId, 'lanes', tostring(lanes))
   redis.call('EXPIRE', metaKey, ttlSeconds)
   redis.call('SET', slotKey, '0', 'EX', ttlSeconds)
   redis.call('SET', seqKey, '0', 'EX', ttlSeconds)
   redis.call('HSET', slotVerKey, '_init', '1')
+  if lanes > 1 then
+    for l = 0, lanes - 1 do
+      redis.call('HSET', slotVerKey, '_cursor:' .. tostring(l), '0')
+    end
+  end
   redis.call('EXPIRE', slotVerKey, ttlSeconds)
   return {'OK', epoch}
 end
@@ -189,13 +197,16 @@ if action == 'reserve' then
   local phase, epoch = parseStatus(status)
   if phase == 'PAUSED' or phase == 'RECONCILE' or phase == 'CLOSING' then return {'PAUSED', epoch or '0'} end
   if phase ~= '1' or not epoch then return {'NOT_ACTIVE', status or 'NONE'} end
-  local meta = redis.call('HMGET', metaKey, 'epoch', 'totalStock', 'runId')
+  local meta = redis.call('HMGET', metaKey, 'epoch', 'totalStock', 'runId', 'lanes')
   local metaEpoch, totalStock, metaRunId = meta[1], integer(meta[2]), meta[3]
+  local lanes = meta[4] and integer(meta[4]) or 1
   local rawSlotCursor = redis.call('GET', slotKey)
   local rawSeq = redis.call('GET', seqKey)
   local verInit = redis.call('HGET', slotVerKey, '_init')
   local ttl = redis.call('PTTL', statusKey)
   if not metaEpoch or metaEpoch ~= epoch or not totalStock or totalStock < 1
+      or not lanes or (lanes ~= 1 and lanes ~= 2 and lanes ~= 4 and lanes ~= 8)
+      or bucketCount % lanes ~= 0
       or not rawSlotCursor or not rawSeq or verInit ~= '1' or ttl < 1 then
     redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
     return {'PAUSED', 'MISSING_STATE'}
@@ -222,9 +233,11 @@ if action == 'reserve' then
   if redis.call('EXISTS', resKey) == 1 or redis.call('ZSCORE', dueKey, orderId) then
     return {'CONFLICT', orderId}
   end
+  local lane = lanes == 1 and 0 or (startBucket % lanes)
   local chosen = -1
-  for i = 0, bucketCount - 1 do
-    local idx = (startBucket + i) % bucketCount
+  local scanSteps = math.floor(bucketCount / lanes)
+  for i = 0, scanSteps - 1 do
+    local idx = (startBucket + i * lanes) % bucketCount
     local stock = integer(redis.call('GET', KEYS[idx + 1]))
     if stock and stock > 0 then
       chosen = idx
@@ -238,11 +251,28 @@ if action == 'reserve' then
   if reclaimedRaw then
     local candidate = integer(reclaimedRaw)
     if not candidate or candidate < 1 or candidate > totalStock
+        or (lanes > 1 and ((candidate - 1) % lanes) ~= lane)
         or redis.call('HEXISTS', slotOwnersKey, tostring(candidate)) == 1 then
       redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
       return {'PAUSED', 'CORRUPT_RECLAIMED_SLOT'}
     end
     redis.call('LPOP', reclaimedKey)
+    allocatedSlot = candidate
+  elseif lanes > 1 then
+    local laneCursorField = '_cursor:' .. tostring(lane)
+    local rawLaneCursor = redis.call('HGET', slotVerKey, laneCursorField)
+    local laneCursor = rawLaneCursor and integer(rawLaneCursor) or 0
+    local candidate = laneCursor * lanes + lane + 1
+    if candidate > totalStock then
+      redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
+      return {'PAUSED', 'SLOT_EXHAUSTED'}
+    end
+    if redis.call('HEXISTS', slotOwnersKey, tostring(candidate)) == 1 then
+      redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
+      return {'PAUSED', 'CORRUPT_SLOT_OWNER'}
+    end
+    redis.call('HINCRBY', slotVerKey, laneCursorField, 1)
+    redis.call('INCR', slotKey)
     allocatedSlot = candidate
   else
     if slotCursor >= totalStock then

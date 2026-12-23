@@ -352,6 +352,23 @@ class CouponSettlementServiceImplTest {
     }
 
     @Test
+    void overdueCouponStaysLockedUntilMerchantPostingThenSettlesOnce() {
+        var locked = settlement(8L, 1001L, "ORD-CAPTURED", 18L, CouponEnums.SETTLEMENT_LOCKED);
+        when(settlementMapper.findExpiredLocked(any(), any(), any(), anyInt())).thenReturn(List.of(locked));
+        when(orderFeignClient.getOrder("ORD-CAPTURED", 1001L))
+                .thenReturn(R.ok(orderResult("ORD-CAPTURED", 3, 18L)))
+                .thenReturn(R.ok(orderResult("ORD-CAPTURED", 1, 18L)));
+        assertEquals(0, service.sweepExpiredLocks());
+        verify(settlementMapper, never()).selectByOrderAndCoupon(1001L, "ORD-CAPTURED", 18L);
+        when(settlementMapper.selectByOrderAndCoupon(1001L, "ORD-CAPTURED", 18L)).thenReturn(locked);
+        when(settlementMapper.advanceToSettled(8L, 1001L)).thenReturn(1);
+        when(userCouponMapper.settleLockedCoupon(18L, 1001L, "ORD-CAPTURED")).thenReturn(1);
+        assertEquals(1, service.sweepExpiredLocks());
+        verify(settlementMapper, never()).advanceToCancelled(8L, 1001L);
+        verify(userCouponMapper).settleLockedCoupon(18L, 1001L, "ORD-CAPTURED");
+    }
+
+    @Test
     void sweepExpiredLocks_shouldReconcileAllOrderStatesSafely() {
         CouponSettlement paidBound = settlement(1L, 1001L, "ORD-P1", 11L, CouponEnums.SETTLEMENT_LOCKED);
         CouponSettlement paidOrphan = settlement(2L, 1001L, "ORD-P2", 12L, CouponEnums.SETTLEMENT_LOCKED);

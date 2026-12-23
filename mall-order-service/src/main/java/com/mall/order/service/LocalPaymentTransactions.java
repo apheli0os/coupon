@@ -15,13 +15,17 @@ import com.mall.order.mapper.LocalPaymentMapper.BatchCharge;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.mapper.SeckillOrderMapper.LockedConfirmedOrder;
 import com.mall.order.mapper.SeckillOrderMapper.LockedPaymentOrder;
+import com.mall.order.service.MerchantPostingObserver.Point;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -38,21 +42,39 @@ public class LocalPaymentTransactions {
     private final SeckillOrderMapper orders;
     private final LocalPaymentMapper payments;
     private final boolean singleDatabase;
+    private final boolean sharded;
+    private final boolean shardGrouped;
     private final boolean combinedPaymentRead;
     private final boolean combinedCapture;
+    private final boolean bulkPosting;
+    private final Counter bulkBatches;
+    private final Counter bulkOrders;
     private final Counter combinedCaptureHits;
+    private MerchantPostingObserver observer;
+
+    @Autowired(required = false)
+    void attachObserver(MerchantPostingObserver target) {
+        observer = target;
+    }
 
     public LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments,
                                     Environment environment, MeterRegistry registry) {
         this.orders = orders;
         this.payments = payments;
-        singleDatabase = !environment.acceptsProfiles(Profiles.of("sharding"));
-        combinedPaymentRead = singleDatabase
+        sharded = OrderShardRouting.sharded(environment);
+        singleDatabase = !sharded;
+        shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
+        bulkPosting = shardGrouped && environment.getProperty("mall.order.payment.merchant-bulk-sql", Boolean.class, false);
+        combinedPaymentRead = shardGrouped
                 && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
-        combinedCapture = singleDatabase
+        combinedCapture = shardGrouped
                 && environment.getProperty("mall.order.payment.combined-capture", Boolean.class, false);
         registry.gauge("mall.order.payment.combined_payment_read", this, service -> service.combinedPaymentRead ? 1.0 : 0.0);
         registry.gauge("mall.order.payment.combined_capture", this, service -> service.combinedCapture ? 1.0 : 0.0);
+        registry.gauge("mall.order.payment.merchant.bulk.enabled", this, service -> service.bulkPosting ? 1.0 : 0.0);
+        registry.gauge("mall.order.payment.shard_grouped", this, service -> service.sharded && service.shardGrouped ? 1.0 : 0.0);
+        bulkBatches = registry.counter("mall.order.payment.merchant.bulk.batches");
+        bulkOrders = registry.counter("mall.order.payment.merchant.bulk.orders");
         combinedCaptureHits = registerCombinedCaptureHits(registry);
     }
 
@@ -79,9 +101,32 @@ public class LocalPaymentTransactions {
     }
 
     public void captureConfirmed(long userId, String orderId, BigDecimal expectedPayAmount, Long expectedCouponId) {
+        captureConfirmed(userId, orderId, expectedPayAmount, expectedCouponId, false);
+    }
+
+    public enum PostingAction { PUBLISH, ALREADY_PENDING, CONFIRM }
+
+    public PostingAction captureForDelivery(long userId, String orderId, ConfirmedPayment confirmed) {
+        return captureConfirmed(userId, orderId, confirmed.payAmount(), confirmed.couponId(), true);
+    }
+
+    private PostingAction captureConfirmed(long userId, String orderId, BigDecimal expectedPayAmount, Long expectedCouponId,
+                                           boolean deferred) {
         validateConfirmation(orderId, expectedPayAmount, expectedCouponId);
         LockedConfirmedOrder order = lockConfirmedOrder(userId, orderId);
         BigDecimal actualAmount = confirmedAmountDue(order);
+        if (deferred && combinedCapture && Integer.valueOf(0).equals(order.status()) && order.payable()) {
+            requireConfirmedSnapshot(order.couponId(), actualAmount, expectedCouponId, expectedPayAmount);
+            int inserted = payments.captureIfAbsent(userId, orderId, expectedPayAmount);
+            if (inserted == 1) {
+                recordCombinedCaptureHit();
+                finishDeferredCapture(userId, orderId);
+                return PostingAction.PUBLISH;
+            }
+            if (inserted != 0) {
+                throw new IllegalStateException("Unexpected channel charge insert count");
+            }
+        }
         Charge existing = payments.charge(userId, orderId);
         if (existing != null) {
             if (existing.capturedAmount() == null || existing.capturedAmount().compareTo(expectedPayAmount) != 0) {
@@ -91,8 +136,35 @@ public class LocalPaymentTransactions {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID);
         }
         requireConfirmedSnapshot(order.couponId(), actualAmount, expectedCouponId, expectedPayAmount);
-        if (existing == null) {
+        if (existing != null) {
+            return awaitingPosting(order.status()) && existing.refundedAt() == null
+                    ? PostingAction.ALREADY_PENDING : PostingAction.CONFIRM;
+        }
+        if (!deferred) {
             insertUserCapture(userId, orderId, expectedPayAmount);
+            return PostingAction.CONFIRM;
+        }
+        requireWrite(payments.capture(userId, orderId, expectedPayAmount));
+        finishDeferredCapture(userId, orderId);
+        return PostingAction.PUBLISH;
+    }
+
+    private void finishDeferredCapture(long userId, String orderId) {
+        if (orders.markCaptured(orderId, userId) != 1) {
+            throw new BizException(ResultCode.ORDER_STATUS_INVALID);
+        }
+        if (!Integer.valueOf(1).equals(orders.capturedActiveFlag(orderId, userId))) {
+            throw new IllegalStateException("Captured order requires the active order constraint for status 3");
+        }
+    }
+
+    private static boolean awaitingPosting(Integer status) {
+        return Integer.valueOf(3).equals(status);
+    }
+
+    private static void requireWrite(int updated) {
+        if (updated != 1) {
+            throw new IllegalStateException("Expected exactly one payment transition");
         }
     }
 
@@ -105,7 +177,7 @@ public class LocalPaymentTransactions {
     }
 
     private void insertUserCapture(long userId, String orderId, BigDecimal amount) {
-        if (combinedCapture) {
+        if (singleDatabase && combinedCapture) {
             int inserted = payments.captureIfPayable(userId, orderId, amount);
             if (inserted == 0) {
                 throw new BizException(ResultCode.ORDER_STATUS_INVALID);
@@ -125,29 +197,61 @@ public class LocalPaymentTransactions {
     public record ConfirmedCapture(Delivery delivery, ConfirmedPayment confirmation) { }
 
     public boolean captureConfirmedBatch(List<ConfirmedCapture> requests) {
-        if (!singleDatabase || requests == null || requests.size() < 2 || requests.size() > 16) {
+        if (!shardGrouped || requests == null || requests.size() < 2 || requests.size() > 16) {
             return false;
         }
         var candidates = new ArrayList<Delivery>(requests.size());
         var confirmations = new HashMap<Delivery, ConfirmedPayment>();
         for (ConfirmedCapture request : requests) {
-            if (request == null || request.delivery() == null || request.confirmation() == null) {
+            if (request == null || request.delivery() == null || request.confirmation() == null
+                    || confirmations.putIfAbsent(request.delivery(), request.confirmation()) != null) {
                 return false;
             }
             candidates.add(request.delivery());
-            confirmations.put(request.delivery(), request.confirmation());
         }
         return captureCandidates(candidates, confirmations);
     }
 
+    public boolean captureForDeliveryBatch(List<ConfirmedCapture> requests) {
+        if (!shardGrouped || requests == null || requests.size() < 2 || requests.size() > 16) {
+            return false;
+        }
+        var candidates = new ArrayList<Delivery>(requests.size());
+        var confirmations = new HashMap<Delivery, ConfirmedPayment>();
+        for (ConfirmedCapture request : requests) {
+            if (request == null || request.delivery() == null || request.confirmation() == null
+                    || confirmations.putIfAbsent(request.delivery(), request.confirmation()) != null) {
+                return false;
+            }
+            candidates.add(request.delivery());
+        }
+        if (!captureCandidates(candidates, confirmations)) {
+            return false;
+        }
+        if (orders.markCapturedBatch(candidates) != candidates.size()) {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+                return false;
+            }
+            throw new BizException(ResultCode.ORDER_STATUS_INVALID);
+        }
+        if (orders.countCapturedActiveFlags(candidates) != candidates.size()) {
+            throw new IllegalStateException("Captured order requires the active order constraint for status 3");
+        }
+        return true;
+    }
+
     public boolean captureBatch(List<Delivery> ordersToCharge) {
-        if (!singleDatabase || ordersToCharge == null || ordersToCharge.size() < 2 || ordersToCharge.size() > 16) {
+        if (!shardGrouped || ordersToCharge == null || ordersToCharge.size() < 2 || ordersToCharge.size() > 16) {
             return false;
         }
         return captureCandidates(new ArrayList<>(ordersToCharge), Map.of());
     }
 
     private boolean captureCandidates(List<Delivery> candidates, Map<Delivery, ConfirmedPayment> confirmations) {
+        if (!OrderShardRouting.sameTableShard(sharded, candidates)) {
+            return false;
+        }
         var requestedOwners = new HashMap<String, Long>();
         for (Delivery candidate : candidates) {
             if (candidate == null || candidate.userId() <= 0L || candidate.orderId() == null
@@ -174,13 +278,21 @@ public class LocalPaymentTransactions {
             }
             charges.add(new BatchCharge(owner, order.orderId(), amount));
         }
-        if (!requestedOwners.isEmpty() || !payments.canCaptureBatch(candidates, charges.size())) {
+        if (!requestedOwners.isEmpty() || !isCaptureBatchEligible(candidates, charges.size())) {
             return false;
         }
         if (payments.insertBatchCharges(charges) != charges.size()) {
             throw new IllegalStateException("Unexpected batch charge insert count");
         }
         return true;
+    }
+
+    private boolean isCaptureBatchEligible(List<Delivery> candidates, int expectedCount) {
+        if (!sharded) {
+            return payments.canCaptureBatch(candidates, expectedCount);
+        }
+        return payments.countBatchCharges(candidates) == 0
+                && orders.countPayableBatch(candidates) == expectedCount;
     }
 
     private static boolean matchesConfirmation(LockedConfirmedOrder order, ConfirmedPayment expected) {
@@ -195,6 +307,108 @@ public class LocalPaymentTransactions {
 
     public Ledger apply(long userId, String orderId, Event notification, BigDecimal reportedAmount) {
         return applyToLockedOrder(lockOrder(userId, orderId), notification, reportedAmount);
+    }
+
+    public int postCapturedBatch(List<Delivery> deliveries) {
+        MerchantPostingObserver.mark(observer, deliveries, Point.BODY_BEGIN, System.nanoTime());
+        int posted = postLockedDeliveries(deliveries);
+        MerchantPostingObserver.mark(observer, deliveries, Point.BODY_END, System.nanoTime());
+        return posted;
+    }
+
+    private int postLockedDeliveries(List<Delivery> deliveries) {
+        if (deliveries.isEmpty() || deliveries.size() > 16) {
+            throw new IllegalArgumentException("Invalid merchant batch size");
+        }
+        if (!singleDatabase) {
+            int first = paymentShard(deliveries.get(0).userId());
+            if (deliveries.stream().anyMatch(item -> paymentShard(item.userId()) != first)) {
+                throw new IllegalArgumentException("Merchant batch spans databases");
+            }
+        }
+        if (bulkPosting && deliveries.size() > 1 && postTogether(deliveries)) {
+            countBulkCommit(deliveries.size());
+            return deliveries.size();
+        }
+        int posted = 0;
+        for (Delivery delivery : deliveries) {
+            LockedPaymentOrder order = orders.lockOrderForPayment(delivery.orderId(), delivery.userId());
+            if (order == null || !Objects.equals(order.userId(), delivery.userId())
+                    || !delivery.orderId().equals(order.orderId())) {
+                continue;
+            }
+            if (awaitingPosting(order.status())) {
+                Ledger ledger = applyToLockedOrder(order, Event.CAPTURE, null);
+                if (ledger.state() == State.PAID) {
+                    posted++;
+                }
+            }
+        }
+        return posted;
+    }
+
+    private boolean postTogether(List<Delivery> deliveries) {
+        if (!OrderShardRouting.sameTableShard(sharded, deliveries)) {
+            return false;
+        }
+        var expected = new HashMap<String, Long>();
+        for (var item : deliveries) {
+            if (item.orderId() == null || item.orderId().isBlank() || item.userId() <= 0
+                    || expected.putIfAbsent(item.orderId(), item.userId()) != null) {
+                return false;
+            }
+        }
+        var amounts = new HashMap<Delivery, BigDecimal>();
+        for (var order : orders.lockPaymentBatch(deliveries)) {
+            if (!awaitingPosting(order.status()) || order.userId() == null
+                    || !order.userId().equals(expected.remove(order.orderId()))) {
+                return false;
+            }
+            BigDecimal amount = order.payAmount() == null ? order.totalAmount() : order.payAmount();
+            if (amount == null || amount.signum() < 0) {
+                return false;
+            }
+            amounts.put(new Delivery(order.userId(), order.orderId()), amount);
+        }
+        if (!expected.isEmpty()) {
+            return false;
+        }
+        var rows = payments.postingRows(deliveries);
+        for (var row : rows) {
+            BigDecimal amount = amounts.remove(new Delivery(row.userId(), row.orderId()));
+            if (amount == null || row.capturedAt() == null || row.capturedAmount() == null
+                    || row.capturedAmount().compareTo(amount) != 0) {
+                return false;
+            }
+        }
+        if (!amounts.isEmpty()) {
+            return false;
+        }
+        int size = deliveries.size();
+        if (orders.postCapturedTogether(rows) != size || payments.enterPosted(rows) != size
+                || payments.acknowledgePosted(rows) != size) {
+            throw new IllegalStateException("Incomplete merchant posting");
+        }
+        return true;
+    }
+
+    private void countBulkCommit(int size) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    try {
+                        bulkBatches.increment();
+                        bulkOrders.increment(size);
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            });
+        }
+    }
+
+    public static int paymentShard(long userId) {
+        return OrderShardRouting.databaseShard(userId);
     }
 
     private Ledger applyToLockedOrder(LockedPaymentOrder order, Event notification, BigDecimal reportedAmount) {
@@ -215,22 +429,38 @@ public class LocalPaymentTransactions {
             requireAmount(charge.capturedAmount(), reportedAmount);
         }
         Ledger ledger = combinedPaymentRead ? confirmation.ledger() : payments.ledger(userId, orderId);
+        boolean pending = awaitingPosting(order.status());
+        if (pending && (ledger != null || charge.capturedAt() == null || !orderId.equals(charge.orderId()))) {
+            throw new IllegalStateException("Inconsistent pending payment evidence");
+        }
         if (ledger == null) {
             Reason reason = recognize(order, charge);
             boolean settled = reason == Reason.SETTLED;
-            LocalDateTime paidAt = settled ? orders.findOwned(orderId, userId).getPayTime() : null;
+            LocalDateTime paidAt = null;
+            if (settled) {
+                paidAt = pending ? charge.capturedAt() : orders.findOwned(orderId, userId).getPayTime();
+            }
             State state = settled ? State.PAID : State.REFUND_PENDING;
-            payments.enter(userId, orderId, charge.capturedAmount(), paidAt, state, reason);
+            int inserted = payments.enter(userId, orderId, charge.capturedAmount(), paidAt, state, reason);
+            if (pending) {
+                requireWrite(inserted);
+            }
             ledger = new Ledger(orderId, charge.capturedAmount(), paidAt, BigDecimal.ZERO, null, state, reason);
         }
         if (charge.refundedAt() != null && ledger.state() != State.REFUNDED) {
-            payments.finishRefund(userId, orderId, charge.refundedAt());
+            int updated = payments.finishRefund(userId, orderId, charge.refundedAt());
+            if (pending) {
+                requireWrite(updated);
+            }
             ledger = payments.ledger(userId, orderId);
         }
         if (ledger.state() == State.REFUND_PENDING) {
             payments.schedule(userId, orderId);
         } else {
-            payments.acknowledge(userId, orderId);
+            int acknowledged = payments.acknowledge(userId, orderId);
+            if (pending) {
+                requireWrite(acknowledged);
+            }
         }
         return ledger;
     }
@@ -238,6 +468,14 @@ public class LocalPaymentTransactions {
     private Reason recognize(LockedPaymentOrder order, Charge charge) {
         long userId = order.userId();
         String orderId = order.orderId();
+        if (awaitingPosting(order.status())) {
+            if (charge.refundedAt() != null || charge.capturedAmount().compareTo(amountDue(order)) != 0) {
+                requireWrite(orders.reverseCaptured(orderId, userId));
+                return charge.refundedAt() != null ? Reason.CHANNEL_REVERSED : Reason.AMOUNT_MISMATCH;
+            }
+            requireWrite(orders.postCaptured(orderId, userId, charge.capturedAt()));
+            return Reason.SETTLED;
+        }
         if (charge.refundedAt() != null) {
             orders.cancel(orderId, userId);
             return Reason.CHANNEL_REVERSED;

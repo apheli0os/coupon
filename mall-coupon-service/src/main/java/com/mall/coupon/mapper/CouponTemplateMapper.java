@@ -12,6 +12,9 @@ import java.time.LocalDateTime;
 @Mapper
 public interface CouponTemplateMapper extends BaseMapper<CouponTemplate> {
 
+    @Select("SELECT * FROM coupon_template WHERE id = #{id}")
+    CouponTemplate findReadOnly(@Param("id") long id);
+
     @Select("SELECT * FROM coupon_template WHERE id = #{id} FOR UPDATE")
     CouponTemplate findForPublish(@Param("id") long id);
 

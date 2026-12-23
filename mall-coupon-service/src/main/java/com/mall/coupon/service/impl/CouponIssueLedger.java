@@ -17,6 +17,7 @@ import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
@@ -28,6 +29,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 import java.util.ArrayDeque;
@@ -40,7 +42,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -61,6 +65,8 @@ public class CouponIssueLedger {
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
     private Counter batchQuotaHits;
+    private CouponIssueShardExecutor admissionReads;
+    private volatile CouponTemplateBuckets templateBuckets;
     private final CouponTemplateGate templateGate = new CouponTemplateGate();
     private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
 
@@ -110,10 +116,29 @@ public class CouponIssueLedger {
 
     @Autowired
     void configureBatchQuota(Environment environment, MeterRegistry registry) {
-        batchQuotaRead = !environment.acceptsProfiles(Profiles.of("sharding"))
+        boolean sharded = environment.acceptsProfiles(Profiles.of("sharding"));
+        boolean shardingAllowed = environment.getProperty("mall.coupon.issue.sharding-batch-quota-read", Boolean.class, false);
+        batchQuotaRead = (!sharded || shardingAllowed)
                 && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
         registry.gauge("mall.coupon.issue.batch_quota_read", this, ledger -> ledger.batchQuotaRead ? 1.0 : 0.0);
         batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
+    }
+
+    @Autowired(required = false)
+    void attachTemplateBuckets(CouponTemplateBuckets buckets) {
+        templateBuckets = buckets;
+    }
+
+    @Autowired
+    void configureAdmissionReads(@Value("${mall.coupon.issue.admission-read-parallelism:2}") int parallelism) {
+        admissionReads = new CouponIssueShardExecutor(parallelism);
+    }
+
+    @PreDestroy
+    void closeAdmissionReads() {
+        if (admissionReads != null) {
+            admissionReads.close();
+        }
     }
 
     void registerOptimisticConfirmGauge(MeterRegistry registry) {
@@ -199,24 +224,37 @@ public class CouponIssueLedger {
         }
     }
 
-    public List<Outcome> acceptBatch(long template, List<Request> requests) {
+    public Acceptance acceptBucket(long template, int bucket, Request request) {
+        CouponTemplateBuckets buckets = templateBuckets;
+        if (buckets == null || !buckets.enabled()) {
+            return acceptOne(template, request);
+        }
+        return acceptBucketBatch(template, bucket, List.of(request)).get(0).result();
+    }
+
+    public List<Outcome> acceptBucketBatch(long template, int bucket, List<Request> requests) {
+        CouponTemplateBuckets buckets = templateBuckets;
+        if (buckets == null || !buckets.enabled()) {
+            return acceptBatch(template, requests);
+        }
         if (requests.isEmpty()) {
             return List.of();
+        }
+        for (var request : requests) {
+            if (buckets.bucketOf(request.buyer()) != bucket) {
+                throw new IllegalArgumentException("Coupon bucket batch contains buyer from another bucket");
+            }
         }
         var missing = new LinkedHashMap<RequestKey, Request>();
         requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
         var outcomes = new HashMap<RequestKey, Outcome>();
         loadExisting(template, missing, outcomes);
         if (!missing.isEmpty()) {
+            if (!buckets.ensureProvisioned(template)) {
+                return acceptBatch(template, requests);
+            }
             try {
-                var baseline = walletBaseline(template, missing, outcomes);
-                if (!missing.isEmpty()) {
-                    admitBatch(template, missing, outcomes, baseline);
-                }
-            } catch (HoldRefused refused) {
-                metrics.record("admission_split", 1);
-                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
-                admitSeparately(template, missing, outcomes);
+                admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes);
             } catch (RuntimeException failure) {
                 if (outcomes.isEmpty()) {
                     throw failure;
@@ -234,6 +272,169 @@ public class CouponIssueLedger {
             }
         }
         return List.copyOf(ordered);
+    }
+
+    private void admitBucketWithBoundedRetry(long template, int bucket, CouponTemplateBuckets buckets,
+                                             Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var baseline = walletBaseline(template, missing, outcomes);
+            if (missing.isEmpty()) {
+                return;
+            }
+            try {
+                long started = System.nanoTime();
+                try {
+                    var decisions = new HashMap<RequestKey, Outcome>();
+                    int created = templateGate.callBucket(template, bucket, () -> {
+                        metrics.observeWait("admission_gate", started);
+                        return transactions.commit(() -> admitBucketLocked(
+                                template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline));
+                    });
+                    outcomes.putAll(decisions);
+                    metrics.record("accepted", created);
+                } finally {
+                    metrics.duration("admission", started);
+                }
+                return;
+            } catch (HoldRefused refused) {
+                metrics.record("admission_split", 1);
+                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
+                missing.remove(refused.request);
+                if (missing.isEmpty()) {
+                    return;
+                }
+            }
+        }
+        admitBucketSeparately(template, bucket, buckets, missing, outcomes);
+    }
+
+    private void admitBucketSeparately(long template, int bucket, CouponTemplateBuckets buckets,
+                                       Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        for (var request : missing.values()) {
+            if (outcomes.containsKey(request.identity())) {
+                continue;
+            }
+            try {
+                var single = new LinkedHashMap<RequestKey, Request>();
+                single.put(request.identity(), request);
+                var baseline = admissionCounts(template, List.of(request.buyer()));
+                var decisions = new HashMap<RequestKey, Outcome>();
+                int created = templateGate.callBucket(template, bucket, () -> transactions.commit(
+                        () -> admitBucketLocked(template, bucket, buckets, single, decisions, baseline)));
+                outcomes.putAll(decisions);
+                metrics.record("accepted", created);
+            } catch (HoldRefused refused) {
+                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
+            } catch (RuntimeException failure) {
+                if (failure instanceof BizException business && business.getCode() != ResultCode.SYSTEM_ERROR.getCode()) {
+                    outcomes.put(request.identity(), new Outcome(null, business));
+                } else {
+                    missing.keySet().forEach(key -> outcomes.putIfAbsent(key, new Outcome(null, failure)));
+                    return;
+                }
+            }
+        }
+    }
+
+    private int admitBucketLocked(long template, int bucket, CouponTemplateBuckets buckets,
+                                  Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                                  Map<Long, Long> baseline) {
+        var bucketRow = buckets.lockBucket(template, bucket);
+        if (bucketRow == null) {
+            throw new IllegalStateException("Missing coupon template bucket " + bucket);
+        }
+        var current = templates.findReadOnly(template);
+        var now = LocalDateTime.now();
+        var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
+        if (unavailable != null) {
+            loadExisting(template, missing, outcomes);
+            missing.keySet().forEach(key -> outcomes.put(key, new Outcome(null, new BizException(unavailable))));
+            return 0;
+        }
+        loadExisting(template, missing, outcomes);
+        if (missing.isEmpty()) {
+            return 0;
+        }
+        long available = bucketRow.remaining();
+        Map<Long, Long> positions = available <= 0 ? Map.of()
+                : positions(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList(), baseline);
+        var candidates = new ArrayList<CouponIssue>();
+        for (var request : missing.values()) {
+            var key = request.identity();
+            long position = positions.getOrDefault(request.buyer(), 0L);
+            if (available <= 0 || position >= current.getPerUserLimit()) {
+                var reason = available <= 0 ? ResultCode.COUPON_SOLD_OUT : ResultCode.COUPON_LIMIT_EXCEEDED;
+                outcomes.put(key, new Outcome(null, new BizException(reason)));
+                continue;
+            }
+            var issue = candidate(current, request, now, Math.addExact(position, 1L));
+            candidates.add(issue);
+            outcomes.put(key, new Outcome(new Acceptance(issue, true), null));
+            positions.put(request.buyer(), issue.userOrdinal());
+            available--;
+        }
+        if (candidates.isEmpty()) {
+            return 0;
+        }
+        if (buckets.reserveQuota(template, bucket, candidates.size()) != 1) {
+            throw new IllegalStateException("Bucket quota exceeded during coupon admission");
+        }
+        persist(candidates);
+        long beforeReserve = available + candidates.size();
+        long templateAvailable = Math.max(beforeReserve, (long) current.getTotal() - current.getReceived());
+        reserveCandidates(candidates, current.getPerUserLimit(), templateAvailable);
+        return candidates.size();
+    }
+
+    public List<Outcome> acceptBatch(long template, List<Request> requests) {
+        if (requests.isEmpty()) {
+            return List.of();
+        }
+        var missing = new LinkedHashMap<RequestKey, Request>();
+        requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
+        var outcomes = new HashMap<RequestKey, Outcome>();
+        loadExisting(template, missing, outcomes);
+        if (!missing.isEmpty()) {
+            try {
+                admitWithBoundedRetry(template, missing, outcomes);
+            } catch (RuntimeException failure) {
+                if (outcomes.isEmpty()) {
+                    throw failure;
+                }
+                missing.keySet().forEach(key -> outcomes.putIfAbsent(key, new Outcome(null, failure)));
+            }
+        }
+        var ordered = new ArrayList<Outcome>(requests.size());
+        for (var request : requests) {
+            var key = request.identity();
+            var outcome = outcomes.get(key);
+            ordered.add(outcome);
+            if (outcome.acceptance() != null && outcome.acceptance().created()) {
+                outcomes.put(key, reused(outcome.acceptance().issue()));
+            }
+        }
+        return List.copyOf(ordered);
+    }
+
+    private void admitWithBoundedRetry(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var baseline = walletBaseline(template, missing, outcomes);
+            if (missing.isEmpty()) {
+                return;
+            }
+            try {
+                admitBatch(template, missing, outcomes, baseline);
+                return;
+            } catch (HoldRefused refused) {
+                metrics.record("admission_split", 1);
+                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
+                missing.remove(refused.request);
+                if (missing.size() < 2) {
+                    break;
+                }
+            }
+        }
+        admitSeparately(template, missing, outcomes);
     }
 
     private Map<Long, Long> admissionCounts(long template, List<Long> buyers) {
@@ -256,15 +457,20 @@ public class CouponIssueLedger {
         if (groups.size() == 1) {
             return admissionCounts(template, buyers);
         }
-        var baseline = new HashMap<Long, Long>();
-        var unavailable = new HashMap<Long, Outcome>();
-        for (var group : groups.values()) {
+        var baseline = new ConcurrentHashMap<Long, Long>();
+        var unavailable = new ConcurrentHashMap<Long, Outcome>();
+        Consumer<List<Long>> readGroup = group -> {
             try {
                 baseline.putAll(admissionCounts(template, group));
             } catch (DataAccessException failure) {
                 metrics.record("admission_wallet_failed", 1);
                 group.forEach(user -> unavailable.put(user, new Outcome(null, failure)));
             }
+        };
+        if (admissionReads == null || TransactionSynchronizationManager.isActualTransactionActive()) {
+            groups.values().forEach(readGroup);
+        } else {
+            admissionReads.execute(groups.values(), readGroup);
         }
         if (!unavailable.isEmpty()) {
             missing.keySet().removeIf(key -> {

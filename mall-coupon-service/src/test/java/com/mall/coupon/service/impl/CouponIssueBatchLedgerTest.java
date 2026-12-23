@@ -290,12 +290,45 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void walletDatabaseReadsOverlapAndJoinBeforeTheTemplateLock() {
+        var entered = new CountDownLatch(2);
+        var completed = new AtomicInteger();
+        doReturn((LongFunction<Long>) user -> user % 2).when(wallet).databases();
+        when(wallet.counts(eq(17L), anyList())).thenAnswer(call -> {
+            List<Long> users = call.getArgument(1);
+            assertEquals(1, users.size());
+            entered.countDown();
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            completed.incrementAndGet();
+            return Map.of(users.get(0), 1L);
+        });
+        when(templates.findForPublish(17L)).thenAnswer(call -> {
+            assertEquals(2, completed.get());
+            return template;
+        });
+        ledger.configureAdmissionReads(2);
+        try {
+            var results = ledger.acceptBatch(17, List.of(first, second));
+            assertEquals(2, results.size());
+            assertTrue(results.stream().allMatch(row -> row.result().issue().userOrdinal() == 2));
+        } finally {
+            ledger.closeAdmissionReads();
+        }
+    }
+
+    @Test
     void failedWalletDatabaseCannotGrantWithoutAUserBaselineOrBlockAnotherDatabase() {
         doReturn((LongFunction<Long>) user -> user % 2).when(wallet).databases();
         var unavailable = new DataAccessResourceFailureException("offline");
         when(wallet.counts(17, List.of(11L, 13L))).thenThrow(unavailable);
         when(wallet.counts(17, List.of(12L))).thenReturn(Map.of(12L, 1L));
-        var results = ledger.acceptBatch(17, List.of(first, second, duplicate, new Request(13, "Z", "last")));
+        ledger.configureAdmissionReads(2);
+        List<CouponIssueLedger.Outcome> results;
+        try {
+            results = ledger.acceptBatch(17, List.of(first, second, duplicate, new Request(13, "Z", "last")));
+        } finally {
+            ledger.closeAdmissionReads();
+        }
         assertSame(unavailable, results.get(0).failure());
         assertSame(unavailable, results.get(2).failure());
         assertSame(unavailable, results.get(3).failure());
@@ -345,10 +378,7 @@ class CouponIssueBatchLedgerTest {
         doAnswer(call -> {
             List<CouponIssue> batch = call.getArgument(0);
             throw new CouponIssueHolds.BatchRefusal(batch.get(1), refusal);
-        }).when(holds).reserveBatch(anyList(), eq(2), eq(3L));
-        when(issues.quota(17, 11, "alpha")).thenReturn(new CouponIssueMapper.Quota(0, 0, null));
-        when(issues.quota(17, 12, "beta")).thenReturn(new CouponIssueMapper.Quota(1, 0, null));
-        when(issues.quota(17, 13, "gamma")).thenReturn(new CouponIssueMapper.Quota(2, 0, null));
+        }).doNothing().when(holds).reserveBatch(anyList(), eq(2), eq(3L));
         var results = ledger.acceptBatch(17, List.of(first, second, new Request(12, "beta", "retry"),
                 new Request(13, "gamma", "tail"), second));
         assertEquals(104L, results.get(0).result().issue().claimId());
@@ -361,13 +391,46 @@ class CouponIssueBatchLedgerTest {
         assertEquals("retry", replacement.traceId());
         var tail = results.get(3).acceptance().issue();
         assertEquals(106L, tail.claimId());
-        verify(holds).reserve(results.get(0).acceptance().issue(), 2, 3);
-        verify(holds).reserve(replacement, 2, 2);
-        verify(holds).reserve(tail, 2, 1);
-        verify(transactions, times(4)).commit(any());
+        verify(holds).reserveBatch(List.of(results.get(0).acceptance().issue(), replacement, tail), 2, 3);
+        verify(transactions, times(2)).commit(any());
         verify(metrics).record("admission_split", 1);
-        verify(metrics, times(3)).record("accepted", 1);
+        verify(metrics).record("accepted", 3);
         verify(issues, never()).request(17, 12, "alpha");
+    }
+
+    @Test
+    void secondExplicitRefusalEndsBatchRetriesAndPreservesBothRefusals() {
+        var refusal = new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+        doAnswer(call -> {
+            List<CouponIssue> batch = call.getArgument(0);
+            throw new CouponIssueHolds.BatchRefusal(batch.get(0), refusal);
+        }).when(holds).reserveBatch(anyList(), eq(2), eq(3L));
+        when(issues.quota(17, 13, "gamma")).thenReturn(new CouponIssueMapper.Quota(0, 0, null));
+        when(issues.quota(17, 14, "delta")).thenReturn(new CouponIssueMapper.Quota(1, 0, null));
+        var rows = ledger.acceptBatch(17, List.of(first, second, new Request(13, "gamma", "third"),
+                new Request(14, "delta", "fourth")));
+        assertSame(refusal, rows.get(0).failure());
+        assertSame(refusal, rows.get(1).failure());
+        assertTrue(rows.get(2).result().created());
+        assertTrue(rows.get(3).result().created());
+        verify(holds, times(2)).reserveBatch(anyList(), eq(2), eq(3L));
+        verify(transactions, times(4)).commit(any());
+    }
+
+    @Test
+    void ambiguousSecondBatchCannotFallBackToAdditionalReservations() {
+        var refusal = new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+        var unknown = new TransactionSystemException("unknown commit");
+        doAnswer(call -> {
+            List<CouponIssue> batch = call.getArgument(0);
+            throw new CouponIssueHolds.BatchRefusal(batch.get(0), refusal);
+        }).doThrow(unknown).when(holds).reserveBatch(anyList(), eq(2), eq(3L));
+        var rows = ledger.acceptBatch(17, List.of(first, second, new Request(13, "gamma", "third")));
+        assertSame(refusal, rows.get(0).failure());
+        assertSame(unknown, rows.get(1).failure());
+        assertSame(unknown, rows.get(2).failure());
+        verify(transactions, times(2)).commit(any());
+        verify(issues, never()).quota(eq(17L), org.mockito.ArgumentMatchers.anyLong(), any());
     }
 
     @Test

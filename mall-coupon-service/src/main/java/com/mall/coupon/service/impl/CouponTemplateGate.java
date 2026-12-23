@@ -6,7 +6,9 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 
 final class CouponTemplateGate {
-    private final Map<Long, Slot> slots = new HashMap<>();
+    private final Map<Object, Slot> slots = new HashMap<>();
+
+    private record BucketKey(long template, int bucket) { }
 
     void run(long template, Runnable action) {
         call(template, () -> {
@@ -16,7 +18,15 @@ final class CouponTemplateGate {
     }
 
     <T> T call(long template, Supplier<T> action) {
-        Slot slot = acquire(template);
+        return callKey(template, action);
+    }
+
+    <T> T callBucket(long template, int bucket, Supplier<T> action) {
+        return callKey(new BucketKey(template, bucket), action);
+    }
+
+    private <T> T callKey(Object key, Supplier<T> action) {
+        Slot slot = acquire(key);
         try {
             slot.lock.lock();
             try {
@@ -25,20 +35,20 @@ final class CouponTemplateGate {
                 slot.lock.unlock();
             }
         } finally {
-            release(template, slot);
+            release(key, slot);
         }
     }
 
-    private synchronized Slot acquire(long template) {
-        Slot slot = slots.computeIfAbsent(template, ignored -> new Slot());
+    private synchronized Slot acquire(Object key) {
+        Slot slot = slots.computeIfAbsent(key, ignored -> new Slot());
         slot.users++;
         return slot;
     }
 
-    private synchronized void release(long template, Slot slot) {
+    private synchronized void release(Object key, Slot slot) {
         slot.users--;
         if (slot.users == 0) {
-            slots.remove(template, slot);
+            slots.remove(key, slot);
         }
     }
 

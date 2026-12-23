@@ -80,6 +80,16 @@ public class CouponController {
         return R.ok(requests.lookup(templateId, key));
     }
 
+    @PostMapping(value = "/claim/{templateId}/expedite", params = "preferReceipt=true")
+    public R<CouponClaimReceipt> expediteIfPending(@PathVariable Long templateId,
+            @RequestParam("orderId") String orderId,
+            @RequestHeader("Idempotency-Key") String key) {
+        if (expediteService == null) {
+            throw new BizException(ResultCode.SYSTEM_ERROR);
+        }
+        return R.ok(expediteService.expediteIfPending(templateId, key, orderId));
+    }
+
     @PostMapping("/claim/{templateId}/expedite")
     public R<CouponClaimReceipt> expedite(@PathVariable Long templateId,
             @RequestParam("orderId") String orderId,
