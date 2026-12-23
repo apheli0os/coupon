@@ -209,7 +209,7 @@ final class AdaptiveConcurrencyLimiter {
         return Double.isNaN(baseline) ? targetNanos : Math.max(targetNanos, (long) (baseline * 1.5));
     }
 
-    private void adjustLimit(Window sample, long elapsed) {
+    private synchronized void adjustLimit(Window sample, long elapsed) {
         long overTarget = sample.slow();
         long overRecovery = overTarget + sample.moderate();
         long success = sample.success();
@@ -271,7 +271,7 @@ final class AdaptiveConcurrencyLimiter {
         }
     }
 
-    private void decrease(boolean urgent, double mean) {
+    private synchronized void decrease(boolean urgent, double mean) {
         int limit = currentLimit(admissionState.get());
         long reduced = urgent ? limit * 4L / 5 : limit * 9L / 10;
         setLimit(Math.max(policy.minimum(), (int) reduced));
@@ -281,7 +281,7 @@ final class AdaptiveConcurrencyLimiter {
         slowWindows = 0;
     }
 
-    private void recover(boolean nearCapacity) {
+    private synchronized void recover(boolean nearCapacity) {
         int limit = currentLimit(admissionState.get());
         long step = (limit + 9L) / 10;
         int ceiling = nearCapacity ? policy.maximum() : policy.initial();
