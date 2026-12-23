@@ -175,14 +175,16 @@ public class CouponIssueLedger {
 
     private static final class ConfirmTicket {
         private final List<Long> ids;
+        private final Map<Long, Long> userById;
         private final Semaphore ready = new Semaphore(0);
         private boolean leader;
         private int credited;
         private boolean fallback;
         private Throwable failure;
 
-        private ConfirmTicket(List<Long> ids) {
+        private ConfirmTicket(List<Long> ids, Map<Long, Long> userById) {
             this.ids = ids;
+            this.userById = userById;
         }
 
         private void promote() {
@@ -276,36 +278,68 @@ public class CouponIssueLedger {
 
     private void admitBucketWithBoundedRetry(long template, int bucket, CouponTemplateBuckets buckets,
                                              Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
-        for (int attempt = 0; attempt < 2; attempt++) {
+        int holdRetries = 0;
+        int rebalanceBudget = buckets.autoRebalanceEnabled() ? buckets.bucketCount() : 0;
+        while (!missing.isEmpty()) {
             var baseline = walletBaseline(template, missing, outcomes);
             if (missing.isEmpty()) {
                 return;
             }
             try {
                 long started = System.nanoTime();
+                var decisions = new HashMap<RequestKey, Outcome>();
                 try {
-                    var decisions = new HashMap<RequestKey, Outcome>();
                     int created = templateGate.callBucket(template, bucket, () -> {
                         metrics.observeWait("admission_gate", started);
                         return transactions.commit(() -> admitBucketLocked(
                                 template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline));
                     });
-                    outcomes.putAll(decisions);
                     metrics.record("accepted", created);
                 } finally {
                     metrics.duration("admission", started);
+                }
+                var soldOutKeys = new ArrayList<RequestKey>();
+                for (var entry : decisions.entrySet()) {
+                    Outcome decision = entry.getValue();
+                    if (isSoldOutFailure(decision)) {
+                        soldOutKeys.add(entry.getKey());
+                    } else {
+                        outcomes.put(entry.getKey(), decision);
+                        missing.remove(entry.getKey());
+                    }
+                }
+                if (soldOutKeys.isEmpty()) {
+                    return;
+                }
+                if (rebalanceBudget > 0 && buckets.borrowForBucket(template, bucket, soldOutKeys.size()) > 0) {
+                    rebalanceBudget--;
+                    continue;
+                }
+                for (var key : soldOutKeys) {
+                    outcomes.put(key, decisions.get(key));
+                    missing.remove(key);
                 }
                 return;
             } catch (HoldRefused refused) {
                 metrics.record("admission_split", 1);
                 outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
                 missing.remove(refused.request);
+                holdRetries++;
                 if (missing.isEmpty()) {
+                    return;
+                }
+                if (holdRetries >= 2) {
+                    admitBucketSeparately(template, bucket, buckets, missing, outcomes);
                     return;
                 }
             }
         }
-        admitBucketSeparately(template, bucket, buckets, missing, outcomes);
+    }
+
+    private static boolean isSoldOutFailure(Outcome outcome) {
+        return outcome != null
+                && outcome.failure() instanceof BizException biz
+                && biz.getCode() == ResultCode.COUPON_SOLD_OUT.getCode();
     }
 
     private void admitBucketSeparately(long template, int bucket, CouponTemplateBuckets buckets,
@@ -314,21 +348,32 @@ public class CouponIssueLedger {
             if (outcomes.containsKey(request.identity())) {
                 continue;
             }
-            try {
-                var single = new LinkedHashMap<RequestKey, Request>();
-                single.put(request.identity(), request);
-                var baseline = admissionCounts(template, List.of(request.buyer()));
-                var decisions = new HashMap<RequestKey, Outcome>();
-                int created = templateGate.callBucket(template, bucket, () -> transactions.commit(
-                        () -> admitBucketLocked(template, bucket, buckets, single, decisions, baseline)));
-                outcomes.putAll(decisions);
-                metrics.record("accepted", created);
-            } catch (HoldRefused refused) {
-                outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
-            } catch (RuntimeException failure) {
-                if (failure instanceof BizException business && business.getCode() != ResultCode.SYSTEM_ERROR.getCode()) {
-                    outcomes.put(request.identity(), new Outcome(null, business));
-                } else {
+            int rebalanceBudget = buckets.autoRebalanceEnabled() ? buckets.bucketCount() : 0;
+            while (true) {
+                try {
+                    var single = new LinkedHashMap<RequestKey, Request>();
+                    single.put(request.identity(), request);
+                    var baseline = admissionCounts(template, List.of(request.buyer()));
+                    var decisions = new HashMap<RequestKey, Outcome>();
+                    int created = templateGate.callBucket(template, bucket, () -> transactions.commit(
+                            () -> admitBucketLocked(template, bucket, buckets, single, decisions, baseline)));
+                    Outcome decision = decisions.get(request.identity());
+                    if (isSoldOutFailure(decision) && rebalanceBudget > 0
+                            && buckets.borrowForBucket(template, bucket, 1) > 0) {
+                        rebalanceBudget--;
+                        continue;
+                    }
+                    outcomes.putAll(decisions);
+                    metrics.record("accepted", created);
+                    break;
+                } catch (HoldRefused refused) {
+                    outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
+                    break;
+                } catch (RuntimeException failure) {
+                    if (failure instanceof BizException business && business.getCode() != ResultCode.SYSTEM_ERROR.getCode()) {
+                        outcomes.put(request.identity(), new Outcome(null, business));
+                        break;
+                    }
                     missing.keySet().forEach(key -> outcomes.putIfAbsent(key, new Outcome(null, failure)));
                     return;
                 }
@@ -852,11 +897,33 @@ public class CouponIssueLedger {
         }
     }
 
+    public boolean hasStripedBuckets() {
+        CouponTemplateBuckets buckets = templateBuckets;
+        return buckets != null && buckets.enabled();
+    }
+
     public int confirm(long template, List<Long> ids) {
+        return confirmInternal(template, ids, Map.of());
+    }
+
+    public int confirmIssues(long template, List<CouponIssue> pending) {
+        if (pending == null || pending.isEmpty()) {
+            return 0;
+        }
+        var ids = new ArrayList<Long>(pending.size());
+        var userById = new HashMap<Long, Long>(pending.size() * 2);
+        for (var issue : pending) {
+            ids.add(issue.claimId());
+            userById.put(issue.claimId(), issue.userId());
+        }
+        return confirmInternal(template, ids, userById);
+    }
+
+    private int confirmInternal(long template, List<Long> ids, Map<Long, Long> userById) {
         if (ids.isEmpty()) {
             return 0;
         }
-        var ticket = new ConfirmTicket(List.copyOf(ids));
+        var ticket = new ConfirmTicket(List.copyOf(ids), userById.isEmpty() ? Map.of() : Map.copyOf(userById));
         synchronized (confirmLanes) {
             var lane = confirmLanes.get(template);
             if (lane == null) {
@@ -881,7 +948,7 @@ public class CouponIssueLedger {
             throw error;
         }
         if (ticket.fallback) {
-            return confirmSingle(template, ticket.ids, false);
+            return confirmSingle(template, ticket.ids, ticket.userById, false);
         }
         return ticket.credited;
     }
@@ -907,27 +974,31 @@ public class CouponIssueLedger {
         try {
             if (batch.size() == 1) {
                 var single = batch.get(0);
-                single.credited = confirmSingle(template, single.ids, true);
+                single.credited = confirmSingle(template, single.ids, single.userById, true);
             } else {
                 var merged = new LinkedHashSet<Long>();
+                var mergedUsers = new HashMap<Long, Long>();
                 int rawCount = 0;
                 for (var ticket : batch) {
                     rawCount += ticket.ids.size();
                     merged.addAll(ticket.ids);
+                    if (!ticket.userById.isEmpty()) {
+                        mergedUsers.putAll(ticket.userById);
+                    }
                 }
                 if (merged.size() != rawCount) {
                     markFallback(batch);
                 } else {
                     var distinctIds = List.copyOf(merged);
                     if (optimisticConfirm) {
-                        var confirmed = tryOptimisticConfirm(template, distinctIds);
+                        var confirmed = tryOptimisticConfirm(template, distinctIds, mergedUsers);
                         if (confirmed.isPresent() && confirmed.getAsInt() == distinctIds.size()) {
                             creditTickets(batch);
                         } else {
                             markFallback(batch);
                         }
                     } else {
-                        int changed = confirmMergedOrFallback(template, distinctIds);
+                        int changed = confirmMergedOrFallback(template, distinctIds, mergedUsers);
                         if (changed == distinctIds.size()) {
                             creditTickets(batch);
                         } else {
@@ -970,7 +1041,7 @@ public class CouponIssueLedger {
         }
     }
 
-    private int confirmMergedOrFallback(long template, List<Long> distinctIds) {
+    private int confirmMergedOrFallback(long template, List<Long> distinctIds, Map<Long, Long> userById) {
         return transactions.commit(() -> {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
@@ -986,6 +1057,7 @@ public class CouponIssueLedger {
             if (changed > 0 && templates.incrReceivedBy(template, changed) != 1) {
                 throw new DataIntegrityViolationException("Coupon confirmation exceeds template capacity");
             }
+            creditBucketConfirmations(template, distinctIds, changed, userById);
             return changed;
         });
     }
@@ -1047,7 +1119,7 @@ public class CouponIssueLedger {
         return true;
     }
 
-    private OptionalInt tryOptimisticConfirm(long template, List<Long> ids) {
+    private OptionalInt tryOptimisticConfirm(long template, List<Long> ids, Map<Long, Long> userById) {
         if (!isDistinctBatch(ids)) {
             return OptionalInt.empty();
         }
@@ -1060,6 +1132,7 @@ public class CouponIssueLedger {
                 if (updated != ids.size()) {
                     throw new OptimisticConfirmFallback();
                 }
+                creditBucketConfirmations(template, ids, updated, userById);
                 return updated;
             });
             recordOptimisticConfirmHit(changed);
@@ -1073,19 +1146,27 @@ public class CouponIssueLedger {
         private static final long serialVersionUID = 1L;
     }
 
-    private int confirmSingle(long template, List<Long> ids, boolean allowOptimistic) {
+    private int confirmSingle(long template, List<Long> ids, Map<Long, Long> userById, boolean allowOptimistic) {
         return templateGate.call(template, () -> {
             if (allowOptimistic && optimisticConfirm) {
-                var confirmed = tryOptimisticConfirm(template, ids);
+                var confirmed = tryOptimisticConfirm(template, ids, userById);
                 if (confirmed.isPresent()) {
                     return confirmed.getAsInt();
                 }
             }
-            return confirmSingleLegacy(template, ids);
+            try {
+                return confirmSingleLegacy(template, ids, userById);
+            } catch (PartialConfirmSplit split) {
+                int total = 0;
+                for (Long id : ids) {
+                    total += confirmSingleLegacy(template, List.of(id), userById);
+                }
+                return total;
+            }
         });
     }
 
-    private int confirmSingleLegacy(long template, List<Long> ids) {
+    private int confirmSingleLegacy(long template, List<Long> ids, Map<Long, Long> userById) {
         return transactions.commit(() -> {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
@@ -1097,12 +1178,36 @@ public class CouponIssueLedger {
                     throw new DataIntegrityViolationException("Incomplete issuance confirmation");
                 }
                 checkConfirmationClock(template, proof);
+                if (changed > 0 && ids.size() > 1 && hasStripedBuckets() && !userById.isEmpty()) {
+                    throw new PartialConfirmSplit();
+                }
             }
             if (changed > 0 && templates.incrReceivedBy(template, changed) != 1) {
                 throw new DataIntegrityViolationException("Coupon confirmation exceeds template capacity");
             }
+            creditBucketConfirmations(template, ids, changed, userById);
             return changed;
         });
+    }
+
+    private void creditBucketConfirmations(long template, List<Long> ids, int changed, Map<Long, Long> userById) {
+        if (changed <= 0 || userById == null || userById.isEmpty()) {
+            return;
+        }
+        CouponTemplateBuckets buckets = templateBuckets;
+        if (buckets == null || !buckets.enabled()) {
+            return;
+        }
+        var users = new ArrayList<Long>(ids.size());
+        for (Long id : ids) {
+            Long userId = userById.get(id);
+            if (userId != null) {
+                users.add(userId);
+            }
+        }
+        if (users.size() == changed) {
+            buckets.confirmByUsers(template, users);
+        }
     }
 
     public List<CouponIssue> lease(int size) {

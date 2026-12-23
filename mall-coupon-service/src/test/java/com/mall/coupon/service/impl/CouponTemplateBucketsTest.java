@@ -183,6 +183,107 @@ class CouponTemplateBucketsTest {
     }
 
     @Test
+    void skewedTrafficAutoBorrowsAcrossBucketsAndConfirmsBucketAccountingExactly() throws Exception {
+        var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000", "sa", "");
+        var registry = new SimpleMeterRegistry();
+        try (var keeper = db.getConnection(); var ddl = keeper.createStatement()) {
+            ddl.execute("CREATE TABLE coupon_template(id BIGINT PRIMARY KEY, merchant_id BIGINT, total INT, received INT, status INT,"
+                    + "per_user_limit INT, valid_days INT, start_time TIMESTAMP, end_time TIMESTAMP, update_time TIMESTAMP)");
+            ddl.execute("CREATE TABLE coupon_claim_issue(claim_id BIGINT PRIMARY KEY, template_id BIGINT, user_id BIGINT,"
+                    + "merchant_id BIGINT, request_key VARCHAR(64), user_ordinal BIGINT, payload VARCHAR(4096),"
+                    + "trace_id VARCHAR(64), attempts INT DEFAULT 0, delivered_at TIMESTAMP, retry_at TIMESTAMP,"
+                    + "last_failure VARCHAR(64), accepted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    + "UNIQUE(template_id,user_id,request_key), UNIQUE(template_id,user_id,user_ordinal))");
+            ddl.execute("CREATE TABLE coupon_template_bucket(template_id BIGINT NOT NULL, bucket_id INT NOT NULL,"
+                    + "quota INT NOT NULL, issued INT NOT NULL DEFAULT 0, confirmed INT NOT NULL DEFAULT 0,"
+                    + "PRIMARY KEY(template_id, bucket_id),"
+                    + "CHECK(bucket_id >= 0 AND quota >= 0 AND issued >= 0 AND confirmed >= 0"
+                    + " AND issued <= quota AND confirmed <= issued))");
+            var jdbc = new JdbcTemplate(db);
+            jdbc.update("INSERT INTO coupon_template VALUES(88, 10, 24, 0, ?, 1, 7, DATEADD('DAY',-1,NOW()), DATEADD('DAY',1,NOW()), NOW())",
+                    CouponEnums.TEMPLATE_ACTIVE);
+
+            var counter = new SqlCounter();
+            var config = new MybatisConfiguration(new Environment("skew", new SpringManagedTransactionFactory(), db));
+            config.setMapUnderscoreToCamelCase(true);
+            config.addMapper(CouponTemplateMapper.class);
+            config.addMapper(CouponIssueMapper.class);
+            config.addMapper(CouponTemplateBucketMapper.class);
+            config.addInterceptor(counter);
+            var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
+            var templates = session.getMapper(CouponTemplateMapper.class);
+            var issues = session.getMapper(CouponIssueMapper.class);
+            var bucketMapper = session.getMapper(CouponTemplateBucketMapper.class);
+            var tx = new CouponIssueTransactions(new DataSourceTransactionManager(db));
+            var buckets = new CouponTemplateBuckets(bucketMapper, templates, issues, tx, 8, true);
+            var wallet = mock(CouponIssueWallet.class);
+            var holds = mock(CouponIssueHolds.class);
+            var ids = mock(IdGenerator.class);
+            var seq = new AtomicLong(900);
+            when(ids.nextId()).thenAnswer(call -> seq.incrementAndGet());
+            doReturn((LongFunction<Integer>) buyer -> Math.floorMod(buyer, 8)).when(wallet).databases();
+
+            var ledger = new CouponIssueLedger(templates, issues, wallet, holds,
+                    new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules()),
+                    tx, ids, new CouponIssueMetrics(registry), mock(), true);
+            ledger.attachTemplateBuckets(buckets);
+            assertTrue(buckets.ensureProvisioned(88L));
+            assertTrue(ledger.hasStripedBuckets());
+
+            counter.reset();
+            var acceptedIssues = new ArrayList<CouponIssue>();
+            var firstSkewBatch = new ArrayList<Request>();
+            for (int i = 1; i <= 12; i++) {
+                long uid = (long) i * 8L;
+                firstSkewBatch.add(new Request(uid, "skew-" + i, "ts-" + i));
+            }
+            var firstOutcomes = ledger.acceptBucketBatch(88L, 0, firstSkewBatch);
+            assertEquals(12, firstOutcomes.size());
+            for (var outcome : firstOutcomes) {
+                assertTrue(outcome.acceptance() != null && outcome.acceptance().created());
+                acceptedIssues.add(outcome.acceptance().issue());
+            }
+            var secondSkewBatch = new ArrayList<Request>();
+            for (int i = 13; i <= 25; i++) {
+                long uid = (long) i * 8L;
+                secondSkewBatch.add(new Request(uid, "skew-" + i, "ts-" + i));
+            }
+            var secondOutcomes = ledger.acceptBucketBatch(88L, 0, secondSkewBatch);
+            assertEquals(13, secondOutcomes.size());
+            long createdInSecond = secondOutcomes.stream()
+                    .filter(o -> o.acceptance() != null && o.acceptance().created())
+                    .peek(o -> acceptedIssues.add(o.acceptance().issue()))
+                    .count();
+            long soldOutInSecond = secondOutcomes.stream()
+                    .filter(o -> o.failure() instanceof BizException biz
+                            && biz.getCode() == ResultCode.COUPON_SOLD_OUT.getCode())
+                    .count();
+            assertEquals(12L, createdInSecond);
+            assertEquals(1L, soldOutInSecond);
+            assertEquals(0, counter.templateLocks.get());
+            assertEquals(0, counter.pendingScans.get());
+            assertEquals(24L, buckets.sumQuota(88L));
+            assertEquals(24L, buckets.sumIssued(88L));
+            assertEquals(24, acceptedIssues.size());
+
+            assertEquals(10, ledger.confirmIssues(88L, acceptedIssues.subList(0, 10)));
+            assertEquals(10L, buckets.sumConfirmed(88L));
+            assertEquals(10, jdbc.queryForObject("SELECT received FROM coupon_template WHERE id=88", Integer.class));
+
+            var partialReplay = List.of(acceptedIssues.get(9), acceptedIssues.get(10));
+            assertEquals(1, ledger.confirmIssues(88L, partialReplay));
+            assertEquals(11L, buckets.sumConfirmed(88L));
+            assertEquals(11, jdbc.queryForObject("SELECT received FROM coupon_template WHERE id=88", Integer.class));
+
+            assertEquals(13, ledger.confirmIssues(88L, acceptedIssues.subList(11, 24)));
+            assertEquals(24L, buckets.sumConfirmed(88L));
+            assertEquals(24, jdbc.queryForObject("SELECT received FROM coupon_template WHERE id=88", Integer.class));
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
     void shardedFixtureRunsParallelStripedBucketsBidirectionalTransfersAndShardedBatchQuota() throws Exception {
         try (var fixture = new IssueShardFixture(false)) {
             fixture.createTemplate(801L, 32);
@@ -223,6 +324,26 @@ class CouponTemplateBucketsTest {
                 assertTrue(t1.get(5, TimeUnit.SECONDS));
                 assertTrue(t2.get(5, TimeUnit.SECONDS));
                 assertEquals(32L, buckets.sumQuota(801L));
+
+                var skewB0 = new ArrayList<Request>();
+                var skewB1 = new ArrayList<Request>();
+                for (int i = 1; i <= 15; i++) {
+                    skewB0.add(new Request((long) i * 8L + 80L, "sb0-" + i, "tb0-" + i));
+                    skewB1.add(new Request((long) i * 8L + 81L, "sb1-" + i, "tb1-" + i));
+                }
+                var f0 = pool.submit(() -> fixture.ledger.acceptBucketBatch(801L, 0, skewB0));
+                var f1 = pool.submit(() -> fixture.ledger.acceptBucketBatch(801L, 1, skewB1));
+                var r0 = f0.get(5, TimeUnit.SECONDS);
+                var r1 = f1.get(5, TimeUnit.SECONDS);
+                assertTrue(r0.stream().allMatch(o -> o.acceptance() != null && o.acceptance().created()));
+                assertTrue(r1.stream().allMatch(o -> o.acceptance() != null && o.acceptance().created()));
+                assertEquals(32L, buckets.sumQuota(801L));
+                assertEquals(32L, buckets.sumIssued(801L));
+                var confirmedList = new ArrayList<CouponIssue>();
+                r0.forEach(o -> confirmedList.add(o.acceptance().issue()));
+                r1.forEach(o -> confirmedList.add(o.acceptance().issue()));
+                assertEquals(30, fixture.ledger.confirmIssues(801L, confirmedList));
+                assertEquals(30L, buckets.sumConfirmed(801L));
             } finally {
                 release.countDown();
                 pool.shutdownNow();

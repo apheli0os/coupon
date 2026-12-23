@@ -70,6 +70,13 @@ public interface CouponTemplateBucketMapper {
 
     @Update("""
             UPDATE coupon_template_bucket
+            SET confirmed = CASE WHEN confirmed + #{delta} <= issued THEN confirmed + #{delta} ELSE issued END
+            WHERE template_id = #{templateId} AND bucket_id = #{bucketId}
+            """)
+    int confirmUpToIssued(@Param("templateId") long templateId, @Param("bucketId") int bucketId, @Param("delta") int delta);
+
+    @Update("""
+            UPDATE coupon_template_bucket
             SET quota = quota + #{delta}
             WHERE template_id = #{templateId} AND bucket_id = #{bucketId}
               AND quota + #{delta} >= issued
@@ -81,4 +88,7 @@ public interface CouponTemplateBucketMapper {
 
     @Select("SELECT COALESCE(SUM(issued), 0) FROM coupon_template_bucket WHERE template_id = #{templateId}")
     long sumIssued(@Param("templateId") long templateId);
+
+    @Select("SELECT COALESCE(SUM(confirmed), 0) FROM coupon_template_bucket WHERE template_id = #{templateId}")
+    long sumConfirmed(@Param("templateId") long templateId);
 }

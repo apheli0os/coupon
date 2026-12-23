@@ -413,7 +413,9 @@ public class CouponIssueDelivery {
             }
             metrics.duration("eviction", started);
             started = System.nanoTime();
-            credited = ledger.confirm(template, pending.stream().map(CouponIssue::claimId).toList());
+            credited = ledger.hasStripedBuckets()
+                    ? ledger.confirmIssues(template, pending)
+                    : ledger.confirm(template, pending.stream().map(CouponIssue::claimId).toList());
             metrics.duration("confirm", started);
             metrics.record("delivered", credited);
             metrics.record("replayed", entries.size() - credited);

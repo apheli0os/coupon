@@ -10,8 +10,10 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
@@ -21,7 +23,17 @@ public final class CouponTemplateBuckets {
     private final CouponIssueMapper issues;
     private final CouponIssueTransactions transactions;
     private final int bucketCount;
+    private final boolean autoRebalance;
     private final Set<Long> provisioned = ConcurrentHashMap.newKeySet();
+
+    public CouponTemplateBuckets(
+            CouponTemplateBucketMapper buckets,
+            CouponTemplateMapper templates,
+            CouponIssueMapper issues,
+            CouponIssueTransactions transactions,
+            int bucketCount) {
+        this(buckets, templates, issues, transactions, bucketCount, true);
+    }
 
     @Autowired
     public CouponTemplateBuckets(
@@ -29,7 +41,8 @@ public final class CouponTemplateBuckets {
             CouponTemplateMapper templates,
             CouponIssueMapper issues,
             CouponIssueTransactions transactions,
-            @Value("${mall.coupon.issue.bucket-count:1}") int bucketCount) {
+            @Value("${mall.coupon.issue.bucket-count:1}") int bucketCount,
+            @Value("${mall.coupon.issue.bucket-rebalance-enabled:true}") boolean autoRebalance) {
         if (!isValidBucketCount(bucketCount)) {
             throw new IllegalArgumentException("mall.coupon.issue.bucket-count must be 1, 2, 4, 8, or 16");
         }
@@ -38,6 +51,7 @@ public final class CouponTemplateBuckets {
         this.issues = issues;
         this.transactions = transactions;
         this.bucketCount = bucketCount;
+        this.autoRebalance = autoRebalance;
     }
 
     public static boolean isValidBucketCount(int count) {
@@ -50,6 +64,10 @@ public final class CouponTemplateBuckets {
 
     public boolean enabled() {
         return bucketCount > 1;
+    }
+
+    public boolean autoRebalanceEnabled() {
+        return enabled() && autoRebalance;
     }
 
     public int bucketOf(long userId) {
@@ -143,6 +161,50 @@ public final class CouponTemplateBuckets {
         }
     }
 
+    public int borrowForBucket(long templateId, int targetBucket, int needed) {
+        if (!autoRebalanceEnabled() || needed <= 0 || targetBucket < 0 || targetBucket >= bucketCount) {
+            return 0;
+        }
+        for (int attempt = 0; attempt < bucketCount; attempt++) {
+            List<BucketRow> snapshot = buckets.listBuckets(templateId);
+            BucketRow richest = null;
+            for (BucketRow row : snapshot) {
+                if (row.bucketId() != targetBucket && row.remaining() > 0
+                        && (richest == null || row.remaining() > richest.remaining())) {
+                    richest = row;
+                }
+            }
+            if (richest == null) {
+                return 0;
+            }
+            int half = (richest.remaining() + 1) / 2;
+            int take = Math.min(richest.remaining(), Math.max(needed, half));
+            if (transferQuota(templateId, richest.bucketId(), targetBucket, take)) {
+                return take;
+            }
+        }
+        return 0;
+    }
+
+    public void confirmByUsers(long templateId, Collection<Long> userIds) {
+        if (!enabled() || userIds == null || userIds.isEmpty()) {
+            return;
+        }
+        var perBucket = new TreeMap<Integer, Integer>();
+        for (Long userId : userIds) {
+            if (userId != null) {
+                perBucket.merge(bucketOf(userId), 1, Integer::sum);
+            }
+        }
+        for (var entry : perBucket.entrySet()) {
+            int bucketId = entry.getKey();
+            int delta = entry.getValue();
+            if (delta > 0 && buckets.confirmIssued(templateId, bucketId, delta) == 0) {
+                buckets.confirmUpToIssued(templateId, bucketId, delta);
+            }
+        }
+    }
+
     public List<BucketRow> listBuckets(long templateId) {
         return buckets.listBuckets(templateId);
     }
@@ -153,5 +215,9 @@ public final class CouponTemplateBuckets {
 
     public long sumIssued(long templateId) {
         return buckets.sumIssued(templateId);
+    }
+
+    public long sumConfirmed(long templateId) {
+        return buckets.sumConfirmed(templateId);
     }
 }

@@ -22,6 +22,7 @@ Init ==
     /\ increased = FALSE
 
 BucketBuyers(b) == {u \in Buyers : BucketOf(u) = b}
+Remaining(b) == quota[b] - issued[b]
 
 AdmitBatch(b, group) ==
     /\ group \subseteq BucketBuyers(b)
@@ -34,6 +35,14 @@ AdmitBatch(b, group) ==
            /\ userIssued' = [u \in Buyers |-> IF u \in group THEN userIssued[u] + 1 ELSE userIssued[u]]
     /\ UNCHANGED <<total, quota, confirmed, increased>>
 
+BorrowOnEmpty(targetB, donorB) ==
+    /\ targetB # donorB
+    /\ Remaining(targetB) = 0
+    /\ Remaining(donorB) > 0
+    /\ LET take == (Remaining(donorB) + 1) \div 2 IN
+           quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
+    /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
+
 ConfirmBatch(b, k) ==
     /\ k \in 1..MaxTotal
     /\ k <= pending[b]
@@ -44,7 +53,7 @@ ConfirmBatch(b, k) ==
 TransferQuota(fromB, toB, amt) ==
     /\ fromB # toB
     /\ amt \in 1..MaxTotal
-    /\ quota[fromB] - issued[fromB] >= amt
+    /\ Remaining(fromB) >= amt
     /\ quota' = [quota EXCEPT ![fromB] = @ - amt, ![toB] = @ + amt]
     /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
 
@@ -58,6 +67,7 @@ IncreaseTotal(targetB) ==
 
 Next ==
     \/ \E b \in Buckets : \E group \in SUBSET BucketBuyers(b) : AdmitBatch(b, group)
+    \/ \E targetB \in Buckets, donorB \in Buckets : BorrowOnEmpty(targetB, donorB)
     \/ \E b \in Buckets, k \in 1..MaxTotal : ConfirmBatch(b, k)
     \/ \E fromB \in Buckets, toB \in Buckets, amt \in 1..MaxTotal : TransferQuota(fromB, toB, amt)
     \/ \E b \in Buckets : IncreaseTotal(b)
@@ -71,6 +81,7 @@ ZeroOversell ==
     /\ \A b \in Buckets : issued[b] <= quota[b]
     /\ issued[0] + issued[1] <= total
     /\ confirmed[0] + confirmed[1] <= issued[0] + issued[1]
+    /\ \A b \in Buckets : confirmed[b] <= issued[b]
 
 PerUserLimitHolds ==
     /\ \A u \in Buyers : userIssued[u] <= PerUserLimit
@@ -78,4 +89,9 @@ PerUserLimitHolds ==
 
 AccountingConsistent ==
     \A b \in Buckets : issued[b] = confirmed[b] + pending[b]
+
+BorrowAvailableWhenSkewed ==
+    \A b \in Buckets :
+        (Remaining(b) = 0 /\ (\E d \in Buckets \ {b} : Remaining(d) > 0)) =>
+            (\E d \in Buckets \ {b} : ENABLED BorrowOnEmpty(b, d))
 ====

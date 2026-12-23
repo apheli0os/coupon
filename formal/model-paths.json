@@ -470,7 +470,8 @@
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "CouponConfirmationClock",
-      "CouponExpedite"
+      "CouponExpedite",
+      "CouponTemplateBuckets"
     ],
     "service/impl/CouponIssueShardExecutor.java": [
       "CouponIssueScheduling"
