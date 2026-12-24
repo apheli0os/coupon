@@ -1,6 +1,6 @@
 import unittest
 
-from cloud_checkout import broker_settings, busy_pct, flags, match_receipts, value
+from cloud_checkout import broker_settings, busy_pct, eligible, flags, match_receipts, reconcile_postings, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
@@ -30,3 +30,18 @@ class CloudCheckoutTest(unittest.TestCase):
         data = 'lag_other 99\nlag{group="old"} 44\nlag{group="new"} 2.0\n'
         self.assertEqual(2, value(data, 'lag', 'group="new"'))
         self.assertIsNone(value(data, 'lag', 'group="absent"'))
+
+    def test_late_posting_does_not_raise_client_tps_or_pass_a_failed_stage(self):
+        row = dict(paid=1, captured=1, first=1, planned=2, kind='probe', status='incomplete',
+                   final_counts=dict(charges=2, postings=2, orders=2))
+        first = ('1', '11', '21', '0', '1', '1:1:1')
+        other = ('2', '12', '22', '0', '2', '1:2:1')
+        self.assertTrue(reconcile_postings(row, [first, other], [first]))
+        self.assertEqual(1, row['posted_without_client_confirmation'])
+        self.assertEqual(1, row['paid'])
+        self.assertFalse(eligible(row))
+        self.assertFalse(reconcile_postings(row, [first, other], [other, first]))
+        self.assertFalse(reconcile_postings(row, [first, first], [first]))
+        self.assertFalse(reconcile_postings(row, [first], [first]))
+        row['final_counts']['charges'] = 3
+        self.assertFalse(reconcile_postings(row, [first, other], [first]))

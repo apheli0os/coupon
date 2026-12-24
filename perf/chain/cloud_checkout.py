@@ -21,7 +21,7 @@ OUTPUT = ROOT / 'target' / 'checkout-cloud.json'
 TOPIC = 'seckill-kafka-durable-v1'
 GROUP = 'order-kafka-durable-v1-group'
 PORTS = {'order': 33183, 'seckill': 33182, 'coupon': 33181, 'gateway': 33180}
-RATES = (10, 20, 40, 80, 160, 320, 640)
+RATES = (5, 10, 20, 40, 80, 160, 320, 640)
 
 
 def require(check, message):
@@ -148,8 +148,9 @@ class Runner:
         self.servers = ','.join(map(str, cpus[:-1]))
         self.client = str(cpus[-1])
         self.data['cpu_set'] = dict(client=self.client, services=self.servers)
-        self.data['java'] = '17, two active processors per service, tier 1'
+        self.data['java'] = '17, two active processors per service, tiered compilation'
         self.apps = {}
+        self.expected_receipts = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
     def phase(self, name):
@@ -229,7 +230,7 @@ class Runner:
             work = self.directory / service
             work.mkdir()
             output = self.stack.enter_context((work / 'service.log').open('wb'))
-            cmd = ['taskset', '-c', self.servers, 'java', '-XX:TieredStopAtLevel=1', '-Xms64m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+            cmd = ['taskset', '-c', self.servers, 'java', '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                    '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                    '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *flags(service, self.lanes)]
             app = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -282,10 +283,18 @@ class Runner:
             counts[key] = int(val)
         return counts
 
+    def service_ticks(self):
+        ticks = {}
+        for service, process in self.apps.items():
+            fields = Path(f'/proc/{process.pid}/stat').read_text().rsplit(')', 1)[1].split()
+            ticks[service] = int(fields[11]) + int(fields[12])
+        return ticks
+
     def run_driver(self, first, rate, seconds):
         with tempfile.TemporaryFile() as out:
             cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
             ticks = cpu_ticks()
+            service_start = self.service_ticks()
             peak_lag = 0
             unavailable = 0
             started = time.monotonic()
@@ -311,6 +320,9 @@ class Runner:
                     stop_app(job)
             out.seek(0)
             result = json.load(out)
+        elapsed = time.monotonic() - started
+        result['mean_service_cores'] = {k: round((t - service_start[k]) / os.sysconf('SC_CLK_TCK') / elapsed, 3)
+                                        for k, t in self.service_ticks().items()}
         result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, cpu_ticks()))
         return result
 
@@ -336,7 +348,7 @@ class Runner:
         return dict(zip(names, map(int, counts.split()), strict=True))
 
     def audit(self, row, receipts):
-        act, tpl, lanes, total = row['activity'], row['template'], self.lanes, row['planned']
+        lanes, total = self.lanes, row['planned']
         expected = dict.fromkeys(('orders','charges','postings','issues','wallet','settlements','records',
                                   'sold','stock','received','quota','contributions'), total)
         expected.update(closed=2, quarantine=0)
@@ -349,6 +361,14 @@ class Runner:
             if row['paid'] != total or time.monotonic() >= deadline:
                 return False
             time.sleep(1)
+        found = self.verified_payments(row)
+        row['matched_receipts'] = len(found)
+        if not match_receipts(found, receipts, total, row['first'], lanes):
+            return False
+        return self.inventory(row, receipts)
+
+    def verified_payments(self, row):
+        act, tpl, lanes = row['activity'], row['template'], self.lanes
         matches = self.sql(f"""
             SELECT o.user_id,o.order_id,o.coupon_id,r.kafka_partition,r.kafka_offset,
                    CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
@@ -369,10 +389,10 @@ class Runner:
               AND c.next_attempt IS NULL AND c.refunded_at IS NULL AND l.refunded_at IS NULL AND l.refunded_amount=0
               AND l.state='PAID' AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at
         """)
-        found = [tuple(s.split('\t')) for s in matches.splitlines()]
-        row['matched_receipts'] = len(found)
-        if not match_receipts(found, receipts, total, row['first'], lanes):
-            return False
+        return [tuple(s.split('\t')) for s in matches.splitlines()]
+
+    def inventory(self, row, receipts):
+        act, tpl, lanes, total = row['activity'], row['template'], self.lanes, row['planned']
         if lanes > 1:
             rows = self.sql(f"""
                 SELECT bucket_id,quota,issued,confirmed FROM mall_coupon.coupon_template_bucket
@@ -395,24 +415,44 @@ class Runner:
 
     def closed(self, row):
         act = row['activity']
+        product = 'BENCH-' + str(row['first'])
+        require(re.fullmatch(r'BENCH-5[0-9]{8}', product), 'Invalid product')
         state = self.sql(f"""
             SELECT a.status,a.sold_count,i.total_stock,i.available,q.quantity,q.closed
-            FROM mall_seckill.seckill_activity a JOIN mall_seckill.sku_inventory i ON a.product_code=i.product_code
-            JOIN mall_seckill.sku_activity_allocation q ON q.product_code=a.product_code AND q.activity_id=a.id
-            WHERE a.id={act}
+            FROM mall_seckill.seckill_activity a
+            JOIN mall_seckill.sku_activity_allocation q ON q.activity_id=a.id
+            JOIN mall_seckill.sku_inventory i ON i.product_code='{product}'
+            WHERE a.id={act} AND BINARY a.product_code='{product}'
+                AND BINARY q.product_code='{product}' AND BINARY i.product_code='{product}'
         """)
-        total = row['planned']
         row['closing_inventory'] = list(map(int, state.split()))
-        if row['closing_inventory'] != [2, total, total, 0, total, 1]:
+        if not row['closing_inventory'] or row['closing_inventory'][0] != 2:
             return False
-        return self.accounting(row) == row['audit']
+        final = self.accounting(row)
+        row['final_counts'] = final
+        total, sold = row['planned'], final['sold']
+        if row['closing_inventory'] != [2, sold, total, total - sold, total, 1]:
+            return False
+        if not (final['orders'] == final['records'] == final['contributions'] == sold <= total
+                and final['received'] == final['wallet'] == final['issues'] <= total
+                and final['quarantine'] == row['delta']['quarantined'] == row['delta']['invalid'] == 0):
+            return False
+        matched = self.verified_payments(row)
+        row['verified_payments'] = len(matched)
+        if not reconcile_postings(row, matched, self.expected_receipts[act]):
+            return False
+        return not row['audit_passed'] or final == row['audit']
 
     def measure(self, index, kind, rate, seconds):
         self.phase(f'{kind} {rate}/s for {seconds}s')
         until(self.ready, 30, 'Guards did not reopen')
         before = self.counters()
-        row = self.run_driver(510000000 + index * 100000, rate, seconds)
+        first_buyer = 510000000 + index * 100000
+        row = self.run_driver(first_buyer, rate, seconds)
         receipts = row.pop('receipts')
+        require(row['first'] == first_buyer and row['rate'] == rate and row['seconds'] == seconds
+                and row['planned'] == rate * seconds, 'Unexpected buyer schedule')
+        self.expected_receipts[row['activity']] = receipts
         row.update(kind=kind, audit_passed=False, expiry_confirmed=False)
         self.data['stages'].append(row)
         self.save()
@@ -441,7 +481,7 @@ class Runner:
     def run(self, mode):
         self.dependencies()
         self.launch()
-        schedule = [('single', 1, 1), ('warmup', 8, 4)]
+        schedule = [('single', 1, 1), ('warmup', 5, 20 if mode == 'capacity' else 4)]
         schedule += [('probe', n, 30) for n in RATES] if mode == 'capacity' else [('probe', 10, 20)]
         for index, step in enumerate(schedule):
             row = self.measure(index, *step)
@@ -450,7 +490,7 @@ class Runner:
             if row['kind'] == 'probe' and not row['steady']['eligible']:
                 break
         self.phase('expiry reconciliation')
-        verified = [r for r in self.data['stages'] if r['audit_passed']]
+        verified = self.data['stages']
         deadline = time.monotonic() + 160
         while any(not row['expiry_confirmed'] for row in verified):
             self.check_apps()
@@ -461,19 +501,33 @@ class Runner:
             require(time.monotonic() < deadline, 'Closed activity accounting failed')
             if not all(row['expiry_confirmed'] for row in verified):
                 time.sleep(5)
-        accepted = [r for r in verified if r['kind'] == 'probe' and r['steady']['eligible'] and not r['missed_lag_samples']]
+        accepted = [r for r in verified if eligible(r)]
         self.data['highest_clean_input'] = max((r['rate'] for r in accepted), default=None)
-        for row in self.data['stages']:
-            if not row['audit_passed']:
-                final = self.accounting(row)
-                row['final_counts'] = final
-                require(row['paid'] < row['planned'] and final['quarantine'] == 0
-                        and row['captured'] == row['paid'] == final['charges'] == final['postings']
-                        and row['delta']['quarantined'] == row['delta']['invalid'] == 0,
-                        'Accounting mismatch at boundary')
+        for row in verified:
+            require(row['audit_passed'] or row['paid'] < row['planned'], 'Unresolved full-cohort accounting')
         self.data['passed'] = bool(accepted)
         self.save()
         require(accepted, 'No verified measurement')
+
+
+def reconcile_postings(row, matched, receipts):
+    final = row['final_counts']
+    expected = {tuple(map(str, record)) for record in receipts}
+    if not (len(expected) == len(receipts) == row['paid'] <= row['captured'] <= len(matched)
+            and len(matched) == final['charges'] == final['postings'] <= final['orders']
+            and len(set(matched)) == len(matched) and expected.issubset(set(matched))
+            and all(len({v[i] for v in matched}) == len(matched) for i in (0, 1, 2))
+            and all(row['first'] <= int(v[0]) < row['first'] + row['planned'] for v in matched)):
+        return False
+    row['posted_without_client_confirmation'] = len(matched) - row['paid']
+    return True
+
+
+def eligible(row):
+    return (row['kind'] == 'probe' and row['status'] == 'completed' and row['steady']['eligible']
+            and row['expiry_confirmed'] and row['audit_passed'] and row['template_closed']
+            and not row['missed_lag_samples'] and row['paid'] == row['planned'] == row['verified_payments']
+            and row['steady']['effective_inflight'] is not None)
 
 
 def match_receipts(found, receipts, total, first, lanes):
