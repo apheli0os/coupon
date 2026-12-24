@@ -1,0 +1,63 @@
+name: Checkout performance
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'mall-*/src/main/**'
+      - 'sql/init.sql'
+      - 'perf/chain/cloud*'
+      - 'perf/chain/steady-state*'
+      - '.github/workflows/checkout-performance.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [smoke, capacity]
+        default: smoke
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checkout-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        lanes: ${{ fromJSON((inputs.mode == 'capacity' || contains(github.event.pull_request.body, '[checkout-capacity]')) && '[1,8]' || '[1]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODE: ${{ inputs.mode || (contains(github.event.pull_request.body, '[checkout-capacity]') && 'capacity' || 'smoke') }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify driver and build four applications
+        run: |
+          node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
+          mvn -B -ntp -Dskip.ut=true -Djacoco.skip=true package
+      - name: Measure coupon checkout through the gateway
+        run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
+      - name: Publish aggregate measurements
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: checkout-${{ matrix.lanes }}-${{ github.run_attempt }}
+          path: target/checkout-cloud.json
+          if-no-files-found: warn
+          retention-days: 7

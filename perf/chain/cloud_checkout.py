@@ -1,0 +1,458 @@
+import argparse
+import base64
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from contextlib import ExitStack
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+OUTPUT = ROOT / 'target' / 'checkout-cloud.json'
+TOPIC = 'seckill-kafka-durable-v1'
+GROUP = 'order-kafka-durable-v1-group'
+PORTS = {'order': 33183, 'seckill': 33182, 'coupon': 33181, 'gateway': 33180}
+RATES = (10, 20, 40, 80, 160, 320, 640)
+
+
+def require(check, message):
+    if not check:
+        raise RuntimeError(message)
+
+
+def execute(args, env=None, data=None, timeout=50):
+    proc = subprocess.run(args, input=data, capture_output=True, env=env, text=True, timeout=timeout)
+    if proc.returncode:
+        hint = proc.stderr.strip()
+        category = next((s for s in ('Too Many Requests', 'manifest unknown', 'connection refused',
+                                     'out of memory', 'Access denied', 'Unknown column', 'doesn\'t exist',
+                                     'not found', 'TimeoutException', 'UnknownTopicOrPartitionException') if s in hint), None)
+        if args[0] == 'node' and re.fullmatch('[a-z0-9_]{1,64}', hint):
+            category = hint
+        raise RuntimeError(f'{args[0]} {args[1]} exited {proc.returncode} ({category or "see phase"})')
+    return proc.stdout.strip()
+
+
+def until(check, timeout, description):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        try:
+            if check():
+                return
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(1)
+    raise RuntimeError(description)
+
+
+def broker_settings(name, node, cluster):
+    return dict(CLUSTER_ID=cluster, KAFKA_NODE_ID=str(node), KAFKA_PROCESS_ROLES='broker,controller',
+                KAFKA_CONTROLLER_QUORUM_VOTERS=','.join(f'{i}@{name}-{i}:9093' for i in (1, 2, 3)),
+                KAFKA_LISTENERS='EXT://:9092,CONTROLLER://:9093,INTERNAL://:9094',
+                KAFKA_ADVERTISED_LISTENERS=f'EXT://127.0.0.1:{33490 + node},INTERNAL://{name}-{node}:9094',
+                KAFKA_LISTENER_SECURITY_PROTOCOL_MAP='EXT:PLAINTEXT,CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT',
+                KAFKA_CONTROLLER_LISTENER_NAMES='CONTROLLER', KAFKA_INTER_BROKER_LISTENER_NAME='INTERNAL',
+                KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR='3', KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS='8',
+                KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR='3', KAFKA_TRANSACTION_STATE_LOG_MIN_ISR='2',
+                KAFKA_MIN_INSYNC_REPLICAS='2', KAFKA_DEFAULT_REPLICATION_FACTOR='3', KAFKA_NUM_PARTITIONS='8',
+                KAFKA_UNCLEAN_LEADER_ELECTION_ENABLE='false', KAFKA_LOG_DIRS='/tmp/kraft-combined-logs',
+                KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS='0', KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE='4194304',
+                KAFKA_HEAP_OPTS='-Xms96m -Xmx320m -XX:ActiveProcessorCount=2', KAFKA_LOG_INDEX_SIZE_MAX_BYTES='1048576')
+
+
+def stop_app(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def fetch(port, path):
+    with urllib.request.urlopen(f'http://127.0.0.1:{port}/actuator/{path}', timeout=3) as response:
+        return response.read().decode()
+
+
+def value(text, name, *tags):
+    for line in text.splitlines():
+        if line.startswith((name + '{', name + ' ')) and all(tag in line for tag in tags):
+            return float(line.split()[-1])
+    return None
+
+
+def flags(service, lanes):
+    common = ['--spring.profiles.active=dev', '--server.address=127.0.0.1', f'--server.port={PORTS[service]}',
+              '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
+              '--spring.cloud.service-registry.auto-registration.enabled=false', '--spring.flyway.enabled=false',
+              '--logging.level.root=WARN', '--mall.kafka.topic.replicas=3', '--spring.kafka.producer.acks=all',
+              '--spring.kafka.producer.properties[enable.idempotence]=true',
+              '--spring.datasource.hikari.minimum-idle=4',
+              '--spring.datasource.hikari.maximum-pool-size=' + ('32' if service == 'order' else '16')]
+    for peer in ('order', 'coupon', 'seckill'):
+        common.append(f'--spring.cloud.discovery.client.simple.instances.mall-{peer}-service[0].uri=http://127.0.0.1:{PORTS[peer]}')
+    if service in ('order', 'seckill'):
+        common.append(f'--mall.seckill.kafka-durable.activity-partitions={lanes}')
+    extra = {
+        'order': ['--spring.kafka.listener.concurrency=8', '--mall.order.kafka-durable.batch-enabled=true',
+                  '--mall.order.kafka-durable.batch-redis=true', '--mall.order.kafka-durable.segment-limit=16',
+                  '--mall.order.payment.async-posting=true', '--mall.order.payment.merchant-batch-size=8',
+                  '--mall.order.payment.merchant-bulk-sql=true', '--mall.order.payment.capture-linger-ms=1',
+                  '--mall.order.payment.combined-read=true', '--mall.order.payment.combined-capture=true'],
+        'coupon': [f'--mall.coupon.issue.bucket-count={lanes}'],
+        'seckill': ['--mall.seckill.kafka-durable.share-queued-reads=true'],
+        'gateway': ['--mall.gateway.adaptive.kafka.policy=progressive'],
+    }
+    return common + extra[service]
+
+
+class Runner:
+    def __init__(self, stack, lanes):
+        self.stack = stack
+        self.name = 'checkout-' + secrets.token_hex(6)
+        self.password = secrets.token_hex(24)
+        self.data = dict(revision=os.environ['GITHUB_SHA'], cpus=os.cpu_count(), machine=platform.machine(),
+                         mode='redis-kafka-durable', partitions=lanes, buckets=lanes, stages=[], passed=False)
+        self.lanes = lanes
+        self.apps = {}
+        self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+
+    def phase(self, name):
+        print(name, flush=True)
+        self.data['phase'] = name
+        self.save()
+
+    def save(self):
+        OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+        OUTPUT.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
+
+    def start(self, suffix, image, port, config, *args):
+        alias = self.name + '-' + suffix
+        env_args = [item for key in config for item in ('-e', key)]
+        cmd = ['docker', 'run', '-d', '--rm', '--name', alias, '--network', self.name,
+               '--log-opt', 'max-size=8m', '--log-opt', 'max-file=2', '-p', '127.0.0.1:' + port, *env_args, image, *args]
+        cid = execute(cmd, os.environ | config, timeout=160)
+        require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected container identity')
+        self.stack.callback(execute, ['docker', 'rm', '-f', cid])
+        return alias
+
+    def sql(self, query):
+        return execute(['docker', 'exec', '-i', '-e', 'MYSQL_PWD', self.mysql, 'mysql', '-uroot', '-N', '-B',
+                        '--default-character-set=utf8mb4'], os.environ | {'MYSQL_PWD': self.password}, query)
+
+    def dependencies(self):
+        self.phase('isolated dependencies')
+        execute(['docker', 'network', 'create', self.name])
+        self.stack.callback(execute, ['docker', 'network', 'rm', self.name])
+        self.mysql = self.start('mysql', 'mysql:8.0', '33406:3306',
+                                dict(MYSQL_ROOT_PASSWORD=self.password, MYSQL_ROOT_HOST='%', TZ='Asia/Shanghai'),
+                                '--default-time-zone=+08:00', '--innodb-buffer-pool-size=256M', '--sync-binlog=1',
+                                '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog')
+        self.redis = self.start('redis', 'redis:7.2-alpine', '33479:6379', {}, 'redis-server', '--appendonly', 'yes',
+                                '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction')
+        cluster = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode().rstrip('=')
+        for node in (1, 2, 3):
+            self.start(str(node), 'apache/kafka:3.7.2', f'{33490 + node}:9092', broker_settings(self.name, node, cluster))
+        self.phase('database initialization')
+        def mysql_ready():
+            try:
+                return self.sql('SELECT 1') == '1'
+            except RuntimeError:
+                return False
+        until(mysql_ready, 90, 'MySQL unavailable')
+        self.sql((ROOT / 'sql/init.sql').read_text(encoding='utf8'))
+        durability = self.sql('SELECT @@log_bin,@@sync_binlog,@@innodb_flush_log_at_trx_commit,@@innodb_doublewrite')
+        require(durability in ('1\t1\t1\tON', '1\t1\t1\t1'), 'Unexpected MySQL durability')
+        redis_info = execute(['docker', 'exec', self.redis, 'redis-cli', 'CONFIG', 'GET', 'appendonly', 'appendfsync']).splitlines()
+        require(dict(zip(redis_info[::2], redis_info[1::2])) == {'appendonly': 'yes', 'appendfsync': 'everysec'}, 'AOF mismatch')
+        self.data['durability'] = dict(mysql=durability.split(), redis='AOF everysec', acks='all', replicas=3, min_isr=2)
+        self.phase('three brokers')
+        def cluster_ready():
+            try:
+                status = execute(['docker', 'exec', self.name + '-1', '/opt/kafka/bin/kafka-broker-api-versions.sh',
+                                  '--bootstrap-server', self.name + '-1:9094'], timeout=18)
+                return len(re.findall(r'\(id: \d+ rack:', status)) == 3
+            except RuntimeError:
+                return False
+        until(cluster_ready, 100, 'Kafka quorum unavailable')
+
+    def launch(self):
+        bootstrap = ','.join('127.0.0.1:' + str(port) for port in (33491, 33492, 33493))
+        self.jwt = secrets.token_hex(48)
+        env = dict(PATH=os.environ['PATH'], JAVA_HOME=os.environ['JAVA_HOME'], HOME=str(self.directory),
+                   JWT_SECRET=self.jwt, MALL_INTERNAL_KEY=secrets.token_hex(32), MYSQL_PORT='33406', REDIS_PORT='33479',
+                   DB_PASSWORD=self.password, KAFKA_BOOTSTRAP=bootstrap, SECKILL_ADMISSION_MODE=self.data['mode'],
+                   GATEWAY_ADAPTIVE_KAFKA_ENABLED='true', GATEWAY_ADAPTIVE_ENABLED='true', GATEWAY_ADAPTIVE_MODE='enforce',
+                   GATEWAY_ADAPTIVE_KAFKA_POLICY='progressive', GATEWAY_ADAPTIVE_KAFKA_TOPIC=TOPIC,
+                   GATEWAY_ADAPTIVE_KAFKA_GROUP=GROUP)
+        for service, port in PORTS.items():
+            self.phase('starting ' + service)
+            module = 'mall-gateway' if service == 'gateway' else f'mall-{service}-service'
+            jar = ROOT / module / 'target' / (module + '-1.0.0-SNAPSHOT.jar')
+            require(jar.is_file(), 'Missing application jar')
+            work = self.directory / service
+            work.mkdir()
+            output = self.stack.enter_context((work / 'service.log').open('wb'))
+            cmd = ['java', '-Xms64m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+                   '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
+                   '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *flags(service, self.lanes)]
+            app = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
+            self.apps[service] = app
+            self.stack.callback(stop_app, app)
+            def healthy():
+                self.check_apps()
+                return json.loads(fetch(port, 'health'))['status'] == 'UP'
+            until(healthy, 100, 'Application not healthy')
+        self.phase('gateway, delivery and replication guards')
+        until(self.ready, 105, 'Application protection not ready')
+
+    def check_apps(self):
+        require(all(proc.poll() is None for proc in self.apps.values()), 'Application exited')
+
+    def ready(self):
+        self.check_apps()
+        gw = fetch(33180, 'prometheus')
+        sale = fetch(33182, 'prometheus')
+        checks = dict(admitting=value(gw, 'mall_gateway_adaptive_kafka_admitting'),
+                      order=value(gw, 'mall_gateway_delivery_ready', f'group="{GROUP}"'),
+                      sales=value(gw, 'mall_gateway_delivery_ready', 'group="seckill-sold-counter-group"'),
+                      adaptive=value(gw, 'mall_gateway_adaptive_enforcing', 'route="seckill-buy"'),
+                      healthy=value(sale, 'mall_seckill_admission_backlog_healthy'),
+                      protection=value(sale, 'mall_seckill_kafka_durable_protection_healthy'))
+        self.data['guards'] = checks
+        return all(n == 1 for n in checks.values())
+
+    def diagnostics(self):
+        errors = {}
+        for file in self.directory.glob('*/service.log'):
+            log = file.read_text(encoding='utf8', errors='replace')
+            errors[file.parent.name] = list(dict.fromkeys(re.findall(r'\b[A-Za-z]+(?:Exception|Error)\b', log)))[-10:]
+        self.data['diagnostics'] = errors
+        self.save()
+
+    def counters(self):
+        raw = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_data_written')")
+        counts = {line.split()[0]: int(line.split()[1]) for line in raw.splitlines()}
+        order = fetch(33183, 'prometheus')
+        for key in ('posted', 'quarantined', 'invalid', 'failed', 'split', 'bulk_orders'):
+            val = value(order, 'mall_order_payment_merchant_' + key + '_total')
+            require(val is not None, 'Missing merchant counter ' + key)
+            counts[key] = int(val)
+        return counts
+
+    def run_driver(self, first, rate, seconds):
+        with tempfile.TemporaryFile() as out:
+            cmd = ['node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
+            peak_lag = 0
+            unavailable = 0
+            started = time.monotonic()
+            env = dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'])
+            with subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.PIPE, text=True) as job:
+                try:
+                    while job.poll() is None:
+                        self.check_apps()
+                        require(time.monotonic() - started < seconds + 125, 'Buyer deadline exceeded')
+                        try:
+                            lag = value(fetch(33180, 'prometheus'), 'mall_gateway_adaptive_kafka_lag')
+                            if lag is None or lag < 0:
+                                unavailable += 1
+                            else:
+                                peak_lag = max(peak_lag, int(lag))
+                        except OSError:
+                            unavailable += 1
+                        time.sleep(1)
+                    if job.returncode:
+                        reason = job.stderr.read().strip()
+                        raise RuntimeError('Driver ' + (reason if re.fullmatch('[a-z0-9_]{1,64}', reason) else 'exited'))
+                finally:
+                    stop_app(job)
+            out.seek(0)
+            result = json.load(out)
+        result.update(lag_peak=peak_lag, missed_lag_samples=unavailable)
+        return result
+
+    def accounting(self, row):
+        act, tpl, first, total = (row[k] for k in ('activity', 'template', 'first', 'planned'))
+        require(all(re.fullmatch('[1-9][0-9]{0,18}', str(k)) for k in (act, tpl, first, total)), 'Invalid accounting identity')
+        cohort = f'user_id BETWEEN {first} AND {first + total - 1}'
+        fields = dict(orders=f'mall_order.seckill_order WHERE activity_id={act}',
+                      charges=f'mall_order.local_channel_charge WHERE {cohort}',
+                      postings=f'mall_order.order_payment_ledger WHERE {cohort}',
+                      issues=f'mall_coupon.coupon_claim_issue WHERE template_id={tpl}',
+                      wallet=f'mall_coupon.user_coupon WHERE template_id={tpl}',
+                      settlements=f'mall_coupon.coupon_settlement WHERE template_id={tpl}',
+                      records=f'mall_order.seckill_kafka_durable_record WHERE activity_id={act}')
+        parts = [f'(SELECT COUNT(*) FROM {q})' for q in fields.values()]
+        counts = self.sql(f"""
+            SELECT {','.join(parts)}, a.sold_count, a.total_stock, t.received, t.total, t.status,
+              (SELECT COALESCE(SUM(quantity),0) FROM mall_seckill.seckill_sold_contribution WHERE activity_id={act}),
+              (SELECT COUNT(*) FROM mall_order.seckill_kafka_durable_quarantine)
+            FROM mall_seckill.seckill_activity a JOIN mall_coupon.coupon_template t ON t.id={tpl} WHERE a.id={act}
+        """)
+        names = [*fields, 'sold', 'stock', 'received', 'quota', 'closed', 'contributions', 'quarantine']
+        return dict(zip(names, map(int, counts.split()), strict=True))
+
+    def audit(self, row, receipts):
+        act, tpl, lanes, total = row['activity'], row['template'], self.lanes, row['planned']
+        expected = dict.fromkeys(('orders','charges','postings','issues','wallet','settlements','records',
+                                  'sold','stock','received','quota','contributions'), total)
+        expected.update(closed=2, quarantine=0)
+        deadline = time.monotonic() + 35
+        while True:
+            counts = self.accounting(row)
+            row['audit'] = counts
+            if counts == expected:
+                break
+            if row['paid'] != total or time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+        matches = self.sql(f"""
+            SELECT o.user_id,o.order_id,o.coupon_id,r.kafka_partition,r.kafka_offset,
+                   CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
+            FROM mall_order.seckill_order o
+            JOIN mall_order.local_channel_charge c ON c.user_id=o.user_id AND c.order_id=o.order_id
+            JOIN mall_order.order_payment_ledger l ON l.user_id=o.user_id AND l.order_id=o.order_id
+            JOIN mall_coupon.user_coupon w ON w.user_id=o.user_id AND w.id=o.coupon_id AND w.order_id=o.order_id
+            JOIN mall_coupon.coupon_settlement s ON s.user_id=o.user_id AND s.user_coupon_id=w.id AND s.order_id=o.order_id
+            JOIN mall_coupon.coupon_claim_issue i ON i.claim_id=w.id AND i.user_id=o.user_id AND i.template_id=w.template_id
+            JOIN mall_order.seckill_kafka_durable_record r ON r.user_id=o.user_id AND r.order_id=o.order_id
+            WHERE o.activity_id={act} AND r.activity_id=o.activity_id AND r.state='CREATED'
+              AND r.request_key=i.request_key AND i.request_key=CONCAT('checkout-',{tpl},'-',o.user_id)
+              AND MOD(o.user_id,{lanes})=MOD(r.allocation_slot-1,{lanes}) AND MOD(o.user_id,{lanes})=MOD(r.stock_bucket,{lanes})
+              AND w.template_id={tpl} AND s.template_id={tpl} AND w.status=1 AND s.status=1
+              AND o.status=1 AND o.stock_bucket=-3 AND o.event_flags=0 AND o.total_amount=1 AND o.pay_amount=0.90
+              AND o.discount_amount=0.10 AND c.captured_amount=o.pay_amount AND l.captured_amount=o.pay_amount
+              AND s.pay_amount=o.pay_amount AND s.discount_amount=o.discount_amount AND i.delivered_at IS NOT NULL
+              AND c.next_attempt IS NULL AND c.refunded_at IS NULL AND l.refunded_at IS NULL AND l.refunded_amount=0
+              AND l.state='PAID' AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at
+        """)
+        found = [tuple(s.split('\t')) for s in matches.splitlines()]
+        row['matched_receipts'] = len(found)
+        if not match_receipts(found, receipts, total, row['first'], lanes):
+            return False
+        if lanes > 1:
+            rows = self.sql(f"""
+                SELECT bucket_id,quota,issued,confirmed FROM mall_coupon.coupon_template_bucket
+                WHERE template_id={tpl} ORDER BY bucket_id
+            """)
+            buckets = [list(map(int, line.split())) for line in rows.splitlines()]
+            row['buckets'] = buckets
+            demand = [0] * lanes
+            for item in receipts:
+                demand[item[0] % lanes] += 1
+            if len(buckets) != lanes or sum(b[1] for b in buckets) != total or any(
+                    b != [k, demand[k], demand[k], demand[k]] for k, b in enumerate(buckets)):
+                return False
+        prefix = 'seckill:{' + act + '}:'
+        cli = ['docker', 'exec', self.redis, 'redis-cli', '--raw']
+        owners = int(execute(cli + ['HLEN', prefix + 'kd:owners']))
+        stock = execute(cli + ['MGET', *[prefix + 'stock:' + str(i) for i in range(16)]]).splitlines()
+        row.update(owners=owners, redis_stock=stock)
+        return owners == total and len(stock) == 16 and all(s == '0' for s in stock)
+
+    def closed(self, row):
+        act = row['activity']
+        state = self.sql(f"""
+            SELECT a.status,a.sold_count,i.total_stock,i.available,q.quantity,q.closed
+            FROM mall_seckill.seckill_activity a JOIN mall_seckill.sku_inventory i ON a.product_code=i.product_code
+            JOIN mall_seckill.sku_activity_allocation q ON q.product_code=a.product_code AND q.activity_id=a.id
+            WHERE a.id={act}
+        """)
+        total = row['planned']
+        return list(map(int, state.split())) == [2, total, total, 0, total, 1] and self.accounting(row) == row['audit']
+
+    def measure(self, index, kind, rate, seconds):
+        self.phase(f'{kind} {rate}/s for {seconds}s')
+        until(self.ready, 30, 'Guards did not reopen')
+        before = self.counters()
+        row = self.run_driver(510000000 + index * 100000, rate, seconds)
+        receipts = row.pop('receipts')
+        row.update(kind=kind, audit_passed=False, expiry_confirmed=False)
+        self.data['stages'].append(row)
+        self.save()
+        audited = self.audit(row, receipts)
+        after = self.counters()
+        delta = {k: after[k] - v for k, v in before.items()}
+        row['delta'] = delta
+        row['audit_passed'] = (audited and min(delta.values()) >= 0 and delta['posted'] == row['paid']
+                               and not any(delta[k] for k in ('quarantined', 'invalid', 'failed', 'split')))
+        row['status'] = 'completed' if row['audit_passed'] and not row['failures'] and row['paid'] == row['planned'] else 'incomplete'
+        row['steady'] = json.loads(execute(['node', '-e',
+            "const r=JSON.parse(require('node:fs').readFileSync(0));"
+            "console.log(JSON.stringify(require('./perf/chain/steady-state.cjs').evaluateSteadyState(r.per_second,r)))"],
+            data=json.dumps(row)))
+        totals = row['per_second']['totals']
+        require(row['paid'] == totals['total_paid'] and sum(row['requests'].values()) == totals['total_calls']
+                and totals['total_arrivals'] == row['launched'] and totals['final_inflight'] == 0, 'Driver totals mismatch')
+        row['including_tail_tps'] = round(row['paid'] / row['per_second']['total_seconds'], 3)
+        row['window_tps'] = round(totals['window_paid'] / row['per_second']['window_seconds'], 3)
+        row['window_http_qps'] = round(totals['window_calls'] / row['per_second']['window_seconds'], 3)
+        print(json.dumps(dict(kind=kind, rate=rate, paid=row['paid'], failures=row['failures'], audit=row['audit'],
+                              steady=row['steady'], delta=delta, lag_peak=row['lag_peak'])), flush=True)
+        self.save()
+        return row
+
+    def run(self, mode):
+        self.dependencies()
+        self.launch()
+        schedule = [('single', 1, 1), ('warmup', 8, 4)]
+        schedule += [('probe', n, 30) for n in RATES] if mode == 'capacity' else [('probe', 10, 20)]
+        for index, step in enumerate(schedule):
+            row = self.measure(index, *step)
+            if row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']:
+                break
+            if row['kind'] == 'probe' and not row['steady']['eligible']:
+                break
+        self.phase('expiry reconciliation')
+        verified = [r for r in self.data['stages'] if r['audit_passed']]
+        until(lambda: all(self.closed(r) for r in verified), 155, 'Closed activity accounting failed')
+        for row in verified:
+            row['expiry_confirmed'] = True
+        accepted = [r for r in verified if r['kind'] == 'probe' and r['steady']['eligible'] and not r['missed_lag_samples']]
+        self.data['highest_clean_input'] = max((r['rate'] for r in accepted), default=None)
+        self.data['passed'] = bool(accepted)
+        self.save()
+        require(accepted, 'No verified measurement')
+
+
+def match_receipts(found, receipts, total, first, lanes):
+    expected = {tuple(map(str, row)) for row in receipts}
+    return (len(found) == len(expected) == len(receipts) == total and set(found) == expected
+            and {int(r[0]) for r in found} == set(range(first, first + total))
+            and all(len({r[i] for r in found}) == total for i in (1, 2))
+            and len({(r[3], r[4]) for r in found}) == total
+            and len({int(r[3]) for r in found}) == min(lanes, total)
+            and len({(int(r[3]) - int(r[0]) % lanes) % 8 for r in found}) == 1)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
+    parser.add_argument('--mode', choices=('smoke', 'capacity'), required=True)
+    args = parser.parse_args()
+    require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
+            and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT
+            and not os.getenv('DOCKER_HOST'), 'Requires an isolated GitHub-hosted Ubuntu runner')
+    require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient runner disk')
+    with ExitStack() as stack:
+        runner = Runner(stack, args.lanes)
+        try:
+            runner.run(args.mode)
+        except Exception as error:
+            runner.data['passed'] = False
+            runner.diagnostics()
+            print('Failure during', runner.data['phase'], type(error).__name__, str(error)[:140] if isinstance(error, RuntimeError) else '')
+            sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
