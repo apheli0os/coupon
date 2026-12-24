@@ -9,6 +9,7 @@ import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.KafkaDurableCredential;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.KafkaDurableReservationStore.RequestRecord;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationSnapshot;
@@ -150,7 +151,9 @@ public class KafkaDurableAdmissionService {
             throw new AdmissionBackpressureException();
         }
 
-        if (soldOutGate.isSoldOut(activityId)) {
+        int lanes = protectionGuard.activityPartitions();
+        if (lanes > 1 ? soldOutGate.isSoldOut(activityId, KafkaDurablePartitioning.buyerLane(userId, lanes))
+                : soldOutGate.isSoldOut(activityId)) {
             SeckillReceipt existing = lookupReceipt(activityId, userId, requestId, AdmissionFlow.PURCHASE);
             if (existing != null) {
                 return existing;
@@ -258,7 +261,12 @@ public class KafkaDurableAdmissionService {
             return handleReplay(activityId, userId, requestId, reserved, startNanos);
         }
         if (outcome == ReserveOutcome.SOLD_OUT) {
-            soldOutGate.markSoldOut(activityId);
+            int lanes = protectionGuard.activityPartitions();
+            if (lanes > 1) {
+                soldOutGate.markSoldOut(activityId, KafkaDurablePartitioning.buyerLane(userId, lanes));
+            } else {
+                soldOutGate.markSoldOut(activityId);
+            }
             durableMetrics.record("sold_out");
             businessMetrics.recordSoldOut();
             throw new BizException(ResultCode.SECKILL_SOLD_OUT);

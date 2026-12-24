@@ -74,6 +74,17 @@ class KafkaBacklogGuardTest {
     }
 
     @Test
+    void allAdminRequestsShareOneDeadlineAndCannotRestartAnExpiredSample() throws Exception {
+        var complete = KafkaFuture.completedFuture(7L);
+        assertEquals(7L, KafkaDeliveryMonitor.await(complete, System.nanoTime() + Duration.ofSeconds(1).toNanos()));
+        assertThrows(java.util.concurrent.TimeoutException.class,
+                () -> KafkaDeliveryMonitor.await(complete, System.nanoTime() - 1));
+        var stalled = new org.apache.kafka.common.internals.KafkaFutureImpl<Long>();
+        assertThrows(java.util.concurrent.TimeoutException.class,
+                () -> KafkaDeliveryMonitor.await(stalled, System.nanoTime() + Duration.ofMillis(2).toNanos()));
+    }
+
+    @Test
     void observationExpiringDuringRefreshCannotSupplyThePreviousHealthStreak() {
         broker(SQL, ORDERS);
         committed.set(10);

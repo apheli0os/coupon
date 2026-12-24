@@ -371,6 +371,65 @@ class OrderShardedOptimizationTest {
     }
 
     @Test
+    void cancellationAndRestorationOnlyTouchTheRequestedPhysicalTableAndExactTuple() {
+        jdbc1.update("""
+                INSERT INTO seckill_order_1(order_id,user_id,activity_id,stock_bucket,create_time,status)
+                VALUES ('old1',5,42,2,DATEADD('HOUR',-1,NOW()),0),
+                       ('old2',13,42,3,DATEADD('HOUR',-1,NOW()),0),
+                       ('wrongBucket',5,42,3,DATEADD('HOUR',-1,NOW()),0),
+                       ('paid',13,42,3,DATEADD('HOUR',-1,NOW()),1)
+                """);
+        var batch = List.of(expiredOrder("old1", 5, 2), expiredOrder("old2", 13, 3),
+                expiredOrder("wrongBucket", 5, 2), expiredOrder("paid", 13, 3));
+        RecordingH2Driver.clear(url0);
+        RecordingH2Driver.clear(url1);
+        assertEquals(2, orders.cancelExpiredBatch(42L, batch));
+        assertEquals(2, orders.markRestoredBatch(42L, batch));
+        var other = RecordingH2Driver.statements(url0);
+        var actual = RecordingH2Driver.statements(url1);
+        assertEquals(2, other.size() + actual.size());
+        assertTrue(other.isEmpty());
+        assertTrue(actual.stream().allMatch(sql -> sql.contains("seckill_order_1")));
+        assertEquals(2, jdbc1.queryForObject("SELECT COUNT(*) FROM seckill_order_1 WHERE status=2 AND stock_restored=1", Integer.class));
+        assertEquals(0, jdbc1.queryForObject("SELECT status FROM seckill_order_1 WHERE order_id='wrongBucket'", Integer.class));
+        assertEquals(1, jdbc1.queryForObject("SELECT status FROM seckill_order_1 WHERE order_id='paid'", Integer.class));
+    }
+
+    @Test
+    void idleOutboxProbeReachesAllEightTablesOnceInsteadOfFiveTimes() {
+        RecordingH2Driver.clear(url0);
+        RecordingH2Driver.clear(url1);
+        for (int flags = 1; flags <= 5; flags++) {
+            assertTrue(orders.pendingEvents(flags, null, null, 512).isEmpty());
+        }
+        assertEquals(40, RecordingH2Driver.statements(url0).size() + RecordingH2Driver.statements(url1).size());
+        RecordingH2Driver.clear(url0);
+        RecordingH2Driver.clear(url1);
+        org.junit.jupiter.api.Assertions.assertNull(orders.firstPendingFlag());
+        assertEquals(8, RecordingH2Driver.statements(url0).size() + RecordingH2Driver.statements(url1).size());
+        jdbc1.update("INSERT INTO seckill_order_3(order_id,user_id,event_flags) VALUES ('late',7,5)");
+        assertEquals(5, orders.firstPendingFlag());
+    }
+
+    @Test
+    void combinedChargeAndLedgerAreReadFromOnePhysicalDatabase() {
+        jdbc1.update("INSERT INTO local_channel_charge(user_id,order_id,captured_amount) VALUES(5,'joined',15.00)");
+        RecordingH2Driver.clear(url0);
+        RecordingH2Driver.clear(url1);
+        assertEquals("joined", payments.confirmation(5L, "joined").charge().orderId());
+        assertTrue(RecordingH2Driver.statements(url0).isEmpty());
+        assertEquals(1, RecordingH2Driver.statements(url1).size());
+    }
+
+    private static SeckillOrder expiredOrder(String id, long buyer, int bucket) {
+        var order = new SeckillOrder();
+        order.setOrderId(id);
+        order.setUserId(buyer);
+        order.setStockBucket(bucket);
+        return order;
+    }
+
+    @Test
     void shardingTopologyCombinedReadsAndSingleCaptureRouteStrictlyToOnePhysicalShard() {
         assertTrue(OrderShardRouting.verifyShardingTopology(shardedDataSource));
         var env = shardedOptimizedEnv();

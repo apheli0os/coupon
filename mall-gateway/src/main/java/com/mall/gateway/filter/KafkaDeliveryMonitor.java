@@ -20,6 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 final class KafkaDeliveryMonitor {
     private static final String SALES = "seckill-sold-counter-group";
@@ -85,14 +87,25 @@ final class KafkaDeliveryMonitor {
         observations = Map.of();
     }
 
-    Snapshot read(long cutoff, Long hardCutoff) throws ExecutionException, InterruptedException {
+    static <T> T await(KafkaFuture<T> request, long deadline) throws ExecutionException, InterruptedException, TimeoutException {
+        long left = deadline - System.nanoTime();
+        if (left <= 0) {
+            throw new TimeoutException("Kafka delivery sample deadline");
+        }
+        return request.get(left, TimeUnit.NANOSECONDS);
+    }
+
+    Snapshot read(long cutoff, Long hardCutoff, long budgetNanos)
+            throws ExecutionException, InterruptedException, TimeoutException {
+        long deadline = System.nanoTime() + Math.min(budgetNanos, TimeUnit.SECONDS.toNanos(2));
         var descriptions = admin.describeTopics(List.of(topic, created)).topicNameValues();
         var assignments = admin.describeConsumerGroups(lanes.stream().map(Lane::group).toList()).describedGroups();
         var commits = new HashMap<Lane, KafkaFuture<Map<TopicPartition, OffsetAndMetadata>>>();
         for (Lane lane : lanes) {
             commits.put(lane, admin.listConsumerGroupOffsets(lane.group()).partitionsToOffsetAndMetadata());
         }
-        var required = Map.of(topic, partitions(descriptions.get(topic).get()), created, partitions(descriptions.get(created).get()));
+        var required = Map.of(topic, partitions(await(descriptions.get(topic), deadline)),
+                created, partitions(await(descriptions.get(created), deadline)));
         var all = new HashSet<>(required.get(topic));
         all.addAll(required.get(created));
         if (all.isEmpty()) {
@@ -103,8 +116,8 @@ final class KafkaDeliveryMonitor {
         var positions = new HashMap<Lane, Map<TopicPartition, OffsetAndMetadata>>();
         for (Lane lane : lanes) {
             try {
-                membership.put(lane, assignments.get(lane.group()).get());
-                positions.put(lane, commits.get(lane).get());
+                membership.put(lane, await(assignments.get(lane.group()), deadline));
+                positions.put(lane, await(commits.get(lane), deadline));
             } catch (ExecutionException failure) {
                 metrics.counter("mall.gateway.delivery.sample.errors", "stage", lane.stage(), "group", lane.group()).increment();
             }
@@ -112,7 +125,7 @@ final class KafkaDeliveryMonitor {
         var starts = offsets(all, OffsetSpec.earliest());
         var ends = offsets(all, OffsetSpec.latest());
         var threshold = offsets(all, OffsetSpec.forTimestamp(cutoff));
-        var tail = new Tail(starts.get(), ends.get(), threshold.get());
+        var tail = new Tail(await(starts, deadline), await(ends, deadline), await(threshold, deadline));
         var current = new HashMap<Lane, Progress>();
         positions.forEach((lane, offsets) -> current.put(lane,
                 inspect(required.get(lane.topic()), membership.get(lane), offsets, tail)));
@@ -125,7 +138,7 @@ final class KafkaDeliveryMonitor {
         boolean covered = orders.covered() && sales.covered();
         boolean hardStop = !ready;
         if (!ready && covered && hardCutoff != null) {
-            var hard = new Tail(tail.first(), tail.end(), offsets(all, OffsetSpec.forTimestamp(hardCutoff)).get());
+            var hard = new Tail(tail.first(), tail.end(), await(offsets(all, OffsetSpec.forTimestamp(hardCutoff)), deadline));
             hardStop = !withinLimit("order", required, membership, positions, hard)
                     || !withinLimit("sales", required, membership, positions, hard);
         }

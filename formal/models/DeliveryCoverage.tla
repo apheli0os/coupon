@@ -20,6 +20,7 @@ NoProbeWithoutCoverage ==
     \A stage \in Stages :
         (\A lane \in Enabled : evidence[stage][lane] \in {"unknown", "partial"}) => ~MayCheckHardAge
 Allowed == fresh /\ streak = 3
+DeadlineFailureClosesGate == ~fresh => ~Allowed /\ ~MayCheckHardAge
 MissingStage(s) == \A lane \in Enabled : evidence[s][lane] # "ready"
 AdmissionReason ==
     IF ~fresh THEN "stale"

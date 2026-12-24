@@ -17,9 +17,28 @@ public interface CouponTemplateBucketMapper {
         }
     }
 
+    record Usage(int bucketId, long issued, long confirmed) { }
+
+    @Select("""
+            SELECT MOD(user_id, #{count}) AS bucket_id, COUNT(*) AS issued, COUNT(delivered_at) AS confirmed
+            FROM coupon_claim_issue WHERE template_id = #{templateId}
+            GROUP BY bucket_id
+            """)
+    List<Usage> usage(@Param("templateId") long templateId, @Param("count") int count);
+
+    @Select("""
+            <script>
+            SELECT bucket_id FROM coupon_template_bucket
+            WHERE template_id = #{templateId} AND bucket_id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            ORDER BY bucket_id FOR UPDATE
+            </script>
+            """)
+    List<Integer> lockForConfirmation(@Param("templateId") long templateId, @Param("ids") List<Integer> ids);
+
     @Insert("""
             <script>
-            INSERT IGNORE INTO coupon_template_bucket(template_id, bucket_id, quota, issued, confirmed) VALUES
+            INSERT INTO coupon_template_bucket(template_id, bucket_id, quota, issued, confirmed) VALUES
             <foreach collection="rows" item="row" separator=",">
                 (#{row.templateId}, #{row.bucketId}, #{row.quota}, #{row.issued}, #{row.confirmed})
             </foreach>
@@ -67,13 +86,6 @@ public interface CouponTemplateBucketMapper {
               AND confirmed + #{delta} <= issued
             """)
     int confirmIssued(@Param("templateId") long templateId, @Param("bucketId") int bucketId, @Param("delta") int delta);
-
-    @Update("""
-            UPDATE coupon_template_bucket
-            SET confirmed = CASE WHEN confirmed + #{delta} <= issued THEN confirmed + #{delta} ELSE issued END
-            WHERE template_id = #{templateId} AND bucket_id = #{bucketId}
-            """)
-    int confirmUpToIssued(@Param("templateId") long templateId, @Param("bucketId") int bucketId, @Param("delta") int delta);
 
     @Update("""
             UPDATE coupon_template_bucket

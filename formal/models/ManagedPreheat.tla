@@ -4,7 +4,7 @@ CONSTANT Total
 VARIABLES mode, origin, phase, clock, published, marker, stock, sold, free, closed
 vars == <<mode, origin, phase, clock, published, marker, stock, sold, free, closed>>
 Init ==
-  /\ mode \in {"durable", "sharded"}
+  /\ mode \in {"durable", "sharded", "kafka"}
   /\ origin \in {"native", "legacy"} /\ phase = "draft" /\ clock = 0
   /\ published = FALSE /\ marker \in {"missing", "legacy"}
   /\ stock = Total /\ sold = 0 /\ free = 0 /\ closed = FALSE
@@ -22,7 +22,7 @@ Advance ==
   /\ clock < 2 /\ clock' = clock+1
   /\ UNCHANGED <<origin, phase, published, marker, stock, sold, free, closed>>
 OpenShardedBeforeCommit ==
-  /\ mode = "sharded" /\ clock = 1 /\ phase = "draft" /\ published /\ ~closed
+  /\ mode \in {"sharded", "kafka"} /\ clock = 1 /\ phase = "draft" /\ published /\ ~closed
   /\ marker = "preheated" /\ stock = Total /\ sold = 0
   /\ marker' = "open"
   /\ UNCHANGED <<origin, phase, clock, published, stock, sold, free, closed>>
@@ -37,18 +37,20 @@ Buy ==
   /\ stock' = stock-1 /\ sold' = sold+1
   /\ UNCHANGED <<origin, phase, clock, published, marker, free, closed>>
 BeginShardedClose ==
-  /\ mode = "sharded" /\ clock = 2 /\ published /\ ~closed
+  /\ mode \in {"sharded", "kafka"} /\ clock = 2 /\ published /\ ~closed
   /\ marker' = "closing"
   /\ UNCHANGED <<origin, phase, clock, published, stock, sold, free, closed>>
 End ==
   /\ clock = 2 /\ ~closed /\ (published \/ origin = "native")
-  /\ (mode = "sharded" /\ published => marker = "closing")
+  /\ (mode \in {"sharded", "kafka"} /\ published => marker = "closing")
   /\ closed' = TRUE /\ free' = free + stock /\ stock' = 0
   /\ phase' = IF published THEN "ended" ELSE "draft"
-  /\ UNCHANGED <<origin, clock, published, marker, sold>>
+  /\ marker' = IF mode = "kafka" /\ published THEN "closedEpoch" ELSE marker
+  /\ UNCHANGED <<origin, clock, published, sold>>
 Next == /\ Publish \/ LoseMarker \/ Contaminate \/ Advance \/ OpenShardedBeforeCommit \/ Activate \/ Buy
            \/ BeginShardedClose \/ End \/ UNCHANGED vars
         /\ UNCHANGED mode
+CloseKeepsEpoch == mode = "kafka" /\ phase = "ended" => marker \in {"closedEpoch","missing"}
 ProvenActivation == phase = "active" => published /\ origin = "native"
 DraftCannotAdmit == phase = "draft" => ~ENABLED Buy
 LegacyHeld == origin = "legacy" => ~closed /\ free = 0 /\ sold = 0 /\ phase = "draft"

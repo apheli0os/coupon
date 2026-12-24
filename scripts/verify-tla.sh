@@ -30,7 +30,7 @@ else
 fi
 
 cd "$models_dir"
-scratch="$repo_root/target/tlc"
+scratch="${MALL_VERIFY_BUILD_ROOT:-$repo_root}/target/tlc"
 mkdir -p "$scratch"
 for config in *.cfg; do
   [[ -f "$config" ]] || { echo "No TLA+ model configurations in $models_dir" >&2; exit 1; }

@@ -709,27 +709,50 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         List<CouponSettlement> locked = userId != null
                 ? settlementMapper.selectLockedByOrderAndUser(userId, normalizedOrderId)
                 : settlementMapper.selectLockedByOrderId(normalizedOrderId);
-        if (locked != null && !locked.isEmpty()) {
-            for (CouponSettlement settlement : locked) {
-                releaseSettlementByOrderAndCoupon(
-                        settlement.getUserId(), normalizedOrderId, settlement.getUserCouponId());
-            }
+        if (locked.isEmpty() && userCouponMapper.usedOwners(userId, normalizedOrderId).isEmpty()) {
             return;
         }
-        List<Long> affectedUsers = userId != null
-                ? List.of(userId)
-                : userCouponMapper.selectUsedUserIdsByOrderId(normalizedOrderId);
-        int refunded = userId != null
-                ? userCouponMapper.refundByOrderAndUser(userId, normalizedOrderId)
-                : userCouponMapper.refundByOrderId(normalizedOrderId);
-        if (refunded > 0) {
-            if (affectedUsers != null) {
-                for (Long affectedUserId : affectedUsers) {
-                    userCouponCacheService.evictUnusedCoupons(affectedUserId);
-                }
+        var response = orderFeignClient.getOrder(normalizedOrderId, userId);
+        if (response == null || !response.isSuccess()) {
+            throw new IllegalStateException("Unable to verify cancellation");
+        }
+        var order = response.getData();
+        if (order == null || !normalizedOrderId.equals(order.getOrderId())
+                || order.getUserId() == null || order.getUserId() <= 0
+                || userId != null && !userId.equals(order.getUserId())
+                || !Integer.valueOf(2).equals(order.getStatus())) {
+            return;
+        }
+        long owner = order.getUserId();
+        for (CouponSettlement settlement : locked) {
+            if (Objects.equals(owner, settlement.getUserId()) && normalizedOrderId.equals(settlement.getOrderId())) {
+                releaseSettlementByOrderAndCoupon(owner, normalizedOrderId, settlement.getUserCouponId());
             }
-            log.info("订单取消自动退回已核销优惠券 orderId={} userId={} refunded={}",
-                    normalizedOrderId, userId, refunded);
+        }
+        if (locked.isEmpty()) {
+            releaseLegacyCancellation(owner, normalizedOrderId, order.getCouponId());
+        }
+    }
+
+    private void releaseLegacyCancellation(long userId, String orderId, Long couponId) {
+        boolean released = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
+            if (!settlementMapper.lockForRefund(userId, orderId).isEmpty()) {
+                return false;
+            }
+            var wallets = userCouponMapper.lockWalletsForRefund(userId, orderId, null);
+            if (wallets.size() != 1) {
+                return false;
+            }
+            var wallet = wallets.get(0);
+            if (!orderId.equals(wallet.getOrderId()) || !Objects.equals(userId, wallet.getUserId())
+                    || !Integer.valueOf(CouponEnums.COUPON_USED).equals(wallet.getStatus())
+                    || couponId != null && !couponId.equals(wallet.getId())) {
+                return false;
+            }
+            return userCouponMapper.releaseCoupon(wallet.getId(), userId, orderId) == 1;
+        }));
+        if (released) {
+            userCouponCacheService.evictUnusedCoupons(userId);
         }
     }
 

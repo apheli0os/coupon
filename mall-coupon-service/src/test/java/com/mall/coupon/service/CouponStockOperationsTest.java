@@ -117,6 +117,15 @@ class CouponStockOperationsTest {
     }
 
     @Test
+    void defaultIncreaseDoesNotRequireTheBucketTable() {
+        var buckets = mock(com.mall.coupon.service.impl.CouponTemplateBuckets.class);
+        service.attachTemplateBuckets(buckets);
+        service.increase(TEMPLATE, 7, KEY);
+        verify(buckets).enabled();
+        verify(buckets, org.mockito.Mockito.never()).distributeIncrease(TEMPLATE, 7);
+    }
+
+    @Test
     void registrationAuditAndCommitPrecedeTheOnlyStockChange() throws InterruptedException {
         var receipt = service.increase(TEMPLATE, 7, KEY);
         var op = inserted.get();

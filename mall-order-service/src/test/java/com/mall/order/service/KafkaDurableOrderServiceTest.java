@@ -84,7 +84,14 @@ class KafkaDurableOrderServiceTest {
         tx = mock(TransactionTemplate.class);
         when(tx.execute(any())).thenAnswer(invocation -> {
             org.springframework.transaction.support.TransactionCallback<?> cb = invocation.getArgument(0);
-            return cb.doInTransaction(null);
+            var status = new org.springframework.transaction.support.SimpleTransactionStatus();
+            var previous = new HashMap<>(recordsByOrder);
+            var result = cb.doInTransaction(status);
+            if (status.isRollbackOnly()) {
+                recordsByOrder.clear();
+                recordsByOrder.putAll(previous);
+            }
+            return result;
         });
         org.mockito.Mockito.doAnswer(invocation -> {
             java.util.function.Consumer<org.springframework.transaction.TransactionStatus> action = invocation.getArgument(0);
@@ -949,6 +956,16 @@ class KafkaDurableOrderServiceTest {
     }
 
     @Test
+    void previouslyCommittedAuthorityWithAnInconsistentOrderStillHaltsReplay() {
+        var message = signed("COMMITTED", 501L, "key", 1L, 1, 1);
+        assertEquals(Outcome.MISSING_RESERVATION_RECOVERED, service.consume(message, 0, 9L));
+        ordersById.get("COMMITTED").setActivityId(600L);
+        assertThrows(IllegalStateException.class, () -> service.consume(message, 0, 9L));
+        assertTrue(quarantineByCoord.isEmpty());
+        assertEquals("CREATED", recordsByOrder.get("COMMITTED").state());
+    }
+
+    @Test
     void sameBuyerAndNumberCannotAdoptAnOrderFromAnotherActivity() {
         var old = new SeckillOrder();
         old.setOrderId("OTHER");
@@ -956,7 +973,10 @@ class KafkaDurableOrderServiceTest {
         old.setActivityId(600L);
         ordersById.put("OTHER", old);
         var message = signed("OTHER", 501L, "key", 1L, 1, 1);
-        assertThrows(IllegalStateException.class, () -> service.consume(message, 0, 10L));
+        assertEquals(Outcome.QUARANTINED, service.consume(message, 0, 10L));
+        assertEquals("ORDER_ID_IDENTITY_CONFLICT", quarantineByCoord.get("0:10").quarantineReason());
+        assertTrue(recordsByOrder.isEmpty());
+        assertEquals(600L, ordersById.get("OTHER").getActivityId());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
     }
 }

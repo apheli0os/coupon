@@ -66,4 +66,10 @@ NoRewriteDuringMeasurement == [][StableReply]_vars
 SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>
     /\ syncedThrough' = cutoff
     /\ \A p \in Partitions : observed'[p] = captured[p]]_vars
+IncompletePartitionsCannotPublish ==
+    [][(\E parts \in SUBSET Partitions : parts # Partitions /\ Complete(parts)) =>
+        UNCHANGED <<syncedThrough, observed, answers>>]_vars
+SharedRepliesCoverEveryLane ==
+    \A i \in Tickets : answers[i] # Watermarks =>
+        \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] <= observed[p] + 1
 ====

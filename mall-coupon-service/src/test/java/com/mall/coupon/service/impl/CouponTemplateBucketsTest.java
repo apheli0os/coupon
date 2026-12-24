@@ -84,6 +84,53 @@ class CouponTemplateBucketsTest {
     }
 
     @Test
+    void existingClaimsAreCountedOnceAndIncompatibleLayoutCannotFallBackToGlobalAdmission() throws Exception {
+        try (var fixture = new IssueShardFixture(false)) {
+            fixture.createTemplate(803L, 12);
+            var db = fixture.physical.get(0);
+            db.update("UPDATE coupon_template SET received=3 WHERE id=803");
+            db.update("""
+                    INSERT INTO coupon_claim_issue
+                    (claim_id,template_id,user_id,merchant_id,request_key,user_ordinal,payload,trace_id,delivered_at)
+                    VALUES (31,803,9,10,'old',1,'{}','a',CURRENT_TIMESTAMP),
+                           (32,803,10,10,'waiting',1,'{}','b',NULL)
+                    """);
+            var buckets = new CouponTemplateBuckets(fixture.bucketMapper, fixture.templates, fixture.issues, fixture.tx, 8);
+            fixture.ledger.attachTemplateBuckets(buckets);
+            assertTrue(buckets.ensureProvisioned(803L));
+            assertEquals(12, buckets.sumQuota(803L));
+            assertEquals(4, buckets.sumIssued(803L));
+            assertEquals(3, buckets.sumConfirmed(803L));
+            assertEquals(1, fixture.ledger.confirm(803L, List.of(32L)));
+            assertEquals(0, fixture.ledger.confirm(803L, List.of(32L)));
+            assertEquals(4, buckets.sumConfirmed(803L));
+            var incompatible = new CouponTemplateBuckets(fixture.bucketMapper, fixture.templates, fixture.issues, fixture.tx, 4);
+            fixture.ledger.attachTemplateBuckets(incompatible);
+            assertThrows(IllegalStateException.class, () -> fixture.ledger.acceptBucket(803L, 1, new Request(13, "drift", "c")));
+            assertEquals(4, buckets.sumIssued(803L));
+        }
+    }
+
+    @Test
+    void exhaustedBuyerCannotTriggerBorrowAndAlreadyRefilledBucketIsRetried() throws Exception {
+        try (var fixture = new IssueShardFixture(false)) {
+            fixture.createTemplate(804L, 8);
+            fixture.physical.get(0).update("UPDATE coupon_template SET per_user_limit=1 WHERE id=804");
+            var buckets = new CouponTemplateBuckets(fixture.bucketMapper, fixture.templates, fixture.issues, fixture.tx, 8);
+            fixture.ledger.attachTemplateBuckets(buckets);
+            fixture.ledger.acceptBucket(804L, 1, new Request(9, "first", "c"));
+            var denied = assertThrows(BizException.class,
+                    () -> fixture.ledger.acceptBucket(804L, 1, new Request(9, "second", "c")));
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), denied.getCode());
+            assertEquals(0, buckets.listBuckets(804L).get(1).remaining());
+            assertTrue(buckets.transferQuota(804L, 2, 1, 1));
+            var snapshot = buckets.listBuckets(804L);
+            assertEquals(1, buckets.borrowForBucket(804L, 1, 1));
+            assertEquals(snapshot, buckets.listBuckets(804L));
+        }
+    }
+
+    @Test
     void stripedBucketsEliminateTemplateRowLocksAndPendingScansWhileConservingQuotaAndRollingBackFailures() throws Exception {
         var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;LOCK_TIMEOUT=5000", "sa", "");
         var registry = new SimpleMeterRegistry();

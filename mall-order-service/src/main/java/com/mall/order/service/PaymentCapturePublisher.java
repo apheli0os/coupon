@@ -18,9 +18,13 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BooleanSupplier;
 
 @Component
 @ConditionalOnProperty(name = "mall.order.payment.async-posting", havingValue = "true")
@@ -38,8 +42,10 @@ public final class PaymentCapturePublisher {
     };
     private final KafkaTemplate<String, Object> kafka;
     private final boolean dedicated;
+    private static final int QUEUE_SIZE = 256;
+    private final Semaphore available = new Semaphore(QUEUE_SIZE);
     private final ThreadPoolExecutor sender = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(256), task -> new Thread(task, "payment-capture-dispatch"));
+            new ArrayBlockingQueue<>(QUEUE_SIZE), task -> new Thread(task, "payment-capture-dispatch"));
     private final Counter acknowledged;
     private final Counter failed;
     private final Counter deferred;
@@ -84,12 +90,52 @@ public final class PaymentCapturePublisher {
     }
 
     public void publish(Delivery task) {
-        long enqueued = System.nanoTime();
-        MerchantPostingObserver.mark(observer, task, Point.ENQUEUED, enqueued);
+        enqueue(task, () -> true);
+    }
+
+    synchronized void republish(Delivery task, BooleanSupplier claim) {
+        enqueue(task, claim);
+    }
+
+    private void enqueue(Delivery task, BooleanSupplier claim) {
+        if (sender.isShutdown() || !available.tryAcquire()) {
+            deferred.increment();
+            return;
+        }
+        boolean accepted = false;
         try {
-            sender.execute(() -> send(task, enqueued));
+            if (!claim.getAsBoolean()) {
+                return;
+            }
+            long enqueued = System.nanoTime();
+            MerchantPostingObserver.mark(observer, task, Point.ENQUEUED, enqueued);
+            sender.execute(() -> {
+                available.release();
+                send(task, enqueued);
+            });
+            accepted = true;
         } catch (RejectedExecutionException saturated) {
             deferred.increment();
+        } finally {
+            if (!accepted) {
+                available.release();
+            }
+        }
+    }
+
+    public void quarantine(PaymentCapturedMessage.Rejected rejected) {
+        String key = rejected.source() + ":" + rejected.partition() + ":" + rejected.offset();
+        try {
+            var result = kafka.send(PaymentCapturedMessage.QUARANTINE, key, rejected).get(5, TimeUnit.SECONDS);
+            if (result == null || result.getRecordMetadata() == null || !result.getRecordMetadata().hasOffset()
+                    || !PaymentCapturedMessage.QUARANTINE.equals(result.getRecordMetadata().topic())) {
+                throw new IllegalStateException("Missing quarantine acknowledgment");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted quarantine write", interrupted);
+        } catch (ExecutionException | TimeoutException unavailable) {
+            throw new IllegalStateException("Unconfirmed quarantine write", unavailable);
         }
     }
 
@@ -140,7 +186,7 @@ public final class PaymentCapturePublisher {
     }
 
     @PreDestroy
-    void stop() {
+    synchronized void stop() {
         sender.shutdownNow();
         if (dedicated) {
             kafka.destroy();

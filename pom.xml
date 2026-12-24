@@ -350,4 +350,17 @@
             </plugin>
         </plugins>
     </build>
+    <profiles>
+        <profile>
+            <id>isolated-build-output</id>
+            <activation>
+                <property>
+                    <name>mall.build.root</name>
+                </property>
+            </activation>
+            <build>
+                <directory>${mall.build.root}/${project.artifactId}/target</directory>
+            </build>
+        </profile>
+    </profiles>
 </project>

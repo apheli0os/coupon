@@ -27,10 +27,19 @@ class GatewayRedisConfigTest {
         var configured = builder.build();
         var options = configured.getClientOptions().orElseThrow();
         assertTrue(options.isPublishOnScheduler());
+        assertEquals(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS, options.getDisconnectedBehavior());
+        assertEquals(4096, options.getRequestQueueSize());
         assertFalse(original.isPublishOnScheduler());
         assertFalse(options.isAutoReconnect());
         assertEquals(socket, options.getSocketOptions());
         assertEquals(Duration.ofMillis(900), configured.getCommandTimeout());
+    }
+
+    @Test
+    void retainsAnExistingSmallerCommandQueue() {
+        var builder = LettuceClientConfiguration.builder().clientOptions(ClientOptions.builder().requestQueueSize(64).build());
+        new GatewayRedisConfig().publishRedisSignalsOnScheduler().customize(builder);
+        assertEquals(64, builder.build().getClientOptions().orElseThrow().getRequestQueueSize());
     }
 
     @Test
@@ -43,6 +52,8 @@ class GatewayRedisConfigTest {
 
         var options = assertInstanceOf(ClusterClientOptions.class, builder.build().getClientOptions().orElseThrow());
         assertTrue(options.isPublishOnScheduler());
+        assertEquals(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS, options.getDisconnectedBehavior());
+        assertEquals(4096, options.getRequestQueueSize());
         assertEquals(7, options.getMaxRedirects());
         assertEquals(refresh, options.getTopologyRefreshOptions());
     }

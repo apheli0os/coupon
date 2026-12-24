@@ -178,6 +178,12 @@ CombinedCaptureRejectsStaleOrForeign ==
        chg \in {"empty", "charged", "refunded"} :
         CombinedCaptureDecision(buyer, snap, ord, chg)
             => (buyer = "owner" /\ orderIdentity = "owned" /\ snap = "open" /\ ord = "open" /\ chg = "empty")
+RetryAfterSubmitLockExpiry ==
+    captured > 0 =>
+        /\ ~SplitCaptureDecision("owner", "open", order, channel)
+        /\ ~CombinedCaptureDecision("owner", "open", order, channel)
+        /\ ~InsertIgnoreCaptureDecision("owner", "open", order, channel)
+
 UserCaptureMatchesOrderAndAmount ==
     captureSource = "user" => (channel # "empty" /\ amount = 1 /\ orderIdentity = "owned")
 CouponUnchangedAfterCharge ==

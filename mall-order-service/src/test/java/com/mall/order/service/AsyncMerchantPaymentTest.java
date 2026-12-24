@@ -340,6 +340,12 @@ class AsyncMerchantPaymentTest {
         assertEquals(LocalPaymentTransactions.PostingAction.PUBLISH, tx.captureForDelivery(7, "first", PRICE));
         assertEquals(MerchantStatus.PENDING, checkout.payWithReceipt("first", 7, PRICE).merchantStatus());
         verifyNoInteractions(publisher);
+        doAnswer(call -> {
+            if (call.getArgument(1, java.util.function.BooleanSupplier.class).getAsBoolean()) {
+                publisher.publish(call.getArgument(0, Delivery.class));
+            }
+            return null;
+        }).when(publisher).republish(org.mockito.ArgumentMatchers.eq(FIRST), org.mockito.ArgumentMatchers.any());
         db.update("UPDATE local_channel_charge SET next_attempt=DATEADD('SECOND',-1,NOW())");
         assertTrue(checkout.republishIfPending(FIRST));
         assertTrue(checkout.republishIfPending(FIRST));
@@ -349,6 +355,26 @@ class AsyncMerchantPaymentTest {
         assertEquals(0, count("order_payment_ledger"));
         assertEquals(1, tx.postCapturedBatch(List.of(FIRST)));
         assertFalse(checkout.republishIfPending(FIRST));
+    }
+
+    @Test
+    void missingChargeIsIsolatedAfterRollbackAndTheNeighbourPostsOnce() {
+        tx.captureForDelivery(7, "first", PRICE);
+        tx.captureForDelivery(6, "second", PRICE);
+        db.update("DELETE FROM local_channel_charge WHERE user_id=7");
+        var receiver = new PaymentCapturedConsumer(tx, new MockEnvironment(), meters, 8, null, publisher);
+        var first = new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 1, 3L, "first", new PaymentCapturedMessage(7, "first"));
+        var second = new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 1, 4L, "second", new PaymentCapturedMessage(6, "second"));
+        receiver.consume(List.of(first, second));
+        verify(publisher).quarantine(new PaymentCapturedMessage.Rejected(
+                PaymentCapturedMessage.TOPIC, 1, 3L, "PENDING_EVIDENCE_CONFLICT", 7L, "first"));
+        assertEquals(1, count("seckill_order WHERE user_id=7 AND status=3 AND event_flags=0"));
+        assertEquals(1, count("order_payment_ledger WHERE user_id=6 AND state='PAID'"));
+        assertEquals(0, count("order_payment_ledger WHERE user_id=7"));
+        db.update("INSERT INTO local_channel_charge(user_id,order_id,captured_amount,next_attempt) VALUES(7,'first',12.30,NOW())");
+        receiver.consume(List.of(first, second));
+        assertEquals(2, count("order_payment_ledger WHERE state='PAID'"));
+        assertEquals(2, count("seckill_order WHERE status=1 AND event_flags=2"));
     }
 
     @Test

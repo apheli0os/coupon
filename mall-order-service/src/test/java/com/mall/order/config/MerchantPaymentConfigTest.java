@@ -54,6 +54,10 @@ class MerchantPaymentConfigTest {
             assertThat(ctx).hasNotFailed().hasSingleBean(PaymentCapturedConsumer.class).hasSingleBean(PaymentCapturePublisher.class);
             var topic = ctx.getBean("paymentCapturedTopic", NewTopic.class);
             assertEquals(PaymentCapturedMessage.TOPIC, topic.name());
+            var quarantine = ctx.getBean("paymentQuarantineTopic", NewTopic.class);
+            assertEquals(PaymentCapturedMessage.QUARANTINE, quarantine.name());
+            assertEquals("compact", quarantine.configs().get("cleanup.policy"));
+            assertEquals("2", quarantine.configs().get("min.insync.replicas"));
             assertEquals("2", topic.configs().get("min.insync.replicas"));
             var listener = ctx.getBean(KafkaListenerEndpointRegistry.class).getListenerContainers().iterator().next();
             assertEquals(PaymentCapturedMessage.GROUP, listener.getGroupId());

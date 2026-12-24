@@ -70,9 +70,7 @@ public class LocalPayments {
 
     public boolean republishIfPending(Delivery task) {
         if (publisher != null && Integer.valueOf(3).equals(orders.paymentStatus(task.orderId(), task.userId()))) {
-            if (payments.backoff(task.userId(), task.orderId()) == 1) {
-                publisher.publish(task);
-            }
+            publisher.republish(task, () -> payments.backoff(task.userId(), task.orderId()) == 1);
             return true;
         }
         return false;

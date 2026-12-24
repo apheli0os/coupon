@@ -80,8 +80,11 @@ ReleaseOrder(p, w) ==
     /\ w \in winners[p]
     /\ w \notin released
     /\ released' = released \cup {w}
-    /\ redisOwner' = [redisOwner EXCEPT ![w.slot] = IF @ = w.buyer THEN 0 ELSE @]
-    /\ redisBuyer' = [redisBuyer EXCEPT ![w.buyer] = FALSE]
+    /\ IF redisOwner[w.slot] = w.buyer /\ slotVer[w.slot] = w.ver
+          /\ SlotLane(w.slot) = p /\ BuyerLane(w.buyer) = p
+       THEN /\ redisOwner' = [redisOwner EXCEPT ![w.slot] = 0]
+            /\ redisBuyer' = [redisBuyer EXCEPT ![w.buyer] = FALSE]
+       ELSE UNCHANGED <<redisOwner, redisBuyer>>
     /\ UNCHANGED <<slotVer, log, nextOffset, winners, quarantined, crashed, misroutedInjected>>
 
 Next ==
@@ -99,6 +102,11 @@ ZeroOversell ==
 
 CrossPartitionBuyerUniqueness ==
     \A a, b \in ActiveWinners : a # b => a.buyer # b.buyer
+
+RedisReservationOwnership ==
+    /\ \A s \in Slots : redisOwner[s] # 0 => BuyerLane(redisOwner[s]) = SlotLane(s)
+    /\ \A u \in Buyers :
+        Cardinality({s \in Slots : redisOwner[s] = u}) = (IF redisBuyer[u] THEN 1 ELSE 0)
 
 StrictPartitionOwnership ==
     \A p \in Lanes : \A w \in winners[p] :

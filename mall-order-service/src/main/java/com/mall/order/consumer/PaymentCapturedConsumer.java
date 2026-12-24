@@ -4,6 +4,7 @@ import com.mall.common.message.PaymentCapturedMessage;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.service.LocalPaymentTransactions;
 import com.mall.order.service.MerchantPostingObserver;
+import com.mall.order.service.PaymentCapturePublisher;
 import com.mall.order.service.MerchantPostingObserver.Point;
 import com.mall.order.service.OrderShardRouting;
 import io.micrometer.core.instrument.Counter;
@@ -21,7 +22,9 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
@@ -35,6 +38,8 @@ public final class PaymentCapturedConsumer {
     private final int batchSize;
     private final boolean sharded;
     private final boolean shardGrouped;
+    private final PaymentCapturePublisher isolation;
+    private final Counter quarantined;
     private final Counter posted;
     private final Counter invalid;
     private final Counter split;
@@ -48,10 +53,17 @@ public final class PaymentCapturedConsumer {
         this(transactions, environment, registry, batchSize, null);
     }
 
+    public PaymentCapturedConsumer(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry,
+                                   int batchSize, MerchantPostingObserver observer) {
+        this(transactions, environment, registry, batchSize, observer, null);
+    }
+
     @Autowired
     public PaymentCapturedConsumer(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry,
                                    @Value("${mall.order.payment.merchant-batch-size:1}") int batchSize,
-                                   @Nullable MerchantPostingObserver observer) {
+                                   @Nullable MerchantPostingObserver observer, PaymentCapturePublisher isolation) {
+        this.isolation = isolation;
+        quarantined = registry.counter("mall.order.payment.merchant.quarantined");
         if (batchSize < 1 || batchSize > 16) {
             throw new IllegalArgumentException("Merchant batch size must be between 1 and 16");
         }
@@ -75,17 +87,20 @@ public final class PaymentCapturedConsumer {
     public void consume(List<ConsumerRecord<String, PaymentCapturedMessage>> records) {
         long received = System.nanoTime();
         var groups = new TreeMap<Integer, TreeSet<Delivery>>();
+        var sources = new HashMap<Delivery, List<ConsumerRecord<String, PaymentCapturedMessage>>>();
         for (var record : records) {
             var event = record.value();
             if (event == null || event.userId() <= 0 || event.orderId() == null || event.orderId().isBlank()
                     || event.orderId().length() > 64 || !event.orderId().equals(record.key())) {
                 invalid.increment();
+                quarantine(record, "INVALID_ENVELOPE");
                 continue;
             }
             int shard = !sharded ? 0
                     : (shardGrouped ? OrderShardRouting.tableSlot(true, event.userId())
                     : LocalPaymentTransactions.paymentShard(event.userId()));
             Delivery delivery = new Delivery(event.userId(), event.orderId());
+            sources.computeIfAbsent(delivery, ignored -> new ArrayList<>()).add(record);
             MerchantPostingObserver.mark(observer, delivery, Point.LISTENER, received);
             groups.computeIfAbsent(shard, ignored -> new TreeSet<>(LOCK_ORDER)).add(delivery);
         }
@@ -95,7 +110,7 @@ public final class PaymentCapturedConsumer {
             for (int i = 0; i < rows.size(); i += batchSize) {
                 List<Delivery> batch = rows.subList(i, Math.min(i + batchSize, rows.size()));
                 try {
-                    post(batch, received);
+                    postOrQuarantine(batch, received, sources);
                 } catch (RuntimeException rejected) {
                     if (batch.size() == 1) {
                         failure = rejected;
@@ -103,7 +118,7 @@ public final class PaymentCapturedConsumer {
                         split.increment();
                         for (Delivery item : batch) {
                             try {
-                                post(List.of(item), received);
+                                postOrQuarantine(List.of(item), received, sources);
                             } catch (RuntimeException isolated) {
                                 failure = isolated;
                             }
@@ -116,6 +131,32 @@ public final class PaymentCapturedConsumer {
             failed.increment();
             throw new IllegalStateException("Unconfirmed merchant posting", failure);
         }
+    }
+
+    private void postOrQuarantine(List<Delivery> batch, long received,
+                                  Map<Delivery, List<ConsumerRecord<String, PaymentCapturedMessage>>> sources) {
+        try {
+            post(batch, received);
+        } catch (LocalPaymentTransactions.PostingEvidenceConflict conflict) {
+            if (batch.size() != 1) {
+                throw conflict;
+            }
+            for (var source : sources.get(batch.get(0))) {
+                quarantine(source, "PENDING_EVIDENCE_CONFLICT");
+            }
+        }
+    }
+
+    private void quarantine(ConsumerRecord<String, PaymentCapturedMessage> source, String reason) {
+        if (isolation == null || !PaymentCapturedMessage.TOPIC.equals(source.topic())
+                || source.partition() < 0 || source.offset() < 0) {
+            throw new IllegalStateException("Missing merchant quarantine destination or coordinates");
+        }
+        var event = source.value();
+        String orderId = event == null ? null : event.orderId();
+        isolation.quarantine(new PaymentCapturedMessage.Rejected(source.topic(), source.partition(), source.offset(),
+                reason, event == null ? null : event.userId(), orderId != null && orderId.length() <= 64 ? orderId : null));
+        quarantined.increment();
     }
 
     private void post(List<Delivery> batch, long received) {

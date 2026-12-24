@@ -129,4 +129,15 @@ NoRetryAfterUnknown ==
     \A i \in uncertain : phase[i] = "unknown"
 
 Resolves == <>(\A i \in Tickets : phase[i] \in {"done", "unknown"})
+PostingFailureIsLocal ==
+    \A s \in Shards : \A i \in batch[s] : \A t \in Shards \ {s} : i \notin batch[t]
+
+TargetShards(keys) == {ShardOf(k) : k \in keys}
+ExpiredUpdates(keys, eligible) ==
+    UNION { {k \in eligible : k \in keys /\ ShardOf(k) = s} : s \in TargetShards(keys)}
+ExpiryRouting ==
+    \A keys \in SUBSET Orders :
+        /\ ExpiredUpdates(keys, Orders \ charged) = keys \ charged
+        /\ \A s \in Shards :
+            (s \in TargetShards(keys)) <=> (\E k \in keys : ShardOf(k) = s)
 ====

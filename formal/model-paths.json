@@ -126,7 +126,8 @@
       "RedisKafkaDurable",
       "RedisKafkaDurableBatch",
       "OrderedSegmentRecovery",
-      "PartitionedSeckillOwnership"
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
@@ -176,7 +177,8 @@
     "idempotent/NoDuplicateSubmitAspect.java": [
       "ActivityTemplateLifecycle",
       "SeckillProtocol",
-      "LocalChannelPayment"
+      "LocalChannelPayment",
+      "SubmitRelease"
     ],
     "kafka/KafkaTransactionConfig.java": [
       "CouponLifecycle",
@@ -249,7 +251,8 @@
       "RedisKafkaDurable",
       "RedisKafkaDurableBatch",
       "OrderedSegmentRecovery",
-      "PartitionedSeckillOwnership"
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
     ],
     "seckill/ReleaseReason.java": [
       "SeckillAdmission",
@@ -285,7 +288,8 @@
       "ServiceAdmissionPolicy"
     ],
     "message/PaymentCapturedMessage.java": [
-      "AsyncMerchantPayment"
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
     ],
     "seckill/KafkaDurablePartitioning.java": [
       "PartitionedSeckillOwnership",
@@ -738,13 +742,15 @@
       "OrderPaymentDeadline",
       "MerchantCouponRefund",
       "PaymentCaptureBatch",
-      "OrderShardBatchRouting"
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
     ],
     "order/service/LocalPayments.java": [
       "LocalChannelPayment",
       "PaymentCaptureBatch",
       "CouponBindBatch",
-      "OrderShardBatchRouting"
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
     ],
     "order/service/OrderExportService.java": [
       "OrderSnapshotExport"
@@ -766,17 +772,20 @@
       "RedisKafkaDurable"
     ],
     "order/config/MerchantPaymentConfig.java": [
-      "AsyncMerchantPayment"
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
     ],
     "order/job/MerchantPostingMetrics.java": [
       "AsyncMerchantPayment"
     ],
     "order/consumer/PaymentCapturedConsumer.java": [
       "AsyncMerchantPayment",
-      "OrderShardBatchRouting"
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
     ],
     "order/service/PaymentCapturePublisher.java": [
-      "AsyncMerchantPayment"
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
     ],
     "order/service/MerchantPostingObserver.java": [
       "AsyncMerchantPayment"
@@ -826,7 +835,8 @@
     "consumer/KafkaDurableCancelConsumer.java": [
       "KafkaDurableClose",
       "RedisKafkaDurable",
-      "PartitionedSeckillOwnership"
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
     ],
     "config/SeckillAdmissionProperties.java": [
       "SeckillAdmission",
@@ -864,7 +874,8 @@
     "job/SeckillActivityActivationJob.java": [
       "ActivityExpiryScan",
       "ActivityTemplateLifecycle",
-      "ManagedPreheat"
+      "ManagedPreheat",
+      "DurableLaneLifecycle"
     ],
     "mapper/AdmissionMapper.java": [
       "SeckillAdmission",
@@ -907,7 +918,8 @@
     "service/KafkaDurableAdmissionService.java": [
       "RedisKafkaDurable",
       "KafkaOrderShardRecovery",
-      "PartitionedSeckillOwnership"
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
     ],
     "service/KafkaDurableFenceFollower.java": [
       "RedisKafkaDurable",
@@ -929,7 +941,8 @@
     ],
     "service/SeckillSoldOutGate.java": [
       "SeckillProtocol",
-      "SeckillAdmission"
+      "SeckillAdmission",
+      "DurableLaneLifecycle"
     ],
     "service/SkuSales.java": [
       "KafkaDurableClose",
@@ -943,7 +956,8 @@
       "ManagedPreheat",
       "SharedSkuInventory",
       "RedisKafkaDurable",
-      "PartitionedSeckillOwnership"
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
     ],
     "service/impl/SeckillServiceImpl.java": [
       "SeckillProtocol",

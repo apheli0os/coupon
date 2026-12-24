@@ -52,6 +52,84 @@ class KafkaDurableFenceFollowerTest {
     }
 
     @Test
+    void eightLanesShareOnlyFreshCompleteSnapshotsAndStillConsumeThroughEachTarget() throws Exception {
+        var registry = new SimpleMeterRegistry();
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var calls = new AtomicInteger();
+        var primary = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                assertEquals(8, partitions.size());
+                int round = calls.incrementAndGet();
+                if (round == 1) {
+                    entered.countDown();
+                    try {
+                        assertTrue(resume.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException interrupted) {
+                        throw new AssertionError(interrupted);
+                    }
+                }
+                if (round == 3) {
+                    return Map.of();
+                }
+                var ends = new java.util.HashMap<TopicPartition, Long>();
+                for (var tp : partitions) {
+                    ends.put(tp, round == 1 ? 0L : 1L);
+                }
+                return ends;
+            }
+        };
+        var opened = new AtomicInteger();
+        int base = com.mall.common.seckill.KafkaDurablePartitioning.basePartition(41, 8);
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(3), primary, true, null, partition -> {
+            opened.incrementAndGet();
+            var lane = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+            var tp = new TopicPartition(TOPIC, partition);
+            lane.updateBeginningOffsets(Map.of(tp, 0L));
+            int id = Math.floorMod(partition - base, 8);
+            lane.schedulePollTask(() -> lane.addRecord(new ConsumerRecord<>(TOPIC, partition, 0L, "41",
+                    signed(41L, "o" + id, 8L + id, "k" + id, 1L, id + 1, 1, 10L + id))));
+            return lane;
+        });
+        follower.configurePartitioning(8, 8);
+        follower.configureReadSharing(true, registry);
+        var pool = Executors.newFixedThreadPool(3);
+        try {
+            var first = pool.submit(() -> follower.syncAndGetMaxSeq(41));
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            var second = pool.submit(() -> follower.syncAndGetMaxSeq(41));
+            var third = pool.submit(() -> follower.syncAndGetMaxSeq(41));
+            var requested = (AtomicLong) org.springframework.test.util.ReflectionTestUtils.getField(follower, "requested");
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (requested.get() < 3 && System.nanoTime() < until) {
+                Thread.sleep(5);
+            }
+            assertEquals(3L, requested.get());
+            resume.countDown();
+            first.get(5, TimeUnit.SECONDS);
+            assertEquals(17L, second.get(5, TimeUnit.SECONDS));
+            assertEquals(17L, third.get(5, TimeUnit.SECONDS));
+            assertEquals(2, calls.get());
+            assertEquals(8, opened.get());
+            assertEquals(1, registry.get("mall.seckill.kafka_durable.fence_shared_reads").counter().count());
+            assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(41));
+            assertEquals(17L, follower.syncAndGetMaxSeq(41));
+            assertEquals(4, calls.get());
+        } finally {
+            resume.countDown();
+            pool.shutdownNow();
+            follower.close();
+            registry.close();
+        }
+        assertTrue(primary.closed());
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(41));
+        assertThrows(IllegalStateException.class,
+                () -> follower.inspectExisting(41, "o0", 8, "k0", 1, 1, 1, e -> false));
+        assertEquals(8, opened.get());
+    }
+
+    @Test
     void waitingReadsShareAFreshSyncButRequestsArrivingDuringItNeedAnother() throws Exception {
         var p = new TopicPartition(TOPIC, 0);
         var started = new CountDownLatch(1);

@@ -565,20 +565,24 @@ public class KafkaDurableOrderService {
                     return null;
                 }
             }
+            boolean inserted = false;
             try {
                 if (insertCreatedRecord(message, partition, offset) != 1) {
                     throw new IllegalStateException("Unexpected durable allocation insert count");
                 }
+                inserted = true;
                 insertOrderIfAbsent(message, fresh);
                 return missingReservation ? Outcome.MISSING_RESERVATION_RECOVERED : Outcome.CREATED;
+            } catch (OrderTermsConflict conflict) {
+                tx.setRollbackOnly();
+                conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
+                return null;
             } catch (DuplicateKeyException duplicate) {
-                DurableRecord concurrent = recordMapper.findByOrderId(orderId);
+                DurableRecord concurrent = inserted ? null : recordMapper.findByOrderId(orderId);
                 if (concurrent != null && matchesIdentity(concurrent, message)) {
                     return reconcileExistingRecord(concurrent, message, delivery, conflictReason);
                 }
-                if (tx != null) {
-                    tx.setRollbackOnly();
-                }
+                tx.setRollbackOnly();
                 conflictReason[0] = "ALLOCATION_CONFLICT";
                 return null;
             }
@@ -681,6 +685,14 @@ public class KafkaDurableOrderService {
         return delivery.missing() ? Outcome.MISSING_RESERVATION_RECOVERED : Outcome.CREATED;
     }
 
+    private static final class OrderTermsConflict extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        OrderTermsConflict() {
+            super("Committed allocation and order disagree");
+        }
+    }
+
     private static void verifyOrder(SeckillOrder order, SeckillOrderMessage message) {
         if (order == null || !Objects.equals(order.getActivityId(), message.getActivityId())
                 || !Objects.equals(order.getUserId(), message.getUserId())
@@ -691,7 +703,7 @@ public class KafkaDurableOrderService {
                 || !Objects.equals(order.getQuantity(), message.getQuantity())
                 || order.getSeckillPrice() == null || message.getSeckillPrice() == null
                 || order.getSeckillPrice().compareTo(message.getSeckillPrice()) != 0) {
-            throw new IllegalStateException("Committed allocation and order disagree");
+            throw new OrderTermsConflict();
         }
     }
 

@@ -352,6 +352,29 @@ class AdaptiveConcurrencyLimiterTest {
         assertEquals(1, KafkaBacklogGuard.nextHealthySamples(previous.unavailable(), false, 1000, freshness));
     }
 
+    @Test
+    void sparseSuccessfulWindowsRecoverToInitialOnlyAndRequireFreshEvidence() {
+        record(limiter, 100, 1, FAILURE);
+        assertEquals(8, endWindow());
+        record(limiter, 1, 10, SUCCESS);
+        assertEquals(8, endWindow());
+        record(limiter, 1, 10, SUCCESS);
+        assertEquals(8, endWindow());
+        record(limiter, 1, 10, FAILURE);
+        assertEquals(8, endWindow());
+        record(limiter, 2, 10, SUCCESS);
+        assertEquals(8, endWindow());
+        assertEquals(8, endWindow());
+        record(limiter, 1, 10, SUCCESS);
+        assertEquals(8, endWindow());
+        record(limiter, 1, 200, SUCCESS);
+        assertEquals(8, endWindow());
+        for (int i = 1; i <= 12; i++) {
+            record(limiter, 1, 10, SUCCESS);
+            assertEquals(Math.min(10, 8 + i / 3), endWindow());
+        }
+    }
+
     private void recordSlowWindow() {
         recordBurst(limiter, 8, 20);
         record(limiter, 86, 20, SUCCESS);

@@ -79,12 +79,15 @@ class PaymentCaptureDispatchTest {
     void onlyMatchingCoordinatesAreGroupedByPhysicalDatabaseInStableOrder() {
         var env = new MockEnvironment();
         env.setActiveProfiles("sharding");
-        var consumer = new PaymentCapturedConsumer(tx, env, meters, 16);
+        var writer = mock(PaymentCapturePublisher.class);
+        var consumer = new PaymentCapturedConsumer(tx, env, meters, 16, null, writer);
         var foreign = new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 0, 1L, "x", new PaymentCapturedMessage(7, "b"));
         consumer.consume(List.of(event(7, "c"), event(8, "a"), event(4, "b"), event(4, "b"), foreign));
         verify(tx).postCapturedBatch(List.of(new Delivery(8, "a")));
         verify(tx).postCapturedBatch(List.of(new Delivery(4, "b"), new Delivery(7, "c")));
         verifyNoMoreInteractions(tx);
+        verify(writer).quarantine(new PaymentCapturedMessage.Rejected(
+                PaymentCapturedMessage.TOPIC, 0, 1L, "INVALID_ENVELOPE", 7L, "b"));
         assertEquals(1, meters.get("mall.order.payment.merchant.invalid").counter().count());
         assertEquals(16.0, meters.get("mall.order.payment.merchant.batch.limit").gauge().value());
     }
@@ -125,6 +128,71 @@ class PaymentCaptureDispatchTest {
         publisher.publish(task);
         assertEquals(1, meters.get("mall.order.payment.dispatch").tag("result", "deferred").counter().count());
         assertEquals(0, meters.get("mall.order.payment.dispatch").tag("result", "acknowledged").counter().count());
+    }
+
+    @Test
+    void unacknowledgedIsolationCannotAdvanceTheSourceOffset() {
+        var writer = mock(PaymentCapturePublisher.class);
+        var consumer = new PaymentCapturedConsumer(tx, new MockEnvironment(), meters, 1, null, writer);
+        when(tx.postCapturedBatch(anyList())).thenThrow(new LocalPaymentTransactions.PostingEvidenceConflict());
+        org.mockito.Mockito.doThrow(new IllegalStateException("unavailable")).when(writer)
+                .quarantine(org.mockito.ArgumentMatchers.any());
+        assertThrows(IllegalStateException.class, () -> consumer.consume(List.of(event(7, "x"))));
+        assertEquals(0, meters.get("mall.order.payment.merchant.quarantined").counter().count());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void quarantineRequiresBrokerMetadataAndUsesTheOriginalCoordinates() {
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var publisher = new PaymentCapturePublisher(kafka, meters);
+        var bad = new PaymentCapturedMessage.Rejected(PaymentCapturedMessage.TOPIC, 2, 9, "INVALID_ENVELOPE", null, null);
+        var meta = new org.apache.kafka.clients.producer.RecordMetadata(
+                new org.apache.kafka.common.TopicPartition(PaymentCapturedMessage.QUARANTINE, 0), 5, 0, 0, 1, 1);
+        var sent = new org.springframework.kafka.support.SendResult<>(
+                new org.apache.kafka.clients.producer.ProducerRecord<String, Object>(PaymentCapturedMessage.QUARANTINE, "k", bad), meta);
+        when(kafka.send(PaymentCapturedMessage.QUARANTINE, PaymentCapturedMessage.TOPIC + ":2:9", bad))
+                .thenReturn(CompletableFuture.completedFuture(null)).thenReturn(CompletableFuture.completedFuture(sent));
+        try {
+            assertThrows(IllegalStateException.class, () -> publisher.quarantine(bad));
+            publisher.quarantine(bad);
+        } finally {
+            publisher.stop();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void fullSenderNeverClaimsTheRetryDeadline() throws Exception {
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var task = new Delivery(6, "retry");
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var claims = new java.util.concurrent.atomic.AtomicInteger();
+        when(kafka.send(PaymentCapturedMessage.TOPIC, "retry", new PaymentCapturedMessage(6, "retry")))
+                .thenAnswer(call -> {
+                    started.countDown();
+                    try {
+                        release.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return CompletableFuture.completedFuture(null);
+                });
+        var publisher = new PaymentCapturePublisher(kafka, meters);
+        try {
+            publisher.publish(task);
+            org.junit.jupiter.api.Assertions.assertTrue(started.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            for (int i = 0; i < 256; i++) {
+                publisher.publish(task);
+            }
+            publisher.republish(task, () -> claims.incrementAndGet() > 0);
+            assertEquals(0, claims.get());
+            assertEquals(1, meters.get("mall.order.payment.dispatch").tag("result", "deferred").counter().count());
+        } finally {
+            publisher.stop();
+            release.countDown();
+        }
     }
 
     private static ConsumerRecord<String, PaymentCapturedMessage> event(long user, String order) {

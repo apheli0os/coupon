@@ -115,6 +115,42 @@ class KafkaDurableOrderTransactionTest {
     }
 
     @Test
+    void existingOrderUnderDifferentTermsDoesNotAcquireANewAllocation() {
+        var jdbc = database.jdbc();
+        jdbc.update("""
+                INSERT INTO seckill_order(order_id,user_id,activity_id,product_code,status,seckill_price)
+                VALUES ('o-1',1,42,'other',1,7.25)
+                """);
+        var first = records(1, 1).get(0);
+        assertEquals(KafkaDurableOrderService.Outcome.QUARANTINED, service.consume(first.value(), 0, 0L));
+        assertEquals("ORDER_ID_IDENTITY_CONFLICT", jdbc.queryForObject(
+                "SELECT quarantine_reason FROM seckill_kafka_durable_quarantine", String.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record", Integer.class));
+        assertEquals("other", jdbc.queryForObject("SELECT product_code FROM seckill_order", String.class));
+    }
+
+    @Test
+    void duplicateActiveOrderRollsBackNewAuthorityBeforeQuarantineAndNextOffsetCanCommit() {
+        var jdbc = database.jdbc();
+        jdbc.execute("CREATE UNIQUE INDEX active_buyer ON seckill_order(activity_id,user_id)");
+        jdbc.update("INSERT INTO seckill_order(order_id,user_id,activity_id,status) VALUES ('previous',1,42,1)");
+        var records = records(2, 2);
+        var first = records.get(0);
+        for (int i = 0; i < 2; i++) {
+            assertEquals(KafkaDurableOrderService.Outcome.QUARANTINED,
+                    service.consume(first.value(), first.partition(), first.offset()));
+        }
+        assertEquals("ALLOCATION_CONFLICT", jdbc.queryForObject(
+                "SELECT quarantine_reason FROM seckill_kafka_durable_quarantine", String.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record", Integer.class));
+        assertEquals("previous", jdbc.queryForObject("SELECT order_id FROM seckill_order", String.class));
+        var next = records.get(1);
+        assertEquals(KafkaDurableOrderService.Outcome.CREATED,
+                service.consume(next.value(), next.partition(), next.offset()));
+        assertEquals("o-2", jdbc.queryForObject("SELECT order_id FROM seckill_kafka_durable_record", String.class));
+    }
+
+    @Test
     void lostReplyAfterLargeCommitReplaysFromFirstOffsetAndPreservesOriginalOrders() {
         var rows = largePoll(64, 64);
         transactions.loseReplyAt = 1;

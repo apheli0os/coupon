@@ -31,6 +31,14 @@ public class MerchantPaymentConfig {
     }
 
     @Bean
+    public NewTopic paymentQuarantineTopic(@Value("${mall.kafka.topic.partitions:8}") int partitions,
+                                           @Value("${mall.kafka.topic.replicas:1}") int replicas) {
+        return TopicBuilder.name(PaymentCapturedMessage.QUARANTINE).partitions(partitions).replicas(replicas)
+                .config("min.insync.replicas", replicas >= 3 ? "2" : "1")
+                .config("unclean.leader.election.enable", "false").config("cleanup.policy", "compact").build();
+    }
+
+    @Bean
     public ConcurrentKafkaListenerContainerFactory<Object, Object> merchantPaymentListenerFactory(
             ConsumerFactory<Object, Object> consumerFactory,
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
@@ -45,6 +53,7 @@ public class MerchantPaymentConfig {
     private static void configurePosting(ContainerProperties settings) {
         settings.setAckMode(ContainerProperties.AckMode.BATCH);
         settings.setSyncCommits(true);
+        settings.setSubBatchPerPartition(true);
         Properties overrides = (Properties) settings.getKafkaConsumerProperties().clone();
         overrides.setProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         overrides.setProperty(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "64");

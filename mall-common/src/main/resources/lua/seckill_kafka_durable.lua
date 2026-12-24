@@ -34,6 +34,13 @@ local function parseStatus(status)
   return string.sub(status, 3, second - 1), string.sub(status, second + 1)
 end
 
+local function laneCount(raw)
+  if not raw then return 1 end
+  local count = integer(raw)
+  if count == 1 or count == 2 or count == 4 or count == 8 then return count end
+  return nil
+end
+
 if action == 'publish' then
   local bucketCount = integer(ARGV[2])
   local totalStock = integer(ARGV[3])
@@ -41,11 +48,11 @@ if action == 'publish' then
   local ttlSeconds = integer(ARGV[5])
   local openNow = ARGV[6]
   local runId = ARGV[7]
-  local lanes = ARGV[8] and integer(ARGV[8]) or 1
+  local lanes = laneCount(ARGV[8])
   if not bucketCount or bucketCount < 1 or not totalStock or totalStock < 1
       or not positiveLong(epoch) or not ttlSeconds or ttlSeconds < 1
       or (openNow ~= '0' and openNow ~= '1') or not runId or #runId == 0
-      or not lanes or (lanes ~= 1 and lanes ~= 2 and lanes ~= 4 and lanes ~= 8)
+      or not lanes
       or bucketCount % lanes ~= 0
       or #KEYS ~= bucketCount + 10 then
     return {'ERR', 'INVALID_ARGS'}
@@ -82,6 +89,7 @@ if action == 'publish' then
     local phase, existingEpoch = parseStatus(existingStatus)
     if not phase then return {'CONFLICT_MODE', existingStatus} end
     if phase == '2' then return {'ENDED', existingEpoch} end
+    if laneCount(redis.call('HGET', metaKey, 'lanes')) ~= lanes then return {'CONFLICT_MODE', existingStatus} end
     local existingRunId = redis.call('HGET', metaKey, 'runId')
     local existingSeq = redis.call('GET', seqKey)
     if openNow == '1' and phase == '0' and existingRunId == runId and existingSeq == '0' then
@@ -129,12 +137,15 @@ if action == 'activate' then
     return wrongType()
   end
   local phase, epoch = parseStatus(redis.call('GET', statusKey))
-  if phase ~= '0' or not epoch then return {'REJECTED', phase or 'NONE'} end
+  local lanes = laneCount(redis.call('HGET', metaKey, 'lanes'))
+  if not lanes or lanes ~= laneCount(ARGV[4]) then return {'FENCE_MISMATCH', 'LANES'} end
+  if (phase ~= '0' and phase ~= '1') or not epoch then return {'REJECTED', phase or 'NONE'} end
   local metaRunId = redis.call('HGET', metaKey, 'runId')
   if metaRunId ~= expectedRunId or redis.call('EXISTS', slotKey) == 0 or redis.call('EXISTS', seqKey) == 0 then
     redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
     return {'FENCE_MISMATCH', metaRunId or 'NONE'}
   end
+  if phase == '1' then return {'OK', epoch} end
   redis.call('SET', statusKey, 'K:1:' .. epoch, 'EX', ttlSeconds)
   redis.call('EXPIRE', metaKey, ttlSeconds)
   return {'OK', epoch}
@@ -199,13 +210,14 @@ if action == 'reserve' then
   if phase ~= '1' or not epoch then return {'NOT_ACTIVE', status or 'NONE'} end
   local meta = redis.call('HMGET', metaKey, 'epoch', 'totalStock', 'runId', 'lanes')
   local metaEpoch, totalStock, metaRunId = meta[1], integer(meta[2]), meta[3]
-  local lanes = meta[4] and integer(meta[4]) or 1
+  local lanes = laneCount(meta[4])
+  if lanes and lanes ~= laneCount(ARGV[12]) then return {'FENCE_MISMATCH', 'LANES'} end
   local rawSlotCursor = redis.call('GET', slotKey)
   local rawSeq = redis.call('GET', seqKey)
   local verInit = redis.call('HGET', slotVerKey, '_init')
   local ttl = redis.call('PTTL', statusKey)
   if not metaEpoch or metaEpoch ~= epoch or not totalStock or totalStock < 1
-      or not lanes or (lanes ~= 1 and lanes ~= 2 and lanes ~= 4 and lanes ~= 8)
+      or not lanes
       or bucketCount % lanes ~= 0
       or not rawSlotCursor or not rawSeq or verInit ~= '1' or ttl < 1 then
     redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL')
@@ -437,7 +449,7 @@ if action == 'complete' then
 end
 
 if action == 'release' then
-  if #KEYS ~= 9 then return {'ERR', 'INVALID_KEYS'} end
+  if #KEYS ~= 10 then return {'ERR', 'INVALID_KEYS'} end
   local stockKey, usersKey, ownersKey, slotOwnersKey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
   local reclaimedKey, resKey, reqKey, dueKey = KEYS[5], KEYS[6], KEYS[7], KEYS[8]
   local orderId, userId, requestKey = ARGV[2], ARGV[3], ARGV[4]
@@ -449,7 +461,8 @@ if action == 'release' then
   if not requireType(stockKey, 'string') or not requireType(usersKey, 'set')
       or not requireType(ownersKey, 'hash') or not requireType(slotOwnersKey, 'hash')
       or not requireType(reclaimedKey, 'list') or not requireType(resKey, 'hash')
-      or not requireType(reqKey, 'hash') or not requireType(dueKey, 'zset') or not requireType(KEYS[9], 'string') then
+      or not requireType(reqKey, 'hash') or not requireType(dueKey, 'zset') or not requireType(KEYS[9], 'string')
+      or not requireType(KEYS[10], 'hash') then
     return wrongType()
   end
   local res = redis.call('HMGET', resKey, 'state', 'orderId', 'userId', 'requestKey', 'epoch', 'slot', 'version', 'bucket', 'returnTarget')
@@ -460,6 +473,12 @@ if action == 'release' then
   end
   if res[1] == 'RELEASED' then
     return {res[9] == 'SKU' and 'RETURN_TO_SKU' or 'ALREADY_RELEASED', orderId}
+  end
+  local meta = redis.call('HMGET', KEYS[10], 'epoch', 'lanes')
+  local lanes = laneCount(meta[2])
+  if not lanes or lanes ~= integer(ARGV[10]) or meta[1] ~= epoch
+      or (integer(slot) - 1) % lanes ~= integer(ARGV[9]) % lanes then
+    return {'MISMATCH', orderId}
   end
   local phase, currentEpoch = parseStatus(redis.call('GET', KEYS[9]))
   local req = redis.call('HMGET', reqKey, 'orderId', 'epoch', 'slot', 'version', 'state')

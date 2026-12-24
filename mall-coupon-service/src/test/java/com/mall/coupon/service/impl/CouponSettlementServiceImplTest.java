@@ -339,16 +339,57 @@ class CouponSettlementServiceImplTest {
         when(userCouponMapper.unlockLockedCoupon(521L, 1001L, "ORD-MULTI")).thenReturn(1);
         when(userCouponMapper.unlockLockedCoupon(522L, 1001L, "ORD-MULTI")).thenReturn(1);
 
+        when(orderFeignClient.getOrder("ORD-MULTI", 1001L)).thenReturn(R.ok(orderResult("ORD-MULTI", 2, 521L)));
         service.unlockOrRefundByOrder("ORD-MULTI", 1001L);
         verify(userCouponMapper).unlockLockedCoupon(521L, 1001L, "ORD-MULTI");
         verify(userCouponMapper).unlockLockedCoupon(522L, 1001L, "ORD-MULTI");
 
         when(settlementMapper.selectLockedByOrderAndUser(1001L, "ORD-LEGACY")).thenReturn(List.of());
-        when(userCouponMapper.refundByOrderAndUser(1001L, "ORD-LEGACY")).thenReturn(1);
+        when(userCouponMapper.usedOwners(1001L, "ORD-LEGACY")).thenReturn(List.of(1001L));
+        when(orderFeignClient.getOrder("ORD-LEGACY", 1001L)).thenReturn(R.ok(orderResult("ORD-LEGACY", 2, 523L)));
+        var legacy = unusedDiscountCoupon(523L, 1001L);
+        legacy.setStatus(CouponEnums.COUPON_USED);
+        legacy.setOrderId("ORD-LEGACY");
+        when(userCouponMapper.lockWalletsForRefund(1001L, "ORD-LEGACY", null)).thenReturn(List.of(legacy));
+        when(userCouponMapper.releaseCoupon(523L, 1001L, "ORD-LEGACY")).thenReturn(1);
         service.unlockOrRefundByOrder("ORD-LEGACY", 1001L);
-        verify(userCouponMapper).refundByOrderAndUser(1001L, "ORD-LEGACY");
+        verify(userCouponMapper).releaseCoupon(523L, 1001L, "ORD-LEGACY");
         verify(settlementMapper, never()).selectLockedByOrderId(any());
         verify(userCouponMapper, never()).refundByOrderId(any());
+    }
+
+    @Test
+    void lateCancellationCannotRestorePaidOrPostingCouponsOrBypassSettlementEvidence() {
+        when(userCouponMapper.usedOwners(1001L, "late")).thenReturn(List.of(1001L));
+        var foreign = orderResult("late", 2, 9L);
+        foreign.setUserId(2002L);
+        when(orderFeignClient.getOrder("late", 1001L))
+                .thenReturn(R.ok(orderResult("late", 1, 9L)))
+                .thenReturn(R.ok(orderResult("late", 3, 9L)))
+                .thenReturn(R.ok(foreign))
+                .thenReturn(R.ok(orderResult("other", 2, 9L)))
+                .thenReturn(R.ok(orderResult("late", 2, 9L)))
+                .thenThrow(new IllegalStateException("timeout"));
+        when(settlementMapper.lockForRefund(1001L, "late"))
+                .thenReturn(List.of(settlement(99L, 1001L, "late", 9L, CouponEnums.SETTLEMENT_SETTLED)));
+        for (int i = 0; i < 5; i++) {
+            service.unlockOrRefundByOrder("late", 1001L);
+        }
+        assertThrows(IllegalStateException.class, () -> service.unlockOrRefundByOrder("late", 1001L));
+        verify(settlementMapper, times(1)).lockForRefund(1001L, "late");
+        verify(userCouponMapper, never()).lockWalletsForRefund(1001L, "late", null);
+        verify(userCouponMapper, never()).refundByOrderAndUser(any(), any());
+        verify(userCouponMapper, never()).refundByOrderId(any());
+        verify(userCouponMapper, never()).releaseCoupon(any(), any(), any());
+    }
+
+    @Test
+    void delayedCancellationCannotUnlockAnOrderAwaitingPosting() {
+        when(settlementMapper.selectLockedByOrderAndUser(1001L, "captured"))
+                .thenReturn(List.of(settlement(19L, 1001L, "captured", 17L, CouponEnums.SETTLEMENT_LOCKED)));
+        when(orderFeignClient.getOrder("captured", 1001L)).thenReturn(R.ok(orderResult("captured", 3, 17L)));
+        service.unlockOrRefundByOrder("captured", 1001L);
+        verify(settlementMapper, never()).advanceToCancelled(19L, 1001L);
     }
 
     @Test
@@ -465,11 +506,13 @@ class CouponSettlementServiceImplTest {
         verify(userCouponCacheService, times(3)).evictUnusedCoupons(1001L);
 
         when(settlementMapper.selectLockedByOrderId("ORD-NULL-USER")).thenReturn(List.of());
-        when(userCouponMapper.selectUsedUserIdsByOrderId("ORD-NULL-USER")).thenReturn(List.of(1001L, 1002L));
-        when(userCouponMapper.refundByOrderId("ORD-NULL-USER")).thenReturn(1);
+        when(userCouponMapper.usedOwners(null, "ORD-NULL-USER")).thenReturn(List.of(1002L));
+        when(orderFeignClient.getOrder("ORD-NULL-USER", null)).thenReturn(R.ok(orderResult("ORD-NULL-USER", 2, null)));
         service.unlockOrRefundByOrder("ORD-NULL-USER", null);
-        verify(userCouponCacheService, times(4)).evictUnusedCoupons(1001L);
-        verify(userCouponCacheService).evictUnusedCoupons(1002L);
+        verify(userCouponMapper).lockWalletsForRefund(1001L, "ORD-NULL-USER", null);
+        verify(userCouponMapper, never()).refundByOrderId(any());
+        verify(userCouponCacheService, times(3)).evictUnusedCoupons(1001L);
+        verify(userCouponCacheService, never()).evictUnusedCoupons(1002L);
     }
 
     @Test

@@ -17,6 +17,17 @@ INSERT IGNORE INTO mall_coupon_0.coupon_template
 SELECT id,name,type,discount_value,max_discount_amount,threshold,target,product_code,total,received,per_user_limit,valid_days,
  start_time,end_time,status,create_time,update_time,merchant_id FROM mall_coupon.coupon_template;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_merchant_account LIKE mall_coupon.coupon_merchant_account;
+CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_bucket (
+    template_id BIGINT NOT NULL,
+    bucket_id INT NOT NULL,
+    quota INT NOT NULL,
+    issued INT NOT NULL DEFAULT 0,
+    confirmed INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (template_id, bucket_id),
+    CHECK (bucket_id >= 0 AND quota >= 0 AND issued >= 0 AND confirmed >= 0
+           AND issued <= quota AND confirmed <= issued)
+) ENGINE=InnoDB;
+
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_audit_log LIKE mall_coupon.coupon_template_audit_log;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_claim_issue LIKE mall_coupon.coupon_claim_issue;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_stock_operation LIKE mall_coupon.coupon_stock_operation;

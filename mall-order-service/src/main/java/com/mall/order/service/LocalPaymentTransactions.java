@@ -309,6 +309,14 @@ public class LocalPaymentTransactions {
         return applyToLockedOrder(lockOrder(userId, orderId), notification, reportedAmount);
     }
 
+    public static final class PostingEvidenceConflict extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public PostingEvidenceConflict() {
+            super("Inconsistent pending payment evidence");
+        }
+    }
+
     public int postCapturedBatch(List<Delivery> deliveries) {
         MerchantPostingObserver.mark(observer, deliveries, Point.BODY_BEGIN, System.nanoTime());
         int posted = postLockedDeliveries(deliveries);
@@ -422,6 +430,11 @@ public class LocalPaymentTransactions {
         } else {
             charge = payments.charge(userId, orderId);
         }
+        boolean pending = awaitingPosting(order.status());
+        if (pending && (charge == null || charge.capturedAmount() == null || charge.capturedAt() == null
+                || !orderId.equals(charge.orderId()) || amountDue(order) == null)) {
+            throw new PostingEvidenceConflict();
+        }
         if (charge == null || notification == Event.REFUND && charge.refundedAt() == null) {
             throw new BizException(ResultCode.ORDER_STATUS_INVALID, "模拟渠道尚无对应交易凭证");
         }
@@ -429,9 +442,8 @@ public class LocalPaymentTransactions {
             requireAmount(charge.capturedAmount(), reportedAmount);
         }
         Ledger ledger = combinedPaymentRead ? confirmation.ledger() : payments.ledger(userId, orderId);
-        boolean pending = awaitingPosting(order.status());
-        if (pending && (ledger != null || charge.capturedAt() == null || !orderId.equals(charge.orderId()))) {
-            throw new IllegalStateException("Inconsistent pending payment evidence");
+        if (pending && ledger != null) {
+            throw new PostingEvidenceConflict();
         }
         if (ledger == null) {
             Reason reason = recognize(order, charge);

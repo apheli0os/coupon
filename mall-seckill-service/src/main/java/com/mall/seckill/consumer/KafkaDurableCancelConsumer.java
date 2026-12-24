@@ -68,7 +68,12 @@ public class KafkaDurableCancelConsumer {
                 metrics.record("returned_after_close");
             }
         } else if ("RELEASED".equals(outcome)) {
-            soldOutGate.clear(message.getActivityId());
+            if (activityPartitions > 1) {
+                soldOutGate.clear(message.getActivityId(),
+                        KafkaDurablePartitioning.slotLane(message.getAllocationSlot(), activityPartitions));
+            } else {
+                soldOutGate.clear(message.getActivityId());
+            }
             metrics.record("released");
         } else if (!"ALREADY_RELEASED".equals(outcome)) {
             metrics.record("release_unconfirmed");

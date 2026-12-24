@@ -410,7 +410,9 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         long id = activity.getId();
         Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
         String runId = kdStore.currentServerRunId();
-        if (!kdStore.activate(id, ttl, runId)) {
+        boolean active = kafkaDurableActivityPartitions > 1
+                ? kdStore.activate(id, ttl, runId, kafkaDurableActivityPartitions) : kdStore.activate(id, ttl, runId);
+        if (!active) {
             return false;
         }
         return activityMapper.changeStatus(id, 0, 1) == 1;

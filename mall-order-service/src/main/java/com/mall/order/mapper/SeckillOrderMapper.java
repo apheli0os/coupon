@@ -78,6 +78,9 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     List<SeckillOrder> pendingEvents(@Param("flags") int flags, @Param("after") String after,
             @Param("through") String through, @Param("limit") int limit);
 
+    @Select("SELECT event_flags FROM seckill_order WHERE event_flags IN (1,2,3,4,5) LIMIT 1")
+    Integer firstPendingFlag();
+
     @Select("SELECT order_id FROM seckill_order WHERE event_flags=#{flags} ORDER BY order_id DESC LIMIT 1")
     String lastPendingOrder(int flags);
 
@@ -347,7 +350,12 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     int cancelExpired(@Param("orderId") String orderId, @Param("userId") long userId);
 
     String BATCH_ORDER_SCOPE = """
-            AND stock_bucket &gt;= -1 AND activity_id = #{activity} AND (order_id, user_id, stock_bucket) IN
+            AND stock_bucket &gt;= -1 AND activity_id = #{activity}
+            AND user_id IN
+            <foreach collection="orders" item="order" open="(" separator="," close=")">
+              #{order.userId}
+            </foreach>
+            AND (order_id, user_id, stock_bucket) IN
             <foreach collection="orders" item="order" open="(" separator="," close=")">
               (#{order.orderId}, #{order.userId}, #{order.stockBucket})
             </foreach></script>

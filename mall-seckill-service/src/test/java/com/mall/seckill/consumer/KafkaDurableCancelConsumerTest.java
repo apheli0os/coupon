@@ -38,6 +38,18 @@ class KafkaDurableCancelConsumerTest {
     }
 
     @Test
+    void releaseInvalidatesOnlyTheOwnerOfTheReclaimedSlot() {
+        consumer.configureActivityPartitions(8);
+        var message = cancel();
+        message.setAllocationSlot(6);
+        message.setStockBucket(5);
+        when(store.release(42, 5, 77, "k", "o", 1, 6, 2, "ORDER_CANCELLED", 8)).thenReturn("RELEASED");
+        consumer.onCancel(message);
+        verify(gate).clear(42L, 5);
+        verifyNoInteractions(skus);
+    }
+
+    @Test
     void closedEventRetriesFailedSqlAndCountsOnlyOneReturn() {
         when(store.release(42, 3, 77, "k", "o", 1, 1, 2, "ORDER_CANCELLED")).thenReturn("RETURN_TO_SKU");
         when(skus.returnCancelledAllocation(42, 77, "o")).thenThrow(new IllegalStateException()).thenReturn(true, false);

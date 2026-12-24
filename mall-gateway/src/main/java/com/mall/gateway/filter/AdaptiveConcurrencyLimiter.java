@@ -41,6 +41,7 @@ final class AdaptiveConcurrencyLimiter {
     private final AtomicBoolean rotating = new AtomicBoolean();
     private final AtomicReference<Window> window;
     private int healthyWindows;
+    private int lowTrafficRecoveryWindows;
     private int slowWindows;
     private int growthCooldown;
     private double rateBeforeGrowth;
@@ -218,7 +219,15 @@ final class AdaptiveConcurrencyLimiter {
         int limit = currentLimit(admissionState.get());
         boolean nearCapacity = sample.peak() * 5L >= limit * 4L;
         int required = nearCapacity ? SATURATED_MIN_SAMPLES : policy.minSamples();
-        if (samples < required || elapsed - windowNanos >= windowNanos) {
+        boolean stale = elapsed - windowNanos >= windowNanos;
+        if (samples < required || stale) {
+            boolean cleanRecovery = !stale && limit < policy.initial() && success > 0
+                    && failed == 0 && overRecovery == 0 && growthCooldown == 0;
+            lowTrafficRecoveryWindows = cleanRecovery ? lowTrafficRecoveryWindows + 1 : 0;
+            if (lowTrafficRecoveryWindows >= 3) {
+                recover(false);
+                lowTrafficRecoveryWindows = 0;
+            }
             slowWindows = 0;
             healthyWindows = 0;
             rateBeforeGrowth = 0;
@@ -227,6 +236,7 @@ final class AdaptiveConcurrencyLimiter {
             successfulRate = Double.NaN;
             return;
         }
+        lowTrafficRecoveryWindows = 0;
         double previousRate = successfulRate;
         successfulRate = success * 1_000_000_000.0 / elapsed;
         if (rateBeforeGrowth > 0 && nearCapacity && successfulRate < rateBeforeGrowth * MIN_GAIN) {

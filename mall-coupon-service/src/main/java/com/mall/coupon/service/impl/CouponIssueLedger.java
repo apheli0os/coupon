@@ -253,7 +253,7 @@ public class CouponIssueLedger {
         loadExisting(template, missing, outcomes);
         if (!missing.isEmpty()) {
             if (!buckets.ensureProvisioned(template)) {
-                return acceptBatch(template, requests);
+                throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
             try {
                 admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes);
@@ -401,14 +401,13 @@ public class CouponIssueLedger {
             return 0;
         }
         long available = bucketRow.remaining();
-        Map<Long, Long> positions = available <= 0 ? Map.of()
-                : positions(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList(), baseline);
+        Map<Long, Long> positions = positions(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList(), baseline);
         var candidates = new ArrayList<CouponIssue>();
         for (var request : missing.values()) {
             var key = request.identity();
             long position = positions.getOrDefault(request.buyer(), 0L);
             if (available <= 0 || position >= current.getPerUserLimit()) {
-                var reason = available <= 0 ? ResultCode.COUPON_SOLD_OUT : ResultCode.COUPON_LIMIT_EXCEEDED;
+                var reason = position >= current.getPerUserLimit() ? ResultCode.COUPON_LIMIT_EXCEEDED : ResultCode.COUPON_SOLD_OUT;
                 outcomes.put(key, new Outcome(null, new BizException(reason)));
                 continue;
             }
@@ -923,7 +922,18 @@ public class CouponIssueLedger {
         if (ids.isEmpty()) {
             return 0;
         }
-        var ticket = new ConfirmTicket(List.copyOf(ids), userById.isEmpty() ? Map.of() : Map.copyOf(userById));
+        if (hasStripedBuckets()) {
+            if (!templateBuckets.ensureProvisioned(template)) {
+                throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+            }
+            if (userById.isEmpty()) {
+                userById = new HashMap<>();
+                for (var row : byId(ids).values()) {
+                    userById.put(row.claimId(), row.userId());
+                }
+            }
+        }
+        var ticket = new ConfirmTicket(List.copyOf(ids), Map.copyOf(userById));
         synchronized (confirmLanes) {
             var lane = confirmLanes.get(template);
             if (lane == null) {
@@ -1046,7 +1056,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
-            int changed = issues.confirm(template, distinctIds);
+            int changed = confirmLocked(template, distinctIds, userById);
             if (changed != distinctIds.size()) {
                 var proof = byId(distinctIds);
                 if (proof.size() == distinctIds.size() && proof.values().stream().allMatch(row -> row.templateId() == template)) {
@@ -1128,7 +1138,7 @@ public class CouponIssueLedger {
                 if (templates.incrReceivedBy(template, ids.size()) != 1) {
                     throw new OptimisticConfirmFallback();
                 }
-                int updated = issues.confirm(template, ids);
+                int updated = confirmLocked(template, ids, userById);
                 if (updated != ids.size()) {
                     throw new OptimisticConfirmFallback();
                 }
@@ -1171,7 +1181,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
-            int changed = issues.confirm(template, ids);
+            int changed = confirmLocked(template, ids, userById);
             if (changed != ids.size()) {
                 var proof = byId(ids);
                 if (proof.size() != ids.size() || proof.values().stream().anyMatch(row -> row.templateId() != template)) {
@@ -1188,6 +1198,17 @@ public class CouponIssueLedger {
             creditBucketConfirmations(template, ids, changed, userById);
             return changed;
         });
+    }
+
+    private int confirmLocked(long template, List<Long> ids, Map<Long, Long> userById) {
+        if (hasStripedBuckets()) {
+            var users = ids.stream().map(userById::get).toList();
+            if (users.contains(null)) {
+                throw new DataIntegrityViolationException("Missing coupon confirmation identity");
+            }
+            templateBuckets.lockForConfirmation(template, users);
+        }
+        return issues.confirm(template, ids);
     }
 
     private void creditBucketConfirmations(long template, List<Long> ids, int changed, Map<Long, Long> userById) {

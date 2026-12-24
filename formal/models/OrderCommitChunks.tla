@@ -53,12 +53,27 @@ Ack ==
     /\ acknowledged' = chunks /\ phase' = "done"
     /\ UNCHANGED <<chunks, verified, durable, attempted, fault, replayed>>
 
-Next == Read \/ Reject \/ Write \/ Replay \/ RejectReplay \/ AttemptProjection \/ Restart \/ Ack
+DuplicateOrder ==
+    /\ phase = "read" /\ verified = chunks
+    /\ phase' = "rollback" /\ fault' = "orderConflict"
+    /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,replayed>>
+
+RollbackAuthority ==
+    /\ phase = "rollback" /\ durable = 0
+    /\ phase' = "isolate"
+    /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,fault,replayed>>
+
+CommitQuarantine ==
+    /\ phase = "isolate" /\ phase' = "quarantined"
+    /\ UNCHANGED <<chunks,verified,durable,attempted,acknowledged,fault,replayed>>
+
+Next == DuplicateOrder \/ RollbackAuthority \/ CommitQuarantine \/ Read \/ Reject \/ Write \/ Replay \/ RejectReplay \/ AttemptProjection \/ Restart \/ Ack
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 AtomicCommit == durable \in {0, chunks} /\ (durable > 0 => verified = chunks)
 SuffixCannotEscape == phase \in {"split", "retry"} => (attempted = 0 /\ acknowledged = 0)
 NoEarlyAck == acknowledged <= attempted /\ attempted <= durable /\ acknowledged \in {0, chunks}
 ReplayCannotDoubleWrite == [][durable = chunks => durable' = chunks]_vars
 ProofMismatchCannotAdvance == [][RejectReplay => UNCHANGED <<attempted, acknowledged, durable>>]_vars
-EventuallyResolved == <>(phase \in {"split", "done"})
+IsolatedNeverCreated == fault = "orderConflict" => durable = 0 /\ acknowledged = 0 /\ attempted = 0
+EventuallyResolved == <>(phase \in {"split", "done", "quarantined"})
 ====

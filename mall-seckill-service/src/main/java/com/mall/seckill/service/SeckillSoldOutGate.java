@@ -13,7 +13,9 @@ import java.util.function.LongSupplier;
 public final class SeckillSoldOutGate {
 
     private static final Duration MAX_TTL = Duration.ofSeconds(1);
-    private final ConcurrentHashMap<Long, Long> expiresAt = new ConcurrentHashMap<>();
+    private record Scope(long activityId, int lane) { }
+
+    private final ConcurrentHashMap<Scope, Long> expiresAt = new ConcurrentHashMap<>();
     private final LongSupplier clock;
     private final long ttlNanos;
 
@@ -31,33 +33,48 @@ public final class SeckillSoldOutGate {
     }
 
     public boolean isSoldOut(long activityId) {
-        Long deadline = expiresAt.get(activityId);
+        return isSoldOut(activityId, 0);
+    }
+
+    public boolean isSoldOut(long activityId, int lane) {
+        var scope = new Scope(activityId, lane);
+        Long deadline = expiresAt.get(scope);
         if (deadline == null) {
             return false;
         }
         if (clock.getAsLong() - deadline < 0) {
             return true;
         }
-        expiresAt.remove(activityId, deadline);
+        expiresAt.remove(scope, deadline);
         return false;
     }
 
     public void markSoldOut(long activityId) {
+        markSoldOut(activityId, 0);
+    }
+
+    public void markSoldOut(long activityId, int lane) {
         if (ttlNanos > 0) {
-            expiresAt.put(activityId, clock.getAsLong() + ttlNanos);
+            expiresAt.put(new Scope(activityId, lane), clock.getAsLong() + ttlNanos);
         }
     }
 
     public void clear(long activityId) {
-        expiresAt.remove(activityId);
+        for (int lane = 0; lane < 8; lane++) {
+            clear(activityId, lane);
+        }
+    }
+
+    public void clear(long activityId, int lane) {
+        expiresAt.remove(new Scope(activityId, lane));
     }
 
     @Scheduled(fixedDelay = 60000)
     void evictExpired() {
         long now = clock.getAsLong();
-        expiresAt.forEach((activityId, deadline) -> {
+        expiresAt.forEach((scope, deadline) -> {
             if (now - deadline >= 0) {
-                expiresAt.remove(activityId, deadline);
+                expiresAt.remove(scope, deadline);
             }
         });
     }

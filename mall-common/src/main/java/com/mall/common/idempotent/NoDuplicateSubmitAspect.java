@@ -6,6 +6,7 @@ import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
+import jakarta.annotation.PreDestroy;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
@@ -32,6 +33,12 @@ import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 @Slf4j
 @Aspect
@@ -43,6 +50,12 @@ public class NoDuplicateSubmitAspect {
             "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
             Long.class);
 
+    private final ThreadPoolExecutor releases = new ThreadPoolExecutor(
+            8, 8, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64), runnable -> {
+                var thread = new Thread(runnable, "duplicate-submit-release");
+                thread.setDaemon(true);
+                return thread;
+            });
     private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
     private final ObjectProvider<BusinessMetrics> metricsProvider;
     private final ObjectProvider<ObjectMapper> objectMapperProvider;
@@ -52,6 +65,7 @@ public class NoDuplicateSubmitAspect {
             ObjectProvider<StringRedisTemplate> redisTemplateProvider,
             ObjectProvider<BusinessMetrics> metricsProvider,
             ObjectProvider<ObjectMapper> objectMapperProvider) {
+        this.releases.allowCoreThreadTimeOut(true);
         this.redisTemplateProvider = redisTemplateProvider;
         this.metricsProvider = metricsProvider;
         this.objectMapperProvider = objectMapperProvider;
@@ -167,9 +181,41 @@ public class NoDuplicateSubmitAspect {
 
     private void releaseQuietly(StringRedisTemplate redisTemplate, String key, String token) {
         try {
-            redisTemplate.execute(RELEASE_SCRIPT, List.of(key), token);
-        } catch (Exception e) {
-            log.warn("释放防重提交锁失败 key={}", key, e);
+            var release = releases.submit(() -> {
+                try {
+                    redisTemplate.execute(RELEASE_SCRIPT, List.of(key), token);
+                } catch (RuntimeException unavailable) {
+                    recordUnlock(false);
+                }
+            });
+            release.get(50, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            recordUnlock(true);
+        } catch (TimeoutException timeout) {
+            recordUnlock(true);
+        } catch (ExecutionException | RejectedExecutionException unavailable) {
+            recordUnlock(false);
         }
+    }
+
+    private void recordUnlock(boolean deferred) {
+        try {
+            var metrics = resolveMetrics();
+            if (metrics != null) {
+                if (deferred) {
+                    metrics.recordUnlockDeferred();
+                } else {
+                    metrics.recordUnlockFailed();
+                }
+            }
+        } catch (RuntimeException unavailable) {
+            log.debug("Unlock telemetry unavailable", unavailable);
+        }
+    }
+
+    @PreDestroy
+    void close() {
+        releases.shutdown();
     }
 }

@@ -79,6 +79,10 @@ DebitSync ==
     /\ UNCHANGED <<asyncV2, orderIdentity, now, order, ledger, nextAttempt, mq, acked,
                    coupon, stock, refunded, paidEvent, settledAt, batchVars>>
 
+SenderFull ==
+    /\ asyncV2 /\ nextAttempt = "due" /\ mq = "empty"
+    /\ UNCHANGED vars
+
 PublishMsg ==
     /\ asyncV2 /\ nextAttempt = "due" /\ mq = "empty"
     /\ mq' = "msg"
@@ -239,7 +243,7 @@ ReplayBatch(id) ==
 CoreNext ==
     \/ ReadPendingReceipt
     \/ Tick \/ ApplyCoupon \/ DebitAsyncV2 \/ DebitSync
-    \/ PublishMsg \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
+    \/ SenderFull \/ PublishMsg \/ LoseMsg \/ DupMsg \/ AckMsg \/ DbRetryDue
     \/ ChannelReverse \/ SettleFromDb("owner") \/ SettleFromDb("other")
     \/ SettleSync("owner") \/ SettleSync("other")
     \/ CompensateRefund \/ ExpireOrder \/ CancelOrder \/ ReleaseStock \/ ReplaySettled

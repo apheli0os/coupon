@@ -37,7 +37,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Inventory accounting tests failed" }
     & python -B -m unittest scripts.test_refund_coupon_recovery scripts.test_refund_coupon_registry
     if ($LASTEXITCODE -ne 0) { throw "Refund coupon recovery and registry tests failed" }
-    & python -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models
+    & python -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed
     if ($LASTEXITCODE -ne 0) { throw "CI coverage and TLA+ gate tests failed" }
     & python -B -m unittest discover -s .github/scripts -p test_high_risk_gate.py
     if ($LASTEXITCODE -ne 0) { throw "High-risk approval gate tests failed" }

@@ -10,7 +10,11 @@ public class GatewayRedisConfig {
 
     @Bean
     LettuceClientConfigurationBuilderCustomizer publishRedisSignalsOnScheduler() {
-        return builder -> builder.clientOptions(builder.build().getClientOptions().orElseGet(ClientOptions::create)
-                .mutate().publishOnScheduler(true).build());
+        return builder -> {
+            var options = builder.build().getClientOptions().orElseGet(ClientOptions::create);
+            builder.clientOptions(options.mutate().publishOnScheduler(true)
+                    .requestQueueSize(Math.min(4096, options.getRequestQueueSize()))
+                    .disconnectedBehavior(ClientOptions.DisconnectedBehavior.REJECT_COMMANDS).build());
+        };
     }
 }

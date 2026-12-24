@@ -42,6 +42,7 @@ public final class OrderEventRelay implements DisposableBean {
     private final Set<Integer> blockedSweeps = new HashSet<>();
     private final AtomicBoolean wakeScheduled = new AtomicBoolean();
     private volatile OrderDbContext dbContext;
+    private boolean idle;
     private final ExecutorService wakeExecutor = Executors.newSingleThreadExecutor(task -> {
         Thread worker = new Thread(task, "order-event-relay-wake");
         worker.setDaemon(true);
@@ -122,19 +123,36 @@ public final class OrderEventRelay implements DisposableBean {
     }
 
     @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
-    public synchronized void publishPending() {
-        OrderDbContext context = dbContext;
-        if (context != null) {
-            context.run(OrderDbCategory.OUTBOX, this::publishPendingBody);
-            return;
-        }
-        publishPendingBody();
+    public synchronized void poll() {
+        sweep(true);
     }
 
-    private void publishPendingBody() {
-        var scanning = new ArrayList<>(List.of(1, 2, 3, 4, 5));
-        for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
-            scanning = publishRound(scanning);
+    public synchronized void publishPending() {
+        sweep(false);
+    }
+
+    private void sweep(boolean scheduled) {
+        OrderDbContext context = dbContext;
+        if (context != null) {
+            context.run(OrderDbCategory.OUTBOX, () -> publishPendingBody(scheduled));
+            return;
+        }
+        publishPendingBody(scheduled);
+    }
+
+    private void publishPendingBody(boolean scheduled) {
+        if (scheduled && idle && orders.firstPendingFlag() == null) {
+            return;
+        }
+        idle = true;
+        try {
+            var scanning = new ArrayList<>(List.of(1, 2, 3, 4, 5));
+            for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
+                scanning = publishRound(scanning);
+            }
+        } catch (RuntimeException failure) {
+            idle = false;
+            throw failure;
         }
     }
 
@@ -147,6 +165,7 @@ public final class OrderEventRelay implements DisposableBean {
             if (rows.isEmpty()) {
                 continue;
             }
+            idle = false;
             for (Event event : Event.values()) {
                 if ((flags & event.flag) != 0) {
                     dispatches.add(new PendingDispatch(flags, event, rows.size(), dispatch(rows, event)));

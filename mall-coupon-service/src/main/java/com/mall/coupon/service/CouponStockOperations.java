@@ -169,7 +169,7 @@ public final class CouponStockOperations {
             throw new BizException(ResultCode.COUPON_ENDED, "活动已结束，无法增发库存");
         }
         CouponTemplateBuckets buckets = templateBuckets;
-        if (buckets != null) {
+        if (buckets != null && buckets.enabled()) {
             buckets.distributeIncrease(id, delta);
         }
         if (operations.insert(operation, key) != 1) {

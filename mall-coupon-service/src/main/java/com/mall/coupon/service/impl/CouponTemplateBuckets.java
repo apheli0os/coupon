@@ -20,7 +20,6 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class CouponTemplateBuckets {
     private final CouponTemplateBucketMapper buckets;
     private final CouponTemplateMapper templates;
-    private final CouponIssueMapper issues;
     private final CouponIssueTransactions transactions;
     private final int bucketCount;
     private final boolean autoRebalance;
@@ -48,7 +47,6 @@ public final class CouponTemplateBuckets {
         }
         this.buckets = buckets;
         this.templates = templates;
-        this.issues = issues;
         this.transactions = transactions;
         this.bucketCount = bucketCount;
         this.autoRebalance = autoRebalance;
@@ -93,21 +91,66 @@ public final class CouponTemplateBuckets {
         if (current == null) {
             return false;
         }
-        List<BucketRow> existing = buckets.lockAllBuckets(templateId);
+        List<BucketRow> existing = buckets.listBuckets(templateId);
         if (!existing.isEmpty()) {
-            return existing.size() == bucketCount;
+            validateLayout(existing);
+            long quota = existing.stream().mapToLong(BucketRow::quota).sum();
+            long confirmed = existing.stream().mapToLong(BucketRow::confirmed).sum();
+            if (quota != current.getTotal() || confirmed != current.getReceived()) {
+                throw new IllegalStateException("Coupon bucket totals disagree with the template");
+            }
+            return true;
         }
-        long occupied = current.getReceived().longValue() + issues.pending(templateId);
-        long remaining = Math.max(0L, current.getTotal().longValue() - occupied);
-        int base = Math.toIntExact(remaining / bucketCount);
-        int rem = Math.toIntExact(remaining % bucketCount);
+        var rows = initialBuckets(templateId, current);
+        if (buckets.insertBuckets(rows) != bucketCount) {
+            throw new IllegalStateException("Incomplete coupon bucket layout");
+        }
+        return true;
+    }
+
+    private void validateLayout(List<BucketRow> rows) {
+        if (rows.size() != bucketCount) {
+            throw new IllegalStateException("Coupon bucket count differs from persisted layout");
+        }
+        for (int i = 0; i < bucketCount; i++) {
+            if (rows.get(i).bucketId() != i) {
+                throw new IllegalStateException("Incomplete coupon bucket layout");
+            }
+        }
+    }
+
+    private List<BucketRow> initialBuckets(long templateId, CouponTemplate current) {
+        int[] issued = new int[bucketCount];
+        int[] confirmed = new int[bucketCount];
+        long legacy = current.getReceived();
+        long remaining = current.getTotal().longValue() - legacy;
+        for (var usage : buckets.usage(templateId, bucketCount)) {
+            issued[usage.bucketId()] = Math.toIntExact(usage.issued());
+            confirmed[usage.bucketId()] = Math.toIntExact(usage.confirmed());
+            legacy -= usage.confirmed();
+            remaining -= usage.issued() - usage.confirmed();
+        }
+        if (legacy < 0 || remaining < 0) {
+            throw new IllegalStateException("Coupon issuance exceeds the recorded template totals");
+        }
         var rows = new ArrayList<BucketRow>(bucketCount);
         for (int b = 0; b < bucketCount; b++) {
-            int share = base + (b < rem ? 1 : 0);
-            rows.add(new BucketRow(templateId, b, share, 0, 0));
+            int previous = share(legacy, b);
+            int occupied = issued[b] + previous;
+            rows.add(new BucketRow(templateId, b, occupied + share(remaining, b), occupied, confirmed[b] + previous));
         }
-        buckets.insertBuckets(rows);
-        return true;
+        return rows;
+    }
+
+    private int share(long total, int bucket) {
+        return Math.toIntExact(total / bucketCount + (bucket < total % bucketCount ? 1 : 0));
+    }
+
+    public void lockForConfirmation(long templateId, Collection<Long> buyers) {
+        var ids = buyers.stream().map(this::bucketOf).distinct().sorted().toList();
+        if (ids.isEmpty() || !ids.equals(buckets.lockForConfirmation(templateId, ids))) {
+            throw new IllegalStateException("Missing confirmation bucket");
+        }
     }
 
     public BucketRow lockBucket(long templateId, int bucketId) {
@@ -143,13 +186,14 @@ public final class CouponTemplateBuckets {
     }
 
     public void distributeIncrease(long templateId, int delta) {
-        if (delta <= 0) {
+        if (!enabled() || delta <= 0) {
             return;
         }
         List<BucketRow> existing = buckets.lockAllBuckets(templateId);
         if (existing.isEmpty()) {
             return;
         }
+        validateLayout(existing);
         int count = existing.size();
         int base = delta / count;
         int rem = delta % count;
@@ -165,25 +209,36 @@ public final class CouponTemplateBuckets {
         if (!autoRebalanceEnabled() || needed <= 0 || targetBucket < 0 || targetBucket >= bucketCount) {
             return 0;
         }
-        for (int attempt = 0; attempt < bucketCount; attempt++) {
-            List<BucketRow> snapshot = buckets.listBuckets(templateId);
+        var snapshot = buckets.listBuckets(templateId);
+        validateLayout(snapshot);
+        if (snapshot.stream().noneMatch(row -> row.remaining() > 0)) {
+            return 0;
+        }
+        return transactions.commit(() -> {
+            var rows = buckets.lockAllBuckets(templateId);
+            validateLayout(rows);
+            int available = rows.get(targetBucket).remaining();
+            if (available >= needed) {
+                return available;
+            }
             BucketRow richest = null;
-            for (BucketRow row : snapshot) {
+            for (var row : rows) {
                 if (row.bucketId() != targetBucket && row.remaining() > 0
                         && (richest == null || row.remaining() > richest.remaining())) {
                     richest = row;
                 }
             }
             if (richest == null) {
-                return 0;
+                return available;
             }
-            int half = (richest.remaining() + 1) / 2;
-            int take = Math.min(richest.remaining(), Math.max(needed, half));
-            if (transferQuota(templateId, richest.bucketId(), targetBucket, take)) {
-                return take;
+            int half = richest.remaining() / 2 + richest.remaining() % 2;
+            int take = Math.min(richest.remaining(), Math.max(needed - available, half));
+            if (buckets.adjustQuota(templateId, richest.bucketId(), -take) != 1
+                    || buckets.adjustQuota(templateId, targetBucket, take) != 1) {
+                throw new IllegalStateException("Unexpected bucket rebalance update");
             }
-        }
-        return 0;
+            return available + take;
+        });
     }
 
     public void confirmByUsers(long templateId, Collection<Long> userIds) {
@@ -200,7 +255,7 @@ public final class CouponTemplateBuckets {
             int bucketId = entry.getKey();
             int delta = entry.getValue();
             if (delta > 0 && buckets.confirmIssued(templateId, bucketId, delta) == 0) {
-                buckets.confirmUpToIssued(templateId, bucketId, delta);
+                throw new IllegalStateException("Bucket confirmation exceeds issuance");
             }
         }
     }

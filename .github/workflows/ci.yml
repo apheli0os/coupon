@@ -32,7 +32,7 @@ jobs:
         run: mvn -B "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
 
       - name: Verify coverage and formal gate regressions
-        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models
+        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed
 
       - name: Diff coverage check (>= 75%)
         if: github.event_name == 'pull_request'
@@ -167,6 +167,10 @@ jobs:
       - name: Verify reconciliation Flyway report contract
         shell: pwsh
         run: ./perf/shards/verify-reconciliation-flyway-report.test.ps1
+
+      - name: Verify environment isolation with mocked processes
+        shell: pwsh
+        run: ./perf/chain/environment.test.ps1
 
       - name: Typecheck and build frontend
         working-directory: web

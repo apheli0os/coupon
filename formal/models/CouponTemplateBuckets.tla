@@ -39,8 +39,12 @@ BorrowOnEmpty(targetB, donorB) ==
     /\ targetB # donorB
     /\ Remaining(targetB) = 0
     /\ Remaining(donorB) > 0
-    /\ LET take == (Remaining(donorB) + 1) \div 2 IN
-           quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
+    /\ \E needed \in 1..MaxTotal :
+        LET locked == Remaining(donorB)
+            half == (locked + 1) \div 2
+            want == IF needed > half THEN needed ELSE half
+            take == IF locked < want THEN locked ELSE want IN
+            quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
     /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
 
 ConfirmBatch(b, k) ==
@@ -73,6 +77,9 @@ Next ==
     \/ \E b \in Buckets : IncreaseTotal(b)
 
 Spec == Init /\ [][Next]_vars
+
+BucketIdentity ==
+    \A b \in Buckets : issued[b] = userIssued[b + 2] + userIssued[IF b = 0 THEN 4 ELSE 1]
 
 QuotaConservation ==
     quota[0] + quota[1] = total

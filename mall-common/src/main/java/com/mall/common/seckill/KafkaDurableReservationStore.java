@@ -139,13 +139,18 @@ public class KafkaDurableReservationStore {
     }
 
     public boolean activate(long activityId, Duration ttl, String expectedRunId) {
+        return activate(activityId, ttl, expectedRunId, KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS);
+    }
+
+    public boolean activate(long activityId, Duration ttl, String expectedRunId, int lanes) {
+        KafkaDurablePartitioning.requireValidActivityPartitions(lanes, KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS);
         List<String> keys = List.of(
                 RedisKey.seckillStatus(activityId),
                 RedisKey.seckillKafkaDurableMeta(activityId),
                 RedisKey.seckillKafkaDurableSlot(activityId),
                 RedisKey.seckillKafkaDurableSeq(activityId));
         List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
-                "activate", Math.max(1L, ttl.toSeconds()), expectedRunId);
+                "activate", Math.max(1L, ttl.toSeconds()), expectedRunId, lanes);
         return !res.isEmpty() && "OK".equals(res.get(0));
     }
 
@@ -211,7 +216,7 @@ public class KafkaDurableReservationStore {
         List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
                 "reserve", RedisKey.SECKILL_STOCK_BUCKETS, RedisKey.bucketOf(userId),
                 userId, orderId, requestKey, DEFAULT_PENDING_MILLIS,
-                Math.max(1_000L, receiptTtl.toMillis()), payload, expectedRunId, Math.max(0L, minExpectedSeq));
+                Math.max(1_000L, receiptTtl.toMillis()), payload, expectedRunId, Math.max(0L, minExpectedSeq), lanes);
         if (res.isEmpty()) {
             throw new IllegalStateException("Empty kafka durable reserve response");
         }
@@ -329,7 +334,12 @@ public class KafkaDurableReservationStore {
         if (bucket < 0 || bucket >= RedisKey.SECKILL_STOCK_BUCKETS) {
             return "MISMATCH";
         }
-        int lane = slot >= 1 ? KafkaDurablePartitioning.slotLane(slot, lanes) : 0;
+        KafkaDurablePartitioning.requireValidActivityPartitions(lanes, KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS);
+        if (slot < 1 || bucket % lanes != KafkaDurablePartitioning.slotLane(slot, lanes)
+                || bucket % lanes != KafkaDurablePartitioning.buyerLane(userId, lanes)) {
+            return "MISMATCH";
+        }
+        int lane = KafkaDurablePartitioning.slotLane(slot, lanes);
         List<String> keys = List.of(
                 RedisKey.seckillStockBucket(activityId, bucket),
                 RedisKey.seckillKafkaDurableUsers(activityId),
@@ -339,10 +349,11 @@ public class KafkaDurableReservationStore {
                 RedisKey.seckillKafkaDurableReservation(activityId, orderId),
                 RedisKey.seckillKafkaDurableRequest(activityId, userId, requestKey),
                 RedisKey.seckillKafkaDurableDue(activityId),
-                RedisKey.seckillStatus(activityId));
+                RedisKey.seckillStatus(activityId),
+                RedisKey.seckillKafkaDurableMeta(activityId));
         List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
                 "release", orderId, userId, requestKey, epoch, slot, version,
-                reason == null ? "CANCELLED" : reason, bucket);
+                reason == null ? "CANCELLED" : reason, bucket, lanes);
         return res.isEmpty() ? "ERR" : res.get(0);
     }
 
