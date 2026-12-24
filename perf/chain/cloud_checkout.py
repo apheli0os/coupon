@@ -1,6 +1,7 @@
 import argparse
 import base64
 import json
+import math
 import os
 import platform
 import re
@@ -37,6 +38,9 @@ def execute(args, env=None, data=None, timeout=50):
                                      'not found', 'TimeoutException', 'UnknownTopicOrPartitionException') if s in hint), None)
         if args[0] == 'node' and re.fullmatch('[a-z0-9_]{1,64}', hint):
             category = hint
+        match = re.search(r'ERROR [0-9]+ \([A-Z0-9]+\)', hint)
+        if match:
+            category = match.group()
         raise RuntimeError(f'{args[0]} {args[1]} exited {proc.returncode} ({category or "see phase"})')
     return proc.stdout.strip()
 
@@ -51,6 +55,21 @@ def until(check, timeout, description):
             pass
         time.sleep(1)
     raise RuntimeError(description)
+
+
+def cpu_ticks():
+    lines = Path('/proc/stat').read_text().splitlines()
+    return {x.split()[0]: list(map(int, x.split()[1:9])) for x in lines if x.startswith('cpu')}
+
+
+def busy_pct(before, after):
+    loads = {}
+    for cpu, a in before.items():
+        b = after[cpu]
+        delta = sum(b) - sum(a)
+        if delta > 0:
+            loads[cpu] = round(100 * (1 - (sum(b[3:5]) - sum(a[3:5])) / delta), 2)
+    return loads
 
 
 def broker_settings(name, node, cluster):
@@ -86,7 +105,8 @@ def fetch(port, path):
 def value(text, name, *tags):
     for line in text.splitlines():
         if line.startswith((name + '{', name + ' ')) and all(tag in line for tag in tags):
-            return float(line.split()[-1])
+            result = float(line.split()[-1])
+            return result if math.isfinite(result) else None
     return None
 
 
@@ -123,6 +143,12 @@ class Runner:
         self.data = dict(revision=os.environ['GITHUB_SHA'], cpus=os.cpu_count(), machine=platform.machine(),
                          mode='redis-kafka-durable', partitions=lanes, buckets=lanes, stages=[], passed=False)
         self.lanes = lanes
+        cpus = sorted(os.sched_getaffinity(0))
+        require(len(cpus) >= 3, 'Runner needs at least three logical CPUs')
+        self.servers = ','.join(map(str, cpus[:-1]))
+        self.client = str(cpus[-1])
+        self.data['cpu_set'] = dict(client=self.client, services=self.servers)
+        self.data['java'] = '17, two active processors per service, tier 1'
         self.apps = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
@@ -138,7 +164,7 @@ class Runner:
     def start(self, suffix, image, port, config, *args):
         alias = self.name + '-' + suffix
         env_args = [item for key in config for item in ('-e', key)]
-        cmd = ['docker', 'run', '-d', '--rm', '--name', alias, '--network', self.name,
+        cmd = ['docker', 'run', '-d', '--rm', '--name', alias, '--network', self.name, '--cpuset-cpus', self.servers,
                '--log-opt', 'max-size=8m', '--log-opt', 'max-file=2', '-p', '127.0.0.1:' + port, *env_args, image, *args]
         cid = execute(cmd, os.environ | config, timeout=160)
         require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected container identity')
@@ -146,7 +172,8 @@ class Runner:
         return alias
 
     def sql(self, query):
-        return execute(['docker', 'exec', '-i', '-e', 'MYSQL_PWD', self.mysql, 'mysql', '-uroot', '-N', '-B',
+        return execute(['mysql', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--port=33406',
+                        '--user=root', '--batch', '--skip-column-names', '--connect-timeout=4',
                         '--default-character-set=utf8mb4'], os.environ | {'MYSQL_PWD': self.password}, query)
 
     def dependencies(self):
@@ -202,7 +229,7 @@ class Runner:
             work = self.directory / service
             work.mkdir()
             output = self.stack.enter_context((work / 'service.log').open('wb'))
-            cmd = ['java', '-Xms64m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+            cmd = ['taskset', '-c', self.servers, 'java', '-XX:TieredStopAtLevel=1', '-Xms64m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                    '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                    '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *flags(service, self.lanes)]
             app = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -242,6 +269,12 @@ class Runner:
     def counters(self):
         raw = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_data_written')")
         counts = {line.split()[0]: int(line.split()[1]) for line in raw.splitlines()}
+        gateway = fetch(33180, 'prometheus')
+        for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
+            for reason in ('concurrency', 'backlog'):
+                val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
+                require(val is not None, 'Missing gateway rejection counter ' + route)
+                counts[route + '_' + reason] = int(val)
         order = fetch(33183, 'prometheus')
         for key in ('posted', 'quarantined', 'invalid', 'failed', 'split', 'bulk_orders'):
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
@@ -251,7 +284,8 @@ class Runner:
 
     def run_driver(self, first, rate, seconds):
         with tempfile.TemporaryFile() as out:
-            cmd = ['node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
+            cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
+            ticks = cpu_ticks()
             peak_lag = 0
             unavailable = 0
             started = time.monotonic()
@@ -277,7 +311,7 @@ class Runner:
                     stop_app(job)
             out.seek(0)
             result = json.load(out)
-        result.update(lag_peak=peak_lag, missed_lag_samples=unavailable)
+        result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, cpu_ticks()))
         return result
 
     def accounting(self, row):
@@ -368,7 +402,10 @@ class Runner:
             WHERE a.id={act}
         """)
         total = row['planned']
-        return list(map(int, state.split())) == [2, total, total, 0, total, 1] and self.accounting(row) == row['audit']
+        row['closing_inventory'] = list(map(int, state.split()))
+        if row['closing_inventory'] != [2, total, total, 0, total, 1]:
+            return False
+        return self.accounting(row) == row['audit']
 
     def measure(self, index, kind, rate, seconds):
         self.phase(f'{kind} {rate}/s for {seconds}s')
@@ -414,11 +451,26 @@ class Runner:
                 break
         self.phase('expiry reconciliation')
         verified = [r for r in self.data['stages'] if r['audit_passed']]
-        until(lambda: all(self.closed(r) for r in verified), 155, 'Closed activity accounting failed')
-        for row in verified:
-            row['expiry_confirmed'] = True
+        deadline = time.monotonic() + 160
+        while any(not row['expiry_confirmed'] for row in verified):
+            self.check_apps()
+            for row in verified:
+                if not row['expiry_confirmed']:
+                    row['expiry_confirmed'] = self.closed(row)
+            self.save()
+            require(time.monotonic() < deadline, 'Closed activity accounting failed')
+            if not all(row['expiry_confirmed'] for row in verified):
+                time.sleep(5)
         accepted = [r for r in verified if r['kind'] == 'probe' and r['steady']['eligible'] and not r['missed_lag_samples']]
         self.data['highest_clean_input'] = max((r['rate'] for r in accepted), default=None)
+        for row in self.data['stages']:
+            if not row['audit_passed']:
+                final = self.accounting(row)
+                row['final_counts'] = final
+                require(row['paid'] < row['planned'] and final['quarantine'] == 0
+                        and row['captured'] == row['paid'] == final['charges'] == final['postings']
+                        and row['delta']['quarantined'] == row['delta']['invalid'] == 0,
+                        'Accounting mismatch at boundary')
         self.data['passed'] = bool(accepted)
         self.save()
         require(accepted, 'No verified measurement')
@@ -442,6 +494,7 @@ def main():
     require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
             and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT
             and not os.getenv('DOCKER_HOST'), 'Requires an isolated GitHub-hosted Ubuntu runner')
+    require(shutil.which('mysql') and shutil.which('taskset'), 'Runner lacks mysql or taskset')
     require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient runner disk')
     with ExitStack() as stack:
         runner = Runner(stack, args.lanes)

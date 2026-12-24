@@ -68,7 +68,7 @@ public final class OrderShardCheckoutMysqlFixture {
     private static final BigDecimal DISCOUNT = new BigDecimal("10.00");
     private static final BigDecimal PAY = new BigDecimal("70.00");
     private static final String JDBC_PARAMS =
-            "?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false";
+            "?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&preserveInstants=false&allowPublicKeyRetrieval=true&useSSL=false";
 
     private OrderShardCheckoutMysqlFixture() {
     }
@@ -182,6 +182,11 @@ public final class OrderShardCheckoutMysqlFixture {
         }
         verifyMixedReplay(sharded, env, prefix, count);
         for (var db : List.of(jdbc0, jdbc1)) {
+            assertEquals(0L, db.queryForObject("""
+                    SELECT MAX(ABS(TIMESTAMPDIFF(MICROSECOND,c.captured_at,l.paid_at))) FROM local_channel_charge c
+                    JOIN order_payment_ledger l ON c.user_id=l.user_id AND c.order_id=l.order_id
+                    WHERE c.order_id LIKE ?
+                    """, Long.class, prefix + "%"), "Merchant ledger timestamp drift in microseconds");
             assertEquals(count / 2, db.queryForObject("""
                     SELECT COUNT(*) FROM local_channel_charge c
                     JOIN order_payment_ledger l ON c.user_id=l.user_id AND c.order_id=l.order_id

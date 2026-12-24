@@ -1,6 +1,6 @@
 import unittest
 
-from cloud_checkout import broker_settings, flags, match_receipts, value
+from cloud_checkout import broker_settings, busy_pct, flags, match_receipts, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
@@ -21,6 +21,10 @@ class CloudCheckoutTest(unittest.TestCase):
             self.assertIn('--mall.seckill.kafka-durable.activity-partitions=8', flags(service, 8))
             self.assertIn('--spring.kafka.producer.acks=all', flags(service, 8))
         self.assertIn('--mall.coupon.issue.bucket-count=8', flags('coupon', 8))
+
+    def test_cpu_excludes_idle_and_io_wait(self):
+        self.assertEqual({'cpu': 30.0}, busy_pct({'cpu': [0] * 8}, {'cpu': [20, 0, 10, 50, 20, 0, 0, 0]}))
+        self.assertIsNone(value('lag NaN', 'lag'))
 
     def test_metrics_match_names_and_tags(self):
         data = 'lag_other 99\nlag{group="old"} 44\nlag{group="new"} 2.0\n'
