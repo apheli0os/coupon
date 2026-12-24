@@ -1,6 +1,6 @@
 import unittest
 
-from cloud_checkout import broker_settings, busy_pct, eligible, flags, match_receipts, reconcile_postings, value
+from cloud_checkout import broker_settings, busy_pct, eligible, flags, match_receipts, reconcile_postings, stage_summary, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
@@ -45,3 +45,18 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertFalse(reconcile_postings(row, [first], [first]))
         row['final_counts']['charges'] = 3
         self.assertFalse(reconcile_postings(row, [first, other], [first]))
+
+    def test_summary_separates_client_completion_from_final_posting_and_requires_expiry(self):
+        row = dict(kind='probe', status='completed', paid=199, planned=200, launched=200, late=0, dropped=0,
+                   rate=10, lag_peak=3, verified_payments=200, posted_without_client_confirmation=1,
+                   steady=dict(eligible=True, effective_inflight=11.5), template_closed=True,
+                   audit_passed=True, missed_lag_samples=0, expiry_confirmed=True)
+        self.assertFalse(stage_summary(row)['accepted'])
+        self.assertEqual(199, stage_summary(row)['paid'])
+        self.assertEqual(200, stage_summary(row)['posted'])
+        row.update(paid=200, posted_without_client_confirmation=0, expiry_confirmed=False)
+        self.assertFalse(stage_summary(row)['accepted'])
+        row['expiry_confirmed'] = True
+        self.assertTrue(stage_summary(row)['accepted'])
+        row.pop('steady')
+        self.assertFalse(stage_summary(row)['accepted'])

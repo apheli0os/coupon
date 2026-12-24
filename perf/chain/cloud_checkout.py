@@ -478,10 +478,29 @@ class Runner:
         self.save()
         return row
 
+    def settle(self):
+        self.phase('warmup drain')
+        deadline = time.monotonic() + 40
+        samples = []
+        consecutive = 0
+        while time.monotonic() < deadline:
+            before = cpu_ticks()
+            time.sleep(2)
+            after = cpu_ticks()
+            gateway = fetch(33180, 'prometheus')
+            lag = value(gateway, 'mall_gateway_adaptive_kafka_lag')
+            busy = busy_pct(before, after)
+            samples.append(dict(lag=lag, busy=busy))
+            self.data['warmup_drain'] = samples
+            consecutive = consecutive + 1 if lag == 0 and self.ready() else 0
+            if consecutive >= 3:
+                return
+        raise RuntimeError('Warmup did not drain')
+
     def run(self, mode):
         self.dependencies()
         self.launch()
-        schedule = [('single', 1, 1), ('warmup', 5, 20 if mode == 'capacity' else 4)]
+        schedule = [('single', 1, 1), ('warmup', 5, 20)]
         schedule += [('probe', n, 30) for n in RATES] if mode == 'capacity' else [('probe', 10, 20)]
         for index, step in enumerate(schedule):
             row = self.measure(index, *step)
@@ -489,6 +508,8 @@ class Runner:
                 break
             if row['kind'] == 'probe' and not row['steady']['eligible']:
                 break
+            if row['kind'] == 'warmup':
+                self.settle()
         self.phase('expiry reconciliation')
         verified = self.data['stages']
         deadline = time.monotonic() + 160
@@ -540,6 +561,35 @@ def match_receipts(found, receipts, total, first, lanes):
             and len({(int(r[3]) - int(r[0]) % lanes) % 8 for r in found}) == 1)
 
 
+def stage_summary(row):
+    steady = row.get('steady', {})
+    return dict(kind=row['kind'], input=row['rate'], planned=row['planned'], launched=row['launched'],
+                late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
+                paid=row['paid'], expired=row.get('expiry_confirmed', False),
+                posted_without_confirmation=row.get('posted_without_client_confirmation'),
+                seconds=steady.get('steady_seconds'), calls=steady.get('http_calls'), completions=steady.get('paid'),
+                http_qps=steady.get('http_qps'), paid_tps=steady.get('paid_tps'),
+                net=steady.get('net_backlog'), inflight=steady.get('effective_inflight'),
+                p99_ms=row.get('latency_ms', {}).get('checkout', {}).get('p99'),
+                cpu=row.get('cpu_busy_pct'), lag_peak=row['lag_peak'], audit=row.get('audit_passed', False),
+                accepted=bool(row.get('expiry_confirmed') and 'steady' in row and eligible(row)))
+
+
+def publish_summary(data):
+    rows = [stage_summary(row) for row in data['stages']]
+    header = ['input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps', 'p99_ms', 'net', 'accepted']
+    lines = ['### Checkout stages', '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
+    for row in rows:
+        print('Checkout summary ' + json.dumps(row, allow_nan=False))
+        cells = [str(row[key]) if row[key] is not None else 'n/a' for key in header]
+        lines.append('| ' + row['kind'] + ' | ' + ' | '.join(cells) + ' |')
+    lines += ['', 'Only reconciled probes qualify. Rates exclude the first five and last one seconds.',
+              'Posted includes verified late postings. Paid counts client-confirmed orders only.']
+    if os.getenv('GITHUB_STEP_SUMMARY'):
+        with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf8') as output:
+            output.write('\n'.join(lines) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
@@ -559,6 +609,8 @@ def main():
             runner.diagnostics()
             print('Failure during', runner.data['phase'], type(error).__name__, str(error)[:140] if isinstance(error, RuntimeError) else '')
             sys.exit(1)
+        finally:
+            publish_summary(runner.data)
 
 
 if __name__ == '__main__':
