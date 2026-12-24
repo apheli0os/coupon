@@ -28,7 +28,9 @@ public class LocalPaymentDeliveryJob {
         int unscheduled = 0;
         for (var task : mapper.due()) {
             try {
-                payments.deliver(task.userId(), task.orderId());
+                if (!payments.republishIfPending(task)) {
+                    payments.deliver(task.userId(), task.orderId());
+                }
             } catch (RuntimeException failure) {
                 if (++failed == 1) {
                     log.warn("模拟渠道通知待重试 orderId={}", task.orderId(), failure);

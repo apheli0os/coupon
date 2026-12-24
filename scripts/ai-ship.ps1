@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Message,
     [string]$PrTitle = "",
     [string]$PrBody = "",
+    [switch]$NoAutoMerge,
+    [switch]$FullLocal,
     [switch]$WithContainers
 )
 
@@ -31,32 +33,58 @@ try {
         throw "Working tree is clean; nothing to ship."
     }
 
-    if ($WithContainers) {
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1") -WithContainers
-    } else {
-        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1")
+    if (Test-Path -LiteralPath "scripts/verify_low_write.py") {
+        throw "Publish from the reviewed release checkout without workstation tools."
     }
-    if ($LASTEXITCODE -ne 0) {
-        throw "Verification gate failed; aborting ship."
-    }
-
     $currentBranch = (git rev-parse --abbrev-ref HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source branch." }
+    $reviewedHead = (git rev-parse HEAD).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source revision." }
     if ($currentBranch -ne $Branch) {
         git show-ref --verify --quiet "refs/heads/$Branch"
-        if ($LASTEXITCODE -eq 0) {
-            git checkout $Branch
-        } else {
-            git checkout -b $Branch
+        if ($LASTEXITCODE -ne 1) { throw "Open the target branch in its own reviewed checkout before shipping." }
+        $main = (git rev-parse --verify refs/remotes/origin/main).Trim()
+        if ($LASTEXITCODE -ne 0 -or $main -ne $reviewedHead) { throw "Start new branches at the reviewed origin/main revision." }
+    }
+    if (-not $FullLocal -and -not $WithContainers) {
+        $repository = git remote get-url origin
+        if ($LASTEXITCODE -ne 0 -or $repository -notmatch '^(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
+            throw "Cloud verification requires a GitHub origin."
         }
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to switch to branch $Branch"
+        $repo = $Matches[1]
+        $remote = gh api "repos/$repo/branches/main"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot confirm required checks for main." }
+        $branchInfo = $remote | ConvertFrom-Json
+        $required = @($branchInfo.protection.required_status_checks.contexts)
+        foreach ($check in @('unit-and-static','integration-test','formal-tla','frontend-build','secret-scan','high-risk-gate')) {
+            if (-not $branchInfo.protected -or $required -cnotcontains $check) {
+                throw "Missing required check on main: $check"
+            }
+        }
+        $localBase = git rev-parse --verify refs/remotes/origin/main
+        if ($LASTEXITCODE -ne 0 -or $branchInfo.commit.sha -ne $localBase) {
+            throw "Refresh and review origin/main before publishing."
         }
     }
+    $fingerprint = python -B scripts/verify_changed.py --fingerprint
+    if ($LASTEXITCODE -ne 0 -or $fingerprint -notmatch '^[0-9a-f]{64}$') { throw "Cannot identify candidate." }
+    if ($WithContainers) {
+        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1") -WithContainers
+    } elseif ($FullLocal) {
+        & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1")
+    } else {
+        & python -B scripts/verify_changed.py
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Verification gate failed; aborting ship." }
 
-    $activeBranch = (git rev-parse --abbrev-ref HEAD).Trim()
-    if ($activeBranch -in @("main", "master")) {
-        throw "Safety check failed: active branch cannot be $activeBranch"
+    if ($currentBranch -ne $Branch) {
+        git checkout -b $Branch
+        if ($LASTEXITCODE -ne 0) { throw "Cannot create $Branch." }
     }
+    $activeBranch = git rev-parse --abbrev-ref HEAD
+    if ($LASTEXITCODE -ne 0 -or $activeBranch -cne $Branch) { throw "Unexpected checkout after verification." }
+    $activeHead = git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $activeHead -ne $reviewedHead) { throw "Source revision changed during verification." }
 
     git add -A
     if ($LASTEXITCODE -ne 0) {
@@ -64,10 +92,18 @@ try {
     }
     & python -B scripts/check_project_content.py --staged
     if ($LASTEXITCODE -ne 0) { throw "Index contains material that must stay local." }
+    $checked = python -B scripts/verify_changed.py --fingerprint
+    if ($LASTEXITCODE -ne 0 -or $fingerprint -cne $checked) { throw "Candidate changed after validation." }
+    git diff --quiet
+    if ($LASTEXITCODE -ne 0) { throw "Unstaged changes appeared during verification." }
+    $verifiedTree = git write-tree
+    if ($LASTEXITCODE -ne 0) { throw "Unable to identify staged files." }
     git commit -m $Message
     if ($LASTEXITCODE -ne 0) {
         throw "git commit failed"
     }
+    $committedTree = git rev-parse 'HEAD^{tree}'
+    if ($LASTEXITCODE -ne 0 -or $verifiedTree -ne $committedTree) { throw "Commit differs from verified tree. Push stopped." }
     & python -B scripts/check_project_content.py --outgoing
     if ($LASTEXITCODE -ne 0) { throw "Outgoing history contains material that must stay local." }
     git push -u origin $Branch
@@ -98,13 +134,21 @@ try {
             if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
             if ($existing.Count -eq 1) {
                 $prUrl = $existing[0].url
-                if ($existing[0].autoMergeRequest.mergeMethod -eq 'SQUASH') {
+                if ($NoAutoMerge -and $existing[0].autoMergeRequest) {
+                    & gh pr merge $prUrl --disable-auto
+                    if ($LASTEXITCODE -ne 0) { throw "Cannot disable auto-merge for $prUrl" }
+                }
+                if (-not $NoAutoMerge -and $existing[0].autoMergeRequest.mergeMethod -eq 'SQUASH') {
                     Write-Output "Updated PR with squash auto-merge enabled: $prUrl"
                     return
                 }
             } else {
                 $prUrl = (& gh pr create --base main --head $Branch --title $title --body $body)
                 if ($LASTEXITCODE -ne 0) { throw "gh pr create failed" }
+            }
+            if ($NoAutoMerge) {
+                Write-Output "PR ready for manual review: $prUrl"
+                return
             }
             & gh pr merge $prUrl --auto --squash
             if ($LASTEXITCODE -ne 0) {

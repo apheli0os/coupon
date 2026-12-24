@@ -4,14 +4,17 @@ import com.mall.common.config.InternalServiceKey;
 import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.KafkaDurableCredential;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.KafkaDurableReservationStore.ActivityMeta;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationBatch;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationSnapshot;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationState;
 import com.mall.order.domain.entity.SeckillOrder;
+import com.mall.order.domain.model.DurableOrderBatch;
 import com.mall.order.mapper.KafkaDurableRecordMapper;
 import com.mall.order.mapper.KafkaDurableRecordMapper.DurableRecord;
+import com.mall.order.mapper.KafkaDurableRecordMapper.ReplayProof;
 import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
 import io.micrometer.core.instrument.Counter;
@@ -60,12 +63,15 @@ public class KafkaDurableOrderService {
     private final Counter singletonFallbacks;
     private final Counter batchCompletions;
     private final Counter completionFallbacks;
+    private final Counter replayBatches;
     private final Map<String, Counter> metrics = new HashMap<>();
     private final Map<String, Timer> batchPhases = new HashMap<>();
     private final AtomicBoolean combinedReceiptRead = new AtomicBoolean();
     private volatile boolean combinedCheck;
     private volatile boolean batchRedis;
     private volatile boolean sharded;
+    private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
+    private volatile int topicPartitions = KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS;
 
     @Autowired
     void configureCombinedCheck(Environment environment) {
@@ -75,6 +81,23 @@ public class KafkaDurableOrderService {
         combinedReceiptRead.set(singleDatabase
                 && environment.getProperty("mall.order.kafka-durable.combined-receipt-read", Boolean.class, false));
         batchRedis = environment.getProperty("mall.order.kafka-durable.batch-redis", Boolean.class, false);
+        int configuredActivityPartitions = environment.getProperty(
+                "mall.seckill.kafka-durable.activity-partitions", Integer.class,
+                KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS);
+        int configuredTopicPartitions = environment.getProperty(
+                "mall.kafka.topic.partitions", Integer.class,
+                KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS);
+        configurePartitioning(configuredActivityPartitions, configuredTopicPartitions);
+        int limit = environment.getProperty("mall.order.kafka-durable.segment-limit", Integer.class, 16);
+        if (limit > DurableOrderBatch.REDIS_CHUNK && (!combinedCheck || !batchRedis)) {
+            throw new IllegalArgumentException("Large order segments require single-database combined-check and batch-redis");
+        }
+    }
+
+    void configurePartitioning(int activityPartitions, int topicPartitions) {
+        KafkaDurablePartitioning.requireValidActivityPartitions(activityPartitions, topicPartitions);
+        this.activityPartitions = activityPartitions;
+        this.topicPartitions = topicPartitions;
     }
 
     public KafkaDurableOrderService(
@@ -98,6 +121,7 @@ public class KafkaDurableOrderService {
         singletonFallbacks = registry.counter("mall.order.kafka_durable.singleton_fallbacks");
         batchCompletions = registry.counter("mall.order.kafka_durable.batch_completions");
         completionFallbacks = registry.counter("mall.order.kafka_durable.completion_fallbacks");
+        replayBatches = registry.counter("mall.order.kafka_durable.replay_batches");
         registry.gauge("mall.order.kafka_durable.combined_receipt_read", combinedReceiptRead, flag -> flag.get() ? 1.0 : 0.0);
         for (String phase : List.of("prepare", "begin", "check", "allocation", "orders", "finish", "redis")) {
             batchPhases.put(phase, registry.timer("mall.order.kafka_durable.batch.phase", "phase", phase));
@@ -143,8 +167,7 @@ public class KafkaDurableOrderService {
 
     public boolean tryCreateBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records, KafkaOrderTiming.Delivery delivery) {
         var timing = new BatchTiming();
-        if (!combinedCheck || records == null || records.size() < 2 || records.size() > KafkaDurableReservationStore.MAX_BATCH_SIZE
-                || TransactionSynchronizationManager.isActualTransactionActive() || !eligibleBatch(records)) {
+        if (!eligibleBatch(records, false)) {
             return false;
         }
         List<DurableRecord> allocations = new ArrayList<>(records.size());
@@ -181,6 +204,13 @@ public class KafkaDurableOrderService {
     }
 
     private void completeCommittedBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records) {
+        for (int start = 0; start < records.size(); start += DurableOrderBatch.REDIS_CHUNK) {
+            int end = Math.min(records.size(), start + DurableOrderBatch.REDIS_CHUNK);
+            completeChunk(records.subList(start, end));
+        }
+    }
+
+    private void completeChunk(List<ConsumerRecord<String, SeckillOrderMessage>> records) {
         if (batchRedis) {
             var messages = records.stream().map(ConsumerRecord::value).toList();
             try {
@@ -200,7 +230,53 @@ public class KafkaDurableOrderService {
         }
     }
 
-    private boolean eligibleBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records) {
+    public boolean tryReconcileBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records) {
+        if (!batchRedis || !eligibleBatch(records, true)) {
+            return false;
+        }
+        var messages = records.stream().map(ConsumerRecord::value).toList();
+        var proofs = recordMapper.replayProofs(messages);
+        if (proofs.size() != records.size()) {
+            return false;
+        }
+        var indexed = new HashMap<String, ReplayProof>();
+        for (var proof : proofs) {
+            if (indexed.putIfAbsent(proof.orderId(), proof) != null) {
+                return false;
+            }
+        }
+        for (var record : records) {
+            if (!matchesReplay(indexed.get(record.value().getOrderId()), record)) {
+                return false;
+            }
+        }
+        increment(metrics.get("idempotent_replay"), records.size());
+        increment(replayBatches, 1);
+        completeCommittedBatch(records);
+        return true;
+    }
+
+    private static boolean matchesReplay(ReplayProof proof, ConsumerRecord<String, SeckillOrderMessage> record) {
+        var message = record.value();
+        return proof != null && "CREATED".equals(proof.state())
+                && proof.partition() == record.partition() && proof.offset() == record.offset()
+                && message.getOrderId().equals(proof.allocationId())
+                && message.getActivityId() == proof.activityId() && message.getUserId() == proof.userId()
+                && message.getRequestKey().equals(proof.requestKey())
+                && message.getAdmissionEpoch() == proof.epoch() && message.getAllocationSlot() == proof.slot()
+                && message.getAllocationVersion() == proof.version() && message.getAllocationSeq() == proof.sequence()
+                && message.getStockBucket() == proof.bucket() && message.getAllocationSignature().equals(proof.signature())
+                && message.getProductCode().equals(proof.productCode()) && Objects.equals(message.getMerchantId(), proof.merchantId())
+                && message.getQuantity() == proof.quantity() && proof.price() != null && message.getSeckillPrice().compareTo(proof.price()) == 0
+                && proof.orderBucket() == SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET;
+    }
+
+    private boolean eligibleBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records, boolean replay) {
+        if (!combinedCheck || records == null || records.size() < 2 || records.size() != DurableOrderBatch.prefixSize(records.size())
+                || records.size() > DurableOrderBatch.REDIS_CHUNK && !batchRedis
+                || TransactionSynchronizationManager.isActualTransactionActive()) {
+            return false;
+        }
         var first = records.get(0);
         if (first == null || first.topic() == null || first.topic().isBlank() || first.partition() < 0
                 || first.value() == null || first.value().getActivityId() == null) {
@@ -222,29 +298,40 @@ public class KafkaDurableOrderService {
                     || !orders.add(message.getOrderId()) || !slots.add(message.getAllocationSlot())) {
                 return false;
             }
+            if (activityPartitions > 1 && !KafkaDurablePartitioning.matchesOwnership(
+                    activityId, message.getUserId(), message.getAllocationSlot(), record.partition(),
+                    activityPartitions, topicPartitions)) {
+                return false;
+            }
             previousOffset = record.offset();
         }
         try {
-            var batch = batchRedis ? reservations.readBatch(activityId,
-                    records.stream().map(row -> row.value().getOrderId()).toList()) : null;
-            if (batchRedis && (batch == null || batch.snapshots().size() != records.size())) {
-                return false;
-            }
-            ActivityMeta meta = batch == null ? reservations.readMeta(activityId) : batch.meta();
-            if (meta == null || !"redis-kafka-durable".equals(meta.mode()) || meta.totalStock() < 1
-                    || meta.runId() == null || meta.runId().isBlank()) {
-                return false;
-            }
-            for (int i = 0; i < records.size(); i++) {
-                var record = records.get(i);
-                var snapshot = batch == null ? reservations.findReservation(activityId, record.value().getOrderId())
-                        : batch.snapshots().get(i);
-                if (!matchesBatchSnapshot(record, snapshot, meta)) {
+            ActivityMeta meta = null;
+            for (int start = 0; start < records.size(); start += DurableOrderBatch.REDIS_CHUNK) {
+                int end = Math.min(start + DurableOrderBatch.REDIS_CHUNK, records.size());
+                var chunk = records.subList(start, end);
+                var batch = batchRedis ? reservations.readBatch(activityId,
+                        chunk.stream().map(row -> row.value().getOrderId()).toList()) : null;
+                if (batchRedis && (batch == null || batch.snapshots() == null || batch.snapshots().size() != chunk.size())) {
                     return false;
                 }
-            }
-            if (batch != null) {
-                increment(pipelinedReads, 1);
+                ActivityMeta observed = batch == null ? reservations.readMeta(activityId) : batch.meta();
+                if (observed == null || !"redis-kafka-durable".equals(observed.mode()) || observed.totalStock() < 1
+                        || observed.runId() == null || observed.runId().isBlank() || meta != null && !meta.equals(observed)) {
+                    return false;
+                }
+                meta = observed;
+                for (int i = 0; i < chunk.size(); i++) {
+                    var record = chunk.get(i);
+                    var snapshot = batch == null ? reservations.findReservation(activityId, record.value().getOrderId())
+                            : batch.snapshots().get(i);
+                    if (!matchesBatchSnapshot(record, snapshot, meta, replay)) {
+                        return false;
+                    }
+                }
+                if (batch != null) {
+                    increment(pipelinedReads, 1);
+                }
             }
         } catch (DataAccessException | IllegalStateException unavailable) {
             return false;
@@ -253,7 +340,7 @@ public class KafkaDurableOrderService {
     }
 
     private static boolean matchesBatchSnapshot(ConsumerRecord<String, SeckillOrderMessage> record,
-            ReservationSnapshot snapshot, ActivityMeta meta) {
+            ReservationSnapshot snapshot, ActivityMeta meta, boolean replay) {
         var message = record.value();
         if (message.getProductCode() == null || message.getProductCode().isBlank()
                 || message.getQuantity() == null || message.getQuantity() < 1 || message.getSeckillPrice() == null
@@ -264,9 +351,13 @@ public class KafkaDurableOrderService {
                 || reservationConflict(snapshot, meta, message) != null) {
             return false;
         }
-        return snapshot.state() == ReservationState.RESERVED_PENDING && snapshot.partition() == -1 && snapshot.offset() == -1
-                || snapshot.state() == ReservationState.KAFKA_ACKED && snapshot.partition() == record.partition()
-                && snapshot.offset() == record.offset();
+        boolean pending = snapshot.partition() == -1 && snapshot.offset() == -1;
+        boolean original = snapshot.partition() == record.partition() && snapshot.offset() == record.offset();
+        if (replay && snapshot.state() == ReservationState.ORDER_CREATED) {
+            return pending || original;
+        }
+        return snapshot.state() == ReservationState.RESERVED_PENDING && pending
+                || snapshot.state() == ReservationState.KAFKA_ACKED && original;
     }
 
     private boolean insertFreshBatch(List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
@@ -328,6 +419,12 @@ public class KafkaDurableOrderService {
         if (!signatureValid) {
             recordMetric("invalid_credential");
             quarantineMessage(message, partition, offset, "INVALID_ALLOCATION_SIGNATURE");
+            pauseActivitySafely(activityId);
+            return Outcome.QUARANTINED;
+        }
+        if (activityPartitions > 1 && !KafkaDurablePartitioning.matchesOwnership(
+                activityId, userId, message.getAllocationSlot(), partition, activityPartitions, topicPartitions)) {
+            quarantineMessage(message, partition, offset, "PARTITION_OWNERSHIP_CONFLICT");
             pauseActivitySafely(activityId);
             return Outcome.QUARANTINED;
         }
@@ -468,20 +565,24 @@ public class KafkaDurableOrderService {
                     return null;
                 }
             }
+            boolean inserted = false;
             try {
                 if (insertCreatedRecord(message, partition, offset) != 1) {
                     throw new IllegalStateException("Unexpected durable allocation insert count");
                 }
+                inserted = true;
                 insertOrderIfAbsent(message, fresh);
                 return missingReservation ? Outcome.MISSING_RESERVATION_RECOVERED : Outcome.CREATED;
+            } catch (OrderTermsConflict conflict) {
+                tx.setRollbackOnly();
+                conflictReason[0] = "ORDER_ID_IDENTITY_CONFLICT";
+                return null;
             } catch (DuplicateKeyException duplicate) {
-                DurableRecord concurrent = recordMapper.findByOrderId(orderId);
+                DurableRecord concurrent = inserted ? null : recordMapper.findByOrderId(orderId);
                 if (concurrent != null && matchesIdentity(concurrent, message)) {
                     return reconcileExistingRecord(concurrent, message, delivery, conflictReason);
                 }
-                if (tx != null) {
-                    tx.setRollbackOnly();
-                }
+                tx.setRollbackOnly();
                 conflictReason[0] = "ALLOCATION_CONFLICT";
                 return null;
             }
@@ -584,6 +685,14 @@ public class KafkaDurableOrderService {
         return delivery.missing() ? Outcome.MISSING_RESERVATION_RECOVERED : Outcome.CREATED;
     }
 
+    private static final class OrderTermsConflict extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        OrderTermsConflict() {
+            super("Committed allocation and order disagree");
+        }
+    }
+
     private static void verifyOrder(SeckillOrder order, SeckillOrderMessage message) {
         if (order == null || !Objects.equals(order.getActivityId(), message.getActivityId())
                 || !Objects.equals(order.getUserId(), message.getUserId())
@@ -594,7 +703,7 @@ public class KafkaDurableOrderService {
                 || !Objects.equals(order.getQuantity(), message.getQuantity())
                 || order.getSeckillPrice() == null || message.getSeckillPrice() == null
                 || order.getSeckillPrice().compareTo(message.getSeckillPrice()) != 0) {
-            throw new IllegalStateException("Committed allocation and order disagree");
+            throw new OrderTermsConflict();
         }
     }
 

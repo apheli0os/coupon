@@ -218,6 +218,76 @@ spring:
                 redis-rate-limiter.replenishRate: 100
                 redis-rate-limiter.burstCapacity: 200
                 key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: orderServiceCb
+                fallbackUri: forward:/fallback/order
+                statusCodes:
+                  - 500
+                  - 502
+                  - 503
+                  - 504
+        - id: coupon-catalog-route
+          order: -10
+          uri: lb://mall-coupon-service
+          predicates:
+            - Path=/api/coupon/templates
+            - Method=GET
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 150
+                redis-rate-limiter.burstCapacity: 300
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: couponCatalogCb
+                fallbackUri: forward:/fallback/coupon
+                statusCodes: [500, 502, 503, 504]
+        - id: seckill-catalog-route
+          order: -10
+          uri: lb://mall-seckill-service
+          predicates:
+            - Path=/api/seckill/activities
+            - Method=GET
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 150
+                redis-rate-limiter.burstCapacity: 300
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: seckillCatalogCb
+                fallbackUri: forward:/fallback/seckill
+                statusCodes: [500, 502, 503, 504]
+        - id: order-export-route
+          order: -10
+          uri: lb://mall-order-service
+          predicates:
+            - Path=/api/orders/admin/exports/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 100
+                redis-rate-limiter.burstCapacity: 200
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: orderExportCb
+                fallbackUri: forward:/fallback/order
+                statusCodes: [500, 502, 503, 504]
+        - id: order-admin-route
+          order: -5
+          uri: lb://mall-order-service
+          predicates:
+            - Path=/api/orders/admin/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 100
+                redis-rate-limiter.burstCapacity: 200
+                key-resolver: "#{@userKeyResolver}"
             - name: LatencyAdmission
               args:
                 enabled: ${GATEWAY_ADAPTIVE_ENABLED:true}
@@ -230,7 +300,7 @@ spring:
                 target: ${GATEWAY_ADAPTIVE_ADMIN_TARGET:100ms}
             - name: CircuitBreaker
               args:
-                name: orderServiceCb
+                name: orderAdminCb
                 fallbackUri: forward:/fallback/order
                 statusCodes:
                   - 500

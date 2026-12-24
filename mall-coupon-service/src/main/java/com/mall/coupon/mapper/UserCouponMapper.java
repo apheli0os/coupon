@@ -57,6 +57,10 @@ public interface UserCouponMapper extends BaseMapper<UserCoupon> {
             "WHERE order_id = #{orderId} AND status = 1")
     int refundByOrderId(@Param("orderId") String orderId);
 
+    @Select("<script>SELECT user_id FROM user_coupon WHERE order_id=#{orderId} AND status=1 "
+            + "<if test='userId != null'>AND user_id=#{userId}</if> LIMIT 1</script>")
+    List<Long> usedOwners(@Param("userId") Long userId, @Param("orderId") String orderId);
+
     @Select("SELECT DISTINCT user_id FROM user_coupon WHERE order_id = #{orderId} AND status = 1")
     List<Long> selectUsedUserIdsByOrderId(@Param("orderId") String orderId);
 

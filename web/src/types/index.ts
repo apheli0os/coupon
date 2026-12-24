@@ -206,8 +206,14 @@ export interface PayConfirmedRequest {
   expectedCouponId: string
 }
 
+export interface PaymentReceipt {
+  orderId: string
+  paymentStatus: 'CAPTURED'
+  merchantStatus: 'PENDING' | 'PAID'
+}
+
 export const COUPON_STATUS: Record<number, string> = { 0: '草稿', 1: '进行中', 2: '已结束' }
 export const COUPON_TARGET: Record<number, string> = { 0: '全场通用', 1: '指定商品' }
 export const USER_COUPON_STATUS: Record<number, string> = { 0: '未使用', 1: '已使用', 2: '已过期', 3: '锁定中' }
 export const ACTIVITY_STATUS: Record<number, string> = { 0: '未发布', 1: '进行中', 2: '已结束' }
-export const ORDER_STATUS: Record<number, string> = { 0: '待支付', 1: '已支付', 2: '已取消' }
+export const ORDER_STATUS: Record<number, string> = { 0: '待支付', 1: '已支付', 2: '已取消', 3: '已扣款待入账' }

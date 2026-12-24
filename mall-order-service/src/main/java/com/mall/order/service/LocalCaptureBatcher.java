@@ -3,17 +3,20 @@ package com.mall.order.service;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.service.LocalPaymentTransactions.ConfirmedCapture;
+import com.mall.order.service.LocalPaymentTransactions.PostingAction;
+import com.mall.order.service.OrderShardRouting.ShardKey;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.core.env.Environment;
-import org.springframework.core.env.Profiles;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -28,21 +31,34 @@ final class LocalCaptureBatcher {
 
     private enum Turn { LEAD, SINGLE, COMMITTED }
 
+    private enum Mode { LEGACY, CONFIRMED, DEFERRED }
+
     private static final class Ticket {
+        final Mode mode;
+        final ShardKey shard;
         final Delivery delivery;
         final ConfirmedPayment confirmation;
         final long start = System.nanoTime();
         final CompletableFuture<Turn> turn = new CompletableFuture<>();
+        volatile PostingAction action;
 
-        Ticket(Delivery delivery, ConfirmedPayment confirmation) {
+        Ticket(Mode mode, ShardKey shard, Delivery delivery, ConfirmedPayment confirmation) {
+            this.mode = mode;
+            this.shard = shard;
             this.delivery = delivery;
             this.confirmation = confirmation;
         }
     }
 
+    private static final class Lane {
+        final ArrayDeque<Ticket> waiting = new ArrayDeque<>();
+        int activeWorkers;
+    }
+
     private final LocalPaymentTransactions transactions;
-    private final ArrayDeque<Ticket> waiting = new ArrayDeque<>();
+    private final Map<ShardKey, Lane> lanes = new HashMap<>();
     private final boolean enabled;
+    private final boolean sharded;
     private final int workers;
     private final long waitMillis;
     private final Counter committed;
@@ -55,31 +71,37 @@ final class LocalCaptureBatcher {
     private final Counter timeoutExit;
     private final Counter interruptedExit;
     private final Timer queue;
-    private int activeWorkers;
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry) {
-        this(transactions, !environment.acceptsProfiles(Profiles.of("sharding"))
-                && environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false),
-                registry, WAIT_MILLIS, configuredWorkers(environment));
+        this(transactions, OrderShardRouting.shardGroupedEnabled(environment)
+                        && environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false),
+                OrderShardRouting.sharded(environment), registry, WAIT_MILLIS, configuredWorkers(environment));
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis) {
-        this(transactions, enabled, registry, waitMillis, 1);
+        this(transactions, enabled, false, registry, waitMillis, 1);
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis, int workers) {
+        this(transactions, enabled, false, registry, waitMillis, workers);
+    }
+
+    LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
+                        MeterRegistry registry, long waitMillis, int workers) {
         if (workers != 1 && workers != 2) {
             throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         }
         if (workers == 2 && !enabled) {
-            throw new IllegalArgumentException("Two payment capture workers require capture batches and a non-sharded profile");
+            throw new IllegalArgumentException("Two payment capture workers require capture batches and an eligible profile");
         }
         this.transactions = transactions;
         this.enabled = enabled;
+        this.sharded = sharded;
         this.workers = enabled ? workers : 0;
         this.waitMillis = waitMillis;
         registry.gauge(METRIC + "enabled", this, batcher -> batcher.enabled ? 1.0 : 0.0);
         registry.gauge(METRIC + "workers", this, batcher -> batcher.workers);
+        registry.gauge(METRIC + "shard_grouped", this, batcher -> batcher.enabled && batcher.sharded ? 1.0 : 0.0);
         committed = registry.counter(METRIC + "batches");
         batched = registry.counter(METRIC + "batched");
         singles = registry.counter(METRIC + "singles");
@@ -104,19 +126,23 @@ final class LocalCaptureBatcher {
     }
 
     void capture(long userId, String orderId) {
-        submit(userId, orderId, null);
+        submit(Mode.LEGACY, userId, orderId, null);
     }
 
     void captureConfirmed(long userId, String orderId, ConfirmedPayment confirmation) {
-        submit(userId, orderId, Objects.requireNonNull(confirmation));
+        submit(Mode.CONFIRMED, userId, orderId, Objects.requireNonNull(confirmation));
     }
 
-    private void submit(long userId, String orderId, ConfirmedPayment confirmation) {
+    PostingAction captureForDelivery(long userId, String orderId, ConfirmedPayment confirmation) {
+        return submit(Mode.DEFERRED, userId, orderId, Objects.requireNonNull(confirmation));
+    }
+
+    private PostingAction submit(Mode mode, long userId, String orderId, ConfirmedPayment confirmation) {
         if (!enabled || TransactionSynchronizationManager.isActualTransactionActive()) {
-            single(userId, orderId, confirmation);
-            return;
+            return single(mode, userId, orderId, confirmation);
         }
-        var ticket = new Ticket(new Delivery(userId, orderId), confirmation);
+        ShardKey shard = OrderShardRouting.tableKey(sharded, userId);
+        var ticket = new Ticket(mode, shard, new Delivery(userId, orderId), confirmation);
         Turn turn = enqueue(ticket);
         if (turn == Turn.SINGLE) {
             recordWait(ticket, System.nanoTime());
@@ -135,29 +161,37 @@ final class LocalCaptureBatcher {
             }
         }
         if (turn == Turn.SINGLE) {
-            single(userId, orderId, confirmation);
+            return single(mode, userId, orderId, confirmation);
         }
+        return ticket.action;
     }
 
-    private void single(long userId, String orderId, ConfirmedPayment confirmation) {
-        if (confirmation == null) {
+    private PostingAction single(Mode mode, long userId, String orderId, ConfirmedPayment confirmation) {
+        PostingAction result;
+        if (mode == Mode.LEGACY) {
             transactions.capture(userId, orderId, null);
-        } else {
+            result = null;
+        } else if (mode == Mode.CONFIRMED) {
             transactions.captureConfirmed(userId, orderId, confirmation.payAmount(), confirmation.couponId());
+            result = null;
+        } else {
+            result = transactions.captureForDelivery(userId, orderId, confirmation);
         }
         count(singles, 1);
+        return result;
     }
 
     private synchronized Turn enqueue(Ticket ticket) {
-        if (activeWorkers < workers) {
-            activeWorkers++;
+        Lane lane = lanes.computeIfAbsent(ticket.shard, ignored -> new Lane());
+        if (lane.activeWorkers < workers) {
+            lane.activeWorkers++;
             return Turn.LEAD;
         }
-        if (waiting.size() >= QUEUE_LIMIT) {
+        if (lane.waiting.size() >= QUEUE_LIMIT) {
             count(bypass, 1);
             return Turn.SINGLE;
         }
-        waiting.addLast(ticket);
+        lane.waiting.addLast(ticket);
         return null;
     }
 
@@ -185,15 +219,24 @@ final class LocalCaptureBatcher {
     }
 
     private synchronized boolean withdraw(Ticket ticket) {
-        return waiting.remove(ticket);
+        Lane lane = lanes.get(ticket.shard);
+        if (lane == null || !lane.waiting.remove(ticket)) {
+            return false;
+        }
+        if (lane.activeWorkers == 0 && lane.waiting.isEmpty()) {
+            lanes.remove(ticket.shard, lane);
+        }
+        return true;
     }
 
     private synchronized List<Ticket> take(Ticket leader) {
         var batch = new ArrayList<Ticket>(BATCH_LIMIT);
         batch.add(leader);
-        while (batch.size() < BATCH_LIMIT && !waiting.isEmpty()
-                && (leader.confirmation == null) == (waiting.getFirst().confirmation == null)) {
-            batch.add(waiting.removeFirst());
+        Lane lane = lanes.get(leader.shard);
+        if (lane != null) {
+            while (batch.size() < BATCH_LIMIT && !lane.waiting.isEmpty() && leader.mode == lane.waiting.getFirst().mode) {
+                batch.add(lane.waiting.removeFirst());
+            }
         }
         return batch;
     }
@@ -206,16 +249,27 @@ final class LocalCaptureBatcher {
                 recordWait(ticket, selectedAt);
             }
             if (batch.size() == 1) {
-                single(leader.delivery.userId(), leader.delivery.orderId(), leader.confirmation);
+                leader.action = single(leader.mode, leader.delivery.userId(), leader.delivery.orderId(), leader.confirmation);
                 return Turn.COMMITTED;
             }
-            boolean success = leader.confirmation == null
-                    ? transactions.captureBatch(batch.stream().map(ticket -> ticket.delivery).toList())
-                    : transactions.captureConfirmedBatch(batch.stream()
-                            .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList());
+            boolean success;
+            if (leader.mode == Mode.LEGACY) {
+                success = transactions.captureBatch(batch.stream().map(ticket -> ticket.delivery).toList());
+            } else if (leader.mode == Mode.CONFIRMED) {
+                success = transactions.captureConfirmedBatch(batch.stream()
+                        .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList());
+            } else {
+                success = transactions.captureForDeliveryBatch(batch.stream()
+                        .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList());
+            }
             if (success) {
                 count(committed, 1);
                 count(batched, batch.size());
+                if (leader.mode == Mode.DEFERRED) {
+                    for (Ticket ticket : batch) {
+                        ticket.action = PostingAction.PUBLISH;
+                    }
+                }
             } else {
                 count(fallback, batch.size());
             }
@@ -233,21 +287,36 @@ final class LocalCaptureBatcher {
             }
             throw failure;
         } finally {
-            handoff();
+            handoff(leader.shard);
         }
     }
 
-    private synchronized void handoff() {
-        Ticket next = waiting.pollFirst();
+    private synchronized void handoff(ShardKey shard) {
+        Lane lane = lanes.get(shard);
+        if (lane == null) {
+            return;
+        }
+        Ticket next = lane.waiting.pollFirst();
         if (next == null) {
-            activeWorkers--;
+            lane.activeWorkers--;
+            if (lane.activeWorkers == 0) {
+                lanes.remove(shard, lane);
+            }
         } else {
             next.turn.complete(Turn.LEAD);
         }
     }
 
     synchronized int queued() {
-        return waiting.size();
+        int total = 0;
+        for (Lane lane : lanes.values()) {
+            total += lane.waiting.size();
+        }
+        return total;
+    }
+
+    synchronized int activeLanes() {
+        return lanes.size();
     }
 
     private void recordWait(Ticket ticket, long selectedAt) {

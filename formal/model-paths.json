@@ -1,252 +1,1114 @@
 {
+  "perf/chain": {
+    "start-apps.ps1": [
+      "ServiceAdmissionPolicy"
+    ]
+  },
   "mall-common/src/main/resources/lua": {
-    "coupon_claim.lua": ["CouponClaimRecovery", "CouponLifecycle"],
-    "coupon_claim_due.lua": ["CouponClaimRecoveryQueue"],
-    "coupon_claim_resolve.lua": ["CouponClaimRecovery", "CouponClaimRecoveryQueue"],
-    "coupon_claim_retry.lua": ["CouponClaimRecoveryQueue"],
-    "coupon_claim_reindex.lua": ["CouponClaimRecoveryQueue"],
-    "coupon_expire_compensate.lua": ["CouponLifecycle"],
-    "coupon_publish.lua": ["ActivityTemplateLifecycle", "CouponClaimRecovery", "CouponStockIncrease"],
-    "coupon_reconcile_stock.lua": ["StockReconcileDebounce", "CouponStockIncrease"],
-    "coupon_rollback.lua": ["CouponClaimRecovery", "CouponLifecycle"],
-    "coupon_stock_incr_if_present.lua": ["ActivityTemplateLifecycle", "CouponStockIncrease"],
-    "seckill.lua": ["SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery"],
-    "seckill_admission_cutover.lua": ["LegacyAdmissionCutover", "LegacyCancellation"],
-    "seckill_admission_projection.lua": ["SeckillAdmission", "ManagedPreheat"],
-    "seckill_cancel_rollback.lua": ["SeckillProtocol", "LegacyCancellation", "LegacyBatchReturn"],
-    "seckill_expire_compensate.lua": ["SeckillReservationRecovery", "SeckillProtocol"],
-    "seckill_publish.lua": ["ActivityTemplateLifecycle", "ManagedPreheat", "SharedSkuInventory"],
-    "seckill_receipt_archived.lua": ["SeckillReservationRecovery"],
-    "seckill_receipt_archived_batch.lua": ["SeckillReservationRecovery"],
-    "seckill_recovery_register.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_claim.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_claim_batch.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_claim_due_batch.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_complete.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_complete_batch.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_due.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_quarantine.lua": ["SeckillReservationRecovery"],
-    "seckill_reservation_resolve.lua": ["SeckillReservationRecovery"],
-    "seckill_rollback.lua": ["SeckillProtocol", "SeckillReservationRecovery"],
-    "seckill_sold_state.lua": ["SeckillProtocol", "SharedSkuInventory"],
-    "token_claim.lua": ["CouponLifecycle", "SeckillProtocol", "SeckillReservationRecovery"],
-    "coupon_issue_hold.lua": ["CouponIssueCommit"],
-    "coupon_issue_hold_batch.lua": ["CouponIssueCommit"],
-    "seckill_kafka_durable.lua": ["KafkaDurableClose", "RedisKafkaDurable", "RedisKafkaDurableBatch", "OrderedSegmentRecovery"]
+    "coupon_claim.lua": [
+      "CouponClaimRecovery",
+      "CouponLifecycle"
+    ],
+    "coupon_claim_due.lua": [
+      "CouponClaimRecoveryQueue"
+    ],
+    "coupon_claim_resolve.lua": [
+      "CouponClaimRecovery",
+      "CouponClaimRecoveryQueue"
+    ],
+    "coupon_claim_retry.lua": [
+      "CouponClaimRecoveryQueue"
+    ],
+    "coupon_claim_reindex.lua": [
+      "CouponClaimRecoveryQueue"
+    ],
+    "coupon_expire_compensate.lua": [
+      "CouponLifecycle"
+    ],
+    "coupon_publish.lua": [
+      "ActivityTemplateLifecycle",
+      "CouponClaimRecovery",
+      "CouponStockIncrease"
+    ],
+    "coupon_reconcile_stock.lua": [
+      "StockReconcileDebounce",
+      "CouponStockIncrease"
+    ],
+    "coupon_rollback.lua": [
+      "CouponClaimRecovery",
+      "CouponLifecycle"
+    ],
+    "coupon_stock_incr_if_present.lua": [
+      "ActivityTemplateLifecycle",
+      "CouponStockIncrease"
+    ],
+    "seckill.lua": [
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillReservationRecovery"
+    ],
+    "seckill_admission_cutover.lua": [
+      "LegacyAdmissionCutover",
+      "LegacyCancellation"
+    ],
+    "seckill_admission_projection.lua": [
+      "SeckillAdmission",
+      "ManagedPreheat"
+    ],
+    "seckill_cancel_rollback.lua": [
+      "SeckillProtocol",
+      "LegacyCancellation",
+      "LegacyBatchReturn"
+    ],
+    "seckill_expire_compensate.lua": [
+      "SeckillReservationRecovery",
+      "SeckillProtocol"
+    ],
+    "seckill_publish.lua": [
+      "ActivityTemplateLifecycle",
+      "ManagedPreheat",
+      "SharedSkuInventory"
+    ],
+    "seckill_receipt_archived.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_receipt_archived_batch.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_recovery_register.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_claim.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_claim_batch.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_claim_due_batch.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_complete.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_complete_batch.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_due.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_quarantine.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_reservation_resolve.lua": [
+      "SeckillReservationRecovery"
+    ],
+    "seckill_rollback.lua": [
+      "SeckillProtocol",
+      "SeckillReservationRecovery"
+    ],
+    "seckill_sold_state.lua": [
+      "SeckillProtocol",
+      "SharedSkuInventory"
+    ],
+    "token_claim.lua": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "SeckillReservationRecovery"
+    ],
+    "coupon_issue_hold.lua": [
+      "CouponIssueCommit"
+    ],
+    "coupon_issue_hold_batch.lua": [
+      "CouponIssueCommit"
+    ],
+    "seckill_kafka_durable.lua": [
+      "KafkaDurableClose",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "OrderedSegmentRecovery",
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
+    ]
   },
   "mall-common/src/main/java/com/mall/common": {
-    "util/IdGenerator.java": ["WorkerSlotLease"],
-    "util/PendingAgeCorrelator.java": ["ReceiptBackpressure", "CouponIssueCommit", "ClockRollbackBacklog"],
-    "message/PurchaseGroups.java": ["DeliveryCoverage"],
-    "message/AdmissionOwner.java": ["OrderShardCutover"],
-    "message/LegacyStockReturn.java": ["LegacyBatchReturn"],
-    "message/OrderFailureProtocol.java": ["SeckillDlqReplay"],
-    "constants/CommonConstant.java": ["CouponLifecycle", "SeckillProtocol", "SeckillAdmission", "RefundDlqRegistry", "OrderPaymentDeadline", "CouponIssueCommit", "RedisKafkaDurable"],
-    "constants/RedisKey.java": ["CouponClaimRecoveryQueue", "CouponLifecycle", "CouponClaimRecovery", "SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "LegacyAdmissionCutover", "LegacyCancellation", "GatewayRouteQuota", "CouponStockIncrease", "CouponIssueCommit", "RedisKafkaDurable"],
-    "idempotent/NoDuplicateSubmitAspect.java": ["ActivityTemplateLifecycle", "SeckillProtocol", "LocalChannelPayment"],
-    "kafka/KafkaTransactionConfig.java": ["CouponLifecycle", "SeckillProtocol", "SeckillAdmission"],
-    "kafka/KafkaTransactionTemplate.java": ["CouponLifecycle", "SeckillProtocol", "SeckillAdmission"],
-    "message/CouponClaimMessage.java": ["CouponClaimRecovery", "CouponLifecycle", "CouponIssueCommit", "MessageOrigin"],
-    "message/CouponLockRequest.java": ["CouponLifecycle", "SettlementSweep", "MerchantCouponRefund"],
-    "message/CouponLockResult.java": ["CouponLifecycle", "SettlementSweep", "MerchantCouponRefund"],
-    "message/CouponUnlockRequest.java": ["CouponLifecycle", "SettlementSweep", "MerchantCouponRefund"],
-    "message/OrderPaidMessage.java": ["CouponLifecycle", "SeckillProtocol", "LocalChannelPayment", "SettlementSweep"],
-    "message/OrderRefundedMessage.java": ["RefundDlqRegistry", "RefundWalletVisibility", "MerchantCouponRefund"],
-    "message/OrderTimeoutMessage.java": ["OrderPaymentDeadline", "SeckillProtocol"],
-    "message/RefundCouponBinding.java": ["RefundDlqRegistry", "RefundWalletVisibility", "MerchantCouponRefund"],
-    "message/KafkaDurableReceiptView.java": ["RedisKafkaDurable"],
-    "message/SeckillOrderMessage.java": ["SeckillAdmission", "SeckillProtocol", "SeckillDlqReplay", "SeckillReservationRecovery", "MessageOrigin", "RedisKafkaDurable"],
-    "seckill/KafkaDurableCredential.java": ["RedisKafkaDurable"],
-    "seckill/KafkaDurableReservationStore.java": ["KafkaDurableClose", "RedisKafkaDurable", "RedisKafkaDurableBatch", "OrderedSegmentRecovery"],
-    "seckill/ReleaseReason.java": ["SeckillAdmission", "SeckillProtocol", "SeckillReservationRecovery", "LegacyCancellation"],
-    "seckill/SeckillReservationStore.java": ["SeckillAdmission", "SeckillProtocol", "SeckillReservationRecovery"],
-    "util/LuaScriptExecutor.java": ["CouponLifecycle", "SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "RedisKafkaDurable"],
-    "cache/MultiLevelCache.java": ["CacheFillFence"],
-    "cache/ConditionalCacheWrites.java": ["CacheFillFence"],
-    "trace/TraceKafkaProducerInterceptor.java": ["MessageOrigin"],
-    "trace/TraceIdSupport.java": ["MessageOrigin"],
-    "config/LocalAdmissionLimit.java": ["ServiceAdmissionPolicy"]
+    "util/IdGenerator.java": [
+      "WorkerSlotLease"
+    ],
+    "util/PendingAgeCorrelator.java": [
+      "ReceiptBackpressure",
+      "CouponIssueCommit",
+      "ClockRollbackBacklog"
+    ],
+    "message/PurchaseGroups.java": [
+      "DeliveryCoverage"
+    ],
+    "message/AdmissionOwner.java": [
+      "OrderShardCutover"
+    ],
+    "message/LegacyStockReturn.java": [
+      "LegacyBatchReturn"
+    ],
+    "message/OrderFailureProtocol.java": [
+      "SeckillDlqReplay"
+    ],
+    "constants/CommonConstant.java": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "RefundDlqRegistry",
+      "OrderPaymentDeadline",
+      "CouponIssueCommit",
+      "RedisKafkaDurable"
+    ],
+    "constants/RedisKey.java": [
+      "CouponClaimRecoveryQueue",
+      "CouponLifecycle",
+      "CouponClaimRecovery",
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillReservationRecovery",
+      "LegacyAdmissionCutover",
+      "LegacyCancellation",
+      "GatewayRouteQuota",
+      "CouponStockIncrease",
+      "CouponIssueCommit",
+      "RedisKafkaDurable"
+    ],
+    "idempotent/NoDuplicateSubmitAspect.java": [
+      "ActivityTemplateLifecycle",
+      "SeckillProtocol",
+      "LocalChannelPayment",
+      "SubmitRelease"
+    ],
+    "kafka/KafkaTransactionConfig.java": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "SeckillAdmission"
+    ],
+    "kafka/KafkaTransactionTemplate.java": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "SeckillAdmission"
+    ],
+    "message/CouponClaimMessage.java": [
+      "CouponClaimRecovery",
+      "CouponLifecycle",
+      "CouponIssueCommit",
+      "MessageOrigin"
+    ],
+    "message/CouponLockRequest.java": [
+      "CouponLifecycle",
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "message/CouponLockResult.java": [
+      "CouponLifecycle",
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "message/CouponUnlockRequest.java": [
+      "CouponLifecycle",
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "message/OrderPaidMessage.java": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "LocalChannelPayment",
+      "SettlementSweep"
+    ],
+    "message/OrderRefundedMessage.java": [
+      "RefundDlqRegistry",
+      "RefundWalletVisibility",
+      "MerchantCouponRefund"
+    ],
+    "message/OrderTimeoutMessage.java": [
+      "OrderPaymentDeadline",
+      "SeckillProtocol"
+    ],
+    "message/RefundCouponBinding.java": [
+      "RefundDlqRegistry",
+      "RefundWalletVisibility",
+      "MerchantCouponRefund"
+    ],
+    "message/KafkaDurableReceiptView.java": [
+      "RedisKafkaDurable"
+    ],
+    "message/SeckillOrderMessage.java": [
+      "SeckillAdmission",
+      "SeckillProtocol",
+      "SeckillDlqReplay",
+      "SeckillReservationRecovery",
+      "MessageOrigin",
+      "RedisKafkaDurable"
+    ],
+    "seckill/KafkaDurableCredential.java": [
+      "RedisKafkaDurable",
+      "PartitionedSeckillOwnership"
+    ],
+    "seckill/KafkaDurableReservationStore.java": [
+      "KafkaDurableClose",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "OrderedSegmentRecovery",
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
+    ],
+    "seckill/ReleaseReason.java": [
+      "SeckillAdmission",
+      "SeckillProtocol",
+      "SeckillReservationRecovery",
+      "LegacyCancellation"
+    ],
+    "seckill/SeckillReservationStore.java": [
+      "SeckillAdmission",
+      "SeckillProtocol",
+      "SeckillReservationRecovery"
+    ],
+    "util/LuaScriptExecutor.java": [
+      "CouponLifecycle",
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillReservationRecovery",
+      "RedisKafkaDurable"
+    ],
+    "cache/MultiLevelCache.java": [
+      "CacheFillFence"
+    ],
+    "cache/ConditionalCacheWrites.java": [
+      "CacheFillFence"
+    ],
+    "trace/TraceKafkaProducerInterceptor.java": [
+      "MessageOrigin"
+    ],
+    "trace/TraceIdSupport.java": [
+      "MessageOrigin"
+    ],
+    "config/LocalAdmissionLimit.java": [
+      "ServiceAdmissionPolicy"
+    ],
+    "message/PaymentCapturedMessage.java": [
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
+    ],
+    "seckill/KafkaDurablePartitioning.java": [
+      "PartitionedSeckillOwnership",
+      "RedisKafkaDurable"
+    ]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
-    "cache/CouponTemplateBloomFilter.java": ["TemplateBloomWarmup"],
-    "cache/UserCouponCacheService.java": ["CouponLifecycle", "RefundWalletVisibility", "CacheFillFence", "WalletEmptyRead"],
-    "config/KafkaTopicConfig.java": ["CouponLifecycle", "RefundDlqRegistry", "CouponIssueCommit"],
-    "config/RefundDeadLetterPublisher.java": ["RefundDlqRegistry"],
-    "config/RefundKafkaConfig.java": ["RefundDlqRegistry"],
-    "config/RefundRecordConverter.java": ["RefundDlqRegistry", "MerchantCouponRefund"],
-    "config/ShardingDataSourceConfig.java": ["MysqlPrimaryRecovery", "OrderShardCutover"],
-    "consumer/CouponClaimConsumer.java": ["CouponClaimRecovery", "CouponLifecycle", "CouponIssueCommit"],
-    "consumer/OrderCancelCouponRefundConsumer.java": ["CouponLifecycle", "SettlementSweep", "MerchantCouponRefund"],
-    "consumer/OrderPaidCouponSettleConsumer.java": ["CouponLifecycle", "SettlementSweep", "MerchantCouponRefund"],
-    "consumer/OrderRefundedCouponConsumer.java": ["RefundDlqRegistry", "RefundWalletVisibility", "MerchantCouponRefund"],
-    "domain/entity/CouponSettlement.java": ["SettlementSweep", "MerchantCouponRefund"],
-    "domain/entity/CouponTemplate.java": ["ActivityTemplateLifecycle"],
-    "domain/entity/UserCoupon.java": ["CouponLifecycle", "RefundWalletVisibility"],
-    "domain/enums/CouponEnums.java": ["CouponLifecycle", "ActivityTemplateLifecycle", "SettlementSweep"],
-    "job/CouponClaimRecoveryJob.java": ["CouponClaimRecovery", "CouponClaimRecoveryQueue", "CouponIssueCommit"],
-    "job/CouponExpireJob.java": ["CouponLifecycle"],
-    "job/CouponSettlementSweepJob.java": ["SettlementSweep"],
-    "job/CouponStockReconcileJob.java": ["StockReconcileDebounce", "CouponClaimRecoveryQueue", "CouponIssueCommit", "CouponStockIncrease"],
-    "job/CouponTemplateActivationJob.java": ["ActivityTemplateLifecycle"],
-    "mapper/CouponSettlementMapper.java": ["SettlementSweep", "MerchantCouponRefund", "CouponSettlementRouting"],
-    "mapper/CouponTemplateMapper.java": ["ActivityTemplateLifecycle", "CouponClaimRecovery", "StockReconcileDebounce", "CouponIssueCommit", "CouponStockIncrease"],
-    "mapper/UserCouponMapper.java": ["CouponLifecycle", "RefundWalletVisibility", "MerchantCouponRefund", "CouponIssueCommit"],
-    "service/CouponClaimReservations.java": ["CouponClaimRecovery", "CouponClaimRecoveryQueue", "CouponIssueCommit"],
-    "service/impl/CouponExpirationRoutes.java": ["CouponLifecycle"],
-    "service/impl/CouponServiceImpl.java": ["CouponLifecycle", "CouponClaimRecovery", "SettlementSweep", "MerchantCouponRefund", "RefundWalletVisibility", "CouponIssueCommit", "ServiceAdmissionPolicy"],
-    "service/impl/CouponSettlementServiceImpl.java": ["SettlementSweep", "CouponLifecycle", "MerchantCouponRefund", "RefundWalletVisibility"],
-    "service/impl/CouponTemplateServiceImpl.java": ["ActivityTemplateLifecycle", "CouponClaimRecovery", "CouponStockIncrease"],
-    "controller/CouponController.java": ["CouponIssueCommit", "CouponExpedite"],
-    "service/impl/CouponIssueExpediteService.java": ["CouponExpedite", "OptionalCouponCheckout"],
-    "job/CouponIssueRecoveryJob.java": ["CouponIssueCommit", "ClockRollbackBacklog"],
-    "mapper/CouponIssueMapper.java": ["CouponIssueCommit", "ClockRollbackBacklog", "CouponConfirmationClock", "CouponExpedite", "BatchQuotaRead"],
-    "domain/model/CouponIssue.java": ["CouponIssueCommit"],
-    "domain/vo/CouponClaimReceipt.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueLedger.java": ["CouponIssueCommit", "CouponIssueScheduling", "CouponConfirmationClock", "BatchQuotaRead"],
-    "service/impl/CouponTemplateGate.java": ["CouponIssueCommit", "CouponIssueScheduling"],
-    "service/impl/CouponIssueBatcher.java": ["CouponIssueScheduling"],
-    "service/impl/CouponIssueDelivery.java": ["CouponIssueCommit", "CouponIssueScheduling", "CouponConfirmationClock", "CouponExpedite"],
-    "service/impl/CouponIssueShardExecutor.java": ["CouponIssueScheduling"],
-    "service/impl/CouponIssueTransactions.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueRequests.java": ["CouponIssueCommit", "CouponIssueScheduling", "ServiceAdmissionPolicy"],
-    "service/impl/CouponIssueSnapshot.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueWallet.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueHolds.java": ["CouponIssueCommit"],
-    "service/impl/CouponIssueMetrics.java": ["CouponIssueCommit", "ClockRollbackBacklog", "CouponConfirmationClock", "ServiceAdmissionPolicy"],
-    "controller/CouponTemplateController.java": ["CouponStockIncrease"],
-    "service/CouponTemplateService.java": ["CouponStockIncrease"],
-    "mapper/CouponStockOperationMapper.java": ["CouponStockIncrease"],
-    "service/CouponStockOperations.java": ["CouponStockIncrease"],
-    "job/CouponStockRecoveryJob.java": ["CouponStockIncrease"],
-    "domain/vo/CouponStockReceipt.java": ["CouponStockIncrease"],
-    "config/SentinelConfig.java": ["ServiceAdmissionPolicy"]
+    "cache/CouponTemplateBloomFilter.java": [
+      "TemplateBloomWarmup"
+    ],
+    "cache/UserCouponCacheService.java": [
+      "CouponLifecycle",
+      "RefundWalletVisibility",
+      "CacheFillFence",
+      "WalletEmptyRead"
+    ],
+    "config/KafkaTopicConfig.java": [
+      "CouponLifecycle",
+      "RefundDlqRegistry",
+      "CouponIssueCommit"
+    ],
+    "config/RefundDeadLetterPublisher.java": [
+      "RefundDlqRegistry"
+    ],
+    "config/RefundKafkaConfig.java": [
+      "RefundDlqRegistry"
+    ],
+    "config/RefundRecordConverter.java": [
+      "RefundDlqRegistry",
+      "MerchantCouponRefund"
+    ],
+    "config/ShardingDataSourceConfig.java": [
+      "MysqlPrimaryRecovery",
+      "OrderShardCutover"
+    ],
+    "consumer/CouponClaimConsumer.java": [
+      "CouponClaimRecovery",
+      "CouponLifecycle",
+      "CouponIssueCommit"
+    ],
+    "consumer/OrderCancelCouponRefundConsumer.java": [
+      "CouponLifecycle",
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "consumer/OrderPaidCouponSettleConsumer.java": [
+      "CouponLifecycle",
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "consumer/OrderRefundedCouponConsumer.java": [
+      "RefundDlqRegistry",
+      "RefundWalletVisibility",
+      "MerchantCouponRefund"
+    ],
+    "domain/entity/CouponSettlement.java": [
+      "SettlementSweep",
+      "MerchantCouponRefund"
+    ],
+    "domain/entity/CouponTemplate.java": [
+      "ActivityTemplateLifecycle"
+    ],
+    "domain/entity/UserCoupon.java": [
+      "CouponLifecycle",
+      "RefundWalletVisibility"
+    ],
+    "domain/enums/CouponEnums.java": [
+      "CouponLifecycle",
+      "ActivityTemplateLifecycle",
+      "SettlementSweep"
+    ],
+    "job/CouponClaimRecoveryJob.java": [
+      "CouponClaimRecovery",
+      "CouponClaimRecoveryQueue",
+      "CouponIssueCommit"
+    ],
+    "job/CouponExpireJob.java": [
+      "CouponLifecycle"
+    ],
+    "job/CouponSettlementSweepJob.java": [
+      "SettlementSweep"
+    ],
+    "job/CouponStockReconcileJob.java": [
+      "StockReconcileDebounce",
+      "CouponClaimRecoveryQueue",
+      "CouponIssueCommit",
+      "CouponStockIncrease"
+    ],
+    "job/CouponTemplateActivationJob.java": [
+      "ActivityTemplateLifecycle"
+    ],
+    "mapper/CouponSettlementMapper.java": [
+      "SettlementSweep",
+      "MerchantCouponRefund",
+      "CouponSettlementRouting"
+    ],
+    "mapper/CouponTemplateMapper.java": [
+      "ActivityTemplateLifecycle",
+      "CouponClaimRecovery",
+      "StockReconcileDebounce",
+      "CouponIssueCommit",
+      "CouponStockIncrease",
+      "CouponTemplateBuckets"
+    ],
+    "mapper/UserCouponMapper.java": [
+      "CouponLifecycle",
+      "RefundWalletVisibility",
+      "MerchantCouponRefund",
+      "CouponIssueCommit"
+    ],
+    "service/CouponClaimReservations.java": [
+      "CouponClaimRecovery",
+      "CouponClaimRecoveryQueue",
+      "CouponIssueCommit"
+    ],
+    "service/impl/CouponExpirationRoutes.java": [
+      "CouponLifecycle"
+    ],
+    "service/impl/CouponServiceImpl.java": [
+      "CouponLifecycle",
+      "CouponClaimRecovery",
+      "SettlementSweep",
+      "MerchantCouponRefund",
+      "RefundWalletVisibility",
+      "CouponIssueCommit",
+      "ServiceAdmissionPolicy"
+    ],
+    "service/impl/CouponSettlementServiceImpl.java": [
+      "SettlementSweep",
+      "CouponLifecycle",
+      "MerchantCouponRefund",
+      "RefundWalletVisibility"
+    ],
+    "service/impl/CouponTemplateServiceImpl.java": [
+      "ActivityTemplateLifecycle",
+      "CouponClaimRecovery",
+      "CouponStockIncrease"
+    ],
+    "controller/CouponController.java": [
+      "CouponIssueCommit",
+      "CouponExpedite"
+    ],
+    "service/impl/CouponIssueExpediteService.java": [
+      "CouponExpedite",
+      "OptionalCouponCheckout"
+    ],
+    "job/CouponIssueRecoveryJob.java": [
+      "CouponIssueCommit",
+      "ClockRollbackBacklog"
+    ],
+    "mapper/CouponIssueMapper.java": [
+      "CouponIssueCommit",
+      "ClockRollbackBacklog",
+      "CouponConfirmationClock",
+      "CouponExpedite",
+      "BatchQuotaRead"
+    ],
+    "domain/model/CouponIssue.java": [
+      "CouponIssueCommit"
+    ],
+    "domain/vo/CouponClaimReceipt.java": [
+      "CouponIssueCommit"
+    ],
+    "service/impl/CouponIssueLedger.java": [
+      "CouponIssueCommit",
+      "CouponIssueScheduling",
+      "CouponConfirmationClock",
+      "BatchQuotaRead",
+      "CouponAdmissionRetry",
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponTemplateGate.java": [
+      "CouponIssueCommit",
+      "CouponIssueScheduling",
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponIssueBatcher.java": [
+      "CouponIssueScheduling",
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponIssueDelivery.java": [
+      "CouponIssueCommit",
+      "CouponIssueScheduling",
+      "CouponConfirmationClock",
+      "CouponExpedite",
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponIssueShardExecutor.java": [
+      "CouponIssueScheduling"
+    ],
+    "service/impl/CouponIssueTransactions.java": [
+      "CouponIssueCommit"
+    ],
+    "service/impl/CouponIssueRequests.java": [
+      "CouponIssueCommit",
+      "CouponIssueScheduling",
+      "ServiceAdmissionPolicy"
+    ],
+    "service/impl/CouponIssueSnapshot.java": [
+      "CouponIssueCommit"
+    ],
+    "service/impl/CouponIssueWallet.java": [
+      "CouponIssueCommit"
+    ],
+    "service/impl/CouponIssueHolds.java": [
+      "CouponIssueCommit",
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponIssueMetrics.java": [
+      "CouponIssueCommit",
+      "ClockRollbackBacklog",
+      "CouponConfirmationClock",
+      "ServiceAdmissionPolicy"
+    ],
+    "controller/CouponTemplateController.java": [
+      "CouponStockIncrease"
+    ],
+    "service/CouponTemplateService.java": [
+      "CouponStockIncrease"
+    ],
+    "mapper/CouponStockOperationMapper.java": [
+      "CouponStockIncrease"
+    ],
+    "service/CouponStockOperations.java": [
+      "CouponStockIncrease",
+      "CouponTemplateBuckets"
+    ],
+    "job/CouponStockRecoveryJob.java": [
+      "CouponStockIncrease"
+    ],
+    "domain/vo/CouponStockReceipt.java": [
+      "CouponStockIncrease"
+    ],
+    "config/SentinelConfig.java": [
+      "ServiceAdmissionPolicy"
+    ],
+    "mapper/CouponTemplateBucketMapper.java": [
+      "CouponTemplateBuckets"
+    ],
+    "service/impl/CouponTemplateBuckets.java": [
+      "CouponTemplateBuckets"
+    ]
   },
   "mall-gateway/src/main/java/com/mall/gateway": {
-    "GatewayApplication.java": ["ReceiptReadRouting", "InstanceSelection"],
-    "config/SeckillQueryLoadBalancer.java": ["ReceiptReadRouting", "InstanceSelection"],
-    "config/SeckillServiceLoadBalancer.java": ["InstanceSelection"],
-    "config/AwaitHealthyInstance.java": ["InstanceSelection"],
-    "config/GatewayRateLimitConfig.java": ["GatewayRouteQuota"],
-    "filter/AdaptiveConcurrencyLimiter.java": ["AdaptiveAdmission", "AdaptiveFeedback", "GatewayActivityAdmission"],
-    "filter/BacklogAdmission.java": ["ProgressiveBacklog"],
-    "filter/KafkaDeliveryMonitor.java": ["DeliveryCoverage", "ProgressiveBacklog"],
-    "filter/KafkaBacklogGuard.java": ["DeliveryCoverage", "AdaptiveAdmission", "ReceiptBackpressure", "RedisKafkaDurable", "ProgressiveBacklog"],
-    "filter/LatencyAdmissionGatewayFilterFactory.java": ["AdaptiveAdmission", "GatewayActivityAdmission", "ReceiptBackpressure", "AdaptiveFeedback"]
+    "GatewayApplication.java": [
+      "ReceiptReadRouting",
+      "InstanceSelection"
+    ],
+    "config/SeckillQueryLoadBalancer.java": [
+      "ReceiptReadRouting",
+      "InstanceSelection"
+    ],
+    "config/SeckillServiceLoadBalancer.java": [
+      "InstanceSelection"
+    ],
+    "config/AwaitHealthyInstance.java": [
+      "InstanceSelection"
+    ],
+    "config/GatewayRateLimitConfig.java": [
+      "GatewayRouteQuota"
+    ],
+    "filter/AdaptiveConcurrencyLimiter.java": [
+      "AdaptiveAdmission",
+      "AdaptiveFeedback",
+      "GatewayActivityAdmission"
+    ],
+    "filter/BacklogAdmission.java": [
+      "ProgressiveBacklog"
+    ],
+    "filter/KafkaDeliveryMonitor.java": [
+      "DeliveryCoverage",
+      "ProgressiveBacklog"
+    ],
+    "filter/KafkaBacklogGuard.java": [
+      "DeliveryCoverage",
+      "AdaptiveAdmission",
+      "ReceiptBackpressure",
+      "RedisKafkaDurable",
+      "ProgressiveBacklog"
+    ],
+    "filter/LatencyAdmissionGatewayFilterFactory.java": [
+      "AdaptiveAdmission",
+      "GatewayActivityAdmission",
+      "ReceiptBackpressure",
+      "AdaptiveFeedback"
+    ]
   },
   "mall-order-service/src/main/resources": {
-    "application.yml": ["ConsumerTakeover", "RedisKafkaDurable"],
-    "application-ha.yml": ["ConsumerTakeover"]
+    "application.yml": [
+      "ConsumerTakeover",
+      "RedisKafkaDurable"
+    ],
+    "application-ha.yml": [
+      "ConsumerTakeover"
+    ]
   },
   "mall-seckill-service/src/main/resources": {
-    "application.yml": ["ConsumerTakeover", "ReceiptBackpressure", "ReceiptReadRouting"]
+    "application.yml": [
+      "ConsumerTakeover",
+      "ReceiptBackpressure",
+      "ReceiptReadRouting"
+    ]
   },
   "mall-order-service/src/main/java/com/mall": {
-    "order/controller/OrderController.java": ["LocalChannelPayment", "OptionalCouponCheckout"],
-    "order/domain/dto/ConfirmedPayment.java": ["LocalChannelPayment", "OptionalCouponCheckout"],
-    "order/domain/dto/ConfirmedPaymentRequest.java": ["LocalChannelPayment", "OptionalCouponCheckout"],
-    "order/service/OrderService.java": ["LocalChannelPayment", "OptionalCouponCheckout"],
-    "ops/SeckillDlqReplay.java": ["SeckillDlqReplay"],
-    "order/config/KafkaConfig.java": ["DeliveryCoverage", "SeckillDlqReplay", "SeckillProtocol", "OrderPaymentDeadline", "LocalChannelPayment", "RedisKafkaDurable", "RedisKafkaDurableBatch", "OrderedSegmentRecovery", "KafkaOrderCommitWindow"],
-    "order/config/ShardingDataSourceConfig.java": ["OrderShardCutover", "MysqlPrimaryRecovery"],
-    "order/consumer/KafkaDurableOrderConsumer.java": ["RedisKafkaDurable", "RedisKafkaDurableBatch", "OrderedSegmentRecovery", "KafkaOrderCommitWindow"],
-    "order/consumer/OrderTimeoutConsumer.java": ["OrderPaymentDeadline", "SeckillProtocol", "OrderSweepProgress", "BatchStockRelease", "LegacyBatchReturn"],
-    "order/feign/AdmissionFeignClient.java": ["LegacyBatchReturn", "BatchStockRelease", "OrderShardCutover"],
-    "order/consumer/SeckillOrderConsumer.java": ["DeliveryCoverage", "SeckillProtocol", "SeckillAdmission", "SeckillDlqReplay", "MessageOrigin"],
-    "order/consumer/SeckillOrderDlqConsumer.java": ["SeckillDlqReplay"],
-    "order/domain/dto/LocalPayment.java": ["LocalChannelPayment"],
-    "order/domain/entity/SeckillOrder.java": ["SeckillProtocol", "OrderPaymentDeadline", "OrderShardCutover"],
-    "order/job/LocalPaymentDeliveryJob.java": ["LocalChannelPayment", "PaymentRecoveryScan"],
-    "order/job/OrderEventRelay.java": ["OrderRelayFairScan", "SeckillProtocol", "OrderPaymentDeadline"],
-    "order/job/RefundEventRelay.java": ["LocalChannelPayment", "RefundDlqRegistry", "MerchantCouponRefund", "PaymentRecoveryScan"],
-    "order/job/SeckillRecoveryDiscovery.java": ["SeckillReservationRecovery"],
-    "order/job/SeckillReservationRecoveryJob.java": ["SeckillReservationRecovery"],
-    "order/mapper/DurableBatchLanguageDriver.java": ["RedisKafkaDurableBatch"],
-    "order/mapper/KafkaDurableRecordMapper.java": ["RedisKafkaDurable", "RedisKafkaDurableBatch", "KafkaOrderShardRecovery"],
-    "order/mapper/LocalPaymentMapper.java": ["LocalChannelPayment", "PaymentCaptureBatch"],
-    "order/mapper/ReleasedReservationMapper.java": ["SeckillReservationRecovery", "LegacyCancellation"],
-    "order/domain/dto/OrderSweepPage.java": ["OrderSweepProgress"],
-    "order/mapper/SeckillOrderMapper.java": ["SeckillProtocol", "SeckillAdmission", "OrderPaymentDeadline", "OrderRelayFairScan", "OrderShardCutover", "OrderSweepProgress", "LegacyBatchReturn", "PaymentCaptureBatch"],
-    "order/service/CouponExperimentService.java": ["CouponExperiment"],
-    "order/service/KafkaDurableOrderService.java": ["RedisKafkaDurable", "RedisKafkaDurableBatch", "OrderedSegmentRecovery", "KafkaOrderCommitWindow", "KafkaOrderShardRecovery"],
-    "order/service/LocalCaptureBatcher.java": ["PaymentCaptureBatch"],
-    "order/service/LocalPaymentTransactions.java": ["LocalChannelPayment", "OrderPaymentDeadline", "MerchantCouponRefund", "PaymentCaptureBatch"],
-    "order/service/LocalPayments.java": ["LocalChannelPayment", "PaymentCaptureBatch"],
-    "order/service/OrderExportService.java": ["OrderSnapshotExport"],
-    "order/service/OrderSnapshotWriter.java": ["OrderSnapshotExport"],
-    "order/service/impl/OrderServiceImpl.java": ["SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "OrderPaymentDeadline", "LegacyCancellation", "CouponLifecycle", "CouponBindingGuard", "LocalChannelPayment", "RedisKafkaDurable"]
+    "order/controller/OrderController.java": [
+      "LocalChannelPayment",
+      "OptionalCouponCheckout"
+    ],
+    "order/domain/dto/ConfirmedPayment.java": [
+      "LocalChannelPayment",
+      "OptionalCouponCheckout"
+    ],
+    "order/domain/dto/ConfirmedPaymentRequest.java": [
+      "LocalChannelPayment",
+      "OptionalCouponCheckout"
+    ],
+    "order/service/OrderService.java": [
+      "LocalChannelPayment",
+      "OptionalCouponCheckout"
+    ],
+    "ops/SeckillDlqReplay.java": [
+      "SeckillDlqReplay"
+    ],
+    "order/config/KafkaConfig.java": [
+      "DeliveryCoverage",
+      "SeckillDlqReplay",
+      "SeckillProtocol",
+      "OrderPaymentDeadline",
+      "LocalChannelPayment",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "OrderedSegmentRecovery",
+      "KafkaOrderCommitWindow"
+    ],
+    "order/config/ShardingDataSourceConfig.java": [
+      "OrderShardCutover",
+      "MysqlPrimaryRecovery"
+    ],
+    "order/consumer/KafkaDurableOrderConsumer.java": [
+      "OrderCommitChunks",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "OrderedSegmentRecovery",
+      "KafkaOrderCommitWindow"
+    ],
+    "order/consumer/OrderTimeoutConsumer.java": [
+      "OrderPaymentDeadline",
+      "SeckillProtocol",
+      "OrderSweepProgress",
+      "BatchStockRelease",
+      "LegacyBatchReturn"
+    ],
+    "order/feign/AdmissionFeignClient.java": [
+      "LegacyBatchReturn",
+      "BatchStockRelease",
+      "OrderShardCutover"
+    ],
+    "order/consumer/SeckillOrderConsumer.java": [
+      "DeliveryCoverage",
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillDlqReplay",
+      "MessageOrigin"
+    ],
+    "order/consumer/SeckillOrderDlqConsumer.java": [
+      "SeckillDlqReplay"
+    ],
+    "order/domain/dto/LocalPayment.java": [
+      "LocalChannelPayment"
+    ],
+    "order/domain/entity/SeckillOrder.java": [
+      "SeckillProtocol",
+      "OrderPaymentDeadline",
+      "OrderShardCutover"
+    ],
+    "order/job/LocalPaymentDeliveryJob.java": [
+      "LocalChannelPayment",
+      "PaymentRecoveryScan"
+    ],
+    "order/job/OrderEventRelay.java": [
+      "OrderRelayFairScan",
+      "SeckillProtocol",
+      "OrderPaymentDeadline"
+    ],
+    "order/job/RefundEventRelay.java": [
+      "LocalChannelPayment",
+      "RefundDlqRegistry",
+      "MerchantCouponRefund",
+      "PaymentRecoveryScan"
+    ],
+    "order/job/SeckillRecoveryDiscovery.java": [
+      "SeckillReservationRecovery"
+    ],
+    "order/job/SeckillReservationRecoveryJob.java": [
+      "SeckillReservationRecovery"
+    ],
+    "order/mapper/DurableBatchLanguageDriver.java": [
+      "RedisKafkaDurableBatch",
+      "OrderCommitChunks"
+    ],
+    "order/mapper/KafkaDurableRecordMapper.java": [
+      "OrderCommitChunks",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "KafkaOrderShardRecovery"
+    ],
+    "order/mapper/LocalPaymentMapper.java": [
+      "LocalChannelPayment",
+      "PaymentCaptureBatch",
+      "CouponBindBatch",
+      "OrderShardBatchRouting"
+    ],
+    "order/mapper/ReleasedReservationMapper.java": [
+      "SeckillReservationRecovery",
+      "LegacyCancellation"
+    ],
+    "order/domain/dto/OrderSweepPage.java": [
+      "OrderSweepProgress"
+    ],
+    "order/mapper/SeckillOrderMapper.java": [
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "OrderPaymentDeadline",
+      "OrderRelayFairScan",
+      "OrderShardCutover",
+      "OrderSweepProgress",
+      "LegacyBatchReturn",
+      "PaymentCaptureBatch",
+      "CouponBindBatch",
+      "OrderShardBatchRouting"
+    ],
+    "order/service/CouponExperimentService.java": [
+      "CouponExperiment"
+    ],
+    "order/service/KafkaDurableOrderService.java": [
+      "OrderCommitChunks",
+      "RedisKafkaDurable",
+      "RedisKafkaDurableBatch",
+      "OrderedSegmentRecovery",
+      "KafkaOrderCommitWindow",
+      "KafkaOrderShardRecovery",
+      "PartitionedSeckillOwnership"
+    ],
+    "order/service/LocalCaptureBatcher.java": [
+      "PaymentCaptureBatch",
+      "OrderShardBatchRouting"
+    ],
+    "order/service/LocalPaymentTransactions.java": [
+      "LocalChannelPayment",
+      "OrderPaymentDeadline",
+      "MerchantCouponRefund",
+      "PaymentCaptureBatch",
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
+    ],
+    "order/service/LocalPayments.java": [
+      "LocalChannelPayment",
+      "PaymentCaptureBatch",
+      "CouponBindBatch",
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
+    ],
+    "order/service/OrderExportService.java": [
+      "OrderSnapshotExport"
+    ],
+    "order/service/OrderSnapshotWriter.java": [
+      "OrderSnapshotExport"
+    ],
+    "order/service/impl/OrderServiceImpl.java": [
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillReservationRecovery",
+      "OrderPaymentDeadline",
+      "LegacyCancellation",
+      "CouponLifecycle",
+      "CouponBindingGuard",
+      "CouponBindBatch",
+      "OrderShardBatchRouting",
+      "LocalChannelPayment",
+      "RedisKafkaDurable"
+    ],
+    "order/config/MerchantPaymentConfig.java": [
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
+    ],
+    "order/job/MerchantPostingMetrics.java": [
+      "AsyncMerchantPayment"
+    ],
+    "order/consumer/PaymentCapturedConsumer.java": [
+      "AsyncMerchantPayment",
+      "OrderShardBatchRouting",
+      "PostingQuarantine"
+    ],
+    "order/service/PaymentCapturePublisher.java": [
+      "AsyncMerchantPayment",
+      "PostingQuarantine"
+    ],
+    "order/service/MerchantPostingObserver.java": [
+      "AsyncMerchantPayment"
+    ],
+    "order/service/OrderListService.java": [
+      "AsyncMerchantPayment"
+    ],
+    "order/domain/model/DurableOrderBatch.java": [
+      "OrderCommitChunks",
+      "OrderedSegmentRecovery"
+    ],
+    "order/service/OrderShardRouting.java": [
+      "OrderShardBatchRouting"
+    ],
+    "order/service/impl/LocalCouponBindBatcher.java": [
+      "CouponBindBatch",
+      "CouponBindingGuard",
+      "OrderShardBatchRouting"
+    ]
   },
   "mall-seckill-service/src/main/java/com/mall/seckill": {
-    "config/KafkaConfig.java": ["KafkaDurableClose", "DeliveryCoverage", "SeckillAdmission", "SeckillProtocol", "ReceiptBackpressure", "RedisKafkaDurable"],
-    "config/KafkaDurableProperties.java": ["RedisKafkaDurable"],
-    "config/SoldConsumerHealthIndicator.java": ["DeliveryCoverage", "ReceiptBackpressure"],
-    "controller/AdmissionController.java": ["LegacyBatchReturn", "BatchStockRelease", "LegacyAdmissionCutover", "OrderShardCutover"],
-    "consumer/AdmissionIsolationConsumer.java": ["ReceiptBackpressure", "SeckillDlqReplay"],
-    "consumer/KafkaDurableCancelConsumer.java": ["KafkaDurableClose", "RedisKafkaDurable"],
-    "config/SeckillAdmissionProperties.java": ["SeckillAdmission", "LegacyAdmissionCutover", "ReceiptBackpressure", "RedisKafkaDurable"],
-    "consumer/SeckillSoldConsumer.java": ["DeliveryCoverage", "SeckillProtocol", "SeckillAdmission", "SharedSkuInventory", "LegacyCancellation", "BatchStockRelease", "SalesGroupProgress"],
-    "domain/entity/SeckillActivity.java": ["ActivityTemplateLifecycle", "ManagedPreheat", "SharedSkuInventory"],
-    "domain/vo/SeckillReceipt.java": ["SeckillAdmission", "SeckillReceiptClient", "RedisKafkaDurable"],
-    "job/AdmissionDispatchJob.java": ["SeckillAdmission", "SeckillDlqReplay", "ReceiptBackpressure"],
-    "job/KafkaDurableRecoveryJob.java": ["RedisKafkaDurable"],
-    "job/SeckillActivityActivationJob.java": ["ActivityExpiryScan", "ActivityTemplateLifecycle", "ManagedPreheat"],
-    "mapper/AdmissionMapper.java": ["SeckillAdmission", "LegacyAdmissionCutover", "LegacyCancellation", "ManagedPreheat", "BatchStockRelease", "ReceiptLockOrder", "ReceiptBackpressure", "ClockRollbackBacklog"],
-    "mapper/SeckillActivityMapper.java": ["ActivityExpiryScan", "ManagedPreheat", "SharedSkuInventory", "SalesContributionLock"],
-    "mapper/SkuInventoryMapper.java": ["SharedSkuInventory", "ManagedPreheat"],
-    "service/ActivityBatchCoalescer.java": ["SeckillAdmission", "ReceiptBackpressure"],
-    "service/AdmissionBacklog.java": ["ReceiptBackpressure", "ClockRollbackBacklog"],
-    "service/AdmissionInventory.java": ["SeckillAdmission", "LegacyCancellation", "ManagedPreheat", "SharedSkuInventory", "ReceiptBackpressure"],
-    "service/DurableOrderPublisher.java": ["SeckillAdmission"],
-    "service/KafkaDurableAdmissionService.java": ["RedisKafkaDurable", "KafkaOrderShardRecovery"],
-    "service/KafkaDurableFenceFollower.java": ["RedisKafkaDurable", "KafkaFenceReadSharing"],
-    "service/KafkaDurableMetrics.java": ["KafkaDurableClose", "RedisKafkaDurable"],
-    "service/KafkaDurableProtectionGuard.java": ["RedisKafkaDurable"],
-    "service/LegacyAdmissionCutover.java": ["LegacyAdmissionCutover", "LegacyCancellation"],
-    "service/SeckillSoldOutGate.java": ["SeckillProtocol", "SeckillAdmission"],
-    "service/SkuSales.java": ["KafkaDurableClose", "SharedSkuInventory", "MessageOrigin"],
-    "service/impl/SeckillActivityServiceImpl.java": ["KafkaDurableClose", "ActivityExpiryScan", "ActivityTemplateLifecycle", "ManagedPreheat", "SharedSkuInventory", "RedisKafkaDurable"],
-    "service/impl/SeckillServiceImpl.java": ["SeckillProtocol", "SeckillAdmission", "SeckillReservationRecovery", "ReceiptBackpressure", "SeckillReceiptClient", "MessageOrigin", "RedisKafkaDurable"],
-    "config/SentinelConfig.java": ["ServiceAdmissionPolicy"]
+    "config/KafkaConfig.java": [
+      "KafkaDurableClose",
+      "DeliveryCoverage",
+      "SeckillAdmission",
+      "SeckillProtocol",
+      "ReceiptBackpressure",
+      "RedisKafkaDurable"
+    ],
+    "config/KafkaDurableProperties.java": [
+      "RedisKafkaDurable"
+    ],
+    "config/SoldConsumerHealthIndicator.java": [
+      "DeliveryCoverage",
+      "ReceiptBackpressure"
+    ],
+    "controller/AdmissionController.java": [
+      "LegacyBatchReturn",
+      "BatchStockRelease",
+      "LegacyAdmissionCutover",
+      "OrderShardCutover"
+    ],
+    "consumer/AdmissionIsolationConsumer.java": [
+      "ReceiptBackpressure",
+      "SeckillDlqReplay"
+    ],
+    "consumer/KafkaDurableCancelConsumer.java": [
+      "KafkaDurableClose",
+      "RedisKafkaDurable",
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
+    ],
+    "config/SeckillAdmissionProperties.java": [
+      "SeckillAdmission",
+      "LegacyAdmissionCutover",
+      "ReceiptBackpressure",
+      "RedisKafkaDurable"
+    ],
+    "consumer/SeckillSoldConsumer.java": [
+      "DeliveryCoverage",
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SharedSkuInventory",
+      "LegacyCancellation",
+      "BatchStockRelease",
+      "SalesGroupProgress"
+    ],
+    "domain/entity/SeckillActivity.java": [
+      "ActivityTemplateLifecycle",
+      "ManagedPreheat",
+      "SharedSkuInventory"
+    ],
+    "domain/vo/SeckillReceipt.java": [
+      "SeckillAdmission",
+      "SeckillReceiptClient",
+      "RedisKafkaDurable"
+    ],
+    "job/AdmissionDispatchJob.java": [
+      "SeckillAdmission",
+      "SeckillDlqReplay",
+      "ReceiptBackpressure"
+    ],
+    "job/KafkaDurableRecoveryJob.java": [
+      "RedisKafkaDurable"
+    ],
+    "job/SeckillActivityActivationJob.java": [
+      "ActivityExpiryScan",
+      "ActivityTemplateLifecycle",
+      "ManagedPreheat",
+      "DurableLaneLifecycle"
+    ],
+    "mapper/AdmissionMapper.java": [
+      "SeckillAdmission",
+      "LegacyAdmissionCutover",
+      "LegacyCancellation",
+      "ManagedPreheat",
+      "BatchStockRelease",
+      "ReceiptLockOrder",
+      "ReceiptBackpressure",
+      "ClockRollbackBacklog"
+    ],
+    "mapper/SeckillActivityMapper.java": [
+      "ActivityExpiryScan",
+      "ManagedPreheat",
+      "SharedSkuInventory",
+      "SalesContributionLock"
+    ],
+    "mapper/SkuInventoryMapper.java": [
+      "SharedSkuInventory",
+      "ManagedPreheat"
+    ],
+    "service/ActivityBatchCoalescer.java": [
+      "SeckillAdmission",
+      "ReceiptBackpressure"
+    ],
+    "service/AdmissionBacklog.java": [
+      "ReceiptBackpressure",
+      "ClockRollbackBacklog"
+    ],
+    "service/AdmissionInventory.java": [
+      "SeckillAdmission",
+      "LegacyCancellation",
+      "ManagedPreheat",
+      "SharedSkuInventory",
+      "ReceiptBackpressure"
+    ],
+    "service/DurableOrderPublisher.java": [
+      "SeckillAdmission"
+    ],
+    "service/KafkaDurableAdmissionService.java": [
+      "RedisKafkaDurable",
+      "KafkaOrderShardRecovery",
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
+    ],
+    "service/KafkaDurableFenceFollower.java": [
+      "RedisKafkaDurable",
+      "KafkaFenceReadSharing",
+      "KafkaFenceRelease",
+      "PartitionedSeckillOwnership"
+    ],
+    "service/KafkaDurableMetrics.java": [
+      "KafkaDurableClose",
+      "RedisKafkaDurable"
+    ],
+    "service/KafkaDurableProtectionGuard.java": [
+      "RedisKafkaDurable",
+      "PartitionedSeckillOwnership"
+    ],
+    "service/LegacyAdmissionCutover.java": [
+      "LegacyAdmissionCutover",
+      "LegacyCancellation"
+    ],
+    "service/SeckillSoldOutGate.java": [
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "DurableLaneLifecycle"
+    ],
+    "service/SkuSales.java": [
+      "KafkaDurableClose",
+      "SharedSkuInventory",
+      "MessageOrigin"
+    ],
+    "service/impl/SeckillActivityServiceImpl.java": [
+      "KafkaDurableClose",
+      "ActivityExpiryScan",
+      "ActivityTemplateLifecycle",
+      "ManagedPreheat",
+      "SharedSkuInventory",
+      "RedisKafkaDurable",
+      "PartitionedSeckillOwnership",
+      "DurableLaneLifecycle"
+    ],
+    "service/impl/SeckillServiceImpl.java": [
+      "SeckillProtocol",
+      "SeckillAdmission",
+      "SeckillReservationRecovery",
+      "ReceiptBackpressure",
+      "SeckillReceiptClient",
+      "MessageOrigin",
+      "RedisKafkaDurable"
+    ],
+    "config/SentinelConfig.java": [
+      "ServiceAdmissionPolicy"
+    ]
   },
   "scripts": {
-    "refund_coupon_db.py": ["RefundDlqRegistry", "RefundWalletVisibility"],
-    "refund_coupon_recovery.py": ["RefundDlqRegistry", "RefundWalletVisibility"],
-    "refund_coupon_registry.py": ["RefundDlqRegistry"],
-    "refund_v1_convergence.py": ["MerchantCouponRefund", "RefundWalletVisibility"]
+    "refund_coupon_db.py": [
+      "RefundDlqRegistry",
+      "RefundWalletVisibility"
+    ],
+    "refund_coupon_recovery.py": [
+      "RefundDlqRegistry",
+      "RefundWalletVisibility"
+    ],
+    "refund_coupon_registry.py": [
+      "RefundDlqRegistry"
+    ],
+    "refund_v1_convergence.py": [
+      "MerchantCouponRefund",
+      "RefundWalletVisibility"
+    ]
   },
   "web/src": {
-    "composables/payConfirm.ts": ["OrderDetailRead", "OptionalCouponCheckout"],
-    "composables/useOrderPayConfirm.ts": ["OrderDetailRead", "OptionalCouponCheckout"],
-    "composables/useParallelSeckill.ts": ["CouponClaimClient", "OptionalCouponCheckout"],
-    "composables/useOrderGreenChannel.ts": ["CouponClaimClient", "OrderDetailRead", "OptionalCouponCheckout"],
-    "views/SeckillView.vue": ["SeckillReceiptClient", "OptionalCouponCheckout"],
-    "composables/useSeckillAttempt.ts": ["SeckillReceiptClient", "RedisKafkaDurable"],
-    "views/CouponExperimentOffer.vue": ["CouponExperiment", "CouponClaimClient"],
-    "composables/couponIntent.ts": ["CouponClaimClient"],
-    "composables/useCouponOperation.ts": ["CouponClaimClient"],
-    "composables/useCouponWallet.ts": ["CouponClaimClient"],
-    "views/TemplatesView.vue": ["CouponClaimClient"],
-    "views/MyCouponsView.vue": ["CouponClaimClient", "OrderDetailRead"],
-    "api/index.ts": ["CouponClaimClient", "OrderDetailRead", "OrderPageSession", "RedisKafkaDurable"],
-    "api/request.ts": ["OrderDetailRead", "OrderPageSession"],
-    "composables/useOrderDetail.ts": ["OrderDetailRead"],
-    "composables/useOrderSession.ts": ["OrderPageSession"],
-    "views/OrdersView.vue": ["OrderDetailRead", "OrderPageSession"],
-    "views/LocalPaymentStatus.vue": ["OrderPageSession"],
-    "views/OrderExportButton.vue": ["OrderPageSession"],
-    "views/CouponClaimAction.vue": ["CouponClaimClient"],
-    "views/CouponPendingClaims.vue": ["CouponClaimClient"],
-    "views/StockIncreaseAction.vue": ["CouponClaimClient"],
-    "views/DashboardView.vue": ["CouponClaimClient"],
-    "types/index.ts": ["CouponClaimClient", "RedisKafkaDurable"]
+    "composables/payConfirm.ts": [
+      "OrderDetailRead",
+      "OptionalCouponCheckout"
+    ],
+    "composables/useOrderPayConfirm.ts": [
+      "OrderDetailRead",
+      "OptionalCouponCheckout",
+      "AsyncMerchantPayment"
+    ],
+    "composables/useParallelSeckill.ts": [
+      "CouponClaimClient",
+      "OptionalCouponCheckout"
+    ],
+    "composables/useOrderGreenChannel.ts": [
+      "CouponClaimClient",
+      "OrderDetailRead",
+      "OptionalCouponCheckout"
+    ],
+    "views/SeckillView.vue": [
+      "SeckillReceiptClient",
+      "OptionalCouponCheckout"
+    ],
+    "composables/useSeckillAttempt.ts": [
+      "SeckillReceiptClient",
+      "RedisKafkaDurable"
+    ],
+    "views/CouponExperimentOffer.vue": [
+      "CouponExperiment",
+      "CouponClaimClient"
+    ],
+    "composables/couponIntent.ts": [
+      "CouponClaimClient"
+    ],
+    "composables/useCouponOperation.ts": [
+      "CouponClaimClient"
+    ],
+    "composables/useCouponWallet.ts": [
+      "CouponClaimClient"
+    ],
+    "views/TemplatesView.vue": [
+      "CouponClaimClient"
+    ],
+    "views/MyCouponsView.vue": [
+      "CouponClaimClient",
+      "OrderDetailRead"
+    ],
+    "api/index.ts": [
+      "CouponClaimClient",
+      "OrderDetailRead",
+      "OrderPageSession",
+      "RedisKafkaDurable",
+      "AsyncMerchantPayment"
+    ],
+    "api/request.ts": [
+      "OrderDetailRead",
+      "OrderPageSession"
+    ],
+    "composables/useOrderDetail.ts": [
+      "OrderDetailRead",
+      "AsyncMerchantPayment"
+    ],
+    "composables/useOrderSession.ts": [
+      "OrderPageSession"
+    ],
+    "views/OrdersView.vue": [
+      "OrderDetailRead",
+      "OrderPageSession",
+      "AsyncMerchantPayment"
+    ],
+    "views/LocalPaymentStatus.vue": [
+      "OrderPageSession"
+    ],
+    "views/OrderExportButton.vue": [
+      "OrderPageSession"
+    ],
+    "views/CouponClaimAction.vue": [
+      "CouponClaimClient"
+    ],
+    "views/CouponPendingClaims.vue": [
+      "CouponClaimClient"
+    ],
+    "views/StockIncreaseAction.vue": [
+      "CouponClaimClient"
+    ],
+    "views/DashboardView.vue": [
+      "CouponClaimClient"
+    ],
+    "types/index.ts": [
+      "CouponClaimClient",
+      "RedisKafkaDurable",
+      "AsyncMerchantPayment"
+    ]
   },
   "mall-coupon-service/src/main/resources": {
-    "sharding.yaml": ["CouponIssueCommit", "CouponStockIncrease", "CouponSettlementRouting"]
+    "sharding.yaml": [
+      "CouponIssueCommit",
+      "CouponStockIncrease",
+      "CouponSettlementRouting",
+      "CouponTemplateBuckets"
+    ]
   },
   "mall-gateway/src/main/resources": {
-    "application.yml": ["CouponIssueCommit", "ReceiptReadRouting", "CouponExpedite", "OptionalCouponCheckout", "AdaptiveAdmission", "GatewayActivityAdmission", "GatewayRouteQuota", "ProgressiveBacklog"]
+    "application.yml": [
+      "CouponIssueCommit",
+      "ReceiptReadRouting",
+      "CouponExpedite",
+      "OptionalCouponCheckout",
+      "AdaptiveAdmission",
+      "GatewayActivityAdmission",
+      "GatewayRouteQuota",
+      "ProgressiveBacklog"
+    ]
   },
   "docker/ha/nacos": {
-    "seckill-sentinel-flow.json": ["ServiceAdmissionPolicy"],
-    "coupon-sentinel-flow.json": ["ServiceAdmissionPolicy"]
+    "seckill-sentinel-flow.json": [
+      "ServiceAdmissionPolicy"
+    ],
+    "coupon-sentinel-flow.json": [
+      "ServiceAdmissionPolicy"
+    ]
   }
 }

@@ -85,8 +85,11 @@
                 {{ order.stockRestored === 1 ? '已归还' : '待确认' }}
               </el-descriptions-item>
             </el-descriptions>
-            <LocalPaymentStatus v-if="!loading && order.userId === auth.userId && order.status !== 0"
+            <LocalPaymentStatus v-if="!loading && order.userId === auth.userId && order.status !== 0 && order.status !== 3"
               :key="order.orderId" :order="order" :session="session" />
+            <p v-if="order.status === 3" class="pay-confirm-hint text-muted" role="status">
+              已扣款，商户确认中，请勿重复支付。
+            </p>
             <div v-if="ownPendingOrder && !order.couponId && (pendingItems.length > 0 || storageError || greenNotice)"
               class="green-channel-panel" role="status">
               <div class="green-channel-head">
@@ -314,7 +317,7 @@ watch(expired, () => {
 }, { flush: 'sync' })
 
 function fmt(v?: string) { return v ? v.replace('T', ' ').slice(0, 19) : '-' }
-function statusTag(status: number) { return status === 1 ? 'success' : status === 0 ? 'warning' : 'info' }
+function statusTag(status: number) { return status === 1 ? 'success' : status === 0 || status === 3 ? 'warning' : 'info' }
 async function fetchPage(cursor?: string) {
   if (!session.current()) return
   const request = ++listRequest
@@ -379,7 +382,7 @@ function skipAndPay() {
 }
 async function act(op: 'cancel') {
   const id = order.value?.orderId
-  if (!id || loading.value || acting.value || paying.value || greenBinding.value || bindingId.value !== '' || !session.current()) return
+  if (!id || order.value?.status !== 0 || loading.value || acting.value || paying.value || greenBinding.value || bindingId.value !== '' || !session.current()) return
   acting.value = true
   try {
     await cancelOrder(id, session)

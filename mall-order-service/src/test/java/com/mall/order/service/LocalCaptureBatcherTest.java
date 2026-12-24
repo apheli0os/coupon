@@ -3,6 +3,7 @@ package com.mall.order.service;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.service.LocalPaymentTransactions.ConfirmedCapture;
+import com.mall.order.service.LocalPaymentTransactions.PostingAction;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -562,5 +563,55 @@ class LocalCaptureBatcherTest {
         first.get(2, SECONDS);
         assertEquals(0, count("bypass"));
         verify(tx).capture(2, "o2", null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "fallback", "unknown"})
+    void deferredQueueIsolatesProtocolsAndPreservesExactPostingAction(String outcome) throws Exception {
+        var first = blockFirst();
+        var full = new ConfirmedPayment(new BigDecimal("19.99"), null);
+        var reduced = new ConfirmedPayment(new BigDecimal("12.30"), 205L);
+        var requests = List.of(
+                new ConfirmedCapture(new Delivery(2, "o2"), full),
+                new ConfirmedCapture(new Delivery(3, "o3"), reduced));
+        when(tx.captureForDeliveryBatch(requests)).thenAnswer(invocation -> {
+            if (outcome.equals("unknown")) {
+                throw new IllegalStateException("unknown deferred commit");
+            }
+            return outcome.equals("success");
+        });
+        when(tx.captureForDelivery(2, "o2", full)).thenReturn(PostingAction.ALREADY_PENDING);
+        when(tx.captureForDelivery(3, "o3", reduced)).thenReturn(PostingAction.CONFIRM);
+        when(tx.captureForDelivery(5, "o5", full)).thenReturn(PostingAction.ALREADY_PENDING);
+
+        var second = pool.submit(() -> batcher.captureForDelivery(2, "o2", full));
+        await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 1);
+        var third = pool.submit(() -> batcher.captureForDelivery(3, "o3", reduced));
+        await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 2);
+        var confirmed = enqueueConfirmed(4, full, 3);
+        var fifth = pool.submit(() -> batcher.captureForDelivery(5, "o5", full));
+        await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(2, SECONDS).until(() -> batcher.queued() == 4);
+
+        release.countDown();
+        first.get(2, SECONDS);
+        if (outcome.equals("unknown")) {
+            assertThrows(ExecutionException.class, () -> second.get(2, SECONDS));
+            assertThrows(ExecutionException.class, () -> third.get(2, SECONDS));
+        } else {
+            assertEquals(outcome.equals("success") ? PostingAction.PUBLISH : PostingAction.ALREADY_PENDING,
+                    second.get(2, SECONDS));
+            assertEquals(outcome.equals("success") ? PostingAction.PUBLISH : PostingAction.CONFIRM,
+                    third.get(2, SECONDS));
+        }
+        confirmed.get(2, SECONDS);
+        assertEquals(PostingAction.ALREADY_PENDING, fifth.get(2, SECONDS));
+        verify(tx).captureForDeliveryBatch(requests);
+        verify(tx, never()).captureConfirmedBatch(anyList());
+        verify(tx, never()).captureBatch(anyList());
+        var singles = times(outcome.equals("fallback") ? 1 : 0);
+        verify(tx, singles).captureForDelivery(2, "o2", full);
+        verify(tx, singles).captureForDelivery(3, "o3", reduced);
+        verify(tx).captureConfirmed(4, "o4", full.payAmount(), null);
+        verify(tx).captureForDelivery(5, "o5", full);
     }
 }

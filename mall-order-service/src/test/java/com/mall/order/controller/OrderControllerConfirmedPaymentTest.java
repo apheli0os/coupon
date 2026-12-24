@@ -8,6 +8,8 @@ import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.ConfirmedPaymentRequest;
+import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
+import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.service.OrderListService;
 import com.mall.order.service.OrderService;
 import org.junit.jupiter.api.AfterEach;
@@ -24,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 class OrderControllerConfirmedPaymentTest {
 
@@ -34,6 +37,19 @@ class OrderControllerConfirmedPaymentTest {
     @AfterEach
     void clearContext() {
         UserContext.clear();
+    }
+
+    @Test
+    void versionedPaymentReturnsTheAuthenticatedBuyersActualPostingState() throws Exception {
+        UserContext.set(1001L, "USER");
+        var body = json.readValue("""
+                {"expectedPayAmount":"12.30","expectedCouponId":"501"}
+                """, ConfirmedPaymentRequest.class);
+        var expected = Receipt.captured("ORD-2", MerchantStatus.PENDING);
+        when(orders.payWithReceipt("ORD-2", 1001L, new ConfirmedPayment(new BigDecimal("12.30"), 501L)))
+                .thenReturn(expected);
+        assertEquals(expected, controller.payWithReceipt("ORD-2", body).getData());
+        assertThrows(BizException.class, () -> controller.payWithReceipt("ORD-2", null));
     }
 
     @Test

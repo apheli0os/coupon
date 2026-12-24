@@ -21,6 +21,7 @@ import com.mall.seckill.service.KafkaDurableMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
 import com.mall.seckill.mapper.AdmissionMapper;
+import com.mall.seckill.job.SeckillActivityActivationJob;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.SoldContribution;
 import com.mall.common.context.UserContext;
@@ -232,7 +233,13 @@ class SeckillSoldIntegrationIT {
             tx.setRollbackOnly();
         });
         assertEquals(0, skus.get(code).available());
-        assertTrue(service.end(id));
+        var scan = org.mockito.Mockito.mock(SeckillActivityMapper.class);
+        when(scan.highestActivityId()).thenReturn(id);
+        when(scan.dueExpiries(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.eq(0L),
+                org.mockito.ArgumentMatchers.eq(id), org.mockito.ArgumentMatchers.anyInt()))
+                .thenReturn(List.of(new SeckillActivityMapper.ExpiryCandidate(id, expiry, true)));
+        new SeckillActivityActivationJob(scan, redis, cache, redisson, service, mode).syncActivityStatus();
+        assertEquals("K:2:1", redis.opsForValue().get(RedisKey.seckillStatus(id)));
         assertEquals(2, skus.get(code).available());
         transactions.executeWithoutResult(tx -> {
             cancel.onCancel(after);
@@ -923,6 +930,12 @@ class SeckillSoldIntegrationIT {
         var cancelled = msg(activity, order);
         cancelled.setUserId(user);
         soldConsumer.onCancelBatch(List.of(cancelled));
+    }
+
+    @Test
+    void partitionedSeckillFenceFollowerArbitratesEightRealKafkaPartitionsAndRejectsMisrouted() throws Exception {
+        com.mall.seckill.service.PartitionedFenceFollowerKafkaFixture.verifyEightPartitionArbitration(
+                KAFKA.getBootstrapServers(), redis, lua, json);
     }
 
     private SeckillOrderMessage msg(long activityId, String orderId) {

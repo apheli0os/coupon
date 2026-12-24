@@ -63,4 +63,13 @@ NoEarlyJoin == cutoff = 0 \/ (syncedThrough < cutoff /\ cutoff <= issued)
 MeasuredAfterDecision == \A i \in reporting : answers[i] # Watermarks /\ i <= syncedThrough
 StableReply == \A i \in Tickets : answers[i] # Watermarks => answers'[i] = answers[i]
 NoRewriteDuringMeasurement == [][StableReply]_vars
+SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>
+    /\ syncedThrough' = cutoff
+    /\ \A p \in Partitions : observed'[p] = captured[p]]_vars
+IncompletePartitionsCannotPublish ==
+    [][(\E parts \in SUBSET Partitions : parts # Partitions /\ Complete(parts)) =>
+        UNCHANGED <<syncedThrough, observed, answers>>]_vars
+SharedRepliesCoverEveryLane ==
+    \A i \in Tickets : answers[i] # Watermarks =>
+        \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] <= observed[p] + 1
 ====

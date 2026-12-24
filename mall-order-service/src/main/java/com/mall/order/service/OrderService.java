@@ -3,6 +3,7 @@ package com.mall.order.service;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
 
@@ -46,6 +47,8 @@ public interface OrderService {
     void pay(String orderId, long userId);
 
     void payConfirmed(String orderId, long userId, ConfirmedPayment confirmed);
+
+    Receipt payWithReceipt(String orderId, long userId, ConfirmedPayment confirmed);
 
     SeckillOrder applyCoupon(String orderId, long userId, Long userCouponId);
 

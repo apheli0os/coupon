@@ -6,6 +6,7 @@ import com.mall.common.config.InternalServiceKey;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.KafkaDurableReceiptView;
+import com.mall.common.message.PaymentCapturedMessage;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.KafkaDurableCredential;
@@ -22,6 +23,7 @@ import com.mall.order.service.OrderListService;
 import com.mall.order.service.KafkaDurableOrderService;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.service.LocalPaymentTransactions;
+import com.mall.order.service.LocalPaymentTransactions.PostingAction;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.LocalPayment.Event;
 import com.mall.order.domain.dto.LocalPayment.Reason;
@@ -30,6 +32,7 @@ import com.mall.order.service.OrderSnapshotWriter;
 import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mysql.cj.jdbc.MysqlDataSource;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
@@ -39,13 +42,17 @@ import org.apache.shardingsphere.driver.api.yaml.YamlShardingSphereDataSourceFac
 import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataSource;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.TransactionDefinition;
@@ -79,6 +86,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 @SpringBootTest(classes = OrderServiceApplication.class)
+@org.springframework.context.annotation.Import(MerchantPostingTrace.class)
 @Tag("container-integration")
 class OrderServiceIntegrationIT {
 
@@ -121,6 +129,9 @@ class OrderServiceIntegrationIT {
         registry.add("mall.local-payments.retry-ms", () -> "3600000");
         registry.add("mall.order.payment.combined-read", () -> "true");
         registry.add("mall.order.payment.combined-capture", () -> "true");
+        registry.add("mall.order.payment.async-posting", () -> "true");
+        registry.add("mall.order.payment.merchant-batch-size", () -> "8");
+        registry.add("mall.order.payment.merchant-workers", () -> "1");
         registry.add("mall.order.kafka-durable.batch-redis", () -> "true");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
@@ -1241,6 +1252,132 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void merchantRecoveryAcrossExpiryAndDuplicateDelivery(@Autowired KafkaListenerEndpointRegistry registry,
+                                                          @Autowired MeterRegistry meters) throws Exception {
+        var listener = MerchantPostingProbe.listener(registry);
+        var row = new Delivery(910902L, "posting-recovery");
+        var amount = new BigDecimal("12.30");
+        var price = new ConfirmedPayment(amount, null);
+        var acknowledged = meters.get("mall.order.payment.dispatch").tag("result", "acknowledged").counter();
+        double initial = acknowledged.count();
+        listener.pause();
+        try {
+            await().atMost(Duration.ofSeconds(20)).until(listener::isContainerPaused);
+            insertBatchPaymentOrder(row, 94902L, amount, amount);
+            assertEquals(PostingAction.PUBLISH, channel.captureForDelivery(row.userId(), row.orderId(), price));
+            jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW()-INTERVAL 1 HOUR WHERE order_id=?", row.orderId());
+            jdbcTemplate.update("UPDATE local_channel_charge SET next_attempt=NOW()-INTERVAL 1 SECOND WHERE order_id=?",
+                    row.orderId());
+            assertEquals(0, orderMapper.cancelExpired(row.orderId(), row.userId()));
+            assertEquals(0, orderMapper.cancel(row.orderId(), row.userId()));
+            assertThrows(DataIntegrityViolationException.class, () ->
+                    insertBatchPaymentOrder(new Delivery(row.userId(), "posting-duplicate"), 94902L, amount, amount));
+            assertEquals(PostingAction.ALREADY_PENDING, channel.captureForDelivery(row.userId(), row.orderId(), price));
+            assertTrue(localPayments.republishIfPending(row));
+            await().atMost(Duration.ofSeconds(15)).until(() -> acknowledged.count() > initial);
+            assertEquals(1, jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=? AND next_attempt IS NOT NULL
+                    """, Integer.class, row.userId(), row.orderId()));
+            assertEquals(3, orderMapper.paymentStatus(row.orderId(), row.userId()));
+            assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+            listener.resume();
+            await().atMost(Duration.ofSeconds(20)).until(() -> orderMapper.paymentStatus(row.orderId(), row.userId()) == 1);
+            var commits = meters.get("mall.order.payment.merchant.transaction").timer();
+            long beforeReplay = commits.count();
+            kafka.send(PaymentCapturedMessage.TOPIC, row.orderId(), new PaymentCapturedMessage(row.userId(), row.orderId()))
+                    .get(10, TimeUnit.SECONDS);
+            await().atMost(Duration.ofSeconds(15)).until(() -> commits.count() > beforeReplay);
+            MerchantPostingProbe.assertPosted(jdbcTemplate, row.userId(), 1);
+        } finally {
+            listener.resume();
+            jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "MALL_ISOLATED_PAYMENT_COMPARISON", matches = "true")
+    void merchantBrokerInterruptionKeepsPaymentDurable() throws Exception {
+        var row = new Delivery(910903L, "posting-broker");
+        var amount = new BigDecimal("12.30");
+        var client = org.testcontainers.DockerClientFactory.instance().client();
+        String brokerId = KAFKA.getContainerId();
+        assertTrue(KAFKA.isRunning());
+        try {
+            insertBatchPaymentOrder(row, 94904L, amount, amount);
+            client.pauseContainerCmd(brokerId).exec();
+            try {
+                var receipt = orderService.payWithReceipt(row.orderId(), row.userId(), new ConfirmedPayment(amount, null));
+                assertEquals("PENDING", receipt.merchantStatus().name());
+                assertEquals(3, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                assertNotNull(paymentMapper.charge(row.userId(), row.orderId()));
+                assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+                assertEquals(1, jdbcTemplate.queryForObject("""
+                        SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=? AND next_attempt IS NOT NULL
+                        """, Integer.class, row.userId(), row.orderId()));
+            } finally {
+                client.unpauseContainerCmd(brokerId).exec();
+            }
+            await().atMost(Duration.ofSeconds(25)).untilAsserted(() ->
+                    MerchantPostingProbe.assertPosted(jdbcTemplate, row.userId(), 1));
+        } finally {
+            jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
+    void merchantPostingMigrationPreservesExistingRows() throws Exception {
+        MerchantSchemaProbe.verify(MYSQL);
+    }
+
+    @Test
+    void merchantPostingRecoversAcrossShards() throws Exception {
+        MerchantSchemaProbe.prepareShards(MYSQL);
+        com.mall.order.drill.MerchantShardProbe.verify(MYSQL);
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "MALL_ISOLATED_PAYMENT_COMPARISON", matches = "true")
+    void merchantPostingThreeArms(@Autowired KafkaListenerEndpointRegistry registry,
+                                  @Autowired @Qualifier("merchantPaymentListenerFactory")
+                                  ConcurrentKafkaListenerContainerFactory<Object, Object> factory,
+                                  @Autowired org.springframework.core.env.Environment environment,
+                                  @Autowired MerchantPostingTrace trace, @Autowired MeterRegistry meters) throws Exception {
+        new MerchantPostingProbe(jdbcTemplate, orderService, channel, environment, trace, meters).compare(registry, factory);
+    }
+
+    @Test
+    void versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed() {
+        var row = new Delivery(910901L, "posting-it-confirmed");
+        var amount = new BigDecimal("12.30");
+        var confirmed = new ConfirmedPayment(amount, null);
+        try {
+            insertBatchPaymentOrder(row, 94901L, amount, amount);
+            var receipt = orderService.payWithReceipt(row.orderId(), row.userId(), confirmed);
+            assertEquals("CAPTURED", receipt.paymentStatus());
+            assertEquals("PENDING", receipt.merchantStatus().name());
+            await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+                assertEquals(1, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                var proof = paymentMapper.confirmation(row.userId(), row.orderId());
+                assertNotNull(proof.ledger());
+                assertEquals("PAID", proof.ledger().state().name());
+                assertEquals(proof.charge().capturedAt(), proof.ledger().paidAt());
+                assertEquals(0, jdbcTemplate.queryForObject("""
+                        SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=? AND next_attempt IS NOT NULL
+                        """, Integer.class, row.userId(), row.orderId()));
+            });
+            assertEquals("PAID", orderService.payWithReceipt(row.orderId(), row.userId(), confirmed).merchantStatus().name());
+            assertEquals(1, jdbcTemplate.queryForObject("""
+                    SELECT COUNT(*) FROM order_payment_ledger WHERE user_id=? AND order_id=?
+                    """, Integer.class, row.userId(), row.orderId()));
+        } finally {
+            jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
     void payConfirmedSucceedsForNoCouponAndCouponAndRejectsMismatchAndRefundedCounterexample() {
         var noCoupon = new Delivery(910061L, "pay-confirmed-none");
         var withCoupon = new Delivery(910062L, "pay-confirmed-coupon");
@@ -1406,6 +1543,20 @@ class OrderServiceIntegrationIT {
                 deleteBatchPaymentOrders(row);
             }
         }
+    }
+
+    @Test
+    void everydayCheckoutBatchedAndEightShardRoutingReconcileInMysql(@Autowired javax.sql.DataSource dataSource) throws Exception {
+        com.mall.order.service.impl.OrderShardCheckoutMysqlFixture.verifyBatchedAndEightShardCheckout(
+                MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword(), dataSource);
+    }
+
+    @Test
+    void partitionedKafkaDurableOrderBatchAndMisroutedQuarantineInMysqlAndRedis(
+            @Autowired KafkaDurableReservationStore store,
+            @Autowired InternalServiceKey secret) {
+        com.mall.order.service.PartitionedDurableOrderMysqlFixture.verifyEightLaneBatchAndQuarantine(
+                orderMapper, durableReceipts, receipts, store, transactions, secret, jdbcTemplate, redisTemplate);
     }
 
     private SeckillOrderMessage msg(String orderId, long activityId, long userId) {

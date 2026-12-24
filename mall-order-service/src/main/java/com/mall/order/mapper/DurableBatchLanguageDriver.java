@@ -1,6 +1,6 @@
 package com.mall.order.mapper;
 
-import com.mall.common.seckill.KafkaDurableReservationStore;
+import com.mall.order.domain.model.DurableOrderBatch;
 import org.apache.ibatis.mapping.SqlSource;
 import org.apache.ibatis.parsing.GenericTokenParser;
 import org.apache.ibatis.scripting.xmltags.XMLLanguageDriver;
@@ -21,7 +21,7 @@ public final class DurableBatchLanguageDriver extends XMLLanguageDriver {
         var plans = new ConcurrentHashMap<Integer, SqlSource>();
         return parameters -> {
             var rows = (List<?>) ((Map<?, ?>) parameters).get("rows");
-            if (rows == null || rows.isEmpty() || rows.size() > KafkaDurableReservationStore.MAX_BATCH_SIZE) {
+            if (rows == null || rows.isEmpty() || rows.size() != DurableOrderBatch.prefixSize(rows.size())) {
                 throw new IllegalArgumentException("Invalid allocation batch size");
             }
             SqlSource plan = plans.computeIfAbsent(rows.size(), size -> {

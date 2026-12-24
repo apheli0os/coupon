@@ -192,6 +192,23 @@ class GlobalExceptionHandlerTest {
         assertTrue(captured.list.isEmpty());
     }
 
+    @Test
+    void circuitBreakerSeesInfrastructureFailuresAndBodyStillSupportsReceiptRecovery() throws Exception {
+        var failures = new RuntimeException[]{new IllegalStateException("broken"), new BizException(ResultCode.SYSTEM_ERROR),
+                new BizException(ResultCode.MQ_SEND_FAILED), new AdmissionBackpressureException(),
+                AdmissionBackpressureException.replayUnavailable(), new BizException(ResultCode.SECKILL_SYSTEM_BUSY)};
+        int[] statusCodes = {500, 500, 503, 503, 503, 200};
+        int[] businessCodes = {500, 500, 9002, 2006, 2006, 2006};
+        for (int i = 0; i < failures.length; i++) {
+            var mvc = MockMvcBuilders.standaloneSetup(new ReceiptController(failures[i])).setControllerAdvice(handler).build();
+            mvc.perform(get("/api/seckill/42/receipt").header("Idempotency-Key", "original"))
+                    .andExpect(status().is(statusCodes[i]))
+                    .andExpect(header().string(BUSINESS_CODE_HEADER, Integer.toString(businessCodes[i])))
+                    .andExpect(jsonPath("$.code").value(businessCodes[i]))
+                    .andExpect(jsonPath("$.admission").doesNotExist());
+        }
+    }
+
     @RestController
     record ReceiptController(RuntimeException failure) {
         @GetMapping("/api/seckill/{activityId}/receipt")

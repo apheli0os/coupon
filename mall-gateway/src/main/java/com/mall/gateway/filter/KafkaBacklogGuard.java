@@ -242,7 +242,7 @@ final class KafkaBacklogGuard {
             long started = clock.monotonicTime();
             long now = clock.wallTime();
             Long hardCutoff = policy == BacklogAdmission.Mode.STRICT ? null : now - hardAgeMillis;
-            var snapshot = delivery.read(now - maxAge.toMillis(), hardCutoff);
+            var snapshot = delivery.read(now - maxAge.toMillis(), hardCutoff, staleAfterNanos);
             Sample previous = sample;
             long completed = clock.monotonicTime();
             if (!isFresh(started, completed, staleAfterNanos)) {
@@ -268,7 +268,7 @@ final class KafkaBacklogGuard {
         } catch (InterruptedException e) {
             invalidateSample();
             Thread.currentThread().interrupt();
-        } catch (ExecutionException | RuntimeException e) {
+        } catch (ExecutionException | java.util.concurrent.TimeoutException | RuntimeException e) {
             invalidateSample();
             LOG.debug("Could not refresh admission backlog sample for {}", topic, e);
         }

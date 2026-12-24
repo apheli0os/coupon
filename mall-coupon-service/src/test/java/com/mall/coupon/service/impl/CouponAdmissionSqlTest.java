@@ -3,8 +3,11 @@ package com.mall.coupon.service.impl;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
 import com.mall.common.util.IdGenerator;
 import com.mall.coupon.domain.enums.CouponEnums;
+import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -36,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -46,11 +50,15 @@ class CouponAdmissionSqlTest {
     private static final class Statements implements Interceptor {
         private int transactional;
         private int outside;
+        private int locks;
 
         @Override
         public Object intercept(Invocation invocation) throws Throwable {
             if (TransactionSynchronizationManager.isActualTransactionActive()) {
                 transactional++;
+                if (((StatementHandler) invocation.getTarget()).getBoundSql().getSql().endsWith("FOR UPDATE")) {
+                    locks++;
+                }
             } else {
                 outside++;
             }
@@ -110,6 +118,23 @@ class CouponAdmissionSqlTest {
             assertEquals(combined ? 4 : 5, statements.transactional);
             assertEquals(32, sql.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue", Integer.class));
             assertEquals(0, sql.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue WHERE user_ordinal=2", Integer.class));
+
+            statements.transactional = 0;
+            statements.outside = 0;
+            statements.locks = 0;
+            var refused = new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+            doAnswer(call -> {
+                List<CouponIssue> rows = call.getArgument(0);
+                throw new CouponIssueHolds.BatchRefusal(rows.get(15), refused);
+            }).doNothing().when(holds).reserveBatch(anyList(), eq(2), eq(48L));
+            var retried = ledger.acceptBatch(17, requests("second"));
+            assertEquals(refused, retried.get(15).failure());
+            assertEquals(31, retried.stream().filter(row -> row.acceptance() != null && row.acceptance().created()).count());
+            assertEquals(31, sql.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue WHERE user_ordinal=2", Integer.class));
+            assertEquals(0, sql.queryForObject("SELECT COUNT(*) FROM coupon_claim_issue WHERE user_id=16 AND user_ordinal=2", Integer.class));
+            assertEquals(2, statements.locks);
+            assertEquals(combined ? 8 : 10, statements.transactional);
+            assertEquals(1, statements.outside);
         } finally {
             registry.close();
         }

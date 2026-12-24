@@ -9,6 +9,7 @@ import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
@@ -35,6 +36,12 @@ public class CouponIssueHolds {
     private final CouponTemplateMapper templates;
     private final CouponIssueTransactions transactions;
     private final UserCouponCacheService cache;
+    private volatile CouponTemplateBuckets templateBuckets;
+
+    @Autowired(required = false)
+    void attachTemplateBuckets(CouponTemplateBuckets buckets) {
+        templateBuckets = buckets;
+    }
 
     static final class BatchRefusal extends RuntimeException {
         private static final long serialVersionUID = 1L;
@@ -135,8 +142,18 @@ public class CouponIssueHolds {
     }
 
     private void verifyOrphanTakeover(CouponIssue issue, long previous) {
-        if (previous <= 0 || previous == issue.claimId() || !TransactionSynchronizationManager.isActualTransactionActive()
-                || templates.findForPublish(issue.templateId()) == null || issues.find(previous) != null) {
+        if (previous <= 0 || previous == issue.claimId() || !TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new DataIntegrityViolationException("Unverified previous coupon hold");
+        }
+        CouponTemplateBuckets buckets = templateBuckets;
+        boolean authorized;
+        if (buckets != null && buckets.enabled()) {
+            authorized = buckets.lockBucket(issue.templateId(), buckets.bucketOf(issue.userId())) != null
+                    && templates.findReadOnly(issue.templateId()) != null;
+        } else {
+            authorized = templates.findForPublish(issue.templateId()) != null;
+        }
+        if (!authorized || issues.find(previous) != null) {
             throw new DataIntegrityViolationException("Unverified previous coupon hold");
         }
     }
@@ -204,6 +221,10 @@ public class CouponIssueHolds {
         return transactions.commit(() -> {
             if (templates.findForPublish(template) == null) {
                 throw new DataIntegrityViolationException("Missing template for coupon hold");
+            }
+            CouponTemplateBuckets buckets = templateBuckets;
+            if (buckets != null && buckets.enabled()) {
+                buckets.lockBucket(template, buckets.bucketOf(user));
             }
             var entry = issues.find(claim);
             if (entry == null) {

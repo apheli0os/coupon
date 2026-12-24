@@ -89,7 +89,35 @@ class NoDuplicateSubmitAspectTest {
 
         when(valueOps.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
         assertEquals("unlocked:ORD-1", proxy.unlockAfterMethod("ORD-1"));
-        verify(redis).execute(any(RedisScript.class), anyList(), anyString());
+        verify(redis, org.mockito.Mockito.timeout(2000)).execute(any(RedisScript.class), anyList(), anyString());
+    }
+
+    @Test
+    void stalledUnlockAndClosedWorkerCannotOverrideTheBusinessResult() throws Throwable {
+        var redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock();
+        var metrics = mock(BusinessMetrics.class);
+        when(redis.opsForValue()).thenReturn(ops);
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(true);
+        var blocked = new java.util.concurrent.CountDownLatch(1);
+        var aspect = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(metrics), providerOf(null));
+        var factory = new AspectJProxyFactory(new TargetBean());
+        factory.addAspect(aspect);
+        TargetBean target = factory.getProxy();
+        when(redis.execute(any(RedisScript.class), anyList(), any())).thenAnswer(call -> {
+            blocked.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            return 1L;
+        });
+        try {
+            assertEquals("unlocked:paid", target.unlockAfterMethod("paid"));
+            verify(metrics).recordUnlockDeferred();
+            aspect.close();
+            assertEquals("unlocked:committed", target.unlockAfterMethod("committed"));
+            verify(metrics).recordUnlockFailed();
+        } finally {
+            blocked.countDown();
+            aspect.close();
+        }
     }
 
     @Test
@@ -129,7 +157,7 @@ class NoDuplicateSubmitAspectTest {
 
         assertThrows(IllegalStateException.class, () -> aspect.around(pjp, windowAnno));
         verify(valueOps).setIfAbsent(startsWith("idempotent:submit:ip:203.0.113.9:"), anyString(), any(Duration.class));
-        verify(redis).execute(any(RedisScript.class), anyList(), any());
+        verify(redis, org.mockito.Mockito.timeout(2000)).execute(any(RedisScript.class), anyList(), any());
 
         MockHttpServletRequest headerUserRequest = new MockHttpServletRequest();
         headerUserRequest.addHeader(CommonConstant.USER_ID_HEADER, "8888");

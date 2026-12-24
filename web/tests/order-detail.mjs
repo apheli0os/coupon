@@ -318,3 +318,81 @@ for (const changeAccount of [false, true]) {
     assert.deepEqual(view.messages, [])
   })
 }
+
+const capturedOrder = (id, status = 3) => ({ status: 200, data: { code: 0, data: { orderId: id, userId: 'A', status } } })
+
+test('status 3 order polls with a finite budget and stops without error when still pending', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = fixture(t, () => capturedOrder('42', 3))
+  await view.openOrder('42')
+  assert.equal(view.order.value.status, 3)
+  assert.equal(view.loading.value, false)
+  for (let i = 0; i < 6; i++) {
+    t.mock.timers.tick(1500)
+    await settle()
+  }
+  assert.equal(view.calls.length, 5)
+  assert.equal(view.order.value.status, 3)
+  assert.deepEqual(view.refreshes, [])
+  assert.deepEqual(view.messages, [])
+})
+
+test('status 3 order stops polling and refreshes list when transitioning to status 1', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = fixture(t, n => capturedOrder('42', n >= 3 ? 1 : 3))
+  await view.openOrder('42')
+  assert.equal(view.order.value.status, 3)
+  t.mock.timers.tick(1500)
+  await settle()
+  assert.equal(view.order.value.status, 3)
+  t.mock.timers.tick(1500)
+  await settle()
+  assert.equal(view.order.value.status, 1)
+  t.mock.timers.tick(3000)
+  await settle()
+  assert.equal(view.calls.length, 3)
+  assert.deepEqual(view.refreshes, ['A'])
+  assert.deepEqual(view.messages, [])
+})
+
+test('status 3 polling stops cleanly on error without clearing order or showing toast', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = fixture(t, n => n === 1 ? capturedOrder('42', 3) : fallback)
+  await view.openOrder('42')
+  t.mock.timers.tick(1500)
+  await settle()
+  t.mock.timers.tick(3000)
+  await settle()
+  assert.equal(view.calls.length, 2)
+  assert.equal(view.order.value.status, 3)
+  assert.deepEqual(view.messages, [])
+})
+
+for (const action of ['account', 'close', 'dispose']) {
+  test(action + ' cancels status 3 polling and discards late responses', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    let release
+    const waiting = new Promise(resolve => { release = resolve })
+    const view = fixture(t, n => n === 1 ? capturedOrder('42', 3) : waiting)
+    await view.openOrder('42')
+    t.mock.timers.tick(1500)
+    await settle()
+    assert.equal(view.calls.length, 2)
+    if (action === 'account') {
+      view.auth.userId = 'B'
+      view.auth.token = 'B-token'
+      view.store.set('mall_admin_uid', 'B')
+      view.store.set('mall_admin_token', 'B-token')
+    } else if (action === 'close') {
+      view.cancelDetail()
+    } else {
+      view.scope.stop()
+    }
+    assert.equal(view.calls[1].signal.aborted, true)
+    release(capturedOrder('42', 1))
+    await settle()
+    assert.equal(view.order.value, null)
+    assert.deepEqual(view.refreshes, [])
+    assert.deepEqual(view.messages, [])
+  })
+}

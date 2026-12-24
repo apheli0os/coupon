@@ -9,6 +9,7 @@ import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.seckill.KafkaDurableCredential;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.KafkaDurableReservationStore.RequestRecord;
 import com.mall.common.seckill.KafkaDurableReservationStore.ReservationSnapshot;
@@ -150,7 +151,9 @@ public class KafkaDurableAdmissionService {
             throw new AdmissionBackpressureException();
         }
 
-        if (soldOutGate.isSoldOut(activityId)) {
+        int lanes = protectionGuard.activityPartitions();
+        if (lanes > 1 ? soldOutGate.isSoldOut(activityId, KafkaDurablePartitioning.buyerLane(userId, lanes))
+                : soldOutGate.isSoldOut(activityId)) {
             SeckillReceipt existing = lookupReceipt(activityId, userId, requestId, AdmissionFlow.PURCHASE);
             if (existing != null) {
                 return existing;
@@ -209,7 +212,10 @@ public class KafkaDurableAdmissionService {
             long minSeq) {
         long started = System.nanoTime();
         try {
-            ReserveResult result = store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
+            int lanes = protectionGuard.activityPartitions();
+            ReserveResult result = lanes > 1
+                    ? store.reserve(message, requestId, receiptTtl, liveRunId, minSeq, lanes)
+                    : store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
             durableMetrics.recordStageNanos(
                     AdmissionFlow.PURCHASE, AdmissionStage.REDIS_RESERVE, StageOutcome.OK, System.nanoTime() - started);
             return result;
@@ -255,7 +261,12 @@ public class KafkaDurableAdmissionService {
             return handleReplay(activityId, userId, requestId, reserved, startNanos);
         }
         if (outcome == ReserveOutcome.SOLD_OUT) {
-            soldOutGate.markSoldOut(activityId);
+            int lanes = protectionGuard.activityPartitions();
+            if (lanes > 1) {
+                soldOutGate.markSoldOut(activityId, KafkaDurablePartitioning.buyerLane(userId, lanes));
+            } else {
+                soldOutGate.markSoldOut(activityId);
+            }
             durableMetrics.record("sold_out");
             businessMetrics.recordSoldOut();
             throw new BizException(ResultCode.SECKILL_SOLD_OUT);
@@ -377,7 +388,9 @@ public class KafkaDurableAdmissionService {
         long ackStart = System.nanoTime();
         RecordMetadata metadata;
         try (var attempt = tracing == null ? TraceOperation.DISABLED : tracing.send()) {
-            int partition = protectionGuard.orderPartition(activityId);
+            int partition = protectionGuard.activityPartitions() > 1
+                    ? protectionGuard.orderPartition(activityId, userId)
+                    : protectionGuard.orderPartition(activityId);
             SendResult<String, Object> result = kafkaTemplate
                     .send(properties.topic(), partition, Long.toString(activityId), message)
                     .get(properties.ackTimeout().toMillis(), TimeUnit.MILLISECONDS);
@@ -446,7 +459,10 @@ public class KafkaDurableAdmissionService {
             long startNanos,
             String successMetric,
             AdmissionFlow flow) {
-        if (!protectionGuard.isProtected() || partition != protectionGuard.orderPartition(activityId)) {
+        int expectedPartition = protectionGuard.activityPartitions() > 1
+                ? protectionGuard.orderPartition(activityId, userId)
+                : protectionGuard.orderPartition(activityId);
+        if (!protectionGuard.isProtected() || partition != expectedPartition) {
             durableMetrics.record("pending_unknown");
             return SeckillReceipt.pendingConfirmation(message.getOrderId());
         }
@@ -656,7 +672,10 @@ public class KafkaDurableAdmissionService {
         if (persisted != null) {
             return persisted;
         }
-        if (partition < 0 || offset < 0L || token == null || partition != protectionGuard.orderPartition(activityId)) {
+        int expectedPartition = protectionGuard.activityPartitions() > 1
+                ? protectionGuard.orderPartition(activityId, userId)
+                : protectionGuard.orderPartition(activityId);
+        if (partition < 0 || offset < 0L || token == null || partition != expectedPartition) {
             return SeckillReceipt.pendingConfirmation(orderId);
         }
         ArbitrationResult arbitration = arbitrateWithFlow(

@@ -42,6 +42,11 @@ public class GlobalExceptionHandler {
         if (e.getCause() != null || !isCountedRejection(e, request)) {
             log.warn("业务异常 uri={} code={} msg={}", request.getRequestURI(), e.getCode(), e.getMessage(), e.getCause());
         }
+        if (e.getCode() == ResultCode.SYSTEM_ERROR.getCode()) {
+            response.setStatus(HttpStatus.INTERNAL_SERVER_ERROR.value());
+        } else if (e.getCode() == ResultCode.MQ_SEND_FAILED.getCode() || e instanceof AdmissionBackpressureException) {
+            response.setStatus(HttpStatus.SERVICE_UNAVAILABLE.value());
+        }
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(e.getCode()));
         return R.fail(e.getCode(), e.getMessage());
     }
@@ -87,6 +92,7 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(Exception.class)
     public R<Void> handleException(Exception e, HttpServletRequest request, HttpServletResponse response) {
         log.error("系统异常 uri={}", request.getRequestURI(), e);
+        response.setStatus(HttpStatus.INTERNAL_SERVER_ERROR.value());
         response.setHeader(BUSINESS_CODE_HEADER, Integer.toString(ResultCode.SYSTEM_ERROR.getCode()));
         return R.fail(ResultCode.SYSTEM_ERROR);
     }

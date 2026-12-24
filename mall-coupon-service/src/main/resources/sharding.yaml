@@ -30,6 +30,8 @@ rules:
         actualDataNodes: ds0.coupon_claim_issue
       coupon_stock_operation:
         actualDataNodes: ds0.coupon_stock_operation
+      coupon_template_bucket:
+        actualDataNodes: ds0.coupon_template_bucket
       user_coupon:
         actualDataNodes: ds${0..1}.user_coupon_${0..3}
         databaseStrategy:

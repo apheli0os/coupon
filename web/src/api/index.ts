@@ -4,7 +4,7 @@ import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
   UserCoupon, CouponQuoteResponse, UserCouponPageQuery, CouponClaimReceipt, StockIncreaseReceipt,
   SeckillActivity, SeckillActivityCreate, SeckillReceipt, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
-  PayConfirmedRequest,
+  PayConfirmedRequest, PaymentReceipt,
 } from '@/types'
 
 export async function demoLogin(userId: string | number, role = 'USER', secret = ''): Promise<string> {
@@ -91,7 +91,7 @@ export async function expediteClaimReceipt(
   const response = await requestEnvelope<unknown>({
     url: `/api/coupon/claim/${encodeURIComponent(templateId)}/expedite`,
     method: 'post',
-    params: { orderId },
+    params: { orderId, preferReceipt: true },
     headers: { 'Idempotency-Key': key },
     signal,
     purchaseSession: session,
@@ -204,19 +204,34 @@ export const applyOrderCoupon = (orderId: string, userCouponId: string, signal?:
   })
 export const payOrder = (orderId: string, session: OrderSession) =>
   request<void>({ ...session.config, url: `/api/orders/${encodeURIComponent(orderId)}/pay`, method: 'post' })
-export const payOrderConfirmed = (orderId: string, payload: PayConfirmedRequest, session: OrderSession) => {
-  if (!validOrderId(orderId)) return Promise.reject(new Error('订单号无效'))
+export function isPaymentReceipt(data: unknown): data is PaymentReceipt {
+  return data != null && typeof data === 'object'
+    && 'orderId' in data && validOrderId(data.orderId)
+    && 'paymentStatus' in data && data.paymentStatus === 'CAPTURED'
+    && 'merchantStatus' in data && (data.merchantStatus === 'PENDING' || data.merchantStatus === 'PAID')
+}
+
+export const payOrderConfirmed = async (
+  orderId: string,
+  payload: PayConfirmedRequest,
+  session: OrderSession,
+): Promise<PaymentReceipt | null> => {
+  if (!validOrderId(orderId)) throw new Error('订单号无效')
   if (typeof payload.expectedPayAmount !== 'string' || !/^\d+\.\d{2}$/.test(payload.expectedPayAmount)) {
-    return Promise.reject(new Error('支付金额格式无效'))
+    throw new Error('支付金额格式无效')
   }
   if (payload.expectedCouponId !== 'NONE' && !/^[1-9]\d{0,18}$/.test(payload.expectedCouponId)) {
-    return Promise.reject(new Error('优惠券标识格式无效'))
+    throw new Error('优惠券标识格式无效')
   }
-  return checkoutWrite<void>({
+  const data = await checkoutWrite<unknown>({
     ...session.config,
     url: `/api/orders/${encodeURIComponent(orderId)}/pay-confirmed`,
+    params: { receiptVersion: 2 },
     data: { expectedPayAmount: payload.expectedPayAmount, expectedCouponId: payload.expectedCouponId },
   })
+  if (data == null) return null
+  if (isPaymentReceipt(data) && data.orderId === orderId) return data
+  throw new RequestFailure('支付回执格式或状态无效', 200)
 }
 export const cancelOrder = (orderId: string, session: OrderSession) =>
   request<void>({ ...session.config, url: `/api/orders/${encodeURIComponent(orderId)}/cancel`, method: 'post' })

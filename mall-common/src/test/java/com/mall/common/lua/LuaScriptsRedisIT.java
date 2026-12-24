@@ -137,6 +137,35 @@ class LuaScriptsRedisIT {
     }
 
     @Test
+    void incompatibleLaneConfigurationCannotReserveOrReclaimIntoAnotherQueue() {
+        var store = new KafkaDurableReservationStore(luaExecutor, redisTemplate, new ObjectMapper().findAndRegisterModules());
+        String server = store.currentServerRunId();
+        var ttl = Duration.ofMinutes(5);
+        store.publish(74L, 16, 1L, ttl, false, server, 8);
+        assertFalse(store.activate(74L, ttl, server, 1));
+        assertTrue(store.activate(74L, ttl, server, 8));
+        assertTrue(store.activate(74L, ttl, server, 8));
+        var message = new SeckillOrderMessage();
+        message.setActivityId(74L);
+        message.setOrderId("lane-five");
+        message.setUserId(77L);
+        message.setRequestKey("lane-request");
+        assertEquals(KafkaDurableReservationStore.ReserveOutcome.FENCE_MISMATCH,
+                store.reserve(message, message.getRequestKey(), ttl, server, 0, 1).outcome());
+        var hold = store.reserve(message, message.getRequestKey(), ttl, server, 0, 8);
+        assertEquals(KafkaDurableReservationStore.ReserveOutcome.RESERVED, hold.outcome());
+        assertEquals(1L, hold.seq());
+        assertEquals("MISMATCH", store.release(74, hold.bucket(), 77, message.getRequestKey(), message.getOrderId(),
+                hold.epoch(), hold.slot(), hold.version(), "cancel", 1));
+        assertEquals(KafkaDurableReservationStore.ReservationState.RESERVED_PENDING,
+                store.findReservation(74L, message.getOrderId()).state());
+        assertEquals("RELEASED", store.release(74, hold.bucket(), 77, message.getRequestKey(), message.getOrderId(),
+                hold.epoch(), hold.slot(), hold.version(), "cancel", 8));
+        assertEquals(0L, redisTemplate.opsForList().size(RedisKey.seckillKafkaDurableReclaimedSlots(74L)));
+        assertEquals(1L, redisTemplate.opsForList().size(RedisKey.seckillKafkaDurableReclaimedSlots(74L, 5)));
+    }
+
+    @Test
     void scansLegacyReservationOwnersWithSpringDataCursor() {
         String key = RedisKey.seckillReservationOwners(72L);
         var owners = Map.of("7301", "2127310979984396288", "7302", "2127311037626716160");

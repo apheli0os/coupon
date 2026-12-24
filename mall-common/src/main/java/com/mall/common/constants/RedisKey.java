@@ -179,6 +179,11 @@ public final class RedisKey {
         return "seckill:{" + activityId + "}:kd:slot:reclaimed";
     }
 
+    public static String seckillKafkaDurableReclaimedSlots(Long activityId, int lane) {
+        return lane <= 0 ? seckillKafkaDurableReclaimedSlots(activityId)
+                : "seckill:{" + activityId + "}:kd:slot:reclaimed:" + lane;
+    }
+
     public static String seckillKafkaDurableSlotVersions(Long activityId) {
         return "seckill:{" + activityId + "}:kd:slot:ver";
     }

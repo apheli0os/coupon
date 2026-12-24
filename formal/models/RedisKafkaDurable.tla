@@ -404,6 +404,12 @@ FailureCannotPublishCommit ==
 ReservationRespectsObservedFloor ==
     [][seq' > seq => seq >= KafkaMaxSeq]_vars
 
+CreatedOrderRetainsAllocation ==
+    \A u \in USERS :
+        dbState[u] = "CREATED" =>
+            /\ dbOid[u] \notin releasedOids
+            /\ dbActiveSlot[dbSlot[u]] = dbOid[u]
+
 CommittedOrderQueryable ==
     \A u \in USERS:
         dbState[u] = "CREATED" =>

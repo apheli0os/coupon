@@ -51,6 +51,17 @@ Next ==
   \/ \E rate \in {100, 105}, ms \in {40, 120, 160, 220}, isolated \in BOOLEAN :
        Sample(rate, ms, isolated)
 
+SparseGrowth(current, prior, clean) ==
+    IF current < Initial /\ prior = 2 /\ clean
+    THEN IF current + ((current + 9) \div 10) > Initial THEN Initial ELSE current + ((current + 9) \div 10)
+    ELSE current
+SparseRecoveryBound ==
+    \A prior \in 0..2, clean \in BOOLEAN :
+        LET result == SparseGrowth(limit, prior, clean) IN
+            /\ result >= limit
+            /\ (result > limit => clean /\ prior = 2 /\ result <= Initial)
+            /\ (limit < Initial /\ clean /\ prior = 2 => result > limit)
+
 Bounds == limit \in Floor..Ceiling /\ Threshold \in Target..150 /\ cooldown \in 0..2
 NoDoubleCut == [][decision' = "isolate" => limit' = limit]_vars
 HoldAfterFlatGrowth ==

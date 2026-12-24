@@ -5,6 +5,7 @@ import com.mall.common.trace.TraceIdSupport;
 import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
@@ -25,9 +26,13 @@ public final class CouponIssueBatcher {
     private final int batchSize;
     private final int maxInflight;
     private final long queueTimeoutNanos;
-    private final Map<Long, ArrayDeque<Ticket>> lanes = new HashMap<>();
+    private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
+    private volatile int bucketCount = 1;
     private int inflight;
 
+    private record LaneKey(long template, int bucket) { }
+
+    @Autowired
     public CouponIssueBatcher(CouponIssueLedger ledger, CouponIssueMetrics metrics,
                               @Value("${mall.coupon.issue.batch-size:32}") int batchSize,
                               @Value("${mall.coupon.issue.max-inflight:128}") int maxInflight,
@@ -42,14 +47,25 @@ public final class CouponIssueBatcher {
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
     }
 
+    @Autowired
+    void configureBucketCount(@Value("${mall.coupon.issue.bucket-count:1}") int bucketCount) {
+        if (!CouponTemplateBuckets.isValidBucketCount(bucketCount)) {
+            throw new IllegalArgumentException("mall.coupon.issue.bucket-count must be 1, 2, 4, 8, or 16");
+        }
+        this.bucketCount = bucketCount;
+    }
+
     Acceptance accept(long template, long buyer, String key, Supplier<CouponClaimThrottledException> throttled) {
+        int buckets = bucketCount;
+        int bucket = buckets == 1 ? 0 : Math.floorMod(buyer, buckets);
+        var laneKey = new LaneKey(template, bucket);
         var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()));
-        if (!enqueue(template, ticket)) {
+        if (!enqueue(laneKey, ticket)) {
             metrics.record("admission_overflow", 1);
             throw throttled.get();
         }
         if (!ticket.awaitTurn(queueTimeoutNanos)) {
-            if (withdraw(template, ticket)) {
+            if (withdraw(laneKey, ticket)) {
                 metrics.duration("admission_queue", ticket.started);
                 metrics.record("admission_timeout", 1);
                 throw throttled.get();
@@ -59,7 +75,7 @@ public final class CouponIssueBatcher {
         if (ticket.leader) {
             boolean interrupted = Thread.interrupted();
             try {
-                process(template, take(template));
+                process(laneKey, buckets > 1, take(laneKey));
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
@@ -73,14 +89,18 @@ public final class CouponIssueBatcher {
         return inflight;
     }
 
-    private synchronized boolean enqueue(long template, Ticket ticket) {
+    synchronized int activeLaneCount() {
+        return lanes.size();
+    }
+
+    private synchronized boolean enqueue(LaneKey laneKey, Ticket ticket) {
         if (inflight >= maxInflight) {
             return false;
         }
-        var lane = lanes.get(template);
+        var lane = lanes.get(laneKey);
         if (lane == null) {
             lane = new ArrayDeque<>();
-            lanes.put(template, lane);
+            lanes.put(laneKey, lane);
             ticket.promote();
         }
         lane.addLast(ticket);
@@ -88,8 +108,8 @@ public final class CouponIssueBatcher {
         return true;
     }
 
-    private synchronized List<Ticket> take(long template) {
-        var lane = lanes.get(template);
+    private synchronized List<Ticket> take(LaneKey laneKey) {
+        var lane = lanes.get(laneKey);
         int size = Math.min(batchSize, lane.size());
         var batch = new ArrayList<Ticket>(size);
         for (int index = 0; index < size; index++) {
@@ -98,8 +118,8 @@ public final class CouponIssueBatcher {
         return batch;
     }
 
-    private synchronized boolean withdraw(long template, Ticket ticket) {
-        var lane = lanes.get(template);
+    private synchronized boolean withdraw(LaneKey laneKey, Ticket ticket) {
+        var lane = lanes.get(laneKey);
         if (ticket.leader || lane == null || !lane.remove(ticket)) {
             return false;
         }
@@ -107,7 +127,7 @@ public final class CouponIssueBatcher {
         return true;
     }
 
-    private void process(long template, List<Ticket> batch) {
+    private void process(LaneKey laneKey, boolean striped, List<Ticket> batch) {
         try {
             for (var ticket : batch) {
                 metrics.duration("admission_queue", ticket.started);
@@ -115,9 +135,15 @@ public final class CouponIssueBatcher {
             metrics.admissionBatch(batch.size());
             if (batch.size() == 1) {
                 var ticket = batch.get(0);
-                ticket.outcome = new Outcome(ledger.accept(template, ticket.request.buyer(), ticket.request.key()), null);
+                Acceptance decision = striped
+                        ? ledger.acceptBucket(laneKey.template(), laneKey.bucket(), ticket.request)
+                        : ledger.accept(laneKey.template(), ticket.request.buyer(), ticket.request.key());
+                ticket.outcome = new Outcome(decision, null);
             } else {
-                var outcomes = List.copyOf(ledger.acceptBatch(template, batch.stream().map(ticket -> ticket.request).toList()));
+                var requests = batch.stream().map(ticket -> ticket.request).toList();
+                var outcomes = List.copyOf(striped
+                        ? ledger.acceptBucketBatch(laneKey.template(), laneKey.bucket(), requests)
+                        : ledger.acceptBatch(laneKey.template(), requests));
                 if (outcomes.size() != batch.size()) {
                     throw new IllegalStateException("Incomplete admission outcomes");
                 }
@@ -130,18 +156,18 @@ public final class CouponIssueBatcher {
                 ticket.failure = failure;
             }
         } finally {
-            handoff(template, batch.size());
+            handoff(laneKey, batch.size());
             for (int index = 1; index < batch.size(); index++) {
                 batch.get(index).ready.release();
             }
         }
     }
 
-    private synchronized void handoff(long template, int size) {
+    private synchronized void handoff(LaneKey laneKey, int size) {
         inflight -= size;
-        var lane = lanes.get(template);
+        var lane = lanes.get(laneKey);
         if (lane.isEmpty()) {
-            lanes.remove(template);
+            lanes.remove(laneKey);
         } else {
             lane.getFirst().promote();
         }

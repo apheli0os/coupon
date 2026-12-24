@@ -84,7 +84,14 @@ class KafkaDurableOrderServiceTest {
         tx = mock(TransactionTemplate.class);
         when(tx.execute(any())).thenAnswer(invocation -> {
             org.springframework.transaction.support.TransactionCallback<?> cb = invocation.getArgument(0);
-            return cb.doInTransaction(null);
+            var status = new org.springframework.transaction.support.SimpleTransactionStatus();
+            var previous = new HashMap<>(recordsByOrder);
+            var result = cb.doInTransaction(status);
+            if (status.isRollbackOnly()) {
+                recordsByOrder.clear();
+                recordsByOrder.putAll(previous);
+            }
+            return result;
         });
         org.mockito.Mockito.doAnswer(invocation -> {
             java.util.function.Consumer<org.springframework.transaction.TransactionStatus> action = invocation.getArgument(0);
@@ -222,6 +229,53 @@ class KafkaDurableOrderServiceTest {
                 message.getOrderId(), ReservationState.KAFKA_ACKED, slot, message.getRequestKey(), 3, 1L,
                 slot, 1, 1L, 0, slot, message.copy()));
         return new ConsumerRecord<>("orders", 0, slot, null, message);
+    }
+
+    @Test
+    void largeSegmentsRejectDifferentRedisRunsAndOverlappingIdentitiesBeforeOpeningATransaction() {
+        var rows = new java.util.ArrayList<>(freshBatch());
+        for (int i = 3; i <= 64; i++) {
+            rows.add(batchRecord(i));
+        }
+        var env = new MockEnvironment().withProperty("mall.order.kafka-durable.segment-limit", "64");
+        assertThrows(IllegalArgumentException.class, () -> service.configureCombinedCheck(env));
+        env.withProperty("mall.order.kafka-durable.batch-redis", "true");
+        service.configureCombinedCheck(env);
+        var snapshots = rows.stream().map(row -> reservations.findReservation(500, row.value().getOrderId())).toList();
+        var first = new ReservationBatch(new ActivityMeta("redis-kafka-durable", 1, 64, "before"), snapshots.subList(0, 32));
+        var second = new ReservationBatch(new ActivityMeta("redis-kafka-durable", 1, 64, "after"), snapshots.subList(32, 64));
+        when(reservations.readBatch(eq(500L), any())).thenReturn(first, second);
+        assertFalse(service.tryCreateBatch(rows));
+        rows.set(63, new ConsumerRecord<>("orders", 0, 64, null, rows.get(0).value().copy()));
+        assertFalse(service.tryCreateBatch(rows));
+        verify(reservations, times(2)).readBatch(eq(500L), any());
+        verify(tx, never()).execute(any());
+        verify(reservations, never()).completeBatch(anyLong(), any());
+        env.setActiveProfiles("sharding");
+        assertThrows(IllegalArgumentException.class, () -> service.configureCombinedCheck(env));
+    }
+
+    @Test
+    void onlyTheUnconfirmedRedisChunkFallsBackAfterOneLargeCommit() {
+        var rows = new java.util.ArrayList<>(freshBatch());
+        for (int i = 3; i <= 64; i++) {
+            rows.add(batchRecord(i));
+        }
+        service.configureCombinedCheck(new MockEnvironment().withProperty("mall.order.kafka-durable.batch-redis", "true"));
+        var snapshots = rows.stream().map(row -> reservations.findReservation(500, row.value().getOrderId())).toList();
+        var meta = new ActivityMeta("redis-kafka-durable", 1, 64, "run");
+        when(reservations.readBatch(eq(500L), any())).thenReturn(
+                new ReservationBatch(meta, snapshots.subList(0, 32)), new ReservationBatch(meta, snapshots.subList(32, 64)));
+        when(orderMapper.insertBatchStrict(any())).thenReturn(64);
+        when(reservations.completeBatch(eq(500L), any())).thenReturn(true).thenThrow(new IllegalStateException("uncertain"));
+        assertTrue(service.tryCreateBatch(rows));
+        assertEquals(64, recordsByOrder.size());
+        verify(tx).execute(any());
+        verify(reservations, times(32)).complete(eq(500L), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
+        verify(reservations, never()).complete(500, 1, "req-1", "batch-1", 1, 1, 1);
+        verify(reservations).complete(500, 33, "req-33", "batch-33", 1, 33, 1);
+        assertEquals(1, registry.get("mall.order.kafka_durable.batch_completions").counter().count());
+        assertEquals(1, registry.get("mall.order.kafka_durable.completion_fallbacks").counter().count());
     }
 
     @Test
@@ -902,6 +956,16 @@ class KafkaDurableOrderServiceTest {
     }
 
     @Test
+    void previouslyCommittedAuthorityWithAnInconsistentOrderStillHaltsReplay() {
+        var message = signed("COMMITTED", 501L, "key", 1L, 1, 1);
+        assertEquals(Outcome.MISSING_RESERVATION_RECOVERED, service.consume(message, 0, 9L));
+        ordersById.get("COMMITTED").setActivityId(600L);
+        assertThrows(IllegalStateException.class, () -> service.consume(message, 0, 9L));
+        assertTrue(quarantineByCoord.isEmpty());
+        assertEquals("CREATED", recordsByOrder.get("COMMITTED").state());
+    }
+
+    @Test
     void sameBuyerAndNumberCannotAdoptAnOrderFromAnotherActivity() {
         var old = new SeckillOrder();
         old.setOrderId("OTHER");
@@ -909,7 +973,10 @@ class KafkaDurableOrderServiceTest {
         old.setActivityId(600L);
         ordersById.put("OTHER", old);
         var message = signed("OTHER", 501L, "key", 1L, 1, 1);
-        assertThrows(IllegalStateException.class, () -> service.consume(message, 0, 10L));
+        assertEquals(Outcome.QUARANTINED, service.consume(message, 0, 10L));
+        assertEquals("ORDER_ID_IDENTITY_CONFLICT", quarantineByCoord.get("0:10").quarantineReason());
+        assertTrue(recordsByOrder.isEmpty());
+        assertEquals(600L, ordersById.get("OTHER").getActivityId());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
     }
 }

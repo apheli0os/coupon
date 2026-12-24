@@ -47,16 +47,18 @@ public final class OrderDbCategoryAspect {
 
     @Around("execution(* com.mall.order.service.OrderService.pay(..))"
             + " || execution(* com.mall.order.service.OrderService.payConfirmed(..))"
+            + " || execution(* com.mall.order.service.OrderService.payWithReceipt(..))"
             + " || execution(* com.mall.order.service.LocalPayments.pay(..))"
             + " || execution(* com.mall.order.service.LocalPayments.payConfirmed(..))"
+            + " || execution(* com.mall.order.service.LocalPayments.payWithReceipt(..))"
             + " || execution(* com.mall.order.service.LocalPayments.deliver(..))"
             + " || execution(* com.mall.order.service.LocalPayments.refund(..))"
             + " || execution(* com.mall.order.service.LocalPaymentTransactions.*(..))")
     public Object aroundPay(ProceedingJoinPoint pjp) throws Throwable {
         PaymentPhase phase = switch (pjp.getSignature().getName()) {
-            case "capture", "captureConfirmed" -> PaymentPhase.CAPTURE;
-            case "captureBatch", "captureConfirmedBatch" -> PaymentPhase.CAPTURE_BATCH;
-            case "apply" -> PaymentPhase.APPLY;
+            case "capture", "captureConfirmed", "captureForDelivery" -> PaymentPhase.CAPTURE;
+            case "captureBatch", "captureConfirmedBatch", "captureForDeliveryBatch" -> PaymentPhase.CAPTURE_BATCH;
+            case "apply", "postCapturedBatch" -> PaymentPhase.APPLY;
             case "requestRefund" -> PaymentPhase.REQUEST_REFUND;
             case "refundAtChannel" -> PaymentPhase.REFUND_CHANNEL;
             default -> PaymentPhase.OTHER;

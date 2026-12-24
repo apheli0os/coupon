@@ -60,7 +60,7 @@ Expedite(tab) ==
     /\ kind = "claim" /\ saved.state = "PENDING" /\ saved.key \in accepted
     /\ viewed[tab] = saved
     /\ Observe(tab, [saved EXCEPT !.state = ServerState])
-    /\ expedited' = expedited \cup {saved.key}
+    /\ expedited' = IF saved.key \in completed THEN expedited ELSE expedited \cup {saved.key}
     /\ UNCHANGED <<delayed, polls, earlyKey>>
 
 CaptureReply ==
@@ -130,5 +130,7 @@ TerminalCannotRegress == [][(saved.state = Done /\ saved'.key = saved.key) => sa
 ExplicitOnly == [][posts' # posts =>
     (\E tab \in Tabs, amount \in Amounts : NewAction(tab, amount) \/ ManualRetry(tab, amount))]_vars
 ExpediteOnlyAccepted == \A k \in expedited : k \in accepted
+DeliveredReadOnly == [][(\E tab \in Tabs : Expedite(tab)) /\ saved.key \in completed =>
+    saved'.state = Done /\ UNCHANGED <<expedited, posts, polls, accepted, completed>>]_vars
 ExpediteNeverPosts == [][(\E tab \in Tabs : Expedite(tab)) => UNCHANGED <<posts, accepted, completed>>]_vars
 ====

@@ -11,6 +11,14 @@ public final class LocalPayment {
 
     public enum Event { CAPTURE, REFUND }
 
+    public enum MerchantStatus { PENDING, PAID }
+
+    public record Receipt(String orderId, String paymentStatus, MerchantStatus merchantStatus) {
+        public static Receipt captured(String orderId, MerchantStatus state) {
+            return new Receipt(orderId, "CAPTURED", state);
+        }
+    }
+
     public enum State { PAID, REFUND_PENDING, REFUNDED }
 
     public enum Reason { SETTLED, REQUESTED, AMOUNT_MISMATCH, ORDER_CLOSED, CHANNEL_REVERSED }
@@ -33,6 +41,15 @@ public final class LocalPayment {
         public Ledger ledger() {
             return ledgerOrderId == null ? null
                     : new Ledger(ledgerOrderId, ledgerAmount, paidAt, refundedAmount, ledgerRefundedAt, state, reason);
+        }
+    }
+
+    public record DetailRead(String ownedOrderId, String ledgerOrderId, BigDecimal capturedAmount,
+                             LocalDateTime paidAt, BigDecimal refundedAmount, LocalDateTime refundedAt,
+                             State state, Reason reason) {
+        public Ledger ledger() {
+            return ledgerOrderId == null ? null
+                    : new Ledger(ledgerOrderId, capturedAmount, paidAt, refundedAmount, refundedAt, state, reason);
         }
     }
 

@@ -72,7 +72,7 @@ public class SeckillActivityActivationJob {
     }
 
     private void activatePreheated(LocalDateTime now) {
-        List<Long> candidates = admissionMode.redisSharded()
+        List<Long> candidates = admissionMode.redisSharded() || admissionMode.redisKafkaDurable()
                 ? activityMapper.dueShardedPreheats(now) : activityMapper.duePreheats(now);
         for (long id : candidates) {
             try {
@@ -113,13 +113,16 @@ public class SeckillActivityActivationJob {
         String statusKey = RedisKey.seckillStatus(row.id());
         String state = row.published() ? null : stringRedisTemplate.opsForValue().get(statusKey);
         boolean published = row.published() || RedisKey.STATUS_PREHEATED.equals(state) || RedisKey.STATUS_RECONCILE.equals(state)
+                || admissionMode.redisKafkaDurable() && state != null && state.startsWith("K:")
                 || admissionMode.redisSharded() && (RedisKey.STATUS_ACTIVE.equals(state) || RedisKey.STATUS_CLOSING.equals(state));
         boolean ended = published ? activityService.end(row.id()) : !probeOnly && activityService.reclaimExpiredDraft(row.id());
         if (!ended) {
             return;
         }
-        Duration ttl = RedisKey.activityKeyTtl(now, row.endTime());
-        stringRedisTemplate.opsForValue().set(statusKey, RedisKey.STATUS_ENDED, ttl);
+        if (!admissionMode.redisKafkaDurable()) {
+            Duration ttl = RedisKey.activityKeyTtl(now, row.endTime());
+            stringRedisTemplate.opsForValue().set(statusKey, RedisKey.STATUS_ENDED, ttl);
+        }
         multiLevelCache.invalidate(RedisKey.seckillActivityCache(row.id()));
         log.info("秒杀活动到期自动结束 activityId={}", row.id());
     }

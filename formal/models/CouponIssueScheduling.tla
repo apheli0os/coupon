@@ -182,4 +182,5 @@ Joined == result # "open" =>
           /\ (result = "ack") = (failed = {})
           /\ gateOwner = "idle" /\ confirmWaiters = <<>>
 EventuallyDrained == <>(result \in {"ack", "retry"})
+BucketLaneIsolated == (gateOwner = "admit") => (Len(batch) > 0 /\ Cardinality(Members(batch)) <= BatchSize)
 ====

@@ -505,6 +505,43 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         assertEquals(expected, LatencyAdmissionGatewayFilterFactory.outcome(exchange, signal));
     }
 
+    @Test
+    void circuitShortCircuitsCarryNoDownstreamLatencyEvidenceButRealFailuresDo() {
+        var exchange = get("/api/orders/admin");
+        exchange.getResponse().setStatusCode(HttpStatusCode.valueOf(503));
+        var breaker = io.github.resilience4j.circuitbreaker.CircuitBreaker.ofDefaults("admin");
+        breaker.transitionToOpenState();
+        var key = org.springframework.cloud.gateway.support.ServerWebExchangeUtils.CIRCUITBREAKER_EXECUTION_EXCEPTION_ATTR;
+        exchange.getAttributes().put(key, io.github.resilience4j.circuitbreaker.CallNotPermittedException
+                .createCallNotPermittedException(breaker));
+        assertEquals(AdaptiveConcurrencyLimiter.Outcome.NEUTRAL,
+                LatencyAdmissionGatewayFilterFactory.outcome(exchange, SignalType.ON_COMPLETE));
+        exchange.getAttributes().put(key, new java.util.concurrent.TimeoutException());
+        assertEquals(AdaptiveConcurrencyLimiter.Outcome.FAILURE,
+                LatencyAdmissionGatewayFilterFactory.outcome(exchange, SignalType.ON_COMPLETE));
+    }
+
+    @Test
+    void expensiveRoutesHaveIndependentBreakersBeforeGeneralRoutesAndRetainPerUserLimits() throws Exception {
+        var yaml = new YamlPropertySourceLoader().load("gateway", new ClassPathResource("application.yml")).get(0);
+        String admin = "spring.cloud.gateway.routes[12]";
+        assertEquals(-5, yaml.getProperty(admin + ".order"));
+        assertEquals("Path=/api/orders/admin/**", yaml.getProperty(admin + ".predicates[0]"));
+        assertEquals("orderAdminCb", yaml.getProperty(admin + ".filters[2].args.name"));
+        assertEquals("orderServiceCb", yaml.getProperty("spring.cloud.gateway.routes[8].filters[1].args.name"));
+        var prefixes = java.util.List.of("couponCatalog", "seckillCatalog", "orderExport");
+        for (int i = 0; i < prefixes.size(); i++) {
+            String route = "spring.cloud.gateway.routes[" + (9 + i) + "]";
+            assertEquals(-10, yaml.getProperty(route + ".order"));
+            assertEquals("RequestRateLimiter", yaml.getProperty(route + ".filters[0].name"));
+            assertEquals("#{@userKeyResolver}", yaml.getProperty(route + ".filters[0].args.key-resolver"));
+            assertEquals(prefixes.get(i) + "Cb", yaml.getProperty(route + ".filters[1].args.name"));
+            if (i < 2) {
+                assertEquals("Method=GET", yaml.getProperty(route + ".predicates[1]"));
+            }
+        }
+    }
+
     private static MockServerWebExchange get(String path) {
         return MockServerWebExchange.from(MockServerHttpRequest.get(path).build());
     }

@@ -27,6 +27,31 @@ class OrderEventRelayTest {
 
     @Test
     @SuppressWarnings("unchecked")
+    void idlePollProbesOnceAndImmediatelyDrainsANewRowWithoutSuppressingExplicitWake() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, 512, 32);
+        when(mapper.firstPendingFlag()).thenReturn(null, 1);
+        relay.poll();
+        relay.poll();
+        verify(mapper, times(5)).pendingEvents(org.mockito.ArgumentMatchers.anyInt(), any(), any(), eq(512));
+        var row = new SeckillOrder();
+        row.setOrderId("new");
+        row.setUserId(12L);
+        row.setEventFlags(1);
+        when(mapper.pendingEvents(1, null, null, 512)).thenReturn(List.of(row)).thenReturn(List.of());
+        when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("new"), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        relay.poll();
+        verify(mapper).acknowledgeEvents(1, List.of(row));
+        relay.poll();
+        relay.publishPending();
+        verify(mapper, times(2)).firstPendingFlag();
+        verify(mapper, times(20)).pendingEvents(org.mockito.ArgumentMatchers.anyInt(), any(), any(), eq(512));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void retriesUnconfirmedEventsWithoutClearingANewPayment() {
         SeckillOrderMapper mapper = mock(SeckillOrderMapper.class);
         KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);

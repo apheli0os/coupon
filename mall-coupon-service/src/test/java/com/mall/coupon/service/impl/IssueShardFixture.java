@@ -8,6 +8,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.consumer.CouponClaimConsumer;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponStockOperationMapper;
+import com.mall.coupon.mapper.CouponTemplateBucketMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
@@ -54,6 +55,7 @@ final class IssueShardFixture implements AutoCloseable {
     final CouponIssueTransactions tx;
     final CouponIssueMapper issues;
     final CouponStockOperationMapper operations;
+    final CouponTemplateBucketMapper bucketMapper;
     final CouponIssueDelivery delivery;
     final CouponIssueShardExecutor executor = new CouponIssueShardExecutor(2);
     final CouponIssueSnapshot snapshots;
@@ -87,11 +89,13 @@ final class IssueShardFixture implements AutoCloseable {
         config.addMapper(UserCouponMapper.class);
         config.addMapper(CouponIssueMapper.class);
         config.addMapper(CouponStockOperationMapper.class);
+        config.addMapper(CouponTemplateBucketMapper.class);
         var session = new SqlSessionTemplate(new SqlSessionFactoryBuilder().build(config));
         templates = session.getMapper(CouponTemplateMapper.class);
         var coupons = session.getMapper(UserCouponMapper.class);
         issues = session.getMapper(CouponIssueMapper.class);
         operations = session.getMapper(CouponStockOperationMapper.class);
+        bucketMapper = session.getMapper(CouponTemplateBucketMapper.class);
         var manager = new DataSourceTransactionManager(logical);
         tx = new CouponIssueTransactions(manager);
         var wallet = new CouponIssueWallet(coupons, tx, logical);
@@ -155,6 +159,11 @@ final class IssueShardFixture implements AutoCloseable {
                 + "delta INT,before_total INT,after_total INT,state VARCHAR(8) DEFAULT 'PENDING',"
                 + "retry_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
                 + "applied_at TIMESTAMP, UNIQUE(template_id,request_key), UNIQUE(template_id,after_total))");
+        issuer.execute("CREATE TABLE coupon_template_bucket (template_id BIGINT NOT NULL, bucket_id INT NOT NULL,"
+                + "quota INT NOT NULL, issued INT NOT NULL DEFAULT 0, confirmed INT NOT NULL DEFAULT 0,"
+                + "PRIMARY KEY (template_id, bucket_id),"
+                + "CHECK (bucket_id >= 0 AND quota >= 0 AND issued >= 0 AND confirmed >= 0"
+                + " AND issued <= quota AND confirmed <= issued))");
         issuer.execute("CREATE TABLE coupon_template_audit_log (id BIGINT)");
         issuer.execute("CREATE TABLE coupon_merchant_account (user_id BIGINT)");
         for (var db : physical) {

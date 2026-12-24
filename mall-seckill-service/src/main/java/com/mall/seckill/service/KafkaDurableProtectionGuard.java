@@ -1,6 +1,7 @@
 package com.mall.seckill.service;
 
 import com.mall.common.constants.CommonConstant;
+import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.seckill.config.KafkaDurableProperties;
 import com.mall.seckill.config.SeckillAdmissionProperties;
 import io.micrometer.core.instrument.Gauge;
@@ -15,14 +16,12 @@ import org.apache.kafka.clients.admin.ConfigEntry;
 import org.apache.kafka.clients.admin.TopicDescription;
 import org.apache.kafka.common.TopicPartitionInfo;
 import org.apache.kafka.common.config.ConfigResource;
-import org.apache.kafka.common.utils.Utils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +60,8 @@ public class KafkaDurableProtectionGuard {
     private final Admin ownedAdmin;
     @Value("${mall.kafka.topic.partitions:8}")
     private int expectedPartitions = 8;
+    @Value("${mall.seckill.kafka-durable.activity-partitions:1}")
+    private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
     private volatile Snapshot last = Snapshot.unavailable("UNINITIALIZED", 0L);
 
     @Autowired
@@ -121,6 +122,10 @@ public class KafkaDurableProtectionGuard {
 
     public synchronized Snapshot refresh() {
         long now = nanoClock.getAsLong();
+        if (!KafkaDurablePartitioning.isValidActivityPartitions(activityPartitions, expectedPartitions)) {
+            last = Snapshot.unavailable("INVALID_ACTIVITY_PARTITIONS", now);
+            return last;
+        }
         try {
             int minRf = Integer.MAX_VALUE;
             int minIsr = Integer.MAX_VALUE;
@@ -145,9 +150,25 @@ public class KafkaDurableProtectionGuard {
         return last;
     }
 
+    void configureActivityPartitions(int partitions) {
+        KafkaDurablePartitioning.requireValidActivityPartitions(partitions, expectedPartitions);
+        activityPartitions = partitions;
+    }
+
+    public int activityPartitions() {
+        return activityPartitions;
+    }
+
+    public int expectedPartitions() {
+        return expectedPartitions;
+    }
+
     int orderPartition(long activityId) {
-        byte[] key = Long.toString(activityId).getBytes(StandardCharsets.UTF_8);
-        return Utils.toPositive(Utils.murmur2(key)) % expectedPartitions;
+        return KafkaDurablePartitioning.basePartition(activityId, expectedPartitions);
+    }
+
+    int orderPartition(long activityId, long userId) {
+        return KafkaDurablePartitioning.orderPartition(activityId, userId, activityPartitions, expectedPartitions);
     }
 
     public boolean isProtected() {

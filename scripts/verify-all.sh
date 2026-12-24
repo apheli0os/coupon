@@ -36,7 +36,7 @@ echo "[3/3] Checking benchmark accounting, frontend types and build..."
 python3 -B -m unittest discover -s perf/experiments
 python3 -B -m unittest discover -s perf -p test_verify.py
 python3 -B -m unittest scripts.test_refund_coupon_recovery scripts.test_refund_coupon_registry
-python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models
+python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed
 python3 -B -m unittest discover -s .github/scripts -p test_high_risk_gate.py
 python3 -B sql/migration-v7-test.py
 python3 -B sql/migration-v8-test.py

@@ -219,4 +219,5 @@ BlockedDoesNotMutateAdmission ==
        /\ active' = active
        /\ orders' = orders
        /\ receipt' = receipt]_vars
+ReleaseInvalidatesSoldOut == [][released' # released => soldOut' = {}]_vars
 ====

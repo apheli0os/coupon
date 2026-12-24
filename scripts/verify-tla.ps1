@@ -41,7 +41,8 @@ $javaCmd = if ($env:JAVA -and (Test-Path $env:JAVA)) {
 
 $models = @(Get-ChildItem -LiteralPath $modelsDir -Filter "*.cfg" -File | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($models.Count -eq 0) { throw "No TLA+ model configurations in $modelsDir" }
-$scratch = (New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot 'target\tlc')).FullName
+$outputRoot = if ($env:MALL_VERIFY_BUILD_ROOT) { $env:MALL_VERIFY_BUILD_ROOT } else { $repoRoot }
+$scratch = (New-Item -ItemType Directory -Force -Path (Join-Path $outputRoot 'target\tlc')).FullName
 
 Push-Location $modelsDir
 try {

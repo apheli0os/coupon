@@ -178,6 +178,19 @@ class KafkaDurableAdmissionServiceTest {
     }
 
     @Test
+    void soldOutReservationIsCachedOnlyForTheBuyerLane() {
+        when(protectionGuard.activityPartitions()).thenReturn(8);
+        when(store.reserve(any(), eq("empty"), any(), eq("run-id-1"), eq(0L), eq(8)))
+                .thenReturn(new ReserveResult(ReserveOutcome.SOLD_OUT, null, null, 0, 0, 0, 0, -1, -1, -1));
+        var failure = assertThrows(com.mall.common.exception.BizException.class,
+                () -> service.purchase(activity(), message("empty-lane", 10L), "empty", Duration.ofMinutes(5), 0L));
+        assertEquals(com.mall.common.ResultCode.SECKILL_SOLD_OUT.getCode(), failure.getCode());
+        verify(soldOutGate).isSoldOut(100L, 2);
+        verify(soldOutGate).markSoldOut(100L, 2);
+        verify(soldOutGate, never()).markSoldOut(anyLong());
+    }
+
+    @Test
     void returnsKafkaDurableAcceptedAfterSyncBrokerAckAndPartitionArbitration() {
         when(store.reserve(any(), eq("req-1"), any(), eq("run-id-1"), eq(0L)))
                 .thenReturn(new ReserveResult(ReserveOutcome.RESERVED, "ORD-1", ReservationState.RESERVED_PENDING,

@@ -4,10 +4,12 @@ EXTENDS Naturals
 VARIABLES channel, amount, order, ledger, captured, refunded, paidEvent, refundSent
 VARIABLES orderIdentity, couponIdentity, lookup, lockSnapshot, captureSource
 VARIABLES orderCoupon, channelCoupon, confirmedCoupon, refundSaved
+VARIABLES asyncV2, nextAttempt
 delivery == <<orderIdentity, couponIdentity, lookup, refundSent, refundSaved>>
 captureState == <<lockSnapshot, captureSource>>
 couponState == <<orderCoupon, channelCoupon, confirmedCoupon>>
-vars == <<channel, amount, order, ledger, captured, refunded, paidEvent, delivery, captureState, couponState>>
+asyncState == <<asyncV2, nextAttempt>>
+vars == <<channel, amount, order, ledger, captured, refunded, paidEvent, delivery, captureState, couponState, asyncState>>
 
 Init == /\ channel = "empty" /\ amount = 0 /\ order = "open" /\ ledger = "empty"
         /\ captured = 0 /\ refunded = 0 /\ paidEvent = 0 /\ refundSent = FALSE
@@ -17,6 +19,8 @@ Init == /\ channel = "empty" /\ amount = 0 /\ order = "open" /\ ledger = "empty"
         /\ couponIdentity \in {"unbound", "positive", "nonpositive"}
         /\ lookup = "pending"
         /\ refundSaved = FALSE
+        /\ asyncV2 \in {FALSE, TRUE}
+        /\ nextAttempt = "none"
 
 Buyers == {"owner", "other"}
 ChannelRows == IF channel = "empty" THEN {} ELSE {"owner"}
@@ -32,9 +36,12 @@ CombinedCaptureDecision(buyer, snap, ord, chg) ==
                     owner = buyer /\ orderIdentity = "owned" /\ ord = "open"}
     IN snap = "open" /\ chg = "empty" /\ matched # {}
 
+InsertIgnoreCaptureDecision(buyer, snap, ord, chg) ==
+    buyer = "owner" /\ orderIdentity = "owned" /\ snap = "open" /\ ord = "open" /\ chg = "empty"
+
 AcquireUserLock == /\ lockSnapshot = "idle" /\ order = "open" /\ orderIdentity = "owned"
                    /\ lockSnapshot' = "open"
-                   /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState>>
+                   /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState, asyncState>>
 
 UserCapture == /\ lockSnapshot = "open"
                /\ (SplitCaptureDecision("owner", lockSnapshot, order, channel)
@@ -43,44 +50,49 @@ UserCapture == /\ lockSnapshot = "open"
                /\ captured' = captured + 1 /\ captureSource' = "user"
                /\ lockSnapshot' = "idle"
                /\ channelCoupon' = orderCoupon /\ confirmedCoupon' = "unchecked"
-               /\ UNCHANGED <<order, ledger, refunded, paidEvent, orderCoupon>>
+               /\ UNCHANGED <<order, ledger, refunded, paidEvent, orderCoupon, asyncState>>
 
 UserCaptureConfirmed(expCoupon, expMatches) ==
                /\ lockSnapshot = "open"
-               /\ SplitCaptureDecision("owner", lockSnapshot, order, channel)
+               /\ (SplitCaptureDecision("owner", lockSnapshot, order, channel)
+                   \/ (asyncV2 /\ InsertIgnoreCaptureDecision("owner", lockSnapshot, order, channel)))
                /\ expCoupon = orderCoupon
                /\ expMatches = TRUE
                /\ channel' = "charged" /\ amount' = 1
                /\ captured' = captured + 1 /\ captureSource' = "user"
                /\ lockSnapshot' = "idle"
                /\ channelCoupon' = orderCoupon /\ confirmedCoupon' = expCoupon
-               /\ UNCHANGED <<order, ledger, refunded, paidEvent, orderCoupon>>
+               /\ IF asyncV2
+                     THEN order' = "debited" /\ nextAttempt' = "due"
+                     ELSE UNCHANGED <<order, nextAttempt>>
+               /\ UNCHANGED <<ledger, refunded, paidEvent, orderCoupon, asyncV2>>
 
 RejectConfirmedMismatch ==
                /\ lockSnapshot = "open"
                /\ (channel # "empty" \/ ~SplitCaptureDecision("owner", lockSnapshot, order, channel)
                    \/ \E c \in {"none", "bound"} : c # orderCoupon)
                /\ lockSnapshot' = "idle"
-               /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState>>
+               /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState, asyncState>>
 
 RejectStaleUserCapture == /\ lockSnapshot = "open"
                           /\ ~CombinedCaptureDecision("owner", lockSnapshot, order, channel)
                           /\ lockSnapshot' = "idle"
-                          /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState>>
+                          /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent, captureSource, couponState, asyncState>>
 
-ProviderCapture == /\ channel = "empty" /\ channel' = "charged" /\ amount' \in {1, 2}
+ProviderCapture == /\ channel = "empty" /\ order # "debited"
+                   /\ channel' = "charged" /\ amount' \in {1, 2}
                    /\ captured' = captured + 1 /\ captureSource' = "provider"
                    /\ channelCoupon' = orderCoupon /\ confirmedCoupon' = "unchecked"
-                   /\ UNCHANGED <<order, ledger, refunded, paidEvent, lockSnapshot, orderCoupon>>
+                   /\ UNCHANGED <<order, ledger, refunded, paidEvent, lockSnapshot, orderCoupon, asyncState>>
 
 ApplyCoupon == /\ lockSnapshot = "idle" /\ orderIdentity = "owned"
                /\ order = "open" /\ orderCoupon = "none" /\ channel = "empty"
                /\ orderCoupon' = "bound"
                /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent,
-                              captureState, channelCoupon, confirmedCoupon>>
+                              captureState, channelCoupon, confirmedCoupon, asyncState>>
 
 Expire == /\ order = "open" /\ order' = "closed"
-          /\ UNCHANGED <<channel, amount, ledger, captured, refunded, paidEvent, captureState, couponState>>
+          /\ UNCHANGED <<channel, amount, ledger, captured, refunded, paidEvent, captureState, couponState, asyncState>>
 
 SplitRead(buyer) ==
     LET charge == IF buyer \in ChannelRows THEN channel ELSE "empty"
@@ -92,39 +104,49 @@ CombinedRead(buyer) ==
                  owner \in {candidate \in ChannelRows : candidate = buyer}}
     IN IF rows = {} THEN NoEvidence ELSE CHOOSE row \in rows : TRUE
 
+SplitDetailRead(buyer) ==
+    IF buyer = "owner" /\ orderIdentity = "owned" THEN ledger ELSE "missing"
+
+CombinedDetailRead(buyer) ==
+    LET rows == {LedgerRows[owner] :
+                 owner \in {candidate \in {"owner"} : candidate = buyer /\ orderIdentity = "owned"}}
+    IN IF rows = {} THEN "missing" ELSE CHOOSE row \in rows : TRUE
+
 NotifyFrom(evidence) ==
           /\ evidence.charge # "empty"
           /\ IF evidence.charge = "refunded"
-                THEN /\ ledger' = "refunded" /\ order' = IF order = "open" THEN "closed" ELSE order
+                THEN /\ ledger' = "refunded" /\ order' = IF order \in {"open", "debited"} THEN "closed" ELSE order
+                     /\ nextAttempt' = IF nextAttempt = "due" THEN "cleared" ELSE nextAttempt
                      /\ UNCHANGED paidEvent
                 ELSE IF evidence.ledger = "empty"
-                     THEN IF order = "open" /\ amount = 1
-                          THEN /\ ledger' = "paid" /\ order' = "paid" /\ paidEvent' = paidEvent + 1
-                          ELSE /\ ledger' = "refundDue" /\ order' = "closed" /\ UNCHANGED paidEvent
-                     ELSE UNCHANGED <<ledger, order, paidEvent>>
-          /\ UNCHANGED <<channel, amount, captured, refunded, captureState, couponState>>
+                     THEN /\ IF order \in {"open", "debited"} /\ amount = 1
+                                THEN /\ ledger' = "paid" /\ order' = "paid" /\ paidEvent' = paidEvent + 1
+                                ELSE /\ ledger' = "refundDue" /\ order' = "closed" /\ UNCHANGED paidEvent
+                          /\ nextAttempt' = IF nextAttempt = "due" THEN "cleared" ELSE nextAttempt
+                     ELSE UNCHANGED <<ledger, order, paidEvent, nextAttempt>>
+          /\ UNCHANGED <<channel, amount, captured, refunded, captureState, couponState, asyncV2>>
 
 Notify == NotifyFrom(SplitRead("owner")) \/ NotifyFrom(CombinedRead("owner"))
 
 RequestRefund == /\ ledger = "paid" /\ ledger' = "refundDue"
-                 /\ UNCHANGED <<channel, amount, order, captured, refunded, paidEvent, captureState, couponState>>
+                 /\ UNCHANGED <<channel, amount, order, captured, refunded, paidEvent, captureState, couponState, asyncState>>
 
 ChannelRefund == /\ channel = "charged" /\ channel' = "refunded" /\ refunded' = refunded + 1
-                 /\ UNCHANGED <<amount, order, ledger, captured, paidEvent, captureState, couponState>>
+                 /\ UNCHANGED <<amount, order, ledger, captured, paidEvent, captureState, couponState, asyncState>>
 
 RefundReportable == ledger = "refunded" /\ order = "paid"
 OriginalBindingValid == orderIdentity = "owned" /\ couponIdentity \in {"unbound", "positive"}
 ResolveRefund == /\ RefundReportable /\ lookup = "pending"
                  /\ lookup' = IF OriginalBindingValid THEN "resolved" ELSE "backoff"
                  /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent,
-                                captureState, couponState, orderIdentity, couponIdentity, refundSent, refundSaved>>
+                                captureState, couponState, asyncState, orderIdentity, couponIdentity, refundSent, refundSaved>>
 DispatchRefund == /\ lookup = "resolved" /\ ~refundSaved /\ refundSent' = TRUE
                   /\ UNCHANGED refundSaved
                   /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent,
-                                 captureState, couponState, orderIdentity, couponIdentity, lookup>>
+                                 captureState, couponState, asyncState, orderIdentity, couponIdentity, lookup>>
 PersistRefundAck == /\ refundSent /\ ~refundSaved /\ refundSaved' = TRUE
                     /\ UNCHANGED <<channel, amount, order, ledger, captured, refunded, paidEvent,
-                                   captureState, couponState, orderIdentity, couponIdentity, lookup, refundSent>>
+                                   captureState, couponState, asyncState, orderIdentity, couponIdentity, lookup, refundSent>>
 Financial == (AcquireUserLock \/ UserCapture
               \/ UserCaptureConfirmed("none", TRUE)
               \/ UserCaptureConfirmed("bound", TRUE)
@@ -139,18 +161,29 @@ AtMostOnce == /\ refunded <= captured /\ captured <= 1 /\ paidEvent <= 1
 MatchedPayment == order = "paid" => amount = 1 /\ paidEvent = 1
 RefundWitness == ledger = "refunded" => channel = "refunded"
 ConfirmationReadsAgree == \A buyer \in Buyers : CombinedRead(buyer) = SplitRead(buyer)
+DetailReadsAgree == \A buyer \in Buyers : CombinedDetailRead(buyer) = SplitDetailRead(buyer)
+CombinedDetailRequiresOwnedOrder ==
+    /\ CombinedDetailRead("other") = "missing"
+    /\ (orderIdentity # "owned" => CombinedDetailRead("owner") = "missing")
 ConfirmationRequiresOwnedCharge ==
     /\ CombinedRead("other") = NoEvidence
     /\ (channel = "empty" => CombinedRead("owner") = NoEvidence)
 CapturePathsAgree ==
-    \A buyer \in Buyers, snap \in {"idle", "open"}, ord \in {"open", "paid", "closed"},
+    \A buyer \in Buyers, snap \in {"idle", "open"}, ord \in {"open", "debited", "paid", "closed"},
        chg \in {"empty", "charged", "refunded"} :
-        CombinedCaptureDecision(buyer, snap, ord, chg) = SplitCaptureDecision(buyer, snap, ord, chg)
+        /\ CombinedCaptureDecision(buyer, snap, ord, chg) = SplitCaptureDecision(buyer, snap, ord, chg)
+        /\ InsertIgnoreCaptureDecision(buyer, snap, ord, chg) = SplitCaptureDecision(buyer, snap, ord, chg)
 CombinedCaptureRejectsStaleOrForeign ==
-    \A buyer \in Buyers, snap \in {"idle", "open"}, ord \in {"open", "paid", "closed"},
+    \A buyer \in Buyers, snap \in {"idle", "open"}, ord \in {"open", "debited", "paid", "closed"},
        chg \in {"empty", "charged", "refunded"} :
         CombinedCaptureDecision(buyer, snap, ord, chg)
             => (buyer = "owner" /\ orderIdentity = "owned" /\ snap = "open" /\ ord = "open" /\ chg = "empty")
+RetryAfterSubmitLockExpiry ==
+    captured > 0 =>
+        /\ ~SplitCaptureDecision("owner", "open", order, channel)
+        /\ ~CombinedCaptureDecision("owner", "open", order, channel)
+        /\ ~InsertIgnoreCaptureDecision("owner", "open", order, channel)
+
 UserCaptureMatchesOrderAndAmount ==
     captureSource = "user" => (channel # "empty" /\ amount = 1 /\ orderIdentity = "owned")
 CouponUnchangedAfterCharge ==
@@ -164,6 +197,14 @@ RefundEventHasPayment == refundSent => RefundReportable
 RefundEventHasBinding == refundSent => lookup = "resolved" /\ OriginalBindingValid
 RefundEventArrives == (RefundReportable /\ OriginalBindingValid) ~> refundSent
 NoFalseAck == refundSaved => refundSent /\ RefundReportable
+DebitedHasChargeAndTask ==
+    order = "debited" => (asyncV2 /\ channel # "empty" /\ nextAttempt = "due")
+SyncNeverDebited ==
+    ~asyncV2 => (order # "debited" /\ nextAttempt = "none")
+DebitedBlocksLock ==
+    order = "debited" => lockSnapshot = "idle"
+DebitedPendingClearsOnTerminal ==
+    order \in {"paid", "closed"} => nextAttempt # "due"
 RefundAckConverges == refundSent ~> refundSaved
 InvalidRefundBacksOff == (RefundReportable /\ ~OriginalBindingValid) ~> (lookup = "backoff")
 RefundConverges == ledger = "refundDue" ~> ledger = "refunded"

@@ -53,6 +53,26 @@ class SeckillActivityActivationJobTest {
     }
 
     @Test
+    void durableExpiryLeavesTheClosedEpochOwnedByLuaIncludingExpiredPreheat() {
+        var durable = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service,
+                new SeckillAdmissionProperties(Mode.REDIS_KAFKA_DURABLE));
+        when(mapper.dueShardedPreheats(any())).thenReturn(List.of(250L));
+        when(mapper.highestActivityId()).thenReturn(250L);
+        when(mapper.dueExpiries(any(), eq(0L), eq(250L), eq(PAGE_SIZE)))
+                .thenReturn(List.of(new ExpiryCandidate(200, ended, false), new ExpiryCandidate(201, ended, true)));
+        when(values.get(RedisKey.seckillStatus(200L))).thenReturn("K:0:9");
+        when(service.end(200L)).thenReturn(true);
+        when(service.end(201L)).thenReturn(true);
+        durable.syncActivityStatus();
+        verify(service).activatePreheated(250L);
+        verify(service).end(200L);
+        verify(service).end(201L);
+        verify(service, never()).reclaimExpiredDraft(200L);
+        verify(values, never()).set(any(), any(), any(java.time.Duration.class));
+        verify(cache).invalidate(RedisKey.seckillActivityCache(201L));
+    }
+
+    @Test
     void shardedSchedulerInspectsNativeDraftsForRedisPreheat() {
         var sharded = new SeckillActivityActivationJob(mapper, redis, cache, redisson, service,
                 new SeckillAdmissionProperties(Mode.REDIS_SHARDED));

@@ -226,10 +226,16 @@ CancelOrder ==
   /\ mqCancelRefund' = TRUE
   /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement, orderBound, lockPending, mqOrderPaid, couponExpired>>
 
+LateCancel ==
+  /\ orderStatus = "paid" /\ ~mqCancelRefund
+  /\ mqCancelRefund' = TRUE
+  /\ UNCHANGED <<stock, claimedRedis, token, rollbackGuard, pendingSend, mqClaim, dbCoupon, dbReceived, settlement,
+                orderBound, orderStatus, lockPending, mqOrderPaid, couponExpired>>
+
 ConsumeOrderCancelled ==
   /\ mqCancelRefund
   /\ mqCancelRefund' = FALSE
-  /\ IF settlement = "locked" /\ dbCoupon = "locked"
+  /\ IF orderStatus = "cancelled" /\ settlement = "locked" /\ dbCoupon = "locked"
      THEN /\ settlement' = "cancelled"
           /\ dbCoupon' = IF couponExpired THEN "expired" ELSE "unused"
      ELSE UNCHANGED <<settlement, dbCoupon>>
@@ -395,7 +401,7 @@ LifecycleNext ==
   \/ ConsumeOrderPaid
   \/ DropOrderPaidEvent
   \/ CancelOrder
-  \/ ConsumeOrderCancelled
+  \/ LateCancel \/ ConsumeOrderCancelled
   \/ DropCancelEvent
   \/ SweepExpiredLock
   \/ CouponTimePass

@@ -181,7 +181,7 @@ test('expediteClaimReceipt and payOrderConfirmed enforce exact HTTP contracts wi
   const expediteCall = h.calls[0]
   assert.equal(expediteCall.method, 'POST')
   assert.equal(expediteCall.path, `/api/coupon/claim/${templateId}/expedite`)
-  assert.deepEqual(expediteCall.params, { orderId: 'ORD-2026-AB12' })
+  assert.deepEqual(expediteCall.params, { orderId: 'ORD-2026-AB12', preferReceipt: 'true' })
   assert.equal(expediteCall.key, originalKey)
   assert.equal(expediteCall.auth, 'Bearer token-' + buyer)
   assert.equal(expediteCall.bodyText, '')
@@ -194,9 +194,9 @@ test('expediteClaimReceipt and payOrderConfirmed enforce exact HTTP contracts wi
   const orderPage = h.scope.run(() => useOrderSession(h.auth))
   await api.payOrderConfirmed('ORD-2026-AB12', { expectedPayAmount: '12.30', expectedCouponId: 'NONE' }, orderPage.session)
   const payCall = h.calls[1]
-  assert.deepEqual(payCall.params, {})
   assert.equal(payCall.method, 'POST')
   assert.equal(payCall.path, '/api/orders/ORD-2026-AB12/pay-confirmed')
+  assert.deepEqual(payCall.params, { receiptVersion: '2' })
   assert.deepEqual(JSON.parse(payCall.bodyText), { expectedPayAmount: '12.30', expectedCouponId: 'NONE' })
 
   await assert.rejects(
@@ -491,7 +491,7 @@ test('green channel expedites on explicit click, re-quotes without auto-binding,
   assert.equal(h.calls.filter(c => c.path.endsWith('/expedite')).length, 1)
   assert.equal(h.calls[0].key, originalKey)
   assert.equal(h.calls[0].bodyText, '')
-  assert.deepEqual(h.calls[0].params, { orderId: 'ORD-2026-AB12' })
+  assert.deepEqual(h.calls[0].params, { orderId: 'ORD-2026-AB12', preferReceipt: 'true' })
   assert.equal(h.calls.filter(c => c.path.endsWith('/apply-coupon')).length, 0)
   assert.equal(order.value.couponId, undefined)
   assert.equal(green.status.value, 'ready')
@@ -807,6 +807,75 @@ test('SeckillView loads templates lazily with search/pagination and OrdersView u
   assert.match(ordersSrc, /openQuoteSafe/)
   assert.match(ordersSrc, /startExpedite/)
   assert.match(ordersSrc, /startRefreshReceipt/)
+  assert.match(ordersSrc, /order\.status !== 0 && order\.status !== 3/)
+  assert.match(ordersSrc, /已扣款，商户确认中，请勿重复支付。/)
+  assert.match(ordersSrc, /order\.value\?\.status !== 0/)
+})
+
+test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty data, and rejects malformed or mismatched receipts', async t => {
+  const cases = [
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' }, kind: 'warning', pattern: /已扣款，商户确认中/ },
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PAID' }, kind: 'success', pattern: /^支付成功$/ },
+    { body: null, kind: 'success', pattern: /^支付成功$/ },
+    { body: { orderId: 'OTHER-ORDER', paymentStatus: 'CAPTURED', merchantStatus: 'PAID' }, kind: 'warning', pattern: /未确认/ },
+    { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'FAILED', merchantStatus: 'PENDING' }, kind: 'warning', pattern: /未确认/ },
+  ]
+  let idx = 0
+  const h = setupHarness(t, () => jsonResponse(cases[idx].body))
+  const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+  const page = h.scope.run(() => useOrderSession(h.auth))
+  const refreshes = []
+  const listRefreshes = []
+  const notices = []
+  const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+    refreshOrder: async id => { refreshes.push(id) },
+    refreshList: async () => { listRefreshes.push(1) },
+    onNotify: (kind, text) => { notices.push([kind, text]) },
+  }))
+  for (idx = 0; idx < cases.length; idx++) {
+    const before = h.calls.length
+    assert.equal(pay.requestPayConfirm(), true)
+    await pay.confirmPay()
+    assert.equal(h.calls.length, before + 1)
+    assert.deepEqual(h.calls[before].params, { receiptVersion: '2' })
+    assert.equal(pay.confirmVisible.value, false)
+    assert.equal(notices.at(-1)[0], cases[idx].kind)
+    assert.match(notices.at(-1)[1], cases[idx].pattern)
+    if (cases[idx].kind !== 'success') assert.doesNotMatch(notices.at(-1)[1], /支付成功/)
+    assert.equal(refreshes.length, before + 1)
+    assert.equal(listRefreshes.length, before + 1)
+  }
+})
+
+test('late PENDING payment receipt after account switch or dispose is ignored without toast or refresh', async t => {
+  for (const trigger of ['account', 'dispose']) {
+    const gate = deferred()
+    const h = setupHarness(t, async () => {
+      await gate.promise
+      return jsonResponse({ orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' })
+    })
+    const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+    const page = h.scope.run(() => useOrderSession(h.auth))
+    const refreshes = []
+    const listRefreshes = []
+    const notices = []
+    const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+      refreshOrder: async id => { refreshes.push(id) },
+      refreshList: async () => { listRefreshes.push(1) },
+      onNotify: (kind, text) => { notices.push([kind, text]) },
+    }))
+    assert.equal(pay.requestPayConfirm(), true)
+    const inflight = pay.confirmPay()
+    await settle()
+    if (trigger === 'account') h.switchUser('2002')
+    else h.scope.stop()
+    gate.resolve()
+    await inflight
+    assert.deepEqual(notices, [], trigger)
+    assert.deepEqual(refreshes, [], trigger)
+    assert.deepEqual(listRefreshes, [], trigger)
+    h.scope.stop()
+  }
 })
 
 const throttledResponse = () => new Response(JSON.stringify({ code: 429, data: null, message: '加速通道繁忙' }), {

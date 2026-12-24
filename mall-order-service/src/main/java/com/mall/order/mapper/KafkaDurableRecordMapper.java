@@ -1,6 +1,7 @@
 package com.mall.order.mapper;
 
 import com.mall.common.message.KafkaDurableReceiptView;
+import com.mall.common.message.SeckillOrderMessage;
 import org.apache.ibatis.annotations.Arg;
 import org.apache.ibatis.annotations.ConstructorArgs;
 import org.apache.ibatis.annotations.Insert;
@@ -10,6 +11,7 @@ import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 @Mapper
@@ -76,6 +78,29 @@ public interface KafkaDurableRecordMapper {
             </rows>
             """)
     int insertCreatedBatch(@Param("rows") List<DurableRecord> rows);
+
+    record ReplayProof(String allocationId, String orderId, long activityId, long userId, String requestKey,
+                       long epoch, int slot, int version, long sequence, int bucket, String signature,
+                       int partition, long offset, String state, String productCode, Long merchantId,
+                       int quantity, BigDecimal price, int orderBucket) { }
+
+    @Lang(DurableBatchLanguageDriver.class)
+    @Select("""
+            SELECT r.order_id AS allocation_id, o.order_id, r.activity_id, r.user_id, r.request_key,
+                   r.admission_epoch, r.allocation_slot, r.allocation_version, r.allocation_seq,
+                   r.stock_bucket, r.allocation_sig, r.kafka_partition, r.kafka_offset, r.state,
+                   o.product_code, o.merchant_id, o.quantity, o.seckill_price, o.stock_bucket AS order_bucket
+            FROM seckill_kafka_durable_record r
+            JOIN seckill_order o ON o.order_id=r.order_id AND o.user_id=r.user_id AND o.activity_id=r.activity_id
+            WHERE r.order_id IN (<rows>#{r.orderId}</rows>)
+              AND r.state='CREATED' AND r.kafka_partition IS NOT NULL AND r.kafka_offset IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine q
+                              WHERE q.kafka_partition=r.kafka_partition AND q.kafka_offset=r.kafka_offset)
+              AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine q WHERE q.order_id=r.order_id)
+              AND NOT EXISTS (SELECT 1 FROM seckill_release_receipt x
+                              WHERE x.user_id=r.user_id AND x.activity_id=r.activity_id AND x.order_id=r.order_id)
+            """)
+    List<ReplayProof> replayProofs(@Param("rows") List<SeckillOrderMessage> rows);
 
     String BY_ORDER_ID = """
             SELECT order_id, activity_id, user_id, request_key, admission_epoch, allocation_slot,

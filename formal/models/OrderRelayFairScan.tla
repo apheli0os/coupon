@@ -40,7 +40,7 @@ ReturnFromSweep ==
             /\ scope # "idle" /\ (~scanning \/ rounds = MaxRounds)
             /\ scope' = "idle"
             /\ UNCHANGED relay
-NextTick == /\ scope = "idle"
+NextTick == /\ scope = "idle" /\ pending # {}
             /\ scope' \in {"disabled", "outbox"}
             /\ rounds' = 0 /\ scanning' = TRUE
             /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended>>
@@ -57,7 +57,8 @@ ReleaseAllLocks ==
           /\ locked' = {}
           /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended>>
 RelayStep == Scan \/ Insert \/ Repair \/ (\E i \in Ids : AcquireLock(i)) \/ ReleaseAllLocks
-Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ NextTick
+EmptyProbe == /\ scope = "idle" /\ pending = {} /\ UNCHANGED vars
+Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ NextTick \/ EmptyProbe
 Spec == Init /\ [][Next]_vars
         /\ WF_relay(Scan) /\ WF_vars(ReturnFromSweep) /\ WF_vars(NextTick) /\ WF_relay(ReleaseAllLocks)
 ScopeReleased == (scope = "outbox") ~> (scope = "idle")

@@ -14,6 +14,7 @@ SampleStaleAfterMs == 2500
 ASSUME /\ BacklogMaxAgeMs < SampleStaleAfterMs
        /\ AdminApiTimeoutMs + PollDelayMs <= SampleStaleAfterMs
 
+BreakerOpen == "Neutral"
 CountedOutcomes == {"Success", "Failure"}
 Outcomes == CountedOutcomes \cup {"Neutral"}
 
@@ -126,6 +127,7 @@ TypeOK ==
     /\ streak \in [Nodes -> {"None", "Healthy", "Slow"}]
     /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control"}
 
+OpenBreakerNeverCuts == BreakerOpen \notin CountedOutcomes
 CapacityBound == \A n \in Nodes : Cardinality(inFlight[n]) <= MaxLimit
 OnlyFreshHealth == \A n \in Nodes : ~fresh[n] => healthySamples[n] = 0
 NewStreakAfterExpiry == [][\A n \in Nodes : ~fresh[n] /\ fresh'[n] => healthySamples'[n] <= 1]_vars

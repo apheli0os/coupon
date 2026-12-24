@@ -5,19 +5,26 @@ import com.mall.common.exception.BizException;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Charge;
 import com.mall.order.domain.dto.LocalPayment.Comparison;
+import com.mall.order.domain.dto.LocalPayment.Delivery;
+import com.mall.order.domain.dto.LocalPayment.DetailRead;
 import com.mall.order.domain.dto.LocalPayment.Event;
 import com.mall.order.domain.dto.LocalPayment.Ledger;
+import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
+import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.domain.dto.LocalPayment.Statement;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.service.LocalPaymentTransactions.PostingAction;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.util.HashMap;
+import java.util.List;
 import java.util.TreeSet;
 
 @Service
@@ -27,6 +34,8 @@ public class LocalPayments {
     private final LocalPaymentMapper payments;
     private final SeckillOrderMapper orders;
     private final LocalCaptureBatcher captures;
+    private final boolean combinedPaymentRead;
+    private PaymentCapturePublisher publisher;
 
     public LocalPayments(LocalPaymentTransactions transactions, LocalPaymentMapper payments, SeckillOrderMapper orders,
                          Environment environment, MeterRegistry registry) {
@@ -34,6 +43,37 @@ public class LocalPayments {
         this.payments = payments;
         this.orders = orders;
         captures = new LocalCaptureBatcher(transactions, environment, registry);
+        combinedPaymentRead = !OrderShardRouting.sharded(environment)
+                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+    }
+
+    @Autowired(required = false)
+    void enableAsyncPosting(PaymentCapturePublisher paymentPublisher) {
+        publisher = paymentPublisher;
+    }
+
+    public Receipt payWithReceipt(String orderId, long userId, ConfirmedPayment confirmed) {
+        if (publisher == null) {
+            payConfirmed(orderId, userId, confirmed);
+            return Receipt.captured(orderId, MerchantStatus.PAID);
+        }
+        PostingAction action = captures.captureForDelivery(userId, orderId, confirmed);
+        if (action == PostingAction.PUBLISH) {
+            publisher.publish(new Delivery(userId, orderId));
+        }
+        if (action == PostingAction.CONFIRM) {
+            requirePaid(orderId, userId);
+            return Receipt.captured(orderId, MerchantStatus.PAID);
+        }
+        return Receipt.captured(orderId, MerchantStatus.PENDING);
+    }
+
+    public boolean republishIfPending(Delivery task) {
+        if (publisher != null && Integer.valueOf(3).equals(orders.paymentStatus(task.orderId(), task.userId()))) {
+            publisher.republish(task, () -> payments.backoff(task.userId(), task.orderId()) == 1);
+            return true;
+        }
+        return false;
     }
 
     public void pay(String orderId, long userId) {
@@ -58,6 +98,14 @@ public class LocalPayments {
         return payments.charge(userId, orderId) != null;
     }
 
+    public boolean canBindCouponBatch(List<Delivery> orders, int expectedCount) {
+        return payments.canBindCouponBatch(orders, expectedCount);
+    }
+
+    public int countBatchCharges(List<Delivery> orders) {
+        return payments.countBatchCharges(orders);
+    }
+
     public Ledger refund(String orderId, long userId) {
         transactions.requestRefund(userId, orderId);
         return deliver(userId, orderId);
@@ -74,6 +122,13 @@ public class LocalPayments {
 
     @Transactional(readOnly = true)
     public Ledger detail(String orderId, long userId) {
+        if (combinedPaymentRead) {
+            DetailRead row = payments.detail(userId, orderId);
+            if (row == null || !orderId.equals(row.ownedOrderId())) {
+                throw new BizException(ResultCode.ORDER_NOT_FOUND);
+            }
+            return row.ledger();
+        }
         if (orders.findOwned(orderId, userId) == null) {
             throw new BizException(ResultCode.ORDER_NOT_FOUND);
         }

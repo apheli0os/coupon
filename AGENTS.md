@@ -1,9 +1,11 @@
 # Repository Automation Contract (mall-coupon-platform)
 
 ## 1. Mandatory Verification Before Commit
-- Every change must pass `powershell -ExecutionPolicy Bypass -File scripts/verify-all.ps1` (or `bash scripts/verify-all.sh`) before creating a commit or PR.
+- For a reviewed feature branch run `python -B scripts/verify_changed.py` before committing or opening a PR. Keep the content scan, protocol mapping check, container boundary checks, and checks selected from the working diff. Reuse only successful local results with matching inputs. Run with `--fresh` to force execution.
+- Full verification is required on the current PR revision before merge. The required GitHub Actions checks are unit-and-static, integration-test, formal-tla, frontend-build, secret-scan and high-risk-gate. Never accept a green result for another revision. PR approval rules remain unchanged.
+- The default publication path checks branch protection before committing and uses the incremental verifier. Use `-FullLocal` to run the complete offline gate when requested. The standalone scripts/verify-all.ps1 and scripts/verify-all.sh remain available. Local results cannot replace required CI checks.
 - Before shipping, run an internal adversarial self-review (`thermos`, `blast-radius`, and `no-comments`) on the working diff and resolve confirmed issues.
-- Any modification to distributed concurrency, state machines, Lua scripts, Kafka producers/consumers, or lifecycle jobs must update the corresponding model in `formal/models/*.tla` and keep `verify-tla` exiting `0`.
+- Any modification to distributed concurrency, state machines, Lua scripts, Kafka producers/consumers, or lifecycle jobs must update the corresponding model in `formal/models/*.tla` and pass the full verify-tla check in CI before merge.
 
 ## 2. Zero-Comment Code Standard
 - Do not add explanatory or narrating comments (`//`, `/* */`, `/** */`, `#`, `--`) in new or modified source, test, SQL, script, CI, or config files.
@@ -20,6 +22,7 @@
 ## 4. Branch, PR & Auto-Merge Workflow
 - Never commit directly or force-push to `main` / `master`.
 - Never use `--no-verify` or bypass hooks/gates.
+- Preserve the reviewed source snapshot through staging and commit. Refuse to publish a mixed development checkout. Use `-NoAutoMerge` when the owner requests a review hold.
 - Use `scripts/ai-ship.ps1 -Branch "ai/<slug>" -Message "<commit message>"` to verify, branch off `main`, commit, push, open a PR, and enable squash auto-merge.
 
 ## 5. High-Risk Change Policy
