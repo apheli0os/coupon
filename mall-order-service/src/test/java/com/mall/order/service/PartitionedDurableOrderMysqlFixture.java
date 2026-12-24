@@ -80,7 +80,7 @@ public final class PartitionedDurableOrderMysqlFixture {
                 int partition = KafkaDurablePartitioning.orderPartition(activityId, userId, lanes, 8);
                 assertTrue(KafkaDurablePartitioning.matchesOwnership(activityId, userId, hold.slot(), partition, lanes, 8));
                 long offset = offsets.merge(partition, 1L, Long::sum) - 1L;
-                assertEquals("ACKED", store.markAcked(
+                assertEquals("OK", store.markAcked(
                         activityId, userId, requestKey, orderId, hold.epoch(), hold.slot(), hold.version(), partition, offset, msg));
                 byPartition.computeIfAbsent(partition, ignored -> new ArrayList<>())
                         .add(new ConsumerRecord<>("seckill-it-p8", partition, offset, Long.toString(activityId), msg));
