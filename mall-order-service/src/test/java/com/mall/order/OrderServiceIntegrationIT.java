@@ -1545,6 +1545,20 @@ class OrderServiceIntegrationIT {
         }
     }
 
+    @Test
+    void everydayCheckoutBatchedAndEightShardRoutingReconcileInMysql(@Autowired javax.sql.DataSource dataSource) throws Exception {
+        com.mall.order.service.impl.OrderShardCheckoutMysqlFixture.verifyBatchedAndEightShardCheckout(
+                MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword(), dataSource);
+    }
+
+    @Test
+    void partitionedKafkaDurableOrderBatchAndMisroutedQuarantineInMysqlAndRedis(
+            @Autowired KafkaDurableReservationStore store,
+            @Autowired InternalServiceKey secret) {
+        com.mall.order.service.PartitionedDurableOrderMysqlFixture.verifyEightLaneBatchAndQuarantine(
+                orderMapper, durableReceipts, receipts, store, transactions, secret, jdbcTemplate, redisTemplate);
+    }
+
     private SeckillOrderMessage msg(String orderId, long activityId, long userId) {
         SeckillOrderMessage m = new SeckillOrderMessage();
         m.setOrderId(orderId);

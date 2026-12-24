@@ -801,4 +801,9 @@ class CouponServiceIntegrationIT {
             jdbc.update("DELETE FROM coupon_template WHERE id = ?", templateId);
         }
     }
+
+    @Test
+    void hotCouponStripedBucketsUniformAndSkewedBorrowReconcileInMysqlAndRedis() throws Exception {
+        com.mall.coupon.service.impl.CouponTemplateBucketsMysqlFixture.verifyUniformAndSkewedBorrow(context);
+    }
 }

@@ -925,6 +925,12 @@ class SeckillSoldIntegrationIT {
         soldConsumer.onCancelBatch(List.of(cancelled));
     }
 
+    @Test
+    void partitionedSeckillFenceFollowerArbitratesEightRealKafkaPartitionsAndRejectsMisrouted() throws Exception {
+        com.mall.seckill.service.PartitionedFenceFollowerKafkaFixture.verifyEightPartitionArbitration(
+                KAFKA.getBootstrapServers(), redis, lua, json);
+    }
+
     private SeckillOrderMessage msg(long activityId, String orderId) {
         SeckillOrderMessage m = new SeckillOrderMessage();
         m.setActivityId(activityId);
