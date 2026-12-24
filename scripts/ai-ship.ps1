@@ -4,12 +4,16 @@ param(
     [string]$PrTitle = "",
     [string]$PrBody = "",
     [switch]$NoAutoMerge,
+    [switch]$AutoMerge,
     [switch]$FullLocal,
     [switch]$WithContainers
 )
 
 $ErrorActionPreference = "Stop"
 
+if ($AutoMerge -and $NoAutoMerge) {
+    throw "Choose only one merge policy."
+}
 if ($Branch -notmatch "^ai/.+") {
     throw "Branch must start with 'ai/', got: $Branch"
 }
@@ -46,25 +50,23 @@ try {
         $main = (git rev-parse --verify refs/remotes/origin/main).Trim()
         if ($LASTEXITCODE -ne 0 -or $main -ne $reviewedHead) { throw "Start new branches at the reviewed origin/main revision." }
     }
-    if (-not $FullLocal -and -not $WithContainers) {
-        $repository = git remote get-url origin
-        if ($LASTEXITCODE -ne 0 -or $repository -notmatch '^(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
-            throw "Cloud verification requires a GitHub origin."
+    $repository = git remote get-url origin
+    if ($LASTEXITCODE -ne 0 -or $repository -notmatch '^(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+?)(?:\.git)?/?$') {
+        throw "Cloud verification requires a GitHub origin."
+    }
+    $repo = $Matches[1]
+    $remote = gh api "repos/$repo/branches/main"
+    if ($LASTEXITCODE -ne 0) { throw "Cannot confirm required checks for main." }
+    $branchInfo = $remote | ConvertFrom-Json
+    $required = @($branchInfo.protection.required_status_checks.contexts)
+    foreach ($check in @('unit-and-static','integration-test','formal-tla','frontend-build','secret-scan','high-risk-gate')) {
+        if (-not $branchInfo.protected -or $required -cnotcontains $check) {
+            throw "Missing required check on main: $check"
         }
-        $repo = $Matches[1]
-        $remote = gh api "repos/$repo/branches/main"
-        if ($LASTEXITCODE -ne 0) { throw "Cannot confirm required checks for main." }
-        $branchInfo = $remote | ConvertFrom-Json
-        $required = @($branchInfo.protection.required_status_checks.contexts)
-        foreach ($check in @('unit-and-static','integration-test','formal-tla','frontend-build','secret-scan','high-risk-gate')) {
-            if (-not $branchInfo.protected -or $required -cnotcontains $check) {
-                throw "Missing required check on main: $check"
-            }
-        }
-        $localBase = git rev-parse --verify refs/remotes/origin/main
-        if ($LASTEXITCODE -ne 0 -or $branchInfo.commit.sha -ne $localBase) {
-            throw "Refresh and review origin/main before publishing."
-        }
+    }
+    $localBase = git rev-parse --verify refs/remotes/origin/main
+    if ($LASTEXITCODE -ne 0 -or $branchInfo.commit.sha -ne $localBase) {
+        throw "Refresh and review origin/main before publishing."
     }
     $fingerprint = python -B scripts/verify_changed.py --fingerprint
     if ($LASTEXITCODE -ne 0 -or $fingerprint -notmatch '^[0-9a-f]{64}$') { throw "Cannot identify candidate." }
@@ -85,6 +87,19 @@ try {
     if ($LASTEXITCODE -ne 0 -or $activeBranch -cne $Branch) { throw "Unexpected checkout after verification." }
     $activeHead = git rev-parse HEAD
     if ($LASTEXITCODE -ne 0 -or $activeHead -ne $reviewedHead) { throw "Source revision changed during verification." }
+
+    $prJson = & gh pr list --repo $repo --state open --base main --head $Branch --json url,isCrossRepository,autoMergeRequest,isDraft
+    if ($LASTEXITCODE -ne 0) { throw "Cannot inspect existing PR before publishing." }
+    $existing = @((ConvertFrom-Json -InputObject $prJson) | Where-Object { $_ -and !$_.isCrossRepository })
+    if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
+    $prUrl = $null
+    if ($existing.Count -eq 1) {
+        $prUrl = $existing[0].url
+        if ($existing[0].autoMergeRequest) {
+            & gh pr merge $prUrl --disable-auto
+            if ($LASTEXITCODE -ne 0) { throw "Cannot disable prior auto-merge for $prUrl" }
+        }
+    }
 
     git add -A
     if ($LASTEXITCODE -ne 0) {
@@ -111,60 +126,31 @@ try {
         throw "git push failed"
     }
 
-    $title = if ([string]::IsNullOrWhiteSpace($PrTitle)) { $Message } else { $PrTitle }
-    $body = if ([string]::IsNullOrWhiteSpace($PrBody)) {
-        "Automated delivery from branch ``$Branch`` after passing verify-all gates."
-    } else {
-        $PrBody
-    }
-
-    $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
-    if (-not $ghCmd -and (Test-Path "C:\Program Files\GitHub CLI\gh.exe")) {
-        $env:Path = "C:\Program Files\GitHub CLI;$env:Path"
-        $ghCmd = Get-Command gh -ErrorAction SilentlyContinue
-    }
-    if ($ghCmd) {
-        & gh auth status *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $prJson = & gh pr list --state open --base main --head $Branch --json url,isCrossRepository,autoMergeRequest
-            if ($LASTEXITCODE -ne 0) {
-                throw "gh pr list failed"
-            }
-            $existing = @(($prJson | ConvertFrom-Json) | Where-Object { !$_.isCrossRepository })
-            if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
-            if ($existing.Count -eq 1) {
-                $prUrl = $existing[0].url
-                if ($NoAutoMerge -and $existing[0].autoMergeRequest) {
-                    & gh pr merge $prUrl --disable-auto
-                    if ($LASTEXITCODE -ne 0) { throw "Cannot disable auto-merge for $prUrl" }
-                }
-                if (-not $NoAutoMerge -and $existing[0].autoMergeRequest.mergeMethod -eq 'SQUASH') {
-                    Write-Output "Updated PR with squash auto-merge enabled: $prUrl"
-                    return
-                }
-            } else {
-                $prUrl = (& gh pr create --base main --head $Branch --title $title --body $body)
-                if ($LASTEXITCODE -ne 0) { throw "gh pr create failed" }
-            }
-            if ($NoAutoMerge) {
-                Write-Output "PR ready for manual review: $prUrl"
-                return
-            }
-            & gh pr merge $prUrl --auto --squash
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Enabling auto-merge for $prUrl failed; check repository branch protection settings."
-            } else {
-                Write-Output "PR ready with squash auto-merge enabled: $prUrl"
-            }
-            return
+    if (!$prUrl) {
+        $title = if ([string]::IsNullOrWhiteSpace($PrTitle)) { $Message } else { $PrTitle }
+        $body = if ([string]::IsNullOrWhiteSpace($PrBody)) {
+            "Local checks passed. Full CI on this revision is required before merge."
+        } else {
+            $PrBody
         }
+        $create = @('pr', 'create', '--repo', $repo, '--base', 'main', '--head', $Branch, '--title', $title, '--body', $body)
+        if (-not $AutoMerge) { $create += '--draft' }
+        $prUrl = (& gh @create)
+        if ($LASTEXITCODE -ne 0 -or !$prUrl) { throw "gh pr create failed" }
     }
-
-    $remoteUrl = (git remote get-url origin).Trim()
-    $repoHttp = $remoteUrl -replace "\.git$", "" -replace "^git@github\.com:", "https://github.com/"
-    Write-Output "Branch pushed: $Branch"
-    Write-Output "Open PR manually: $repoHttp/compare/main...$Branch?expand=1"
-    Write-Output "Tip: install GitHub CLI once via 'winget install GitHub.cli' and run 'gh auth login' to automate PR creation + auto-merge."
+    if (-not $AutoMerge) {
+        Write-Output "PR awaiting manual review: $prUrl"
+        return
+    }
+    if ($existing.Count -eq 1 -and $existing[0].isDraft) {
+        & gh pr ready $prUrl
+        if ($LASTEXITCODE -ne 0) { throw "Cannot mark PR ready for review." }
+    }
+    $head = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0) { throw "Cannot resolve published revision." }
+    & gh pr merge $prUrl --auto --squash --match-head-commit $head
+    if ($LASTEXITCODE -ne 0) { throw "Could not enable squash auto-merge for $prUrl" }
+    Write-Output "Requested squash auto-merge: $prUrl"
 } finally {
     Pop-Location
 }

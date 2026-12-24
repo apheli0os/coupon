@@ -95,8 +95,7 @@ public class OrderServiceImpl implements OrderService {
         }
         sharded = OrderShardRouting.sharded(environment);
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
-        combinedPaymentRead = !sharded
-                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+        combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
         MeterRegistry registry = registryProvider == null ? null : registryProvider.getIfAvailable();
         couponBindBatcher = new LocalCouponBindBatcher(this::tryBindCouponBatch, environment, registry);
     }

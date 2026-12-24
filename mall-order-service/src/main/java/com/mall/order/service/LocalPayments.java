@@ -43,8 +43,7 @@ public class LocalPayments {
         this.payments = payments;
         this.orders = orders;
         captures = new LocalCaptureBatcher(transactions, environment, registry);
-        combinedPaymentRead = !OrderShardRouting.sharded(environment)
-                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+        combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
     }
 
     @Autowired(required = false)

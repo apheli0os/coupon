@@ -1,9 +1,10 @@
 ---- MODULE PostingQuarantine ----
 EXTENDS Naturals
+Neighbours == 1..2
 VARIABLES evidence, ledger, persisted, offset, adjacent, due
 vars == <<evidence, ledger, persisted, offset, adjacent, due>>
 Init == /\ evidence \in {"ok","conflict","invalid"}
-        /\ ledger = 0 /\ persisted = FALSE /\ offset = FALSE /\ adjacent = FALSE /\ due = TRUE
+        /\ ledger = 0 /\ persisted = FALSE /\ offset = FALSE /\ adjacent = [i \in Neighbours |-> 0] /\ due = TRUE
 RejectQueue == /\ due /\ UNCHANGED vars
 Send == /\ due /\ due' = FALSE /\ UNCHANGED <<evidence,ledger,persisted,offset,adjacent>>
 Retry == /\ ~due /\ ledger = 0 /\ due' = TRUE /\ UNCHANGED <<evidence,ledger,persisted,offset,adjacent>>
@@ -11,14 +12,28 @@ Post == /\ evidence = "ok" /\ ledger = 0 /\ ledger' = 1 /\ due' = FALSE
         /\ UNCHANGED <<evidence,persisted,offset,adjacent>>
 Isolate == /\ evidence # "ok" /\ ~persisted /\ persisted' = TRUE
            /\ UNCHANGED <<evidence,ledger,offset,adjacent,due>>
-NextRow == /\ ~adjacent /\ adjacent' = TRUE /\ UNCHANGED <<evidence,ledger,persisted,offset,due>>
-Commit == /\ adjacent /\ ~offset /\ (persisted \/ ledger = 1) /\ offset' = TRUE
+Pending == {i \in Neighbours : adjacent[i] = 0}
+NextRow ==
+    \E i \in Pending :
+        /\ adjacent' = [adjacent EXCEPT ![i] = @ + 1]
+        /\ UNCHANGED <<evidence,ledger,persisted,offset,due>>
+ReplayLockedBatch ==
+    /\ evidence = "ok"
+    /\ adjacent' = [i \in Neighbours |-> IF i \in Pending THEN adjacent[i] + 1 ELSE adjacent[i]]
+    /\ ledger' = IF ledger = 0 THEN ledger + 1 ELSE ledger
+    /\ due' = FALSE
+    /\ UNCHANGED <<evidence,persisted,offset>>
+Commit == /\ Pending = {} /\ ~offset /\ (persisted \/ ledger = 1) /\ offset' = TRUE
           /\ UNCHANGED <<evidence,ledger,persisted,adjacent,due>>
 Repair == /\ persisted /\ evidence = "conflict" /\ evidence' = "ok"
           /\ UNCHANGED <<ledger,persisted,offset,adjacent,due>>
-Next == RejectQueue \/ Send \/ Retry \/ Post \/ Isolate \/ NextRow \/ Commit \/ Repair
+Next == RejectQueue \/ Send \/ Retry \/ Post \/ ReplayLockedBatch \/ Isolate \/ NextRow \/ Commit \/ Repair
 Spec == Init /\ [][Next]_vars /\ WF_vars(Post) /\ WF_vars(Isolate) /\ WF_vars(NextRow) /\ WF_vars(Commit)
-EvidenceRequired == offset => adjacent /\ (persisted \/ ledger = 1)
+EvidenceRequired == offset => Pending = {} /\ (persisted \/ ledger = 1)
+AtMostOnePosting == \A i \in Neighbours : adjacent[i] \in 0..1
+CommittedPostingsStayFinal ==
+    [][/\ (ledger = 1 => ledger' = 1)
+       /\ (\A i \in Neighbours : adjacent[i] = 1 => adjacent'[i] = 1)]_vars
 NoFalsePayment == ledger \in 0..1 /\ (ledger = 1 => evidence = "ok" /\ ~due)
 NoPartitionStarvation == <>offset
 RepairCanPost == evidence = "ok" ~> ledger = 1

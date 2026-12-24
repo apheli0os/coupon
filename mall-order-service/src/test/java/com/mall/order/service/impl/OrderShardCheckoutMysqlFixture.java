@@ -9,7 +9,9 @@ import com.mall.common.pricing.CouponPricing;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.order.domain.dto.ConfirmedPayment;
+import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
+import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.order.feign.CouponFeignClient;
 import com.mall.order.mapper.LocalPaymentMapper;
@@ -130,52 +132,112 @@ public final class OrderShardCheckoutMysqlFixture {
                 byte[] rules = yaml.substring(yaml.indexOf("rules:")).getBytes(StandardCharsets.UTF_8);
                 try (ShardingSphereDataSource sharded = (ShardingSphereDataSource) YamlShardingSphereDataSourceFactory
                         .createDataSource(Map.of("ds0", ds0, "ds1", ds1), rules)) {
-                    assertTrue(OrderShardRouting.verifyShardingTopology(sharded));
-                    var env = new MockEnvironment()
-                            .withProperty(OrderShardRouting.PROPERTY, "true")
-                            .withProperty("mall.order.payment.async-posting", "true")
-                            .withProperty("mall.order.payment.combined-read", "true")
-                            .withProperty("mall.order.payment.combined-capture", "true")
-                            .withProperty("mall.order.payment.capture-batches", "true")
-                            .withProperty("mall.order.payment.capture-workers", "2")
-                            .withProperty("mall.order.coupon.bind-batches", "true")
-                            .withProperty("mall.order.coupon.bind-workers", "2");
-                    env.setActiveProfiles("sharding");
-                    var jdbc0 = new JdbcTemplate(ds0);
-                    var jdbc1 = new JdbcTemplate(ds1);
-                    String prefix = "it-shard-";
-                    long activityId = 94508L;
-                    int count = 32;
-                    runCheckout(sharded, env, prefix, count, 8, (orderId, userId) -> {
-                        JdbcTemplate target = OrderShardRouting.databaseShard(userId) == 0 ? jdbc0 : jdbc1;
-                        int table = OrderShardRouting.tableShard(userId);
-                        target.update("""
-                                INSERT INTO seckill_order_%d(order_id, user_id, activity_id, product_code, merchant_id, product_name,
-                                    seckill_price, quantity, total_amount, coupon_id, discount_amount, pay_amount, stock_bucket, status, create_time)
-                                VALUES(?, ?, ?, 'SKU-IT', 10, 'Item', 80.00, 1, 80.00, NULL, 0.00, 80.00, 0, 0, NOW())
-                                """.formatted(table), orderId, userId, activityId);
-                    });
-                    for (int t = 0; t < 4; t++) {
-                        assertEquals(4, jdbc0.queryForObject(
-                                "SELECT COUNT(*) FROM seckill_order_%d WHERE order_id LIKE ? AND status = 3 AND coupon_id IS NOT NULL AND pay_amount = 70.00".formatted(t),
-                                Integer.class, prefix + "%"));
-                        assertEquals(4, jdbc1.queryForObject(
-                                "SELECT COUNT(*) FROM seckill_order_%d WHERE order_id LIKE ? AND status = 3 AND coupon_id IS NOT NULL AND pay_amount = 70.00".formatted(t),
-                                Integer.class, prefix + "%"));
-                    }
-                    int charges = jdbc0.queryForObject(
-                            "SELECT COUNT(*) FROM local_channel_charge WHERE order_id LIKE ? AND captured_amount = 70.00",
-                            Integer.class, prefix + "%")
-                            + jdbc1.queryForObject(
-                            "SELECT COUNT(*) FROM local_channel_charge WHERE order_id LIKE ? AND captured_amount = 70.00",
-                            Integer.class, prefix + "%");
-                    assertEquals(count, charges);
+                    verifyGroupedCheckout(sharded, ds0, ds1);
                 }
             }
         } finally {
             admin.execute("DROP DATABASE IF EXISTS `" + ds0Name + "`");
             admin.execute("DROP DATABASE IF EXISTS `" + ds1Name + "`");
         }
+    }
+
+    static void verifyGroupedCheckout(DataSource sharded, DataSource ds0, DataSource ds1) throws Exception {
+        assertTrue(OrderShardRouting.verifyShardingTopology(sharded));
+        var env = new MockEnvironment()
+                .withProperty(OrderShardRouting.PROPERTY, "true")
+                .withProperty("mall.order.payment.merchant-bulk-sql", "true")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.payment.combined-capture", "true")
+                .withProperty("mall.order.payment.capture-batches", "true")
+                .withProperty("mall.order.payment.capture-workers", "2")
+                .withProperty("mall.order.coupon.bind-batches", "true")
+                .withProperty("mall.order.coupon.bind-workers", "2");
+        env.setActiveProfiles("sharding");
+        var jdbc0 = new JdbcTemplate(ds0);
+        var jdbc1 = new JdbcTemplate(ds1);
+        String prefix = "it-shard-";
+        long activityId = 94508L;
+        int count = 32;
+        runCheckout(sharded, env, prefix, count, 8, (orderId, userId) -> {
+            JdbcTemplate target = OrderShardRouting.databaseShard(userId) == 0 ? jdbc0 : jdbc1;
+            int table = OrderShardRouting.tableShard(userId);
+            target.update("""
+                    INSERT INTO seckill_order_%d(order_id, user_id, activity_id, product_code, merchant_id, product_name,
+                        seckill_price, quantity, total_amount, coupon_id, discount_amount, pay_amount, stock_bucket, status, create_time)
+                    VALUES(?, ?, ?, 'SKU-IT', 10, 'Item', 80.00, 1, 80.00, NULL, 0.00, 80.00, 0, 0, NOW())
+                    """.formatted(table), orderId, userId, activityId);
+        });
+        for (var db : List.of(jdbc0, jdbc1)) {
+            for (int t = 0; t < 4; t++) {
+                assertEquals(4, db.queryForObject("""
+                        SELECT COUNT(*) FROM seckill_order_%d
+                        WHERE order_id LIKE ? AND status = 3 AND coupon_id IS NOT NULL AND pay_amount = 70.00
+                        """.formatted(t), Integer.class, prefix + "%"));
+            }
+            assertEquals(count / 2, db.queryForObject("""
+                    SELECT COUNT(*) FROM local_channel_charge
+                    WHERE order_id LIKE ? AND captured_amount = 70.00 AND next_attempt IS NOT NULL
+                    """, Integer.class, prefix + "%"));
+        }
+        verifyMixedReplay(sharded, env, prefix, count);
+        for (var db : List.of(jdbc0, jdbc1)) {
+            assertEquals(count / 2, db.queryForObject("""
+                    SELECT COUNT(*) FROM local_channel_charge c
+                    JOIN order_payment_ledger l ON c.user_id=l.user_id AND c.order_id=l.order_id
+                    WHERE c.order_id LIKE ? AND c.next_attempt IS NULL AND l.state='PAID' AND l.reason='SETTLED'
+                      AND c.captured_amount=l.captured_amount AND c.captured_at=l.paid_at AND c.refunded_at IS NULL
+                    """, Integer.class, prefix + "%"));
+        }
+    }
+
+    private static void verifyMixedReplay(DataSource sharded, MockEnvironment env, String prefix, int count) {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var session = createSession(sharded, prefix);
+            var orders = session.getMapper(SeckillOrderMapper.class);
+            var mapper = session.getMapper(LocalPaymentMapper.class);
+            var tx = paymentTransactions(orders, mapper, env, meters, new DataSourceTransactionManager(sharded));
+            var payments = new LocalPayments(tx, mapper, orders, env, meters);
+            for (int slot = 0; slot < 8; slot++) {
+                var group = new ArrayList<Delivery>();
+                for (int i = slot; i < count; i += 8) {
+                    group.add(new Delivery(930_000L + i, prefix + i));
+                }
+                assertEquals(1, tx.postCapturedBatch(group.subList(0, 1)));
+                assertEquals(group.size() - 1, tx.postCapturedBatch(group));
+                assertEquals(0, tx.postCapturedBatch(group));
+                for (var row : group) {
+                    var ledger = payments.detail(row.orderId(), row.userId());
+                    assertEquals(State.PAID, ledger.state());
+                    assertEquals(PAY, ledger.capturedAmount());
+                    assertEquals(row.orderId(), ledger.orderId());
+                }
+            }
+            assertEquals(8, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(count - 8, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    private static SqlSessionTemplate createSession(DataSource ds, String prefix) {
+        var cfg = new MybatisConfiguration(new Environment("it-" + prefix, new SpringManagedTransactionFactory(), ds));
+        cfg.setMapUnderscoreToCamelCase(true);
+        cfg.addMapper(SeckillOrderMapper.class);
+        cfg.addMapper(LocalPaymentMapper.class);
+        return new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
+    }
+
+    private static LocalPaymentTransactions paymentTransactions(SeckillOrderMapper orderMapper, LocalPaymentMapper paymentMapper,
+                                                                MockEnvironment env, MeterRegistry meters, DataSourceTransactionManager txManager) {
+        var rawTx = new LocalPaymentTransactions(orderMapper, paymentMapper, env, meters);
+        var proxy = new ProxyFactory(rawTx);
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(txManager);
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(advice);
+        return (LocalPaymentTransactions) proxy.getProxy();
     }
 
     @FunctionalInterface
@@ -188,21 +250,11 @@ public final class OrderShardCheckoutMysqlFixture {
         var meters = new SimpleMeterRegistry();
         var txManager = new DataSourceTransactionManager(ds);
         var txTemplate = new TransactionTemplate(txManager);
-        var cfg = new MybatisConfiguration(new Environment("it-" + prefix, new SpringManagedTransactionFactory(), ds));
-        cfg.setMapUnderscoreToCamelCase(true);
-        cfg.addMapper(SeckillOrderMapper.class);
-        cfg.addMapper(LocalPaymentMapper.class);
-        var session = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(cfg));
+        var session = createSession(ds, prefix);
         var orderMapper = session.getMapper(SeckillOrderMapper.class);
         var paymentMapper = session.getMapper(LocalPaymentMapper.class);
 
-        var rawTx = new LocalPaymentTransactions(orderMapper, paymentMapper, env, meters);
-        var proxy = new ProxyFactory(rawTx);
-        var advice = new TransactionInterceptor();
-        advice.setTransactionManager(txManager);
-        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
-        proxy.addAdvice(advice);
-        var paymentTx = (LocalPaymentTransactions) proxy.getProxy();
+        var paymentTx = paymentTransactions(orderMapper, paymentMapper, env, meters, txManager);
         var localPayments = new LocalPayments(paymentTx, paymentMapper, orderMapper, env, meters);
         var enableAsync = LocalPayments.class.getDeclaredMethod("enableAsyncPosting", PaymentCapturePublisher.class);
         enableAsync.setAccessible(true);

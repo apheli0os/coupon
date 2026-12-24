@@ -165,7 +165,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
             + "o.pay_amount, o.stock_bucket, o.status, o.stock_restored, o.event_flags, o.create_time, o.pay_time, "
             + "(c.order_id IS NOT NULL) AS charged "
             + "FROM seckill_order o "
-            + "LEFT JOIN local_channel_charge c ON c.user_id = #{userId} AND c.order_id = #{orderId} "
+            + "LEFT JOIN local_channel_charge c ON c.user_id = o.user_id AND c.order_id = #{orderId} "
             + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";
 
     @Select(OWNED_WITH_CHARGE)

@@ -82,7 +82,7 @@ public interface LocalPaymentMapper {
     String DETAIL = "SELECT o.order_id AS owned_order_id, l.order_id AS ledger_order_id, l.captured_amount, "
             + "l.paid_at, l.refunded_amount, l.refunded_at, l.state, l.reason "
             + "FROM seckill_order o LEFT JOIN order_payment_ledger l "
-            + "ON l.user_id = #{userId} AND l.order_id = #{orderId} "
+            + "ON l.user_id = o.user_id AND l.order_id = #{orderId} "
             + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";
     String CAPTURE_IF_PAYABLE = "INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
             + "SELECT user_id, order_id, #{amount}, NOW(6) + INTERVAL 5 SECOND "

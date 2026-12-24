@@ -140,4 +140,15 @@ ExpiryRouting ==
         /\ ExpiredUpdates(keys, Orders \ charged) = keys \ charged
         /\ \A s \in Shards :
             (s \in TargetShards(keys)) <=> (\E k \in keys : ShardOf(k) = s)
+
+OrderRef(k) == IF k \in {1, 2, 3} THEN 1 ELSE 2
+OwnedKeys == {<<k, OrderRef(k)>> : k \in Orders}
+JoinedPayments(buyer, ref) ==
+    LET shardKeys == {key \in OwnedKeys : ShardOf(key[1]) = ShardOf(buyer)}
+        scoped == {key \in shardKeys : key[1] = buyer /\ key[2] = ref}
+    IN {key \in scoped : key[1] \in charged}
+JoinedReadMatchesOwnedLookup ==
+    \A buyer \in Orders : \A ref \in {1, 2} :
+        JoinedPayments(buyer, ref) =
+            IF buyer \in charged /\ OrderRef(buyer) = ref THEN {<<buyer,ref>>} ELSE {}
 ====
