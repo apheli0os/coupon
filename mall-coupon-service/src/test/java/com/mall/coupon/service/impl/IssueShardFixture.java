@@ -67,14 +67,24 @@ final class IssueShardFixture implements AutoCloseable {
     final SimpleMeterRegistry counters = new SimpleMeterRegistry();
 
     IssueShardFixture(boolean mysql) throws Exception {
+        this(mysql ? Integer.parseInt(System.getenv("COUPON_ISSUE_MYSQL_PORT")) : 0,
+                mysql ? System.getenv("COUPON_ISSUE_MYSQL_ID") : null,
+                mysql ? "coupon_probe" : null, mysql ? System.getenv("COUPON_ISSUE_MYSQL_PASSWORD") : null);
+    }
+
+    IssueShardFixture(int port, String serverId, String username, String password) throws Exception {
+        boolean mysql = username != null;
+        if (mysql && (port < 1024 || port > 65535 || serverId == null || serverId.isBlank() || password == null)) {
+            throw new IllegalArgumentException("Expected a disposable MySQL instance");
+        }
         String unique = UUID.randomUUID().toString().replace("-", "");
-        pools = List.of(pool(mysql, unique, 0), pool(mysql, unique, 1));
+        pools = List.of(pool(port, username, password, unique, 0), pool(port, username, password, unique, 1));
         physical = pools.stream().map(JdbcTemplate::new).toList();
         if (!mysql) {
             createH2();
         } else {
             for (var db : physical) {
-                assertEquals(System.getenv("COUPON_ISSUE_MYSQL_ID"), db.queryForObject("SELECT @@server_uuid", String.class));
+                assertEquals(serverId, db.queryForObject("SELECT @@server_uuid", String.class));
                 assertEquals(0L, db.queryForObject("SELECT COUNT(*) FROM user_coupon_0", Long.class));
             }
             assertEquals(0L, physical.get(0).queryForObject("SELECT COUNT(*) FROM coupon_template", Long.class));
@@ -119,18 +129,15 @@ final class IssueShardFixture implements AutoCloseable {
         consumer = (CouponClaimConsumer) proxy.getProxy();
     }
 
-    private HikariDataSource pool(boolean mysql, String unique, int index) {
+    private HikariDataSource pool(int port, String username, String password, String unique, int index) {
         var cfg = new HikariConfig();
         cfg.setDriverClassName(IssueCommitDriver.class.getName());
-        if (mysql) {
-            int port = Integer.parseInt(System.getenv("COUPON_ISSUE_MYSQL_PORT"));
-            if (port < 1024 || port > 65535 || System.getenv("COUPON_ISSUE_MYSQL_ID") == null) {
-                throw new IllegalArgumentException("Expected a disposable MySQL instance");
-            }
+        if (username != null) {
             cfg.setJdbcUrl("jdbc:mysql://127.0.0.1:" + port + "/coupon_probe_ds" + index
-                    + "?serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false&connectTimeout=3000&socketTimeout=8000");
-            cfg.setUsername("coupon_probe");
-            cfg.setPassword(System.getenv("COUPON_ISSUE_MYSQL_PASSWORD"));
+                    + "?serverTimezone=Asia/Shanghai&preserveInstants=false&allowPublicKeyRetrieval=true"
+                    + "&useSSL=false&connectTimeout=3000&socketTimeout=8000");
+            cfg.setUsername(username);
+            cfg.setPassword(password);
         } else {
             cfg.setJdbcUrl("jdbc:h2:mem:coupon_issue_" + unique + "_" + index + ";MODE=MySQL;DATABASE_TO_UPPER=false;LOCK_TIMEOUT=5000");
             cfg.setUsername("sa");

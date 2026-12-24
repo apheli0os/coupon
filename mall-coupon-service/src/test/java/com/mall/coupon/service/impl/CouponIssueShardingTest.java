@@ -33,7 +33,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
-class CouponIssueShardingTest {
+public class CouponIssueShardingTest {
     @Test
     void shardingSphereSeparatesWalletMaterializationFromIssuerConfirmation() throws Exception {
         exercise(false);
@@ -61,6 +61,7 @@ class CouponIssueShardingTest {
             duplicateOwner(fixture);
             concurrentRequests(fixture);
             partialRecovery(fixture);
+            walletCommitAckLostBeforeIssuanceConfirmation(fixture);
             ambiguousAcceptance(fixture);
             replayConflict(fixture);
             recoverFromSql(fixture);
@@ -212,6 +213,56 @@ class CouponIssueShardingTest {
         assertEquals(3, f.received(512));
         assertEquals(3, f.copies(512));
         assertEquals(0, f.issues.pending(512));
+    }
+
+    public static void verifyWalletReplay(int port, String serverId, String password) throws Exception {
+        try (var fixture = new IssueShardFixture(port, serverId, "root", password)) {
+            walletCommitAckLostBeforeIssuanceConfirmation(fixture);
+        }
+    }
+
+    private static void walletCommitAckLostBeforeIssuanceConfirmation(IssueShardFixture f) {
+        long template = 691;
+        f.createTemplate(template, 10);
+        var batch = java.util.stream.LongStream.range(0, 10)
+                .map(i -> 13 + 8 * i)
+                .mapToObj(user -> f.ledger.accept(template, user, "replay-" + user).issue())
+                .toList();
+        var messages = batch.stream().map(f.snapshots::decode).toList();
+        assertEquals(10, batch.stream().map(row -> row.claimId()).distinct().count());
+        f.fail(1, 1, true);
+        assertThrows(RuntimeException.class, () -> f.delivery.recover(batch));
+        f.assertConsumedFault();
+        assertEquals(10, f.copies(template));
+        assertEquals(0, f.received(template));
+        assertEquals(10, f.issues.pending(template));
+        for (var row : batch) {
+            var receipt = f.ledger.receipt(template, row.userId(), row.requestKey());
+            assertEquals(State.PENDING, receipt.state());
+            assertEquals(Long.toString(row.claimId()), receipt.claimId());
+        }
+        f.consumer.onIssue(messages.subList(0, 3));
+        assertEquals(3, f.received(template));
+        assertEquals(7, f.issues.pending(template));
+        assertEquals(10, f.copies(template));
+        f.delivery.recover(batch);
+        assertEquals(10, f.received(template));
+        assertEquals(0, f.issues.pending(template));
+        assertEquals(10, f.copies(template));
+        f.consumer.onIssue(messages);
+        f.delivery.recover(batch);
+        for (var row : batch) {
+            var receipt = f.ledger.receipt(template, row.userId(), row.requestKey());
+            assertEquals(State.DELIVERED, receipt.state());
+            assertEquals(Long.toString(row.claimId()), receipt.userCouponId());
+            var repeated = f.ledger.accept(template, row.userId(), row.requestKey());
+            assertFalse(repeated.created());
+            assertEquals(row.claimId(), repeated.issue().claimId());
+            f.assertDelivered(f.snapshots.decode(row));
+        }
+        assertEquals(10, f.received(template));
+        assertEquals(10, f.copies(template));
+        assertEquals(0, f.issues.pending(template));
     }
 
     private void duplicateOwner(IssueShardFixture f) {
