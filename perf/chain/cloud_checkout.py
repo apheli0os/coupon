@@ -110,6 +110,23 @@ def value(text, name, *tags):
     return None
 
 
+def compilation_flags(mode):
+    require(mode in ('smoke', 'capacity'), 'Unexpected measurement mode')
+    return ['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1'] if mode == 'smoke' else []
+
+
+def compiler_ticks(pid):
+    ticks = {}
+    for name in Path(f'/proc/{pid}/task').glob('*/comm'):
+        try:
+            if name.read_text().startswith(('C1 Compiler', 'C2 Compiler')):
+                fields = name.with_name('stat').read_text().rsplit(')', 1)[1].split()
+                ticks[name.parent.name] = int(fields[11]) + int(fields[12])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return ticks
+
+
 def flags(service, lanes):
     common = ['--spring.profiles.active=dev', '--server.address=127.0.0.1', f'--server.port={PORTS[service]}',
               '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
@@ -136,7 +153,7 @@ def flags(service, lanes):
 
 
 class Runner:
-    def __init__(self, stack, lanes):
+    def __init__(self, stack, lanes, mode):
         self.stack = stack
         self.name = 'checkout-' + secrets.token_hex(6)
         self.password = secrets.token_hex(24)
@@ -148,7 +165,8 @@ class Runner:
         self.servers = ','.join(map(str, cpus[:-1]))
         self.client = str(cpus[-1])
         self.data['cpu_set'] = dict(client=self.client, services=self.servers)
-        self.data['java'] = '17, two active processors per service, tiered compilation'
+        self.compilation = compilation_flags(mode)
+        self.data.update(java='17', processors_per_service=2, workload=mode, application_compilation_flags=self.compilation)
         self.apps = {}
         self.expected_receipts = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -230,7 +248,7 @@ class Runner:
             work = self.directory / service
             work.mkdir()
             output = self.stack.enter_context((work / 'service.log').open('wb'))
-            cmd = ['taskset', '-c', self.servers, 'java', '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+            cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                    '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                    '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *flags(service, self.lanes)]
             app = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
@@ -295,6 +313,7 @@ class Runner:
             cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
             ticks = cpu_ticks()
             service_start = self.service_ticks()
+            compilers = {k: compiler_ticks(app.pid) for k, app in self.apps.items()}
             peak_lag = 0
             unavailable = 0
             started = time.monotonic()
@@ -323,6 +342,13 @@ class Runner:
         elapsed = time.monotonic() - started
         result['mean_service_cores'] = {k: round((t - service_start[k]) / os.sysconf('SC_CLK_TCK') / elapsed, 3)
                                         for k, t in self.service_ticks().items()}
+        result['observed_compiler_cpu_ms'] = {}
+        for service, app in self.apps.items():
+            current = compiler_ticks(app.pid)
+            earlier = compilers[service]
+            ticks_used = sum(current[t] - earlier[t] for t in current.keys() & earlier.keys())
+            result['observed_compiler_cpu_ms'][service] = (round(1000 * ticks_used / os.sysconf('SC_CLK_TCK'))
+                                                           if current.keys() & earlier.keys() else None)
         result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, cpu_ticks()))
         return result
 
@@ -497,7 +523,8 @@ class Runner:
                 return
         raise RuntimeError('Warmup did not drain')
 
-    def run(self, mode):
+    def run(self):
+        mode = self.data['workload']
         self.dependencies()
         self.launch()
         schedule = [('single', 1, 1), ('warmup', 5, 20)]
@@ -601,9 +628,9 @@ def main():
     require(shutil.which('mysql') and shutil.which('taskset'), 'Runner lacks mysql or taskset')
     require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient runner disk')
     with ExitStack() as stack:
-        runner = Runner(stack, args.lanes)
+        runner = Runner(stack, args.lanes, args.mode)
         try:
-            runner.run(args.mode)
+            runner.run()
         except Exception as error:
             runner.data['passed'] = False
             runner.diagnostics()

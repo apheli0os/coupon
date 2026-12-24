@@ -1,6 +1,6 @@
 import unittest
 
-from cloud_checkout import broker_settings, busy_pct, eligible, flags, match_receipts, reconcile_postings, stage_summary, value
+from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligible, flags, match_receipts, reconcile_postings, stage_summary, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
@@ -60,3 +60,9 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertTrue(stage_summary(row)['accepted'])
         row.pop('steady')
         self.assertFalse(stage_summary(row)['accepted'])
+
+    def test_smoke_compiler_settings_are_excluded_from_the_capacity_profile(self):
+        self.assertEqual([], compilation_flags('capacity'))
+        self.assertEqual(['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1'], compilation_flags('smoke'))
+        with self.assertRaises(RuntimeError):
+            compilation_flags('other')
