@@ -15,6 +15,8 @@ import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
 
+import cloud_profile as profile
+
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'target' / 'checkout-cloud.json'
@@ -36,7 +38,7 @@ def execute(args, env=None, data=None, timeout=50):
         category = next((s for s in ('Too Many Requests', 'manifest unknown', 'connection refused',
                                      'out of memory', 'Access denied', 'Unknown column', 'doesn\'t exist',
                                      'not found', 'TimeoutException', 'UnknownTopicOrPartitionException') if s in hint), None)
-        if args[0] == 'node' and re.fullmatch('[a-z0-9_]{1,64}', hint):
+        if args[0] in ('node', 'taskset') and re.fullmatch('[a-z0-9_]{1,64}', hint):
             category = hint
         match = re.search(r'ERROR [0-9]+ \([A-Z0-9]+\)', hint)
         if match:
@@ -111,7 +113,7 @@ def value(text, name, *tags):
 
 
 def compilation_flags(mode):
-    require(mode in ('smoke', 'capacity'), 'Unexpected measurement mode')
+    require(mode in ('smoke', 'capacity', 'profile', 'payment'), 'Unexpected measurement mode')
     return ['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1'] if mode == 'smoke' else []
 
 
@@ -168,6 +170,9 @@ class Runner:
         self.compilation = compilation_flags(mode)
         self.data.update(java='17', processors_per_service=2, workload=mode, application_compilation_flags=self.compilation)
         self.apps = {}
+        self.profiling = mode in ('profile', 'payment')
+        self.pids = {}
+        self.sample_windows = []
         self.expected_receipts = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
@@ -188,6 +193,8 @@ class Runner:
         cid = execute(cmd, os.environ | config, timeout=160)
         require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected container identity')
         self.stack.callback(execute, ['docker', 'rm', '-f', cid])
+        if self.profiling:
+            self.pids[suffix] = int(execute(['docker', 'inspect', '--format', '{{.State.Pid}}', cid]))
         return alias
 
     def sql(self, query):
@@ -240,6 +247,11 @@ class Runner:
                    GATEWAY_ADAPTIVE_KAFKA_ENABLED='true', GATEWAY_ADAPTIVE_ENABLED='true', GATEWAY_ADAPTIVE_MODE='enforce',
                    GATEWAY_ADAPTIVE_KAFKA_POLICY='progressive', GATEWAY_ADAPTIVE_KAFKA_TOPIC=TOPIC,
                    GATEWAY_ADAPTIVE_KAFKA_GROUP=GROUP)
+        recording = []
+        if self.profiling:
+            settings = self.directory / 'checkout.jfc'
+            settings.write_text(profile.PROFILE, encoding='utf8')
+            recording = [f'-XX:StartFlightRecording=name=checkout,settings={settings},maxsize=64m']
         for service, port in PORTS.items():
             self.phase('starting ' + service)
             module = 'mall-gateway' if service == 'gateway' else f'mall-{service}-service'
@@ -248,11 +260,15 @@ class Runner:
             work = self.directory / service
             work.mkdir()
             output = self.stack.enter_context((work / 'service.log').open('wb'))
-            cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+            options = flags(service, self.lanes)
+            if service == 'order' and self.profiling:
+                options.append('--mall.order.db-observation.enabled=true')
+            cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                    '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
-                   '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *flags(service, self.lanes)]
+                   '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *options]
             app = subprocess.Popen(cmd, cwd=work, env=env, stdout=output, stderr=subprocess.STDOUT)
             self.apps[service] = app
+            self.pids[service] = app.pid
             self.stack.callback(stop_app, app)
             def healthy():
                 self.check_apps()
@@ -281,7 +297,11 @@ class Runner:
         errors = {}
         for file in self.directory.glob('*/service.log'):
             log = file.read_text(encoding='utf8', errors='replace')
-            errors[file.parent.name] = list(dict.fromkeys(re.findall(r'\b[A-Za-z]+(?:Exception|Error)\b', log)))[-10:]
+            categories = ('Address already in use', 'already in use', 'OutOfMemoryError', 'Connection refused',
+                          'unable to create native thread', 'Permission denied', 'No space left', 'port was already in use')
+            errors[file.parent.name] = dict(types=list(dict.fromkeys(re.findall(r'\b[A-Za-z]+(?:Exception|Error)\b', log)))[-10:],
+                                            signals=[tag for tag in categories if tag.lower() in log.lower()],
+                                            exit_code=self.apps[file.parent.name].poll() if file.parent.name in self.apps else None)
         self.data['diagnostics'] = errors
         self.save()
 
@@ -308,9 +328,68 @@ class Runner:
             ticks[service] = int(fields[11]) + int(fields[12])
         return ticks
 
-    def run_driver(self, first, rate, seconds):
-        with tempfile.TemporaryFile() as out:
-            cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate), str(seconds)]
+    def read_timers(self):
+        return {app: profile.timer_snapshot(fetch(port, 'prometheus')) for app, port in PORTS.items()}
+
+    def driver_command(self, first, rate, seconds, step):
+        return ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate),
+                str(seconds), step]
+
+    def prep(self, index, first, rate, seconds):
+        self.phase(f'preparing bound orders for {rate}/s')
+        count = rate * seconds
+        require(count <= 1600 and count % 5 == 0, 'Preparation cohort out of bounds')
+        env = dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'])
+        prepared = json.loads(execute(self.driver_command(first, rate, seconds, 'prepare'), env, timeout=count // 5 + 110))
+        require(len(prepared['rows']) == count and prepared['requests'].get('apply') == count
+                and not set(prepared['requests']).intersection({'pay', 'payment_lookup'}), 'Incomplete preparation')
+        self.data.setdefault('preparation', []).append(
+            dict(index=index, rate=rate, prepared=count, seconds=prepared['elapsed'], requests=prepared['requests']))
+        self.settle()
+        activity = prepared['activity']
+        require(re.fullmatch('[1-9][0-9]{0,18}', activity), 'Invalid activity')
+        check = self.sql(f"""
+            SELECT COUNT(*), COUNT(DISTINCT o.user_id), COUNT(DISTINCT o.coupon_id),
+                IFNULL(SUM(c.order_id IS NOT NULL OR l.order_id IS NOT NULL),0)
+            FROM mall_order.seckill_order o
+            LEFT JOIN mall_order.local_channel_charge c ON c.order_id=o.order_id AND c.user_id=o.user_id
+            LEFT JOIN mall_order.order_payment_ledger l ON l.order_id=o.order_id AND l.user_id=o.user_id
+            WHERE o.activity_id={activity} AND o.user_id BETWEEN {first} AND {first + count - 1}
+                AND o.status=0 AND o.pay_amount=0.90 AND o.coupon_id IS NOT NULL
+                AND o.create_time > NOW() - INTERVAL 12 MINUTE
+        """)
+        require(list(map(int, check.split())) == [count, count, count, 0], 'Incomplete or stale bound orders')
+        return prepared
+
+    def capture_profiles(self):
+        if not self.profiling or not self.sample_windows:
+            return
+        source = ROOT / 'perf' / 'chain' / 'CheckoutProfile.java'
+        execute(['javac', '-proc:none', '-d', str(self.directory), str(source)])
+        for app, proc in self.apps.items():
+            recording = self.directory / (app + '.jfr')
+            execute(['jcmd', str(proc.pid), 'JFR.dump', 'name=checkout', 'filename=' + str(recording)])
+            spans = [str(v) for pair in self.sample_windows for v in pair]
+            output = execute(['java', '-Xmx160m', '-XX:ActiveProcessorCount=1', '-cp', str(self.directory),
+                              'CheckoutProfile', str(recording), *spans], timeout=60)
+            for line in output.splitlines():
+                index, category, label, value = line.split('\t')
+                sample = self.data['stages'][int(index)]
+                sample.setdefault('jfr', {}).setdefault(app, {}).setdefault(category, {})[label] = int(value)
+            self.save()
+
+    def run_driver(self, first, rate, seconds, prepared=None):
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as payload:
+            scope = 'bound-payment' if prepared is not None else 'journey'
+            cmd = self.driver_command(first, rate, seconds, scope)
+            if prepared is not None:
+                payload.write(json.dumps(prepared).encode())
+                payload.seek(0)
+            if self.profiling:
+                sql_before = profile.statement_snapshot(self.sql)
+                timer_before = self.read_timers()
+                sched_before = {app: profile.scheduler(proc.pid) for app, proc in self.apps.items()}
+                core_before = profile.cpu_snapshot(self.pids)
             ticks = cpu_ticks()
             service_start = self.service_ticks()
             compilers = {k: compiler_ticks(app.pid) for k, app in self.apps.items()}
@@ -318,7 +397,7 @@ class Runner:
             unavailable = 0
             started = time.monotonic()
             env = dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'])
-            with subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=out, stderr=subprocess.PIPE, text=True) as job:
+            with subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=payload, stdout=out, stderr=subprocess.PIPE, text=True) as job:
                 try:
                     while job.poll() is None:
                         self.check_apps()
@@ -340,16 +419,33 @@ class Runner:
             out.seek(0)
             result = json.load(out)
         elapsed = time.monotonic() - started
+        end_ticks = cpu_ticks()
+        end_services = self.service_ticks()
+        end_compilers = {k: compiler_ticks(app.pid) for k, app in self.apps.items()}
+        require(result['scope'] == scope and result['clock_ms'][1] > result['clock_ms'][0], 'Invalid scope or clock')
+        if prepared is not None:
+            require(result['activity'] == prepared['activity'] and result['template'] == prepared['template']
+                    and set(result['requests']) <= {'pay', 'payment_lookup'}, 'Preparation leaked into payment window')
+        if self.profiling:
+            self.sample_windows.append(result.pop('clock_ms'))
+            core_after = profile.cpu_snapshot(self.pids)
+            result['cores'] = profile.core_delta(core_before, core_after)
+            result['scheduler'] = {app: profile.schedule_delta(sched_before[app], profile.scheduler(proc.pid))
+                                   for app, proc in self.apps.items()}
+            timer_after = self.read_timers()
+            result['timers'] = {app: profile.timer_delta(timer_before[app], timer_after[app]) for app in PORTS}
+            result['sql_statements'] = profile.statement_delta(sql_before, profile.statement_snapshot(self.sql))
+        result['host_cpu'] = profile.cpu_breakdown(ticks, end_ticks)
         result['mean_service_cores'] = {k: round((t - service_start[k]) / os.sysconf('SC_CLK_TCK') / elapsed, 3)
-                                        for k, t in self.service_ticks().items()}
+                                        for k, t in end_services.items()}
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():
-            current = compiler_ticks(app.pid)
+            current = end_compilers[service]
             earlier = compilers[service]
             ticks_used = sum(current[t] - earlier[t] for t in current.keys() & earlier.keys())
             result['observed_compiler_cpu_ms'][service] = (round(1000 * ticks_used / os.sysconf('SC_CLK_TCK'))
                                                            if current.keys() & earlier.keys() else None)
-        result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, cpu_ticks()))
+        result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, end_ticks))
         return result
 
     def accounting(self, row):
@@ -472,9 +568,11 @@ class Runner:
     def measure(self, index, kind, rate, seconds):
         self.phase(f'{kind} {rate}/s for {seconds}s')
         until(self.ready, 30, 'Guards did not reopen')
-        before = self.counters()
         first_buyer = 510000000 + index * 100000
-        row = self.run_driver(first_buyer, rate, seconds)
+        payment_only = self.data['workload'] == 'payment' and kind == 'probe'
+        prepared = self.prep(index, first_buyer, rate, seconds) if payment_only else None
+        before = self.counters()
+        row = self.run_driver(first_buyer, rate, seconds, prepared)
         receipts = row.pop('receipts')
         require(row['first'] == first_buyer and row['rate'] == rate and row['seconds'] == seconds
                 and row['planned'] == rate * seconds, 'Unexpected buyer schedule')
@@ -493,6 +591,14 @@ class Runner:
             "const r=JSON.parse(require('node:fs').readFileSync(0));"
             "console.log(JSON.stringify(require('./perf/chain/steady-state.cjs').evaluateSteadyState(r.per_second,r)))"],
             data=json.dumps(row)))
+        ss = row['steady']
+        start, end = ss['from_second'], ss['to_second']
+        bins = row['capture_bins']
+        require(len(bins) == seconds and all(type(n) is int and n >= 0 for n in bins)
+                and sum(bins) <= row['captured'] <= row['launched'], 'Capture timing mismatch')
+        row['middle_captures'] = sum(bins[start:end]) if start is not None else None
+        row['middle_capture_tps'] = (round(row['middle_captures'] / (end - start), 6)
+                                     if start is not None and end > start else None)
         totals = row['per_second']['totals']
         require(row['paid'] == totals['total_paid'] and sum(row['requests'].values()) == totals['total_calls']
                 and totals['total_arrivals'] == row['launched'] and totals['final_inflight'] == 0, 'Driver totals mismatch')
@@ -528,7 +634,7 @@ class Runner:
         self.dependencies()
         self.launch()
         schedule = [('single', 1, 1), ('warmup', 5, 20)]
-        schedule += [('probe', n, 30) for n in RATES] if mode == 'capacity' else [('probe', 10, 20)]
+        schedule += probe_plan(mode)
         for index, step in enumerate(schedule):
             row = self.measure(index, *step)
             if row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']:
@@ -538,6 +644,7 @@ class Runner:
             if row['kind'] == 'warmup':
                 self.settle()
         self.phase('expiry reconciliation')
+        self.capture_profiles()
         verified = self.data['stages']
         deadline = time.monotonic() + 160
         while any(not row['expiry_confirmed'] for row in verified):
@@ -556,6 +663,15 @@ class Runner:
         self.data['passed'] = bool(accepted)
         self.save()
         require(accepted, 'No verified measurement')
+
+
+def probe_plan(mode):
+    if mode == 'smoke':
+        return [('probe', 10, 20)]
+    if mode == 'payment':
+        return [('probe', n, 20) for n in (10, 20, 40, 80)]
+    require(mode in ('profile', 'capacity'), 'Unknown probe mode')
+    return [('probe', n, 30) for n in RATES]
 
 
 def reconcile_postings(row, matched, receipts):
@@ -590,7 +706,8 @@ def match_receipts(found, receipts, total, first, lanes):
 
 def stage_summary(row):
     steady = row.get('steady', {})
-    return dict(kind=row['kind'], input=row['rate'], planned=row['planned'], launched=row['launched'],
+    return dict(kind=row['kind'], scope=row.get('scope'), input=row['rate'], planned=row['planned'], launched=row['launched'],
+                captured_tps=row.get('middle_capture_tps'), journey_ms=row.get('journey_ms'),
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
@@ -620,7 +737,7 @@ def publish_summary(data):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
-    parser.add_argument('--mode', choices=('smoke', 'capacity'), required=True)
+    parser.add_argument('--mode', choices=('smoke', 'capacity', 'profile', 'payment'), required=True)
     args = parser.parse_args()
     require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
             and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT

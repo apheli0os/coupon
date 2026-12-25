@@ -100,13 +100,22 @@ async function buy(send, activity, user, key) {
   throw new Error('order_incomplete');
 }
 
-async function pay(send, order, coupon, captured) {
+async function bind(send, order, coupon) {
   const path = '/api/orders/' + order;
   const quote = await send('quote', '/api/coupon/quote', 'POST', null, { orderId: order });
   const choice = quote?.availableCoupons?.find(c => c.userCouponId === coupon);
   if (Number(choice?.payAmount) !== 0.9 || Number(choice?.discountAmount) !== 0.1) throw new Error('price');
   const applied = await send('apply', path + '/apply-coupon', 'POST', null, { userCouponId: coupon });
   if (applied?.couponId !== coupon || Number(applied?.payAmount) !== 0.9) throw new Error('binding');
+}
+
+async function pay(send, order, coupon, captured) {
+  await bind(send, order, coupon);
+  return payBound(send, order, coupon, captured);
+}
+
+async function payBound(send, order, coupon, captured) {
+  const path = '/api/orders/' + order;
   const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null,
     { expectedPayAmount: '0.90', expectedCouponId: coupon });
   if (result?.orderId !== order || result.paymentStatus !== 'CAPTURED'
@@ -133,7 +142,73 @@ function distribution(values) {
   return { count: values.length, p50: at(0.5), p95: at(0.95), p99: at(0.99) };
 }
 
-async function drive(first, rate, seconds, ids) {
+async function enroll(send, ids, user, key) {
+  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key)]);
+  for (const item of pair) if (item.status === 'rejected') throw item.reason;
+  const { orderId, partition, offset, allocationToken } = pair[1].value;
+  return [user, orderId, pair[0].value, partition, String(offset), allocationToken];
+}
+
+function validateCohort(rows, first, count) {
+  if (!Array.isArray(rows) || rows.length !== count) throw new Error('missing_orders');
+  const orders = new Set();
+  const coupons = new Set();
+  for (const [i, row] of rows.entries()) {
+    if (!Array.isArray(row) || row.length !== 6 || row[0] !== first + i || !id(row[1]) || !id(row[2])
+        || orders.has(row[1]) || coupons.has(row[2])) throw new Error('invalid_orders');
+    orders.add(row[1]);
+    coupons.add(row[2]);
+  }
+}
+
+async function prepare(first, count, seconds) {
+  const prepRate = 5;
+  const budget = Math.ceil(count / prepRate);
+  if (budget + seconds > 540) throw new Error('preparation_deadline');
+  const ids = await setup(first, count, seconds + budget + 60);
+  const rows = new Array(count);
+  const requests = {};
+  const started = performance.now();
+  let error;
+  const active = new Set();
+  for (let i = 0; i < count && !error; i++) {
+    const due = started + i * 1000 / prepRate;
+    while (performance.now() < due) await sleep(Math.max(1, due - performance.now()));
+    if (error) break;
+    if (active.size >= 128 || performance.now() - due > 1000) {
+      error = new Error('preparation_overload');
+      break;
+    }
+    const user = first + i;
+    const token = credential(user);
+    const send = (key, ...args) => {
+      increment(requests, key);
+      return request(token, ...args);
+    };
+    const job = enroll(send, ids, user, 'checkout-' + ids.template + '-' + user)
+      .then(async row => {
+        await bind(send, row[1], row[2]);
+        rows[i] = row;
+      }).catch(e => { error = e; }).finally(() => active.delete(job));
+    active.add(job);
+  }
+  await Promise.all(active);
+  if (error) throw error;
+  validateCohort(rows, first, count);
+  return { ...ids, rows, requests, elapsed: round((performance.now() - started) / 1000) };
+}
+
+function stageShares(rows) {
+  if (rows.length === 0) return null;
+  const keys = ['ready', 'quote', 'apply', 'pay', 'postingWait', 'postingRead', 'other', 'checkout'];
+  const summarise = list => Object.fromEntries(keys.map(k => [k, round(list.reduce((total, r) => total + r[k], 0) / list.length)]));
+  const ordered = rows.slice().sort((a, b) => b.checkout - a.checkout);
+  const slow = ordered.slice(0, Math.max(1, Math.ceil(ordered.length / 100)));
+  return { samples: rows.length, mean: summarise(ordered), slowest_one_percent_mean: summarise(slow), slow_count: slow.length };
+}
+
+async function drive(first, rate, seconds, ids, prepared = null) {
+  if (prepared) validateCohort(prepared, first, rate * seconds);
   const result = { ...ids, first, rate, seconds, planned: rate * seconds, launched: 0, late: 0, dropped: 0, peak: 0,
     captured: 0, paid: 0, requests: {}, failures: {}, stages: {} };
   const orders = new Set();
@@ -141,41 +216,60 @@ async function drive(first, rate, seconds, ids) {
   const active = new Set();
   const samples = {};
   const receipts = [];
+  const successful = [];
+  const launchLag = [];
+  const captureBins = Array(seconds).fill(0);
+  result.scope = prepared ? 'bound-payment' : 'journey';
   const timeline = createTimeline(seconds);
-  const mark = (name, t) => (samples[name] ??= []).push(performance.now() - t);
+  const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
     const token = credential(user);
     const key = 'checkout-' + ids.template + '-' + user;
+    const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
       const before = performance.now();
       try { return await request(token, ...args); }
       catch (e) { throw new Error(label + '_' + e.message); }
-      finally { mark(label, before); }
+      finally {
+        const elapsed = performance.now() - before;
+        (samples[label] ??= []).push(elapsed);
+        if (label === 'payment_lookup') t.postingRead += elapsed;
+        else if (['quote', 'apply', 'pay'].includes(label)) t[label] += elapsed;
+      }
     };
     let paid = false;
     try {
-      const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key)]);
-      if (pair[0].status === 'fulfilled') {
-        if (coupons.has(pair[0].value)) throw new Error('duplicate_coupon');
-        coupons.add(pair[0].value);
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key);
+      const [, orderId, coupon] = row;
+      if (coupons.has(coupon)) throw new Error('duplicate_coupon');
+      if (orders.has(orderId)) throw new Error('duplicate_order');
+      coupons.add(coupon);
+      orders.add(orderId);
+      if (!prepared) {
+        t.ready = performance.now() - started;
+        (samples.ready ??= []).push(t.ready);
+        await bind(send, orderId, coupon);
       }
-      if (pair[1].status === 'fulfilled') {
-        if (orders.has(pair[1].value.orderId)) throw new Error('duplicate_order');
-        orders.add(pair[1].value.orderId);
-      }
-      for (const item of pair) if (item.status === 'rejected') throw item.reason;
-      const coupon = pair[0].value;
-      const { orderId, partition, offset, allocationToken } = pair[1].value;
-      mark('ready', started);
       let captureTime;
-      await pay(send, orderId, coupon, () => { result.captured++; captureTime = performance.now(); });
-      mark('posting', captureTime);
-      receipts.push([user, orderId, coupon, partition, String(offset), allocationToken]);
+      await payBound(send, orderId, coupon, () => {
+        captureTime = performance.now();
+        result.captured++;
+        const second = Math.floor((captureTime - timeline.start) / 1000);
+        if (second >= 0 && second < seconds) captureBins[second]++;
+      });
+      const finished = performance.now();
+      const posting = finished - captureTime;
+      (samples.posting ??= []).push(posting);
+      t.postingWait = Math.max(0, posting - t.postingRead);
+      t.checkout = finished - started;
+      t.other = t.checkout - t.ready - t.quote - t.apply - t.pay - posting;
+      successful.push(t);
+      receipts.push(row);
       result.paid++;
-      mark('checkout', started);
+      (samples.checkout ??= []).push(t.checkout);
       paid = true;
     } catch (e) {
       increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
@@ -187,6 +281,7 @@ async function drive(first, rate, seconds, ids) {
   for (let index = 0; index < result.planned; index++) {
     const due = timeline.start + index * 1000 / rate;
     while (performance.now() < due) await sleep(Math.max(1, due - performance.now()));
+    launchLag.push(performance.now() - due);
     if (performance.now() - due > 100 || performance.now() >= end) {
       result.late++;
       timeline.recordSkipped();
@@ -208,7 +303,11 @@ async function drive(first, rate, seconds, ids) {
   result.captured_window = result.captured;
   await Promise.all(active);
   result.per_second = timeline.finish();
+  result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
+  result.journey_ms = stageShares(successful);
+  result.capture_bins = captureBins;
+  result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
   return result;
 }
@@ -218,8 +317,17 @@ async function main() {
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET
       || !Number.isInteger(first) || first < 500000000 || first > 599900000
       || !Number.isInteger(rate) || rate < 1 || rate > 640 || ![1, 4, 20, 30].includes(seconds)) throw new Error('limits');
-  const ids = await setup(first, rate * seconds, seconds);
-  const result = await drive(first, rate, seconds, ids);
+  const step = process.argv[5] || 'journey';
+  if (step === 'prepare') {
+    process.stdout.write(JSON.stringify(await prepare(first, rate * seconds, seconds)));
+    return;
+  }
+  if (!['journey', 'bound-payment'].includes(step)) throw new Error('workload');
+  const cohort = step === 'bound-payment' ? JSON.parse(require('node:fs').readFileSync(0, 'utf8')) : null;
+  if (step === 'bound-payment' && !Array.isArray(cohort?.rows)) throw new Error('missing_orders');
+  const ids = cohort ? { template: cohort.template, activity: cohort.activity } : await setup(first, rate * seconds, seconds);
+  if (!id(ids.template) || !id(ids.activity)) throw new Error('cohort');
+  const result = await drive(first, rate, seconds, ids, cohort?.rows ?? null);
   result.template_closed = false;
   try {
     await request(credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
@@ -233,4 +341,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { pay, buy, claim, distribution, evaluateSteadyState };
+module.exports = { pay, buy, claim, distribution, evaluateSteadyState, payBound, validateCohort, stageShares };

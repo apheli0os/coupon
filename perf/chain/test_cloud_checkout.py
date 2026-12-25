@@ -1,6 +1,8 @@
 import unittest
 
-from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligible, flags, match_receipts, reconcile_postings, stage_summary, value
+import cloud_profile as profile
+
+from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligible, flags, match_receipts, probe_plan, reconcile_postings, stage_summary, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
@@ -66,3 +68,35 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual(['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1'], compilation_flags('smoke'))
         with self.assertRaises(RuntimeError):
             compilation_flags('other')
+
+    def test_diagnostics_do_not_replace_the_full_journey_probe(self):
+        self.assertEqual(probe_plan('capacity'), probe_plan('profile'))
+        self.assertEqual([10, 20, 40, 80], [r for _, r, _ in probe_plan('payment')])
+        self.assertTrue(all(r * t <= 1600 for _, r, t in probe_plan('payment')))
+        self.assertEqual(compilation_flags('capacity'), compilation_flags('payment'))
+        with self.assertRaises(RuntimeError):
+            probe_plan('other')
+
+    def test_timer_pairs_do_not_publish_unbounded_uris_or_invent_a_reset_delta(self):
+        raw = 'http_server_requests_seconds_{}' + '{uri="/api/orders/{orderId}/pay-confirmed",method="POST",status="200"} '
+        data = raw.replace('{}', 'count') + '4.0\n' + raw.replace('{}', 'sum') + '0.2'
+        snap = profile.timer_snapshot(data)
+        self.assertEqual(1, len(snap))
+        self.assertEqual({}, profile.timer_snapshot(data.replace('{orderId}', 'private')))
+        new = profile.timer_snapshot(data.replace('4.0', '6.0').replace('0.2', '0.3'))
+        self.assertEqual({}, profile.timer_delta(new, snap))
+        self.assertEqual({}, profile.timer_delta({}, snap))
+        self.assertEqual(50, next(iter(profile.timer_delta(snap, new).values()))['mean_ms'])
+
+    def test_scheduler_and_process_deltas_exclude_missing_threads(self):
+        a = {1: ('http', [1, 2]), 2: ('http', [2, 0])}
+        b = {1: ('http', [1000001, 2000002]), 3: ('http', [5, 7])}
+        self.assertEqual(dict(http=dict(runtime_ms=1, runnable_ms=2)), profile.schedule_delta(a, b))
+        self.assertEqual({'db': 0.5}, profile.core_delta((1, {'db': 1, 'old': 1}), (5, {'db': 3, 'old': None})))
+
+    def test_sql_timing_contains_no_statement_literals(self):
+        rows = 'mall_coupon\tUPDATE\tcoupon_template\t4\t4000000000\t8\t1000000000\n'
+        rows += 'mall_order\tSELECT\tunknown-value\t1\t2000000000\t1\t0'
+        stats = profile.statement_snapshot(lambda _: rows)
+        self.assertNotIn('unknown-value', str(stats))
+        self.assertEqual(1, profile.statement_delta({}, stats)['mall_coupon:UPDATE:coupon_template']['mean_ms'])
