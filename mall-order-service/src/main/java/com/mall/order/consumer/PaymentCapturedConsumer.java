@@ -7,11 +7,13 @@ import com.mall.order.service.MerchantPostingObserver;
 import com.mall.order.service.PaymentCapturePublisher;
 import com.mall.order.service.MerchantPostingObserver.Point;
 import com.mall.order.service.OrderShardRouting;
+import com.mall.order.service.PostingReadSignals;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.record.TimestampType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -44,9 +46,20 @@ public final class PaymentCapturedConsumer {
     private final Counter invalid;
     private final Counter split;
     private final Counter failed;
+    private final Counter polls;
+    private final Counter recordsReceived;
+    private final Counter mergedPolls;
+    private final Counter unusableTimestamps;
+    private final Timer createdToListener;
     private final Timer commits;
     private final Timer beforePost;
     private final MerchantPostingObserver observer;
+    private PostingReadSignals readSignals;
+
+    @Autowired(required = false)
+    void attachReadSignals(PostingReadSignals signals) {
+        readSignals = signals;
+    }
 
     public PaymentCapturedConsumer(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry,
                                    int batchSize) {
@@ -76,16 +89,51 @@ public final class PaymentCapturedConsumer {
         invalid = registry.counter("mall.order.payment.merchant.invalid");
         split = registry.counter("mall.order.payment.merchant.split");
         failed = registry.counter("mall.order.payment.merchant.failed");
+        polls = registry.counter("mall.order.payment.merchant.poll.calls");
+        recordsReceived = registry.counter("mall.order.payment.merchant.poll.records");
+        mergedPolls = registry.counter("mall.order.payment.merchant.poll.merged");
+        unusableTimestamps = registry.counter("mall.order.payment.merchant.timestamp.unusable");
+        createdToListener = registry.timer("mall.order.payment.merchant.created.to.listener");
         commits = registry.timer("mall.order.payment.merchant.transaction");
         beforePost = registry.timer("mall.order.payment.merchant.listener.to.transaction");
         Gauge.builder("mall.order.payment.merchant.batch.limit", this, consumer -> consumer.batchSize)
                 .register(registry);
     }
 
+    private record Rejection(ConsumerRecord<String, PaymentCapturedMessage> record, String reason) { }
+
+    private void observePoll(List<ConsumerRecord<String, PaymentCapturedMessage>> records) {
+        if (records.isEmpty()) {
+            return;
+        }
+        try {
+            long now = System.currentTimeMillis();
+            int first = records.get(0).partition();
+            boolean merged = false;
+            for (var record : records) {
+                merged |= record.partition() != first;
+                long time = record.timestamp();
+                if (record.timestampType() == TimestampType.CREATE_TIME && time > 0 && time <= now) {
+                    createdToListener.record(now - time, TimeUnit.MILLISECONDS);
+                } else {
+                    unusableTimestamps.increment();
+                }
+            }
+            polls.increment();
+            recordsReceived.increment(records.size());
+            if (merged) {
+                mergedPolls.increment();
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     @KafkaListener(topics = PaymentCapturedMessage.TOPIC, groupId = PaymentCapturedMessage.GROUP,
             containerFactory = "merchantPaymentListenerFactory", concurrency = "${mall.order.payment.merchant-workers:2}")
     public void consume(List<ConsumerRecord<String, PaymentCapturedMessage>> records) {
         long received = System.nanoTime();
+        observePoll(records);
+        var rejections = new ArrayList<Rejection>();
         var groups = new TreeMap<Integer, TreeSet<Delivery>>();
         var sources = new HashMap<Delivery, List<ConsumerRecord<String, PaymentCapturedMessage>>>();
         for (var record : records) {
@@ -93,7 +141,7 @@ public final class PaymentCapturedConsumer {
             if (event == null || event.userId() <= 0 || event.orderId() == null || event.orderId().isBlank()
                     || event.orderId().length() > 64 || !event.orderId().equals(record.key())) {
                 invalid.increment();
-                quarantine(record, "INVALID_ENVELOPE");
+                rejections.add(new Rejection(record, "INVALID_ENVELOPE"));
                 continue;
             }
             int shard = !sharded ? 0
@@ -110,7 +158,7 @@ public final class PaymentCapturedConsumer {
             for (int i = 0; i < rows.size(); i += batchSize) {
                 List<Delivery> batch = rows.subList(i, Math.min(i + batchSize, rows.size()));
                 try {
-                    postOrQuarantine(batch, received, sources);
+                    postOrDeferConflict(batch, received, sources, rejections);
                 } catch (RuntimeException rejected) {
                     if (batch.size() == 1) {
                         failure = rejected;
@@ -118,7 +166,7 @@ public final class PaymentCapturedConsumer {
                         split.increment();
                         for (Delivery item : batch) {
                             try {
-                                postOrQuarantine(List.of(item), received, sources);
+                                postOrDeferConflict(List.of(item), received, sources, rejections);
                             } catch (RuntimeException isolated) {
                                 failure = isolated;
                             }
@@ -127,14 +175,23 @@ public final class PaymentCapturedConsumer {
                 }
             }
         }
+        for (var rejected : rejections) {
+            try {
+                quarantine(rejected.record(), rejected.reason());
+            } catch (RuntimeException unavailable) {
+                failure = unavailable;
+                break;
+            }
+        }
         if (failure != null) {
             failed.increment();
             throw new IllegalStateException("Unconfirmed merchant posting", failure);
         }
     }
 
-    private void postOrQuarantine(List<Delivery> batch, long received,
-                                  Map<Delivery, List<ConsumerRecord<String, PaymentCapturedMessage>>> sources) {
+    private void postOrDeferConflict(List<Delivery> batch, long received,
+                                     Map<Delivery, List<ConsumerRecord<String, PaymentCapturedMessage>>> sources,
+                                     List<Rejection> rejections) {
         try {
             post(batch, received);
         } catch (LocalPaymentTransactions.PostingEvidenceConflict conflict) {
@@ -142,7 +199,7 @@ public final class PaymentCapturedConsumer {
                 throw conflict;
             }
             for (var source : sources.get(batch.get(0))) {
-                quarantine(source, "PENDING_EVIDENCE_CONFLICT");
+                rejections.add(new Rejection(source, "PENDING_EVIDENCE_CONFLICT"));
             }
         }
     }
@@ -164,6 +221,9 @@ public final class PaymentCapturedConsumer {
         MerchantPostingObserver.mark(observer, batch, Point.POST_BEGIN, started);
         int applied = transactions.postCapturedBatch(batch);
         long returned = System.nanoTime();
+        if (readSignals != null) {
+            readSignals.afterPosting(batch);
+        }
         if (applied == batch.size()) {
             MerchantPostingObserver.mark(observer, batch, Point.POST_RETURN, returned);
         }

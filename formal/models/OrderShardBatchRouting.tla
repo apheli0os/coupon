@@ -100,12 +100,32 @@ Single(i, kind) ==
               /\ UNCHANGED <<charged, bound, writes>>
     /\ UNCHANGED <<fifo, active, batch, uncertain>>
 
+GuardedSingle(i, chargeShard, activeNow, replyLost) ==
+    /\ phase[i] = "single"
+    /\ LET k == OrderOf(i) IN
+           IF chargeShard # ShardOfTicket(i) \/ ~activeNow \/ k \in charged THEN
+               UNCHANGED vars
+           ELSE
+               /\ charged' = charged \cup {k}
+               /\ writes' = [writes EXCEPT ![k] = @ + 1]
+               /\ phase' = SetPhase({i}, IF replyLost THEN "unknown" ELSE "done")
+               /\ uncertain' = IF replyLost THEN uncertain \cup {i} ELSE uncertain
+               /\ UNCHANGED <<bound, fifo, active, batch>>
+
+GuardedDebitStaysLocal ==
+    [][\A i \in Tickets :
+        (phase[i] = "single" /\ phase'[i] # "single" /\ charged' # charged) =>
+           /\ charged' \ charged = {OrderOf(i)}
+           /\ {ShardOf(k) : k \in charged' \ charged} = {ShardOfTicket(i)}
+           /\ (phase'[i] = "unknown" => i \in uncertain')]_vars
+
 Next ==
     \/ \E s \in Shards : Promote(s)
     \/ \E s \in Shards, extra \in {0, 1} : Take(s, extra)
     \/ \E s \in Shards, kind \in {"charge", "bind"}, outcome \in {"ack", "fallback", "lostAck"} :
            CommitShard(s, kind, outcome)
     \/ \E i \in Tickets, kind \in {"charge", "bind"} : Single(i, kind)
+    \/ \E i \in Tickets, s \in Shards, activeNow, lost \in BOOLEAN : GuardedSingle(i, s, activeNow, lost)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 

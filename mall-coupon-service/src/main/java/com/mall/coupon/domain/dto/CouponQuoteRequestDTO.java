@@ -13,4 +13,5 @@ public class CouponQuoteRequestDTO {
 
     private String productCode;
     private String orderId;
+    private String userCouponId;
 }

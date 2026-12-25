@@ -20,13 +20,20 @@ gateway_metrics() {
     primary-sales-down) primary_sales=0 ;;
     partial-gateway) if [[ "$1" == *gateway-b:* ]]; then primary_order=0; fi ;;
     primary-after-rollout) if [[ "$gateway_rolled" == true ]]; then primary_sales=0; fi ;;
+    wrong-kafka-group|wrong-source|low-isr|low-replicas|no-sale|unguarded|bad-reopen|unexpected-admission|missing-sample|order-width|sale-width|different-topic-width|no-batch|no-order|unready-gateway) ;;
     sql-after-gateway) if [[ "$gateway_rolled" != true ]]; then return 1; fi ;;
     single-only) ;;
     *) echo "Unexpected metrics case $metrics_case" >&2; return 2 ;;
   esac
   if [[ -n "$age" ]]; then printf 'mall_gateway_adaptive_kafka_sample_age_ms{application="mall-gateway",} %s\n' "$age"; fi
   printf 'mall_gateway_adaptive_kafka_admitting{application="mall-gateway"} %s.0\n' "$admitting"
-  printf 'mall_gateway_delivery_ready{application="mall-gateway",stage="order",group="order-admission-v2-group",} %s.0\n' "$primary_order"
+  local order_group=order-admission-v2-group source=seckill-kafka-durable-v1
+  if [[ "$mode" == redis-kafka-durable && "$gateway_rolled" == true ]]; then
+    if [[ "$metrics_case" != wrong-kafka-group ]]; then order_group=order-kafka-durable-v1-group; fi
+    if [[ "$metrics_case" == wrong-source ]]; then source=seckill-admission-v2; fi
+    printf 'mall_gateway_adaptive_kafka_source{topic="%s",group="%s"} 1.0\n' "$source" "$order_group"
+  fi
+  printf 'mall_gateway_delivery_ready{application="mall-gateway",stage="order",group="%s",} %s.0\n' "$order_group" "$primary_order"
   printf 'mall_gateway_delivery_ready{group="seckill-sold-counter-group",stage="sales"} %s\n' "$primary_sales"
   if [[ "$metrics_case" != single-only ]]; then
     printf 'mall_gateway_delivery_ready{stage="order",group="order-admission-v2-group-peer"} %s\n' "$peer_order"
@@ -49,7 +56,7 @@ kubectl() {
       printf '%s\n{"SECKILL_ADMISSION_MODE":"%s","KAFKA_BOOTSTRAP":"%s"}' "${snapshot_mode:-$mode}" "$mode" "$broker"
       ;;
     "-n mall get deployment seckill-service-peer "*|"-n mall get deployment order-service-peer "*)
-      [[ "$*" == *'mall/delivery'*'.spec.replicas}' ]] || return 2
+      [[ "$*" == *'mall/delivery'*'.spec.replicas}'* ]] || return 2
       case "$workloads:$5" in
         pair:*|only-sales:seckill-service-peer|only-orders:order-service-peer) printf 'peer|1' ;;
         retired:*) printf 'peer|0' ;;
@@ -65,7 +72,43 @@ kubectl() {
         printf '%s\n' pod/seckill-service-peer-terminating
       fi
       ;;
+    "-n mall get pods -l app=order-service "*)
+      [[ "$metrics_case" == no-order ]] || printf '%s\n' 'order-a|Running|True|' 'order-b|Running|True|'
+      ;;
+    "get --request-timeout=5s --raw /api/v1/namespaces/mall/pods/order-"*":8083/proxy/actuator/prometheus?includedNames="*)
+      local order_width="$activity_partitions" topic_width=8 batch=1
+      if [[ "$metrics_case" == order-width && "$4" == *order-b:* ]]; then order_width=4; fi
+      if [[ "$metrics_case" == different-topic-width ]]; then topic_width=9; fi
+      if [[ "$metrics_case" == no-batch ]]; then batch=0; fi
+      printf 'mall_order_kafka_durable_activity_partitions %s.0\n' "$order_width"
+      printf 'mall_order_kafka_durable_topic_partitions %s\n' "$topic_width"
+      printf 'mall_order_kafka_durable_batch_redis_enabled %s.0\n' "$batch"
+      printf 'mall_order_kafka_durable_segment_limit 16.0\n'
+      ;;
+    "-n mall get pods -l app=seckill-service "*)
+      [[ "$metrics_case" == no-sale ]] || printf '%s\n' 'sale-a|Running|True|' 'sale-b|Running|True|' 'draining|Running|True|2026-12-01T00:00:00Z'
+      ;;
+    "get --request-timeout=5s --raw /api/v1/namespaces/mall/pods/sale-"*":8082/proxy/actuator/prometheus?includedNames="*)
+      local isr=2 rf=3 protection=1 admitted=0 sale_width="$activity_partitions"
+      if [[ "$metrics_case" == sale-width ]]; then sale_width=4; fi
+      printf 'mall_seckill_kafka_durable_activity_partitions %s.0\n' "$sale_width"
+      printf 'mall_seckill_kafka_durable_topic_partitions 8.0\n'
+      if [[ "$accepting" == true ]]; then admitted=1; fi
+      if [[ "$metrics_case" == low-isr && "$4" == *sale-b:* ]]; then isr=1; fi
+      if [[ "$metrics_case" == low-replicas ]]; then rf=2; fi
+      if [[ "$metrics_case" == unguarded || ( "$metrics_case" == bad-reopen && "$admitted" == 1 ) ]]; then protection=0; fi
+      if [[ "$metrics_case" == unexpected-admission ]]; then admitted=1; fi
+      printf 'mall_seckill_kafka_durable_protection_healthy{application="seckill"} %s.0\n' "$protection"
+      printf 'mall_seckill_kafka_durable_protection_min_isr %s\n' "$isr"
+      printf 'mall_seckill_kafka_durable_protection_min_rf %s\n' "$rf"
+      printf 'mall_seckill_admission_backlog_healthy 1.0\n'
+      printf 'mall_seckill_admission_backlog_enforcing 1.0\n'
+      if [[ "$metrics_case" != missing-sample ]]; then
+        printf 'mall_seckill_admission_backlog_admitting %s\n' "$admitted"
+      fi
+      ;;
     "-n mall get pods -l app=mall-gateway "*)
+      if [[ "$metrics_case" == unready-gateway ]]; then printf '%s\n' 'gateway-c|Running|False|'; fi
       if [[ "$metrics_case" != no-gateway ]]; then
         printf '%s\n' 'gateway-a|Running|True|' 'gateway-b|Running|True|' 'draining|Running|True|2026-12-12T00:00:00Z'
       fi
@@ -75,8 +118,14 @@ kubectl() {
       gateway_metrics "$4"
       ;;
     "-n mall get deployment seckill-service "*)
-      [[ "$*" == *'mall/admission-mode'*'SECKILL_ADMISSION_MODE'*'MALL_SECKILL_ADMISSION_ACCEPTING'*'.spec.replicas}' ]] || return 2
+      [[ "$*" == *'mall/admission-mode'*'SECKILL_ADMISSION_MODE'*'MALL_SECKILL_ADMISSION_ACCEPTING'*'.spec.replicas}'* ]] || return 2
       printf '%s' "$deployed"
+      ;;
+    "-n mall get deployment coupon-service "*)
+      printf '%s' "$coupon_count"
+      ;;
+    "-n mall get deployment order-service "*)
+      printf '%s' "$order_deployed"
       ;;
     "-n mall get deployment mall-gateway "*)
       printf '%s' "$gateway"
@@ -130,6 +179,9 @@ simulate() (
   workloads="${11:-absent}"
   metrics_case="${12:-ok}"
   termination="${13:-gone}"
+  order_deployed="${14:-}"
+  MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS="${15:-}"
+  coupon_count="${16:-}"
   mock_delay=0
   gateway_rolled=false
   MALL_DELIVERY_READY_TIMEOUT_SECONDS=10
@@ -336,4 +388,64 @@ scale deployment/order-service-peer --replicas=0
 scale deployment/seckill-service-peer --replicas=0
 mode redis-sharded'
 [[ "$(grep -E '^(消费组交接|scale |mode )' <<<"$result")" == "$expected_switch" ]] || exit 1
+expect_failure 'MALL_SECKILL_ADMISSION_ACCEPTING' '' '' redis-kafka-durable '' '' '' '' '' '' false absent ok gone '' 8
+if grep -q 'MALL_SECKILL_ADMISSION_ACCEPTING true' <<<"$result"; then exit 1; fi
+expect_success redis-kafka-durable 'redis-kafka-durable||true|17|8' '' '' 'redis-kafka-durable|||10' '' '' '' '' false absent ok gone 'redis-kafka-durable|||11|8' 8 12
+expect_line 'replicas mall-gateway 10'
+expect_line 'replicas seckill-service 17'
+expect_line 'replicas order-service 11'
+expect_line 'replicas coupon-service 12'
+expect_failure '无法核实当前服务副本数' redis-kafka-durable 'redis-kafka-durable||true|17|8' '' '' 'redis-kafka-durable|||10' '' '' '' '' false absent ok gone 'redis-kafka-durable|||11|8' 8 unknown
+expect_untouched
+expect_success '' '' redis-kafka-durable '' '' '' '' '' "$drained" false absent ok gone '' 8
+expect_line 'mode redis-kafka-durable'
+expect_line 'annotation order-service mall/admission-mode: redis-kafka-durable'
+expect_line 'env order-service MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS 8'
+expect_line 'env seckill-service MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS 8'
+expect_line 'env order-service MALL_ORDER_KAFKA_DURABLE_BATCH_ENABLED true'
+expect_line 'env order-service MALL_ORDER_KAFKA_DURABLE_BATCH_REDIS true'
+kafka_start='apply order-service
+wait deploy/order-service
+apply coupon-service
+wait deploy/coupon-service
+apply seckill-service
+env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING false
+wait deploy/seckill-service
+apply mall-gateway
+wait deploy/mall-gateway
+消费组交接已核验 kafka
+apply seckill-service
+env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING true
+wait deploy/seckill-service
+消费组交接已核验 kafka'
+[[ "$(grep -E '^(apply |wait |env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING|消费组交接)' <<<"$result")" == "$kafka_start" ]] || exit 1
+for bad in no-proxy wrong-kafka-group wrong-source low-isr low-replicas unguarded missing-sample no-sale unexpected-admission stale primary-sales-down order-width sale-width different-topic-width no-batch no-order unready-gateway; do
+  expect_failure '消费组交接超时 kafka' '' '' redis-kafka-durable '' '' '' '' '' '' false absent "$bad"
+  expect_line 'env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING false'
+  if grep -q 'MALL_SECKILL_ADMISSION_ACCEPTING true' <<<"$result"; then exit 1; fi
+done
+expect_failure '消费组交接超时 kafka' '' '' redis-kafka-durable '' '' '' '' '' "$drained" false absent bad-reopen
+[[ "$(grep 'env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING' <<<"$result" | awk '{print $NF}' | paste -sd , -)" == 'false,true,false' ]] || exit 1
+expect_failure 'requires sql-durable' '' '' redis-kafka-durable '' '' '' '' '' '' true
+expect_untouched
+expect_failure 'MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS' '' '' redis-kafka-durable '' '' '' '' '' '' false absent ok gone '' 3
+expect_untouched
+expect_failure 'SECKILL_ADMISSION_MODE' redis-kafka-durable 'redis-kafka-durable||true|4|8' '' '' 'redis-kafka-durable|||2' '' '' '' '' false absent ok gone '|sql-durable||3|8'
+expect_untouched
+expect_failure 'MALL_SECKILL_ADMISSION_ACCEPTING' redis-kafka-durable 'redis-kafka-durable||true|4|1' redis-kafka-durable '' 'redis-kafka-durable|||2' false '' '' '' false absent ok gone 'redis-kafka-durable|||3|1' 8
+expect_untouched
+expect_success redis-kafka-durable 'redis-kafka-durable||false|4|1' redis-kafka-durable '' 'redis-kafka-durable|||2' false '' '' "$drained" false absent ok gone 'redis-kafka-durable|||3|1' 4
+expect_line 'env order-service MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS 4'
+if grep -q 'MALL_SECKILL_ADMISSION_ACCEPTING true' <<<"$result"; then exit 1; fi
+expect_success redis-kafka-durable 'redis-kafka-durable||true|4|8' '' '' 'redis-kafka-durable|||2' false '' '' '' false absent unguarded gone 'redis-kafka-durable|||3|8'
+expect_line 'env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING false'
+[[ "$(grep '^apply ' <<<"$result" | head -1)" == 'apply seckill-service' ]] || exit 1
+expect_success redis-kafka-durable 'redis-kafka-durable||false|4|8' '' '' 'redis-kafka-durable|||2' true '' '' "$drained" false absent ok gone 'redis-kafka-durable|||3|8'
+expect_line 'env order-service MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS 8'
+expect_line 'env seckill-service MALL_SECKILL_ADMISSION_ACCEPTING true'
+expect_success sql-durable 'sql-durable||false|4' redis-kafka-durable '' 'sql-durable|||2|true|true' false '' '' "$drained" false pair ok gone 'sql-durable|||3' 2
+expect_line '消费组交接已核验 primary'
+expect_line 'scale deployment/order-service-peer --replicas=0'
+expect_line 'env seckill-service MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS 2'
+if grep -q 'MALL_SECKILL_ADMISSION_ACCEPTING true' <<<"$result"; then exit 1; fi
 printf '%s\n' 'Deployment mode, drain, configuration digest, readiness, rollout order, peer handoff and failure isolation verified'

@@ -31,6 +31,11 @@ jobs:
       - name: Unit tests, Checkstyle, and SpotBugs
         run: mvn -B "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
 
+      - name: Verify deployment routing and recovery with simulated cluster responses
+        run: |
+          bash k8s/deploy.test.sh
+          python3 -B -m unittest discover -s k8s -p test_checkout_hpa.py
+
       - name: Verify coverage and formal gate regressions
         run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed
 

@@ -119,7 +119,6 @@ public class LocalPayments {
         return transactions.apply(userId, orderId, Event.REFUND, null);
     }
 
-    @Transactional(readOnly = true)
     public Ledger detail(String orderId, long userId) {
         if (combinedPaymentRead) {
             DetailRead row = payments.detail(userId, orderId);
@@ -128,10 +127,7 @@ public class LocalPayments {
             }
             return row.ledger();
         }
-        if (orders.findOwned(orderId, userId) == null) {
-            throw new BizException(ResultCode.ORDER_NOT_FOUND);
-        }
-        return payments.ledger(userId, orderId);
+        return transactions.detailInSnapshot(orderId, userId);
     }
 
     @Transactional(readOnly = true)

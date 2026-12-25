@@ -4,6 +4,12 @@ EXTENDS Naturals
 VARIABLES order, claim, wallet, fast, choice, bound, shown, charge, commits
 vars == <<order, claim, wallet, fast, choice, bound, shown, charge, commits>>
 Due == IF bound THEN 70 ELSE 80
+FirstClaimRead(early) == IF early /\ claim = "pending" THEN 400 ELSE 800
+SecondClaimRead(early) == IF early /\ claim = "pending" THEN 2000 ELSE 1600
+ParallelReadBudget ==
+    \A early \in BOOLEAN :
+        /\ FirstClaimRead(early) + SecondClaimRead(early) = 2400
+        /\ (FirstClaimRead(early) = 400 => claim = "pending" /\ early)
 
 Init ==
     /\ order = "new" /\ claim = "none"

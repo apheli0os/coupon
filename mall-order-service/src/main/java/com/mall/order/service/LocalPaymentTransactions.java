@@ -20,6 +20,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -78,6 +79,15 @@ public class LocalPaymentTransactions {
         combinedCaptureHits = registerCombinedCaptureHits(registry);
     }
 
+    @Transactional(readOnly = true)
+    public Ledger detailInSnapshot(String orderId, long userId) {
+        var order = orders.findOwned(orderId, userId);
+        if (order == null || !orderId.equals(order.getOrderId()) || !Long.valueOf(userId).equals(order.getUserId())) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
+        return payments.ledger(userId, orderId);
+    }
+
     public void capture(long userId, String orderId, BigDecimal providerAmount) {
         LockedPaymentOrder order = lockOrder(userId, orderId);
         Charge existing = payments.charge(userId, orderId);
@@ -105,6 +115,32 @@ public class LocalPaymentTransactions {
     }
 
     public enum PostingAction { PUBLISH, ALREADY_PENDING, CONFIRM }
+
+    public boolean tryConfirmedCapture(long userId, String orderId, ConfirmedPayment confirmed) {
+        if (!shardGrouped || !TransactionSynchronizationManager.isActualTransactionActive()) {
+            return false;
+        }
+        validateConfirmation(orderId, confirmed.payAmount(), confirmed.couponId());
+        int marked = orders.markConfirmedCapture(orderId, userId, confirmed.payAmount(), confirmed.couponId());
+        if (marked == 0) {
+            return false;
+        }
+        requireWrite(marked);
+        int inserted;
+        try {
+            inserted = singleDatabase
+                    ? payments.captureMarkedOrder(userId, orderId)
+                    : payments.capture(userId, orderId, confirmed.payAmount());
+        } catch (DuplicateKeyException existingCharge) {
+            inserted = 0;
+        }
+        if (inserted == 0 || sharded && !Integer.valueOf(1).equals(orders.confirmedActiveWithinDeadline(orderId, userId))) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return false;
+        }
+        requireWrite(inserted);
+        return true;
+    }
 
     public PostingAction captureForDelivery(long userId, String orderId, ConfirmedPayment confirmed) {
         return captureConfirmed(userId, orderId, confirmed.payAmount(), confirmed.couponId(), true);

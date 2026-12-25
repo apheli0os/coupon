@@ -124,6 +124,7 @@ const {
   'claim',
   () => ({ userId: auth.userId, token: auth.token, templateId: selectedTemplateId.value }),
   () => { parallelNote.value = '' },
+  import.meta.env.VITE_COUPON_EARLY_RECEIPT !== 'false',
 )
 const awaitingStock = computed(() => result.value?.orderStatus === 2 && result.value.stockRestored === 0)
 const showParallelAction = computed(() => !!selectedTemplateId.value && !awaitingStock.value && (!receipt.value || canRebuy.value))

@@ -122,6 +122,9 @@ public class KafkaDurableOrderService {
         batchCompletions = registry.counter("mall.order.kafka_durable.batch_completions");
         completionFallbacks = registry.counter("mall.order.kafka_durable.completion_fallbacks");
         replayBatches = registry.counter("mall.order.kafka_durable.replay_batches");
+        registry.gauge("mall.order.kafka_durable.activity_partitions", this, service -> service.activityPartitions);
+        registry.gauge("mall.order.kafka_durable.topic_partitions", this, service -> service.topicPartitions);
+        registry.gauge("mall.order.kafka_durable.batch_redis_enabled", this, service -> service.batchRedis ? 1.0 : 0.0);
         registry.gauge("mall.order.kafka_durable.combined_receipt_read", combinedReceiptRead, flag -> flag.get() ? 1.0 : 0.0);
         for (String phase : List.of("prepare", "begin", "check", "allocation", "orders", "finish", "redis")) {
             batchPhases.put(phase, registry.timer("mall.order.kafka_durable.batch.phase", "phase", phase));

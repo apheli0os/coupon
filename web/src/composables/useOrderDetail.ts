@@ -33,8 +33,11 @@ function backoff(ms: number, signal: AbortSignal) {
   })
 }
 
-const pendingPollDelayMs = 1500
-const maxPendingPolls = 4
+function pendingPollDelays(fresh: boolean): number[] {
+  if (!fresh) return [1500, 1500, 1500, 1500]
+  const first = 100 + Math.floor(Math.random() * 100)
+  return [first, 1500 - first, 1500, 3000]
+}
 
 export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refreshList: () => Promise<void>) {
   const order = ref<SeckillOrder | null>(null)
@@ -61,11 +64,13 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     cancelDetail()
   })
 
-  async function pollPendingOrder(id: string, session: PurchaseSession, controller: AbortController) {
+  async function pollPendingOrder(
+    id: string, buyer: string, session: PurchaseSession, controller: AbortController, fresh: boolean,
+  ) {
     const current = () => active === controller && matchesPurchaseSession(session) && !controller.signal.aborted
     try {
-      for (let attempt = 0; attempt < maxPendingPolls; attempt++) {
-        await backoff(pendingPollDelayMs, controller.signal)
+      for (const delay of pendingPollDelays(fresh)) {
+        await backoff(delay, controller.signal)
         if (!current()) return
         let next: SeckillOrder
         try {
@@ -73,7 +78,9 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
         } catch {
           return
         }
-        if (!current() || next?.orderId !== id) return
+        if (!current() || next?.orderId !== id || next.userId !== buyer) return
+        if (next.status === 0) continue
+        if (![1, 2, 3].includes(next.status)) return
         order.value = next
         if (next.status !== 3) {
           void refreshList()
@@ -85,7 +92,7 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     }
   }
 
-  async function openOrder(id: string) {
+  async function openOrder(id: string, receipt?: 'captured') {
     if (disposed) return
     orderId.value = id
     active?.abort()
@@ -93,6 +100,11 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     const controller = new AbortController()
     active = controller
     const current = () => active === controller && matchesPurchaseSession(session)
+    const previous = order.value
+    const captured = previous?.orderId === id && previous.userId === session.userId
+      && (previous.status === 3 || (receipt === 'captured' && previous.status === 0))
+      ? { ...previous, status: 3 }
+      : null
     let polling = false
     loading.value = true
     try {
@@ -101,8 +113,11 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
         ElMessage.warning(!current() ? '登录状态已变更，请刷新页面' : '请输入有效订单号')
         return
       }
-      const read = () => getOrder(id, controller.signal, session)
+      const started = performance.now()
+      let recovered = false
+      const read = () => getOrder(id, controller.signal, session, receipt === 'captured' && !recovered)
       const detail = await read().catch(async error => {
+        recovered = true
         const delay = orderRetryDelay(error)
         if (delay === null || !/^\d+$/.test(id) || !current()) throw error
         await backoff(delay, controller.signal)
@@ -110,15 +125,17 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
         return read()
       })
       if (!current()) return
-      if (detail?.orderId !== id) throw new Error('订单号不匹配')
-      order.value = detail
-      if (detail.status === 3 && current()) {
+      if (detail?.orderId !== id || (captured && captured.userId !== detail.userId)) throw new Error('订单信息不匹配')
+      const visible = captured && detail.status === 0 ? captured : detail
+      order.value = visible
+      if (visible.status === 3 && current()) {
         polling = true
-        void pollPendingOrder(id, session, controller)
+        const fresh = receipt === 'captured' && visible.userId === session.userId && !recovered && performance.now() - started < 250
+        void pollPendingOrder(id, visible.userId, session, controller, fresh)
       }
     } catch (error) {
       if (!current()) return
-      order.value = null
+      order.value = error instanceof RequestFailure && (error.status === 401 || error.status === 403) ? null : captured
       if (!(error instanceof RequestFailure && error.status === 401)) {
         ElMessage.error(error instanceof RequestFailure ? error.message : '订单查询失败，请重新查询')
       }

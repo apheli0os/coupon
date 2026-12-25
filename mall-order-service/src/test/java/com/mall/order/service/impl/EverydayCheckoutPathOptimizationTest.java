@@ -127,6 +127,7 @@ class EverydayCheckoutPathOptimizationTest {
 
     private static final class CountingTxManager extends DataSourceTransactionManager {
         private final AtomicInteger commits = new AtomicInteger();
+        private boolean loseNextAcknowledgement;
 
         CountingTxManager(SingleConnectionDataSource source) {
             super(source);
@@ -144,6 +145,10 @@ class EverydayCheckoutPathOptimizationTest {
         protected void doCommit(DefaultTransactionStatus status) {
             super.doCommit(status);
             commits.incrementAndGet();
+            if (loseNextAcknowledgement) {
+                loseNextAcknowledgement = false;
+                throw new org.springframework.transaction.TransactionSystemException("Acknowledgement lost after commit");
+            }
         }
     }
 
@@ -393,6 +398,146 @@ class EverydayCheckoutPathOptimizationTest {
     }
 
     @Test
+    void guardedCaptureUsesTwoStatementsAndRequiresFreshOwnedConfirmation() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100");
+        var service = proxiedPayments(env);
+        var publisher = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "enableAsyncPosting", publisher);
+        var confirmed = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder("guard-bound", 111, 501L, PAY);
+        insertOpenOrder("guard-plain", 112, null, TOTAL);
+        insertOpenOrder("guard-mismatch", 113, 502L, PAY);
+        insertOpenOrder("guard-expired", 114, 501L, PAY);
+        db.update("UPDATE seckill_order SET create_time=DATEADD('HOUR',-1,NOW()) WHERE order_id='guard-expired'");
+        dialect.reset();
+        txManager.reset();
+        assertEquals("PENDING", service.payWithReceipt("guard-bound", 111, confirmed).merchantStatus().name());
+        assertEquals("PENDING", service.payWithReceipt("guard-plain", 112, new ConfirmedPayment(TOTAL, null)).merchantStatus().name());
+        assertEquals(4, dialect.count());
+        assertEquals(2, txManager.commits());
+        assertEquals(2.0, meters.get("mall.order.payment.capture.guarded.committed").counter().count());
+        assertEquals("PENDING", service.payWithReceipt("guard-bound", 111, confirmed).merchantStatus().name());
+        assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(),
+                assertThrows(BizException.class, () -> service.payWithReceipt("guard-mismatch", 113, confirmed)).getCode());
+        assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(),
+                assertThrows(BizException.class, () -> service.payWithReceipt("guard-mismatch", 113, new ConfirmedPayment(TOTAL, 502L))).getCode());
+        assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.payWithReceipt("guard-mismatch", 115, confirmed)).getCode());
+        assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                assertThrows(BizException.class, () -> service.payWithReceipt("guard-expired", 114, confirmed)).getCode());
+        assertEquals(2, count("seckill_order WHERE status=3 AND active_flag=1"));
+        assertEquals(2, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(2, count("seckill_order WHERE status=0"));
+        verify(publisher).publish(new Delivery(111, "guard-bound"));
+        verify(publisher).publish(new Delivery(112, "guard-plain"));
+        org.mockito.Mockito.verifyNoMoreInteractions(publisher);
+    }
+
+    @Test
+    void guardedDuplicateRollsBackBeforeUsingExistingProviderEvidence() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100");
+        var service = proxiedPayments(env);
+        var publisher = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "enableAsyncPosting", publisher);
+        var confirmed = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder("guard-provider", 121, 501L, PAY);
+        insertOpenOrder("guard-other", 122, 501L, PAY);
+        insertOpenOrder("guard-invalid", 123, 501L, PAY);
+        db.update("""
+                INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt)
+                VALUES (121, 'guard-provider', 70.00, NOW()), (122, 'guard-other', 60.00, NOW())
+                """);
+        assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(),
+                assertThrows(BizException.class, () -> service.payWithReceipt("guard-other", 122, confirmed)).getCode());
+        assertEquals(0, count("seckill_order WHERE status<>0"));
+        assertEquals("PAID", service.payWithReceipt("guard-provider", 121, confirmed).merchantStatus().name());
+        assertEquals(1, count("seckill_order WHERE status=1"));
+        assertEquals(1, count("order_payment_ledger WHERE state='PAID'"));
+        db.execute("ALTER TABLE seckill_order DROP COLUMN active_flag");
+        db.execute("ALTER TABLE seckill_order ADD active_flag INT DEFAULT NULL");
+        assertThrows(IllegalStateException.class, () -> service.payWithReceipt("guard-invalid", 123, confirmed));
+        assertEquals(0, count("seckill_order WHERE status=3"));
+        assertEquals(2, count("local_channel_charge"));
+        assertEquals(3.0, meters.get("mall.order.payment.capture.guarded.rechecked").counter().count());
+        assertEquals(0.0, meters.get("mall.order.payment.capture.guarded.committed").counter().count());
+        verifyNoInteractions(publisher);
+    }
+
+    @Test
+    void guardedCaptureRecoversLostCommitReplyWithoutRepeatingAChargeOrPublishingBeforeCommit() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.guarded-capture-percent", "100")
+                .withProperty("mall.order.payment.combined-read", "true");
+        var service = proxiedPayments(env);
+        var publisher = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "enableAsyncPosting", publisher);
+        var row = new Delivery(131, "guard-unknown");
+        var confirmed = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder(row.orderId(), row.userId(), 501L, PAY);
+        txManager.loseNextAcknowledgement = true;
+        assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> service.payWithReceipt(row.orderId(), row.userId(), confirmed));
+        assertEquals(1, count("seckill_order WHERE status=3 AND active_flag=1"));
+        assertEquals(1, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(0, count("order_payment_ledger"));
+        assertEquals("PENDING", service.payWithReceipt(row.orderId(), row.userId(), confirmed).merchantStatus().name());
+        verifyNoInteractions(publisher);
+        var tx = paymentTx(env);
+        assertEquals(1, tx.postCapturedBatch(List.of(row)));
+        assertEquals(0, tx.postCapturedBatch(List.of(row)));
+        assertEquals(1, count("local_channel_charge WHERE next_attempt IS NULL"));
+        assertEquals(1, count("order_payment_ledger WHERE state='PAID' AND captured_amount=70.00"));
+        assertEquals(1, count("seckill_order WHERE status=1"));
+    }
+
+    @Test
+    void guardedInsertFailureRollsBackTheOrderAndLeavesNoPublishableWork() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.guarded-capture-percent", "100");
+        var service = proxiedPayments(env);
+        var publisher = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "enableAsyncPosting", publisher);
+        var confirmed = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder("guard-outage", 133, 501L, PAY);
+        db.execute("ALTER TABLE local_channel_charge ADD CONSTRAINT simulate_failure CHECK (user_id<>133)");
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> service.payWithReceipt("guard-outage", 133, confirmed));
+        assertEquals(1, count("seckill_order WHERE status=0"));
+        assertEquals(0, count("local_channel_charge"));
+        assertEquals(0.0, meters.get("mall.order.payment.capture.guarded.rechecked").counter().count());
+        verifyNoInteractions(publisher);
+        db.execute("ALTER TABLE local_channel_charge DROP CONSTRAINT simulate_failure");
+        assertEquals("PENDING", service.payWithReceipt("guard-outage", 133, confirmed).merchantStatus().name());
+        assertEquals(1, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        verify(publisher).publish(new Delivery(133, "guard-outage"));
+    }
+
+    @Test
+    void guardedPaymentDoesNotUseCrossTableInsertSelectInShardingMode() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.guarded-capture-percent", "100");
+        env.setActiveProfiles("sharding");
+        var service = proxiedPayments(env);
+        var publisher = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "enableAsyncPosting", publisher);
+        insertOpenOrder("guard-routing", 132, 501L, PAY);
+        var receipt = service.payWithReceipt("guard-routing", 132, new ConfirmedPayment(PAY, 501L));
+        assertEquals("PENDING", receipt.merchantStatus().name());
+        assertEquals(0.0, meters.get("mall.order.payment.capture.guarded.percent").gauge().value());
+        assertEquals(0.0, meters.get("mall.order.payment.capture.guarded.committed").counter().count());
+        assertEquals(1, count("local_channel_charge WHERE user_id=132 AND order_id='guard-routing'"));
+    }
+
+    private LocalPayments proxiedPayments(MockEnvironment env) {
+        var target = new LocalPayments(paymentTx(env), payments, orders, env, meters);
+        var proxy = new ProxyFactory(target);
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(txManager);
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(advice);
+        return (LocalPayments) proxy.getProxy();
+    }
+
+    @Test
     void combinedPaymentDetailCutsLookupSqlInHalfAndEnforcesOwnershipAndSharding() {
         insertOpenOrder("det-pending", 5001L, null, TOTAL);
         insertOpenOrder("det-paid", 5002L, null, TOTAL);
@@ -402,14 +547,17 @@ class EverydayCheckoutPathOptimizationTest {
                 """);
 
         var splitEnv = new MockEnvironment();
-        var splitPayments = new LocalPayments(paymentTx(splitEnv), payments, orders, splitEnv, meters);
+        var splitPayments = proxiedPayments(splitEnv);
+        txManager.reset();
         dialect.reset();
         assertNull(splitPayments.detail("det-pending", 5001L));
         assertEquals(State.PAID, splitPayments.detail("det-paid", 5002L).state());
         assertEquals(4, dialect.count());
 
         var combinedEnv = new MockEnvironment().withProperty("mall.order.payment.combined-read", "true");
-        var combinedPayments = new LocalPayments(paymentTx(combinedEnv), payments, orders, combinedEnv, meters);
+        assertEquals(2, txManager.commits());
+        var combinedPayments = proxiedPayments(combinedEnv);
+        txManager.reset();
         dialect.reset();
         double combinedBefore = sqlRead("combined");
         assertNull(combinedPayments.detail("det-pending", 5001L));
@@ -418,6 +566,7 @@ class EverydayCheckoutPathOptimizationTest {
         assertEquals(State.PAID, ledger.state());
         assertEquals(2, dialect.count());
         assertEquals(2.0, sqlRead("combined") - combinedBefore);
+        assertEquals(0, txManager.commits());
         assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(),
                 assertThrows(BizException.class, () -> combinedPayments.detail("det-paid", 9999L)).getCode());
         assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(),

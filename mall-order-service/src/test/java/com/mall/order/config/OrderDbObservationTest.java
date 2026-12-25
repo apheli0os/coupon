@@ -59,7 +59,6 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -394,7 +393,7 @@ class OrderDbObservationTest {
         AtomicReference<OrderDbCategory> directSeen = new AtomicReference<>();
         AtomicReference<OrderDbCategory> wakeSeen = new AtomicReference<>();
         CountDownLatch wakeLatch = new CountDownLatch(1);
-        when(mapper.pendingEvents(anyInt(), any(), any(), anyInt())).thenAnswer(inv -> {
+        when(mapper.pendingEventWindow(anyInt())).thenAnswer(inv -> {
             if ("order-event-relay-wake".equals(Thread.currentThread().getName())) {
                 wakeSeen.compareAndSet(null, dbContext.current());
                 wakeLatch.countDown();

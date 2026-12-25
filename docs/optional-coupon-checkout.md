@@ -103,6 +103,26 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 
 七段对每笔相加应等于 `requestToPostNs`。发送调用和收到 Kafka 回调的时间与主路径重叠，回调有可能晚于消费开始，不能直接相加。不同分位数不能相加。报告中 `last_posting_phases` 使用每批最后入账的那一笔，`post_after_last_reply` 允许负值。独立核账查询耗时单列，不能作为后台支付耗时。真实集群的不同 JVM 不共享这个时钟。生产端的 `mall.order.payment.dispatch.duration` 提供 queue、send_call 和 send_to_ack 三种独立观察，`mall.order.payment.merchant.listener.to.transaction` 与现有 merchant.transaction 分别观察消费端排队和成功事务。
 
+### 条件扣款与冲突回退
+
+异步支付可通过 `mall.order.payment.guarded-capture-percent` 逐步启用条件扣款。默认 0，取值 0 至 100。使用稳定的买家分组，同一买家重试时保持策略不变。分库分表下只有原有同分片优化开关开启并完成拓扑校验才会启用。已合批交易仍由批事务确认。
+
+在单库单笔常见路径，第一条 SQL 以买家、精确订单号、原券号、应付金额、订单状态和付款期限为条件，把订单暂时设为待入账。第二条 SQL 在同一事务中重新读取数据库时间，确认订单仍在期限内且生效标记为 1，写入唯一的渠道凭证和待投递时间。只有事务提交成功，才允许投递商户事件。等待锁跨过截止时间时，第二条语句不能写入凭证。
+
+分片模式下，订单表和渠道凭证表的物理分表规则不同。直接跨表使用 `INSERT … SELECT` 会被当前 ShardingSphere 路由拒绝。单笔扣款先按订单号和买家执行条件更新，在同一数据库内按买家写入渠道凭证，最后在原订单表重新核对生效标记与当前数据库时刻。三条语句处于同一本地事务，最后一步未通过就整笔回滚。关闭 `mall.order.sharding.shard-grouped-optimizations` 时不进入分片条件扣款。
+
+原订单不符合条件时沿用加锁核实。已有扣款或第二条未写入时先回滚本次暂存状态，再以新事务检查原始凭证。其他故障及提交结果未知时直接暴露异常，由已有待办恢复和原单查询处理。不会在未知结果上自动发起第二次扣款。将比例设回 0 可停止新请求使用这条路径，已提交凭证的交付与退款逻辑不变。
+
+观察 `mall_order_payment_capture_guarded_percent`、`mall_order_payment_capture_guarded_committed_total` 和 `mall_order_payment_capture_guarded_rechecked_total`。按 `strategy` 比较 `mall_order_payment_capture_single_duration_seconds` 的 `guarded` 与 `locked` 两组。计时包含单笔数据库事务，以及有条件写入失败时的核实过程。确认超时仍需按业务流水单独核账。
+
+### 首次查账的本地通知
+
+开启 `mall.order.payment.await-posting=true` 后，已持久化扣款的买家可在首次订单或账本 GET 上附带 `awaitPosting=true`。原扣款请求立即返回。提交商户事务的消费者只发出唤醒信号，查账仍用原买家和订单号读数据库。隔离消息、异常提交、跨实例投递和重启不依赖这条通知来保证正确性。
+
+当前进程没有这笔扣款的记录时直接查询。同一买家订单只允许一次短等待。每个实例最多保留 8,192 个短期标记和 512 个等待名额，1 秒后标记失效。单次等待最长 150 毫秒，期间释放请求线程且不占数据库连接。名额已满时直接查库。等待超时后照常查询，仍在入账时沿用原来的有限次数复查。
+
+观察 `mall_order_payment_receipt_read_total` 的 direct、notified、timeout 三种结果以及 `mall_order_payment_receipt_read_waiting`。对照时同时比较确认扣款耗时、最终入账可见耗时、查账请求数和失败数。异步响应依赖应用任务执行器，队列压力上升时可将开关关闭，已提交的扣款仍由交付链路处理。
+
 ### 支付专项可选开关
 
 | 配置 | 默认 | 对照要求 |

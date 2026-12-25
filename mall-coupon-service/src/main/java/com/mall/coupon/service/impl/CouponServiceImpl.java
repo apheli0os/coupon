@@ -102,12 +102,15 @@ public class CouponServiceImpl implements CouponService {
     @Override
     public CouponQuoteResponseDTO quoteCoupons(CouponQuoteRequestDTO dto) {
         long userId = UserContext.getRequired();
+        Long selected = selectedCoupon(dto);
         QuoteOrder order = resolveQuoteOrder(dto, userId);
         if (order.amount() == null || order.amount().compareTo(BigDecimal.ZERO) <= 0) {
             throw new BizException(ResultCode.PARAM_ERROR, "订单金额必须大于 0");
         }
         LocalDateTime now = LocalDateTime.now();
-        List<UserCoupon> coupons = userCouponCacheService.listUnusedCoupons(userId, now);
+        List<UserCoupon> coupons = selected == null
+                ? userCouponCacheService.listUnusedCoupons(userId, now)
+                : selectedUnused(userId, selected, now);
         List<CouponQuoteItemVO> available = new ArrayList<>();
         List<CouponQuoteItemVO> unavailable = new ArrayList<>();
         if (coupons != null) {
@@ -122,6 +125,35 @@ public class CouponServiceImpl implements CouponService {
         unavailable.sort(Comparator.comparing(CouponQuoteItemVO::getExpireTime, expireOrder)
                 .thenComparing(CouponQuoteItemVO::getUserCouponId));
         return new CouponQuoteResponseDTO(available, unavailable);
+    }
+
+    private static Long selectedCoupon(CouponQuoteRequestDTO dto) {
+        if (dto == null || dto.getUserCouponId() == null) {
+            return null;
+        }
+        String value = dto.getUserCouponId();
+        if (dto.getOrderId() == null || dto.getOrderId().isBlank() || value.length() > 19) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        try {
+            long id = Long.parseLong(value);
+            if (id > 0 && value.equals(Long.toString(id))) {
+                return id;
+            }
+        } catch (NumberFormatException invalid) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        throw new BizException(ResultCode.PARAM_ERROR);
+    }
+
+    private List<UserCoupon> selectedUnused(long userId, Long selected, LocalDateTime now) {
+        UserCoupon coupon = userCouponMapper.selectByIdAndUser(selected, userId);
+        if (coupon == null || !selected.equals(coupon.getId()) || !Long.valueOf(userId).equals(coupon.getUserId())
+                || !Integer.valueOf(CouponEnums.COUPON_UNUSED).equals(coupon.getStatus())
+                || coupon.getExpireTime() == null || !coupon.getExpireTime().isAfter(now)) {
+            return List.of();
+        }
+        return List.of(coupon);
     }
 
     private void evaluateCouponQuote(

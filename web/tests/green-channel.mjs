@@ -492,6 +492,8 @@ test('green channel expedites on explicit click, re-quotes without auto-binding,
   assert.equal(h.calls[0].key, originalKey)
   assert.equal(h.calls[0].bodyText, '')
   assert.deepEqual(h.calls[0].params, { orderId: 'ORD-2026-AB12', preferReceipt: 'true' })
+  const quote = h.calls.find(c => c.path === '/api/coupon/quote')
+  assert.deepEqual(JSON.parse(quote.bodyText), { orderId: 'ORD-2026-AB12', userCouponId })
   assert.equal(h.calls.filter(c => c.path.endsWith('/apply-coupon')).length, 0)
   assert.equal(order.value.couponId, undefined)
   assert.equal(green.status.value, 'ready')
@@ -845,6 +847,28 @@ test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty da
     assert.equal(refreshes.length, before + 1)
     assert.equal(listRefreshes.length, before + 1)
   }
+})
+
+test('an acknowledged debit remains confirmed when list or detail refresh fails', async t => {
+  const h = setupHarness(t, () => jsonResponse({ orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' }))
+  const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+  const page = h.scope.run(() => useOrderSession(h.auth))
+  const updates = []
+  const notices = []
+  const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+    refreshOrder: async (id, reason) => { updates.push([id, reason]); throw new Error('unavailable') },
+    refreshList: async () => { throw new Error('unavailable') },
+    onNotify: (kind, text) => notices.push([kind, text]),
+  }))
+  assert.equal(pay.requestPayConfirm(), true)
+  await pay.confirmPay()
+  assert.equal(h.calls.length, 1)
+  assert.deepEqual(updates, [['ORD-2026-AB12', 'captured']])
+  assert.match(notices[0][1], /已扣款/)
+  assert.ok(notices.every(([kind, text]) => kind !== 'error' && !text.includes('支付结果未确认')))
+  assert.equal(order.value.status, 3)
+  assert.equal(pay.requestPayConfirm(), false)
+  assert.equal(pay.paying.value, false)
 })
 
 test('late PENDING payment receipt after account switch or dispose is ignored without toast or refresh', async t => {

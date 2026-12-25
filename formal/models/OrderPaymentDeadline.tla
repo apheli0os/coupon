@@ -78,6 +78,23 @@ FinishConfirmedCapture(expCoupon) ==
     /\ UNCHANGED <<now, paymentLock, paidAt, expiredAt, events, selected,
                    externalCaptured, refunded, couponState, couponAppliedAt, stockReleased, asyncV2>>
 
+GuardedMark(expected) ==
+    /\ asyncV2 /\ waitingSimulated /\ ~paymentLock /\ status = "pending"
+    /\ expected = couponState /\ ~simulatedCaptured
+    /\ paymentLock' = TRUE
+    /\ UNCHANGED <<now, status, paidAt, expiredAt, events, selected, waitingSimulated,
+                   simulatedCaptured, capturedAt, externalCaptured, refunded, couponState,
+                   couponAppliedAt, stockReleased, asyncV2>>
+
+FinishGuarded(activeConstraint) ==
+    /\ asyncV2 /\ paymentLock /\ waitingSimulated
+    /\ paymentLock' = FALSE /\ waitingSimulated' = FALSE
+    /\ IF now < Deadline /\ activeConstraint /\ ~externalCaptured
+          THEN /\ simulatedCaptured' = TRUE /\ capturedAt' = now /\ status' = "debited"
+          ELSE UNCHANGED <<status, simulatedCaptured, capturedAt>>
+    /\ UNCHANGED <<now, paidAt, expiredAt, events, selected, externalCaptured,
+                   refunded, couponState, couponAppliedAt, stockReleased, asyncV2>>
+
 ExternalCaptureNotice ==
     /\ ~simulatedCaptured /\ ~externalCaptured /\ status \in {"pending", "cancelled"}
     /\ externalCaptured' = TRUE
@@ -112,7 +129,7 @@ ReleaseStock ==
                    couponState, couponAppliedAt, asyncV2>>
 
 DecidePayment ==
-    /\ paymentLock
+    /\ ~asyncV2 /\ paymentLock
     /\ paymentLock' = FALSE
     /\ IF now < Deadline /\ ~asyncV2
           THEN /\ status' = "paid" /\ paidAt' = now /\ events' = {"paid"}
@@ -144,12 +161,17 @@ AttemptExpiry ==
                       couponState, couponAppliedAt, stockReleased, asyncV2>>
 
 Next == Tick \/ LockForPayment \/ StartSimulatedCaptureWait \/ FinishSimulatedCapture
+        \/ GuardedMark("none") \/ GuardedMark("bound") \/ FinishGuarded(TRUE) \/ FinishGuarded(FALSE)
         \/ ApplyCouponBeforePayment \/ FinishConfirmedCapture("none") \/ FinishConfirmedCapture("bound")
         \/ ExternalCaptureNotice \/ CompleteExternalRefund \/ SettleDebited \/ CancelDebitedAnomaly \/ ReleaseStock
         \/ DecidePayment \/ UserCancel \/ SelectExpired \/ AttemptExpiry \/ UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
+TentativeChangeIsPrivate ==
+    (asyncV2 /\ paymentLock) => (status = "pending" /\ waitingSimulated /\ ~simulatedCaptured /\ ~stockReleased)
+NoGuardedDebitAfterWait ==
+    [][(asyncV2 /\ paymentLock /\ (now >= Deadline \/ externalCaptured)) => UNCHANGED simulatedCaptured]_vars
 PaymentWithinWindow == status = "paid" => paidAt \in 0..(Deadline - 1)
 AsyncPaidCapturedWithinWindow == (asyncV2 /\ status = "paid") => (capturedAt \in 0..(Deadline - 1) /\ paidAt = capturedAt)
 NoSimulatedCaptureAfterDeadline == simulatedCaptured => capturedAt \in 0..(Deadline - 1)

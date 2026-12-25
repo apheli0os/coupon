@@ -10,17 +10,22 @@ TIMERS = {
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),
     'mall_order_db_connection_commit': ('category', 'outcome'),
+    'mall_order_payment_capture_single_duration': ('strategy',),
     'mall_order_db_payment_commit': ('phase', 'outcome'),
     'mall_order_payment_dispatch_duration': ('phase',),
     'mall_order_payment_merchant_transaction': (),
+    'mall_order_payment_merchant_created_to_listener': (),
     'mall_order_payment_merchant_listener_to_transaction': (),
     'mall_coupon_issue_stage': ('phase',),
     'mall_coupon_issue_wait': ('phase',),
     'hikaricp_connections_acquire': (),
     'hikaricp_connections_usage': (),
     'jvm_gc_pause': (),
+    'spring_cloud_gateway_requests': ('routeId', 'httpStatusCode'),
     'http_server_requests': ('method', 'uri', 'status'),
 }
+GATEWAY_ROUTES = {'coupon-claim-route', 'coupon-route', 'seckill-buy-route', 'seckill-read-route',
+                  'order-confirmed-pay-route', 'order-route'}
 ROUTES = {'/api/orders/{orderId}/pay-confirmed', '/api/orders/{orderId}/apply-coupon',
           '/api/orders/{orderId}/payment', '/api/coupon/quote', '/api/seckill/result',
           '/api/seckill/{activityId}/buy', '/api/coupon/claim/{templateId}/requests',
@@ -46,7 +51,9 @@ def timer_snapshot(payload):
         match = re.fullmatch(r'(\w+)_seconds_(count|sum)(?:\{(.*)\})?\s+([0-9.eE+-]+)', line)
         if not match or match[1] not in TIMERS:
             continue
-        labels = dict(re.findall(r'([a-z_]+)="([^"]*)"', match[3] or ''))
+        labels = dict(re.findall(r'([a-zA-Z_]+)="([^"]*)"', match[3] or ''))
+        if match[1] == 'spring_cloud_gateway_requests' and labels.get('routeId') not in GATEWAY_ROUTES:
+            continue
         if match[1] == 'http_server_requests' and labels.get('uri') not in ROUTES:
             continue
         tags = [labels.get(k, '') for k in TIMERS[match[1]]]

@@ -115,6 +115,17 @@ Single(i) ==
               /\ published' = IF isDeferred /\ k \notin charged THEN published \cup {k} ELSE published
     /\ UNCHANGED <<fifo, batches, workerLimit, expired, valid, uncertain, withdrawn, merchant>>
 
+GuardedSingle(i) ==
+    /\ phase[i] = "single" /\ mode[i] = "deferred" /\ activeGuard
+    /\ i \in valid /\ Matches(i) /\ Order(i) \notin charged \cup expired
+    /\ phase' = SetPhase({i}, "success")
+    /\ Record({Order(i)}, TRUE)
+    /\ published' = published \cup {Order(i)}
+    /\ UNCHANGED <<fifo, batches, workerLimit, expired, valid, uncertain, withdrawn, merchant>>
+
+GuardedRefinesSingle ==
+    [][\A i \in Tickets : GuardedSingle(i) => Single(i)]_vars
+
 Deliver(k) ==
     /\ k \in charged \ merchant
     /\ merchant' = merchant \cup {k}
@@ -132,7 +143,7 @@ BulkOnlyFromPending == [][Cardinality(merchant' \ merchant) > 1 =>
 
 Advance == \/ \E w \in Workers : Reserve(w)
            \/ \E w \in Workers, n \in 0..1 : Take(w, n)
-           \/ \E i \in Tickets : Withdraw(i) \/ Single(i)
+           \/ \E i \in Tickets : Withdraw(i) \/ Single(i) \/ GuardedSingle(i)
            \/ \E w \in Workers, result \in {"ack", "lostAck", "rollback", "fallback"} : Finish(w, result)
 Next == (Advance \/ BulkDeliver \/ \E k \in Orders : Expire(k) \/ Deliver(k)) /\ UNCHANGED protocol
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance /\ UNCHANGED protocol)

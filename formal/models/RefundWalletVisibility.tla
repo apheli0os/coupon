@@ -63,13 +63,26 @@ StartRead ==
     /\ bypassIndex' \in BOOLEAN
     /\ readPhase' \in IF redisUp /\ index # "absent" /\ ~bypassIndex' THEN {"byIndex", "byUser"} ELSE {"byUser"}
     /\ UNCHANGED walletVars
+StartFocusedQuote ==
+    /\ readPhase \in {"idle", "done", "sqlError"}
+    /\ bypassIndex' = TRUE /\ dbAttempts' = 0 /\ readPhase' = "byId"
+    /\ UNCHANGED walletVars
+FocusedRow(owner, id) ==
+    IF wallet \in {"available", "returned"} /\ owner = "buyer" /\ id = "selected"
+       THEN {<<"buyer", "selected">>} ELSE {}
 ReadWallet ==
-    /\ readPhase \in {"byIndex", "byUser"}
+    /\ readPhase \in {"byIndex", "byUser", "byId"}
     /\ dbAttempts' = dbAttempts + 1 /\ readPhase' \in {"done", "sqlError"}
     /\ UNCHANGED <<walletVars, bypassIndex>>
 WalletStep == BindOriginal \/ CommitRefund \/ LoseAfterDb \/ AcknowledgeRefundIndex \/ CommitSource
               \/ Refresh \/ ApplyDelayedInvalidation \/ Reuse \/ RecoverRedis
-Next == (WalletStep /\ UNCHANGED <<readPhase, dbAttempts, bypassIndex>>) \/ StartRead \/ ReadWallet
+Next == (WalletStep /\ UNCHANGED <<readPhase, dbAttempts, bypassIndex>>) \/ StartRead \/ StartFocusedQuote \/ ReadWallet
+FocusedQuoteIdentity ==
+    readPhase = "byId" =>
+        /\ bypassIndex /\ dbAttempts = 0
+        /\ FocusedRow("other", "selected") = {}
+        /\ FocusedRow("buyer", "different") = {}
+        /\ (FocusedRow("buyer", "selected") # {} <=> wallet \in {"available", "returned"})
 SingleSqlAttempt == dbAttempts <= 1 /\ (readPhase = "sqlError" => ~ENABLED ReadWallet)
 DirectReadUsesDatabase == bypassIndex => readPhase # "byIndex" /\ (readPhase = "done" => dbAttempts = 1)
 

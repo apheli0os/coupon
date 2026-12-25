@@ -78,30 +78,23 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     List<SeckillOrder> pendingEvents(@Param("flags") int flags, @Param("after") String after,
             @Param("through") String through, @Param("limit") int limit);
 
-    @Select("SELECT event_flags FROM seckill_order WHERE event_flags IN (1,2,3,4,5) LIMIT 1")
-    Integer firstPendingFlag();
+    @Select("""
+            SELECT order_id, user_id, activity_id, quantity, stock_bucket, create_time, coupon_id, pay_time, event_flags
+            FROM seckill_order WHERE event_flags IN (1,2,3,4,5)
+            ORDER BY event_flags, order_id LIMIT #{limit}
+            """)
+    List<SeckillOrder> pendingEventWindow(int limit);
 
     @Select("SELECT order_id FROM seckill_order WHERE event_flags=#{flags} ORDER BY order_id DESC LIMIT 1")
     String lastPendingOrder(int flags);
 
-    @Select("""
-            <script>SELECT order_id, user_id FROM seckill_order
-            WHERE (event_flags &amp; #{flag}) != 0 AND order_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
-            AND user_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.userId}</foreach>
-            ORDER BY order_id FOR UPDATE SKIP LOCKED</script>
-            """)
+    @Select("<script>SELECT order_id, user_id FROM seckill_order "
+            + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS
+            + "ORDER BY order_id FOR UPDATE SKIP LOCKED</script>")
     List<SeckillOrder> lockAcknowledgeableEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
-    @Update("""
-            <script>UPDATE seckill_order SET event_flags = event_flags - #{flag}
-            WHERE (event_flags &amp; #{flag}) != 0 AND order_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
-            AND user_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.userId}</foreach>
-            </script>
-            """)
+    @Update("<script>UPDATE seckill_order SET event_flags = event_flags - #{flag} "
+            + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS + "</script>")
     int acknowledgeEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
     /** 优先返回有效订单（status=0/1），若全部取消则返回最新一条取消单 */
@@ -301,6 +294,25 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
             "WHERE order_id = #{orderId} AND user_id = #{userId} AND status = 0 AND create_time > " + PAYMENT_CUTOFF)
     int pay(@Param("orderId") String orderId, @Param("userId") long userId);
 
+    @Update("""
+            <script>
+            UPDATE seckill_order SET status=3
+            WHERE order_id=#{orderId} AND user_id=#{userId}
+            AND CAST(order_id AS BINARY)=CAST(#{orderId} AS BINARY)
+            AND status=0 AND total_amount &gt;= 0
+            <choose>
+              <when test="couponId == null">
+                AND coupon_id IS NULL AND COALESCE(pay_amount, total_amount)=#{amount}
+              </when>
+              <otherwise>
+                AND coupon_id=#{couponId} AND pay_amount=#{amount} AND pay_amount &lt;= total_amount
+              </otherwise>
+            </choose>
+            AND create_time &gt;
+            """ + PAYMENT_CUTOFF + "</script>")
+    int markConfirmedCapture(@Param("orderId") String orderId, @Param("userId") long userId,
+                             @Param("amount") BigDecimal amount, @Param("couponId") Long couponId);
+
     @Update("UPDATE seckill_order SET status=3 WHERE order_id=#{orderId} AND user_id=#{userId} " +
             "AND status=0 AND create_time > " + PAYMENT_CUTOFF)
     int markCaptured(@Param("orderId") String orderId, @Param("userId") long userId);
@@ -308,6 +320,11 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Update("<script>UPDATE seckill_order FORCE INDEX (PRIMARY) SET status=3 "
             + "WHERE status=0 AND create_time &gt; " + PAYMENT_CUTOFF + " AND " + PAYMENT_BATCH_KEYS + "</script>")
     int markCapturedBatch(@Param("orders") List<Delivery> orders);
+
+    @Select("SELECT active_flag FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId} "
+            + "AND status=3 AND CAST(order_id AS BINARY)=CAST(#{orderId} AS BINARY) AND create_time > " + PAYMENT_CUTOFF)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    Integer confirmedActiveWithinDeadline(@Param("orderId") String orderId, @Param("userId") long userId);
 
     @Select("SELECT active_flag FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId} AND status=3")
     Integer capturedActiveFlag(@Param("orderId") String orderId, @Param("userId") long userId);

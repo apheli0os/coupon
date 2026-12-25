@@ -13,7 +13,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, capacity, diagnose]
+        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, acceptance]
         default: smoke
         required: true
 
@@ -29,9 +29,22 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include: >-
           ${{ fromJSON(
+            (inputs.mode == 'acceptance' || contains(github.event.pull_request.body, '[checkout-acceptance]')) &&
+            '[{"mode":"profile","lanes":1},{"mode":"split","lanes":1},{"mode":"warmed","lanes":1},{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1},{"mode":"replica","lanes":8},{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
+            (inputs.mode == 'replica' || contains(github.event.pull_request.body, '[checkout-replica]')) &&
+            '[{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'target' || contains(github.event.pull_request.body, '[checkout-target]')) &&
+            '[{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
+            (inputs.mode == 'merchant' || contains(github.event.pull_request.body, '[checkout-merchant]')) &&
+            '[{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1}]' ||
+            (inputs.mode == 'capture' || contains(github.event.pull_request.body, '[checkout-capture]')) &&
+            '[{"mode":"split","lanes":1},{"mode":"warmed","lanes":1}]' ||
+            (inputs.mode == 'paired' || contains(github.event.pull_request.body, '[checkout-pair]')) &&
+            '[{"mode":"profile","lanes":1},{"mode":"paired","lanes":1}]' ||
             (inputs.mode == 'diagnose' || contains(github.event.pull_request.body, '[checkout-diagnose]')) &&
             '[{"mode":"profile","lanes":1},{"mode":"payment","lanes":1}]' ||
             (inputs.mode == 'capacity' || contains(github.event.pull_request.body, '[checkout-capacity]')) &&

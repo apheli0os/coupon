@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -193,6 +194,47 @@ public final class OrderShardCheckoutMysqlFixture {
                     WHERE c.order_id LIKE ? AND c.next_attempt IS NULL AND l.state='PAID' AND l.reason='SETTLED'
                       AND c.captured_amount=l.captured_amount AND c.captured_at=l.paid_at AND c.refunded_at IS NULL
                     """, Integer.class, prefix + "%"));
+        }
+        verifyGuardedShards(sharded, env, jdbc0, jdbc1);
+    }
+
+    private static void verifyGuardedShards(DataSource sharded, MockEnvironment env, JdbcTemplate jdbc0, JdbcTemplate jdbc1) {
+        var session = createSession(sharded, "guarded");
+        var orders = session.getMapper(SeckillOrderMapper.class);
+        var charges = session.getMapper(LocalPaymentMapper.class);
+        var registry = new SimpleMeterRegistry();
+        try {
+            var tx = paymentTransactions(orders, charges, env, registry, new DataSourceTransactionManager(sharded));
+            for (long buyer = 998001L; buyer <= 998008L; buyer++) {
+                boolean first = OrderShardRouting.databaseShard(buyer) == 0;
+                JdbcTemplate local = first ? jdbc0 : jdbc1;
+                JdbcTemplate other = first ? jdbc1 : jdbc0;
+                String id = "it-guarded-" + buyer;
+                long coupon = buyer + 100000L;
+                int table = OrderShardRouting.tableShard(buyer);
+                local.update("""
+                        INSERT INTO seckill_order_%d(order_id, user_id, activity_id, product_code, merchant_id, product_name,
+                            seckill_price, quantity, total_amount, coupon_id, discount_amount, pay_amount, stock_bucket, status, create_time)
+                        VALUES(?, ?, 94509, 'SKU-IT', 10, 'Guarded', 80.00, 1, 80.00, ?, 10.00, 70.00, 0, 0, NOW())
+                        """.formatted(table), id, buyer, coupon);
+                var confirmation = new ConfirmedPayment(PAY, coupon);
+                assertTrue(tx.tryConfirmedCapture(buyer, id, confirmation));
+                assertFalse(tx.tryConfirmedCapture(buyer, id, confirmation));
+                assertEquals(3, orders.paymentStatus(id, buyer));
+                assertEquals(0, other.queryForObject("SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=?",
+                        Integer.class, buyer, id));
+                var batch = List.of(new Delivery(buyer, id));
+                assertEquals(1, tx.postCapturedBatch(batch));
+                assertEquals(0, tx.postCapturedBatch(batch));
+                assertEquals(1, local.queryForObject("""
+                        SELECT COUNT(*) FROM local_channel_charge c JOIN order_payment_ledger l
+                        ON c.user_id=l.user_id AND c.order_id=l.order_id
+                        WHERE c.user_id=? AND c.order_id=? AND c.captured_amount=70.00 AND c.next_attempt IS NULL
+                          AND c.captured_at=l.paid_at AND l.state='PAID' AND l.captured_amount=c.captured_amount
+                        """, Integer.class, buyer, id));
+            }
+        } finally {
+            registry.close();
         }
     }
 

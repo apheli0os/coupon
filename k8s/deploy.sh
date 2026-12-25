@@ -21,6 +21,8 @@ read_workload() {
   if [[ "$name" == mall-gateway ]]; then
     query+="{\"|\"}{${env_path}[?(@.name==\"GATEWAY_ADAPTIVE_KAFKA_PEER_ENABLED\")].value}"
     query+='{"|"}{.metadata.annotations.mall/delivery-verified}'
+  else
+    query+="{\"|\"}{${env_path}[?(@.name==\"MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS\")].value}"
   fi
   kubectl -n "$NAMESPACE" get deployment "$name" --ignore-not-found -o "jsonpath=$query"
 }
@@ -78,7 +80,11 @@ delivery_metrics_ready() {
       return value ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/
     }
     BEGIN {
-      stages["order-admission-v2-group"] = "order"
+      if (require_peers == "kafka") {
+        stages["order-kafka-durable-v1-group"] = "order"
+      } else {
+        stages["order-admission-v2-group"] = "order"
+      }
       stages["seckill-sold-counter-group"] = "sales"
       if (require_peers == "both") {
         stages["order-admission-v2-group-peer"] = "order"
@@ -86,6 +92,11 @@ delivery_metrics_ready() {
       }
     }
     { sub(/\r$/, "") }
+    require_peers == "kafka" && $1 ~ /^mall_gateway_adaptive_kafka_source\{/ {
+      sources++
+      if (!label("topic", "seckill-kafka-durable-v1") || !label("group", "order-kafka-durable-v1-group") ||
+          !number($2) || $2 + 0 != 1) bad = 1
+    }
     $1 ~ /^mall_gateway_delivery_ready\{/ {
       for (group in stages) {
         if (label("group", group) && label("stage", stages[group])) {
@@ -103,7 +114,7 @@ delivery_metrics_ready() {
       if (!number($2) || $2 + 0 != 1) bad = 1
     }
     END {
-      if (bad || ages != 1 || gates != 1) exit 1
+      if (bad || ages != 1 || gates != 1 || (require_peers == "kafka" && sources != 1)) exit 1
       for (group in stages) if (counts[group] != 1) exit 1
     }
   '
@@ -114,13 +125,84 @@ gateway_sample() {
   query='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.metadata.deletionTimestamp}{"\n"}{end}'
   pods="$(kubectl -n "$NAMESPACE" get pods -l app=mall-gateway --request-timeout=5s -o "jsonpath=$query")" || return 1
   while IFS='|' read -r pod phase ready terminating; do
-    if [[ "$phase" != Running || "$ready" != True || -n "$terminating" || -z "$pod" ]]; then continue; fi
+    if [[ -n "$terminating" || "$phase" == Succeeded || "$phase" == Failed ]]; then continue; fi
+    if [[ "$phase" != Running || "$ready" != True || -z "$pod" ]]; then
+      if [[ "$1" == kafka ]]; then return 1; fi
+      continue
+    fi
     seen=true
     url="/api/v1/namespaces/$NAMESPACE/pods/$pod:8080/proxy/actuator/prometheus"
-    url+="?includedNames=mall_gateway_delivery_ready,mall_gateway_adaptive_kafka_sample_age_ms,mall_gateway_adaptive_kafka_admitting"
+    url+="?includedNames=mall_gateway_adaptive_kafka_source,mall_gateway_delivery_ready,mall_gateway_adaptive_kafka_sample_age_ms,mall_gateway_adaptive_kafka_admitting"
     kubectl get --request-timeout=5s --raw "$url" | delivery_metrics_ready "$1" || return 1
   done <<<"$pods"
   [[ "$seen" == true ]]
+}
+
+kafka_backend_metrics() {
+  awk -v expected="$accepting" -v app="$1" -v width="$activity_partitions" '
+    BEGIN {
+      prefix = "mall_" app "_kafka_durable_"
+      exact[prefix "activity_partitions"] = width
+      if (app == "order") {
+        exact[prefix "batch_redis_enabled"] = 1
+        minimum[prefix "segment_limit"] = 2
+      } else {
+        exact[prefix "protection_healthy"] = 1
+        exact["mall_seckill_admission_backlog_healthy"] = 1
+        exact["mall_seckill_admission_backlog_enforcing"] = 1
+        exact["mall_seckill_admission_backlog_admitting"] = expected == "true" ? 1 : 0
+        minimum[prefix "protection_min_isr"] = 2
+        minimum[prefix "protection_min_rf"] = 3
+      }
+      minimum[prefix "topic_partitions"] = width
+    }
+    {
+      sub(/\r$/, "")
+      name = $1
+      sub(/\{.*/, "", name)
+      if ((name in exact) || (name in minimum)) {
+        counts[name]++
+        if ($2 !~ /^[0-9]+([.]0+)?$/) bad = 1
+        if ((name in exact) && $2 + 0 != exact[name]) bad = 1
+        if ((name in minimum) && $2 + 0 < minimum[name]) bad = 1
+        if (name == prefix "topic_partitions") partitions = $2 + 0
+      }
+    }
+    END {
+      if (bad) exit 1
+      for (key in exact) if (counts[key] != 1) exit 1
+      for (key in minimum) if (counts[key] != 1) exit 1
+      printf "%d", partitions
+    }
+  '
+}
+
+kafka_backend_sample() {
+  local pods query pod phase ready terminating seen url app port names measured partitions=''
+  query='{range .items[*]}{.metadata.name}{"|"}{.status.phase}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.metadata.deletionTimestamp}{"\n"}{end}'
+  for app in order seckill; do
+    seen=false
+    names="mall_${app}_kafka_durable_activity_partitions,mall_${app}_kafka_durable_topic_partitions"
+    if [[ "$app" == order ]]; then
+      port=8083
+      names+=",mall_order_kafka_durable_segment_limit,mall_order_kafka_durable_batch_redis_enabled"
+    else
+      port=8082
+      names+=",mall_seckill_kafka_durable_protection_healthy,mall_seckill_kafka_durable_protection_min_isr,mall_seckill_kafka_durable_protection_min_rf"
+      names+=",mall_seckill_admission_backlog_healthy,mall_seckill_admission_backlog_enforcing,mall_seckill_admission_backlog_admitting"
+    fi
+    pods="$(kubectl -n "$NAMESPACE" get pods -l "app=$app-service" --request-timeout=5s -o "jsonpath=$query")" || return 1
+    while IFS='|' read -r pod phase ready terminating; do
+      if [[ -n "$terminating" || "$phase" == Succeeded || "$phase" == Failed ]]; then continue; fi
+      if [[ "$phase" != Running || "$ready" != True || -z "$pod" ]]; then return 1; fi
+      seen=true
+      url="/api/v1/namespaces/$NAMESPACE/pods/$pod:$port/proxy/actuator/prometheus?includedNames=$names"
+      measured="$(kubectl get --request-timeout=5s --raw "$url" | kafka_backend_metrics "$app")" || return 1
+      if [[ ! "$measured" =~ ^[1-9][0-9]*$ || ( -n "$partitions" && "$measured" != "$partitions" ) ]]; then return 1; fi
+      partitions="$measured"
+    done <<<"$pods"
+    [[ "$seen" == true ]] || return 1
+  done
 }
 
 wait_for_delivery() {
@@ -131,7 +213,7 @@ wait_for_delivery() {
   fi
   local deadline=$((SECONDS + timeout))
   while (( SECONDS < deadline )); do
-    if gateway_sample "$expected"; then
+    if gateway_sample "$expected" && { [[ "$expected" != kafka ]] || kafka_backend_sample; }; then
       consecutive=$((consecutive + 1))
       if (( consecutive >= 2 && SECONDS < deadline )); then
         echo "消费组交接已核验 $expected"
@@ -143,7 +225,7 @@ wait_for_delivery() {
     sleep 3
   done
   echo "消费组交接超时 $expected，请检查 pods/proxy 权限、网关采样新鲜度和建单及销量消费组" >&2
-  exit 1
+  return 1
 }
 
 stop_managed_peers() {
@@ -198,8 +280,15 @@ apply_workload() {
 }
 
 render_workload() {
+  local retained=0
+  case "$1" in
+    mall-gateway) retained="${gateway_replicas:-0}" ;;
+    seckill-service) retained="${seckill_replicas:-0}" ;;
+    order-service) retained="${order_replicas:-0}" ;;
+    coupon-service) retained="${coupon_replicas:-0}" ;;
+  esac
   awk -v name="$1" -v registry="$REGISTRY" -v tag="$TAG" -v digest="$digest" -v mode="$mode" \
-      -v accepting="$accepting" -v replicas="$seckill_replicas" -v role="${2:-primary}" -v peers="$peers" '
+      -v accepting="$accepting" -v replicas="$retained" -v lanes="$activity_partitions" -v role="${2:-primary}" -v peers="$peers" '
     BEGIN { peer = (role == "peer") }
     { sub(/\r$/, "") }
     /^  name:/ && peer { print "  name: " name "-peer"; print "  labels: {mall/delivery: peer}"; next }
@@ -225,14 +314,14 @@ render_workload() {
       print "          image: " registry "/" image[3] ":" tag
       next
     }
-    /^  replicas:/ && name == "seckill-service" && replicas + 0 > $2 {
+    /^  replicas:/ && !peer && replicas + 0 > $2 {
       print "  replicas: " replicas
       next
     }
     { print }
     /^      annotations:$/ {
       printf "        mall/common-config-sha256: \"%s\"\n", digest
-      if (name == "seckill-service" || name == "mall-gateway") {
+      if (name == "seckill-service" || name == "mall-gateway" || name == "order-service") {
         printf "        mall/admission-mode: \"%s\"\n", mode
       }
     }
@@ -244,6 +333,16 @@ render_workload() {
       if (name == "order-service" || name == "seckill-service") {
         print "            - name: MALL_KAFKA_HOT_PEER"
         printf "              value: \"%s\"\n", peer ? "true" : "false"
+      }
+      if (mode == "redis-kafka-durable" && (name == "order-service" || name == "seckill-service")) {
+        print "            - name: MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS"
+        printf "              value: \"%s\"\n", lanes
+        if (name == "order-service") {
+          print "            - name: MALL_ORDER_KAFKA_DURABLE_BATCH_ENABLED"
+          print "              value: \"true\""
+          print "            - name: MALL_ORDER_KAFKA_DURABLE_BATCH_REDIS"
+          print "              value: \"true\""
+        }
       }
       if (peer) {
         print "            - name: SPRING_CLOUD_NACOS_DISCOVERY_REGISTER_ENABLED"
@@ -263,10 +362,19 @@ echo "==> 1/4 创建命名空间与配置"
 awk '/^---/ { exit } { print }' "$MANIFESTS/namespace-configmap.yaml" | kubectl apply -f -
 current_mode="$(kubectl -n "$NAMESPACE" get configmap mall-common-config --ignore-not-found -o 'jsonpath={.data.SECKILL_ADMISSION_MODE}')"
 seckill_state="$(read_workload seckill-service)"
+order_state="$(read_workload order-service)"
+coupon_replicas="$(kubectl -n "$NAMESPACE" get deployment coupon-service --ignore-not-found -o 'jsonpath={.spec.replicas}')"
+IFS='|' read -r order_template order_mode _ order_replicas order_partitions <<<"$order_state"
 gateway_state="$(read_workload mall-gateway)"
-IFS='|' read -r seckill_template seckill_mode current_accepting seckill_replicas <<<"$seckill_state"
-IFS='|' read -r gateway_template gateway_mode _ _ existing_peers verified_peers <<<"$gateway_state"
-existing_mode="${current_mode:-${seckill_mode:-${gateway_mode:-${seckill_template:-${gateway_template:-redis-sharded}}}}}"
+IFS='|' read -r seckill_template seckill_mode current_accepting seckill_replicas seckill_partitions <<<"$seckill_state"
+IFS='|' read -r gateway_template gateway_mode _ gateway_replicas existing_peers verified_peers <<<"$gateway_state"
+for replicas in "$seckill_replicas" "$order_replicas" "$coupon_replicas" "$gateway_replicas"; do
+  if [[ -n "$replicas" && ! "$replicas" =~ ^[0-9]+$ ]]; then
+    echo "无法核实当前服务副本数" >&2
+    exit 1
+  fi
+done
+existing_mode="${current_mode:-${seckill_mode:-${gateway_mode:-${order_mode:-${seckill_template:-${gateway_template:-${order_template:-redis-sharded}}}}}}}"
 mode="${SECKILL_ADMISSION_MODE:-$existing_mode}"
 accepting="${MALL_SECKILL_ADMISSION_ACCEPTING:-$current_accepting}"
 peers="${MALL_DELIVERY_PEERS:-${existing_peers:-false}}"
@@ -281,19 +389,34 @@ case "$peers" in
   *) echo "Unsupported MALL_DELIVERY_PEERS" >&2; exit 1 ;;
 esac
 case "$mode" in
-  redis-sharded|sql-durable) ;;
+  redis-sharded|sql-durable|redis-kafka-durable) ;;
   *) echo "Unsupported SECKILL_ADMISSION_MODE" >&2; exit 1 ;;
 esac
 case "$accepting" in
   true|false|'') ;;
   *) echo "Unsupported MALL_SECKILL_ADMISSION_ACCEPTING" >&2; exit 1 ;;
 esac
-if [[ -n "$seckill_mode" && "$seckill_mode" != "$mode" ]] || [[ -n "$gateway_mode" && "$gateway_mode" != "$mode" ]]; then
+if [[ -n "$order_mode" && "$order_mode" != "$mode" ]] || [[ -n "$seckill_mode" && "$seckill_mode" != "$mode" ]] || [[ -n "$gateway_mode" && "$gateway_mode" != "$mode" ]]; then
   echo "SECKILL_ADMISSION_MODE 冲突，请先统一秒杀服务和网关显式 env 与目标受理模式" >&2
   exit 1
 fi
+activity_partitions="${MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS:-${seckill_partitions:-${order_partitions:-1}}}"
+changing_partitions=false
+if [[ "$mode" == redis-kafka-durable ]]; then
+  case "$activity_partitions" in
+    1|2|4|8) ;;
+    *) echo "Unsupported MALL_SECKILL_KAFKA_DURABLE_ACTIVITY_PARTITIONS" >&2; exit 1 ;;
+  esac
+  if [[ "$existing_mode" == "$mode" ]] &&
+      { [[ -n "$seckill_state" && "${seckill_partitions:-1}" != "$activity_partitions" ]] ||
+        [[ -n "$order_state" && "${order_partitions:-1}" != "$activity_partitions" ]]; }; then
+    changing_partitions=true
+  fi
+fi
 changing_mode=false
-if [[ -n "$current_mode$seckill_state$gateway_state" && "$existing_mode" != "$mode" ]] ||
+if [[ "$changing_partitions" == true ]] ||
+    [[ -n "$current_mode$seckill_state$gateway_state$order_state" && "$existing_mode" != "$mode" ]] ||
+    [[ -n "$order_template" && "$order_template" != "$mode" ]] ||
     [[ -n "$seckill_template" && "$seckill_template" != "$mode" ]] ||
     [[ -n "$gateway_template" && "$gateway_template" != "$mode" ]]; then
   if [[ "$current_accepting" != false || "${MALL_SECKILL_ADMISSION_ACCEPTING:-}" != false || -z "${SECKILL_ADMISSION_MODE:-}" ]]; then
@@ -341,6 +464,23 @@ elif [[ "$verify_enable" == true && "$verified_peers" == true ]]; then
   mark_peer_readiness false
 fi
 
+verify_kafka=false
+resume_kafka=false
+rollout=(seckill-service order-service coupon-service)
+if [[ "$mode" == redis-kafka-durable ]]; then
+  if [[ "$accepting" != false || "$changing_mode" == true || -z "$seckill_state" ]]; then
+    rollout=(order-service coupon-service seckill-service)
+    verify_kafka=true
+  fi
+  if [[ "$accepting" != false ]]; then
+    if [[ -z "$seckill_state" || -z "$gateway_state" || -z "$order_state" || "$current_accepting" == false ]]; then
+      resume_kafka=true
+      accepting=false
+    else
+      accepting=true
+    fi
+  fi
+fi
 echo "==> 2/4 更新配置，受理模式 $mode"
 sed "s/^  SECKILL_ADMISSION_MODE:.*/  SECKILL_ADMISSION_MODE: \"$mode\"/" "$MANIFESTS/namespace-configmap.yaml" | kubectl apply -f -
 snapshot="$(kubectl -n "$NAMESPACE" get configmap mall-common-config -o 'jsonpath={.data.SECKILL_ADMISSION_MODE}{"\n"}{.data}')"
@@ -355,7 +495,7 @@ if [[ ! "$digest" =~ ^[a-f0-9]{64}$ ]]; then
 fi
 apply_workload order-exports
 echo "==> 3/4 按依赖顺序部署 ${REGISTRY}:${TAG}"
-for name in seckill-service order-service coupon-service; do
+for name in "${rollout[@]}"; do
   apply_workload "$name"
   wait_for_workload "$name"
 done
@@ -370,6 +510,21 @@ elif [[ "$verify_disable" == true && "$existing_peers" == true ]]; then
 fi
 render_workload mall-gateway < "$MANIFESTS/gateway.yaml" | kubectl apply -f -
 wait_for_workload mall-gateway
+if [[ "$verify_kafka" == true ]]; then
+  wait_for_delivery kafka
+  if [[ "$resume_kafka" == true ]]; then
+    check_drained_pods
+    accepting=true
+    if ! apply_workload seckill-service || ! wait_for_workload seckill-service || ! wait_for_delivery kafka; then
+      echo "方案四开放后校验失败，回退至停收状态" >&2
+      accepting=false
+      apply_workload seckill-service
+      wait_for_workload seckill-service
+      check_drained_pods
+      exit 1
+    fi
+  fi
+fi
 if [[ "$verify_enable" == true ]]; then
   wait_for_delivery both
   if [[ "$resume_after_verification" == true ]]; then

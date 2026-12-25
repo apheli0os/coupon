@@ -62,6 +62,11 @@ OpenQuote ==
   /\ quoteOwner' = live
   /\ UNCHANGED <<detail, writes, green>>
 
+QuoteTargets == {"selected", "different"}
+FocusedRequote(owner, candidate) ==
+  /\ phase = "done" /\ expedite = "delivered" /\ quoteOwner = NoOwner
+  /\ IF owner = live /\ candidate = "selected" THEN OpenQuote ELSE UNCHANGED vars
+
 CloseQuote ==
   /\ checkout # "closed"
   /\ checkout' = "closed"
@@ -128,10 +133,13 @@ InvalidQuote ==
 PendingStates == <<"posting0", "posting1", "posting2", "posting3", "posting4">>
 InPosting == \E i \in 1..5 : payState = PendingStates[i]
 
-PostingRead(i) ==
+PostingReplies == {"stale", "differentBuyer", "error", "pending", "paid", "reversed"}
+PostingRead(i, result) ==
   /\ phase = "done" /\ visible = live /\ live = origin
   /\ payState = PendingStates[i]
-  /\ payState' \in {PendingStates[i+1], "paid", "reversed"}
+  /\ payState' = CASE result \in {"differentBuyer", "error"} -> PendingStates[5]
+                      [] result \in {"stale", "pending"} -> PendingStates[i+1]
+                      [] OTHER -> result
   /\ UNCHANGED <<detail, cart, expedite>>
 
 PayOutcome(outcome) ==
@@ -143,9 +151,10 @@ PayOutcome(outcome) ==
 
 Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuote \/ CloseQuote
         \/ (\E g \in 1..generation : QuoteEvent(g))
+        \/ (\E owner \in Owners, id \in QuoteTargets : FocusedRequote(owner, id))
         \/ StartExpedite \/ ExpediteDeliver \/ SkipCoupon \/ ConfirmPay \/ UnknownBind \/ InvalidQuote
         \/ (\E outcome \in {"ok", "captured", "mismatch", "unknown", "systemEnvelope", "pendingDuplicate", "accepted"} : PayOutcome(outcome))
-        \/ (\E i \in 1..4 : PostingRead(i))
+        \/ (\E i \in 1..4, r \in PostingReplies : PostingRead(i, r))
         \/ (phase = "cancelled" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 BoundedReads == attempts \in 1..2
@@ -156,9 +165,18 @@ CancellationFinal == [][phase = "cancelled" => UNCHANGED vars]_vars
 QuoteMatchesDetail == checkout = "closed" \/ (visible = live /\ quoteOwner = live /\ phase = "done")
 BindCurrentOnly == [][writes' # writes =>
     checkout = "ready" /\ quoteOwner = live /\ writes' = writes \cup {<<generation, live>>}]_vars
+SelectedQuoteNeverBinds ==
+  [][\A owner \in Owners, id \in QuoteTargets : FocusedRequote(owner, id) =>
+      /\ UNCHANGED <<writes, payState>>
+      /\ ((owner # live \/ id # "selected") => UNCHANGED cart)]_vars
 StaleQuoteIgnored == [][(\E g \in 1..generation : g # generation /\ QuoteEvent(g)) => UNCHANGED cart]_vars
 GreenMatchesDetail == (expedite = "idle" /\ payState = "none") \/ (phase = "done" /\ visible = live)
 PayOnlyWhenClosed == payState = "confirming" => checkout = "closed" /\ expedite # "waiting"
+PendingReadBudget ==
+  \A delay \in {100, 199} : delay + (1500 - delay) + 1500 + 3000 = 4 * 1500
+StaleReplyKeepsDebit ==
+  [][\A i \in 1..4, r \in {"stale", "differentBuyer", "error"} :
+      PostingRead(i, r) => (InPosting' /\ UNCHANGED writes)]_vars
 PendingOwnsOrder == InPosting => (visible = origin /\ live = origin /\ checkout = "closed")
 NoRepaymentWhilePosting == [][InPosting => (payState' # "confirming" /\ UNCHANGED writes)]_vars
 CapturedIsNotPosted == [][PayOutcome("captured") => payState' = PendingStates[1]]_vars

@@ -1,4 +1,9 @@
 {
+  "k8s": {
+    "deploy.sh": [
+      "KafkaAdmissionRollout"
+    ]
+  },
   "perf/chain": {
     "start-apps.ps1": [
       "ServiceAdmissionPolicy"
@@ -131,6 +136,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "interceptor/UserContextInterceptor.java": [
+      "PostingReadSignal"
+    ],
     "util/IdGenerator.java": [
       "WorkerSlotLease"
     ],
@@ -725,6 +733,7 @@
       "CouponExperiment"
     ],
     "order/service/KafkaDurableOrderService.java": [
+      "KafkaAdmissionRollout",
       "OrderCommitChunks",
       "RedisKafkaDurable",
       "RedisKafkaDurableBatch",
@@ -778,12 +787,20 @@
     "order/job/MerchantPostingMetrics.java": [
       "AsyncMerchantPayment"
     ],
+    "order/service/PostingReadSignals.java": [
+      "PostingReadSignal"
+    ],
+    "order/controller/PostingReadController.java": [
+      "PostingReadSignal"
+    ],
     "order/consumer/PaymentCapturedConsumer.java": [
+      "PostingReadSignal",
       "AsyncMerchantPayment",
       "OrderShardBatchRouting",
       "PostingQuarantine"
     ],
     "order/service/PaymentCapturePublisher.java": [
+      "PostingReadSignal",
       "AsyncMerchantPayment",
       "PostingQuarantine"
     ],
@@ -932,6 +949,7 @@
       "RedisKafkaDurable"
     ],
     "service/KafkaDurableProtectionGuard.java": [
+      "KafkaAdmissionRollout",
       "RedisKafkaDurable",
       "PartitionedSeckillOwnership"
     ],
