@@ -38,8 +38,12 @@ TARGET_INFLIGHT = 3600
 PAYMENT_RUNS = ('payment', 'merchant-reference', 'merchant-merged', 'merchant-signal', 'payment-paired')
 LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons': (1, 8),
                'layout-both': (8, 8), 'layout-optimized': (1, 1)}
+STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
+ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
+OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
+OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota',)
+QUOTA_RUNS = ('gateway-quota', *STACKED_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
@@ -167,17 +171,22 @@ def compiler_ticks(pid):
 
 
 def layout_buckets(mode, lanes):
-    expected, buckets = LAYOUT_RUNS.get(mode, (lanes, lanes))
+    expected, buckets = ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
     require(lanes == expected and lanes in (1, 8), 'Inconsistent activity layout')
     return buckets
 
 
+def outbox_wake_delay_ms(mode):
+    return 100 if mode in OUTBOX_COALESCE_RUNS else 0
+
+
 def pricing_flags(service, mode):
-    if mode not in LAYOUT_RUNS:
+    if mode not in ALL_LAYOUT_RUNS:
         return []
-    enabled = str(mode == 'layout-optimized').lower()
+    enabled = str(mode in OPTIMIZED_PRICING_RUNS).lower()
     if service == 'order':
-        return [f'--mall.order.coupon.guarded-bind={enabled}']
+        return [f'--mall.order.coupon.guarded-bind={enabled}',
+                f'--mall.order.outbox-wake-delay-ms={outbox_wake_delay_ms(mode)}']
     if service == 'coupon':
         return [f'--mall.coupon.lock.combined-prefetch={enabled}',
                 f'--mall.coupon.issue.optimistic-confirm={enabled}',
@@ -374,7 +383,8 @@ class Runner:
         self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
         self.data['posting_pair'] = mode == 'payment-paired'
         self.data['page_reads'] = mode in PAGE_RUNS
-        self.data['optimized_pricing'] = mode == 'layout-optimized'
+        self.data['optimized_pricing'] = mode in OPTIMIZED_PRICING_RUNS
+        self.data['outbox_wake_delay_ms'] = outbox_wake_delay_ms(mode)
         self.data['identity_reuse'] = mode in REUSE_RUNS
         self.data['combined_quota'] = mode in QUOTA_RUNS
         self.data['await_delivery'] = mode in DELIVERY_RUNS
@@ -584,9 +594,9 @@ class Runner:
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
-        if self.data['await_delivery'] or self.data['workload'] in LAYOUT_RUNS:
+        if self.data['await_delivery'] or self.data['workload'] in ALL_LAYOUT_RUNS:
             coupon = fetch(PORTS['coupon'], 'prometheus')
-        if self.data['workload'] in LAYOUT_RUNS:
+        if self.data['workload'] in ALL_LAYOUT_RUNS:
             for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
                           'mall_coupon_issue_batch_quota_read'):
                 require(value(coupon, gauge) == int(self.data['optimized_pricing']), 'Unexpected pricing or issuance setting')
@@ -620,9 +630,11 @@ class Runner:
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)
             counts[key] = int(val)
-        if self.data['workload'] in LAYOUT_RUNS:
+        if self.data['workload'] in ALL_LAYOUT_RUNS:
             require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
                     'Unexpected guarded coupon setting')
+            require(value(order, 'mall_order_outbox_wake_delay_ms') == self.data['outbox_wake_delay_ms'],
+                    'Unexpected outbox wake delay setting')
         require(value(order, 'mall_order_payment_capture_guarded_percent') == self.data['guarded_capture_percent'],
                 'Unexpected capture rollout')
         require(value(order, 'mall_order_payment_merchant_poll_merge_enabled') == int(self.data['merge_merchant_poll']),
@@ -748,7 +760,7 @@ class Runner:
                                 peak_lag = max(peak_lag, int(lag))
                         except OSError:
                             unavailable += 1
-                        if self.data['workload'] in LAYOUT_RUNS:
+                        if self.data['workload'] in ALL_LAYOUT_RUNS:
                             sampled_locks.update(profile.lock_wait_snapshot(self.sql))
                             snapshots += 1
                         time.sleep(1)
