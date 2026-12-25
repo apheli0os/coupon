@@ -18,6 +18,10 @@ public class GatewayRateLimitConfig {
 
     private static final Pattern ROUTE_ID = Pattern.compile("[A-Za-z0-9_.-]{1,64}");
 
+    public static String userBudget(String routeId, long userId) {
+        return "v2:" + routeId + ":user:" + userId;
+    }
+
     @Bean
     public KeyResolver userKeyResolver() {
         return exchange -> {
@@ -29,7 +33,7 @@ public class GatewayRateLimitConfig {
             String userId = exchange.getRequest().getHeaders().getFirst("X-User-Id");
             if (userId != null && !userId.isBlank()) {
                 try {
-                    return Mono.just(prefix + ":user:" + Long.parseLong(userId));
+                    return Mono.just(userBudget(route.getId(), Long.parseLong(userId)));
                 } catch (NumberFormatException invalidUser) {
                     return Mono.error(new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Invalid rate-limit identity"));
                 }

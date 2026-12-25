@@ -27,27 +27,24 @@ class OrderEventRelayTest {
 
     @Test
     @SuppressWarnings("unchecked")
-    void idlePollProbesOnceAndImmediatelyDrainsANewRowWithoutSuppressingExplicitWake() {
+    void oneIndexedWindowHandlesIdlePollsNewEventsAndExplicitWakes() {
         var mapper = mock(SeckillOrderMapper.class);
         KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
         var relay = new OrderEventRelay(mapper, kafka, 512, 32);
-        when(mapper.firstPendingFlag()).thenReturn(null, 1);
+        var created = order(12, 1);
+        var paid = order(13, 2);
+        when(mapper.pendingEventWindow(512)).thenReturn(List.of(), List.of(), List.of(created), List.of(), List.of(paid));
+        when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
         relay.poll();
         relay.poll();
-        verify(mapper, times(5)).pendingEvents(org.mockito.ArgumentMatchers.anyInt(), any(), any(), eq(512));
-        var row = new SeckillOrder();
-        row.setOrderId("new");
-        row.setUserId(12L);
-        row.setEventFlags(1);
-        when(mapper.pendingEvents(1, null, null, 512)).thenReturn(List.of(row)).thenReturn(List.of());
-        when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("new"), any()))
-                .thenReturn(CompletableFuture.completedFuture(null));
+        verify(kafka, never()).send(any(String.class), any(String.class), any());
         relay.poll();
-        verify(mapper).acknowledgeEvents(1, List.of(row));
+        verify(mapper).acknowledgeEvents(1, List.of(created));
         relay.poll();
         relay.publishPending();
-        verify(mapper, times(2)).firstPendingFlag();
-        verify(mapper, times(20)).pendingEvents(org.mockito.ArgumentMatchers.anyInt(), any(), any(), eq(512));
+        verify(mapper).acknowledgeEvents(2, List.of(paid));
+        verify(mapper, times(5)).pendingEventWindow(512);
+        verify(mapper, never()).pendingEvents(org.mockito.ArgumentMatchers.anyInt(), any(), any(), eq(512));
     }
 
     @Test
@@ -62,7 +59,7 @@ class OrderEventRelayTest {
         row.setCouponId(99L);
         row.setPayTime(LocalDateTime.of(2026, 1, 1, 1, 0));
         row.setEventFlags(3);
-        when(mapper.pendingEvents(3, null, null, 512)).thenReturn(List.of(row));
+        when(mapper.pendingEventWindow(512)).thenReturn(List.of(row));
         var ack = CompletableFuture.<SendResult<String, Object>>completedFuture(null);
         when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("42"), any()))
                 .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("ack lost"))).thenReturn(ack);
@@ -86,6 +83,7 @@ class OrderEventRelayTest {
         var relay = new OrderEventRelay(mapper, kafka, 2, 32);
         var blocked = List.of(order(1, 1), order(2, 1));
         var healthy = List.of(order(3, 1), order(4, 1));
+        when(mapper.pendingEventWindow(2)).thenReturn(blocked);
         when(mapper.pendingEvents(1, null, null, 2)).thenReturn(blocked, List.of(blocked.get(0)));
         when(mapper.lastPendingOrder(1)).thenReturn(healthy.get(1).getOrderId());
         when(mapper.pendingEvents(1, blocked.get(1).getOrderId(), healthy.get(1).getOrderId(), 2))
@@ -123,6 +121,7 @@ class OrderEventRelayTest {
         var paid = order(4, 2);
         var cancelled = order(5, 4);
         String through = third.getOrderId();
+        when(mapper.pendingEventWindow(1)).thenReturn(List.of(first));
         when(mapper.pendingEvents(1, null, null, 1)).thenReturn(List.of(first), List.of());
         when(mapper.lastPendingOrder(1)).thenReturn(through);
         when(mapper.pendingEvents(1, first.getOrderId(), through, 1)).thenReturn(List.of(second));
@@ -155,8 +154,7 @@ class OrderEventRelayTest {
         var cancelled = order(2, 4);
         cancelled.setActivityId(81L);
         cancelled.setStockBucket(-1);
-        when(mapper.pendingEvents(3, null, null, 512)).thenReturn(List.of(createdAndPaid));
-        when(mapper.pendingEvents(4, null, null, 512)).thenReturn(List.of(cancelled));
+        when(mapper.pendingEventWindow(512)).thenReturn(List.of(createdAndPaid, cancelled));
         when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
 
         new OrderEventRelay(mapper, kafka, 512, 32).publishPending();
@@ -172,7 +170,7 @@ class OrderEventRelayTest {
         var mapper = mock(SeckillOrderMapper.class);
         KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
         var rows = List.of(order(1, 3), order(2, 3));
-        when(mapper.pendingEvents(3, null, null, 512)).thenReturn(rows);
+        when(mapper.pendingEventWindow(512)).thenReturn(rows);
         var ack = CompletableFuture.<SendResult<String, Object>>completedFuture(null);
         when(kafka.send(any(String.class), any(String.class), any())).thenReturn(ack);
         when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq(rows.get(0).getOrderId()), any()))
@@ -200,9 +198,7 @@ class OrderEventRelayTest {
         var created = order(1, 1);
         var paid = order(2, 2);
         var both = order(3, 3);
-        when(mapper.pendingEvents(1, null, null, 512)).thenReturn(List.of(created));
-        when(mapper.pendingEvents(2, null, null, 512)).thenReturn(List.of(paid));
-        when(mapper.pendingEvents(3, null, null, 512)).thenReturn(List.of(both));
+        when(mapper.pendingEventWindow(512)).thenReturn(List.of(created, paid, both));
         when(mapper.lockAcknowledgeableEvents(1, List.of(created))).thenReturn(List.of(created));
         when(mapper.lockAcknowledgeableEvents(2, List.of(paid))).thenReturn(List.of(paid));
         when(mapper.lockAcknowledgeableEvents(1, List.of(both))).thenReturn(List.of());

@@ -22,9 +22,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -73,6 +75,51 @@ class PaymentCaptureDispatchTest {
         assertThrows(IllegalStateException.class, sample::observe);
         assertEquals(Double.NaN, pending.value());
         assertEquals(Double.NaN, overdue.value());
+    }
+
+    @Test
+    void failedQuarantineStillPostsHealthyPartitionsAndRequiresReplayOfThePoll() {
+        var writer = mock(PaymentCapturePublisher.class);
+        var consumer = new PaymentCapturedConsumer(tx, new MockEnvironment(), meters, 8, null, writer);
+        var malformed = new ConsumerRecord<String, PaymentCapturedMessage>(PaymentCapturedMessage.TOPIC, 3, 22L, "invalid", null);
+        var valid = new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 7, 31L, "b", new PaymentCapturedMessage(4, "b"));
+        var batch = List.of(new Delivery(2, "a"), new Delivery(4, "b"));
+        var records = List.of(malformed, valid, event(2, "a"));
+        var rejected = new PaymentCapturedMessage.Rejected(
+                PaymentCapturedMessage.TOPIC, 3, 22L, "INVALID_ENVELOPE", null, null);
+        org.mockito.Mockito.doThrow(new IllegalStateException("quarantine unavailable")).doNothing().when(writer)
+                .quarantine(rejected);
+        when(tx.postCapturedBatch(batch)).thenReturn(2, 0);
+        assertThrows(IllegalStateException.class, () -> consumer.consume(records));
+        verify(tx).postCapturedBatch(batch);
+        assertEquals(0, meters.get("mall.order.payment.merchant.quarantined").counter().count());
+        consumer.consume(records);
+        verify(tx, times(2)).postCapturedBatch(batch);
+        verify(writer, times(2)).quarantine(rejected);
+        assertEquals(1, meters.get("mall.order.payment.merchant.quarantined").counter().count());
+        assertEquals(2, meters.get("mall.order.payment.merchant.posted").counter().count());
+        assertEquals(1, meters.get("mall.order.payment.merchant.failed").counter().count());
+        assertEquals(2, meters.get("mall.order.payment.merchant.poll.merged").counter().count());
+        assertEquals(6, meters.get("mall.order.payment.merchant.poll.records").counter().count());
+    }
+
+    @Test
+    void recordsOnlyKnownProducerTimestampsAndNeverPublishesNegativeLatency() {
+        var consumer = new PaymentCapturedConsumer(tx, new MockEnvironment(), meters, 8);
+        long now = System.currentTimeMillis();
+        var created = timedRecord(40, now - 400);
+        consumer.consume(List.of(created, timedRecord(41, now + 600000), event(2, "a")));
+        var arrival = meters.get("mall.order.payment.merchant.created.to.listener").timer();
+        assertEquals(1, arrival.count());
+        assertTrue(arrival.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS) >= 400);
+        assertEquals(2, meters.get("mall.order.payment.merchant.timestamp.unusable").counter().count());
+        assertEquals(0, meters.get("mall.order.payment.merchant.poll.merged").counter().count());
+    }
+
+    private static ConsumerRecord<String, PaymentCapturedMessage> timedRecord(long offset, long timestamp) {
+        return new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 0, offset, timestamp,
+                org.apache.kafka.common.record.TimestampType.CREATE_TIME, 1, 1, "b", new PaymentCapturedMessage(4, "b"),
+                new org.apache.kafka.common.header.internals.RecordHeaders(), java.util.Optional.empty());
     }
 
     @Test

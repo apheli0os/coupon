@@ -1,6 +1,6 @@
 # Repository Automation Contract (mall-coupon-platform)
 
-## 1. Mandatory Verification Before Commit
+## 1. Incremental checks before commit and full verification before merge
 - For a reviewed feature branch run `python -B scripts/verify_changed.py` before committing or opening a PR. Keep the content scan, protocol mapping check, container boundary checks, and checks selected from the working diff. Reuse only successful local results with matching inputs. Run with `--fresh` to force execution.
 - Full verification is required on the current PR revision before merge. The required GitHub Actions checks are unit-and-static, integration-test, formal-tla, frontend-build, secret-scan and high-risk-gate. Never accept a green result for another revision. PR approval rules remain unchanged.
 - The default publication path checks branch protection before committing and uses the incremental verifier. Use `-FullLocal` to run the complete offline gate when requested. The standalone scripts/verify-all.ps1 and scripts/verify-all.sh remain available. Local results cannot replace required CI checks.
@@ -19,11 +19,12 @@
   - Back MySQL `/var/lib/mysql` and Kafka `/tmp/kraft-combined-logs` with `tmpfs` (`mode=1777`) and disable binary logging / doublewrite / Redis RDB+AOF persistence.
   - Never bind-mount Windows host paths (`D:\...`) into containers.
 
-## 4. Branch, PR & Auto-Merge Workflow
+## 4. Publication and merge authorization
 - Never commit directly or force-push to `main` / `master`.
 - Never use `--no-verify` or bypass hooks/gates.
-- Preserve the reviewed source snapshot through staging and commit. Refuse to publish a mixed development checkout. Use `-NoAutoMerge` when the owner requests a review hold.
-- Use `scripts/ai-ship.ps1 -Branch "ai/<slug>" -Message "<commit message>"` to verify, branch off `main`, commit, push, open a PR, and enable squash auto-merge.
+- Preserve the reviewed source snapshot through staging and commit. Refuse to publish a mixed development checkout.
+- Use `scripts/ai-ship.ps1 -Branch "ai/<slug>" -Message "<commit message>"` to verify, branch off `main`, commit, push, open a draft PR or update the current PR, and leave merging disabled. A request to push grants no permission to merge. Keep `-NoAutoMerge` for compatibility.
+- Only use `-AutoMerge` after explicit owner authorization for that revision. Clear previous auto-merge requests before updating a PR. Require the exact head and all branch protections. Never apply the owner approval label on the owner's behalf.
 
 ## 5. High-Risk Change Policy
 - Changes touching any of these paths trigger CI `high-risk-gate` and require manual approval via the PR label `approved-high-risk`:
@@ -42,3 +43,12 @@
 - Never add private material to README, docs, code examples, reports or comments. For mixed material, preserve the original locally and publish only the project-specific engineering content. Never publish local paths, account details, secrets, database dumps or raw logs.
 - Before committing or pushing, inspect the complete file list and diff including untracked files, run `python -B scripts/check_project_content.py`, review the staged snapshot with `--staged`, and check outgoing commits with `--outgoing`. Use `scripts/ai-ship.ps1` for delivery. Never force-add ignored personal files. Automated checks supplement human review.
 - If private material has already been published, preserve a verified local copy, remove public references in an isolated change, and report historical exposure to the owner. Do not rewrite shared history or change repository visibility without explicit owner approval.
+
+
+## 7. Performance verification
+
+- Use focused checks during development. Run unit, static, container and recovery checks on the reviewed revision in CI. Keep the full local suite available for explicit requests.
+- Run small checkout regressions for transaction changes on isolated runners. Run a bounded staircase only on request. Set job deadlines, limit buyers and in-flight requests, and stop increasing traffic on overload, unresolved accounting or client saturation.
+- Use synthetic identities and local test endpoints on the runner. Never direct load at shared services or production. Use separate authorization for multi-host drills or destructive experiments.
+- Report workload, version, resources, durability and admission settings. Separate HTTP QPS, successful paid orders per second, effective in-flight buyers and drain time. Reconcile orders, charges, merchant postings, coupon redemption and inventory before reporting successful stages. Qualify short observations and disclose missing measurements.
+- Keep workstation-specific resource policies and local database instructions outside public release snapshots. Only publish sanitized aggregate evidence.

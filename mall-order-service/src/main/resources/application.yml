@@ -30,6 +30,10 @@ spring:
     hikari:
       maximum-pool-size: ${DB_POOL_MAX:32}
       minimum-idle: 5
+      data-source-properties:
+        cachePrepStmts: true
+        prepStmtCacheSize: 96
+        prepStmtCacheSqlLimit: 2048
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}

@@ -20,6 +20,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +35,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 
 @Service
 @Transactional(propagation = Propagation.REQUIRES_NEW)
@@ -65,8 +67,7 @@ public class LocalPaymentTransactions {
         singleDatabase = !sharded;
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
         bulkPosting = shardGrouped && environment.getProperty("mall.order.payment.merchant-bulk-sql", Boolean.class, false);
-        combinedPaymentRead = shardGrouped
-                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+        combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
         combinedCapture = shardGrouped
                 && environment.getProperty("mall.order.payment.combined-capture", Boolean.class, false);
         registry.gauge("mall.order.payment.combined_payment_read", this, service -> service.combinedPaymentRead ? 1.0 : 0.0);
@@ -76,6 +77,15 @@ public class LocalPaymentTransactions {
         bulkBatches = registry.counter("mall.order.payment.merchant.bulk.batches");
         bulkOrders = registry.counter("mall.order.payment.merchant.bulk.orders");
         combinedCaptureHits = registerCombinedCaptureHits(registry);
+    }
+
+    @Transactional(readOnly = true)
+    public Ledger detailInSnapshot(String orderId, long userId) {
+        var order = orders.findOwned(orderId, userId);
+        if (order == null || !orderId.equals(order.getOrderId()) || !Long.valueOf(userId).equals(order.getUserId())) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
+        return payments.ledger(userId, orderId);
     }
 
     public void capture(long userId, String orderId, BigDecimal providerAmount) {
@@ -105,6 +115,32 @@ public class LocalPaymentTransactions {
     }
 
     public enum PostingAction { PUBLISH, ALREADY_PENDING, CONFIRM }
+
+    public boolean tryConfirmedCapture(long userId, String orderId, ConfirmedPayment confirmed) {
+        if (!shardGrouped || !TransactionSynchronizationManager.isActualTransactionActive()) {
+            return false;
+        }
+        validateConfirmation(orderId, confirmed.payAmount(), confirmed.couponId());
+        int marked = orders.markConfirmedCapture(orderId, userId, confirmed.payAmount(), confirmed.couponId());
+        if (marked == 0) {
+            return false;
+        }
+        requireWrite(marked);
+        int inserted;
+        try {
+            inserted = singleDatabase
+                    ? payments.captureMarkedOrder(userId, orderId)
+                    : payments.capture(userId, orderId, confirmed.payAmount());
+        } catch (DuplicateKeyException existingCharge) {
+            inserted = 0;
+        }
+        if (inserted == 0 || sharded && !Integer.valueOf(1).equals(orders.confirmedActiveWithinDeadline(orderId, userId))) {
+            TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+            return false;
+        }
+        requireWrite(inserted);
+        return true;
+    }
 
     public PostingAction captureForDelivery(long userId, String orderId, ConfirmedPayment confirmed) {
         return captureConfirmed(userId, orderId, confirmed.payAmount(), confirmed.couponId(), true);
@@ -334,9 +370,15 @@ public class LocalPaymentTransactions {
                 throw new IllegalArgumentException("Merchant batch spans databases");
             }
         }
-        if (bulkPosting && deliveries.size() > 1 && postTogether(deliveries)) {
-            countBulkCommit(deliveries.size());
-            return deliveries.size();
+        if (bulkPosting && deliveries.size() > 1) {
+            OptionalInt postedTogether = postTogether(deliveries);
+            if (postedTogether.isPresent()) {
+                int size = postedTogether.getAsInt();
+                if (size > 1) {
+                    countBulkCommit(size);
+                }
+                return size;
+            }
         }
         int posted = 0;
         for (Delivery delivery : deliveries) {
@@ -355,49 +397,58 @@ public class LocalPaymentTransactions {
         return posted;
     }
 
-    private boolean postTogether(List<Delivery> deliveries) {
+    private OptionalInt postTogether(List<Delivery> deliveries) {
         if (!OrderShardRouting.sameTableShard(sharded, deliveries)) {
-            return false;
+            return OptionalInt.empty();
         }
         var expected = new HashMap<String, Long>();
         for (var item : deliveries) {
             if (item.orderId() == null || item.orderId().isBlank() || item.userId() <= 0
                     || expected.putIfAbsent(item.orderId(), item.userId()) != null) {
-                return false;
+                return OptionalInt.empty();
             }
         }
         var amounts = new HashMap<Delivery, BigDecimal>();
         for (var order : orders.lockPaymentBatch(deliveries)) {
-            if (!awaitingPosting(order.status()) || order.userId() == null
-                    || !order.userId().equals(expected.remove(order.orderId()))) {
-                return false;
+            if (order.userId() == null || !order.userId().equals(expected.remove(order.orderId()))) {
+                return OptionalInt.empty();
+            }
+            if (Integer.valueOf(1).equals(order.status())) {
+                continue;
+            }
+            if (!awaitingPosting(order.status())) {
+                return OptionalInt.empty();
             }
             BigDecimal amount = order.payAmount() == null ? order.totalAmount() : order.payAmount();
             if (amount == null || amount.signum() < 0) {
-                return false;
+                return OptionalInt.empty();
             }
             amounts.put(new Delivery(order.userId(), order.orderId()), amount);
         }
         if (!expected.isEmpty()) {
-            return false;
+            return OptionalInt.empty();
         }
-        var rows = payments.postingRows(deliveries);
+        int size = amounts.size();
+        if (size == 0) {
+            return OptionalInt.of(0);
+        }
+        var pending = size == deliveries.size() ? deliveries : deliveries.stream().filter(amounts::containsKey).toList();
+        var rows = payments.postingRows(pending);
         for (var row : rows) {
             BigDecimal amount = amounts.remove(new Delivery(row.userId(), row.orderId()));
             if (amount == null || row.capturedAt() == null || row.capturedAmount() == null
                     || row.capturedAmount().compareTo(amount) != 0) {
-                return false;
+                return OptionalInt.empty();
             }
         }
         if (!amounts.isEmpty()) {
-            return false;
+            return OptionalInt.empty();
         }
-        int size = deliveries.size();
         if (orders.postCapturedTogether(rows) != size || payments.enterPosted(rows) != size
                 || payments.acknowledgePosted(rows) != size) {
             throw new IllegalStateException("Incomplete merchant posting");
         }
-        return true;
+        return OptionalInt.of(size);
     }
 
     private void countBulkCommit(int size) {

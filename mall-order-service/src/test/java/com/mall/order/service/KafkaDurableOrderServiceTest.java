@@ -182,6 +182,17 @@ class KafkaDurableOrderServiceTest {
                 new InternalServiceKey(SECRET, new MockEnvironment()), registry);
     }
 
+    @Test
+    void exposesTheLoadedRoutingWidthsAndBatchLookupMode() {
+        service.configureCombinedCheck(new MockEnvironment()
+                .withProperty("mall.seckill.kafka-durable.activity-partitions", "4")
+                .withProperty("mall.kafka.topic.partitions", "12")
+                .withProperty("mall.order.kafka-durable.batch-redis", "true"));
+        assertEquals(4.0, registry.get("mall.order.kafka_durable.activity_partitions").gauge().value());
+        assertEquals(12.0, registry.get("mall.order.kafka_durable.topic_partitions").gauge().value());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.batch_redis_enabled").gauge().value());
+    }
+
     private static SeckillOrderMessage signed(String orderId, long userId, String reqKey, long epoch, int slot, int ver) {
         SeckillOrderMessage msg = new SeckillOrderMessage();
         msg.setActivityId(500L);

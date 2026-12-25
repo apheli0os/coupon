@@ -107,10 +107,16 @@ CombinedRead(buyer) ==
 SplitDetailRead(buyer) ==
     IF buyer = "owner" /\ orderIdentity = "owned" THEN ledger ELSE "missing"
 
-CombinedDetailRead(buyer) ==
-    LET rows == {LedgerRows[owner] :
-                 owner \in {candidate \in {"owner"} : candidate = buyer /\ orderIdentity = "owned"}}
+DetailSnapshot == [owned |-> orderIdentity = "owned", rows |-> LedgerRows]
+JoinedStatement(buyer, snapshot) ==
+    LET rows == {snapshot.rows[owner] :
+                 owner \in {candidate \in {"owner"} : candidate = buyer /\ snapshot.owned}}
     IN IF rows = {} THEN "missing" ELSE CHOOSE row \in rows : TRUE
+
+CombinedDetailRead(buyer) == JoinedStatement(buyer, DetailSnapshot)
+SingleReadCannotExposeUnpostedMoney ==
+    order = "debited" /\ ledger = "empty" /\ orderIdentity = "owned"
+        => CombinedDetailRead("owner") = "empty"
 
 NotifyFrom(evidence) ==
           /\ evidence.charge # "empty"

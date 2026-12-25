@@ -3,6 +3,7 @@ package com.mall.seckill.job;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.mapper.AdmissionMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -26,9 +27,13 @@ public class AdmissionDispatchJob {
     private final TransactionTemplate transactions;
     private final ObjectMapper json;
     private final DurableOrderPublisher publisher;
+    private final SeckillAdmissionProperties mode;
 
     @Scheduled(fixedDelayString = "${mall.seckill.admission-poll-ms:50}")
     public void dispatch() {
+        if (!mode.sqlDurable() && !admissions.hasDueDispatch()) {
+            return;
+        }
         for (int round = 0; round < MAX_ROUNDS; round++) {
             List<AdmissionMapper.Dispatch> batch = transactions.execute(tx -> {
                 var due = admissions.due(BATCH_SIZE);
@@ -37,7 +42,7 @@ public class AdmissionDispatchJob {
                 }
                 return due;
             });
-            if (batch == null) {
+            if (batch == null || batch.isEmpty()) {
                 return;
             }
             var messages = new ArrayList<SeckillOrderMessage>(batch.size());

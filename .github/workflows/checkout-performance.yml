@@ -1,0 +1,111 @@
+name: Checkout performance
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'mall-*/src/main/**'
+      - 'sql/init.sql'
+      - 'perf/chain/cloud*'
+      - 'perf/chain/CheckoutProfile.java'
+      - 'perf/chain/steady-state*'
+      - '.github/workflows/checkout-performance.yml'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, payment-pair, pages, read-paths, acceptance]
+        default: smoke
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checkout-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: >-
+          ${{ fromJSON(
+            (inputs.mode == 'acceptance' || contains(github.event.pull_request.body, '[checkout-acceptance]')) &&
+            '[{"mode":"profile","lanes":1},{"mode":"split","lanes":1},{"mode":"warmed","lanes":1},{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1},{"mode":"replica","lanes":8},{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
+            (inputs.mode == 'gateway' || contains(github.event.pull_request.body, '[checkout-gateway]')) &&
+            '[{"mode":"gateway-reference","lanes":1},{"mode":"gateway-reuse","lanes":1},{"mode":"gateway-delivery","lanes":1},{"mode":"gateway-combined","lanes":1},{"mode":"gateway-quota","lanes":1},{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'read-paths' || contains(github.event.pull_request.body, '[checkout-read-paths]')) &&
+            '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1},{"mode":"gateway-reference","lanes":1},{"mode":"gateway-reuse","lanes":1},{"mode":"gateway-delivery","lanes":1},{"mode":"gateway-combined","lanes":1},{"mode":"gateway-quota","lanes":1},{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'pages' || contains(github.event.pull_request.body, '[checkout-pages]')) &&
+            '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1}]' ||
+            (inputs.mode == 'layout' || contains(github.event.pull_request.body, '[checkout-layout]')) &&
+            '[{"mode":"layout-base","lanes":1},{"mode":"layout-orders","lanes":8},{"mode":"layout-coupons","lanes":1},{"mode":"layout-both","lanes":8},{"mode":"layout-optimized","lanes":1},{"mode":"payment-paired","lanes":1},{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'payment-pair' || contains(github.event.pull_request.body, '[checkout-payment-pair]')) &&
+            '[{"mode":"payment-paired","lanes":1}]' ||
+            (inputs.mode == 'replica' || contains(github.event.pull_request.body, '[checkout-replica]')) &&
+            '[{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'target' || contains(github.event.pull_request.body, '[checkout-target]')) &&
+            '[{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
+            (inputs.mode == 'merchant' || contains(github.event.pull_request.body, '[checkout-merchant]')) &&
+            '[{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1}]' ||
+            (inputs.mode == 'capture' || contains(github.event.pull_request.body, '[checkout-capture]')) &&
+            '[{"mode":"split","lanes":1},{"mode":"warmed","lanes":1}]' ||
+            (inputs.mode == 'paired' || contains(github.event.pull_request.body, '[checkout-pair]')) &&
+            '[{"mode":"profile","lanes":1},{"mode":"paired","lanes":1}]' ||
+            (inputs.mode == 'diagnose' || contains(github.event.pull_request.body, '[checkout-diagnose]')) &&
+            '[{"mode":"profile","lanes":1},{"mode":"payment","lanes":1}]' ||
+            (inputs.mode == 'capacity' || contains(github.event.pull_request.body, '[checkout-capacity]')) &&
+            '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
+            '[{"mode":"smoke","lanes":1}]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODE: ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify driver and build four applications
+        run: |
+          node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
+          mvn -B -ntp -Dskip.ut=true -Djacoco.skip=true package
+      - name: Measure coupon checkout through the gateway
+        run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
+      - name: Verify posting across an isolated broker interruption
+        if: ${{ !cancelled() && matrix.mode == 'replica' && runner.environment == 'github-hosted' }}
+        env:
+          MALL_ISOLATED_PAYMENT_COMPARISON: 'true'
+        run: |
+          mvn -B -ntp -pl mall-order-service -am -Dskip.ut=true -Dfailsafe.failIfNoSpecifiedTests=false \
+            '-Dit.test=OrderServiceIntegrationIT#merchantBrokerInterruptionKeepsPaymentDurable' verify
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from xml.etree.ElementTree import parse
+          report = Path("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml")
+          cases = parse(report).findall("./testcase")
+          if len(cases) != 1 or cases[0].get("name") != "merchantBrokerInterruptionKeepsPaymentDurable":
+              raise SystemExit("Expected exactly the isolated payment broker test")
+          if any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Payment broker interruption test did not pass")
+          print("Verified pending charge and exactly one merchant posting following broker recovery")
+          PY
+      - name: Publish aggregate measurements
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: checkout-${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
+          path: target/checkout-cloud.json
+          if-no-files-found: warn
+          retention-days: 7

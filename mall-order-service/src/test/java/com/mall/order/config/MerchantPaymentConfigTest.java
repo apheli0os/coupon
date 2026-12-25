@@ -49,6 +49,21 @@ class MerchantPaymentConfigTest {
     }
 
     @Test
+    void combiningPartitionsStillCommitsOffsetsSynchronouslyOnlyAfterThePollCompletes() {
+        runner.withPropertyValues("mall.order.payment.async-posting=true",
+                "mall.order.payment.merchant-merge-poll=true", "mall.order.payment.merchant-batch-size=8").run(ctx -> {
+            assertThat(ctx).hasNotFailed();
+            var listener = ctx.getBean(KafkaListenerEndpointRegistry.class).getListenerContainers().iterator().next();
+            var props = ((AbstractMessageListenerContainer<?, ?>) listener).getContainerProperties();
+            assertThat(props.isSubBatchPerPartition()).isFalse();
+            assertTrue(props.isSyncCommits());
+            assertEquals(ContainerProperties.AckMode.BATCH, props.getAckMode());
+            assertEquals("false", props.getKafkaConsumerProperties().getProperty("enable.auto.commit"));
+            assertEquals("64", props.getKafkaConsumerProperties().getProperty("max.poll.records"));
+        });
+    }
+
+    @Test
     void merchantListenerIsIndependentAndUsesExplicitSynchronousOffsets() {
         runner.withPropertyValues("mall.order.payment.async-posting=true", "mall.kafka.topic.replicas=3").run(ctx -> {
             assertThat(ctx).hasNotFailed().hasSingleBean(PaymentCapturedConsumer.class).hasSingleBean(PaymentCapturePublisher.class);
@@ -61,6 +76,7 @@ class MerchantPaymentConfigTest {
             assertEquals("2", topic.configs().get("min.insync.replicas"));
             var listener = ctx.getBean(KafkaListenerEndpointRegistry.class).getListenerContainers().iterator().next();
             assertEquals(PaymentCapturedMessage.GROUP, listener.getGroupId());
+            assertTrue(((AbstractMessageListenerContainer<?, ?>) listener).getContainerProperties().isSubBatchPerPartition());
             var props = ((AbstractMessageListenerContainer<?, ?>) listener).getContainerProperties();
             assertEquals(ContainerProperties.AckMode.BATCH, props.getAckMode());
             assertTrue(props.isSyncCommits());

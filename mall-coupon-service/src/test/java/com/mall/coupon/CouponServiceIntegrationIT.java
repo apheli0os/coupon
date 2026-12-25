@@ -706,6 +706,35 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void committedWalletSurvivesLostAcknowledgementAndOverlappingIssuerReplays() throws Exception {
+        int port = MYSQL.getMappedPort(3306);
+        var admin = new JdbcTemplate(new org.springframework.jdbc.datasource.DriverManagerDataSource(
+                "jdbc:mysql://127.0.0.1:" + port + "/mall_coupon?allowPublicKeyRetrieval=true&useSSL=false", "root", MYSQL.getPassword()));
+        String serverId = context.getBean(JdbcTemplate.class).queryForObject("SELECT @@server_uuid", String.class);
+        assertEquals(serverId, admin.queryForObject("SELECT @@server_uuid", String.class));
+        var created = new java.util.ArrayList<String>();
+        try {
+            for (String name : List.of("coupon_probe_ds0", "coupon_probe_ds1")) {
+                admin.execute("CREATE DATABASE " + name + " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+                created.add(name);
+                for (int i = 0; i < 4; i++) {
+                    admin.execute("CREATE TABLE " + name + ".user_coupon_" + i + " LIKE mall_coupon.user_coupon");
+                    admin.execute("CREATE TABLE " + name + ".coupon_settlement_" + i + " LIKE mall_coupon.coupon_settlement");
+                }
+            }
+            for (String table : List.of("coupon_template", "coupon_claim_issue", "coupon_template_bucket",
+                    "coupon_stock_operation", "coupon_template_audit_log", "coupon_merchant_account")) {
+                admin.execute("CREATE TABLE coupon_probe_ds0." + table + " LIKE mall_coupon." + table);
+            }
+            com.mall.coupon.service.impl.CouponIssueShardingTest.verifyWalletReplay(port, serverId, MYSQL.getPassword());
+        } finally {
+            for (String name : created) {
+                admin.execute("DROP DATABASE " + name);
+            }
+        }
+    }
+
+    @Test
     void optimisticConfirmRollsBackWholeTransactionInMysqlAndPreservesFallbackSemantics() {
         long templateId = 98001L;
         long missingTemplateId = 98999L;

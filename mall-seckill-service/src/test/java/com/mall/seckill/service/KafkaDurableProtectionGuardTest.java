@@ -81,6 +81,21 @@ class KafkaDurableProtectionGuardTest {
     }
 
     @Test
+    void publishesEffectiveActivityAndTopicWidthsAfterConfiguration() {
+        var registry = new SimpleMeterRegistry();
+        var mode = new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
+        var guard = new KafkaDurableProtectionGuard(mode, KafkaDurableProperties.defaults(),
+                (topic, cfg, now) -> new KafkaDurableProtectionGuard.Snapshot(true, 3, 3, 2, true, now, "OK"),
+                () -> 1L, registry);
+        org.springframework.test.util.ReflectionTestUtils.setField(guard, "activityPartitions", 4);
+        org.springframework.test.util.ReflectionTestUtils.setField(guard, "expectedPartitions", 12);
+        org.junit.jupiter.api.Assertions.assertEquals(4.0,
+                registry.get("mall.seckill.kafka_durable.activity_partitions").gauge().value());
+        org.junit.jupiter.api.Assertions.assertEquals(12.0,
+                registry.get("mall.seckill.kafka_durable.topic_partitions").gauge().value());
+    }
+
+    @Test
     void everyDurableTopicMustPassBeforeAdmissionResumes() {
         var mode = new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
         var props = KafkaDurableProperties.defaults();

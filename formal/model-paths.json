@@ -1,4 +1,9 @@
 {
+  "k8s": {
+    "deploy.sh": [
+      "KafkaAdmissionRollout"
+    ]
+  },
   "perf/chain": {
     "start-apps.ps1": [
       "ServiceAdmissionPolicy"
@@ -131,6 +136,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "interceptor/UserContextInterceptor.java": [
+      "PostingReadSignal"
+    ],
     "util/IdGenerator.java": [
       "WorkerSlotLease"
     ],
@@ -470,7 +478,14 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "controller/CouponDeliveryController.java": [
+      "CouponDeliverySignals"
+    ],
+    "service/impl/CouponDeliverySignals.java": [
+      "CouponDeliverySignals"
+    ],
     "service/impl/CouponIssueDelivery.java": [
+      "CouponDeliverySignals",
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "CouponConfirmationClock",
@@ -550,6 +565,20 @@
     ],
     "config/GatewayRateLimitConfig.java": [
       "GatewayRouteQuota"
+    ],
+    "filter/CheckoutRedisRateLimiter.java": [
+      "VerifiedRouteQuota",
+      "GatewayRouteQuota"
+    ],
+    "filter/AuthGlobalFilter.java": [
+      "VerifiedRouteQuota",
+      "VerifiedGatewayIdentity"
+    ],
+    "filter/VerifiedIdentities.java": [
+      "VerifiedGatewayIdentity"
+    ],
+    "filter/PaymentGatewayTiming.java": [
+      "AdaptiveFeedback"
     ],
     "filter/AdaptiveConcurrencyLimiter.java": [
       "AdaptiveAdmission",
@@ -657,6 +686,10 @@
     "order/consumer/SeckillOrderDlqConsumer.java": [
       "SeckillDlqReplay"
     ],
+    "order/domain/dto/CheckoutOrderView.java": [
+      "PostingReadSignal",
+      "OrderShardBatchRouting"
+    ],
     "order/domain/dto/LocalPayment.java": [
       "LocalChannelPayment"
     ],
@@ -725,6 +758,7 @@
       "CouponExperiment"
     ],
     "order/service/KafkaDurableOrderService.java": [
+      "KafkaAdmissionRollout",
       "OrderCommitChunks",
       "RedisKafkaDurable",
       "RedisKafkaDurableBatch",
@@ -778,12 +812,20 @@
     "order/job/MerchantPostingMetrics.java": [
       "AsyncMerchantPayment"
     ],
+    "order/service/PostingReadSignals.java": [
+      "PostingReadSignal"
+    ],
+    "order/controller/PostingReadController.java": [
+      "PostingReadSignal"
+    ],
     "order/consumer/PaymentCapturedConsumer.java": [
+      "PostingReadSignal",
       "AsyncMerchantPayment",
       "OrderShardBatchRouting",
       "PostingQuarantine"
     ],
     "order/service/PaymentCapturePublisher.java": [
+      "PostingReadSignal",
       "AsyncMerchantPayment",
       "PostingQuarantine"
     ],
@@ -864,6 +906,7 @@
       "RedisKafkaDurable"
     ],
     "job/AdmissionDispatchJob.java": [
+      "AdmissionDispatchProbe",
       "SeckillAdmission",
       "SeckillDlqReplay",
       "ReceiptBackpressure"
@@ -878,6 +921,7 @@
       "DurableLaneLifecycle"
     ],
     "mapper/AdmissionMapper.java": [
+      "AdmissionDispatchProbe",
       "SeckillAdmission",
       "LegacyAdmissionCutover",
       "LegacyCancellation",
@@ -932,6 +976,7 @@
       "RedisKafkaDurable"
     ],
     "service/KafkaDurableProtectionGuard.java": [
+      "KafkaAdmissionRollout",
       "RedisKafkaDurable",
       "PartitionedSeckillOwnership"
     ],

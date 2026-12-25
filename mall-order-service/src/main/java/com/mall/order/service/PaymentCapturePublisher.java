@@ -53,6 +53,7 @@ public final class PaymentCapturePublisher {
     private final Timer sendCall;
     private final Timer sendToAck;
     private MerchantPostingObserver observer;
+    private PostingReadSignals readSignals;
 
     public PaymentCapturePublisher(KafkaTemplate<String, Object> kafka, MeterRegistry registry) {
         this(kafka, registry, -1);
@@ -89,7 +90,15 @@ public final class PaymentCapturePublisher {
         observer = target;
     }
 
+    @Autowired(required = false)
+    void attachReadSignals(PostingReadSignals signals) {
+        readSignals = signals;
+    }
+
     public void publish(Delivery task) {
+        if (readSignals != null) {
+            readSignals.track(task);
+        }
         enqueue(task, () -> true);
     }
 

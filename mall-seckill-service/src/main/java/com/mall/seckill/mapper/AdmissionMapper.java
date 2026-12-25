@@ -3,6 +3,7 @@ package com.mall.seckill.mapper;
 import com.mall.common.message.AdmissionOwner;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
@@ -212,6 +213,10 @@ public interface AdmissionMapper {
             VALUES(#{order},#{id},#{user},JSON_OBJECT(),FALSE,NULL)
             """)
     void recordClosedStockReturn(@Param("id") long id, @Param("user") long user, @Param("order") String order);
+
+    @Select("SELECT EXISTS(SELECT 1 FROM seckill_admission_receipt WHERE retry_at <= CURRENT_TIMESTAMP(3))")
+    @Options(useCache = false)
+    boolean hasDueDispatch();
 
     @Select("""
             SELECT r.order_id,r.payload,

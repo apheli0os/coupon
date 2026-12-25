@@ -99,6 +99,13 @@ RedisDrainDuringOutage ==
                  /\ reply' = (CASE redisReceipt = "SQL" -> "DURABLY_ACCEPTED"
                                 [] redisReceipt = "ARCHIVE" -> "PROVISIONAL"
                                 [] OTHER -> "LOOKUP_UNAVAILABLE"))
+DispatchScan(sqlMode, probe) == sqlMode \/ probe = "due"
+DispatchClaimable == accepted \/ redisReceipt = "SQL"
+DispatchWithLegacyWork ==
+    /\ (DispatchClaimable => DispatchScan(FALSE, "due"))
+    /\ \A probe \in {"due", "empty", "error"} :
+         /\ DispatchScan(TRUE, probe)
+         /\ (DispatchScan(FALSE, probe) => probe = "due")
 WaitForConfirmationConsumer == ready => soldJoined
 LeaseFailureCannotIssue == reply = "LEASE_UNAVAILABLE" => ~accepted
 LeaseFailureAllowsReplay == (~queued /\ accepted) => ENABLED (WorkerUnavailable /\ reply' = "REPLAY")

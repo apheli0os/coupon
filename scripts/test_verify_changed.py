@@ -145,3 +145,15 @@ class ChangeVerificationTest(unittest.TestCase):
         for check in ['scripts/verify_changed.py', 'scripts/check_project_content.py --staged', 'git write-tree']:
             self.assertLess(ship.index(check), ship.index('git commit -m'))
         self.assertLess(ship.index('scripts/check_project_content.py --outgoing'), ship.index('git push -u'))
+
+    def test_ship_requires_explicit_merge_permission_and_resets_previous_approval(self):
+        ship = (vc.ROOT / 'scripts/ai-ship.ps1').read_text(encoding='utf8')
+        self.assertIn('[switch]$AutoMerge,', ship)
+        self.assertIn('if ($AutoMerge -and $NoAutoMerge)', ship)
+        self.assertIn("if (-not $AutoMerge) { $create += '--draft' }", ship)
+        self.assertLess(ship.index('--disable-auto'), ship.index('git push -u'))
+        self.assertLess(ship.index('gh pr list'), ship.index('git commit -m'))
+        manual = ship.index('if (-not $AutoMerge) {', ship.index('gh @create'))
+        self.assertLess(ship.index('return', manual), ship.index('gh pr ready'))
+        self.assertIn('gh pr merge $prUrl --auto --squash --match-head-commit $head', ship)
+        self.assertEqual(1, ship.count('--auto --squash'))

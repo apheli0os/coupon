@@ -190,6 +190,65 @@ class AsyncMerchantPaymentTest {
                 """));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 3, 8, 9, 10})
+    void mixedReplayOnlyPostsTheLockedPendingSubset(int replayed) {
+        var bulk = merchant(true);
+        var rows = fresh(10, 700);
+        if (replayed > 0) {
+            assertEquals(replayed, bulk.postCapturedBatch(rows.subList(0, replayed)));
+        }
+        dialect.statements = 0;
+        assertEquals(10 - replayed, bulk.postCapturedBatch(rows));
+        assertEquals(replayed == 10 ? 1 : 5, dialect.statements);
+        dialect.statements = 0;
+        assertEquals(0, bulk.postCapturedBatch(rows));
+        assertEquals(1, dialect.statements);
+        assertEquals(10, count("order_payment_ledger WHERE state='PAID'"));
+        assertEquals(10, count("seckill_order WHERE status=1 AND event_flags=3"));
+        assertEquals(10, count("local_channel_charge WHERE next_attempt IS NULL"));
+        int pending = 10 - replayed;
+        int batchedOrders = (replayed > 1 ? replayed : 0) + (pending > 1 ? pending : 0);
+        int batches = (replayed > 1 ? 1 : 0) + (pending > 1 ? 1 : 0);
+        assertEquals(batchedOrders, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        assertEquals(batches, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+    }
+
+    @Test
+    void mixedReplayWithConflictingAmountFallsBackBeforeAnyBulkWrite() {
+        var rows = fresh(4, 1000);
+        var bulk = merchant(true);
+        assertEquals(1, bulk.postCapturedBatch(rows.subList(0, 1)));
+        db.update("UPDATE local_channel_charge SET captured_amount=1 WHERE user_id=1002");
+        assertEquals(2, bulk.postCapturedBatch(rows));
+        assertEquals(3, count("order_payment_ledger WHERE state='PAID'"));
+        assertEquals(1, count("order_payment_ledger WHERE user_id=1002 AND state='REFUND_PENDING'"));
+        assertEquals(1, count("seckill_order WHERE user_id=1002 AND status=2 AND event_flags=5"));
+        assertEquals(0, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        assertEquals(0, bulk.postCapturedBatch(rows));
+        assertEquals(4, count("order_payment_ledger"));
+    }
+
+    @Test
+    void mixedReplayPreservesCommittedRowsAndRollsBackThePendingSubset() {
+        var rows = fresh(4, 900);
+        var bulk = merchant(true);
+        assertEquals(1, bulk.postCapturedBatch(rows.subList(0, 1)));
+        db.update("UPDATE seckill_order SET event_flags=0 WHERE user_id=904");
+        db.execute("ALTER TABLE local_channel_charge ADD CONSTRAINT keep_retry CHECK(user_id<>902 OR next_attempt IS NOT NULL)");
+        assertThrows(RuntimeException.class, () -> bulk.postCapturedBatch(rows));
+        assertEquals(1, count("seckill_order WHERE user_id=904 AND status=1 AND event_flags=0"));
+        assertEquals(1, count("order_payment_ledger WHERE state='PAID'"));
+        assertEquals(3, count("seckill_order WHERE status=3 AND event_flags=1"));
+        assertEquals(3, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(0, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        db.execute("ALTER TABLE local_channel_charge DROP CONSTRAINT keep_retry");
+        assertEquals(3, bulk.postCapturedBatch(rows));
+        assertEquals(1, count("seckill_order WHERE user_id=904 AND status=1 AND event_flags=0"));
+        assertEquals(4, count("order_payment_ledger WHERE state='PAID'"));
+        assertEquals(3, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+    }
+
     @Test
     void bulkPostingFallsBackForReplaysWrongOwnerReversalsAndPriceConflicts() {
         var rows = fresh(5, 300);

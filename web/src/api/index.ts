@@ -59,9 +59,13 @@ function couponOperation(key: string, signal: AbortSignal, purchaseSession: Purc
   }
 }
 
-export async function claimCoupon(templateId: string, key: string, signal: AbortSignal, session: PurchaseSession) {
+export async function claimCoupon(
+  templateId: string, key: string, signal: AbortSignal, session: PurchaseSession, awaitDelivery = false,
+) {
+  const operation = couponOperation(key, signal, session)
   const response = await requestEnvelope<unknown>({
-    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/requests`, method: 'post', ...couponOperation(key, signal, session),
+    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/requests`, method: 'post', ...operation,
+    params: awaitDelivery ? { ...operation.params, awaitDelivery: true } : operation.params,
   })
   if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
   throw new RequestFailure('领取回执格式或状态无效', response.status)
@@ -116,7 +120,7 @@ export const pageMyCoupons = (params: UserCouponPageQuery, signal: AbortSignal, 
 export const listMyCoupons = (status?: number) => request<UserCoupon[]>({
   url: '/api/coupon/my', method: 'get', params: status === undefined ? {} : { status },
 })
-export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string },
+export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string; userCouponId?: string },
   signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
   request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data, signal, purchaseSession })
 export const useCoupon = (data: { userCouponId: string; orderId: string; orderAmount?: number }) =>
@@ -189,7 +193,8 @@ export async function seckillReceipt(activityId: string, requestId: string, sign
 export const listOrders = (params: OrderListQuery, allOrders: boolean, session: OrderSession) => request<OrderListPage>({
   ...session.config, url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,
 })
-export const getOrder = (orderId: string, signal: AbortSignal, purchaseSession: PurchaseSession) => request<SeckillOrder>({
+export const getOrder = (orderId: string, signal: AbortSignal, purchaseSession: PurchaseSession, awaitPosting = false) => request<SeckillOrder>({
+  params: awaitPosting ? { awaitPosting: true, includePayment: true } : undefined,
   url: `/api/orders/${encodeURIComponent(orderId)}`, method: 'get', signal, purchaseSession, suppressErrorToast: true,
 })
 async function checkoutWrite<T>(config: Parameters<typeof requestEnvelope>[0]): Promise<T> {

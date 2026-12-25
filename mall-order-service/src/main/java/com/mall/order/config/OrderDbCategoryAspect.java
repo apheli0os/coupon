@@ -35,6 +35,7 @@ public final class OrderDbCategoryAspect {
             + " || execution(* com.mall.order.service.OrderService.exists(..))"
             + " || execution(* com.mall.order.service.OrderService.outstandingStockCountForCutover(..))"
             + " || execution(* com.mall.order.service.LocalPayments.detail(..))"
+            + " || execution(* com.mall.order.service.LocalPaymentTransactions.detailInSnapshot(..))"
             + " || execution(* com.mall.order.service.LocalPayments.statement(..))")
     public Object aroundRead(ProceedingJoinPoint pjp) throws Throwable {
         return context.call(OrderDbCategory.READ, pjp::proceed);
@@ -53,10 +54,11 @@ public final class OrderDbCategoryAspect {
             + " || execution(* com.mall.order.service.LocalPayments.payWithReceipt(..))"
             + " || execution(* com.mall.order.service.LocalPayments.deliver(..))"
             + " || execution(* com.mall.order.service.LocalPayments.refund(..))"
-            + " || execution(* com.mall.order.service.LocalPaymentTransactions.*(..))")
+            + " || (execution(* com.mall.order.service.LocalPaymentTransactions.*(..))"
+            + " && !execution(* com.mall.order.service.LocalPaymentTransactions.detailInSnapshot(..)))")
     public Object aroundPay(ProceedingJoinPoint pjp) throws Throwable {
         PaymentPhase phase = switch (pjp.getSignature().getName()) {
-            case "capture", "captureConfirmed", "captureForDelivery" -> PaymentPhase.CAPTURE;
+            case "capture", "captureConfirmed", "captureForDelivery", "tryConfirmedCapture" -> PaymentPhase.CAPTURE;
             case "captureBatch", "captureConfirmedBatch", "captureForDeliveryBatch" -> PaymentPhase.CAPTURE_BATCH;
             case "apply", "postCapturedBatch" -> PaymentPhase.APPLY;
             case "requestRefund" -> PaymentPhase.REQUEST_REFUND;

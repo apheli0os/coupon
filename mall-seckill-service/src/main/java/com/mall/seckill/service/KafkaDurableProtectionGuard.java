@@ -98,6 +98,10 @@ public class KafkaDurableProtectionGuard {
     }
 
     private void registerMetrics(MeterRegistry metrics) {
+        Gauge.builder("mall.seckill.kafka_durable.activity_partitions", this,
+                guard -> guard.activityPartitions).register(metrics);
+        Gauge.builder("mall.seckill.kafka_durable.topic_partitions", this,
+                guard -> guard.expectedPartitions).register(metrics);
         Gauge.builder("mall.seckill.kafka_durable.protection.healthy", this,
                 guard -> guard.isProtected() ? 1 : 0).register(metrics);
         Gauge.builder("mall.seckill.kafka_durable.protection.min_isr", this,

@@ -6,8 +6,10 @@ Buyers == 1..4
 Slots == 1..3
 MaxLogLen == 3
 
-BuyerLane(u) == u % 2
-SlotLane(s) == (s - 1) % 2
+LoadedWidth == Cardinality(Lanes)
+ASSUME LoadedWidth \in {1, 2, 4, 8} /\ Lanes = 0..(LoadedWidth - 1)
+BuyerLane(u) == u % LoadedWidth
+SlotLane(s) == (s - 1) % LoadedWidth
 PartitionOf(l) == l
 
 VARIABLES redisOwner, redisBuyer, slotVer, log, nextOffset, winners, quarantined, released, crashed, misroutedInjected

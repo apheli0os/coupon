@@ -321,6 +321,88 @@ for (const changeAccount of [false, true]) {
 
 const capturedOrder = (id, status = 3) => ({ status: 200, data: { code: 0, data: { orderId: id, userId: 'A', status } } })
 
+test('a fresh capture refreshes before the usual pending interval without increasing the poll budget', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(Math, 'random', () => 0)
+  const view = fixture(t, () => capturedOrder('42', 3))
+  await view.openOrder('42', 'captured')
+  for (const [i, delay] of [100, 1400, 1500, 3000].entries()) {
+    t.mock.timers.tick(delay - 1)
+    await settle()
+    assert.equal(view.calls.length, i + 1)
+    t.mock.timers.tick(1)
+    await settle()
+    assert.equal(view.calls.length, i + 2)
+  }
+  t.mock.timers.tick(10000)
+  await settle()
+  assert.equal(view.calls.length, 5)
+  assert.equal(view.order.value.status, 3)
+  assert.deepEqual(view.calls[0].params, { awaitPosting: true, includePayment: true })
+  assert.ok(view.calls.slice(1).every(call => !call.params?.awaitPosting))
+  assert.ok(view.calls.every(call => call.method === 'get'))
+})
+
+test('a valid capture cannot regress to unpaid during replica lag or apply a different buyer response', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(Math, 'random', () => 0)
+  const view = fixture(t, n => n <= 3 ? pendingOrder('42') : capturedOrder('42', 1))
+  await view.openOrder('42')
+  await view.openOrder('42', 'captured')
+  assert.equal(view.order.value.status, 3)
+  t.mock.timers.tick(100)
+  await settle()
+  assert.equal(view.order.value.status, 3)
+  t.mock.timers.tick(1400)
+  await settle()
+  assert.equal(view.order.value.status, 1)
+  assert.deepEqual(view.refreshes, ['A'])
+  assert.equal(view.calls.length, 4)
+})
+
+test('capture poll stops on crossed order ownership and cancellation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = fixture(t, n => {
+    const reply = capturedOrder('42', n === 2 ? 1 : 3)
+    if (n === 2) reply.data.data.userId = 'B'
+    return reply
+  })
+  await view.openOrder('42', 'captured')
+  t.mock.timers.tick(200)
+  await settle()
+  assert.equal(view.order.value.userId, 'A')
+  assert.equal(view.order.value.status, 3)
+  assert.equal(view.calls.length, 2)
+  t.mock.timers.tick(3000)
+  await settle()
+  assert.equal(view.calls.length, 2)
+  await view.openOrder('42', 'captured')
+  view.cancelDetail()
+  t.mock.timers.tick(3000)
+  await settle()
+  assert.equal(view.calls.length, 3)
+  assert.deepEqual(view.refreshes, [])
+})
+
+test('capture read through gateway fallback stays on normal pacing', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const view = fixture(t, n => n === 1 ? fallback : capturedOrder('42', n === 2 ? 3 : 1))
+  const open = view.openOrder('42', 'captured')
+  await settle()
+  t.mock.timers.tick(3000)
+  await open
+  assert.equal(view.calls.length, 2)
+  assert.deepEqual(view.calls[0].params, { awaitPosting: true, includePayment: true })
+  assert.equal(view.calls[1].params?.awaitPosting, undefined)
+  t.mock.timers.tick(1499)
+  await settle()
+  assert.equal(view.calls.length, 2)
+  t.mock.timers.tick(1)
+  await settle()
+  assert.equal(view.calls.length, 3)
+  assert.equal(view.order.value.status, 1)
+})
+
 test('status 3 order polls with a finite budget and stops without error when still pending', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const view = fixture(t, () => capturedOrder('42', 3))

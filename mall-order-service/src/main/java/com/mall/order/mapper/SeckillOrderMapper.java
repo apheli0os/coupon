@@ -1,6 +1,7 @@
 package com.mall.order.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.mall.order.domain.dto.CheckoutOrderView;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
@@ -78,30 +79,23 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     List<SeckillOrder> pendingEvents(@Param("flags") int flags, @Param("after") String after,
             @Param("through") String through, @Param("limit") int limit);
 
-    @Select("SELECT event_flags FROM seckill_order WHERE event_flags IN (1,2,3,4,5) LIMIT 1")
-    Integer firstPendingFlag();
+    @Select("""
+            SELECT order_id, user_id, activity_id, quantity, stock_bucket, create_time, coupon_id, pay_time, event_flags
+            FROM seckill_order WHERE event_flags IN (1,2,3,4,5)
+            ORDER BY event_flags, order_id LIMIT #{limit}
+            """)
+    List<SeckillOrder> pendingEventWindow(int limit);
 
     @Select("SELECT order_id FROM seckill_order WHERE event_flags=#{flags} ORDER BY order_id DESC LIMIT 1")
     String lastPendingOrder(int flags);
 
-    @Select("""
-            <script>SELECT order_id, user_id FROM seckill_order
-            WHERE (event_flags &amp; #{flag}) != 0 AND order_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
-            AND user_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.userId}</foreach>
-            ORDER BY order_id FOR UPDATE SKIP LOCKED</script>
-            """)
+    @Select("<script>SELECT order_id, user_id FROM seckill_order "
+            + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS
+            + "ORDER BY order_id FOR UPDATE SKIP LOCKED</script>")
     List<SeckillOrder> lockAcknowledgeableEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
-    @Update("""
-            <script>UPDATE seckill_order SET event_flags = event_flags - #{flag}
-            WHERE (event_flags &amp; #{flag}) != 0 AND order_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.orderId}</foreach>
-            AND user_id IN
-            <foreach collection="orders" item="order" open="(" separator="," close=")">#{order.userId}</foreach>
-            </script>
-            """)
+    @Update("<script>UPDATE seckill_order SET event_flags = event_flags - #{flag} "
+            + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS + "</script>")
     int acknowledgeEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
     /** 优先返回有效订单（status=0/1），若全部取消则返回最新一条取消单 */
@@ -160,12 +154,22 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
         }
     }
 
-    String OWNED_WITH_CHARGE = "SELECT o.order_id, o.user_id, o.activity_id, o.product_code, o.merchant_id, "
+    String OWNED_ORDER_FIELDS = "SELECT o.order_id, o.user_id, o.activity_id, o.product_code, o.merchant_id, "
             + "o.product_name, o.seckill_price, o.quantity, o.total_amount, o.coupon_id, o.discount_amount, "
-            + "o.pay_amount, o.stock_bucket, o.status, o.stock_restored, o.event_flags, o.create_time, o.pay_time, "
-            + "(c.order_id IS NOT NULL) AS charged "
+            + "o.pay_amount, o.stock_bucket, o.status, o.stock_restored, o.event_flags, o.create_time, o.pay_time, ";
+
+    @Select(OWNED_ORDER_FIELDS
+            + "l.user_id AS posting_user, l.order_id AS posting_order, l.captured_amount AS posting_amount, "
+            + "l.paid_at AS posted_at, l.refunded_amount AS reversed_amount, l.refunded_at AS reversed_at, "
+            + "l.state AS posting_state, l.reason AS posting_reason "
+            + "FROM seckill_order o LEFT JOIN order_payment_ledger l "
+            + "ON l.user_id = o.user_id AND l.order_id = #{orderId} "
+            + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}")
+    CheckoutOrderView checkoutView(@Param("orderId") String orderId, @Param("userId") long userId);
+
+    String OWNED_WITH_CHARGE = OWNED_ORDER_FIELDS + "(c.order_id IS NOT NULL) AS charged "
             + "FROM seckill_order o "
-            + "LEFT JOIN local_channel_charge c ON c.user_id = #{userId} AND c.order_id = #{orderId} "
+            + "LEFT JOIN local_channel_charge c ON c.user_id = o.user_id AND c.order_id = #{orderId} "
             + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";
 
     @Select(OWNED_WITH_CHARGE)
@@ -301,6 +305,25 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
             "WHERE order_id = #{orderId} AND user_id = #{userId} AND status = 0 AND create_time > " + PAYMENT_CUTOFF)
     int pay(@Param("orderId") String orderId, @Param("userId") long userId);
 
+    @Update("""
+            <script>
+            UPDATE seckill_order SET status=3
+            WHERE order_id=#{orderId} AND user_id=#{userId}
+            AND CAST(order_id AS BINARY)=CAST(#{orderId} AS BINARY)
+            AND status=0 AND total_amount &gt;= 0
+            <choose>
+              <when test="couponId == null">
+                AND coupon_id IS NULL AND COALESCE(pay_amount, total_amount)=#{amount}
+              </when>
+              <otherwise>
+                AND coupon_id=#{couponId} AND pay_amount=#{amount} AND pay_amount &lt;= total_amount
+              </otherwise>
+            </choose>
+            AND create_time &gt;
+            """ + PAYMENT_CUTOFF + "</script>")
+    int markConfirmedCapture(@Param("orderId") String orderId, @Param("userId") long userId,
+                             @Param("amount") BigDecimal amount, @Param("couponId") Long couponId);
+
     @Update("UPDATE seckill_order SET status=3 WHERE order_id=#{orderId} AND user_id=#{userId} " +
             "AND status=0 AND create_time > " + PAYMENT_CUTOFF)
     int markCaptured(@Param("orderId") String orderId, @Param("userId") long userId);
@@ -308,6 +331,11 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Update("<script>UPDATE seckill_order FORCE INDEX (PRIMARY) SET status=3 "
             + "WHERE status=0 AND create_time &gt; " + PAYMENT_CUTOFF + " AND " + PAYMENT_BATCH_KEYS + "</script>")
     int markCapturedBatch(@Param("orders") List<Delivery> orders);
+
+    @Select("SELECT active_flag FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId} "
+            + "AND status=3 AND CAST(order_id AS BINARY)=CAST(#{orderId} AS BINARY) AND create_time > " + PAYMENT_CUTOFF)
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    Integer confirmedActiveWithinDeadline(@Param("orderId") String orderId, @Param("userId") long userId);
 
     @Select("SELECT active_flag FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId} AND status=3")
     Integer capturedActiveFlag(@Param("orderId") String orderId, @Param("userId") long userId);
@@ -374,10 +402,16 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
 
     record BatchCouponBind(String orderId, long userId, long couponId, BigDecimal discountAmount, BigDecimal payAmount) { }
 
-    @Update("UPDATE seckill_order " +
-            "SET coupon_id = #{couponId}, discount_amount = #{discountAmount}, pay_amount = #{payAmount} " +
-            "WHERE order_id = #{orderId} AND user_id = #{userId} AND status = 0 AND coupon_id IS NULL " +
-            "AND create_time > " + PAYMENT_CUTOFF)
+    String COUPON_ASSIGNMENT = "UPDATE seckill_order "
+            + "SET coupon_id = #{couponId}, discount_amount = #{discountAmount}, pay_amount = #{payAmount} "
+            + "WHERE order_id = #{orderId} AND user_id = #{userId} AND status = 0 AND coupon_id IS NULL "
+            + "AND create_time > " + PAYMENT_CUTOFF;
+
+    @Update(COUPON_ASSIGNMENT + " AND NOT EXISTS (SELECT 1 FROM local_channel_charge "
+            + "WHERE user_id = #{userId} AND order_id = #{orderId})")
+    int applyCouponIfUncharged(BatchCouponBind bind);
+
+    @Update(COUPON_ASSIGNMENT)
     int applyCoupon(
             @Param("orderId") String orderId,
             @Param("userId") Long userId,

@@ -100,12 +100,32 @@ Single(i, kind) ==
               /\ UNCHANGED <<charged, bound, writes>>
     /\ UNCHANGED <<fifo, active, batch, uncertain>>
 
+GuardedSingle(i, chargeShard, activeNow, replyLost) ==
+    /\ phase[i] = "single"
+    /\ LET k == OrderOf(i) IN
+           IF chargeShard # ShardOfTicket(i) \/ ~activeNow \/ k \in charged THEN
+               UNCHANGED vars
+           ELSE
+               /\ charged' = charged \cup {k}
+               /\ writes' = [writes EXCEPT ![k] = @ + 1]
+               /\ phase' = SetPhase({i}, IF replyLost THEN "unknown" ELSE "done")
+               /\ uncertain' = IF replyLost THEN uncertain \cup {i} ELSE uncertain
+               /\ UNCHANGED <<bound, fifo, active, batch>>
+
+GuardedDebitStaysLocal ==
+    [][\A i \in Tickets :
+        (phase[i] = "single" /\ phase'[i] # "single" /\ charged' # charged) =>
+           /\ charged' \ charged = {OrderOf(i)}
+           /\ {ShardOf(k) : k \in charged' \ charged} = {ShardOfTicket(i)}
+           /\ (phase'[i] = "unknown" => i \in uncertain')]_vars
+
 Next ==
     \/ \E s \in Shards : Promote(s)
     \/ \E s \in Shards, extra \in {0, 1} : Take(s, extra)
     \/ \E s \in Shards, kind \in {"charge", "bind"}, outcome \in {"ack", "fallback", "lostAck"} :
            CommitShard(s, kind, outcome)
     \/ \E i \in Tickets, kind \in {"charge", "bind"} : Single(i, kind)
+    \/ \E i \in Tickets, s \in Shards, activeNow, lost \in BOOLEAN : GuardedSingle(i, s, activeNow, lost)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
@@ -140,4 +160,25 @@ ExpiryRouting ==
         /\ ExpiredUpdates(keys, Orders \ charged) = keys \ charged
         /\ \A s \in Shards :
             (s \in TargetShards(keys)) <=> (\E k \in keys : ShardOf(k) = s)
+
+OrderRef(k) == IF k \in {1, 2, 3} THEN 1 ELSE 2
+OwnedKeys == {<<k, OrderRef(k)>> : k \in Orders}
+JoinedPayments(buyer, ref) ==
+    LET shardKeys == {key \in OwnedKeys : ShardOf(key[1]) = ShardOf(buyer)}
+        scoped == {key \in shardKeys : key[1] = buyer /\ key[2] = ref}
+    IN {key \in scoped : key[1] \in charged}
+CheckoutFields(buyer, ref) ==
+    IF OrderRef(buyer) = ref
+    THEN [owner |-> buyer, payments |-> JoinedPayments(buyer, ref)]
+    ELSE [owner |-> 0, payments |-> {}]
+CheckoutMatchesOwner ==
+    \A k \in Orders :
+      LET details == CheckoutFields(k, OrderRef(k))
+      IN /\ details.owner = k
+         /\ \A payment \in details.payments :
+             payment[1] = details.owner /\ payment[2] = OrderRef(k) /\ payment[1] \in charged
+JoinedReadMatchesOwnedLookup ==
+    \A buyer \in Orders : \A ref \in {1, 2} :
+        JoinedPayments(buyer, ref) =
+            IF buyer \in charged /\ OrderRef(buyer) = ref THEN {<<buyer,ref>>} ELSE {}
 ====

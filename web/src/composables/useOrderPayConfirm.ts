@@ -17,7 +17,7 @@ export function useOrderPayConfirm(
   order: Ref<SeckillOrder | null>,
   loading: Ref<boolean>,
   actions: {
-    refreshOrder: (orderId: string) => Promise<void>
+    refreshOrder: (orderId: string, receipt?: 'captured') => Promise<void>
     refreshList: () => Promise<void>
     onBeforeConfirm?: () => void
     onNotify?: (kind: 'success' | 'warning' | 'error', text: string) => void
@@ -70,6 +70,21 @@ export function useOrderPayConfirm(
     clearDialog()
   }
 
+  async function refreshPayment(id: string, outcome: 'captured' | 'settled' | 'unknown') {
+    const refreshList = async () => actions.refreshList()
+    const refreshOrder = async () => {
+      if (!disposed && session.current() && order.value?.orderId === id) {
+        await actions.refreshOrder(id, outcome === 'captured' ? 'captured' : undefined)
+      }
+    }
+    const results = await Promise.allSettled([refreshList(), refreshOrder()])
+    if (disposed || !session.current() || outcome === 'unknown' || results.every(result => result.status === 'fulfilled')) return
+    if (order.value?.orderId === id && isOwnPending(order.value)) {
+      order.value = { ...order.value, status: outcome === 'captured' ? 3 : 1 }
+    }
+    notify('warning', '支付回执已确认，订单刷新未完成。请稍后查询原订单，请勿重复支付。')
+  }
+
   async function confirmPay() {
     const snap = snapshot.value
     if (disposed || !snap || paying.value || loading.value || !session.current()) return
@@ -99,10 +114,7 @@ export function useOrderPayConfirm(
       } else {
         notify('success', '支付成功')
       }
-      await Promise.all([
-        actions.refreshList(),
-        order.value?.orderId === snap.orderId ? actions.refreshOrder(snap.orderId) : undefined,
-      ])
+      await refreshPayment(snap.orderId, receipt?.merchantStatus === 'PENDING' ? 'captured' : 'settled')
     } catch (error) {
       if (disposed || !session.current()) return
       const kind = classifyCheckoutFailure(error)
@@ -121,10 +133,7 @@ export function useOrderPayConfirm(
       } else {
         notify('warning', '支付结果未确认，正在刷新原订单核对状态，请勿重复支付。')
       }
-      await Promise.all([
-        actions.refreshList(),
-        order.value?.orderId === snap.orderId ? actions.refreshOrder(snap.orderId) : undefined,
-      ])
+      await refreshPayment(snap.orderId, 'unknown')
     } finally {
       if (!disposed) paying.value = false
     }

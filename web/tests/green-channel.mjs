@@ -341,6 +341,25 @@ test('confirmation amount accepts exact DECIMAL(12,2) values and rejects fractio
   }
 })
 
+test('the first checkout view only reuses a settled ledger for this exact buyer, amount and order', () => {
+  const order = makeOrder({ status: 1, couponId: userCouponId, payAmount: 68.5 })
+  const payment = { orderId: order.orderId, state: 'PAID', reason: 'SETTLED', capturedAmount: 68.5,
+    paidAt: '2026-12-20T00:01:00', refundedAmount: 0 }
+  const inspect = (entry = payment, patch = {}, user = buyer) =>
+    payConfirm.verifiedCheckoutPosting({ ...order, ...patch, payment: entry }, user)
+  assert.equal(inspect(), payment)
+  assert.equal(inspect(payment, {}, 'someone-else'), null)
+  for (const edit of [{ state: 'REFUNDED' }, { orderId: 'foreign' }, { reason: 'ORDER_CLOSED' },
+    { capturedAmount: '68.50' }, { capturedAmount: 68.55 }, { paidAt: '' }, { paidAt: 123 },
+    { refundedAt: 'now' }, { refundedAmount: 0.01 }]) {
+    assert.equal(inspect({ ...payment, ...edit }), null)
+  }
+  for (const edit of [{ status: 0 }, { status: 3 }, { status: 2 }, { payAmount: null }, { couponId: 'invalid' }]) {
+    assert.equal(inspect(payment, edit), null)
+  }
+  assert.equal(inspect(null), null)
+})
+
 test('payConfirm handles legacy null payAmount only without coupon and rejects bound coupon missing amount', () => {
   assert.deepEqual(
     payConfirm.buildPayConfirmedPayload({ payAmount: null, totalAmount: 88.5, couponId: undefined }),
@@ -492,6 +511,8 @@ test('green channel expedites on explicit click, re-quotes without auto-binding,
   assert.equal(h.calls[0].key, originalKey)
   assert.equal(h.calls[0].bodyText, '')
   assert.deepEqual(h.calls[0].params, { orderId: 'ORD-2026-AB12', preferReceipt: 'true' })
+  const quote = h.calls.find(c => c.path === '/api/coupon/quote')
+  assert.deepEqual(JSON.parse(quote.bodyText), { orderId: 'ORD-2026-AB12', userCouponId })
   assert.equal(h.calls.filter(c => c.path.endsWith('/apply-coupon')).length, 0)
   assert.equal(order.value.couponId, undefined)
   assert.equal(green.status.value, 'ready')
@@ -845,6 +866,28 @@ test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty da
     assert.equal(refreshes.length, before + 1)
     assert.equal(listRefreshes.length, before + 1)
   }
+})
+
+test('an acknowledged debit remains confirmed when list or detail refresh fails', async t => {
+  const h = setupHarness(t, () => jsonResponse({ orderId: 'ORD-2026-AB12', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' }))
+  const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
+  const page = h.scope.run(() => useOrderSession(h.auth))
+  const updates = []
+  const notices = []
+  const pay = h.scope.run(() => useOrderPayConfirm(page.session, order, ref(false), {
+    refreshOrder: async (id, reason) => { updates.push([id, reason]); throw new Error('unavailable') },
+    refreshList: async () => { throw new Error('unavailable') },
+    onNotify: (kind, text) => notices.push([kind, text]),
+  }))
+  assert.equal(pay.requestPayConfirm(), true)
+  await pay.confirmPay()
+  assert.equal(h.calls.length, 1)
+  assert.deepEqual(updates, [['ORD-2026-AB12', 'captured']])
+  assert.match(notices[0][1], /已扣款/)
+  assert.ok(notices.every(([kind, text]) => kind !== 'error' && !text.includes('支付结果未确认')))
+  assert.equal(order.value.status, 3)
+  assert.equal(pay.requestPayConfirm(), false)
+  assert.equal(pay.paying.value, false)
 })
 
 test('late PENDING payment receipt after account switch or dispose is ignored without toast or refresh', async t => {

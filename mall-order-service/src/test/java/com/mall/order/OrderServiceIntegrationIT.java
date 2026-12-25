@@ -129,7 +129,10 @@ class OrderServiceIntegrationIT {
         registry.add("mall.local-payments.retry-ms", () -> "3600000");
         registry.add("mall.order.payment.combined-read", () -> "true");
         registry.add("mall.order.payment.combined-capture", () -> "true");
+        registry.add("mall.order.payment.guarded-capture-percent", () -> "100");
         registry.add("mall.order.payment.async-posting", () -> "true");
+        registry.add("mall.order.payment.merchant-merge-poll", () -> "true");
+        registry.add("mall.order.payment.await-posting", () -> "true");
         registry.add("mall.order.payment.merchant-batch-size", () -> "8");
         registry.add("mall.order.payment.merchant-workers", () -> "1");
         registry.add("mall.order.kafka-durable.batch-redis", () -> "true");
@@ -1348,15 +1351,27 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
-    void versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed() {
+    void versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed(
+            @Autowired MeterRegistry meters,
+            @Autowired com.mall.order.controller.PostingReadController reads) throws Exception {
+        var captures = meters.get("mall.order.payment.capture.guarded.committed").counter();
+        double previous = captures.count();
         var row = new Delivery(910901L, "posting-it-confirmed");
         var amount = new BigDecimal("12.30");
         var confirmed = new ConfirmedPayment(amount, null);
         try {
             insertBatchPaymentOrder(row, 94901L, amount, amount);
             var receipt = orderService.payWithReceipt(row.orderId(), row.userId(), confirmed);
+            assertEquals(previous + 1, captures.count());
             assertEquals("CAPTURED", receipt.paymentStatus());
             assertEquals("PENDING", receipt.merchantStatus().name());
+            com.mall.common.context.UserContext.set(row.userId());
+            var firstRead = reads.ledger(row.orderId()).toCompletableFuture().get(10, TimeUnit.SECONDS).getData();
+            if (firstRead != null) {
+                assertEquals(row.orderId(), firstRead.orderId());
+                assertEquals(State.PAID, firstRead.state());
+                assertEquals(0, amount.compareTo(firstRead.capturedAmount()));
+            }
             await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
                 assertEquals(1, orderMapper.paymentStatus(row.orderId(), row.userId()));
                 var proof = paymentMapper.confirmation(row.userId(), row.orderId());
@@ -1367,11 +1382,23 @@ class OrderServiceIntegrationIT {
                         SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=? AND next_attempt IS NOT NULL
                         """, Integer.class, row.userId(), row.orderId()));
             });
+            var confirmedRead = reads.ledger(row.orderId()).toCompletableFuture().get(10, TimeUnit.SECONDS).getData();
+            assertEquals(State.PAID, confirmedRead.state());
+            var view = (com.mall.order.domain.dto.CheckoutOrderView) reads.checkout(row.orderId())
+                    .toCompletableFuture().get(10, TimeUnit.SECONDS).getData();
+            assertEquals(row.orderId(), view.getOrderId());
+            assertEquals(row.userId(), view.getUserId());
+            assertEquals(1, view.getStatus());
+            assertEquals(confirmedRead, view.getPayment());
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> localPayments.checkoutView(row.orderId(), row.userId() + 1)).getCode());
+            assertEquals(0, amount.compareTo(confirmedRead.capturedAmount()));
             assertEquals("PAID", orderService.payWithReceipt(row.orderId(), row.userId(), confirmed).merchantStatus().name());
             assertEquals(1, jdbcTemplate.queryForObject("""
                     SELECT COUNT(*) FROM order_payment_ledger WHERE user_id=? AND order_id=?
                     """, Integer.class, row.userId(), row.orderId()));
         } finally {
+            com.mall.common.context.UserContext.clear();
             jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
             deleteBatchPaymentOrders(row);
         }
@@ -1441,6 +1468,110 @@ class OrderServiceIntegrationIT {
                 jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
                 deleteBatchPaymentOrders(row);
             }
+        }
+    }
+
+    @Test
+    void guardedCaptureRechecksDatabaseTimeAfterWaitingForTheOrderLock(@Autowired MeterRegistry meters) throws Exception {
+        var row = new Delivery(910982L, "guarded-deadline-race");
+        var price = new BigDecimal("12.30");
+        var counter = meters.get("mall.order.payment.capture.guarded.rechecked").counter();
+        double previous = counter.count();
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            insertBatchPaymentOrder(row, 94982L, price, price);
+            jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW()-INTERVAL 892 SECOND WHERE order_id=?", row.orderId());
+            var future = transactions.execute(tx -> {
+                assertNotNull(orderMapper.lockConfirmedOrder(row.orderId(), row.userId()));
+                var pending = worker.submit(() -> orderService.payWithReceipt(
+                        row.orderId(), row.userId(), new ConfirmedPayment(price, null)));
+                await().pollInSameThread().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5))
+                        .until(() -> Integer.valueOf(1).equals(jdbcTemplate.queryForObject("""
+                                SELECT COUNT(*) FROM information_schema.processlist
+                                WHERE id <> CONNECTION_ID() AND command = 'Query'
+                                  AND info LIKE '%UPDATE seckill_order SET status=3%'
+                                  AND info LIKE ?
+                                """, Integer.class, "%" + row.orderId() + "%")));
+                await().pollInSameThread().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(12))
+                        .until(() -> !beforePaymentDeadline(row));
+                return pending;
+            });
+            assertNotNull(future);
+            var failure = assertThrows(ExecutionException.class, () -> future.get(10, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof BizException biz && biz.getCode() == ResultCode.ORDER_STATUS_INVALID.getCode());
+            assertEquals(previous + 1, counter.count());
+            assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+            assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+            assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
+    void guardedCaptureRejectsExistingChargeConflictAndKeepsOriginalEvidence() {
+        var row = new Delivery(910983L, "guarded-charge-conflict");
+        var price = new BigDecimal("12.30");
+        var other = new BigDecimal("9.60");
+        try {
+            insertBatchPaymentOrder(row, 94983L, price, price);
+            assertEquals(1, paymentMapper.capture(row.userId(), row.orderId(), other));
+            var failure = assertThrows(BizException.class, () -> orderService.payWithReceipt(
+                    row.orderId(), row.userId(), new ConfirmedPayment(price, null)));
+            assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(), failure.getCode());
+            assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+            assertEquals(0, other.compareTo(paymentMapper.charge(row.userId(), row.orderId()).capturedAmount()));
+            assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
+        } finally {
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
+    void guardedCouponUpdateObservesConcurrentChargeAndRefusesAWrongOwnerAndExpiredOrder() throws Exception {
+        var order = new Delivery(910457L, "guarded-bind-existing-charge");
+        var accepted = new Delivery(910458L, "guarded-bind-open");
+        var total = new BigDecimal("100.00");
+        var discount = new BigDecimal("10.00");
+        var price = total.subtract(discount);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            insertBatchPaymentOrder(order, 94727L, total, total);
+            var blocked = new SeckillOrderMapper.BatchCouponBind(order.orderId(), order.userId(), 811L, discount, price);
+            var future = transactions.execute(tx -> {
+                assertNotNull(orderMapper.lockConfirmedOrder(order.orderId(), order.userId()));
+                var result = worker.submit(() -> transactions.execute(inner -> {
+                    assertNotNull(orderMapper.lockConfirmedOrder(order.orderId(), order.userId()));
+                    return orderMapper.applyCouponIfUncharged(blocked);
+                }));
+                await().pollInSameThread().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5))
+                        .until(() -> waitingForSingleOrderLock(order));
+                assertEquals(1, paymentMapper.capture(order.userId(), order.orderId(), total));
+                return result;
+            });
+            assertNotNull(future);
+            assertEquals(0, future.get(10, TimeUnit.SECONDS));
+            assertNull(orderMapper.findOwned(order.orderId(), order.userId()).getCouponId());
+            assertEquals(total, paymentMapper.charge(order.userId(), order.orderId()).capturedAmount());
+            insertBatchPaymentOrder(accepted, 94728L, total, total);
+            var eligible = new SeckillOrderMapper.BatchCouponBind(accepted.orderId(), accepted.userId(), 812L, discount, price);
+            transactions.executeWithoutResult(tx -> {
+                assertNotNull(orderMapper.lockConfirmedOrder(accepted.orderId(), accepted.userId()));
+                assertEquals(0, orderMapper.applyCouponIfUncharged(new SeckillOrderMapper.BatchCouponBind(
+                        accepted.orderId(), order.userId(), 812L, discount, price)));
+                jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW()-INTERVAL 15 MINUTE WHERE order_id=?", accepted.orderId());
+                assertEquals(0, orderMapper.applyCouponIfUncharged(eligible));
+                jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW() WHERE order_id=?", accepted.orderId());
+                assertEquals(1, orderMapper.applyCouponIfUncharged(eligible));
+                assertEquals(0, orderMapper.applyCouponIfUncharged(eligible));
+            });
+            assertEquals(price, orderMapper.findOwned(accepted.orderId(), accepted.userId()).getPayAmount());
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(order, accepted);
         }
     }
 

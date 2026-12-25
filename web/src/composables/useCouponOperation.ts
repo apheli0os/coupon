@@ -58,6 +58,7 @@ function cancelRead(view: View) {
 export function useCouponOperation(
   kind: CouponKind, scope: () => Scope, settled: (receipt: CouponReceipt) => void,
   earlyRead = import.meta.env.VITE_COUPON_EARLY_RECEIPT === 'true',
+  awaitDelivery = import.meta.env.VITE_COUPON_AWAIT_DELIVERY === 'true',
 ) {
   const intent = shallowRef<CouponIntent>()
   const phase = computed(() => couponPhase(intent.value))
@@ -182,7 +183,8 @@ export function useCouponOperation(
       if (query || receipt || !current(view)) return receipt
       if (!restore(view) || !describesSameIntent(target, intent.value)) return null
     }
-    return claimCoupon(templateId, target.key, controller.signal, session)
+    return claimCoupon(templateId, target.key, controller.signal, session,
+      earlyRead && awaitDelivery && target.round === 1)
   }
 
   async function run(command: 'query' | 'submit', expected?: CouponIntent, delta?: number, automatic = false) {

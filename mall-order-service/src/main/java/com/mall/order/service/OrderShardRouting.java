@@ -46,6 +46,11 @@ public final class OrderShardRouting {
                 || Boolean.TRUE.equals(environment.getProperty(PROPERTY, Boolean.class, false));
     }
 
+    public static boolean combinedPaymentReadEnabled(Environment environment) {
+        return environment != null && shardGroupedEnabled(environment)
+                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+    }
+
     public static int databaseShard(long userId) {
         return Math.floorMod(Math.floorDiv(userId, 4L), 2);
     }

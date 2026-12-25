@@ -18,8 +18,13 @@ Init == /\ after = 0 /\ through = 0
         /\ locked = {} /\ contended = {}
         /\ scope \in {"disabled", "outbox"}
 Candidates == {i \in pending: i > after /\ (through = 0 \/ i <= through)}
-Page == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize}
-Ackable == (Page \cap available) \ locked
+CompleteWindow == after = 0 /\ ~blocked /\ Cardinality(pending) < PageSize
+FairPage == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize}
+Page == IF CompleteWindow THEN pending ELSE FairPage
+BuyerOrder == <<<<1, 1>>, <<5, 2>>, <<5, 1>>, <<1, 2>>>>
+Sent == Page \cap available
+SentKeys == {BuyerOrder[i] : i \in Sent}
+Ackable == {i \in pending : BuyerOrder[i] \in SentKeys} \ locked
 FullPage == Cardinality(Page) = PageSize
 Advance == IF ~FullPage
            THEN /\ after' = 0 /\ through' = 0
@@ -29,7 +34,7 @@ Advance == IF ~FullPage
                    ELSE /\ after' = MaxOf(Page) /\ through' = ceiling
 Scan == /\ scope # "idle" /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds + 1
         /\ Advance /\ \E confirmed \in SUBSET Ackable:
-            /\ delivered' = delivered \cup Ackable
+            /\ delivered' = delivered \cup Sent
             /\ acknowledged' = acknowledged \cup confirmed
             /\ pending' = pending \ confirmed
             /\ LET blockedPage == blocked \/ confirmed # Page
@@ -65,6 +70,8 @@ ScopeReleased == (scope = "outbox") ~> (scope = "idle")
 SweepOwnsScope == scanning /\ rounds < MaxRounds => scope # "idle"
 BoundedRounds == rounds \in 0..MaxRounds
 BlockedCursor == blocked => after # 0 /\ through # 0
+WindowPreservesProgress == Page = FairPage
+ExactOwnerAcknowledgment == Ackable \subseteq Sent
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
 SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}
 PendingRecorded == pending \cup acknowledged = IF inserted THEN Ids ELSE First

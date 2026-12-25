@@ -82,7 +82,7 @@ public interface LocalPaymentMapper {
     String DETAIL = "SELECT o.order_id AS owned_order_id, l.order_id AS ledger_order_id, l.captured_amount, "
             + "l.paid_at, l.refunded_amount, l.refunded_at, l.state, l.reason "
             + "FROM seckill_order o LEFT JOIN order_payment_ledger l "
-            + "ON l.user_id = #{userId} AND l.order_id = #{orderId} "
+            + "ON l.user_id = o.user_id AND l.order_id = #{orderId} "
             + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";
     String CAPTURE_IF_PAYABLE = "INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
             + "SELECT user_id, order_id, #{amount}, NOW(6) + INTERVAL 5 SECOND "
@@ -133,6 +133,16 @@ public interface LocalPaymentMapper {
             VALUES(#{userId}, #{orderId}, #{amount}, NOW(6) + INTERVAL 5 SECOND)
             """)
     int capture(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
+
+    @Insert("""
+            INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt)
+            SELECT user_id, order_id, COALESCE(pay_amount, total_amount), NOW(6) + INTERVAL 5 SECOND
+            FROM seckill_order
+            WHERE order_id=#{orderId} AND user_id=#{userId}
+            AND CAST(order_id AS BINARY)=CAST(#{orderId} AS BINARY)
+            AND status=3 AND active_flag=1 AND create_time >
+            """ + SeckillOrderMapper.PAYMENT_CUTOFF)
+    int captureMarkedOrder(@Param("userId") long userId, @Param("orderId") String orderId);
 
     @Insert(CAPTURE_IF_ABSENT)
     int captureIfAbsent(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);

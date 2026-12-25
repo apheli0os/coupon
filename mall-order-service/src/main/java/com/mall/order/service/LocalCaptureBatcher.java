@@ -58,6 +58,11 @@ final class LocalCaptureBatcher {
     private final LocalPaymentTransactions transactions;
     private final Map<ShardKey, Lane> lanes = new HashMap<>();
     private final boolean enabled;
+    private final int guardedPercent;
+    private final Timer guardedDuration;
+    private final Timer lockedDuration;
+    private final Counter guardedCommit;
+    private final Counter guardedRecheck;
     private final boolean sharded;
     private final int workers;
     private final long waitMillis;
@@ -75,7 +80,9 @@ final class LocalCaptureBatcher {
     LocalCaptureBatcher(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry) {
         this(transactions, OrderShardRouting.shardGroupedEnabled(environment)
                         && environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false),
-                OrderShardRouting.sharded(environment), registry, WAIT_MILLIS, configuredWorkers(environment));
+                OrderShardRouting.sharded(environment), registry, WAIT_MILLIS, configuredWorkers(environment),
+                OrderShardRouting.shardGroupedEnabled(environment)
+                        ? environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) : 0);
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis) {
@@ -88,6 +95,11 @@ final class LocalCaptureBatcher {
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
                         MeterRegistry registry, long waitMillis, int workers) {
+        this(transactions, enabled, sharded, registry, waitMillis, workers, 0);
+    }
+
+    private LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
+                                MeterRegistry registry, long waitMillis, int workers, int guardedPercent) {
         if (workers != 1 && workers != 2) {
             throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         }
@@ -97,6 +109,15 @@ final class LocalCaptureBatcher {
         this.transactions = transactions;
         this.enabled = enabled;
         this.sharded = sharded;
+        if (guardedPercent < 0 || guardedPercent > 100) {
+            throw new IllegalArgumentException("mall.order.payment.guarded-capture-percent must be in 0..100");
+        }
+        this.guardedPercent = guardedPercent;
+        registry.gauge(METRIC + "guarded.percent", this, batcher -> batcher.guardedPercent);
+        guardedDuration = registry.timer(METRIC + "single.duration", "strategy", "guarded");
+        lockedDuration = registry.timer(METRIC + "single.duration", "strategy", "locked");
+        guardedCommit = registry.counter(METRIC + "guarded.committed");
+        guardedRecheck = registry.counter(METRIC + "guarded.rechecked");
         this.workers = enabled ? workers : 0;
         this.waitMillis = waitMillis;
         registry.gauge(METRIC + "enabled", this, batcher -> batcher.enabled ? 1.0 : 0.0);
@@ -175,10 +196,34 @@ final class LocalCaptureBatcher {
             transactions.captureConfirmed(userId, orderId, confirmation.payAmount(), confirmation.couponId());
             result = null;
         } else {
-            result = transactions.captureForDelivery(userId, orderId, confirmation);
+            result = captureSingle(userId, orderId, confirmation);
         }
         count(singles, 1);
         return result;
+    }
+
+    static boolean inGuardedCohort(long userId, int percent) {
+        return userId > 0 && Math.floorMod(userId, 100) * 37 % 100 < percent;
+    }
+
+    private PostingAction captureSingle(long userId, String orderId, ConfirmedPayment confirmation) {
+        boolean guarded = inGuardedCohort(userId, guardedPercent);
+        long started = System.nanoTime();
+        try {
+            if (guarded) {
+                if (transactions.tryConfirmedCapture(userId, orderId, confirmation)) {
+                    count(guardedCommit, 1);
+                    return PostingAction.PUBLISH;
+                }
+                count(guardedRecheck, 1);
+            }
+            return transactions.captureForDelivery(userId, orderId, confirmation);
+        } finally {
+            try {
+                (guarded ? guardedDuration : lockedDuration).record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+            } catch (RuntimeException ignored) {
+            }
+        }
     }
 
     private synchronized Turn enqueue(Ticket ticket) {

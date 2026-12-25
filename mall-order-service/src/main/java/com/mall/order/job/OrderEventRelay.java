@@ -42,7 +42,6 @@ public final class OrderEventRelay implements DisposableBean {
     private final Set<Integer> blockedSweeps = new HashSet<>();
     private final AtomicBoolean wakeScheduled = new AtomicBoolean();
     private volatile OrderDbContext dbContext;
-    private boolean idle;
     private final ExecutorService wakeExecutor = Executors.newSingleThreadExecutor(task -> {
         Thread worker = new Thread(task, "order-event-relay-wake");
         worker.setDaemon(true);
@@ -123,49 +122,49 @@ public final class OrderEventRelay implements DisposableBean {
     }
 
     @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
-    public synchronized void poll() {
-        sweep(true);
+    public void poll() {
+        publishPending();
     }
 
     public synchronized void publishPending() {
-        sweep(false);
-    }
-
-    private void sweep(boolean scheduled) {
         OrderDbContext context = dbContext;
         if (context != null) {
-            context.run(OrderDbCategory.OUTBOX, () -> publishPendingBody(scheduled));
+            context.run(OrderDbCategory.OUTBOX, this::publishPendingBody);
             return;
         }
-        publishPendingBody(scheduled);
+        publishPendingBody();
     }
 
-    private void publishPendingBody(boolean scheduled) {
-        if (scheduled && idle && orders.firstPendingFlag() == null) {
-            return;
-        }
-        idle = true;
-        try {
-            var scanning = new ArrayList<>(List.of(1, 2, 3, 4, 5));
-            for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
-                scanning = publishRound(scanning);
+    private void publishPendingBody() {
+        List<Integer> scanning = List.of(1, 2, 3, 4, 5);
+        if (cursors.isEmpty() && blockedSweeps.isEmpty()) {
+            List<SeckillOrder> window = orders.pendingEventWindow(pageSize);
+            if (window.isEmpty()) {
+                return;
             }
-        } catch (RuntimeException failure) {
-            idle = false;
-            throw failure;
+            if (window.size() < pageSize) {
+                var byFlag = new HashMap<Integer, List<SeckillOrder>>();
+                for (var row : window) {
+                    byFlag.computeIfAbsent(row.getEventFlags(), ignored -> new ArrayList<>()).add(row);
+                }
+                publishRound(scanning, byFlag);
+                return;
+            }
+        }
+        for (int round = 0; round < maxRounds && !scanning.isEmpty(); round++) {
+            scanning = publishRound(scanning, Map.of());
         }
     }
 
-    private ArrayList<Integer> publishRound(List<Integer> scanning) {
+    private List<Integer> publishRound(List<Integer> scanning, Map<Integer, List<SeckillOrder>> window) {
         var pageSizes = new HashMap<Integer, Integer>(scanning.size());
         var dispatches = new ArrayList<PendingDispatch>();
         for (int flags : scanning) {
-            var rows = nextPage(flags);
+            var rows = window.isEmpty() ? nextPage(flags) : window.getOrDefault(flags, List.of());
             pageSizes.put(flags, rows.size());
             if (rows.isEmpty()) {
                 continue;
             }
-            idle = false;
             for (Event event : Event.values()) {
                 if ((flags & event.flag) != 0) {
                     dispatches.add(new PendingDispatch(flags, event, rows.size(), dispatch(rows, event)));

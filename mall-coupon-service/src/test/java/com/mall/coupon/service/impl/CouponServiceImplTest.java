@@ -203,6 +203,103 @@ class CouponServiceImplTest {
     }
 
     @Test
+    void focusedQuoteUsesOneOwnedCouponAndThePersistedOrderWithoutLoadingTheWallet() {
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderId("focused");
+        input.setOrderAmount(new BigDecimal("10000.00"));
+        input.setUserCouponId("9007199254740997");
+        var order = new com.mall.common.message.OrderQueryResult();
+        order.setOrderId("focused");
+        order.setUserId(1001L);
+        order.setTotalAmount(BigDecimal.TEN);
+        order.setMerchantId(9L);
+        when(orderFeignClient.getOrder("focused", 1001L)).thenReturn(R.ok(order));
+        var owned = fixedCoupon(9007199254740997L, BigDecimal.ONE, BigDecimal.ZERO, LocalDateTime.now().plusHours(1));
+        owned.setMerchantId(9L);
+        when(userCouponMapper.selectByIdAndUser(owned.getId(), 1001L)).thenReturn(owned);
+        var result = couponService.quoteCoupons(input);
+        assertEquals(1, result.getAvailableCoupons().size());
+        assertEquals(owned.getId(), result.getAvailableCoupons().get(0).getUserCouponId());
+        assertEquals(new BigDecimal("9.00"), result.getAvailableCoupons().get(0).getPayAmount());
+        verify(userCouponMapper).selectByIdAndUser(owned.getId(), 1001L);
+        org.mockito.Mockito.verifyNoInteractions(userCouponCacheService);
+        owned.setMerchantId(8L);
+        var unavailable = couponService.quoteCoupons(input);
+        assertTrue(unavailable.getAvailableCoupons().isEmpty());
+        assertEquals(1, unavailable.getUnavailableCoupons().size());
+        order.setUserId(21L);
+        assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
+    }
+
+    @Test
+    void focusedQuoteExcludesForeignConsumedExpiredMissingAndWrongCouponRows() {
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderId("focused");
+        input.setUserCouponId("15");
+        var order = new com.mall.common.message.OrderQueryResult();
+        order.setOrderId("focused");
+        order.setUserId(1001L);
+        order.setTotalAmount(BigDecimal.TEN);
+        when(orderFeignClient.getOrder("focused", 1001L)).thenReturn(R.ok(order));
+        var future = LocalDateTime.now().plusHours(1);
+        var foreign = fixedCoupon(15L, BigDecimal.ONE, BigDecimal.ZERO, future);
+        foreign.setUserId(1002L);
+        var consumed = fixedCoupon(15L, BigDecimal.ONE, BigDecimal.ZERO, future);
+        consumed.setStatus(1);
+        var expired = fixedCoupon(15L, BigDecimal.ONE, BigDecimal.ZERO, future.minusDays(1));
+        var wrong = fixedCoupon(16L, BigDecimal.ONE, BigDecimal.ZERO, future);
+        when(userCouponMapper.selectByIdAndUser(15L, 1001L)).thenReturn(foreign, consumed, expired, wrong, null);
+        for (int attempt = 0; attempt < 5; attempt++) {
+            var quote = couponService.quoteCoupons(input);
+            assertTrue(quote.getAvailableCoupons().isEmpty());
+            assertTrue(quote.getUnavailableCoupons().isEmpty());
+        }
+        org.mockito.Mockito.verifyNoInteractions(userCouponCacheService);
+        org.mockito.Mockito.verify(userCouponMapper, org.mockito.Mockito.times(5)).selectByIdAndUser(15L, 1001L);
+    }
+
+    @Test
+    void selectedCouponPreservesTheFullWalletPriceButReturnsOnlyThatCandidate() throws Exception {
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderId("candidate");
+        var order = new com.mall.common.message.OrderQueryResult();
+        order.setOrderId("candidate");
+        order.setUserId(1001L);
+        order.setTotalAmount(new BigDecimal("199.99"));
+        when(orderFeignClient.getOrder("candidate", 1001L)).thenReturn(R.ok(order));
+        var expires = LocalDateTime.now().plusDays(1);
+        var wallet = java.util.stream.LongStream.rangeClosed(1, 1024)
+                .mapToObj(id -> fixedCoupon(id, BigDecimal.ONE, BigDecimal.ZERO, expires)).toList();
+        when(userCouponMapper.selectList(any())).thenReturn(wallet);
+        when(userCouponMapper.selectByIdAndUser(999L, 1001L)).thenReturn(wallet.get(998));
+        var all = couponService.quoteCoupons(input);
+        input.setUserCouponId("999");
+        var selected = couponService.quoteCoupons(input);
+        assertEquals(1024, all.getAvailableCoupons().size());
+        assertEquals(1, selected.getAvailableCoupons().size());
+        assertEquals(all.getAvailableCoupons().get(998), selected.getAvailableCoupons().get(0));
+        verify(userCouponCacheService).listUnusedCoupons(eq(1001L), any());
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        int fullBytes = json.writeValueAsBytes(all).length;
+        int selectedBytes = json.writeValueAsBytes(selected).length;
+        assertTrue(500L * selectedBytes < fullBytes);
+    }
+
+    @Test
+    void malformedFocusNeverFallsBackToWalletOrAnUnverifiedPrice() {
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderAmount(BigDecimal.TEN);
+        input.setUserCouponId("15");
+        assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
+        input.setOrderId("focused");
+        for (String invalid : List.of("", "0", "-3", "1.2", " 9", "+1", "012", "9223372036854775808")) {
+            input.setUserCouponId(invalid);
+            assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
+        }
+        org.mockito.Mockito.verifyNoInteractions(userCouponCacheService, userCouponMapper, orderFeignClient);
+    }
+
+    @Test
     void quoteCoupons_shouldSortAvailableByDiscountDescAndExpireAscWithUnavailableReasons() {
         LocalDateTime now = LocalDateTime.now();
         UserCoupon fixedEarlier = fixedCoupon(1L, new BigDecimal("20.00"), new BigDecimal("100.00"), now.plusDays(1));

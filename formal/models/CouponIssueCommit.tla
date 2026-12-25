@@ -184,5 +184,11 @@ CompletionHistory == [][
 EventuallyDelivered == []<>(ById(issuer) = done)
 RejectionPreservesExistingWork ==
   \A reason \in RejectionReasons : ENABLED RejectBeforeReservation(reason)
+PostCommitSignal == [][
+    \A i \in credited' \ credited :
+       /\ i \in wallet /\ i \in evicted
+       /\ i \notin pending'
+       /\ \E k \in Issued : issuer[k] = i /\ issuer'[k] = i
+]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
 ====

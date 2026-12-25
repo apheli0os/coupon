@@ -1,8 +1,9 @@
 ---- MODULE AdaptiveFeedback ----
 EXTENDS Naturals
 
-VARIABLES limit, base, previous, raisedAt, cooldown, slow, cutAt, decision
-vars == <<limit, base, previous, raisedAt, cooldown, slow, cutAt, decision>>
+VARIABLES limit, base, previous, raisedAt, cooldown, slow, cutAt, decision, phase
+control == <<limit, base, previous, raisedAt, cooldown, slow, cutAt, decision>>
+vars == <<control, phase>>
 Initial == 10
 Floor == 4
 Ceiling == 15
@@ -10,6 +11,7 @@ Target == 100
 Threshold == IF base * 3 > Target * 2 THEN (base * 3) \div 2 ELSE Target
 Better(rate, prior) == prior > 0 /\ rate * 100 >= prior * 103
 Init ==
+  /\ phase = "start"
   /\ limit = Initial /\ base = 0 /\ previous = 0 /\ raisedAt = 0
   /\ cooldown = 0 /\ slow = FALSE /\ cutAt = 0 /\ decision = "init"
 
@@ -45,11 +47,20 @@ Gap ==
   /\ decision' = "reset" /\ base' = 0 /\ slow' = FALSE /\ cooldown' = 0
   /\ previous' = 0 /\ cutAt' = 0 /\ raisedAt' = 0 /\ UNCHANGED limit
 
-Next ==
+PaymentStages ==
+    [start |-> "verified", verified |-> "authorized", authorized |-> "admission",
+     admission |-> "headers", headers |-> "complete", complete |-> "start"]
+ObservePayment ==
+    /\ phase' \in {PaymentStages[phase], "start"}
+    /\ UNCHANGED control
+
+ControlStep ==
   \/ Gap
   \/ \E ms \in {60, 90} : Learn(ms)
   \/ \E rate \in {100, 105}, ms \in {40, 120, 160, 220}, isolated \in BOOLEAN :
        Sample(rate, ms, isolated)
+
+Next == ObservePayment \/ (ControlStep /\ UNCHANGED phase)
 
 SparseGrowth(current, prior, clean) ==
     IF current < Initial /\ prior = 2 /\ clean
@@ -62,6 +73,10 @@ SparseRecoveryBound ==
             /\ (result > limit => clean /\ prior = 2 /\ result <= Initial)
             /\ (limit < Initial /\ clean /\ prior = 2 => result > limit)
 
+PaymentTimingOrder ==
+  [][(phase' # phase /\ phase' # "start") => phase' = PaymentStages[phase]]_vars
+ObservationDoesNotChangeLimits ==
+  [][phase' # phase => UNCHANGED control]_vars
 Bounds == limit \in Floor..Ceiling /\ Threshold \in Target..150 /\ cooldown \in 0..2
 NoDoubleCut == [][decision' = "isolate" => limit' = limit]_vars
 HoldAfterFlatGrowth ==

@@ -35,7 +35,12 @@ Refill(r, p) ==
      /\ outstanding' = [outstanding EXCEPT ![<<r, p>>] = @ - added]
      /\ last' = [gateway |-> "none", route |-> r, principal |-> p, outcome |-> "refill"]
 
+UnavailableOrRevoked(g, r, p) ==
+  /\ last' = [gateway |-> g, route |-> r, principal |-> p, outcome |-> "deny"]
+  /\ UNCHANGED <<tokens, outstanding>>
+
 Next ==
+  \/ \E g \in Gateways, r \in Routes, p \in Principals : UnavailableOrRevoked(g, r, p)
   \/ \E g \in Gateways, r \in Routes \cup {"unmatched"}, p \in Principals : Request(g, r, p)
   \/ \E r \in Routes, p \in Principals : Refill(r, p)
   \/ \E g \in Gateways : Request(g, "expedite", ExpediteBuyer)

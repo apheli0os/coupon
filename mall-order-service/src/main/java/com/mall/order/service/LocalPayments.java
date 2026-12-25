@@ -13,6 +13,7 @@ import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
 import com.mall.order.domain.dto.LocalPayment.Receipt;
 import com.mall.order.domain.dto.LocalPayment.State;
 import com.mall.order.domain.dto.LocalPayment.Statement;
+import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.service.LocalPaymentTransactions.PostingAction;
@@ -43,8 +44,7 @@ public class LocalPayments {
         this.payments = payments;
         this.orders = orders;
         captures = new LocalCaptureBatcher(transactions, environment, registry);
-        combinedPaymentRead = !OrderShardRouting.sharded(environment)
-                && environment.getProperty("mall.order.payment.combined-read", Boolean.class, false);
+        combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
     }
 
     @Autowired(required = false)
@@ -120,7 +120,14 @@ public class LocalPayments {
         return transactions.apply(userId, orderId, Event.REFUND, null);
     }
 
-    @Transactional(readOnly = true)
+    public SeckillOrder checkoutView(String orderId, long userId) {
+        SeckillOrder order = combinedPaymentRead ? orders.checkoutView(orderId, userId) : orders.findOwned(orderId, userId);
+        if (order == null || !orderId.equals(order.getOrderId()) || !Long.valueOf(userId).equals(order.getUserId())) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
+        return order;
+    }
+
     public Ledger detail(String orderId, long userId) {
         if (combinedPaymentRead) {
             DetailRead row = payments.detail(userId, orderId);
@@ -129,10 +136,7 @@ public class LocalPayments {
             }
             return row.ledger();
         }
-        if (orders.findOwned(orderId, userId) == null) {
-            throw new BizException(ResultCode.ORDER_NOT_FOUND);
-        }
-        return payments.ledger(userId, orderId);
+        return transactions.detailInSnapshot(orderId, userId);
     }
 
     @Transactional(readOnly = true)

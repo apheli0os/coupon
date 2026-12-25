@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.seckill.config.SeckillAdmissionProperties;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.DurableOrderPublisher;
 import org.junit.jupiter.api.AfterEach;
@@ -23,6 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -41,11 +43,61 @@ class AdmissionDispatchJobTest {
     private final KafkaTemplate<String, Object> broker = mock();
     private final DurableOrderPublisher publisher = new DurableOrderPublisher(broker, rows,
             new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
-    private final AdmissionDispatchJob job = new AdmissionDispatchJob(rows, new TransactionTemplate(manager), new ObjectMapper(), publisher);
+    private final AdmissionDispatchJob job = dispatcher(SeckillAdmissionProperties.Mode.SQL_DURABLE);
     private final AdmissionMapper.Dispatch order = new AdmissionMapper.Dispatch("original",
             "{\"orderId\":\"original\",\"userId\":12,\"activityId\":9,\"durableAdmission\":true,\"stockBucket\":-1}", false);
     private final List<AdmissionMapper.Dispatch> batch = List.of(order);
     private final String topic = CommonConstant.MQ_TOPIC_DURABLE_ORDER;
+
+    private AdmissionDispatchJob dispatcher(SeckillAdmissionProperties.Mode mode) {
+        return new AdmissionDispatchJob(rows, new TransactionTemplate(manager), new ObjectMapper(), publisher,
+                new SeckillAdmissionProperties(mode));
+    }
+
+    @Test
+    void redisModesAvoidEmptyLeaseTransactionsButStillDrainOlderSqlReceipts() {
+        for (var mode : List.of(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE, SeckillAdmissionProperties.Mode.REDIS_SHARDED)) {
+            dispatcher(mode).dispatch();
+        }
+        verify(rows, times(2)).hasDueDispatch();
+        verify(rows, never()).due(anyInt());
+        verifyNoInteractions(manager, broker);
+        when(rows.hasDueDispatch()).thenReturn(true);
+        when(rows.due(256)).thenReturn(batch);
+        when(broker.send(eq(topic), eq("original"), any())).thenReturn(CompletableFuture.completedFuture(null));
+        dispatcher(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE).dispatch();
+        var sequence = inOrder(manager, rows, broker);
+        sequence.verify(manager).getTransaction(any());
+        sequence.verify(rows).due(256);
+        sequence.verify(rows).lease(batch);
+        sequence.verify(manager).commit(any());
+        sequence.verify(broker).send(eq(topic), eq("original"), any());
+    }
+
+    @Test
+    void aProbeNeverClaimsTheRowOrReplacesTheLockingRead() {
+        var redisMode = dispatcher(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
+        when(rows.hasDueDispatch()).thenReturn(true);
+        when(rows.due(256)).thenReturn(List.of());
+        redisMode.dispatch();
+        verify(manager).commit(any());
+        verify(rows).due(256);
+        verify(rows, never()).lease(anyList());
+        verifyNoInteractions(broker);
+    }
+
+    @Test
+    void unavailableProbeLeavesWorkUntouchedAndSqlModeBypassesTheProbe() {
+        when(rows.hasDueDispatch()).thenThrow(new IllegalStateException("database unreachable"));
+        var redisMode = dispatcher(SeckillAdmissionProperties.Mode.REDIS_SHARDED);
+        assertThrows(IllegalStateException.class, redisMode::dispatch);
+        verifyNoInteractions(manager, broker);
+        when(rows.due(256)).thenReturn(List.of());
+        job.dispatch();
+        verify(rows, times(1)).hasDueDispatch();
+        verify(rows).due(256);
+        verify(manager).commit(any());
+    }
 
     @BeforeEach
     void transaction() {

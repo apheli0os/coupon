@@ -291,6 +291,14 @@ MatchedPayment ==
         (amount = 1 /\ paidEvent = 1 /\ ledger = "paid"
          /\ orderIdentity = "owned" /\ channel = "charged")
 
+ReadOwnLedger == IF orderIdentity = "owned" THEN ledger ELSE "missing"
+EmbeddedPosting == IF order = "paid" /\ ReadOwnLedger = "paid" THEN "settled" ELSE "absent"
+EmbeddedPostingConfirmed ==
+    EmbeddedPosting = "settled" => (orderIdentity = "owned" /\ channel = "charged" /\ paidEvent = 1)
+LookupRequiresPosting ==
+    /\ (ReadOwnLedger = "paid" => (order = "paid" /\ channel = "charged" /\ paidEvent = 1))
+    /\ (order = "debited" => ReadOwnLedger # "paid")
+
 AckDoesNotClearPending ==
     (asyncV2 /\ order = "debited" /\ acked) => nextAttempt \in {"due", "waiting"}
 

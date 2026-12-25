@@ -1,0 +1,555 @@
+const http = require('node:http');
+const { createHmac } = require('node:crypto');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { createTimeline, evaluateSteadyState } = require('./steady-state.cjs');
+
+const gatewayPort = 23180;
+const target = process.env.CHECKOUT_SCALE === 'true';
+const inflightLimit = target ? 8192 : 512;
+const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
+const id = v => typeof v === 'string' && /^[1-9]\d{0,18}$/.test(v);
+const round = n => Number(n.toFixed(3));
+const jitter = (seed, attempt) => Math.abs((seed * 2654435761 + attempt * 1013904223) | 0) % 1000 / 1000;
+const increment = (map, key) => { map[key] = (map[key] ?? 0) + 1; };
+
+function credential(userId, role = 'USER') {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const iat = Math.floor(Date.now() / 1000);
+  const data = encode({ alg: 'HS512' }) + '.' + encode({ sub: String(userId), userId, role, iat, exp: iat + 900, jti: 'load-' + userId });
+  return data + '.' + createHmac('sha512', process.env.JWT_SECRET).update(data).digest('base64url');
+}
+
+function request(token, path, method = 'GET', key, body) {
+  const headers = { Authorization: 'Bearer ' + token };
+  if (key) headers['Idempotency-Key'] = key;
+  const payload = body && JSON.stringify(body);
+  if (payload) {
+    headers['Content-Type'] = 'application/json';
+    headers['Content-Length'] = Buffer.byteLength(payload);
+  }
+  return new Promise((resolve, reject) => {
+    const req = http.request({ hostname: '127.0.0.1', port: gatewayPort, path, method, headers, agent,
+      signal: AbortSignal.timeout(3000) }, res => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', chunk => { text += chunk; });
+      res.on('error', () => reject(new Error('read_error')));
+      res.on('end', () => {
+        let json;
+        try { json = JSON.parse(text); } catch { json = {}; }
+        const code = Number.isInteger(json?.code) ? json.code : 'invalid';
+        if (res.statusCode === 503 && json?.admission === 'NOT_FORWARDED') return reject(new Error('not_forwarded'));
+        if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(new Error('http_' + res.statusCode + '_' + code));
+        resolve(json.data);
+      });
+    });
+    req.on('error', e => reject(new Error(e.name === 'AbortError' ? 'timeout' : 'network')));
+    req.end(payload);
+  });
+}
+
+async function setup(first, total, seconds) {
+  const token = credential(first - 1, 'ADMIN');
+  const time = delta => new Date(Date.now() + (28800 + delta) * 1000).toISOString().slice(0, 19).replace('T', ' ');
+  const publish = async (path, body) => {
+    const resource = path === '/api/coupon/templates' ? 'template' : 'activity';
+    const value = await request(token, path, 'POST', null, body)
+      .catch(e => { throw new Error('create_' + resource + '_' + e.message); });
+    if (!id(value)) throw new Error('invalid_resource');
+    await request(token, path + '/' + value + '/publish', 'POST')
+      .catch(e => { throw new Error('publish_' + resource + '_' + e.message); });
+    return value;
+  };
+  const template = await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
+    total, target: 0, perUserLimit: 1, startTime: time(-1200), endTime: time(7200) });
+  const activity = await publish('/api/seckill/activities', { name: 'Checkout ' + first, productCode: 'BENCH-' + first,
+    productName: 'Benchmark item', seckillPrice: 1, originalPrice: 10, totalStock: total, startTime: time(-60), endTime: time(seconds + 90) });
+  return { template, activity };
+}
+
+const receiptWaits = [800, 1600, 3200, 6000, 9000];
+
+function claimDelay(index, user, early) {
+  const base = receiptWaits[index];
+  const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0;
+  return base + shift + Math.floor(jitter(user * 31 + 7, index) * Math.min(250, base / 10));
+}
+
+async function claim(send, template, user, key) {
+  const path = '/api/coupon/claim/' + template;
+  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' ? '&awaitDelivery=true' : '';
+  let receipt = await send('claim', path + '/requests?receiptVersion=2' + wait, 'POST', key);
+  const coupon = receipt?.claimId;
+  const early = process.env.CHECKOUT_EARLY_RECEIPT === 'true';
+  for (let i = 0; i <= receiptWaits.length; i++) {
+    if (!id(coupon) || receipt?.claimId !== coupon || receipt.userCouponId !== coupon) throw new Error('claim_identity');
+    if (receipt.state === 'DELIVERED') return coupon;
+    if (receipt.state !== 'PENDING' || i === receiptWaits.length) throw new Error('delivery_incomplete');
+    await sleep(claimDelay(i, user, early));
+    receipt = await send('receipt', path + '/receipt?receiptVersion=2', 'GET', key);
+  }
+}
+
+async function buy(send, activity, user, key) {
+  const path = '/api/seckill/' + activity;
+  let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
+  const order = receipt?.orderId;
+  const seed = user * 31 + 19;
+  for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
+    await sleep(200 * (i + 1));
+    receipt = await send('admission', path + '/receipt?receiptVersion=2', 'GET', key);
+  }
+  if (!id(order) || receipt?.orderId !== order || receipt.protocolVersion !== 'redis-kafka-durable-v1'
+      || receipt.state !== 'KAFKA_DURABLE_ACCEPTED' || !Number.isInteger(receipt.partition) || receipt.partition < 0
+      || receipt.partition >= 8 || !/^\d+$/.test(String(receipt.offset)) || !/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(receipt.allocationToken)) {
+    throw new Error('order_receipt');
+  }
+  await sleep(200 + Math.floor(150 * jitter(seed, 0)));
+  for (let i = 0; i < 14; i++) {
+    const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order);
+    if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
+        || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
+    if (value?.orderId === order) return receipt;
+    if (i < 13) await sleep(Math.min(5000, 1000 * 2 ** i) + Math.floor(500 * jitter(seed, i + 1)));
+  }
+  throw new Error('order_incomplete');
+}
+
+async function bind(send, order, coupon) {
+  const path = '/api/orders/' + order;
+  const focused = process.env.CHECKOUT_FOCUSED_QUOTE === 'true';
+  const payload = focused ? { orderId: order, userCouponId: coupon } : { orderId: order };
+  const quote = await send('quote', '/api/coupon/quote', 'POST', null, payload);
+  if (focused && (quote?.availableCoupons?.length !== 1 || quote?.unavailableCoupons?.length !== 0)) {
+    throw new Error('focused_quote');
+  }
+  const choice = quote?.availableCoupons?.find(c => c.userCouponId === coupon);
+  if (Number(choice?.payAmount) !== 0.9 || Number(choice?.discountAmount) !== 0.1) throw new Error('price');
+  const applied = await send('apply', path + '/apply-coupon', 'POST', null, { userCouponId: coupon });
+  if (applied?.couponId !== coupon || Number(applied?.payAmount) !== 0.9) throw new Error('binding');
+}
+
+async function pay(send, order, coupon, captured) {
+  await bind(send, order, coupon);
+  return payBound(send, order, coupon, captured);
+}
+
+function checkPageOrder(value, order, buyer, statuses, coupon) {
+  if (!value || value.orderId !== order || value.userId !== String(buyer) || !statuses.includes(value.status)) {
+    throw new Error('wrong_page_order');
+  }
+  if (coupon && (value.couponId !== coupon || Number(value.payAmount) !== 0.9)) throw new Error('wrong_page_price');
+}
+
+async function pageList(send, label, order, buyer, statuses) {
+  const page = await send(label, '/api/orders');
+  if (page?.records?.length !== 1 || page.nextCursor != null) throw new Error('buyer_list');
+  checkPageOrder(page.records[0], order, buyer, statuses);
+}
+
+async function readTogether(first, second) {
+  const results = await Promise.allSettled([first, second]);
+  const failed = results.find(row => row.status !== 'fulfilled');
+  if (failed) throw failed.reason;
+  return results[1].value;
+}
+
+async function openPage(send, order, buyer) {
+  const detail = await readTogether(pageList(send, 'open_list', order, buyer, [0]),
+    send('open_detail', '/api/orders/' + order));
+  checkPageOrder(detail, order, buyer, [0]);
+  if (detail.couponId != null || Number(detail.totalAmount) !== 1) throw new Error('page_binding');
+}
+
+async function readPagePayment(send, order, coupon, config, pending) {
+  await readTogether(pageList(send, 'charge_list', order, config.buyer, [0, 1, 3]),
+    readPageDetail(send, order, coupon, config, pending));
+}
+
+async function readPageDetail(send, order, coupon, config, pending) {
+  const path = '/api/orders/' + order;
+  const started = performance.now();
+  const awaitQuery = pending ? '?awaitPosting=true' + (config.combined ? '&includePayment=true' : '') : '';
+  const detail = await send('charge_detail', path + awaitQuery);
+  checkPageOrder(detail, order, config.buyer, [0, 1, 3], coupon);
+  let current = detail;
+  if (current.status !== 1) {
+    const early = pending && performance.now() - started < 250;
+    const first = 100 + Math.floor(100 * jitter(config.buyer, 0));
+    const delays = early ? [first, 1500 - first, 1500, 3000] : [1500, 1500, 1500, 1500];
+    for (const delay of delays) {
+      const before = performance.now();
+      await config.pause(delay);
+      config.sleepMs += performance.now() - before;
+      current = await send('charge_retry', path);
+      checkPageOrder(current, order, config.buyer, [0, 1, 3], coupon);
+      if (current.status === 1) break;
+    }
+    if (current.status !== 1) throw new Error('pending_page');
+  }
+  const read = async () => {
+    if (config.combined && current === detail && pending && current.payment != null) {
+      assertPaidLedger(current.payment, order);
+      config.embedded = true;
+      return;
+    }
+    const ledger = await send('payment_lookup', path + '/payment');
+    assertPaidLedger(ledger, order);
+  };
+  if (current === detail) await read();
+  else await readTogether(pageList(send, 'settled_list', order, config.buyer, [1]), read());
+}
+
+async function payBound(send, order, coupon, captured, wait = process.env.CHECKOUT_AWAIT_POSTING === 'true', page = null) {
+  const path = '/api/orders/' + order;
+  const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null,
+    { expectedPayAmount: '0.90', expectedCouponId: coupon });
+  if (result?.orderId !== order || result.paymentStatus !== 'CAPTURED'
+      || !['PAID', 'PENDING'].includes(result.merchantStatus)) throw new Error('capture_identity');
+  captured();
+  if (page) return readPagePayment(send, order, coupon, page, result.merchantStatus === 'PENDING');
+  if (result.merchantStatus === 'PAID') return;
+  const deadline = performance.now() + 15000;
+  const schedule = [50, 100, 200, 400, 800, 1000, 1500, 2000, 2000, 2000, 2000, 2000];
+  for (const [index, delay] of schedule.entries()) {
+    const observe = wait && index === 0;
+    if (performance.now() + delay >= deadline) break;
+    if (!observe) await sleep(delay);
+    const ledger = await send('payment_lookup', path + '/payment' + (observe ? '?awaitPosting=true' : ''));
+    if (ledger == null) continue;
+    assertPaidLedger(ledger, order);
+    if (performance.now() < deadline) return;
+  }
+  throw new Error('posting_timeout');
+}
+
+function assertPaidLedger(ledger, order) {
+  if (!ledger || ledger.orderId !== order || ledger.state !== 'PAID' || ledger.reason !== 'SETTLED' || !ledger.paidAt
+      || ledger.refundedAt != null || Number(ledger.capturedAmount) !== 0.9 || ledger.refundedAmount == null
+      || Number(ledger.refundedAmount) !== 0) throw new Error('ledger');
+}
+
+async function readDuringWithdrawal(order, read, now, delay, ready) {
+  assertPaidLedger(await read(), order);
+  const start = now();
+  ready();
+  let last = start;
+  let seen = 0;
+  let consecutive = 0;
+  let maxGap = 0;
+  const failures = {};
+  while (now() - start < 30000) {
+    await delay(250);
+    try {
+      assertPaidLedger(await read(), order);
+      const elapsed = now();
+      maxGap = Math.max(maxGap, elapsed - last);
+      last = elapsed;
+      seen++;
+      consecutive++;
+    } catch (error) {
+      if (!/^(timeout|network|read_error|not_forwarded|http_50[0234]_[a-z0-9_]+)$/.test(error.message)) throw error;
+      increment(failures, error.message);
+      consecutive = 0;
+    }
+  }
+  const end = now();
+  return { seen, failures, consecutive, max_success_gap_ms: round(Math.max(maxGap, end - last)),
+    elapsed_ms: round(end - start) };
+}
+
+function distribution(values) {
+  values.sort((a, b) => a - b);
+  const at = p => round(values[Math.ceil(values.length * p) - 1]);
+  return { count: values.length, p50: at(0.5), p95: at(0.95), p99: at(0.99) };
+}
+
+async function enroll(send, ids, user, key) {
+  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key)]);
+  for (const item of pair) if (item.status === 'rejected') throw item.reason;
+  const { orderId, partition, offset, allocationToken } = pair[1].value;
+  return [user, orderId, pair[0].value, partition, String(offset), allocationToken];
+}
+
+function validateCohort(rows, first, count) {
+  if (!Array.isArray(rows) || rows.length !== count) throw new Error('missing_orders');
+  const orders = new Set();
+  const coupons = new Set();
+  for (const [i, row] of rows.entries()) {
+    if (!Array.isArray(row) || row.length !== 6 || row[0] !== first + i || !id(row[1]) || !id(row[2])
+        || orders.has(row[1]) || coupons.has(row[2])) throw new Error('invalid_orders');
+    orders.add(row[1]);
+    coupons.add(row[2]);
+  }
+}
+
+async function prepare(first, count, seconds) {
+  const prepRate = process.env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
+  const budget = Math.ceil(count / prepRate);
+  if (budget + seconds > 540) throw new Error('preparation_deadline');
+  const ids = await setup(first, count, seconds + budget + 60);
+  const rows = new Array(count);
+  const requests = {};
+  const started = performance.now();
+  let error;
+  const active = new Set();
+  for (let i = 0; i < count && !error; i++) {
+    const due = started + i * 1000 / prepRate;
+    while (performance.now() < due) await sleep(Math.max(1, due - performance.now()));
+    if (error) break;
+    if (active.size >= 128 || performance.now() - due > 1000) {
+      error = new Error('preparation_overload');
+      break;
+    }
+    const user = first + i;
+    const token = credential(user);
+    const send = async (key, ...args) => {
+      increment(requests, key);
+      try { return await request(token, ...args); }
+      catch (e) { throw new Error('prepare_' + key + '_' + e.message); }
+    };
+    const job = enroll(send, ids, user, 'checkout-' + ids.template + '-' + user)
+      .then(async row => {
+        await bind(send, row[1], row[2]);
+        rows[i] = row;
+      }).catch(e => { error ??= e; }).finally(() => active.delete(job));
+    active.add(job);
+  }
+  await Promise.all(active);
+  if (error) throw error;
+  validateCohort(rows, first, count);
+  return { ...ids, rows, requests, elapsed: round((performance.now() - started) / 1000) };
+}
+
+function stageShares(rows) {
+  if (rows.length === 0) return null;
+  const keys = ['ready', 'quote', 'apply', 'pay', 'postingWait', 'postingRead', 'other', 'checkout'];
+  const summarise = list => Object.fromEntries(keys.map(k => [k, round(list.reduce((total, r) => total + r[k], 0) / list.length)]));
+  const ordered = rows.slice().sort((a, b) => b.checkout - a.checkout);
+  const slow = ordered.slice(0, Math.max(1, Math.ceil(ordered.length / 100)));
+  return { samples: rows.length, mean: summarise(ordered), slowest_one_percent_mean: summarise(slow), slow_count: slow.length };
+}
+
+function captureStrategy(user, percent) {
+  if (!Number.isSafeInteger(user) || user <= 0 || !Number.isInteger(percent) || percent < 0 || percent > 100) {
+    throw new Error('capture_group');
+  }
+  return ((user % 100) * 37) % 100 < percent ? 'guarded' : 'locked';
+}
+
+function captureGroups(groups) {
+  return Object.fromEntries(Object.entries(groups).map(([key, values]) => {
+    const { launched, posted, captured, requests } = values;
+    return [key, { launched, posted, captured, attempts: requests.length,
+      pay_ms: requests.length ? distribution(requests) : null }];
+  }));
+}
+
+function readPolicy(index) {
+  if (!Number.isSafeInteger(index) || index < 0) throw new Error('invalid_buyer_index');
+  return (Math.floor(index / 8) + index) % 2 === 0 ? 'signal' : 'poll';
+}
+
+function postingTrials() {
+  const arm = () => ({ launched: 0, captured: 0, reads: 0, timings: [] });
+  return { poll: arm(), signal: arm() };
+}
+
+function postingSummary(trials) {
+  return Object.fromEntries(Object.entries(trials).map(([name, row]) => [name, {
+    launched: row.launched, captured: row.captured, posted: row.timings.length, reads: row.reads,
+    stages_ms: stageShares(row.timings),
+    confirmation_ms: row.timings.length ? distribution(row.timings.map(t => t.checkout)) : null,
+  }]));
+}
+
+async function drive(first, rate, seconds, ids, prepared = null) {
+  const percent = Number(process.env.CHECKOUT_CAPTURE_PERCENT ?? '0');
+  const groups = Object.fromEntries(['guarded', 'locked'].map(strategy =>
+    [strategy, { launched: 0, posted: 0, captured: 0, requests: [] }]));
+  if (prepared) validateCohort(prepared, first, rate * seconds);
+  const result = { ...ids, first, rate, seconds, planned: rate * seconds, launched: 0, late: 0, dropped: 0, peak: 0,
+    captured: 0, paid: 0, requests: {}, failures: {}, stages: {} };
+  const orders = new Set();
+  const coupons = new Set();
+  const active = new Set();
+  const samples = {};
+  const receipts = [];
+  const pageMode = process.env.CHECKOUT_PAGE_MODE;
+  const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
+  const pageSamples = { separate: [], combined: [] };
+  const pageAttempts = { separate: 0, combined: 0 };
+  if (pageRuns && prepared) throw new Error('invalid_page_setup');
+  const trials = prepared && process.env.CHECKOUT_POSTING_PAIR === 'true' ? postingTrials() : null;
+  const successful = [];
+  const launchLag = [];
+  const captureBins = Array(seconds).fill(0);
+  result.scope = prepared ? 'bound-payment' : 'journey';
+  result.inflight_limit = inflightLimit;
+  const timeline = createTimeline(seconds);
+  const epochStart = Date.now();
+  async function journey(user) {
+    const started = performance.now();
+    const policy = trials ? readPolicy(user - first) : null;
+    const trial = trials?.[policy];
+    if (trial) trial.launched++;
+    const group = groups[captureStrategy(user, percent)];
+    group.launched++;
+    const token = credential(user);
+    const key = 'checkout-' + ids.template + '-' + user;
+    const combined = pageMode === 'page-inline' || (pageMode === 'page-pair' && readPolicy(user - first) === 'signal');
+    if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
+    const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
+    const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
+    const send = async (label, ...args) => {
+      increment(result.requests, label);
+      timeline.recordHttp();
+      const before = performance.now();
+      try { return await request(token, ...args); }
+      catch (e) { throw new Error(label + '_' + e.message); }
+      finally {
+        const elapsed = performance.now() - before;
+        (samples[label] ??= []).push(elapsed);
+        if (label === 'pay') group.requests.push(elapsed);
+        if (label === 'payment_lookup') {
+          t.postingRead += elapsed;
+          if (trial) trial.reads++;
+        }
+        else if (label === 'bind_list') t.apply += elapsed;
+        else if (['quote', 'apply', 'pay'].includes(label)) t[label] += elapsed;
+      }
+    };
+    let paid = false;
+    try {
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key);
+      const [, orderId, coupon] = row;
+      if (coupons.has(coupon)) throw new Error('duplicate_coupon');
+      if (orders.has(orderId)) throw new Error('duplicate_order');
+      coupons.add(coupon);
+      orders.add(orderId);
+      if (!prepared) {
+        if (page) await openPage(send, orderId, user);
+        t.ready = performance.now() - started;
+        (samples.ready ??= []).push(t.ready);
+        await bind(send, orderId, coupon);
+        if (page) await pageList(send, 'bind_list', orderId, user, [0]);
+      }
+      let captureTime;
+      await payBound(send, orderId, coupon, () => {
+        captureTime = performance.now();
+        result.captured++;
+        group.captured++;
+        if (trial) trial.captured++;
+        const second = Math.floor((captureTime - timeline.start) / 1000);
+        if (second >= 0 && second < seconds) captureBins[second]++;
+      }, trial ? policy === 'signal' : undefined, page);
+      const finished = performance.now();
+      const posting = finished - captureTime;
+      (samples.posting ??= []).push(posting);
+      if (page) t.postingRead = Math.max(0, posting - page.sleepMs);
+      t.postingWait = Math.max(0, posting - t.postingRead);
+      t.checkout = finished - started;
+      t.other = t.checkout - t.ready - t.quote - t.apply - t.pay - posting;
+      successful.push(t);
+      if (trial) trial.timings.push(t);
+      if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
+      receipts.push(row);
+      result.paid++;
+      group.posted++;
+      (samples.checkout ??= []).push(t.checkout);
+      paid = true;
+    } catch (e) {
+      increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
+    } finally {
+      timeline.recordOutcome(paid ? 'paid' : 'failure');
+    }
+  }
+  const end = timeline.start + seconds * 1000;
+  for (let index = 0; index < result.planned; index++) {
+    const due = timeline.start + index * 1000 / rate;
+    while (performance.now() < due) await sleep(Math.max(1, due - performance.now()));
+    launchLag.push(performance.now() - due);
+    if (performance.now() - due > 100 || performance.now() >= end) {
+      result.late++;
+      timeline.recordSkipped();
+      continue;
+    }
+    if (active.size >= inflightLimit) {
+      result.dropped++;
+      timeline.recordSkipped();
+      continue;
+    }
+    timeline.recordArrival();
+    const job = journey(first + index).finally(() => active.delete(job));
+    active.add(job);
+    result.peak = Math.max(active.size, result.peak);
+    result.launched++;
+  }
+  while (performance.now() < end) await sleep(Math.max(1, end - performance.now()));
+  timeline.markCutoff();
+  result.captured_window = result.captured;
+  await Promise.all(active);
+  result.per_second = timeline.finish();
+  result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
+  result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
+  result.journey_ms = stageShares(successful);
+  result.capture_groups = captureGroups(groups);
+  if (trials) result.posting_groups = postingSummary(trials);
+  if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
+    key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
+      posting_ms: rows.length ? distribution(rows.map(x => x.posting)) : null },
+  ]));
+  result.capture_bins = captureBins;
+  result.launch_delay_ms = distribution(launchLag);
+  result.receipts = receipts;
+  return result;
+}
+
+function validPlan(first, rate, seconds, large, step) {
+  const cap = large ? 8192 : 640;
+  const stride = large ? 1000000 : 100000;
+  return Number.isInteger(first) && first >= 500000000 && first <= 600000000 - stride
+    && Number.isInteger(rate) && rate >= 1 && rate <= cap
+    && [1, 4, 20, 30, 60].includes(seconds) && rate * seconds < stride
+    && (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
+      || (step === 'observe' && rate === 1 && seconds === 1));
+}
+
+async function main() {
+  const [first, rate, seconds] = process.argv.slice(2).map(Number);
+  const step = process.argv[5] || 'journey';
+  if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
+      || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
+  if (step === 'observe') {
+    const row = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    if (row[0] !== first || !id(row[1])) throw new Error('probe_identity');
+    const token = credential(first);
+    const result = await readDuringWithdrawal(row[1], () => request(token, '/api/orders/' + row[1] + '/payment'),
+      () => performance.now(), sleep, () => process.stdout.write('ready\n'));
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
+  if (step === 'prepare') {
+    process.stdout.write(JSON.stringify(await prepare(first, rate * seconds, seconds)));
+    return;
+  }
+  if (!['journey', 'bound-payment'].includes(step)) throw new Error('workload');
+  const cohort = step === 'bound-payment' ? JSON.parse(require('node:fs').readFileSync(0, 'utf8')) : null;
+  if (step === 'bound-payment' && !Array.isArray(cohort?.rows)) throw new Error('missing_orders');
+  const ids = cohort ? { template: cohort.template, activity: cohort.activity } : await setup(first, rate * seconds, seconds);
+  if (!id(ids.template) || !id(ids.activity)) throw new Error('cohort');
+  const result = await drive(first, rate, seconds, ids, cohort?.rows ?? null);
+  result.template_closed = false;
+  try {
+    await request(credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
+    result.template_closed = true;
+  } catch { result.failures.template_close = 1; }
+  process.stdout.write(JSON.stringify(result));
+}
+
+if (require.main === module) main().catch(e => {
+  console.error(/^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'driver_failed');
+  process.exitCode = 1;
+}).finally(() => agent.destroy());
+
+module.exports = { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

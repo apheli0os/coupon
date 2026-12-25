@@ -102,12 +102,18 @@ public class CouponServiceImpl implements CouponService {
     @Override
     public CouponQuoteResponseDTO quoteCoupons(CouponQuoteRequestDTO dto) {
         long userId = UserContext.getRequired();
+        if (dto == null) {
+            throw new BizException(ResultCode.PARAM_ERROR);
+        }
+        Long selected = dto.selectedCouponId();
         QuoteOrder order = resolveQuoteOrder(dto, userId);
         if (order.amount() == null || order.amount().compareTo(BigDecimal.ZERO) <= 0) {
             throw new BizException(ResultCode.PARAM_ERROR, "订单金额必须大于 0");
         }
         LocalDateTime now = LocalDateTime.now();
-        List<UserCoupon> coupons = userCouponCacheService.listUnusedCoupons(userId, now);
+        List<UserCoupon> coupons = selected == null
+                ? userCouponCacheService.listUnusedCoupons(userId, now)
+                : selectedUnused(userId, selected, now);
         List<CouponQuoteItemVO> available = new ArrayList<>();
         List<CouponQuoteItemVO> unavailable = new ArrayList<>();
         if (coupons != null) {
@@ -122,6 +128,16 @@ public class CouponServiceImpl implements CouponService {
         unavailable.sort(Comparator.comparing(CouponQuoteItemVO::getExpireTime, expireOrder)
                 .thenComparing(CouponQuoteItemVO::getUserCouponId));
         return new CouponQuoteResponseDTO(available, unavailable);
+    }
+
+    private List<UserCoupon> selectedUnused(long userId, Long selected, LocalDateTime now) {
+        UserCoupon coupon = userCouponMapper.selectByIdAndUser(selected, userId);
+        if (coupon == null || !selected.equals(coupon.getId()) || !Long.valueOf(userId).equals(coupon.getUserId())
+                || !Integer.valueOf(CouponEnums.COUPON_UNUSED).equals(coupon.getStatus())
+                || coupon.getExpireTime() == null || !coupon.getExpireTime().isAfter(now)) {
+            return List.of();
+        }
+        return List.of(coupon);
     }
 
     private void evaluateCouponQuote(
@@ -166,9 +182,6 @@ public class CouponServiceImpl implements CouponService {
     }
 
     private QuoteOrder resolveQuoteOrder(CouponQuoteRequestDTO dto, long userId) {
-        if (dto == null) {
-            throw new BizException(ResultCode.PARAM_ERROR);
-        }
         if (dto.getOrderId() == null || dto.getOrderId().isBlank()) {
             return new QuoteOrder(dto.getOrderAmount(), dto.getProductCode(), null);
         }

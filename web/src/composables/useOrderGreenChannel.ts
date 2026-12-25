@@ -203,7 +203,7 @@ export function useOrderGreenChannel(
     notice.value = '优惠券已到账，正在重新试算当前订单金额…'
     busy.value = true
     try {
-      const quote = await quoteCoupons({ orderId: run.orderId }, run.controller.signal, run.session)
+      const quote = await quoteCoupons({ orderId: run.orderId, userCouponId: couponId }, run.controller.signal, run.session)
       if (!isCurrent(run)) return
       const available = quote?.availableCoupons?.find(item => item.userCouponId === couponId)
       if (available && isBindableQuote(available)) {

@@ -96,6 +96,9 @@ public class LatencyAdmissionGatewayFilterFactory
         KafkaBacklogGuard guard = config.checkBacklog ? backlogGuard.getIfAvailable() : null;
 
         return (exchange, chain) -> Mono.defer(() -> {
+            if ("order-confirmed-pay".equals(config.metricTag)) {
+                PaymentGatewayTiming.enteredAdmission(exchange);
+            }
             if (!config.enabled || !matches(config, exchange)) {
                 return chain.filter(exchange);
             }

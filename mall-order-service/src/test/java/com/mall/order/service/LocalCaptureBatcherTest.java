@@ -44,6 +44,45 @@ class LocalCaptureBatcherTest {
     private final CountDownLatch release = new CountDownLatch(1);
     private LocalCaptureBatcher batcher = new LocalCaptureBatcher(tx, true, metrics, 5000);
 
+    @Test
+    void guardedRolloutSpreadsSequentialBuyersAndKeepsTheSameBuyerOnOneStrategy() {
+        for (int percent : List.of(0, 1, 25, 50, 100)) {
+            int selected = 0;
+            for (long userId = 510000000; userId < 510000100; userId++) {
+                boolean guarded = LocalCaptureBatcher.inGuardedCohort(userId, percent);
+                assertEquals(guarded, LocalCaptureBatcher.inGuardedCohort(userId, percent));
+                if (guarded) {
+                    selected++;
+                }
+            }
+            assertEquals(percent, selected);
+        }
+        assertTrue(LocalCaptureBatcher.inGuardedCohort(Long.MAX_VALUE, 100));
+        assertFalse(LocalCaptureBatcher.inGuardedCohort(-1, 100));
+        for (var value : List.of("-1", "101")) {
+            var env = new MockEnvironment().withProperty("mall.order.payment.guarded-capture-percent", value);
+            assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
+        }
+    }
+
+    @Test
+    void guardedRolloutTimesBothStrategiesAndNeverRetriesUnknownWrites() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.guarded-capture-percent", "50");
+        var client = new LocalCaptureBatcher(tx, env, metrics);
+        var confirmed = new ConfirmedPayment(new BigDecimal("10.00"), null);
+        when(tx.tryConfirmedCapture(1L, "fast", confirmed)).thenReturn(true);
+        when(tx.tryConfirmedCapture(1L, "lost", confirmed)).thenThrow(new IllegalStateException("unknown commit"));
+        when(tx.captureForDelivery(2L, "slow", confirmed)).thenReturn(PostingAction.PUBLISH);
+        assertEquals(PostingAction.PUBLISH, client.captureForDelivery(1L, "fast", confirmed));
+        assertEquals(PostingAction.PUBLISH, client.captureForDelivery(2L, "slow", confirmed));
+        assertThrows(IllegalStateException.class, () -> client.captureForDelivery(1L, "lost", confirmed));
+        verify(tx, never()).tryConfirmedCapture(2L, "slow", confirmed);
+        verify(tx, never()).captureForDelivery(1L, "lost", confirmed);
+        verify(tx, never()).captureForDelivery(1L, "fast", confirmed);
+        assertEquals(2, metrics.timer("mall.order.payment.capture.single.duration", "strategy", "guarded").count());
+        assertEquals(1, metrics.timer("mall.order.payment.capture.single.duration", "strategy", "locked").count());
+    }
+
     @AfterEach
     void close() throws InterruptedException {
         release.countDown();

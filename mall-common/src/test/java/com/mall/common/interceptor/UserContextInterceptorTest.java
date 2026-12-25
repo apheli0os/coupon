@@ -40,6 +40,15 @@ class UserContextInterceptorTest {
     private final UserContextInterceptor interceptor =
             new UserContextInterceptor(jwtUtil, internalKey, null);
 
+    @Test
+    void asyncDispatchReleasesTheRequestThreadsIdentityAndMerchantBinding() {
+        UserContext.set(19L, "ADMIN", "binding");
+        interceptor.afterConcurrentHandlingStarted(new MockHttpServletRequest(), new MockHttpServletResponse(), new Object());
+        assertNull(UserContext.get());
+        assertNull(UserContext.merchantBinding());
+        assertFalse(UserContext.isAdmin());
+    }
+
     @AfterEach
     void tearDown() {
         UserContext.clear();

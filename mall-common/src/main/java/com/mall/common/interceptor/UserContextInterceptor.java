@@ -15,14 +15,14 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.server.PathContainer;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
-import org.springframework.web.servlet.HandlerInterceptor;
+import org.springframework.web.servlet.AsyncHandlerInterceptor;
 import org.springframework.web.util.UriUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 
 @Component
-public class UserContextInterceptor implements HandlerInterceptor {
+public class UserContextInterceptor implements AsyncHandlerInterceptor {
 
     private final JwtUtil jwtUtil;
     private final String internalKey;
@@ -159,6 +159,11 @@ public class UserContextInterceptor implements HandlerInterceptor {
     private String stripMatrix(String segment) {
         int semi = segment.indexOf(';');
         return semi >= 0 ? segment.substring(0, semi) : segment;
+    }
+
+    @Override
+    public void afterConcurrentHandlingStarted(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        UserContext.clear();
     }
 
     @Override

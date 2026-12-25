@@ -66,6 +66,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Logger;
 
@@ -169,6 +170,7 @@ class OrderShardedOptimizationTest {
             return sql
                     .replace("DATE_SUB(NOW(), INTERVAL 15 MINUTE)", "DATEADD('MINUTE',-15,NOW())")
                     .replace(" FORCE INDEX (PRIMARY)", "")
+                    .replace("(event_flags & ?)", "BITAND(event_flags, CAST(? AS INTEGER))")
                     .replace(" AS BINARY)", " AS VARBINARY)")
                     .replace("NOW(6) + INTERVAL 5 SECOND", "DATEADD('SECOND',5,NOW(6))")
                     .replace("NOW(6) + INTERVAL 30 SECOND", "DATEADD('SECOND',30,NOW(6))");
@@ -396,7 +398,97 @@ class OrderShardedOptimizationTest {
     }
 
     @Test
-    void idleOutboxProbeReachesAllEightTablesOnceInsteadOfFiveTimes() {
+    void guardedCaptureStaysOnOneDatabaseAndUsesThreeStatementsForEveryTable() {
+        var env = shardedOptimizedEnv().withProperty("mall.order.payment.guarded-capture-percent", "100");
+        var tx = paymentTx(env);
+        var client = new LocalPayments(tx, payments, orders, env, meters);
+        var sender = mock(com.mall.order.service.PaymentCapturePublisher.class);
+        org.springframework.test.util.ReflectionTestUtils.invokeMethod(client, "enableAsyncPosting", sender);
+        var expected = new ConfirmedPayment(PAY, 501L);
+        for (long userId = 1; userId <= 8; userId++) {
+            String id = "guarded-owned-" + userId;
+            insertOpenOrder(id, userId, 501L, PAY);
+            clearLogs();
+            var receipt = client.payWithReceipt(id, userId, expected);
+            assertEquals("PENDING", receipt.merchantStatus().name());
+            boolean first = OrderShardRouting.databaseShard(userId) == 0;
+            var statements = RecordingH2Driver.statements(first ? url0 : url1);
+            assertTrue(RecordingH2Driver.statements(first ? url1 : url0).isEmpty());
+            assertEquals(3, statements.size());
+            String table = "seckill_order_" + OrderShardRouting.tableShard(userId);
+            assertEquals(2, statements.stream().filter(sql -> sql.contains(table)).count());
+            assertTrue(statements.get(1).contains("local_channel_charge"));
+            assertEquals(3, orders.paymentStatus(id, userId));
+            assertEquals(0, payments.charge(userId, id).capturedAmount().compareTo(PAY));
+            assertEquals("PENDING", client.payWithReceipt(id, userId, expected).merchantStatus().name());
+            org.mockito.Mockito.verify(sender).publish(new Delivery(userId, id));
+        }
+        assertEquals(8.0, meters.get("mall.order.payment.capture.guarded.committed").counter().count());
+        assertEquals(8.0, meters.get("mall.order.payment.capture.guarded.rechecked").counter().count());
+        org.mockito.Mockito.verifyNoMoreInteractions(sender);
+    }
+
+    @Test
+    void guardedShardRollsBackTentativeStatusOnDuplicateAndInactiveConstraint() {
+        var tx = paymentTx(shardedOptimizedEnv());
+        var confirm = new ConfirmedPayment(PAY, 501L);
+        insertOpenOrder("guard-provider", 5L, 501L, PAY);
+        jdbc1.update("""
+                INSERT INTO local_channel_charge(user_id, order_id, captured_amount, captured_at)
+                VALUES (5, 'guard-provider', 60.00, NOW())
+                """);
+        assertFalse(tx.tryConfirmedCapture(5L, "guard-provider", confirm));
+        assertEquals(0, orders.paymentStatus("guard-provider", 5L));
+        assertEquals(new BigDecimal("60.00"), payments.charge(5L, "guard-provider").capturedAmount());
+        insertOpenOrder("guard-constraint", 2L, 501L, PAY);
+        jdbc0.execute("ALTER TABLE seckill_order_2 DROP COLUMN active_flag");
+        jdbc0.execute("ALTER TABLE seckill_order_2 ADD active_flag INT DEFAULT NULL");
+        assertFalse(tx.tryConfirmedCapture(2L, "guard-constraint", confirm));
+        assertEquals(0, orders.paymentStatus("guard-constraint", 2L));
+        assertNull(payments.charge(2L, "guard-constraint"));
+    }
+
+    @Test
+    void outboxAcknowledgesOnlyTheExactSentBuyerAndOrderAcrossShards() {
+        insertOpenOrder("same", 1, null, TOTAL);
+        insertOpenOrder("same", 5, null, TOTAL);
+        insertOpenOrder("other", 5, null, TOTAL);
+        List<SeckillOrder> sent = List.of(orders.findOwned("same", 1), orders.findOwned("other", 5));
+        clearLogs();
+        txTemplate.executeWithoutResult(status -> {
+            var locked = orders.lockAcknowledgeableEvents(1, sent);
+            assertEquals(List.of("1/same", "5/other"),
+                    locked.stream().map(o -> o.getUserId() + "/" + o.getOrderId()).sorted().toList());
+            assertEquals(2, orders.acknowledgeEvents(1, sent));
+        });
+        assertEquals(2, RecordingH2Driver.statements(url0).size());
+        assertEquals(2, RecordingH2Driver.statements(url1).size());
+        assertEquals(0, orders.findOwned("same", 1).getEventFlags());
+        assertEquals(0, orders.findOwned("other", 5).getEventFlags());
+        assertEquals(1, orders.findOwned("same", 5).getEventFlags());
+        assertEquals(0, orders.acknowledgeEvents(1, sent));
+    }
+
+    @Test
+    void fullOutboxPageCanLockAndAcknowledgeAcrossShards() {
+        var sent = java.util.stream.IntStream.range(0, 512).mapToObj(i -> {
+            var order = new SeckillOrder();
+            order.setOrderId("full-" + i);
+            order.setUserId(1L + i);
+            return order;
+        }).toList();
+        insertOpenOrder("full-0", 1, null, TOTAL);
+        insertOpenOrder("full-511", 512, null, TOTAL);
+        insertOpenOrder("full-511", 1, null, TOTAL);
+        txTemplate.executeWithoutResult(status -> {
+            assertEquals(2, orders.lockAcknowledgeableEvents(1, sent).size());
+            assertEquals(2, orders.acknowledgeEvents(1, sent));
+        });
+        assertEquals(1, orders.findOwned("full-511", 1).getEventFlags());
+    }
+
+    @Test
+    void idleAndActiveOutboxWindowsReachAllEightTablesOnceInsteadOfFiveTimes() {
         RecordingH2Driver.clear(url0);
         RecordingH2Driver.clear(url1);
         for (int flags = 1; flags <= 5; flags++) {
@@ -405,10 +497,78 @@ class OrderShardedOptimizationTest {
         assertEquals(40, RecordingH2Driver.statements(url0).size() + RecordingH2Driver.statements(url1).size());
         RecordingH2Driver.clear(url0);
         RecordingH2Driver.clear(url1);
-        org.junit.jupiter.api.Assertions.assertNull(orders.firstPendingFlag());
+        assertTrue(orders.pendingEventWindow(512).isEmpty());
         assertEquals(8, RecordingH2Driver.statements(url0).size() + RecordingH2Driver.statements(url1).size());
         jdbc1.update("INSERT INTO seckill_order_3(order_id,user_id,event_flags) VALUES ('late',7,5)");
-        assertEquals(5, orders.firstPendingFlag());
+        jdbc0.update("INSERT INTO seckill_order_1(order_id,user_id,event_flags) VALUES ('early',1,1),('done',9,0)");
+        clearLogs();
+        var pending = orders.pendingEventWindow(512);
+        assertEquals(8, RecordingH2Driver.statements(url0).size() + RecordingH2Driver.statements(url1).size());
+        assertEquals(List.of("early", "late"), pending.stream().map(SeckillOrder::getOrderId).toList());
+        assertEquals(List.of(1, 5), pending.stream().map(SeckillOrder::getEventFlags).toList());
+        assertEquals(List.of(1L, 7L), pending.stream().map(SeckillOrder::getUserId).toList());
+        assertEquals(1, orders.pendingEventWindow(1).size());
+    }
+
+    @Test
+    void checkoutProjectionReadsExactlyOneShardForEachBuyerAndNeverUsesTheAdjacentLedger() {
+        var env = shardedOptimizedEnv();
+        var service = new LocalPayments(paymentTx(env), payments, orders, env, meters);
+        for (long userId = 1; userId <= 8; userId++) {
+            String key = "checkout-view-" + userId;
+            insertOpenOrder(key, userId, null, TOTAL);
+            var jdbc = OrderShardRouting.databaseShard(userId) == 0 ? jdbc0 : jdbc1;
+            jdbc.update("UPDATE seckill_order_" + OrderShardRouting.tableShard(userId)
+                    + " SET status=1 WHERE user_id=? AND order_id=?", userId, key);
+            jdbc.update("""
+                    INSERT INTO order_payment_ledger(user_id,order_id,captured_amount,paid_at,state,reason)
+                    VALUES(?,?,80.00,NOW(),'PAID','SETTLED')
+                    """, userId + 8, key);
+            clearLogs();
+            var hidden = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(key, userId);
+            assertNull(hidden.getPayment());
+            assertReadRoute(userId, 1);
+            jdbc.update("UPDATE order_payment_ledger SET user_id=? WHERE order_id=?", userId, key);
+            clearLogs();
+            var mine = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(key, userId);
+            assertEquals(key, mine.getPayment().orderId());
+            assertEquals(TOTAL, mine.getPayment().capturedAmount());
+            assertReadRoute(userId, 1);
+        }
+    }
+
+    @Test
+    void joinedReadsUseOnlyTheOwnersTableAndNeverAttachAnotherBuyersLedgerOrCharge() {
+        var env = shardedOptimizedEnv();
+        var localPayments = new LocalPayments(paymentTx(env), payments, orders, env, meters);
+        for (long userId = 1; userId <= 8; userId++) {
+            String key = "owned-" + userId;
+            insertOpenOrder(key, userId, null, TOTAL);
+            var target = OrderShardRouting.databaseShard(userId) == 0 ? jdbc0 : jdbc1;
+            target.update("INSERT INTO local_channel_charge(user_id,order_id,captured_amount) VALUES(?,?,80.00)", userId + 8, key);
+            target.update("""
+                    INSERT INTO order_payment_ledger(user_id,order_id,captured_amount,paid_at,state,reason)
+                    VALUES(?,?,80.00,NOW(),'PAID','SETTLED')
+                    """, userId + 8, key);
+            clearLogs();
+            assertNull(localPayments.detail(key, userId));
+            assertFalse(orders.findOwnedWithCharge(key, userId).charged());
+            assertReadRoute(userId, 2);
+            long otherBuyer = userId + 8;
+            clearLogs();
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(),
+                    assertThrows(BizException.class, () -> localPayments.detail(key, otherBuyer)).getCode());
+            assertNull(orders.findOwnedWithCharge(key, otherBuyer));
+            assertReadRoute(otherBuyer, 2);
+        }
+    }
+
+    private void assertReadRoute(long userId, int expected) {
+        boolean first = OrderShardRouting.databaseShard(userId) == 0;
+        assertTrue(RecordingH2Driver.statements(first ? url1 : url0).isEmpty());
+        var calls = RecordingH2Driver.statements(first ? url0 : url1);
+        assertEquals(expected, calls.size());
+        assertTrue(calls.stream().allMatch(sql -> sql.contains("seckill_order_" + OrderShardRouting.tableShard(userId))));
     }
 
     @Test
@@ -447,7 +607,7 @@ class OrderShardedOptimizationTest {
 
         clearLogs();
         assertNull(localPayments.detail("d0-open", 9L));
-        assertEquals(2, RecordingH2Driver.statements(url0).size(), () -> String.join(" | ", RecordingH2Driver.statements(url0)));
+        assertEquals(1, RecordingH2Driver.statements(url0).size(), () -> String.join(" | ", RecordingH2Driver.statements(url0)));
         assertEquals(0, RecordingH2Driver.statements(url1).size());
         assertTrue(RecordingH2Driver.statements(url0).get(0).contains("seckill_order_1"));
         assertTrue(RecordingH2Driver.statements(url0).stream().noneMatch(sql -> sql.contains("seckill_order_0")
@@ -458,7 +618,7 @@ class OrderShardedOptimizationTest {
         assertNotNull(ledger);
         assertEquals(State.PAID, ledger.state());
         assertEquals(0, RecordingH2Driver.statements(url0).size());
-        assertEquals(2, RecordingH2Driver.statements(url1).size(), () -> String.join(" | ", RecordingH2Driver.statements(url1)));
+        assertEquals(1, RecordingH2Driver.statements(url1).size(), () -> String.join(" | ", RecordingH2Driver.statements(url1)));
         assertTrue(RecordingH2Driver.statements(url1).get(0).contains("seckill_order_1"));
 
         insertOpenOrder("d1-cap", 6L, 901L, PAY);
@@ -484,7 +644,7 @@ class OrderShardedOptimizationTest {
         assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
                 assertThrows(BizException.class, () -> service.applyCoupon("d1-pre", 14L, 999L)).getCode());
         assertEquals(0, RecordingH2Driver.statements(url0).size());
-        assertEquals(2, RecordingH2Driver.statements(url1).size(), () -> String.join(" | ", RecordingH2Driver.statements(url1)));
+        assertEquals(1, RecordingH2Driver.statements(url1).size(), () -> String.join(" | ", RecordingH2Driver.statements(url1)));
         assertTrue(RecordingH2Driver.statements(url1).get(0).contains("seckill_order_2"));
         verifyNoInteractions(unusedClient);
     }
@@ -576,6 +736,77 @@ class OrderShardedOptimizationTest {
                 || sql.contains("seckill_order_2") || sql.contains("seckill_order_3")));
         assertTrue(RecordingH2Driver.statements(url1).stream().noneMatch(sql -> sql.contains("seckill_order_0")
                 || sql.contains("seckill_order_2") || sql.contains("seckill_order_3")));
+    }
+
+    @Test
+    void concurrentCheckoutAndMixedReplayAcrossAllEightTables() throws Exception {
+        OrderShardCheckoutMysqlFixture.verifyGroupedCheckout(shardedDataSource, ds0, ds1);
+    }
+
+    @Test
+    void simultaneousReplayAndRecoveryPostEachPendingOrderOnce() throws Exception {
+        var tx = paymentTx(shardedOptimizedEnv());
+        var deliveries = new ArrayList<Delivery>();
+        for (long buyer : new long[]{1, 9, 17, 25}) {
+            String id = "overlap-" + buyer;
+            insertOpenOrder(id, buyer, 501L, PAY);
+            assertEquals(PostingAction.PUBLISH, tx.captureForDelivery(buyer, id, new ConfirmedPayment(PAY, 501L)));
+            deliveries.add(new Delivery(buyer, id));
+        }
+        assertEquals(1, tx.postCapturedBatch(deliveries.subList(0, 1)));
+        var pool = Executors.newFixedThreadPool(2);
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        try {
+            var attempts = new ArrayList<Future<Integer>>();
+            for (var batch : List.of(deliveries, deliveries.subList(0, 3))) {
+                attempts.add(pool.submit(() -> {
+                    ready.countDown();
+                    assertTrue(start.await(5, TimeUnit.SECONDS));
+                    return tx.postCapturedBatch(batch);
+                }));
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS));
+            start.countDown();
+            assertEquals(3, attempts.get(0).get(10, TimeUnit.SECONDS) + attempts.get(1).get(10, TimeUnit.SECONDS));
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+        assertEquals(0, tx.postCapturedBatch(deliveries));
+        assertEquals(4, jdbc0.queryForObject("SELECT COUNT(*) FROM order_payment_ledger WHERE state='PAID'", Integer.class));
+        assertEquals(4, jdbc0.queryForObject("SELECT COUNT(*) FROM seckill_order_1 WHERE status=1 AND event_flags=3", Integer.class));
+        assertEquals(0, jdbc0.queryForObject("SELECT COUNT(*) FROM local_channel_charge WHERE next_attempt IS NOT NULL", Integer.class));
+    }
+
+    @Test
+    void recoveryReplaysOnlyPendingPostingsInEachPhysicalTable() {
+        var env = shardedOptimizedEnv();
+        var tx = paymentTx(env);
+        var consumer = new PaymentCapturedConsumer(tx, env, meters, 8);
+        var records = new ArrayList<ConsumerRecord<String, PaymentCapturedMessage>>();
+        var expected = new ConfirmedPayment(PAY, 501L);
+        for (long user : new long[]{1, 5, 9, 13, 17}) {
+            String id = "replay-" + user;
+            insertOpenOrder(id, user, 501L, PAY);
+            assertEquals(PostingAction.PUBLISH, tx.captureForDelivery(user, id, expected));
+            records.add(new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 0, user, id, new PaymentCapturedMessage(user, id)));
+        }
+        consumer.consume(records.subList(0, 2));
+        clearLogs();
+        consumer.consume(records);
+        assertEquals(5, RecordingH2Driver.statements(url0).size());
+        assertEquals(5, RecordingH2Driver.statements(url1).size());
+        assertEquals(2.0, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        assertEquals(5.0, meters.get("mall.order.payment.merchant.posted").counter().count());
+        clearLogs();
+        consumer.consume(records);
+        assertEquals(1, RecordingH2Driver.statements(url0).size());
+        assertEquals(1, RecordingH2Driver.statements(url1).size());
+        assertEquals(5.0, meters.get("mall.order.payment.merchant.posted").counter().count());
+        assertEquals(3, jdbc0.queryForObject("SELECT COUNT(*) FROM order_payment_ledger WHERE state='PAID'", Integer.class));
+        assertEquals(2, jdbc1.queryForObject("SELECT COUNT(*) FROM order_payment_ledger WHERE state='PAID'", Integer.class));
     }
 
     @Test
