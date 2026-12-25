@@ -4,7 +4,7 @@ import cloud_profile as profile
 
 from cloud_checkout import PAGE_RUNS, verify_page_observations
 from cloud_checkout import LAB_PORTS, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
-from cloud_checkout import LAYOUT_RUNS, layout_buckets, preparation_rate, pricing_flags, verify_posting_pair
+from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
 from cloud_checkout import evaluate_goal, first_identity, order_members, replica_evidence, replica_flags
@@ -27,6 +27,21 @@ class CloudCheckoutTest(unittest.TestCase):
             self.assertIn(f'--mall.coupon.lock.combined-prefetch={enabled}', pricing_flags('coupon', mode))
         self.assertEqual([], pricing_flags('order', 'warmed'))
         self.assertEqual(8, layout_buckets('replica', 8))
+
+    def test_stacked_eight_lane_modes_combine_gateway_quota_and_optional_pricing(self):
+        self.assertEqual({'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}, STACKED_RUNS)
+        for mode in STACKED_RUNS:
+            self.assertEqual(8, layout_buckets(mode, 8))
+            with self.assertRaises(RuntimeError):
+                layout_buckets(mode, 1)
+            self.assertEqual(probe_plan('warmed'), probe_plan(mode))
+            self.assertEqual(100, capture_percent(mode))
+            self.assertEqual(gateway_flags('gateway-quota'), gateway_flags(mode))
+            enabled = str(mode == 'layout-both-all').lower()
+            self.assertEqual([f'--mall.order.coupon.guarded-bind={enabled}'], pricing_flags('order', mode))
+            self.assertIn(f'--mall.coupon.lock.combined-prefetch={enabled}', pricing_flags('coupon', mode))
+            self.assertIn(f'--mall.coupon.issue.optimistic-confirm={enabled}', pricing_flags('coupon', mode))
+            self.assertIn(f'--mall.coupon.issue.batch-quota-read={enabled}', pricing_flags('coupon', mode))
 
     def test_wait_strategies_are_compared_on_one_host_after_complete_preparation(self):
         mode = 'payment-paired'

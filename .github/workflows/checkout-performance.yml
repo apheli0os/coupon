@@ -13,7 +13,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, payment-pair, pages, read-paths, acceptance]
+        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance]
         default: smoke
         required: true
 
@@ -41,6 +41,8 @@ jobs:
             '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1},{"mode":"gateway-reference","lanes":1},{"mode":"gateway-reuse","lanes":1},{"mode":"gateway-delivery","lanes":1},{"mode":"gateway-combined","lanes":1},{"mode":"gateway-quota","lanes":1},{"mode":"replica","lanes":8}]' ||
             (inputs.mode == 'pages' || contains(github.event.pull_request.body, '[checkout-pages]')) &&
             '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1}]' ||
+            (inputs.mode == 'stack' || contains(github.event.pull_request.body, '[checkout-stack]')) &&
+            '[{"mode":"layout-both","lanes":8},{"mode":"layout-both-quota","lanes":8},{"mode":"layout-both-all","lanes":8}]' ||
             (inputs.mode == 'layout' || contains(github.event.pull_request.body, '[checkout-layout]')) &&
             '[{"mode":"layout-base","lanes":1},{"mode":"layout-orders","lanes":8},{"mode":"layout-coupons","lanes":1},{"mode":"layout-both","lanes":8},{"mode":"layout-optimized","lanes":1},{"mode":"payment-paired","lanes":1},{"mode":"replica","lanes":8}]' ||
             (inputs.mode == 'payment-pair' || contains(github.event.pull_request.body, '[checkout-payment-pair]')) &&
