@@ -1,6 +1,7 @@
 package com.mall.order.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.mall.order.domain.dto.CheckoutOrderView;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.OrderSweepPage;
 import com.mall.order.domain.entity.SeckillOrder;
@@ -153,10 +154,20 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
         }
     }
 
-    String OWNED_WITH_CHARGE = "SELECT o.order_id, o.user_id, o.activity_id, o.product_code, o.merchant_id, "
+    String OWNED_ORDER_FIELDS = "SELECT o.order_id, o.user_id, o.activity_id, o.product_code, o.merchant_id, "
             + "o.product_name, o.seckill_price, o.quantity, o.total_amount, o.coupon_id, o.discount_amount, "
-            + "o.pay_amount, o.stock_bucket, o.status, o.stock_restored, o.event_flags, o.create_time, o.pay_time, "
-            + "(c.order_id IS NOT NULL) AS charged "
+            + "o.pay_amount, o.stock_bucket, o.status, o.stock_restored, o.event_flags, o.create_time, o.pay_time, ";
+
+    @Select(OWNED_ORDER_FIELDS
+            + "l.user_id AS posting_user, l.order_id AS posting_order, l.captured_amount AS posting_amount, "
+            + "l.paid_at AS posted_at, l.refunded_amount AS reversed_amount, l.refunded_at AS reversed_at, "
+            + "l.state AS posting_state, l.reason AS posting_reason "
+            + "FROM seckill_order o LEFT JOIN order_payment_ledger l "
+            + "ON l.user_id = o.user_id AND l.order_id = #{orderId} "
+            + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}")
+    CheckoutOrderView checkoutView(@Param("orderId") String orderId, @Param("userId") long userId);
+
+    String OWNED_WITH_CHARGE = OWNED_ORDER_FIELDS + "(c.order_id IS NOT NULL) AS charged "
             + "FROM seckill_order o "
             + "LEFT JOIN local_channel_charge c ON c.user_id = o.user_id AND c.order_id = #{orderId} "
             + "WHERE o.order_id = #{orderId} AND o.user_id = #{userId}";

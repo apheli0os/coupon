@@ -36,6 +36,15 @@ public class PostingReadController {
         return signals.read(new Delivery(userId, orderId), () -> R.ok(payments.detail(orderId, userId)));
     }
 
+    @GetMapping(value = "/{orderId}", params = {"awaitPosting=true", "includePayment=true"})
+    public CompletionStage<R<SeckillOrder>> checkout(@PathVariable String orderId) {
+        long userId = UserContext.getRequired();
+        if (UserContext.isAdmin()) {
+            return order(orderId);
+        }
+        return signals.read(new Delivery(userId, orderId), () -> R.ok(payments.checkoutView(orderId, userId)));
+    }
+
     @GetMapping(value = "/{orderId}", params = "awaitPosting=true")
     public CompletionStage<R<SeckillOrder>> order(@PathVariable String orderId) {
         long userId = UserContext.getRequired();

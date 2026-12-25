@@ -1384,6 +1384,14 @@ class OrderServiceIntegrationIT {
             });
             var confirmedRead = reads.ledger(row.orderId()).toCompletableFuture().get(10, TimeUnit.SECONDS).getData();
             assertEquals(State.PAID, confirmedRead.state());
+            var view = (com.mall.order.domain.dto.CheckoutOrderView) reads.checkout(row.orderId())
+                    .toCompletableFuture().get(10, TimeUnit.SECONDS).getData();
+            assertEquals(row.orderId(), view.getOrderId());
+            assertEquals(row.userId(), view.getUserId());
+            assertEquals(1, view.getStatus());
+            assertEquals(confirmedRead, view.getPayment());
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> localPayments.checkoutView(row.orderId(), row.userId() + 1)).getCode());
             assertEquals(0, amount.compareTo(confirmedRead.capturedAmount()));
             assertEquals("PAID", orderService.payWithReceipt(row.orderId(), row.userId(), confirmed).merchantStatus().name());
             assertEquals(1, jdbcTemplate.queryForObject("""

@@ -1,5 +1,5 @@
 import { PurchaseSessionChanged, RequestFailure } from '@/api/request'
-import type { CouponQuoteItem, PayConfirmedRequest, SeckillOrder } from '@/types'
+import type { CheckoutPosting, CouponQuoteItem, PayConfirmedRequest, SeckillOrder } from '@/types'
 
 const amountPattern = /^(0|[1-9]\d{0,9})(?:\.(\d{1,2}))?$/
 const positiveIdPattern = /^[1-9]\d{0,18}$/
@@ -37,6 +37,18 @@ export function buildPayConfirmedPayload(
   const expectedPayAmount = formatPayAmount(order.payAmount)
   if (!expectedPayAmount) return null
   return { expectedPayAmount, expectedCouponId: order.couponId }
+}
+
+export function verifiedCheckoutPosting(order: SeckillOrder, buyer: string): CheckoutPosting | null {
+  const entry = order.payment
+  if (!buyer || order.userId !== buyer || order.status !== 1 || !order.orderId
+      || !entry || entry.orderId !== order.orderId || entry.state !== 'PAID' || entry.reason !== 'SETTLED'
+      || typeof entry.paidAt !== 'string' || !entry.paidAt.trim()
+      || entry.refundedAt != null || entry.refundedAmount !== 0 || typeof entry.capturedAmount !== 'number') {
+    return null
+  }
+  const expected = buildPayConfirmedPayload(order)
+  return expected && formatPayAmount(entry.capturedAmount) === expected.expectedPayAmount ? entry : null
 }
 
 export function isVerifiedBoundOrder(

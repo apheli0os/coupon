@@ -35,6 +35,13 @@ Next == (\E a,b \in BOOLEAN : Attach(a,b)) \/ Post(TRUE) \/ Post(FALSE) \/ Cance
 Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout) /\ WF_vars(Query)
 RequestThreadReleased == phase # "new" => released
 ReadPermission == permit => owner /\ phase \in {"waiting", "query"}
+FirstConfirmation(eligible, match) ==
+    IF owner /\ phase = "done" /\ value = "paid" /\ eligible /\ match
+    THEN "embedded" ELSE "read"
+ConfirmationRequiresEvidence ==
+    \A current, valid \in BOOLEAN :
+        FirstConfirmation(current, valid) = "embedded" =>
+            current /\ valid /\ ledger = "paid" /\ owner /\ released /\ ~permit
 EvidenceOnly == value = "paid" => owner /\ phase = "done" /\ ledger = "paid"
 UnknownOwnerNeverReads == ~owner => value \in {"unset", "forbidden"}
 SignalCannotDecide == [][(Post(TRUE) \/ Post(FALSE) \/ Expire \/ Timeout) => UNCHANGED value]_vars

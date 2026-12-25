@@ -134,13 +134,80 @@ async function pay(send, order, coupon, captured) {
   return payBound(send, order, coupon, captured);
 }
 
-async function payBound(send, order, coupon, captured, wait = process.env.CHECKOUT_AWAIT_POSTING === 'true') {
+function checkPageOrder(value, order, buyer, statuses, coupon) {
+  if (!value || value.orderId !== order || value.userId !== String(buyer) || !statuses.includes(value.status)) {
+    throw new Error('wrong_page_order');
+  }
+  if (coupon && (value.couponId !== coupon || Number(value.payAmount) !== 0.9)) throw new Error('wrong_page_price');
+}
+
+async function pageList(send, label, order, buyer, statuses) {
+  const page = await send(label, '/api/orders');
+  if (page?.records?.length !== 1 || page.nextCursor != null) throw new Error('buyer_list');
+  checkPageOrder(page.records[0], order, buyer, statuses);
+}
+
+async function readTogether(first, second) {
+  const results = await Promise.allSettled([first, second]);
+  const failed = results.find(row => row.status !== 'fulfilled');
+  if (failed) throw failed.reason;
+  return results[1].value;
+}
+
+async function openPage(send, order, buyer) {
+  const detail = await readTogether(pageList(send, 'open_list', order, buyer, [0]),
+    send('open_detail', '/api/orders/' + order));
+  checkPageOrder(detail, order, buyer, [0]);
+  if (detail.couponId != null || Number(detail.totalAmount) !== 1) throw new Error('page_binding');
+}
+
+async function readPagePayment(send, order, coupon, config, pending) {
+  await readTogether(pageList(send, 'charge_list', order, config.buyer, [0, 1, 3]),
+    readPageDetail(send, order, coupon, config, pending));
+}
+
+async function readPageDetail(send, order, coupon, config, pending) {
+  const path = '/api/orders/' + order;
+  const started = performance.now();
+  const awaitQuery = pending ? '?awaitPosting=true' + (config.combined ? '&includePayment=true' : '') : '';
+  const detail = await send('charge_detail', path + awaitQuery);
+  checkPageOrder(detail, order, config.buyer, [0, 1, 3], coupon);
+  let current = detail;
+  if (current.status !== 1) {
+    const early = pending && performance.now() - started < 250;
+    const first = 100 + Math.floor(100 * jitter(config.buyer, 0));
+    const delays = early ? [first, 1500 - first, 1500, 3000] : [1500, 1500, 1500, 1500];
+    for (const delay of delays) {
+      const before = performance.now();
+      await config.pause(delay);
+      config.sleepMs += performance.now() - before;
+      current = await send('charge_retry', path);
+      checkPageOrder(current, order, config.buyer, [0, 1, 3], coupon);
+      if (current.status === 1) break;
+    }
+    if (current.status !== 1) throw new Error('pending_page');
+  }
+  const read = async () => {
+    if (config.combined && current === detail && pending && current.payment != null) {
+      assertPaidLedger(current.payment, order);
+      config.embedded = true;
+      return;
+    }
+    const ledger = await send('payment_lookup', path + '/payment');
+    assertPaidLedger(ledger, order);
+  };
+  if (current === detail) await read();
+  else await readTogether(pageList(send, 'settled_list', order, config.buyer, [1]), read());
+}
+
+async function payBound(send, order, coupon, captured, wait = process.env.CHECKOUT_AWAIT_POSTING === 'true', page = null) {
   const path = '/api/orders/' + order;
   const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null,
     { expectedPayAmount: '0.90', expectedCouponId: coupon });
   if (result?.orderId !== order || result.paymentStatus !== 'CAPTURED'
       || !['PAID', 'PENDING'].includes(result.merchantStatus)) throw new Error('capture_identity');
   captured();
+  if (page) return readPagePayment(send, order, coupon, page, result.merchantStatus === 'PENDING');
   if (result.merchantStatus === 'PAID') return;
   const deadline = performance.now() + 15000;
   const schedule = [50, 100, 200, 400, 800, 1000, 1500, 2000, 2000, 2000, 2000, 2000];
@@ -308,6 +375,11 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const active = new Set();
   const samples = {};
   const receipts = [];
+  const pageMode = process.env.CHECKOUT_PAGE_MODE;
+  const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
+  const pageSamples = { separate: [], combined: [] };
+  const pageAttempts = { separate: 0, combined: 0 };
+  if (pageRuns && prepared) throw new Error('invalid_page_setup');
   const trials = prepared && process.env.CHECKOUT_POSTING_PAIR === 'true' ? postingTrials() : null;
   const successful = [];
   const launchLag = [];
@@ -325,6 +397,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     group.launched++;
     const token = credential(user);
     const key = 'checkout-' + ids.template + '-' + user;
+    const combined = pageMode === 'page-inline' || (pageMode === 'page-pair' && readPolicy(user - first) === 'signal');
+    if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
+    const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
     const send = async (label, ...args) => {
       increment(result.requests, label);
@@ -340,6 +415,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
           t.postingRead += elapsed;
           if (trial) trial.reads++;
         }
+        else if (label === 'bind_list') t.apply += elapsed;
         else if (['quote', 'apply', 'pay'].includes(label)) t[label] += elapsed;
       }
     };
@@ -352,9 +428,11 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       coupons.add(coupon);
       orders.add(orderId);
       if (!prepared) {
+        if (page) await openPage(send, orderId, user);
         t.ready = performance.now() - started;
         (samples.ready ??= []).push(t.ready);
         await bind(send, orderId, coupon);
+        if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
       await payBound(send, orderId, coupon, () => {
@@ -364,15 +442,17 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (trial) trial.captured++;
         const second = Math.floor((captureTime - timeline.start) / 1000);
         if (second >= 0 && second < seconds) captureBins[second]++;
-      }, trial ? policy === 'signal' : undefined);
+      }, trial ? policy === 'signal' : undefined, page);
       const finished = performance.now();
       const posting = finished - captureTime;
       (samples.posting ??= []).push(posting);
+      if (page) t.postingRead = Math.max(0, posting - page.sleepMs);
       t.postingWait = Math.max(0, posting - t.postingRead);
       t.checkout = finished - started;
       t.other = t.checkout - t.ready - t.quote - t.apply - t.pay - posting;
       successful.push(t);
       if (trial) trial.timings.push(t);
+      if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
       receipts.push(row);
       result.paid++;
       group.posted++;
@@ -415,6 +495,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.journey_ms = stageShares(successful);
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
+  if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
+    key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
+      posting_ms: rows.length ? distribution(rows.map(x => x.posting)) : null },
+  ]));
   result.capture_bins = captureBins;
   result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
@@ -468,4 +552,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

@@ -38,7 +38,9 @@ TARGET_INFLIGHT = 3600
 PAYMENT_RUNS = ('payment', 'merchant-reference', 'merchant-merged', 'merchant-signal', 'payment-paired')
 LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons': (1, 8),
                'layout-both': (8, 8), 'layout-optimized': (1, 1)}
-DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *LAYOUT_RUNS)
+PAGE_RUNS = ('page-pair', 'page-inline')
+QUOTA_RUNS = ('gateway-quota',)
+DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
 WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'target', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
@@ -246,8 +248,11 @@ def sample_routes(payload, seconds):
 def gateway_flags(mode):
     if mode not in GATEWAY_RUNS:
         return []
-    return ['--mall.gateway.payment-observation.enabled=true',
-            '--mall.gateway.identity-cache.enabled=' + str(mode in REUSE_RUNS).lower()]
+    options = ['--mall.gateway.payment-observation.enabled=true',
+               '--mall.gateway.identity-cache.enabled=' + str(mode in REUSE_RUNS).lower()]
+    if mode in QUOTA_RUNS:
+        options.append('--mall.gateway.combined-quota.enabled=true')
+    return options
 
 
 def identity_counters(payload, mode):
@@ -262,6 +267,13 @@ def identity_counters(payload, mode):
             reading = value(payload, 'mall_gateway_identity_cache_' + metric + '_total')
             require(reading is not None and reading >= 0, 'Missing identity lookup counter')
             counters['identity_' + metric] = int(reading)
+    if mode in QUOTA_RUNS:
+        require(value(payload, 'mall_gateway_quota_combined_enabled') == 1,
+                'Unexpected combined quota setting')
+        for metric in ('checked', 'reused'):
+            reading = value(payload, 'mall_gateway_quota_combined_' + metric + '_total')
+            require(reading is not None and reading >= 0, 'Missing combined quota counter')
+            counters['quota_combined_' + metric] = int(reading)
     return counters
 
 
@@ -277,6 +289,10 @@ def verify_gateway_observation(row, mode):
     if mode in REUSE_RUNS:
         require(row['delta']['identity_hits'] > 0 and row['delta']['identity_misses'] >= row['paid'],
                 'Unrepresentative identity reuse cohort')
+    if mode in QUOTA_RUNS:
+        require(row['delta']['quota_combined_checked'] >= row['paid']
+                and row['delta']['quota_combined_reused'] >= row['paid'],
+                'Unrepresentative combined quota cohort')
 
 
 def replica_flags(service, name, port, lanes):
@@ -357,8 +373,10 @@ class Runner:
         self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS) and mode != 'payment-paired'
         self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
         self.data['posting_pair'] = mode == 'payment-paired'
+        self.data['page_reads'] = mode in PAGE_RUNS
         self.data['optimized_pricing'] = mode == 'layout-optimized'
         self.data['identity_reuse'] = mode in REUSE_RUNS
+        self.data['combined_quota'] = mode in QUOTA_RUNS
         self.data['await_delivery'] = mode in DELIVERY_RUNS
         self.data['gateway_observation'] = mode in GATEWAY_RUNS
         self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'target', 'replica', *GATEWAY_RUNS) else 800
@@ -366,7 +384,7 @@ class Runner:
         self.data['inflight_limit'] = 8192 if mode == 'target' else 512
         self.data['merge_merchant_poll'] = mode in ('merchant-merged', 'merchant-signal', 'payment-paired',
                                                      'target', 'replica', *GATEWAY_RUNS)
-        self.data['await_posting'] = mode in ('merchant-signal', 'gateway-combined', 'payment-paired', *LAYOUT_RUNS)
+        self.data['await_posting'] = mode in ('merchant-signal', 'gateway-combined', *QUOTA_RUNS, 'payment-paired', *LAYOUT_RUNS, *PAGE_RUNS)
         self.data['guarded_capture_percent'] = capture_percent(mode)
         self.pids = {}
         self.sample_windows = []
@@ -641,6 +659,7 @@ class Runner:
                     CHECKOUT_AWAIT_DELIVERY=str(self.data['await_delivery']).lower(),
                     CHECKOUT_AWAIT_POSTING=str(self.data['await_posting']).lower(),
                     CHECKOUT_POSTING_PAIR=str(self.data['posting_pair']).lower(),
+                    CHECKOUT_PAGE_MODE=self.data['workload'] if self.data['page_reads'] else '',
                     CHECKOUT_SCALE=str(self.data['workload'] == 'target').lower(),
                     CHECKOUT_FOCUSED_QUOTE=str(self.data['focused_quote']).lower(),
                     CHECKOUT_CAPTURE_PERCENT=str(self.data['guarded_capture_percent']))
@@ -918,6 +937,8 @@ class Runner:
         delta = {k: after[k] - v for k, v in before.items()}
         row['delta'] = delta
         verify_gateway_observation(row, self.data['workload'])
+        if self.data['page_reads']:
+            verify_page_observations(row, self.data['workload'])
         if self.data['workload'] == 'replica':
             row['replicas'] = {member: {k: delta[member + '_' + k] for k in ('captures', 'postings')}
                                for member in order_members(self.apps)}
@@ -1073,6 +1094,24 @@ def capture_percent(mode):
     if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'target', 'warmed', 'replica', *GATEWAY_RUNS):
         return 100
     return 50 if mode == 'split' else 0
+
+
+def verify_page_observations(row, mode):
+    arms = row.get('page_groups', {})
+    require(mode in PAGE_RUNS and set(arms) == {'combined', 'separate'}, 'Unexpected view policy')
+    for arm in arms.values():
+        require(0 <= arm['embedded'] <= arm['paid'] <= arm['launched']
+                and arm['paid'] == (arm['posting_ms'] or {}).get('count', 0), 'Invalid view population')
+    require(not arms['separate']['embedded'], 'Unexpected inline control response')
+    for field in ('launched', 'paid'):
+        require(sum(item[field] for item in arms.values()) == row[field], 'Unaccounted page ' + field)
+    if row['paid'] == row['planned']:
+        expected = row['planned'] if mode == 'page-inline' else (row['planned'] + 1) // 2
+        require(arms['combined']['paid'] == expected, 'Unexpected page assignment')
+        for label in ('open_list', 'open_detail', 'bind_list', 'charge_list', 'charge_detail'):
+            require(row['requests'].get(label) == row['paid'], 'Missing order page read ' + label)
+        require(row['requests'].get('payment_lookup', 0) + arms['combined']['embedded'] == row['paid'],
+                'Ledger read coverage did not match confirmed orders')
 
 
 def verify_posting_pair(row):

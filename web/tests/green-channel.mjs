@@ -341,6 +341,25 @@ test('confirmation amount accepts exact DECIMAL(12,2) values and rejects fractio
   }
 })
 
+test('the first checkout view only reuses a settled ledger for this exact buyer, amount and order', () => {
+  const order = makeOrder({ status: 1, couponId: userCouponId, payAmount: 68.5 })
+  const payment = { orderId: order.orderId, state: 'PAID', reason: 'SETTLED', capturedAmount: 68.5,
+    paidAt: '2026-12-20T00:01:00', refundedAmount: 0 }
+  const inspect = (entry = payment, patch = {}, user = buyer) =>
+    payConfirm.verifiedCheckoutPosting({ ...order, ...patch, payment: entry }, user)
+  assert.equal(inspect(), payment)
+  assert.equal(inspect(payment, {}, 'someone-else'), null)
+  for (const edit of [{ state: 'REFUNDED' }, { orderId: 'foreign' }, { reason: 'ORDER_CLOSED' },
+    { capturedAmount: '68.50' }, { capturedAmount: 68.55 }, { paidAt: '' }, { paidAt: 123 },
+    { refundedAt: 'now' }, { refundedAmount: 0.01 }]) {
+    assert.equal(inspect({ ...payment, ...edit }), null)
+  }
+  for (const edit of [{ status: 0 }, { status: 3 }, { status: 2 }, { payAmount: null }, { couponId: 'invalid' }]) {
+    assert.equal(inspect(payment, edit), null)
+  }
+  assert.equal(inspect(null), null)
+})
+
 test('payConfirm handles legacy null payAmount only without coupon and rejects bound coupon missing amount', () => {
   assert.deepEqual(
     payConfirm.buildPayConfirmedPayload({ payAmount: null, totalAmount: 88.5, couponId: undefined }),

@@ -172,6 +172,9 @@ SelectedQuoteNeverBinds ==
 StaleQuoteIgnored == [][(\E g \in 1..generation : g # generation /\ QuoteEvent(g)) => UNCHANGED cart]_vars
 GreenMatchesDetail == (expedite = "idle" /\ payState = "none") \/ (phase = "done" /\ visible = live)
 PayOnlyWhenClosed == payState = "confirming" => checkout = "closed" /\ expedite # "waiting"
+FirstPaidDetails ==
+  [][PostingRead(1, "paid") =>
+        (payState' = "paid" /\ visible' = origin /\ live' = origin /\ UNCHANGED writes)]_vars
 PendingReadBudget ==
   \A delay \in {100, 199} : delay + (1500 - delay) + 1500 + 3000 = 4 * 1500
 StaleReplyKeepsDebit ==

@@ -194,7 +194,7 @@ export const listOrders = (params: OrderListQuery, allOrders: boolean, session: 
   ...session.config, url: allOrders ? '/api/orders/admin' : '/api/orders', method: 'get', params,
 })
 export const getOrder = (orderId: string, signal: AbortSignal, purchaseSession: PurchaseSession, awaitPosting = false) => request<SeckillOrder>({
-  params: awaitPosting ? { awaitPosting: true } : undefined,
+  params: awaitPosting ? { awaitPosting: true, includePayment: true } : undefined,
   url: `/api/orders/${encodeURIComponent(orderId)}`, method: 'get', signal, purchaseSession, suppressErrorToast: true,
 })
 async function checkoutWrite<T>(config: Parameters<typeof requestEnvelope>[0]): Promise<T> {

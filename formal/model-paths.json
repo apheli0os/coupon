@@ -566,7 +566,12 @@
     "config/GatewayRateLimitConfig.java": [
       "GatewayRouteQuota"
     ],
+    "filter/CheckoutRedisRateLimiter.java": [
+      "VerifiedRouteQuota",
+      "GatewayRouteQuota"
+    ],
     "filter/AuthGlobalFilter.java": [
+      "VerifiedRouteQuota",
       "VerifiedGatewayIdentity"
     ],
     "filter/VerifiedIdentities.java": [
@@ -680,6 +685,10 @@
     ],
     "order/consumer/SeckillOrderDlqConsumer.java": [
       "SeckillDlqReplay"
+    ],
+    "order/domain/dto/CheckoutOrderView.java": [
+      "PostingReadSignal",
+      "OrderShardBatchRouting"
     ],
     "order/domain/dto/LocalPayment.java": [
       "LocalChannelPayment"

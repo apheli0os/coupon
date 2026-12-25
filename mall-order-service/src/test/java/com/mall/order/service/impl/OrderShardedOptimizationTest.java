@@ -511,6 +511,33 @@ class OrderShardedOptimizationTest {
     }
 
     @Test
+    void checkoutProjectionReadsExactlyOneShardForEachBuyerAndNeverUsesTheAdjacentLedger() {
+        var env = shardedOptimizedEnv();
+        var service = new LocalPayments(paymentTx(env), payments, orders, env, meters);
+        for (long userId = 1; userId <= 8; userId++) {
+            String key = "checkout-view-" + userId;
+            insertOpenOrder(key, userId, null, TOTAL);
+            var jdbc = OrderShardRouting.databaseShard(userId) == 0 ? jdbc0 : jdbc1;
+            jdbc.update("UPDATE seckill_order_" + OrderShardRouting.tableShard(userId)
+                    + " SET status=1 WHERE user_id=? AND order_id=?", userId, key);
+            jdbc.update("""
+                    INSERT INTO order_payment_ledger(user_id,order_id,captured_amount,paid_at,state,reason)
+                    VALUES(?,?,80.00,NOW(),'PAID','SETTLED')
+                    """, userId + 8, key);
+            clearLogs();
+            var hidden = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(key, userId);
+            assertNull(hidden.getPayment());
+            assertReadRoute(userId, 1);
+            jdbc.update("UPDATE order_payment_ledger SET user_id=? WHERE order_id=?", userId, key);
+            clearLogs();
+            var mine = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(key, userId);
+            assertEquals(key, mine.getPayment().orderId());
+            assertEquals(TOTAL, mine.getPayment().capturedAmount());
+            assertReadRoute(userId, 1);
+        }
+    }
+
+    @Test
     void joinedReadsUseOnlyTheOwnersTableAndNeverAttachAnotherBuyersLedgerOrCharge() {
         var env = shardedOptimizedEnv();
         var localPayments = new LocalPayments(paymentTx(env), payments, orders, env, meters);

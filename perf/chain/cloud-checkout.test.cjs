@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -15,6 +15,64 @@ function mockPayment(merchantStatus, change = {}) {
     return steps[label];
   };
 }
+
+test('only a matching paid order and its ledger suppress the extra checkout request', async () => {
+  const owner = { orderId: '11', userId: '42', status: 1, couponId: '88', payAmount: 0.90 };
+  const payment = await mockPayment('PAID')('payment_lookup');
+  const run = async (combined, detail) => {
+    const calls = [];
+    const state = { buyer: 42, combined, pause: assert.fail, sleepMs: 0 };
+    await readPagePayment(async (label, path) => {
+      calls.push(label);
+      if (label === 'charge_list') return { records: [owner] };
+      if (label === 'charge_detail') {
+        assert.equal(path, '/api/orders/11?awaitPosting=true' + (combined ? '&includePayment=true' : ''));
+        return detail;
+      }
+      if (label === 'payment_lookup') return payment;
+      assert.fail(label);
+    }, '11', '88', state, true);
+    return calls;
+  };
+  assert.deepEqual(await run(true, { ...owner, payment }), ['charge_list', 'charge_detail']);
+  for (const flag of [true, false]) assert.deepEqual(await run(flag, owner), ['charge_list', 'charge_detail', 'payment_lookup']);
+  await assert.rejects(run(true, { ...owner, userId: '43', payment }), /wrong_page_order/);
+  await assert.rejects(run(true, { ...owner, couponId: '89', payment }), /wrong_page_price/);
+  await assert.rejects(run(true, { ...owner, payment: { ...payment, orderId: '22' } }), /ledger/);
+});
+
+test('a slow history refresh does not delay merchant confirmation or escape accounting', async () => {
+  let release;
+  const history = new Promise(resolve => { release = resolve; });
+  const order = { orderId: '11', userId: '42', status: 1, couponId: '88', payAmount: 0.9 };
+  const calls = [];
+  const send = async label => {
+    calls.push(label);
+    if (label === 'charge_list') return history;
+    if (label === 'charge_detail') return order;
+    return mockPayment('PAID')(label);
+  };
+  const complete = readPagePayment(send, '11', '88', { buyer: 42, combined: false, pause: assert.fail, sleepMs: 0 }, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ['charge_list', 'charge_detail', 'payment_lookup']);
+  release({ records: [] });
+  await assert.rejects(complete, /buyer_list/);
+});
+
+test('page mode checks the purchased order and polls pending status with the existing four read limit', async () => {
+  const order = { orderId: '11', userId: '42', status: 0, totalAmount: 1 };
+  await openPage(async label => label === 'open_list' ? { records: [order] } : order, '11', 42);
+  await assert.rejects(openPage(async label => label === 'open_list'
+    ? { records: [order, order] } : order, '11', 42), /buyer_list/);
+  const waiting = { ...order, status: 3, couponId: '88', payAmount: 0.9 };
+  const pauses = [];
+  const send = async label => label === 'charge_list' ? { records: [waiting] } : waiting;
+  await assert.rejects(readPagePayment(send, '11', '88', {
+    buyer: 42, pause: async ms => pauses.push(ms), combined: true, sleepMs: 0,
+  }, true), /pending_page/);
+  assert.equal(pauses.length, 4);
+  assert.equal(pauses.reduce((a, b) => a + b, 0), 6000);
+});
 
 test('simultaneous posting policies balance each buyer lane and never drop unconfirmed charges', () => {
   const lanes = Array.from({ length: 8 }, () => 0);

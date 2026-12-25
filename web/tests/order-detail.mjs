@@ -338,7 +338,7 @@ test('a fresh capture refreshes before the usual pending interval without increa
   await settle()
   assert.equal(view.calls.length, 5)
   assert.equal(view.order.value.status, 3)
-  assert.deepEqual(view.calls[0].params, { awaitPosting: true })
+  assert.deepEqual(view.calls[0].params, { awaitPosting: true, includePayment: true })
   assert.ok(view.calls.slice(1).every(call => !call.params?.awaitPosting))
   assert.ok(view.calls.every(call => call.method === 'get'))
 })
@@ -392,7 +392,7 @@ test('capture read through gateway fallback stays on normal pacing', async t => 
   t.mock.timers.tick(3000)
   await open
   assert.equal(view.calls.length, 2)
-  assert.deepEqual(view.calls[0].params, { awaitPosting: true })
+  assert.deepEqual(view.calls[0].params, { awaitPosting: true, includePayment: true })
   assert.equal(view.calls[1].params?.awaitPosting, undefined)
   t.mock.timers.tick(1499)
   await settle()

@@ -167,6 +167,16 @@ JoinedPayments(buyer, ref) ==
     LET shardKeys == {key \in OwnedKeys : ShardOf(key[1]) = ShardOf(buyer)}
         scoped == {key \in shardKeys : key[1] = buyer /\ key[2] = ref}
     IN {key \in scoped : key[1] \in charged}
+CheckoutFields(buyer, ref) ==
+    IF OrderRef(buyer) = ref
+    THEN [owner |-> buyer, payments |-> JoinedPayments(buyer, ref)]
+    ELSE [owner |-> 0, payments |-> {}]
+CheckoutMatchesOwner ==
+    \A k \in Orders :
+      LET details == CheckoutFields(k, OrderRef(k))
+      IN /\ details.owner = k
+         /\ \A payment \in details.payments :
+             payment[1] = details.owner /\ payment[2] = OrderRef(k) /\ payment[1] \in charged
 JoinedReadMatchesOwnedLookup ==
     \A buyer \in Orders : \A ref \in {1, 2} :
         JoinedPayments(buyer, ref) =

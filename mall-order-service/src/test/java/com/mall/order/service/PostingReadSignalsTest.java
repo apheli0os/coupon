@@ -128,6 +128,26 @@ class PostingReadSignalsTest {
     }
 
     @Test
+    void combinedCheckoutRetainsTheVerifiedBuyerThroughAsyncDispatchAndLeavesAdminReadsUnchanged() throws Exception {
+        var payments = mock(LocalPayments.class);
+        var orders = mock(OrderService.class);
+        var controller = new PostingReadController(payments, orders, signals);
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        assertThrows(BizException.class, () -> controller.checkout("first"));
+        UserContext.set(first.userId());
+        signals.track(first);
+        var request = get("/api/orders/first").param("awaitPosting", "true").param("includePayment", "true");
+        var view = mvc.perform(request.accept("application/json")).andExpect(request().asyncStarted()).andReturn();
+        verifyNoInteractions(payments, orders);
+        UserContext.set(44L, "ADMIN");
+        signals.afterPosting(List.of(first));
+        mvc.perform(asyncDispatch(view)).andExpect(status().isOk());
+        verify(payments).checkoutView("first", first.userId());
+        controller.checkout("second").toCompletableFuture().join();
+        verify(orders).findByOrderIdForUser("second", 44L, true);
+    }
+
+    @Test
     void optionalLedgerReadDoesNotReplaceTheSynchronousContract() throws Exception {
         var payments = mock(LocalPayments.class);
         var controller = new PostingReadController(payments, mock(OrderService.class), signals);

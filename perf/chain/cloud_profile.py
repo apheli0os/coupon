@@ -39,7 +39,7 @@ TIMERS = {
 }
 GATEWAY_ROUTES = {'coupon-claim-route', 'coupon-route', 'seckill-buy-route', 'seckill-read-route',
                   'order-confirmed-pay-route', 'order-route'}
-ROUTES = {'/api/orders/{orderId}/pay-confirmed', '/api/orders/{orderId}/apply-coupon',
+ROUTES = {'/api/orders', '/api/orders/{orderId}', '/api/orders/{orderId}/pay-confirmed', '/api/orders/{orderId}/apply-coupon',
           '/api/orders/{orderId}/payment', '/api/coupon/quote', '/api/seckill/result',
           '/api/seckill/{activityId}/buy', '/api/coupon/claim/{templateId}/requests',
           '/api/coupon/claim/{templateId}/receipt'}

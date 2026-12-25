@@ -5,7 +5,7 @@ Tokens == {"buyer", "merchant", "forged", "anonymous"}
 Cacheable == {"buyer", "merchant"}
 Principal(token) == CASE token = "buyer" -> 11 [] token = "merchant" -> 12 [] OTHER -> 0
 Current(time) == time >= 1 /\ time < 3
-Replies == {"active", "revoked", "unavailable"}
+Replies == {"active", "revoked", "unavailable", "quotaDenied"}
 VARIABLES parsed, op, token, moment, reply, resolved, forwarded, enabled
 vars == <<parsed, op, token, moment, reply, resolved, forwarded, enabled>>
 
@@ -44,6 +44,7 @@ Next ==
   \/ Evict
 
 VerifiedOnly == parsed \subseteq Cacheable /\ (~enabled => parsed = {})
+QuotaFailureCannotForward == reply = "quotaDenied" => forwarded = 0 /\ op = "denied"
 BoundIdentity == resolved # 0 => token \in Cacheable /\ resolved = Principal(token)
 NoCachedAuthority ==
   /\ (forwarded # 0) = (op = "sent")

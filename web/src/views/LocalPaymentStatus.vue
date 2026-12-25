@@ -25,6 +25,7 @@
 import { onScopeDispose, ref, watch } from 'vue'
 import { ElButton, ElDialog } from 'element-plus'
 import { request } from '@/api/request'
+import { verifiedCheckoutPosting } from '@/composables/payConfirm'
 import type { OrderSession } from '@/composables/useOrderSession'
 import type { SeckillOrder } from '@/types'
 
@@ -77,7 +78,14 @@ async function refund() {
   }
 }
 
-watch(() => props.order, load, { immediate: true })
+const firstPosting = current() ? verifiedCheckoutPosting(props.order, props.session.config.purchaseSession.userId) : null
+if (firstPosting) {
+  payment.value = firstPosting
+  loaded.value = true
+} else {
+  void load()
+}
+watch(() => props.order, load)
 onScopeDispose(() => { active = false })
 </script>
 

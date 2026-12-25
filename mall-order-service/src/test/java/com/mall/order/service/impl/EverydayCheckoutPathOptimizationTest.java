@@ -538,6 +538,69 @@ class EverydayCheckoutPathOptimizationTest {
     }
 
     @Test
+    void checkoutSnapshotRequiresExactLedgerOwnershipStatusAndPriceAndUsesOneRead() throws Exception {
+        var env = new MockEnvironment().withProperty("mall.order.payment.combined-read", "true");
+        var service = new LocalPayments(paymentTx(env), payments, orders, env, meters);
+        String id = "posting-view";
+        insertOpenOrder(id, 6011, 101L, PAY);
+        db.update("INSERT INTO order_payment_ledger(user_id,order_id,captured_amount,paid_at,state,reason) "
+                + "VALUES(6012,?,70.00,NOW(),'PAID','SETTLED')", id);
+        db.update("UPDATE seckill_order SET status=1 WHERE order_id=?", id);
+        var missing = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(id, 6011);
+        assertNull(missing.getPayment());
+        assertThrows(BizException.class, () -> service.checkoutView(id, 6012));
+        db.update("UPDATE order_payment_ledger SET user_id=6011 WHERE order_id=?", id);
+        dialect.reset();
+        var order = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(id, 6011);
+        assertEquals(1, dialect.count());
+        assertEquals(id, order.getPayment().orderId());
+        assertEquals(PAY, order.getPayment().capturedAmount());
+        var same = (com.mall.order.domain.dto.CheckoutOrderView) service.checkoutView(id, 6011);
+        assertEquals(order, same);
+        assertEquals(order.hashCode(), same.hashCode());
+        assertFalse(order.equals(missing));
+        assertFalse(missing.equals(order));
+        var plain = orders.findOwned(id, 6011);
+        assertFalse(plain.equals(order));
+        assertFalse(order.equals(plain));
+        var json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules();
+        var view = json.readTree(json.writeValueAsBytes(order));
+        assertEquals(id, view.path("payment").path("orderId").asText());
+        assertEquals("SETTLED", view.path("payment").path("reason").asText());
+        assertFalse(view.has("eventFlags"));
+        assertFalse(view.has("postedAt"));
+        assertFalse(view.has("postingUser"));
+        assertFalse(view.has("postingOrder"));
+        assertFalse(json.readTree(json.writeValueAsBytes(missing)).has("payment"));
+        order.setStatus(3);
+        assertNull(order.getPayment());
+        order.setStatus(1);
+        order.setPostingOrder("other");
+        assertNull(order.getPayment());
+        order.setPostingOrder(id);
+        order.setPostingUser(6012L);
+        assertNull(order.getPayment());
+        order.setPostingUser(6011L);
+        order.setPayAmount(TOTAL);
+        assertNull(order.getPayment());
+        order.setPayAmount(null);
+        assertNull(order.getPayment());
+        order.setPayAmount(PAY);
+        order.setPostingState(com.mall.order.domain.dto.LocalPayment.State.REFUND_PENDING);
+        assertNull(order.getPayment());
+        order.setPostingState(com.mall.order.domain.dto.LocalPayment.State.PAID);
+        order.setReversedAmount(BigDecimal.ONE);
+        assertNull(order.getPayment());
+        order.setReversedAmount(BigDecimal.ZERO);
+        assertNotNull(order.getPayment());
+        order.setReversedAt(java.time.LocalDateTime.now());
+        assertNull(order.getPayment());
+        var legacy = new MockEnvironment();
+        var standard = new LocalPayments(paymentTx(legacy), payments, orders, legacy, new SimpleMeterRegistry());
+        assertFalse(standard.checkoutView(id, 6011) instanceof com.mall.order.domain.dto.CheckoutOrderView);
+    }
+
+    @Test
     void combinedPaymentDetailCutsLookupSqlInHalfAndEnforcesOwnershipAndSharding() {
         insertOpenOrder("det-pending", 5001L, null, TOTAL);
         insertOpenOrder("det-paid", 5002L, null, TOTAL);

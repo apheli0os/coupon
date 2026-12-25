@@ -1,5 +1,7 @@
 package com.mall.gateway.filter;
 
+import com.mall.gateway.filter.CheckoutRedisRateLimiter.Decision;
+import com.mall.gateway.filter.CheckoutRedisRateLimiter.Outcome;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
@@ -46,6 +48,12 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     private final LongSupplier clock;
     private final ReactiveStringRedisTemplate redisTemplate;
     private final GatewayAuthSigner signer;
+    private CheckoutRedisRateLimiter checkoutLimiter;
+
+    @Autowired(required = false)
+    void combineQuota(CheckoutRedisRateLimiter limiter) {
+        this.checkoutLimiter = limiter;
+    }
 
     public AuthGlobalFilter(String secret) {
         this(secret, (ReactiveStringRedisTemplate) null);
@@ -129,26 +137,33 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             if (!StringUtils.hasText(jti)) {
                 return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "未登录或登录已失效");
             }
-            return redisTemplate.hasKey(BLACKLIST_PREFIX + jti)
-                    .map(blacklisted -> Boolean.TRUE.equals(blacklisted) ? 1 : 0)
-                    .onErrorReturn(-1)
-                    .defaultIfEmpty(-1)
-                    .flatMap(state -> {
-                        if (state < 0) {
-                            return writeError(
-                                    exchange, HttpStatus.SERVICE_UNAVAILABLE, 503, "鉴权服务暂不可用，请稍后重试");
-                        }
-                        if (state == 1) {
-                            return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "登录已失效，请重新登录");
+            return authorize(exchange, userId, BLACKLIST_PREFIX + jti)
+                    .flatMap(decision -> {
+                        if (decision.outcome() == Outcome.UNAVAILABLE) {
+                            return writeError(exchange, HttpStatus.SERVICE_UNAVAILABLE, 503, "鉴权服务暂不可用，请稍后重试");
                         }
                         long now = clock.getAsLong();
-                        if (!identity.current(now)) {
+                        if (decision.outcome() == Outcome.REVOKED || !identity.current(now)) {
                             return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "登录已失效，请重新登录");
                         }
-                        return forward(exchange, chain, userId, role, attestation(identity, now));
+                        if (decision.outcome() == Outcome.DENIED) {
+                            var response = exchange.getResponse();
+                            decision.quota().getHeaders().forEach(response.getHeaders()::set);
+                            response.setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+                            return response.setComplete();
+                        }
+                        return decision.forward(forward(exchange, chain, userId, role, attestation(identity, now)));
                     });
         }
         return forward(exchange, chain, userId, role, null);
+    }
+
+    private Mono<Decision> authorize(ServerWebExchange exchange, long userId, String key) {
+        Mono<Decision> ordinary = Mono.defer(() -> redisTemplate.hasKey(key))
+                .map(revoked -> Boolean.TRUE.equals(revoked) ? Decision.REVOKED : Decision.ACTIVE);
+        Mono<Decision> read = checkoutLimiter == null ? ordinary
+                : Mono.defer(() -> checkoutLimiter.inspect(exchange, userId, key)).switchIfEmpty(ordinary);
+        return read.defaultIfEmpty(Decision.UNAVAILABLE).onErrorReturn(Decision.UNAVAILABLE);
     }
 
     private String attestation(VerifiedIdentities.Identity identity, long now) {

@@ -2,6 +2,7 @@ import unittest
 
 import cloud_profile as profile
 
+from cloud_checkout import PAGE_RUNS, verify_page_observations
 from cloud_checkout import LAB_PORTS, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
 from cloud_checkout import LAYOUT_RUNS, layout_buckets, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
@@ -75,6 +76,25 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual({}, profile.lock_wait_snapshot(lambda _: ''))
         with self.assertRaises(ValueError):
             profile.lock_wait_snapshot(lambda _: rows.replace('mall_order', 'other'))
+
+    def test_page_confirmation_requires_ledger_and_list_reads_on_the_same_buyers(self):
+        def arm(size, inline):
+            return dict(launched=size, paid=size, embedded=inline, posting_ms={'count': size} if size else None)
+        for mode in PAGE_RUNS:
+            self.assertEqual(100, capture_percent(mode))
+            self.assertEqual(probe_plan('warmed'), probe_plan(mode))
+            self.assertEqual(gateway_flags('gateway-combined'), gateway_flags(mode))
+            expected = 10 if mode == 'page-pair' else 20
+            page = dict(open_list=20, open_detail=20, bind_list=20, charge_list=20, charge_detail=20, payment_lookup=13)
+            row = dict(planned=20, launched=20, paid=20, requests=page,
+                       page_groups=dict(separate=arm(20 - expected, 0), combined=arm(expected, 7)))
+            verify_page_observations(row, mode)
+            with self.assertRaises(RuntimeError):
+                verify_page_observations(dict(row, requests=page | {'payment_lookup': 12}), mode)
+            with self.assertRaises(RuntimeError):
+                verify_page_observations(dict(row, requests=page | {'bind_list': 19}), mode)
+            with self.assertRaises(RuntimeError):
+                verify_page_observations(dict(row, paid=19), mode)
 
     def test_service_ports_cannot_overlap_each_other_or_client_connections(self):
         checked = []
@@ -317,15 +337,27 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual([], gateway_flags('warmed'))
         self.assertEqual(gateway_flags(reuse), gateway_flags('gateway-delivery'))
         self.assertEqual(gateway_flags(reuse), gateway_flags('gateway-combined'))
+        self.assertEqual(gateway_flags(reuse) + ['--mall.gateway.combined-quota.enabled=true'],
+                         gateway_flags('gateway-quota'))
+        self.assertEqual(probe_plan(reference), probe_plan('gateway-quota'))
+        self.assertEqual(100, capture_percent('gateway-quota'))
         payload = ('mall_gateway_identity_cache_enabled 1.0\n'
                    'mall_gateway_identity_cache_hits_total 11.0\n'
                    'mall_gateway_identity_cache_misses_total 2.0\n')
+        quota_payload = (payload
+                         + 'mall_gateway_quota_combined_enabled 1.0\n'
+                         + 'mall_gateway_quota_combined_checked_total 14.0\n'
+                         + 'mall_gateway_quota_combined_reused_total 14.0\n')
         self.assertEqual(dict(identity_hits=11, identity_misses=2), identity_counters(payload, reuse))
+        self.assertEqual(dict(identity_hits=11, identity_misses=2, quota_combined_checked=14, quota_combined_reused=14),
+                         identity_counters(quota_payload, 'gateway-quota'))
         self.assertEqual({}, identity_counters('mall_gateway_identity_cache_enabled 0.0', reference))
         with self.assertRaises(RuntimeError):
             identity_counters(payload, reference)
         with self.assertRaises(RuntimeError):
             identity_counters('mall_gateway_identity_cache_enabled 1.0', reuse)
+        with self.assertRaises(RuntimeError):
+            identity_counters(payload, 'gateway-quota')
 
     def test_gateway_payment_intervals_must_cover_each_success_once(self):
         reference, reuse = 'gateway-reference', 'gateway-reuse'
@@ -339,9 +371,12 @@ class CloudCheckoutTest(unittest.TestCase):
         metrics = profile.timer_delta(read(1), read(2))
         self.assertEqual(6, len(metrics))
         row = dict(planned=2, paid=2, kind='probe', timers=dict(gateway=metrics),
-                   delta=dict(identity_hits=11, identity_misses=2))
+                   delta=dict(identity_hits=11, identity_misses=2, quota_combined_checked=2, quota_combined_reused=2))
         verify_gateway_observation(row, reference)
         verify_gateway_observation(row, reuse)
+        verify_gateway_observation(row, 'gateway-quota')
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(dict(row, delta=dict(row['delta'], quota_combined_reused=1)), 'gateway-quota')
         with self.assertRaises(RuntimeError):
             verify_gateway_observation(dict(row, delta=dict(identity_hits=0, identity_misses=2)), reuse)
         metrics['mall_gateway_payment_stage:total']['total_ms'] += 1

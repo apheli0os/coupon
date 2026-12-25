@@ -185,6 +185,7 @@ export interface SeckillOrder {
   stockRestored?: number
   createTime: string
   payTime?: string
+  payment?: CheckoutPosting
 }
 
 export type OrderListItem = Pick<SeckillOrder, 'orderId' | 'userId' | 'productName' | 'status' | 'createTime'> & {
@@ -204,6 +205,16 @@ export interface OrderListQuery {
 export interface PayConfirmedRequest {
   expectedPayAmount: string
   expectedCouponId: string
+}
+
+export interface CheckoutPosting {
+  orderId: string
+  state: 'PAID'
+  reason: 'SETTLED'
+  capturedAmount: number
+  paidAt: string
+  refundedAmount: number
+  refundedAt?: null
 }
 
 export interface PaymentReceipt {
