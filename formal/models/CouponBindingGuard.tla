@@ -46,13 +46,19 @@ DeliverUnlock ==
   /\ UNCHANGED <<response, order, bound, result>>
 
 ChangeStatus ==
-  /\ CASE order = "pending" -> order' \in {"charged", "cancelled"}
+  /\ CASE order = "pending" -> order' \in {"charged", "cancelled", "expired"}
+       [] order = "expired" -> order' = "cancelled"
        [] order = "charged" -> order' \in {"paid", "cancelled"}
        [] OTHER -> FALSE
   /\ UNCHANGED <<response, bound, result, compensation, locked>>
 
 Next == ConcurrentBind \/ CompleteRequest \/ DeliverUnlock \/ ChangeStatus
 Spec == Init /\ [][Next]_vars /\ WF_vars(CompleteRequest) /\ WF_vars(DeliverUnlock)
+NoNewBindingAfterDeadlineOrCharge ==
+  [][(bound = "none" /\ bound' # "none") => order = "pending"]_vars
+GuardedMissProtectsReservation ==
+  [][(order = "expired" /\ result = "waiting" /\ bound = "none" /\ CompleteRequest)
+     => (bound' = "none" /\ locked' /\ compensation' = "none")]_vars
 SuccessRequiresExactReply == result \in {"applied", "replayed"} => response = "valid" /\ bound = "same"
 NeverReleaseForeignReply == ~KnownIdentity => compensation = "none"
 NoUnlockBeforeFinalDecision == compensation # "none" => ~CanBind /\ bound # "same"

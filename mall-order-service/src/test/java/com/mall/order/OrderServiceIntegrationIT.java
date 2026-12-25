@@ -1522,6 +1522,52 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void guardedCouponUpdateObservesConcurrentChargeAndRefusesAWrongOwnerAndExpiredOrder() throws Exception {
+        var order = new Delivery(910457L, "guarded-bind-existing-charge");
+        var accepted = new Delivery(910458L, "guarded-bind-open");
+        var total = new BigDecimal("100.00");
+        var discount = new BigDecimal("10.00");
+        var price = total.subtract(discount);
+        var worker = Executors.newSingleThreadExecutor();
+        try {
+            insertBatchPaymentOrder(order, 94727L, total, total);
+            var blocked = new SeckillOrderMapper.BatchCouponBind(order.orderId(), order.userId(), 811L, discount, price);
+            var future = transactions.execute(tx -> {
+                assertNotNull(orderMapper.lockConfirmedOrder(order.orderId(), order.userId()));
+                var result = worker.submit(() -> transactions.execute(inner -> {
+                    assertNotNull(orderMapper.lockConfirmedOrder(order.orderId(), order.userId()));
+                    return orderMapper.applyCouponIfUncharged(blocked);
+                }));
+                await().pollInSameThread().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(5))
+                        .until(() -> waitingForSingleOrderLock(order));
+                assertEquals(1, paymentMapper.capture(order.userId(), order.orderId(), total));
+                return result;
+            });
+            assertNotNull(future);
+            assertEquals(0, future.get(10, TimeUnit.SECONDS));
+            assertNull(orderMapper.findOwned(order.orderId(), order.userId()).getCouponId());
+            assertEquals(total, paymentMapper.charge(order.userId(), order.orderId()).capturedAmount());
+            insertBatchPaymentOrder(accepted, 94728L, total, total);
+            var eligible = new SeckillOrderMapper.BatchCouponBind(accepted.orderId(), accepted.userId(), 812L, discount, price);
+            transactions.executeWithoutResult(tx -> {
+                assertNotNull(orderMapper.lockConfirmedOrder(accepted.orderId(), accepted.userId()));
+                assertEquals(0, orderMapper.applyCouponIfUncharged(new SeckillOrderMapper.BatchCouponBind(
+                        accepted.orderId(), order.userId(), 812L, discount, price)));
+                jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW()-INTERVAL 15 MINUTE WHERE order_id=?", accepted.orderId());
+                assertEquals(0, orderMapper.applyCouponIfUncharged(eligible));
+                jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW() WHERE order_id=?", accepted.orderId());
+                assertEquals(1, orderMapper.applyCouponIfUncharged(eligible));
+                assertEquals(0, orderMapper.applyCouponIfUncharged(eligible));
+            });
+            assertEquals(price, orderMapper.findOwned(accepted.orderId(), accepted.userId()).getPayAmount());
+        } finally {
+            worker.shutdownNow();
+            assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(order, accepted);
+        }
+    }
+
+    @Test
     void payConfirmedAndApplyCouponSerializeOnOrderLockAgainstPriceChangeChargeAndDeadline() throws Exception {
         var priceRaced = new Delivery(910064L, "pay-confirmed-price-race");
         var deadlineRaced = new Delivery(910065L, "pay-confirmed-deadline-race");

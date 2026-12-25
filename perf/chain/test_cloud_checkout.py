@@ -2,12 +2,93 @@ import unittest
 
 import cloud_profile as profile
 
+from cloud_checkout import LAB_PORTS, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
+from cloud_checkout import LAYOUT_RUNS, layout_buckets, preparation_rate, pricing_flags, verify_posting_pair
+from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
 from cloud_checkout import evaluate_goal, first_identity, order_members, replica_evidence, replica_flags
 from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligible, flags, match_receipts, probe_plan, qualifying_rates, reconcile_postings, stage_summary, value
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_separate_activity_and_coupon_widths_cover_all_four_layouts(self):
+        self.assertEqual({(1, 1), (1, 8), (8, 1), (8, 8)}, set(LAYOUT_RUNS.values()))
+        for mode, (lanes, width) in LAYOUT_RUNS.items():
+            self.assertEqual(width, layout_buckets(mode, lanes))
+            with self.assertRaises(RuntimeError):
+                layout_buckets(mode, 9 - lanes)
+            self.assertEqual(probe_plan('warmed'), probe_plan(mode))
+            self.assertEqual(100, capture_percent(mode))
+            self.assertIn(f'--mall.coupon.issue.bucket-count={width}', flags('coupon', lanes, width))
+            self.assertIn(f'--mall.seckill.kafka-durable.activity-partitions={lanes}', flags('order', lanes, width))
+            enabled = str(mode == 'layout-optimized').lower()
+            self.assertEqual([f'--mall.order.coupon.guarded-bind={enabled}'], pricing_flags('order', mode))
+            self.assertIn(f'--mall.coupon.lock.combined-prefetch={enabled}', pricing_flags('coupon', mode))
+        self.assertEqual([], pricing_flags('order', 'warmed'))
+        self.assertEqual(8, layout_buckets('replica', 8))
+
+    def test_wait_strategies_are_compared_on_one_host_after_complete_preparation(self):
+        mode = 'payment-paired'
+        self.assertEqual(100, capture_percent(mode))
+        self.assertEqual([10, 20, 40, 80, 160], [t[1] for t in probe_plan(mode)])
+        for kind, rate, seconds in probe_plan(mode):
+            self.assertEqual('probe', kind)
+            self.assertEqual(8, preparation_rate(mode, rate * seconds))
+            self.assertLessEqual(rate * seconds // 8 + seconds, 540)
+        self.assertEqual(5, preparation_rate('merchant-reference', 1600))
+        for name, count in [(mode, 3201), (mode, 0), ('merchant-signal', 3200)]:
+            with self.assertRaises(RuntimeError):
+                preparation_rate(name, count)
+        arm = dict(launched=10, captured=10, posted=10, confirmation_ms=dict(count=10), stages_ms=dict(samples=10), reads=11)
+        row = dict(planned=20, launched=20, captured=20, paid=20, requests=dict(payment_lookup=22),
+                   posting_groups=dict(poll=arm.copy(), signal=arm.copy()))
+        verify_posting_pair(row)
+        row['posting_groups']['poll']['reads'] -= 1
+        with self.assertRaisesRegex(RuntimeError, 'reads'):
+            verify_posting_pair(row)
+        row['posting_groups']['signal']['posted'] = 9
+        with self.assertRaises(RuntimeError):
+            verify_posting_pair(row)
+
+    def test_admission_distinguishes_concurrency_overload_from_unhealthy_delivery(self):
+        payload = [f'mall_gateway_adaptive_kafka_blocked_total{{reason="{reason}"}} 3.0' for reason in BLOCK_CAUSES]
+        for route in GATE_ROUTES:
+            payload.append(f'mall_gateway_adaptive_limit{{route="{route}"}} 4.0')
+            payload.append(f'mall_gateway_adaptive_inflight{{route="{route}"}} 5.0')
+            payload.append(f'mall_gateway_adaptive_saturated_total{{route="{route}",scope="route"}} 6.0')
+        payload.append('mall_gateway_adaptive_saturated_total{route="seckill-buy",scope="activity"} 7.0')
+        raw = '\n'.join(payload)
+        counters = pressure_counters(raw)
+        self.assertEqual(3, counters['blocked_order_overdue'])
+        self.assertEqual(6, counters['order-confirmed-pay_saturated_route'])
+        self.assertEqual(7, counters['seckill-buy_saturated_activity'])
+        self.assertEqual([5, 4], sample_routes(raw, 1.25)['order-confirmed-pay'])
+        with self.assertRaises(RuntimeError):
+            pressure_counters('\n'.join(payload[:-1]))
+        with self.assertRaises(RuntimeError):
+            sample_routes(raw.replace('4.0', 'NaN'), 1.25)
+
+    def test_lock_samples_are_aggregated_and_discard_unrecognized_table_names(self):
+        rows = 'mall_order\tseckill_order\tprimary\t4\nmall_coupon\tcustom\tother\t3\nmall_coupon\tarchived\tother\t2'
+        expected = {'mall_order:seckill_order:primary': 4, 'mall_coupon:other:other': 5}
+        self.assertEqual(expected, profile.lock_wait_snapshot(lambda _: rows))
+        self.assertEqual({}, profile.lock_wait_snapshot(lambda _: ''))
+        with self.assertRaises(ValueError):
+            profile.lock_wait_snapshot(lambda _: rows.replace('mall_order', 'other'))
+
+    def test_service_ports_cannot_overlap_each_other_or_client_connections(self):
+        checked = []
+        check_lab_ports(LAB_PORTS, (32768, 60999), checked.append)
+        self.assertEqual(list(LAB_PORTS), checked)
+        for invalid in ((1011,), (23180, 23180), (33184,), (32768,), (60999,)):
+            with self.assertRaises(RuntimeError):
+                check_lab_ports(invalid, (32768, 60999), checked.append)
+        self.assertEqual(list(LAB_PORTS), checked)
+        def occupied(port):
+            raise OSError('busy')
+        with self.assertRaisesRegex(RuntimeError, 'unavailable on loopback port 23184'):
+            check_lab_ports((23184,), (32768, 60999), occupied)
+
     def test_reject_duplicate_offset_wrong_buyer_and_partition_skew(self):
         receipts = [(i, i + 100, i + 900, (i + 3) % 8, 0, '1:1:1') for i in range(8)]
         def valid(rows):
@@ -182,9 +263,9 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual([('probe', 3, 20)] * 3, probe_plan('replica'))
         self.assertEqual(compilation_flags('smoke'), compilation_flags('replica'))
         self.assertEqual(100, capture_percent('replica'))
-        self.assertEqual({'order': 33183}, order_members({'gateway': None, 'order': None}))
+        self.assertEqual({'order': 23183}, order_members({'gateway': None, 'order': None}))
         ids = set()
-        for name, port in [('order', 33183), ('second', 33184), ('returned', 33184)]:
+        for name, port in [('order', 23183), ('second', 23184), ('returned', 23184)]:
             args = replica_flags('order', name, port, 8)
             self.assertEqual(['--server.port=' + str(port)], [v for v in args if v.startswith('--server.port=')])
             self.assertIn('--spring.kafka.producer.acks=all', args)
@@ -194,7 +275,16 @@ class CloudCheckoutTest(unittest.TestCase):
         for service in ('gateway', 'coupon', 'seckill'):
             args = replica_flags(service, service, 33333, 8)
             self.assertIn('--spring.cloud.loadbalancer.configurations=health-check', args)
-            self.assertIn('--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:33184', args)
+            self.assertIn('--spring.cloud.loadbalancer.eager-load.clients[0]=mall-order-service', args)
+            self.assertIn('--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:23184', args)
+
+    def test_failure_diagnostics_export_only_record_check_status_and_elapsed_time(self):
+        tags = '{destination="mall-order-service",operation="kafkaDurableRecordCount",status="503"} '
+        payload = ('mall_internal_http_seconds_count' + tags + '2\n'
+                   + 'mall_internal_http_seconds_sum' + tags + '1.6\n')
+        self.assertEqual({'503': dict(count=2, total_ms=1600)}, record_checks(payload))
+        self.assertEqual({}, record_checks(payload.replace('RecordCount', 'Private')))
+        self.assertEqual({}, record_checks(payload.replace('mall-order-service', 'other')))
 
     def test_recovery_needs_fresh_postings_on_every_instance_and_ledger_recovery(self):
         def phase(*names):
@@ -212,6 +302,65 @@ class CloudCheckoutTest(unittest.TestCase):
         rows[2]['replicas']['returned']['postings'] = 0
         rows[2]['replicas']['order']['postings'] = 60
         self.assertFalse(replica_evidence(rows, watch))
+
+    def test_gateway_arms_only_differ_in_token_reuse_and_require_measured_settings(self):
+        reference, reuse = 'gateway-reference', 'gateway-reuse'
+        self.assertEqual(probe_plan('warmed'), probe_plan(reference))
+        self.assertEqual(probe_plan(reference), probe_plan(reuse))
+        for mode in (reference, reuse, 'gateway-delivery', 'gateway-combined'):
+            self.assertEqual(probe_plan(reference), probe_plan(mode))
+            self.assertEqual(100, capture_percent(mode))
+            self.assertEqual([], compilation_flags(mode))
+            self.assertIn('--mall.gateway.payment-observation.enabled=true', gateway_flags(mode))
+        self.assertIn('--mall.gateway.identity-cache.enabled=false', gateway_flags(reference))
+        self.assertIn('--mall.gateway.identity-cache.enabled=true', gateway_flags(reuse))
+        self.assertEqual([], gateway_flags('warmed'))
+        self.assertEqual(gateway_flags(reuse), gateway_flags('gateway-delivery'))
+        self.assertEqual(gateway_flags(reuse), gateway_flags('gateway-combined'))
+        payload = ('mall_gateway_identity_cache_enabled 1.0\n'
+                   'mall_gateway_identity_cache_hits_total 11.0\n'
+                   'mall_gateway_identity_cache_misses_total 2.0\n')
+        self.assertEqual(dict(identity_hits=11, identity_misses=2), identity_counters(payload, reuse))
+        self.assertEqual({}, identity_counters('mall_gateway_identity_cache_enabled 0.0', reference))
+        with self.assertRaises(RuntimeError):
+            identity_counters(payload, reference)
+        with self.assertRaises(RuntimeError):
+            identity_counters('mall_gateway_identity_cache_enabled 1.0', reuse)
+
+    def test_gateway_payment_intervals_must_cover_each_success_once(self):
+        reference, reuse = 'gateway-reference', 'gateway-reuse'
+        values = {phase: 0.01 for phase in profile.PAYMENT_PHASES}
+        values['total'] = 0.05
+        values['unknown'] = 5.0
+        def read(factor):
+            return profile.timer_snapshot('\n'.join(
+                f'mall_gateway_payment_stage_seconds_{unit}{{phase="{name}",}} {n * factor}'
+                for name, seconds in values.items() for unit, n in [('count', 2), ('sum', seconds)]))
+        metrics = profile.timer_delta(read(1), read(2))
+        self.assertEqual(6, len(metrics))
+        row = dict(planned=2, paid=2, kind='probe', timers=dict(gateway=metrics),
+                   delta=dict(identity_hits=11, identity_misses=2))
+        verify_gateway_observation(row, reference)
+        verify_gateway_observation(row, reuse)
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(dict(row, delta=dict(identity_hits=0, identity_misses=2)), reuse)
+        metrics['mall_gateway_payment_stage:total']['total_ms'] += 1
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(row, reference)
+        metrics.pop('mall_gateway_payment_stage:verify')
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(row, reference)
+        verify_gateway_observation(dict(row, paid=1), reference)
+        verify_gateway_observation(row, 'warmed')
+
+    def test_internal_timings_limit_service_and_operation_labels(self):
+        payload = ('mall_internal_http_seconds_count'
+                   '{destination="mall-coupon-service",operation="lockCoupon",status="200"} 5')
+        self.assertEqual({'mall_internal_http:mall-coupon-service:lockCoupon:200': {'count': 5}},
+                         profile.timer_snapshot(payload))
+        for raw in (payload.replace('lockCoupon', 'order-ID'), payload.replace('mall-coupon-service', 'test'),
+                    payload.replace('200', 'other')):
+            self.assertEqual({}, profile.timer_snapshot(raw))
 
     def test_gateway_timers_keep_only_measured_route_ids(self):
         raw = ('spring_cloud_gateway_requests_seconds_{}' +

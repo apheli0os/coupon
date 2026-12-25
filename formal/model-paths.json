@@ -478,7 +478,14 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "controller/CouponDeliveryController.java": [
+      "CouponDeliverySignals"
+    ],
+    "service/impl/CouponDeliverySignals.java": [
+      "CouponDeliverySignals"
+    ],
     "service/impl/CouponIssueDelivery.java": [
+      "CouponDeliverySignals",
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "CouponConfirmationClock",
@@ -558,6 +565,15 @@
     ],
     "config/GatewayRateLimitConfig.java": [
       "GatewayRouteQuota"
+    ],
+    "filter/AuthGlobalFilter.java": [
+      "VerifiedGatewayIdentity"
+    ],
+    "filter/VerifiedIdentities.java": [
+      "VerifiedGatewayIdentity"
+    ],
+    "filter/PaymentGatewayTiming.java": [
+      "AdaptiveFeedback"
     ],
     "filter/AdaptiveConcurrencyLimiter.java": [
       "AdaptiveAdmission",
@@ -881,6 +897,7 @@
       "RedisKafkaDurable"
     ],
     "job/AdmissionDispatchJob.java": [
+      "AdmissionDispatchProbe",
       "SeckillAdmission",
       "SeckillDlqReplay",
       "ReceiptBackpressure"
@@ -895,6 +912,7 @@
       "DurableLaneLifecycle"
     ],
     "mapper/AdmissionMapper.java": [
+      "AdmissionDispatchProbe",
       "SeckillAdmission",
       "LegacyAdmissionCutover",
       "LegacyCancellation",

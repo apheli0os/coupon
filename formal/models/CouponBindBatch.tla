@@ -89,6 +89,12 @@ Finish(w, outcome) ==
                        /\ phase' = SetPhase(group, "unknown") /\ uncertain' = uncertain \cup group
     /\ UNCHANGED <<fifo, workerLimit, orderState, withdrawn, unlocked, totalMismatch>>
 
+MayUpdateSingle(i) ==
+    LET k == Order(i) IN
+        /\ orderState[k] = "open"
+        /\ boundCoupon[k] = 0
+        /\ i \notin totalMismatch
+
 Single(i) ==
     /\ phase[i] = "single"
     /\ LET k == Order(i)
@@ -114,6 +120,7 @@ Single(i) ==
               /\ phase' = SetPhase({i}, "rejected")
               /\ UNCHANGED <<boundCoupon, unlocked>>
            ELSE
+              /\ MayUpdateSingle(i)
               /\ phase' = SetPhase({i}, "bound")
               /\ boundCoupon' = [boundCoupon EXCEPT ![k] = c]
               /\ UNCHANGED unlocked
@@ -137,6 +144,10 @@ FifoConsistent == /\ Waiting = {fifo[i] : i \in 1..Len(fifo)}
                   /\ Cardinality(Waiting) = Len(fifo)
 BindMatchesOrder ==
     \A i \in Tickets : phase[i] \in {"bound", "replayed"} => boundCoupon[Order(i)] = couponOf[i]
+GuardedAssignment ==
+    [][\A i \in Tickets :
+       (phase[i] = "single" /\ phase'[i] = "bound") =>
+         (MayUpdateSingle(i) /\ boundCoupon'[Order(i)] = couponOf[i] /\ i \notin unlocked')]_vars
 NoBindAfterCharge ==
     [][\A k \in Orders : boundCoupon'[k] # boundCoupon[k] => orderState[k] = "open" /\ boundCoupon[k] = 0]_vars
 ImmutableBinding ==

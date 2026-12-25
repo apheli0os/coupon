@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -16,6 +16,38 @@ function mockPayment(merchantStatus, change = {}) {
   };
 }
 
+test('simultaneous posting policies balance each buyer lane and never drop unconfirmed charges', () => {
+  const lanes = Array.from({ length: 8 }, () => 0);
+  for (let i = 0; i < 1600; i++) lanes[i % 8] += readPolicy(i) === 'signal' ? 1 : -1;
+  assert.deepEqual(lanes, Array(8).fill(0));
+  assert.throws(() => readPolicy(-1), /invalid_buyer_index/);
+  const trials = postingTrials();
+  trials.signal.launched = 2;
+  trials.signal.captured = 2;
+  trials.signal.reads = 2;
+  trials.signal.timings.push({ ready: 0, quote: 0, apply: 0, pay: 12, postingWait: 0, postingRead: 25, other: 1, checkout: 38 });
+  const result = postingSummary(trials);
+  assert.equal(result.signal.launched, 2);
+  assert.equal(result.signal.captured, 2);
+  assert.equal(result.signal.posted, 1);
+  assert.equal(result.signal.stages_ms.mean.pay, 12);
+  assert.equal(result.signal.confirmation_ms.p99, 38);
+  assert.equal(result.poll.confirmation_ms, null);
+});
+
+test('per-buyer policy changes only the first read and keeps receipt confirmation mandatory', async () => {
+  for (const signal of [false, true]) {
+    const calls = [];
+    const payment = mockPayment('PENDING');
+    await payBound(async (...args) => {
+      calls.push(args[1]);
+      return payment(...args);
+    }, '11', '88', () => {}, signal);
+    assert.deepEqual(calls, ['/api/orders/11/pay-confirmed?receiptVersion=2',
+      '/api/orders/11/payment' + (signal ? '?awaitPosting=true' : '')]);
+  }
+});
+
 test('a capture alone never completes a pending payment', async () => {
   let n = 0;
   await pay(mockPayment('PENDING'), '11', '88', () => n++);
@@ -28,6 +60,27 @@ test('incorrect coupon and unpaid order fail before counting the transaction', a
   await assert.rejects(pay(mockPayment('PAID', { pay: { orderId: '11' } }), '11', '88', assert.fail), /capture_identity/);
   await assert.rejects(claim(async () => ({ claimId: '1', userCouponId: '2' }), '2', 3, 'a'), /claim_identity/);
   await assert.rejects(buy(async () => ({ orderId: '1', state: 'PROVISIONAL' }), '2', 3, 'a'), /order_receipt/);
+});
+
+test('a committed first delivery skips the receipt read and preserves the same claim id', async () => {
+  const previous = process.env.CHECKOUT_AWAIT_DELIVERY;
+  process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+  try {
+    let calls = 0;
+    const coupon = await claim(async (label, path, method, key) => {
+      calls++;
+      assert.equal(label, 'claim');
+      assert.equal(method, 'POST');
+      assert.equal(key, 'original');
+      assert.equal(path, '/api/coupon/claim/2/requests?receiptVersion=2&awaitDelivery=true');
+      return { claimId: '11', userCouponId: '11', state: 'DELIVERED' };
+    }, '2', 1, 'original');
+    assert.equal(calls, 1);
+    assert.equal(coupon, '11');
+  } finally {
+    if (previous === undefined) delete process.env.CHECKOUT_AWAIT_DELIVERY;
+    else process.env.CHECKOUT_AWAIT_DELIVERY = previous;
+  }
 });
 
 test('paired purchases only advance the first receipt check without increasing the retry budget', () => {

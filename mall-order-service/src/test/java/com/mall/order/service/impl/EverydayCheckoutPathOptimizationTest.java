@@ -583,6 +583,83 @@ class EverydayCheckoutPathOptimizationTest {
     }
 
     @Test
+    void singleCouponBindCombinesTheChargeCheckWithTheUpdateAndPreservesTheOrderLock() {
+        for (boolean guarded : List.of(false, true)) {
+            String order = guarded ? "guarded-bind" : "reference-bind";
+            var env = new MockEnvironment().withProperty("mall.order.payment.combined-read", "true")
+                    .withProperty("mall.order.coupon.guarded-bind", Boolean.toString(guarded));
+            var client = mock(CouponFeignClient.class);
+            when(client.lockCoupon(any())).thenReturn(R.ok(validLock(7051L)));
+            var service = orderService(new LocalPayments(paymentTx(env), payments, orders, env, meters), client, env);
+            insertOpenOrder(order, 6051L, null, TOTAL);
+            dialect.reset();
+            txManager.reset();
+            double before = sqlRead("charge");
+            assertEquals(PAY, service.applyCoupon(order, 6051L, 7051L).getPayAmount());
+            assertEquals(guarded ? 3 : 4, dialect.count());
+            assertEquals(guarded ? 0.0 : 1.0, sqlRead("charge") - before);
+            assertEquals(1, txManager.commits());
+            assertEquals(7051L, service.applyCoupon(order, 6051L, 7051L).getCouponId());
+            verify(client, times(1)).lockCoupon(any());
+            verify(client, never()).unlockCoupon(any());
+            assertEquals(0, count("local_channel_charge"));
+        }
+    }
+
+    @Test
+    void guardedBindChecksAfterRemoteReservationAndReleasesOnlyOnProvenConflict() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.coupon.guarded-bind", "true");
+        var client = mock(CouponFeignClient.class);
+        var service = orderService(new LocalPayments(paymentTx(env), payments, orders, env, meters), client, env);
+        assertEquals(1, meters.get("mall.order.coupon.bind.guarded").gauge().value());
+        insertOpenOrder("charge-during-bind", 6052L, null, TOTAL);
+        when(client.lockCoupon(any())).thenAnswer(call -> {
+            db.update("INSERT INTO local_channel_charge(user_id,order_id,captured_amount) VALUES(6052,'charge-during-bind',80.00)");
+            return R.ok(validLock(7052L));
+        });
+        assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                assertThrows(BizException.class, () -> service.applyCoupon("charge-during-bind", 6052L, 7052L)).getCode());
+        verify(client).unlockCoupon(any());
+        assertEquals(1, count("seckill_order WHERE coupon_id IS NULL AND pay_amount=80.00"));
+        assertEquals(1, count("local_channel_charge WHERE captured_amount=80.00"));
+    }
+
+    @Test
+    void guardedBindLostReplyRetainsTheCouponAndCannotOverwriteTheSameOrder() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.coupon.guarded-bind", "true");
+        var client = mock(CouponFeignClient.class);
+        when(client.lockCoupon(any())).thenReturn(R.ok(validLock(7053L)));
+        var service = orderService(new LocalPayments(paymentTx(env), payments, orders, env, meters), client, env);
+        insertOpenOrder("bind-unknown", 6053L, null, TOTAL);
+        txManager.loseNextAcknowledgement = true;
+        assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> service.applyCoupon("bind-unknown", 6053L, 7053L));
+        assertEquals(PAY, service.applyCoupon("bind-unknown", 6053L, 7053L).getPayAmount());
+        assertEquals(ResultCode.ORDER_COUPON_ALREADY_APPLIED.getCode(),
+                assertThrows(BizException.class, () -> service.applyCoupon("bind-unknown", 6053L, 7054L)).getCode());
+        verify(client).lockCoupon(any());
+        verify(client, never()).unlockCoupon(any());
+        assertEquals(1, count("seckill_order WHERE coupon_id=7053 AND pay_amount=70.00"));
+    }
+
+    @Test
+    void guardedBindRejectsALateOrUnownedOrderAndStaysOffWithSharding() {
+        var env = new MockEnvironment().withProperty("mall.order.coupon.guarded-bind", "true");
+        env.setActiveProfiles("sharding");
+        orderService(new LocalPayments(paymentTx(env), payments, orders, env, meters), mock(), env);
+        assertEquals(0, meters.get("mall.order.coupon.bind.guarded").gauge().value());
+        insertOpenOrder("late-bind", 6054L, null, TOTAL);
+        assertEquals(0, orders.applyCouponIfUncharged(new SeckillOrderMapper.BatchCouponBind(
+                "late-bind", 6055L, 7054L, DISCOUNT, PAY)));
+        db.update("UPDATE seckill_order SET create_time=DATEADD('MINUTE',-15,NOW()) WHERE order_id='late-bind'");
+        assertEquals(0, orders.applyCouponIfUncharged(new SeckillOrderMapper.BatchCouponBind(
+                "late-bind", 6054L, 7054L, DISCOUNT, PAY)));
+        assertEquals(1, count("seckill_order WHERE coupon_id IS NULL AND pay_amount=80.00"));
+    }
+
+    @Test
     void applyCouponReleasesLockWhenOrderBecomesDebitedAndBatchesValidBinds() {
         var couponClient = mock(CouponFeignClient.class);
         when(couponClient.lockCoupon(any(CouponLockRequest.class)))

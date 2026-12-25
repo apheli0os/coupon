@@ -51,6 +51,12 @@ public class CouponIssueDelivery {
     private final CouponIssueShardExecutor executor;
     private final boolean prefetchEnabled;
     private volatile Counter prefetchHits;
+    private CouponDeliverySignals deliverySignals;
+
+    @Autowired(required = false)
+    void bindDeliverySignals(CouponDeliverySignals signals) {
+        this.deliverySignals = signals;
+    }
 
     @Autowired
     public CouponIssueDelivery(CouponIssueLedger ledger, CouponIssueWallet wallet, CouponIssueSnapshot snapshots,
@@ -416,6 +422,9 @@ public class CouponIssueDelivery {
             credited = ledger.hasStripedBuckets()
                     ? ledger.confirmIssues(template, pending)
                     : ledger.confirm(template, pending.stream().map(CouponIssue::claimId).toList());
+            if (deliverySignals != null) {
+                deliverySignals.afterConfirmation(pending, credited);
+            }
             metrics.duration("confirm", started);
             metrics.record("delivered", credited);
             metrics.record("replayed", entries.size() - credited);

@@ -55,3 +55,54 @@ The next complete purchase cohort runs on the survivor. A new process with a fre
 The merchant job includes a third arm, merchant-signal. It keeps the merged consumer and immediately submits a first read using awaitPosting=true. A local notification can end the wait early. The query still reads the owned ledger. A missed or delayed notification triggers an authoritative read after at most 150 ms of signal waiting. Later reads use the normal endpoint. Verify all direct, timeout and notified counters against unique charged buyers. Compare requests per payment, overall confirmation time and errors. A change in where the buyer waits does not establish a speedup.
 
 Use [checkout-acceptance] only for an explicit full campaign. It runs the historical-schedule profile, split and warmed checks, three merchant arms, an isolated replica handoff and the two target layouts on separate lab hosts. At most two jobs run concurrently. No job sends traffic to another host. Each has its own stop conditions, inventory checks, post-expiry verification and aggregate report. Compare runs at matching rates and disclose run-to-run variability.
+
+## Payment time and coupon delivery comparison
+
+Select the [checkout-gateway] campaign for four full-journey jobs with the warmed input schedule and a separate order process handoff check. The handoff initializes the load balancer contexts at startup, verifies the readiness of each serving order process, and continues to require successful reads following replacement. A failed activity publication reports a bounded aggregate of the seckill service's order history checks. It does not retry writes or accept a missing inventory check.
+
+The four measurement arms keep the same transaction sequence. All use the same selected-coupon quote, guarded charge, cross-partition merchant poll grouping, CPU allocation and durability settings. They collect process CPU, scheduler, SQL and timer deltas outside each buyer window with flight recording off. Use multiple runs to check for runner variance.
+
+| Workload | Reuse parsed identity | Allow a delivery signal on the first claim | Wait on the first merchant read |
+| --- | --- | --- | --- |
+| gateway-reference | no | no | no |
+| gateway-reuse | yes | no | no |
+| gateway-delivery | yes | yes | no |
+| gateway-combined | yes | yes | yes |
+
+The optional gateway setting `mall.gateway.payment-observation.enabled` exports `mall_gateway_payment_stage_seconds` for complete HTTP 2xx payment exchanges. The five intervals cover identity parsing, the asynchronous revocation check and signing, quota and intervening filters, admission through the response headers, and response completion. The quota interval includes framework and scheduling costs. The downstream interval includes both routing and the order service. Compare their sum with the total using the same request count. Confirmed merchant postings are still measured and reconciled separately.
+
+`mall.gateway.identity-cache.enabled` defaults to false. A Redis-backed gateway can reuse parsed, verified identity fields for at most two seconds across requests presenting the exact same token. It keeps at most 8,192 entries keyed by a digest. Tokens without an expiration or identifier are ineligible. Each request still checks the token validity period, asks Redis about revocation and generates a fresh internal attestation when configured. Disable the option to return to parsing every request. The job verifies the setting and reports hits and misses without recording any tokens.
+
+`mall.coupon.issue.await-delivery` is also off by default. With the server option enabled, `awaitDelivery=true` on a V2 claim request lets at most 256 local requests wait asynchronously for up to 100 ms each. Matching requires the accepted buyer, template and claim. The wallet must be committed and its cached index evicted. Only a fully credited issuer transaction can complete waiting requests with DELIVERED. A partial update, routing to a different instance, lost notification, timeout or full wait list leaves the original receipt and lookup protocol in effect. The wait never holds the issuance transaction open. For the web client enable `VITE_COUPON_AWAIT_DELIVERY=true` on the early-read purchase path. Reloads and retries still look up the original key first. Disable either option to return to the immediate acceptance response.
+
+Inspect receipt counts and timeouts alongside total buyer latency, quota rejections, successful posted TPS and expiry reconciliation. Fewer receipt requests can lower HTTP QPS while improving the buyer journey.
+
+## Isolating the effect of partitioning
+
+The [checkout-layout] campaign controls the number of Kafka partitions used by one activity independently of the number of coupon quota buckets. Each arm uses a distinct temporary runner. Only runs with the same rate, duration, startup sequence and confirmed payment policy are comparable. Retain failures and measure host variability. Each additional bucket or partition can introduce work at lower loads, even when it reduces the size of a queue.
+
+| Scenario | Order partitions | Coupon buckets | Pricing and issuance options |
+| --- | ---: | ---: | --- |
+| layout-base | 1 | 1 | Existing checks |
+| layout-orders | 8 | 1 | Existing checks |
+| layout-coupons | 1 | 8 | Existing checks |
+| layout-both | 8 | 8 | Existing checks |
+| layout-optimized | 1 | 1 | Guarded coupon binding, combined lock prefetch, batched quota reads and optimistic delivery confirmation |
+
+The pricing arm groups multiple SQL improvements. Check the runtime switches and row counts before attributing a gain. The independent payment pair and process handoff jobs keep their own acceptance criteria.
+
+On an unsharded order store, `mall.order.coupon.guarded-bind=true` can check for a recorded charge in the coupon update. The order row stays locked across the authoritative ownership, amount, charge and database-time decision. A zero-row update rechecks the charge before releasing a remote reservation. A missing charge, unknown result, conflicting price or same-coupon replay still follows the original settlement rules. Keep the option off for the original two-read path. Sharding profiles always use the existing path.
+
+Redis admission modes still scan for legacy MySQL receipts at the same frequency. An index lookup can skip opening an empty dispatch transaction. A positive observation requires the locking read and lease in the original transaction before any publication. The SQL admission mode continues directly into that transaction.
+
+Each run records the adaptive concurrency limits and in-flight requests by route using the existing gateway scrape. Rejections come from counter deltas. A one-second sample can miss short bursts. The layout jobs also sample aggregate InnoDB record waits by allowlisted table and index category. Repeated samples can observe the same waiting request or several blockers. Use the MySQL status deltas for the total number of waits and total wait time. Statement summaries attribute a SELECT to its first FROM source when identifiable. The reports contain no SQL parameters, lock contents or activity credentials.
+
+The isolated lab checks the operating system client port range and verifies the availability of its fixed loopback listeners before starting dependencies. Ports are distinct from the ordinary development stack. These checks do not terminate processes or alter system networking.
+
+## Concurrent payment comparison
+
+The [checkout-payment-pair] job sends both receipt strategies to one warmed order process. Each group alternates by buyer, reversing the assignment after every eight arrivals. This balances the two strategies across every sixteen scheduled buyers and mixes both strategies in each second. The client polls after 50 ms for one group. For the other it immediately requests a bounded wait for merchant posting, followed by the same authoritative database read. Both groups must match the submitted, captured, posted and read counts. Every buyer still needs a verified receipt and a reconciled ledger.
+
+Orders are prepared at eight buyers per second outside the payment window. The sequence tests 10, 20, 40, 80 and 160 payments per second with at most 3,200 prepared orders per cohort. The existing age, account, price, ownership, inventory and expiry checks still apply. Suppressed launch, receipt error or sustained backlog stops escalation. The resulting latency comparison controls for the runner and the consumer configuration. The two groups share CPU and IO, so their individual rates cannot establish separate peak capacities.
+
+The process handoff job also runs the isolated broker-interruption integration method with its own Testcontainers. This method pauses only the job's disposable broker, verifies the durable charge and pending merchant state, resumes the broker, then checks the reconciled ledger. The build verifies the exact Failsafe result and fails if the selected method was missing, skipped or unsuccessful. Report that result separately from the process handoff and from persistent performance measurements.

@@ -93,10 +93,10 @@ function fixture(t, respond) {
     lifetimes.push(lifetime)
     return { ...lifetime.run(create), dispose: () => lifetime.stop() }
   }
-  function operation(kind = 'claim', id = template, earlyRead) {
+  function operation(kind = 'claim', id = template, earlyRead, awaitDelivery) {
     const terminal = []
     const view = mounted(() => useCouponOperation(kind, () => ({ ...owner.value, templateId: id }),
-      value => terminal.push(value), earlyRead))
+      value => terminal.push(value), earlyRead, awaitDelivery))
     return { ...view, terminal }
   }
   function wallet() {
@@ -117,6 +117,33 @@ function fixture(t, respond) {
   const stored = (...args) => JSON.parse(storage.getItem(address(...args)))
   return { calls, operation, wallet, saved, storage, stored, login, owner, address, storageEvent }
 }
+
+test('opt-in waits only on the first submission and committed delivery removes the receipt read', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const x = fixture(t, () => response(delivered))
+  const view = x.operation('claim', template, true, true)
+  await view.submit()
+  assert.equal(view.phase.value, 'DELIVERED')
+  assert.deepEqual(view.terminal, [delivered])
+  assert.deepEqual(x.calls[0].params, { receiptVersion: '2', awaitDelivery: 'true' })
+  t.mock.timers.tick(60000)
+  await settle()
+  assert.equal(x.calls.length, 1)
+})
+
+test('a missed local delivery still reads the original claim with the ordinary query', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const x = fixture(t, (_, n) => response(n === 1 ? pending : delivered))
+  const view = x.operation('claim', template, true, true)
+  await view.submit()
+  assert.equal(view.phase.value, 'PENDING')
+  t.mock.timers.tick(480)
+  await settle()
+  assert.equal(view.phase.value, 'DELIVERED')
+  assert.deepEqual(x.calls.map(c => c.method), ['POST', 'GET'])
+  assert.equal(x.calls[0].key, x.calls[1].key)
+  assert.deepEqual(x.calls[1].params, { receiptVersion: '2' })
+})
 
 test('lost acknowledgement recovers by the exact key without treating a pending receipt as delivery', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

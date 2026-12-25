@@ -82,6 +82,7 @@ public class OrderServiceImpl implements OrderService {
     private volatile boolean sharded;
     private volatile boolean shardGrouped;
     private volatile boolean combinedPaymentRead;
+    private volatile boolean guardedCouponBind;
     private volatile LocalCouponBindBatcher couponBindBatcher;
 
     @Autowired(required = false)
@@ -90,6 +91,7 @@ public class OrderServiceImpl implements OrderService {
             sharded = false;
             shardGrouped = false;
             combinedPaymentRead = false;
+            guardedCouponBind = false;
             couponBindBatcher = null;
             return;
         }
@@ -97,6 +99,10 @@ public class OrderServiceImpl implements OrderService {
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
         MeterRegistry registry = registryProvider == null ? null : registryProvider.getIfAvailable();
+        guardedCouponBind = !sharded && environment.getProperty("mall.order.coupon.guarded-bind", Boolean.class, false);
+        if (registry != null) {
+            registry.gauge("mall.order.coupon.bind.guarded", this, service -> service.guardedCouponBind ? 1.0 : 0.0);
+        }
         couponBindBatcher = new LocalCouponBindBatcher(this::tryBindCouponBatch, environment, registry);
     }
 
@@ -782,16 +788,27 @@ public class OrderServiceImpl implements OrderService {
         if (!Integer.valueOf(0).equals(locked.status())) {
             return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, closed);
         }
-        if (payments.hasCharge(userId, orderId)) {
-            return CouponBindResult.rejected(CouponBindOutcome.PAYMENT_STARTED, true);
+        int updated;
+        if (guardedCouponBind && locked.payable()) {
+            updated = orderMapper.applyCouponIfUncharged(new SeckillOrderMapper.BatchCouponBind(
+                    orderId, userId, userCouponId, lock.getDiscountAmount(), lock.getPayAmount()));
+            if (updated == 0 && payments.hasCharge(userId, orderId)) {
+                return CouponBindResult.rejected(CouponBindOutcome.PAYMENT_STARTED, true);
+            }
+        } else {
+            if (payments.hasCharge(userId, orderId)) {
+                return CouponBindResult.rejected(CouponBindOutcome.PAYMENT_STARTED, true);
+            }
+            if (!locked.payable()) {
+                return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, false);
+            }
+            updated = orderMapper.applyCoupon(orderId, userId, userCouponId, lock.getDiscountAmount(), lock.getPayAmount());
         }
-        if (!locked.payable()) {
-            return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, false);
-        }
-        int updated = orderMapper.applyCoupon(
-                orderId, userId, userCouponId, lock.getDiscountAmount(), lock.getPayAmount());
         if (updated == 0) {
             return CouponBindResult.rejected(CouponBindOutcome.INVALID_STATUS, false);
+        }
+        if (updated != 1) {
+            throw new IllegalStateException("Coupon binding must update one owned order");
         }
         initial.setCouponId(userCouponId);
         initial.setDiscountAmount(lock.getDiscountAmount());

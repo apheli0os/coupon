@@ -59,13 +59,14 @@ RecoverRedis ==
     /\ UNCHANGED <<lateScenario, wallet, index, delayed, lateApplied, lost, redisAck, sourceCommit>>
 
 StartRead ==
-    /\ readPhase \in {"idle", "done", "sqlError"} /\ dbAttempts' = 0
+    /\ readPhase \in {"idle", "done", "sqlError", "rejected"} /\ dbAttempts' = 0
     /\ bypassIndex' \in BOOLEAN
     /\ readPhase' \in IF redisUp /\ index # "absent" /\ ~bypassIndex' THEN {"byIndex", "byUser"} ELSE {"byUser"}
     /\ UNCHANGED walletVars
-StartFocusedQuote ==
-    /\ readPhase \in {"idle", "done", "sqlError"}
-    /\ bypassIndex' = TRUE /\ dbAttempts' = 0 /\ readPhase' = "byId"
+StartFocusedQuote(validSelection) ==
+    /\ readPhase \in {"idle", "done", "sqlError", "rejected"}
+    /\ bypassIndex' = TRUE /\ dbAttempts' = 0
+    /\ readPhase' = IF validSelection THEN "byId" ELSE "rejected"
     /\ UNCHANGED walletVars
 FocusedRow(owner, id) ==
     IF wallet \in {"available", "returned"} /\ owner = "buyer" /\ id = "selected"
@@ -76,13 +77,14 @@ ReadWallet ==
     /\ UNCHANGED <<walletVars, bypassIndex>>
 WalletStep == BindOriginal \/ CommitRefund \/ LoseAfterDb \/ AcknowledgeRefundIndex \/ CommitSource
               \/ Refresh \/ ApplyDelayedInvalidation \/ Reuse \/ RecoverRedis
-Next == (WalletStep /\ UNCHANGED <<readPhase, dbAttempts, bypassIndex>>) \/ StartRead \/ StartFocusedQuote \/ ReadWallet
+Next == (WalletStep /\ UNCHANGED <<readPhase, dbAttempts, bypassIndex>>) \/ StartRead \/ (\E valid \in BOOLEAN : StartFocusedQuote(valid)) \/ ReadWallet
 FocusedQuoteIdentity ==
     readPhase = "byId" =>
         /\ bypassIndex /\ dbAttempts = 0
         /\ FocusedRow("other", "selected") = {}
         /\ FocusedRow("buyer", "different") = {}
         /\ (FocusedRow("buyer", "selected") # {} <=> wallet \in {"available", "returned"})
+RejectedFocusCannotLoadWallet == readPhase = "rejected" => bypassIndex /\ dbAttempts = 0 /\ ~ENABLED ReadWallet
 SingleSqlAttempt == dbAttempts <= 1 /\ (readPhase = "sqlError" => ~ENABLED ReadWallet)
 DirectReadUsesDatabase == bypassIndex => readPhase # "byIndex" /\ (readPhase = "done" => dbAttempts = 1)
 

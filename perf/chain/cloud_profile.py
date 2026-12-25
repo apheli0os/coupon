@@ -6,7 +6,17 @@ import time
 from pathlib import Path
 
 
+TABLES = {
+    'coupon_template', 'coupon_template_bucket', 'user_coupon', 'coupon_claim_issue',
+    'coupon_settlement', 'local_channel_charge', 'order_payment_ledger', 'seckill_activity',
+    'seckill_kafka_durable_record', 'seckill_order', 'seckill_sold_contribution',
+    'seckill_admission_receipt', 'seckill_admission_isolation', 'seckill_kafka_durable_quarantine',
+    'sku_activity_allocation', 'sku_inventory',
+}
+SCHEMAS = {'mall_coupon', 'mall_order', 'mall_seckill'}
+PAYMENT_PHASES = ('verify', 'revocation_sign', 'quota_filters', 'admission_headers', 'write')
 TIMERS = {
+    'mall_gateway_payment_stage': ('phase',),
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),
     'mall_order_db_connection_commit': ('category', 'outcome'),
@@ -17,6 +27,9 @@ TIMERS = {
     'mall_order_payment_merchant_created_to_listener': (),
     'mall_order_payment_merchant_listener_to_transaction': (),
     'mall_coupon_issue_stage': ('phase',),
+    'mall_coupon_lock_latency': ('path',),
+    'mall_coupon_lock_stage': ('stage',),
+    'mall_internal_http': ('destination', 'operation', 'status'),
     'mall_coupon_issue_wait': ('phase',),
     'hikaricp_connections_acquire': (),
     'hikaricp_connections_usage': (),
@@ -52,6 +65,15 @@ def timer_snapshot(payload):
         if not match or match[1] not in TIMERS:
             continue
         labels = dict(re.findall(r'([a-zA-Z_]+)="([^"]*)"', match[3] or ''))
+        if match[1] == 'mall_internal_http' and (
+            labels.get('destination') not in ('mall-order-service', 'mall-coupon-service', 'mall-seckill-service')
+            or labels.get('operation') not in ('findByActivity', 'findKafkaDurableReceipt', 'kafkaDurableRecordCount',
+                                               'getOrder', 'lockCoupon', 'unlockCoupon', 'applyCoupon')
+            or not re.fullmatch('(?:[1-5][0-9]{2}|none)', labels.get('status', ''))
+        ):
+            continue
+        if match[1] == 'mall_gateway_payment_stage' and labels.get('phase') not in (*PAYMENT_PHASES, 'total'):
+            continue
         if match[1] == 'spring_cloud_gateway_requests' and labels.get('routeId') not in GATEWAY_ROUTES:
             continue
         if match[1] == 'http_server_requests' and labels.get('uri') not in ROUTES:
@@ -150,7 +172,10 @@ def cpu_breakdown(before, after):
 def statement_snapshot(sql):
     raw = sql("""
         SELECT SCHEMA_NAME, SUBSTRING_INDEX(TRIM(DIGEST_TEXT),' ',1),
-               COALESCE(SUBSTRING_INDEX(SUBSTRING_INDEX(DIGEST_TEXT,CHAR(96),2),CHAR(96),-1),''),
+               COALESCE(SUBSTRING_INDEX(SUBSTRING_INDEX(
+                   CASE WHEN UPPER(TRIM(DIGEST_TEXT)) LIKE 'SELECT %' AND LOCATE(' FROM ', UPPER(DIGEST_TEXT)) > 0
+                        THEN SUBSTRING(DIGEST_TEXT, LOCATE(' FROM ', UPPER(DIGEST_TEXT)) + 6)
+                        ELSE DIGEST_TEXT END,CHAR(96),2),CHAR(96),-1),''),
                SUM(COUNT_STAR), SUM(SUM_TIMER_WAIT), SUM(SUM_ROWS_EXAMINED), SUM(SUM_LOCK_TIME)
         FROM performance_schema.events_statements_summary_by_digest
         WHERE SCHEMA_NAME IN ('mall_coupon','mall_order','mall_seckill') AND DIGEST_TEXT IS NOT NULL
@@ -162,13 +187,32 @@ def statement_snapshot(sql):
         if len(row) != 7 or row[1].upper() not in ('UPDATE', 'SELECT', 'INSERT', 'DELETE', 'COMMIT', 'ROLLBACK'):
             continue
         target = row[2].lower()
-        if target not in {'coupon_template', 'coupon_template_bucket', 'user_coupon', 'coupon_claim_issue',
-                          'coupon_settlement', 'local_channel_charge', 'order_payment_ledger', 'seckill_activity',
-                          'seckill_kafka_durable_record', 'seckill_order', 'seckill_sold_contribution'}:
+        if row[0] not in SCHEMAS:
+            continue
+        if target not in TABLES:
             target = 'other'
         key = f'{row[0]}:{row[1]}:{target}'
         result[key] = [x + int(y) for x, y in zip(result.get(key, [0] * 4), row[3:])]
     return result
+
+
+def lock_wait_snapshot(sql):
+    source = sql("""
+        SELECT r.OBJECT_SCHEMA, r.OBJECT_NAME, IF(r.INDEX_NAME='PRIMARY','primary','other'), COUNT(*)
+        FROM performance_schema.data_lock_waits w
+        JOIN performance_schema.data_locks r
+          ON r.ENGINE=w.ENGINE AND r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+        WHERE r.OBJECT_SCHEMA IN ('mall_order','mall_seckill','mall_coupon') AND r.LOCK_TYPE='RECORD'
+        GROUP BY 1,2,3
+    """)
+    observed = collections.Counter()
+    for line in source.splitlines():
+        schema, table, index, edges = line.split('\t')
+        if schema not in SCHEMAS or index not in ('primary', 'other') or not edges.isdigit():
+            raise ValueError('Unexpected lock sample')
+        target = table if table in TABLES else 'other'
+        observed[f'{schema}:{target}:{index}'] += int(edges)
+    return dict(observed)
 
 
 def statement_delta(before, after):

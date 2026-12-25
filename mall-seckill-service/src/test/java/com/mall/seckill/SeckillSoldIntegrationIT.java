@@ -854,6 +854,7 @@ class SeckillSoldIntegrationIT {
                                     WHERE order_id IN ('IT-ACK-A-1','IT-ACK-A-2')
                                     """));
                             admissionMapper.expediteRetry(orders);
+                            assertTrue(admissionMapper.hasDueDispatch());
                             assertEquals(2, jdbc.queryForObject("""
                                     SELECT COUNT(*) FROM seckill_admission_receipt
                                     WHERE activity_id=91322 AND retry_at<=NOW(3)

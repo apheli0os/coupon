@@ -59,9 +59,13 @@ function couponOperation(key: string, signal: AbortSignal, purchaseSession: Purc
   }
 }
 
-export async function claimCoupon(templateId: string, key: string, signal: AbortSignal, session: PurchaseSession) {
+export async function claimCoupon(
+  templateId: string, key: string, signal: AbortSignal, session: PurchaseSession, awaitDelivery = false,
+) {
+  const operation = couponOperation(key, signal, session)
   const response = await requestEnvelope<unknown>({
-    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/requests`, method: 'post', ...couponOperation(key, signal, session),
+    url: `/api/coupon/claim/${encodeURIComponent(templateId)}/requests`, method: 'post', ...operation,
+    params: awaitDelivery ? { ...operation.params, awaitDelivery: true } : operation.params,
   })
   if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
   throw new RequestFailure('领取回执格式或状态无效', response.status)

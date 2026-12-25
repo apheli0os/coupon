@@ -63,6 +63,12 @@ Expedite(tab) ==
     /\ expedited' = IF saved.key \in completed THEN expedited ELSE expedited \cup {saved.key}
     /\ UNCHANGED <<delayed, polls, earlyKey>>
 
+FirstDeliveryReply ==
+    /\ kind = "claim" /\ sameSession /\ saved.round = 1 /\ saved.state = "UNKNOWN"
+    /\ saved.key \in accepted /\ polls = 0 /\ delayed = Empty
+    /\ delayed' = [saved EXCEPT !.state = "PENDING"]
+    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, completed, polls, earlyKey, expedited>>
+
 CaptureReply ==
     /\ sameSession /\ Unresolved /\ delayed = Empty /\ saved.key \in accepted
     /\ delayed' = [saved EXCEPT !.state = ServerState]
@@ -101,7 +107,7 @@ Reload(tab) ==
     /\ UNCHANGED <<kind, sameSession, saved, posts, accepted, completed, expedited>>
 
 Next ==
-    \/ ServerAccept \/ ServerComplete \/ CaptureReply \/ ReplaceSession
+    \/ ServerAccept \/ ServerComplete \/ FirstDeliveryReply \/ CaptureReply \/ ReplaceSession
     \/ \E tab \in Tabs : Poll(tab) \/ Expedite(tab) \/ Receive(tab) \/ Reject(tab) \/ Conflict(tab) \/ Reload(tab) \/ Throttled(tab)
     \/ \E tab \in Tabs, amount \in Amounts : NewAction(tab, amount) \/ ManualRetry(tab, amount)
 Spec == Init /\ [][Next]_vars
@@ -127,6 +133,10 @@ BoundSession == [][(saved' # saved \/ posts' # posts) => sameSession]_vars
 NoRotationWhileUncertain == [][~CanStart => saved'.key = saved.key]_vars
 ThrottleKeepsReceipt == [][(\E tab \in Tabs : Throttled(tab)) => UNCHANGED <<saved, posts, accepted, completed>>]_vars
 TerminalCannotRegress == [][(saved.state = Done /\ saved'.key = saved.key) => saved'.state = Done]_vars
+DeliveredResponseRequiresCommit ==
+    delayed.state = "DELIVERED" => delayed.key \in completed
+FirstReplyPreservesIntent ==
+    [][FirstDeliveryReply => UNCHANGED <<saved, posts, accepted, completed, polls>>]_vars
 ExplicitOnly == [][posts' # posts =>
     (\E tab \in Tabs, amount \in Amounts : NewAction(tab, amount) \/ ManualRetry(tab, amount))]_vars
 ExpediteOnlyAccepted == \A k \in expedited : k \in accepted

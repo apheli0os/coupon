@@ -76,6 +76,23 @@ class CouponIssueDeliveryTest {
     }
 
     @Test
+    void waitingBuyerIsNotNotifiedByFailedOrUnverifiedConfirmations() throws Exception {
+        var signals = new CouponDeliverySignals(registry, 2, 5000);
+        service.bindDeliverySignals(signals);
+        var pending = row(99, 1);
+        var result = signals.await(99, pending.userId(), pending.receipt()).toCompletableFuture();
+        when(snapshots.decode(pending)).thenReturn(message(1));
+        when(ledger.confirm(99, List.of(1L))).thenThrow(new DataAccessResourceFailureException("commit"))
+                .thenReturn(0, 1);
+        assertThrows(DataAccessResourceFailureException.class, () -> service.expediteLeased(pending));
+        assertEquals(false, result.isDone());
+        service.expediteLeased(pending);
+        assertEquals(false, result.isDone());
+        service.expediteLeased(pending);
+        assertEquals("DELIVERED", result.get(1, TimeUnit.SECONDS).state().name());
+    }
+
+    @Test
     void expediteCountsFirstConfirmationSeparatelyFromConcurrentRedelivery() {
         var pending = row(99, 1);
         when(snapshots.decode(pending)).thenReturn(message(1));

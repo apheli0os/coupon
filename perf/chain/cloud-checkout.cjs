@@ -3,6 +3,7 @@ const { createHmac } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { createTimeline, evaluateSteadyState } = require('./steady-state.cjs');
 
+const gatewayPort = 23180;
 const target = process.env.CHECKOUT_SCALE === 'true';
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
@@ -27,7 +28,7 @@ function request(token, path, method = 'GET', key, body) {
     headers['Content-Length'] = Buffer.byteLength(payload);
   }
   return new Promise((resolve, reject) => {
-    const req = http.request({ hostname: '127.0.0.1', port: 33180, path, method, headers, agent,
+    const req = http.request({ hostname: '127.0.0.1', port: gatewayPort, path, method, headers, agent,
       signal: AbortSignal.timeout(3000) }, res => {
       let text = '';
       res.setEncoding('utf8');
@@ -51,9 +52,12 @@ async function setup(first, total, seconds) {
   const token = credential(first - 1, 'ADMIN');
   const time = delta => new Date(Date.now() + (28800 + delta) * 1000).toISOString().slice(0, 19).replace('T', ' ');
   const publish = async (path, body) => {
-    const value = await request(token, path, 'POST', null, body);
+    const resource = path === '/api/coupon/templates' ? 'template' : 'activity';
+    const value = await request(token, path, 'POST', null, body)
+      .catch(e => { throw new Error('create_' + resource + '_' + e.message); });
     if (!id(value)) throw new Error('invalid_resource');
-    await request(token, path + '/' + value + '/publish', 'POST');
+    await request(token, path + '/' + value + '/publish', 'POST')
+      .catch(e => { throw new Error('publish_' + resource + '_' + e.message); });
     return value;
   };
   const template = await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
@@ -73,7 +77,8 @@ function claimDelay(index, user, early) {
 
 async function claim(send, template, user, key) {
   const path = '/api/coupon/claim/' + template;
-  let receipt = await send('claim', path + '/requests?receiptVersion=2', 'POST', key);
+  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' ? '&awaitDelivery=true' : '';
+  let receipt = await send('claim', path + '/requests?receiptVersion=2' + wait, 'POST', key);
   const coupon = receipt?.claimId;
   const early = process.env.CHECKOUT_EARLY_RECEIPT === 'true';
   for (let i = 0; i <= receiptWaits.length; i++) {
@@ -129,7 +134,7 @@ async function pay(send, order, coupon, captured) {
   return payBound(send, order, coupon, captured);
 }
 
-async function payBound(send, order, coupon, captured) {
+async function payBound(send, order, coupon, captured, wait = process.env.CHECKOUT_AWAIT_POSTING === 'true') {
   const path = '/api/orders/' + order;
   const result = await send('pay', path + '/pay-confirmed?receiptVersion=2', 'POST', null,
     { expectedPayAmount: '0.90', expectedCouponId: coupon });
@@ -138,7 +143,6 @@ async function payBound(send, order, coupon, captured) {
   captured();
   if (result.merchantStatus === 'PAID') return;
   const deadline = performance.now() + 15000;
-  const wait = process.env.CHECKOUT_AWAIT_POSTING === 'true';
   const schedule = [50, 100, 200, 400, 800, 1000, 1500, 2000, 2000, 2000, 2000, 2000];
   for (const [index, delay] of schedule.entries()) {
     const observe = wait && index === 0;
@@ -213,7 +217,7 @@ function validateCohort(rows, first, count) {
 }
 
 async function prepare(first, count, seconds) {
-  const prepRate = 5;
+  const prepRate = process.env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
   const budget = Math.ceil(count / prepRate);
   if (budget + seconds > 540) throw new Error('preparation_deadline');
   const ids = await setup(first, count, seconds + budget + 60);
@@ -232,15 +236,16 @@ async function prepare(first, count, seconds) {
     }
     const user = first + i;
     const token = credential(user);
-    const send = (key, ...args) => {
+    const send = async (key, ...args) => {
       increment(requests, key);
-      return request(token, ...args);
+      try { return await request(token, ...args); }
+      catch (e) { throw new Error('prepare_' + key + '_' + e.message); }
     };
     const job = enroll(send, ids, user, 'checkout-' + ids.template + '-' + user)
       .then(async row => {
         await bind(send, row[1], row[2]);
         rows[i] = row;
-      }).catch(e => { error = e; }).finally(() => active.delete(job));
+      }).catch(e => { error ??= e; }).finally(() => active.delete(job));
     active.add(job);
   }
   await Promise.all(active);
@@ -273,6 +278,24 @@ function captureGroups(groups) {
   }));
 }
 
+function readPolicy(index) {
+  if (!Number.isSafeInteger(index) || index < 0) throw new Error('invalid_buyer_index');
+  return (Math.floor(index / 8) + index) % 2 === 0 ? 'signal' : 'poll';
+}
+
+function postingTrials() {
+  const arm = () => ({ launched: 0, captured: 0, reads: 0, timings: [] });
+  return { poll: arm(), signal: arm() };
+}
+
+function postingSummary(trials) {
+  return Object.fromEntries(Object.entries(trials).map(([name, row]) => [name, {
+    launched: row.launched, captured: row.captured, posted: row.timings.length, reads: row.reads,
+    stages_ms: stageShares(row.timings),
+    confirmation_ms: row.timings.length ? distribution(row.timings.map(t => t.checkout)) : null,
+  }]));
+}
+
 async function drive(first, rate, seconds, ids, prepared = null) {
   const percent = Number(process.env.CHECKOUT_CAPTURE_PERCENT ?? '0');
   const groups = Object.fromEntries(['guarded', 'locked'].map(strategy =>
@@ -285,6 +308,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const active = new Set();
   const samples = {};
   const receipts = [];
+  const trials = prepared && process.env.CHECKOUT_POSTING_PAIR === 'true' ? postingTrials() : null;
   const successful = [];
   const launchLag = [];
   const captureBins = Array(seconds).fill(0);
@@ -294,6 +318,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
+    const policy = trials ? readPolicy(user - first) : null;
+    const trial = trials?.[policy];
+    if (trial) trial.launched++;
     const group = groups[captureStrategy(user, percent)];
     group.launched++;
     const token = credential(user);
@@ -309,7 +336,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
         if (label === 'pay') group.requests.push(elapsed);
-        if (label === 'payment_lookup') t.postingRead += elapsed;
+        if (label === 'payment_lookup') {
+          t.postingRead += elapsed;
+          if (trial) trial.reads++;
+        }
         else if (['quote', 'apply', 'pay'].includes(label)) t[label] += elapsed;
       }
     };
@@ -331,9 +361,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         captureTime = performance.now();
         result.captured++;
         group.captured++;
+        if (trial) trial.captured++;
         const second = Math.floor((captureTime - timeline.start) / 1000);
         if (second >= 0 && second < seconds) captureBins[second]++;
-      });
+      }, trial ? policy === 'signal' : undefined);
       const finished = performance.now();
       const posting = finished - captureTime;
       (samples.posting ??= []).push(posting);
@@ -341,6 +372,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       t.checkout = finished - started;
       t.other = t.checkout - t.ready - t.quote - t.apply - t.pay - posting;
       successful.push(t);
+      if (trial) trial.timings.push(t);
       receipts.push(row);
       result.paid++;
       group.posted++;
@@ -382,6 +414,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
   result.capture_groups = captureGroups(groups);
+  if (trials) result.posting_groups = postingSummary(trials);
   result.capture_bins = captureBins;
   result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
@@ -401,7 +434,7 @@ function validPlan(first, rate, seconds, large, step) {
 async function main() {
   const [first, rate, seconds] = process.argv.slice(2).map(Number);
   const step = process.argv[5] || 'journey';
-  if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET
+  if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
       || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
   if (step === 'observe') {
     const row = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -435,4 +468,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

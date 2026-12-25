@@ -1,7 +1,6 @@
 package com.mall.gateway.filter;
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.JwtParser;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import org.springframework.beans.factory.ObjectProvider;
@@ -26,6 +25,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
+import java.util.function.LongSupplier;
 
 /**
  * 统一鉴权：
@@ -39,11 +39,11 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     private static final String USER_ROLE_HEADER = "X-User-Role";
     private static final String INTERNAL_AUTH_HEADER = "X-Internal-Key";
     private static final String BLACKLIST_PREFIX = "auth:jwt:blacklist:";
-    private static final String DEFAULT_ROLE = "USER";
     private static final String LOCAL_SIGNING_KEY = "mall-coupon-platform-default-secret-key-2026";
     private static final List<String> WHITE_LIST = List.of("/api/auth/token", "/api/auth/merchant-token", "/actuator/health");
 
-    private final JwtParser jwtParser;
+    private final VerifiedIdentities identities;
+    private final LongSupplier clock;
     private final ReactiveStringRedisTemplate redisTemplate;
     private final GatewayAuthSigner signer;
 
@@ -60,7 +60,8 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             @Value("${mall.jwt.secret:}") String secret,
             ObjectProvider<ReactiveStringRedisTemplate> redisProvider, Environment environment,
             @Value("${mall.internal.key:}") String internalKey) {
-        this(configuredSecret(secret, environment.getActiveProfiles()), redisProvider.getIfAvailable(), internalKey);
+        this(configuredSecret(secret, environment.getActiveProfiles()), redisProvider.getIfAvailable(), internalKey,
+                environment.getProperty("mall.gateway.identity-cache.enabled", Boolean.class, false), System::currentTimeMillis);
     }
 
     private static String configuredSecret(String secret, String[] profiles) {
@@ -79,9 +80,22 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     }
 
     AuthGlobalFilter(String secret, ReactiveStringRedisTemplate redisTemplate, String internalKey) {
-        this.jwtParser = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8))).build();
+        this(secret, redisTemplate, internalKey, false, System::currentTimeMillis);
+    }
+
+    AuthGlobalFilter(String secret, ReactiveStringRedisTemplate redisTemplate, String internalKey,
+                     boolean reuseIdentity, LongSupplier clock) {
+        var parser = Jwts.parser().verifyWith(Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8)))
+                .clock(() -> new Date(clock.getAsLong())).build();
+        this.clock = clock;
+        this.identities = new VerifiedIdentities(parser, reuseIdentity && redisTemplate != null, clock);
         this.redisTemplate = redisTemplate;
         this.signer = GatewayAuthSigner.configured(internalKey);
+    }
+
+    @Autowired(required = false)
+    void bindMeters(MeterRegistry registry) {
+        identities.bind(registry);
     }
 
     @Override
@@ -103,13 +117,14 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
         }
 
         String token = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
-        Claims claims = parseClaims(token);
-        Long userId = extractUserId(claims);
-        if (userId == null) {
+        var identity = identities.resolve(token);
+        PaymentGatewayTiming.verified(exchange);
+        if (identity == null) {
             return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "未登录或登录已失效");
         }
-        String role = extractRole(claims);
-        String jti = claims.getId();
+        long userId = identity.userId();
+        String role = identity.role();
+        String jti = identity.jti();
         if (redisTemplate != null) {
             if (!StringUtils.hasText(jti)) {
                 return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "未登录或登录已失效");
@@ -126,30 +141,26 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
                         if (state == 1) {
                             return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "登录已失效，请重新登录");
                         }
-                        return forward(exchange, chain, userId, role, attestation(claims, userId, role, jti));
+                        long now = clock.getAsLong();
+                        if (!identity.current(now)) {
+                            return writeError(exchange, HttpStatus.UNAUTHORIZED, 401, "登录已失效，请重新登录");
+                        }
+                        return forward(exchange, chain, userId, role, attestation(identity, now));
                     });
         }
         return forward(exchange, chain, userId, role, null);
     }
 
-    private String attestation(Claims claims, long userId, String role, String jti) {
-        if (signer == null) {
+    private String attestation(VerifiedIdentities.Identity identity, long now) {
+        if (signer == null || identity.expires() == Long.MAX_VALUE || identity.expires() / 1000L <= now / 1000L) {
             return null;
         }
-        Date expiration = claims.getExpiration();
-        if (expiration == null) {
-            return null;
-        }
-        long now = System.currentTimeMillis();
-        long expEpochSec = expiration.toInstant().getEpochSecond();
-        if (expEpochSec <= now / 1000L) {
-            return null;
-        }
-        return signer.sign(userId, role, claims.get("merchantBinding", String.class), jti, expEpochSec, now);
+        return signer.sign(identity.userId(), identity.role(), identity.merchant(), identity.jti(), identity.expires() / 1000L, now);
     }
 
     private Mono<Void> forward(ServerWebExchange exchange, GatewayFilterChain chain, long userId,
                                String role, String attestation) {
+        PaymentGatewayTiming.authorized(exchange);
         ServerWebExchange mutated = exchange.mutate()
                 .request(builder -> builder.headers(headers -> {
                     headers.set(USER_ID_HEADER, String.valueOf(userId));
@@ -199,31 +210,6 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
     private String stripMatrix(String segment) {
         int semi = segment.indexOf(';');
         return semi >= 0 ? segment.substring(0, semi) : segment;
-    }
-
-    private Claims parseClaims(String token) {
-        if (!StringUtils.hasText(token)) {
-            return null;
-        }
-        try {
-            String raw = token.startsWith("Bearer ") ? token.substring(7) : token;
-            return jwtParser.parseSignedClaims(raw).getPayload();
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private Long extractUserId(Claims claims) {
-        if (claims == null) {
-            return null;
-        }
-        Object userId = claims.get("userId");
-        return userId == null ? null : Long.valueOf(userId.toString());
-    }
-
-    private String extractRole(Claims claims) {
-        Object role = claims.get("role");
-        return role == null || role.toString().isBlank() ? DEFAULT_ROLE : role.toString();
     }
 
     private Mono<Void> writeError(ServerWebExchange exchange, HttpStatus status, int code, String message) {

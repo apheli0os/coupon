@@ -13,7 +13,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, acceptance]
+        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, payment-pair, acceptance]
         default: smoke
         required: true
 
@@ -35,6 +35,12 @@ jobs:
           ${{ fromJSON(
             (inputs.mode == 'acceptance' || contains(github.event.pull_request.body, '[checkout-acceptance]')) &&
             '[{"mode":"profile","lanes":1},{"mode":"split","lanes":1},{"mode":"warmed","lanes":1},{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1},{"mode":"replica","lanes":8},{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
+            (inputs.mode == 'gateway' || contains(github.event.pull_request.body, '[checkout-gateway]')) &&
+            '[{"mode":"gateway-reference","lanes":1},{"mode":"gateway-reuse","lanes":1},{"mode":"gateway-delivery","lanes":1},{"mode":"gateway-combined","lanes":1},{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'layout' || contains(github.event.pull_request.body, '[checkout-layout]')) &&
+            '[{"mode":"layout-base","lanes":1},{"mode":"layout-orders","lanes":8},{"mode":"layout-coupons","lanes":1},{"mode":"layout-both","lanes":8},{"mode":"layout-optimized","lanes":1},{"mode":"payment-paired","lanes":1},{"mode":"replica","lanes":8}]' ||
+            (inputs.mode == 'payment-pair' || contains(github.event.pull_request.body, '[checkout-payment-pair]')) &&
+            '[{"mode":"payment-paired","lanes":1}]' ||
             (inputs.mode == 'replica' || contains(github.event.pull_request.body, '[checkout-replica]')) &&
             '[{"mode":"replica","lanes":8}]' ||
             (inputs.mode == 'target' || contains(github.event.pull_request.body, '[checkout-target]')) &&
@@ -73,6 +79,24 @@ jobs:
           mvn -B -ntp -Dskip.ut=true -Djacoco.skip=true package
       - name: Measure coupon checkout through the gateway
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
+      - name: Verify posting across an isolated broker interruption
+        if: ${{ !cancelled() && matrix.mode == 'replica' && runner.environment == 'github-hosted' }}
+        env:
+          MALL_ISOLATED_PAYMENT_COMPARISON: 'true'
+        run: |
+          mvn -B -ntp -pl mall-order-service -am -Dskip.ut=true -Dfailsafe.failIfNoSpecifiedTests=false \
+            '-Dit.test=OrderServiceIntegrationIT#merchantBrokerInterruptionKeepsPaymentDurable' verify
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from xml.etree.ElementTree import parse
+          report = Path("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml")
+          cases = parse(report).findall("./testcase")
+          if len(cases) != 1 or cases[0].get("name") != "merchantBrokerInterruptionKeepsPaymentDurable":
+              raise SystemExit("Expected exactly the isolated payment broker test")
+          if any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Payment broker interruption test did not pass")
+          print("Verified pending charge and exactly one merchant posting following broker recovery")
+          PY
       - name: Publish aggregate measurements
         if: always()
         uses: actions/upload-artifact@v6

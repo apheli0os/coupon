@@ -1,5 +1,6 @@
 import argparse
 import base64
+import collections
 import json
 import math
 import os
@@ -8,6 +9,7 @@ import re
 import secrets
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,18 +25,45 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'target' / 'checkout-cloud.json'
 TOPIC = 'seckill-kafka-durable-v1'
 GROUP = 'order-kafka-durable-v1-group'
-PORTS = {'order': 33183, 'seckill': 33182, 'coupon': 33181, 'gateway': 33180}
+PORTS = {'order': 23183, 'seckill': 23182, 'coupon': 23181, 'gateway': 23180}
+PEER_PORT = 23184
+MYSQL_PORT = 23406
+REDIS_PORT = 23479
+BROKER_PORTS = (23491, 23492, 23493)
+LAB_PORTS = (*PORTS.values(), PEER_PORT, MYSQL_PORT, REDIS_PORT, *BROKER_PORTS)
 RATES = (5, 10, 20, 40, 80, 160, 320, 640)
 TARGET_RATES = (*RATES, 1280, 2560, 4000, 5120, 8192)
 TARGET_TPS = 4000
 TARGET_INFLIGHT = 3600
-PAYMENT_RUNS = ('payment', 'merchant-reference', 'merchant-merged', 'merchant-signal')
-WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'target', 'replica', *PAYMENT_RUNS)
+PAYMENT_RUNS = ('payment', 'merchant-reference', 'merchant-merged', 'merchant-signal', 'payment-paired')
+LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons': (1, 8),
+               'layout-both': (8, 8), 'layout-optimized': (1, 1)}
+DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *LAYOUT_RUNS)
+REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
+GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
+WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'target', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
 
 
 def require(check, message):
     if not check:
         raise RuntimeError(message)
+
+
+def check_lab_ports(ports, ephemeral_range, bind):
+    low, high = ephemeral_range
+    require(0 < low <= high <= 65535, 'Invalid local port range')
+    require(len(set(ports)) == len(ports) and all(1024 <= p <= 65535 and not low <= p <= high for p in ports),
+            'Lab listener overlaps another listener or ephemeral ports')
+    for port in ports:
+        try:
+            bind(port)
+        except OSError as err:
+            raise RuntimeError(f'Lab listener unavailable on loopback port {port}') from err
+
+
+def check_loopback(port):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(('127.0.0.1', port))
 
 
 def execute(args, env=None, data=None, timeout=50):
@@ -84,7 +113,7 @@ def broker_settings(name, node, cluster):
     return dict(CLUSTER_ID=cluster, KAFKA_NODE_ID=str(node), KAFKA_PROCESS_ROLES='broker,controller',
                 KAFKA_CONTROLLER_QUORUM_VOTERS=','.join(f'{i}@{name}-{i}:9093' for i in (1, 2, 3)),
                 KAFKA_LISTENERS='EXT://:9092,CONTROLLER://:9093,INTERNAL://:9094',
-                KAFKA_ADVERTISED_LISTENERS=f'EXT://127.0.0.1:{33490 + node},INTERNAL://{name}-{node}:9094',
+                KAFKA_ADVERTISED_LISTENERS=f'EXT://127.0.0.1:{BROKER_PORTS[node - 1]},INTERNAL://{name}-{node}:9094',
                 KAFKA_LISTENER_SECURITY_PROTOCOL_MAP='EXT:PLAINTEXT,CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT',
                 KAFKA_CONTROLLER_LISTENER_NAMES='CONTROLLER', KAFKA_INTER_BROKER_LISTENER_NAME='INTERNAL',
                 KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR='3', KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS='8',
@@ -135,7 +164,32 @@ def compiler_ticks(pid):
     return ticks
 
 
-def flags(service, lanes):
+def layout_buckets(mode, lanes):
+    expected, buckets = LAYOUT_RUNS.get(mode, (lanes, lanes))
+    require(lanes == expected and lanes in (1, 8), 'Inconsistent activity layout')
+    return buckets
+
+
+def pricing_flags(service, mode):
+    if mode not in LAYOUT_RUNS:
+        return []
+    enabled = str(mode == 'layout-optimized').lower()
+    if service == 'order':
+        return [f'--mall.order.coupon.guarded-bind={enabled}']
+    if service == 'coupon':
+        return [f'--mall.coupon.lock.combined-prefetch={enabled}',
+                f'--mall.coupon.issue.optimistic-confirm={enabled}',
+                f'--mall.coupon.issue.batch-quota-read={enabled}']
+    return []
+
+
+def preparation_rate(mode, count):
+    maximum, rate = (3200, 8) if mode == 'payment-paired' else (1600, 5)
+    require(0 < count <= maximum and count % rate == 0, 'Preparation cohort out of bounds')
+    return rate
+
+
+def flags(service, lanes, buckets=None):
     common = ['--spring.profiles.active=dev', '--server.address=127.0.0.1', f'--server.port={PORTS[service]}',
               '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
               '--spring.cloud.service-registry.auto-registration.enabled=false', '--spring.flyway.enabled=false',
@@ -153,11 +207,76 @@ def flags(service, lanes):
                   '--mall.order.payment.async-posting=true', '--mall.order.payment.merchant-batch-size=8',
                   '--mall.order.payment.merchant-bulk-sql=true', '--mall.order.payment.capture-linger-ms=1',
                   '--mall.order.payment.combined-read=true', '--mall.order.payment.combined-capture=true'],
-        'coupon': [f'--mall.coupon.issue.bucket-count={lanes}'],
+        'coupon': [f'--mall.coupon.issue.bucket-count={lanes if buckets is None else buckets}'],
         'seckill': ['--mall.seckill.kafka-durable.share-queued-reads=true'],
         'gateway': ['--mall.gateway.adaptive.kafka.policy=progressive'],
     }
     return common + extra[service]
+
+
+BLOCK_CAUSES = ('order_overdue', 'sales_overdue', 'order_uncovered', 'sales_uncovered',
+                'unavailable', 'stale', 'recovering')
+GATE_ROUTES = ('seckill-buy', 'coupon-claim', 'order-confirmed-pay')
+
+
+def pressure_counters(payload):
+    counts = {}
+    for reason in BLOCK_CAUSES:
+        rejected = value(payload, 'mall_gateway_adaptive_kafka_blocked_total', f'reason="{reason}"')
+        require(rejected is not None, 'Missing delivery gate attribution')
+        counts['blocked_' + reason] = int(rejected)
+    for route in GATE_ROUTES:
+        for scope in ('route', 'activity') if route == 'seckill-buy' else ('route',):
+            saturated = value(payload, 'mall_gateway_adaptive_saturated_total', f'route="{route}"', f'scope="{scope}"')
+            require(saturated is not None, 'Missing route saturation attribution')
+            counts[route + '_saturated_' + scope] = int(saturated)
+    return counts
+
+
+def sample_routes(payload, seconds):
+    row = dict(at=round(seconds, 3))
+    for route in GATE_ROUTES:
+        limit = value(payload, 'mall_gateway_adaptive_limit', f'route="{route}"')
+        active = value(payload, 'mall_gateway_adaptive_inflight', f'route="{route}"')
+        require(limit is not None and limit > 0 and active is not None and active >= 0, 'Missing admission sample')
+        row[route] = [int(active), int(limit)]
+    return row
+
+
+def gateway_flags(mode):
+    if mode not in GATEWAY_RUNS:
+        return []
+    return ['--mall.gateway.payment-observation.enabled=true',
+            '--mall.gateway.identity-cache.enabled=' + str(mode in REUSE_RUNS).lower()]
+
+
+def identity_counters(payload, mode):
+    if mode not in GATEWAY_RUNS:
+        return {}
+    reuse = mode in REUSE_RUNS
+    require(value(payload, 'mall_gateway_identity_cache_enabled') == int(reuse),
+            'Unexpected identity reuse setting')
+    counters = {}
+    if reuse:
+        for metric in ('hits', 'misses'):
+            reading = value(payload, 'mall_gateway_identity_cache_' + metric + '_total')
+            require(reading is not None and reading >= 0, 'Missing identity lookup counter')
+            counters['identity_' + metric] = int(reading)
+    return counters
+
+
+def verify_gateway_observation(row, mode):
+    if mode not in GATEWAY_RUNS or row['kind'] != 'probe' or row['paid'] != row['planned']:
+        return
+    timers = row['timers']['gateway']
+    pieces = [timers.get('mall_gateway_payment_stage:' + phase, {})
+              for phase in (*profile.PAYMENT_PHASES, 'total')]
+    require(all(part.get('count') == row['paid'] for part in pieces), 'Missing complete payment intervals')
+    require(abs(sum(part['total_ms'] for part in pieces[:-1]) - pieces[-1]['total_ms']) <= 0.01,
+            'Overlapping or incomplete payment intervals')
+    if mode in REUSE_RUNS:
+        require(row['delta']['identity_hits'] > 0 and row['delta']['identity_misses'] >= row['paid'],
+                'Unrepresentative identity reuse cohort')
 
 
 def replica_flags(service, name, port, lanes):
@@ -165,21 +284,40 @@ def replica_flags(service, name, port, lanes):
     options.extend([f'--server.port={port}', '--server.shutdown=graceful',
                     '--spring.lifecycle.timeout-per-shutdown-phase=20s',
                     '--management.endpoint.health.probes.enabled=true',
-                    '--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:33184',
+                    f'--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:{PEER_PORT}',
                     '--spring.cloud.loadbalancer.configurations=health-check',
                     '--spring.cloud.loadbalancer.health-check.path.default=/actuator/health/readiness',
                     '--spring.cloud.loadbalancer.health-check.interval=1s',
                     '--spring.cloud.loadbalancer.health-check.refetch-instances=true',
                     '--spring.cloud.loadbalancer.health-check.refetch-instances-interval=2s',
                     '--spring.cloud.loadbalancer.health-check.update-results-list=false'])
+    targets = {
+        'gateway': ['order', 'seckill', 'coupon'],
+        'order': ['coupon', 'seckill'],
+        'coupon': ['order'],
+        'seckill': ['order'],
+    }
+    options.extend(f'--spring.cloud.loadbalancer.eager-load.clients[{i}]=mall-{peer}-service'
+                   for i, peer in enumerate(targets[service]))
     if service == 'order':
         options.extend(['--spring.kafka.listener.concurrency=4', '--mall.order.payment.merchant-workers=2',
                         '--mall.worker-id=' + {'order': '3', 'second': '13', 'returned': '14'}[name]])
     return options
 
 
+def record_checks(payload):
+    keys = ('mall_internal_http_seconds_count', 'mall_internal_http_seconds_sum')
+    tokens = ('destination="mall-order-service"', 'operation="kafkaDurableRecordCount"')
+    result = {}
+    for status in ('200', '401', '403', '404', '500', '502', '503', '504', 'none'):
+        count, elapsed = (value(payload, key, *tokens, f'status="{status}"') for key in keys)
+        if count is not None and count > 0 and elapsed is not None:
+            result[status] = dict(count=int(count), total_ms=round(1000 * elapsed, 3))
+    return result
+
+
 def order_members(apps):
-    return {name: (33183 if name == 'order' else 33184)
+    return {name: (PORTS['order'] if name == 'order' else PEER_PORT)
             for name in ('order', 'second', 'returned') if name in apps}
 
 
@@ -205,7 +343,8 @@ class Runner:
         self.name = 'checkout-' + secrets.token_hex(6)
         self.password = secrets.token_hex(24)
         self.data = dict(revision=os.environ['GITHUB_SHA'], cpus=os.cpu_count(), machine=platform.machine(),
-                         mode='redis-kafka-durable', partitions=lanes, buckets=lanes, stages=[], passed=False)
+                         mode='redis-kafka-durable', partitions=lanes, buckets=layout_buckets(mode, lanes),
+                         stages=[], passed=False)
         self.lanes = lanes
         cpus = sorted(os.sched_getaffinity(0))
         require(len(cpus) >= 3, 'Runner needs at least three logical CPUs')
@@ -215,12 +354,19 @@ class Runner:
         self.compilation = compilation_flags(mode)
         self.data.update(java='17', processors_per_service=2, workload=mode, application_compilation_flags=self.compilation)
         self.apps = {}
-        self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS)
-        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'target', 'replica') else 800
-        self.data['focused_quote'] = mode in ('target', 'replica')
+        self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS) and mode != 'payment-paired'
+        self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
+        self.data['posting_pair'] = mode == 'payment-paired'
+        self.data['optimized_pricing'] = mode == 'layout-optimized'
+        self.data['identity_reuse'] = mode in REUSE_RUNS
+        self.data['await_delivery'] = mode in DELIVERY_RUNS
+        self.data['gateway_observation'] = mode in GATEWAY_RUNS
+        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'target', 'replica', *GATEWAY_RUNS) else 800
+        self.data['focused_quote'] = mode in ('target', 'replica', *GATEWAY_RUNS)
         self.data['inflight_limit'] = 8192 if mode == 'target' else 512
-        self.data['merge_merchant_poll'] = mode in ('merchant-merged', 'merchant-signal', 'target', 'replica')
-        self.data['await_posting'] = mode == 'merchant-signal'
+        self.data['merge_merchant_poll'] = mode in ('merchant-merged', 'merchant-signal', 'payment-paired',
+                                                     'target', 'replica', *GATEWAY_RUNS)
+        self.data['await_posting'] = mode in ('merchant-signal', 'gateway-combined', 'payment-paired', *LAYOUT_RUNS)
         self.data['guarded_capture_percent'] = capture_percent(mode)
         self.pids = {}
         self.sample_windows = []
@@ -244,12 +390,12 @@ class Runner:
         cid = execute(cmd, os.environ | config, timeout=160)
         require(re.fullmatch('[0-9a-f]{64}', cid), 'Unexpected container identity')
         self.stack.callback(execute, ['docker', 'rm', '-f', cid])
-        if self.profiling:
+        if self.measure_stages:
             self.pids[suffix] = int(execute(['docker', 'inspect', '--format', '{{.State.Pid}}', cid]))
         return alias
 
     def sql(self, query):
-        return execute(['mysql', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--port=33406',
+        return execute(['mysql', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', f'--port={MYSQL_PORT}',
                         '--user=root', '--batch', '--skip-column-names', '--connect-timeout=4',
                         '--default-character-set=utf8mb4'], os.environ | {'MYSQL_PWD': self.password}, query)
 
@@ -257,15 +403,15 @@ class Runner:
         self.phase('isolated dependencies')
         execute(['docker', 'network', 'create', self.name])
         self.stack.callback(execute, ['docker', 'network', 'rm', self.name])
-        self.mysql = self.start('mysql', 'mysql:8.0', '33406:3306',
+        self.mysql = self.start('mysql', 'mysql:8.0', f'{MYSQL_PORT}:3306',
                                 dict(MYSQL_ROOT_PASSWORD=self.password, MYSQL_ROOT_HOST='%', TZ='Asia/Shanghai'),
                                 '--default-time-zone=+08:00', '--innodb-buffer-pool-size=256M', '--sync-binlog=1',
                                 '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog')
-        self.redis = self.start('redis', 'redis:7.2-alpine', '33479:6379', {}, 'redis-server', '--appendonly', 'yes',
+        self.redis = self.start('redis', 'redis:7.2-alpine', f'{REDIS_PORT}:6379', {}, 'redis-server', '--appendonly', 'yes',
                                 '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction')
         cluster = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode().rstrip('=')
         for node in (1, 2, 3):
-            self.start(str(node), 'apache/kafka:3.7.2', f'{33490 + node}:9092', broker_settings(self.name, node, cluster))
+            self.start(str(node), 'apache/kafka:3.7.2', f'{BROKER_PORTS[node - 1]}:9092', broker_settings(self.name, node, cluster))
         self.phase('database initialization')
         def mysql_ready():
             try:
@@ -290,10 +436,10 @@ class Runner:
         until(cluster_ready, 100, 'Kafka quorum unavailable')
 
     def launch(self):
-        bootstrap = ','.join('127.0.0.1:' + str(port) for port in (33491, 33492, 33493))
+        bootstrap = ','.join('127.0.0.1:' + str(port) for port in BROKER_PORTS)
         self.jwt = secrets.token_hex(48)
         env = dict(PATH=os.environ['PATH'], JAVA_HOME=os.environ['JAVA_HOME'], HOME=str(self.directory),
-                   JWT_SECRET=self.jwt, MALL_INTERNAL_KEY=secrets.token_hex(32), MYSQL_PORT='33406', REDIS_PORT='33479',
+                   JWT_SECRET=self.jwt, MALL_INTERNAL_KEY=secrets.token_hex(32), MYSQL_PORT=str(MYSQL_PORT), REDIS_PORT=str(REDIS_PORT),
                    DB_PASSWORD=self.password, KAFKA_BOOTSTRAP=bootstrap, SECKILL_ADMISSION_MODE=self.data['mode'],
                    GATEWAY_ADAPTIVE_KAFKA_ENABLED='true', GATEWAY_ADAPTIVE_ENABLED='true', GATEWAY_ADAPTIVE_MODE='enforce',
                    GATEWAY_ADAPTIVE_KAFKA_POLICY='progressive', GATEWAY_ADAPTIVE_KAFKA_TOPIC=TOPIC,
@@ -307,7 +453,7 @@ class Runner:
         for service, port in PORTS.items():
             self.start_service(service, service, port, recording)
             if service == 'order' and self.data['workload'] == 'replica':
-                self.start_service('order', 'second', 33184, [])
+                self.start_service('order', 'second', PEER_PORT, [])
         self.phase('gateway, delivery and replication guards')
         until(self.ready, 105, 'Application protection not ready')
 
@@ -320,12 +466,17 @@ class Runner:
         work.mkdir()
         output = self.stack.enter_context((work / 'service.log').open('wb'))
         options = (replica_flags(service, name, port, self.lanes) if self.data['workload'] == 'replica'
-                   else flags(service, self.lanes))
+                   else flags(service, self.lanes, self.data['buckets']))
+        options.extend(pricing_flags(service, self.data['workload']))
+        if service == 'coupon' and self.data['await_delivery']:
+            options.append('--mall.coupon.issue.await-delivery=true')
+        if service == 'gateway':
+            options.extend(gateway_flags(self.data['workload']))
         if service == 'order':
             options.append('--mall.order.payment.guarded-capture-percent=' + str(self.data['guarded_capture_percent']))
             options.append('--mall.order.payment.await-posting=' + str(self.data['await_posting']).lower())
             options.append('--mall.order.payment.merchant-merge-poll=' + str(self.data['merge_merchant_poll']).lower())
-            if self.profiling:
+            if self.measure_stages:
                 options.append('--mall.order.db-observation.enabled=true')
         cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
@@ -377,19 +528,28 @@ class Runner:
 
     def ready(self):
         self.check_apps()
-        gw = fetch(33180, 'prometheus')
-        sale = fetch(33182, 'prometheus')
+        gw = fetch(PORTS['gateway'], 'prometheus')
+        sale = fetch(PORTS['seckill'], 'prometheus')
         checks = dict(admitting=value(gw, 'mall_gateway_adaptive_kafka_admitting'),
                       order=value(gw, 'mall_gateway_delivery_ready', f'group="{GROUP}"'),
                       sales=value(gw, 'mall_gateway_delivery_ready', 'group="seckill-sold-counter-group"'),
                       adaptive=value(gw, 'mall_gateway_adaptive_enforcing', 'route="seckill-buy"'),
                       healthy=value(sale, 'mall_seckill_admission_backlog_healthy'),
                       protection=value(sale, 'mall_seckill_kafka_durable_protection_healthy'))
+        if self.data['workload'] == 'replica':
+            for member, port in order_members(self.apps).items():
+                checks[member + '_ready'] = int(json.loads(fetch(port, 'health/readiness'))['status'] == 'UP')
         self.data['guards'] = checks
         return all(n == 1 for n in checks.values())
 
     def diagnostics(self):
         errors = {}
+        if 'seckill' in self.apps:
+            try:
+                metrics = fetch(PORTS['seckill'], 'prometheus')
+                self.data['order_record_checks'] = record_checks(metrics)
+            except (OSError, ValueError):
+                self.data['order_record_checks'] = None
         for file in self.directory.glob('*/service.log'):
             log = file.read_text(encoding='utf8', errors='replace')
             categories = ('Address already in use', 'already in use', 'OutOfMemoryError', 'Connection refused',
@@ -403,7 +563,24 @@ class Runner:
     def counters(self):
         raw = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_data_written')")
         counts = {line.split()[0]: int(line.split()[1]) for line in raw.splitlines()}
-        gateway = fetch(33180, 'prometheus')
+        gateway = fetch(PORTS['gateway'], 'prometheus')
+        counts.update(identity_counters(gateway, self.data['workload']))
+        counts.update(pressure_counters(gateway))
+        if self.data['await_delivery'] or self.data['workload'] in LAYOUT_RUNS:
+            coupon = fetch(PORTS['coupon'], 'prometheus')
+        if self.data['workload'] in LAYOUT_RUNS:
+            for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
+                          'mall_coupon_issue_batch_quota_read'):
+                require(value(coupon, gauge) == int(self.data['optimized_pricing']), 'Unexpected pricing or issuance setting')
+            for path in ('optimistic_confirm', 'batch_quota_read'):
+                hits = value(coupon, 'mall_checkout_optimization_hits_total', f'path="{path}"')
+                require(hits is not None, 'Missing coupon optimization counter')
+                counts['hits_' + path] = int(hits)
+        if self.data['await_delivery']:
+            for outcome in ('direct', 'notified', 'timeout'):
+                observed = value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
+                require(observed is not None, 'Missing coupon receipt observation counter')
+                counts['delivery_' + outcome] = int(observed)
         for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
             for reason in ('concurrency', 'backlog'):
                 val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
@@ -425,6 +602,9 @@ class Runner:
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)
             counts[key] = int(val)
+        if self.data['workload'] in LAYOUT_RUNS:
+            require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
+                    'Unexpected guarded coupon setting')
         require(value(order, 'mall_order_payment_capture_guarded_percent') == self.data['guarded_capture_percent'],
                 'Unexpected capture rollout')
         require(value(order, 'mall_order_payment_merchant_poll_merge_enabled') == int(self.data['merge_merchant_poll']),
@@ -456,8 +636,11 @@ class Runner:
 
     def driver_environment(self):
         return dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'],
+                    CHECKOUT_GATEWAY_PORT=str(PORTS['gateway']),
                     CHECKOUT_EARLY_RECEIPT=str(self.data['first_coupon_read_ms'] == 400).lower(),
+                    CHECKOUT_AWAIT_DELIVERY=str(self.data['await_delivery']).lower(),
                     CHECKOUT_AWAIT_POSTING=str(self.data['await_posting']).lower(),
+                    CHECKOUT_POSTING_PAIR=str(self.data['posting_pair']).lower(),
                     CHECKOUT_SCALE=str(self.data['workload'] == 'target').lower(),
                     CHECKOUT_FOCUSED_QUOTE=str(self.data['focused_quote']).lower(),
                     CHECKOUT_CAPTURE_PERCENT=str(self.data['guarded_capture_percent']))
@@ -469,13 +652,13 @@ class Runner:
     def prep(self, index, first, rate, seconds):
         self.phase(f'preparing bound orders for {rate}/s')
         count = rate * seconds
-        require(count <= 1600 and count % 5 == 0, 'Preparation cohort out of bounds')
+        pace = preparation_rate(self.data['workload'], count)
         env = self.driver_environment()
-        prepared = json.loads(execute(self.driver_command(first, rate, seconds, 'prepare'), env, timeout=count // 5 + 110))
+        prepared = json.loads(execute(self.driver_command(first, rate, seconds, 'prepare'), env, timeout=count // pace + 110))
         require(len(prepared['rows']) == count and prepared['requests'].get('apply') == count
                 and not set(prepared['requests']).intersection({'pay', 'payment_lookup'}), 'Incomplete preparation')
         self.data.setdefault('preparation', []).append(
-            dict(index=index, rate=rate, prepared=count, seconds=prepared['elapsed'], requests=prepared['requests']))
+            dict(index=index, rate=rate, pace=pace, prepared=count, seconds=prepared['elapsed'], requests=prepared['requests']))
         self.settle(f'prepared cohort {index}')
         activity = prepared['activity']
         require(re.fullmatch('[1-9][0-9]{0,18}', activity), 'Invalid activity')
@@ -516,7 +699,7 @@ class Runner:
             if prepared is not None:
                 payload.write(json.dumps(prepared).encode())
                 payload.seek(0)
-            if self.profiling:
+            if self.measure_stages:
                 sql_before = profile.statement_snapshot(self.sql)
                 timer_before = self.read_timers()
                 sched_before = {app: profile.scheduler(proc.pid) for app, proc in self.apps.items()}
@@ -524,6 +707,9 @@ class Runner:
             ticks = cpu_ticks()
             service_start = self.service_ticks()
             compilers = {k: compiler_ticks(app.pid) for k, app in self.apps.items()}
+            pressure = []
+            sampled_locks = collections.Counter()
+            snapshots = 0
             peak_lag = 0
             unavailable = 0
             started = time.monotonic()
@@ -534,13 +720,18 @@ class Runner:
                         self.check_apps()
                         require(time.monotonic() - started < seconds + 125, 'Buyer deadline exceeded')
                         try:
-                            lag = value(fetch(33180, 'prometheus'), 'mall_gateway_adaptive_kafka_lag')
+                            gauge = fetch(PORTS['gateway'], 'prometheus')
+                            lag = value(gauge, 'mall_gateway_adaptive_kafka_lag')
+                            pressure.append(sample_routes(gauge, time.monotonic() - started))
                             if lag is None or lag < 0:
                                 unavailable += 1
                             else:
                                 peak_lag = max(peak_lag, int(lag))
                         except OSError:
                             unavailable += 1
+                        if self.data['workload'] in LAYOUT_RUNS:
+                            sampled_locks.update(profile.lock_wait_snapshot(self.sql))
+                            snapshots += 1
                         time.sleep(1)
                     if job.returncode:
                         reason = job.stderr.read().strip()
@@ -559,6 +750,7 @@ class Runner:
                     and set(result['requests']) <= {'pay', 'payment_lookup'}, 'Preparation leaked into payment window')
         if self.profiling:
             self.sample_windows.append(result.pop('clock_ms'))
+        if self.measure_stages:
             core_after = profile.cpu_snapshot(self.pids)
             result['cores'] = profile.core_delta(core_before, core_after)
             result['scheduler'] = {app: profile.schedule_delta(sched_before[app], profile.scheduler(proc.pid))
@@ -576,6 +768,9 @@ class Runner:
             ticks_used = sum(current[t] - earlier[t] for t in current.keys() & earlier.keys())
             result['observed_compiler_cpu_ms'][service] = (round(1000 * ticks_used / os.sysconf('SC_CLK_TCK'))
                                                            if current.keys() & earlier.keys() else None)
+        result['admission_samples'] = pressure
+        if snapshots:
+            result['lock_observations'] = dict(samples=snapshots, wait_edges=dict(sampled_locks))
         result.update(lag_peak=peak_lag, missed_lag_samples=unavailable, cpu_busy_pct=busy_pct(ticks, end_ticks))
         return result
 
@@ -645,18 +840,19 @@ class Runner:
         return [tuple(s.split('\t')) for s in matches.splitlines()]
 
     def inventory(self, row, receipts):
-        act, tpl, lanes, total = row['activity'], row['template'], self.lanes, row['planned']
-        if lanes > 1:
+        act, tpl, total = row['activity'], row['template'], row['planned']
+        width = self.data['buckets']
+        if width > 1:
             rows = self.sql(f"""
                 SELECT bucket_id,quota,issued,confirmed FROM mall_coupon.coupon_template_bucket
                 WHERE template_id={tpl} ORDER BY bucket_id
             """)
             buckets = [list(map(int, line.split())) for line in rows.splitlines()]
             row['buckets'] = buckets
-            demand = [0] * lanes
+            demand = [0] * width
             for item in receipts:
-                demand[item[0] % lanes] += 1
-            if len(buckets) != lanes or sum(b[1] for b in buckets) != total or any(
+                demand[item[0] % width] += 1
+            if len(buckets) != width or sum(b[1] for b in buckets) != total or any(
                     b != [k, demand[k], demand[k], demand[k]] for k, b in enumerate(buckets)):
                 return False
         prefix = 'seckill:{' + act + '}:'
@@ -721,11 +917,21 @@ class Runner:
         after = self.counters()
         delta = {k: after[k] - v for k, v in before.items()}
         row['delta'] = delta
+        verify_gateway_observation(row, self.data['workload'])
         if self.data['workload'] == 'replica':
             row['replicas'] = {member: {k: delta[member + '_' + k] for k in ('captures', 'postings')}
                                for member in order_members(self.apps)}
+        if self.data['await_delivery'] and row['paid'] == row['planned']:
+            require(sum(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')) == row['paid'],
+                    'Delivery waits do not match paid buyers')
+            require(row['requests'].get('receipt', 0) >= delta['delivery_timeout'],
+                    'Missing read after pending receipt')
+        paired = self.data['posting_pair'] and payment_only
+        if paired:
+            verify_posting_pair(row)
         if self.data['await_posting'] and row['paid'] == row['planned']:
-            require(sum(delta['read_' + k] for k in ('direct', 'notified', 'timeout')) == row['paid'],
+            expected_reads = row['paid'] // 2 if paired else row['paid']
+            require(sum(delta['read_' + k] for k in ('direct', 'notified', 'timeout')) == expected_reads,
                     'Initial wait observations do not match paid buyers')
         require(capture_totals_match(row, self.data['guarded_capture_percent']), 'Unverified capture group counts')
         row['audit_passed'] = (audited and min(delta.values()) >= 0 and delta['posted'] == row['paid']
@@ -763,7 +969,7 @@ class Runner:
             before = cpu_ticks()
             time.sleep(2)
             after = cpu_ticks()
-            gateway = fetch(33180, 'prometheus')
+            gateway = fetch(PORTS['gateway'], 'prometheus')
             lag = value(gateway, 'mall_gateway_adaptive_kafka_lag')
             busy = busy_pct(before, after)
             samples.append(dict(lag=lag, busy=busy))
@@ -777,6 +983,9 @@ class Runner:
 
     def run(self):
         mode = self.data['workload']
+        self.phase('isolated listener preflight')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        check_lab_ports(LAB_PORTS, ephemeral, check_loopback)
         self.dependencies()
         self.launch()
         schedule = [('single', 1, 1), ('warmup', 3 if mode == 'replica' else 5, 20)]
@@ -794,7 +1003,7 @@ class Runner:
             if mode == 'replica' and index == 2:
                 self.withdraw_replica(row)
             if mode == 'replica' and index == 3:
-                self.start_service('order', 'returned', 33184, [])
+                self.start_service('order', 'returned', PEER_PORT, [])
                 self.settle('rejoin')
             if mode == 'target' and row['seconds'] == 60 and meets_window(row):
                 before = self.data['stages'][-2]
@@ -824,7 +1033,7 @@ class Runner:
         self.data['highest_clean_by_scope'] = {scope: max(r['rate'] for r in eligible_probes if r['scope'] == scope)
                                                 for scope in sorted({r['scope'] for r in eligible_probes})}
         self.data['highest_clean_input'] = max(accepted, default=None)
-        if mode in ('warmed', 'target'):
+        if mode in ('warmed', 'target', *GATEWAY_RUNS):
             self.data['highest_repeated_input'] = repeated_input(eligible_probes)
         if mode == 'target':
             self.data['objective'] = evaluate_goal(verified)
@@ -861,9 +1070,26 @@ def evaluate_goal(rows):
 
 
 def capture_percent(mode):
-    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'target', 'warmed', 'replica'):
+    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'target', 'warmed', 'replica', *GATEWAY_RUNS):
         return 100
     return 50 if mode == 'split' else 0
+
+
+def verify_posting_pair(row):
+    arms = row.get('posting_groups', {})
+    require(set(arms) == {'signal', 'poll'}, 'Missing wait strategy')
+    for arm in arms.values():
+        require(0 <= arm['posted'] <= arm['captured'] <= arm['launched'] and arm['reads'] >= 0,
+                'Inconsistent wait strategy counts')
+        require((arm.get('confirmation_ms') or {}).get('count', 0) == arm['posted']
+                and (arm.get('stages_ms') or {}).get('samples', 0) == arm['posted'], 'Missing wait timings')
+        if row['paid'] == row['planned']:
+            require(arm['posted'] * 2 == row['paid'] and arm['reads'] >= arm['posted'],
+                    'Unbalanced wait strategies')
+    totals = dict(launched=row['launched'], captured=row['captured'], posted=row['paid'],
+                  reads=row['requests'].get('payment_lookup', 0))
+    for field, count in totals.items():
+        require(sum(item[field] for item in arms.values()) == count, 'Unaccounted wait strategy ' + field)
 
 
 def capture_totals_match(row, percent):
@@ -909,11 +1135,13 @@ def probe_plan(mode):
         return [('conditioning', 5, 20)] * 4 + [
             ('probe', rate, seconds) for rate in TARGET_RATES
             for seconds in ((30,) if rate < TARGET_TPS else (30, 60))]
-    if mode == 'warmed':
+    if mode in ('warmed', *GATEWAY_RUNS):
         return [('conditioning', 5, 20)] * 4 + [
             ('probe', rate, seconds) for rate in RATES for seconds in ((30,) if rate < 10 else (30, 60))]
     if mode == 'smoke':
         return [('probe', 10, 20)]
+    if mode == 'payment-paired':
+        return [('probe', n, 20) for n in (10, 20, 40, 80, 160)]
     if mode in PAYMENT_RUNS:
         return [('probe', n, 20) for n in (10, 20, 40, 80)]
     require(mode in ('profile', 'capacity'), 'Unknown probe mode')
