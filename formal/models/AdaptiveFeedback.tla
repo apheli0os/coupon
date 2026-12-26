@@ -73,6 +73,15 @@ SparseRecoveryBound ==
             /\ (result > limit => clean /\ prior = 2 /\ result <= Initial)
             /\ (limit < Initial /\ clean /\ prior = 2 => result > limit)
 
+IntakePercent(current, fresh) ==
+    IF ~fresh \/ current >= Initial THEN 100
+    ELSE LET pct == (100 * current) \div Initial IN IF pct < 25 THEN 25 ELSE pct
+IntakeBounds ==
+    /\ IntakePercent(limit, FALSE) = 100
+    /\ IntakePercent(limit, TRUE) \in 25..100
+    /\ (limit >= Initial => IntakePercent(limit, TRUE) = 100)
+    /\ \A other \in limit..Ceiling : IntakePercent(limit, TRUE) <= IntakePercent(other, TRUE)
+
 PaymentTimingOrder ==
   [][(phase' # phase /\ phase' # "start") => phase' = PaymentStages[phase]]_vars
 ObservationDoesNotChangeLimits ==

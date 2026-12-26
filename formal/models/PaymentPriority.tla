@@ -1,0 +1,71 @@
+---- MODULE PaymentPriority ----
+EXTENDS Naturals
+
+VARIABLES limit, age, cohort, shadow, inflight, action
+
+NewWork == {"claim", "buy"}
+Existing == {"pay", "read"}
+Routes == NewWork \cup Existing
+vars == <<limit, age, cohort, shadow, inflight, action>>
+Capacity(r) == IF r = "pay" THEN limit ELSE 1
+Fresh == age < 2 /\ limit < 4
+Rejectable == Fresh /\ ~shadow /\ cohort # "allow"
+Busy == [r \in Routes |-> 0]
+
+Init ==
+    /\ limit = 4 /\ age = 2 /\ cohort = "absent" /\ shadow \in BOOLEAN
+    /\ inflight = Busy /\ action = "initial"
+
+Reduce ==
+    /\ limit' = IF limit > 1 THEN limit - 1 ELSE 1
+    /\ age' = 0 /\ action' = "cut"
+    /\ UNCHANGED <<cohort, shadow, inflight>>
+
+Restore ==
+    /\ limit < 4 /\ limit' = limit + 1 /\ action' = "grow"
+    /\ UNCHANGED <<age, cohort, shadow, inflight>>
+
+Tick ==
+    /\ age' = IF age < 2 THEN age + 1 ELSE 2
+    /\ cohort' = "absent" /\ action' = "tick"
+    /\ UNCHANGED <<limit, shadow, inflight>>
+
+Admit(r) ==
+    /\ inflight[r] < Capacity(r)
+    /\ (r \in NewWork /\ Fresh => cohort # "defer" \/ shadow)
+    /\ inflight' = [inflight EXCEPT ![r] = @ + 1]
+    /\ IF r \in NewWork /\ Fresh /\ cohort = "absent"
+       THEN cohort' \in IF shadow THEN {"allow", "defer"} ELSE {"allow"}
+       ELSE UNCHANGED cohort
+    /\ action' = r
+    /\ UNCHANGED <<limit, age, shadow>>
+
+Reject(r) ==
+    /\ r \in NewWork /\ Rejectable
+    /\ cohort' = "defer" /\ action' = "defer"
+    /\ UNCHANGED <<limit, age, shadow, inflight>>
+
+Finish(r) ==
+    /\ inflight[r] > 0
+    /\ inflight' = [inflight EXCEPT ![r] = @ - 1]
+    /\ action' = "complete"
+    /\ UNCHANGED <<limit, age, cohort, shadow>>
+
+Next ==
+    \/ Reduce \/ Restore \/ Tick
+    \/ \E r \in Routes : Admit(r) \/ Finish(r) \/ Reject(r)
+
+Bounds ==
+    /\ limit \in 1..4 /\ age \in 0..2
+    /\ \A r \in Routes : inflight[r] \in 0..(IF r = "pay" THEN 4 ELSE 1)
+PaymentAndReadIsolation ==
+    \A r \in Existing : inflight[r] < Capacity(r) => ENABLED Admit(r)
+NoStaleDenials ==
+    (shadow \/ ~Fresh) => \A r \in NewWork : inflight[r] = 0 => ENABLED Admit(r)
+IntakeOnly ==
+    [][action' = "defer" => (Rejectable /\ UNCHANGED inflight)]_vars
+NoRevocation ==
+    [][action' # "complete" => \A r \in Routes : inflight'[r] >= inflight[r]]_vars
+PreserveDecision ==
+    [][cohort # "absent" /\ action' # "tick" => cohort' = cohort]_vars
+====

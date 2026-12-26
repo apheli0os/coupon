@@ -13,7 +13,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance]
+        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority]
         default: smoke
         required: true
 
@@ -41,6 +41,8 @@ jobs:
             '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1},{"mode":"gateway-reference","lanes":1},{"mode":"gateway-reuse","lanes":1},{"mode":"gateway-delivery","lanes":1},{"mode":"gateway-combined","lanes":1},{"mode":"gateway-quota","lanes":1},{"mode":"replica","lanes":8}]' ||
             (inputs.mode == 'pages' || contains(github.event.pull_request.body, '[checkout-pages]')) &&
             '[{"mode":"page-pair","lanes":1},{"mode":"page-inline","lanes":1}]' ||
+            (inputs.mode == 'priority' || contains(github.event.pull_request.body, '[checkout-priority]')) &&
+            '[{"mode":"priority-on","lanes":8}]' ||
             (inputs.mode == 'stack' || contains(github.event.pull_request.body, '[checkout-stack]')) &&
             '[{"mode":"layout-both","lanes":8},{"mode":"layout-both-quota","lanes":8},{"mode":"layout-both-all","lanes":8}]' ||
             (inputs.mode == 'layout' || contains(github.event.pull_request.body, '[checkout-layout]')) &&
@@ -82,7 +84,20 @@ jobs:
         run: |
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
-          mvn -B -ntp -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B scripts/ci_maven.py -B -ntp -Dskip.ut=true -Djacoco.skip=true package
+      - name: Record payment pressure without enforcing intake changes
+        if: matrix.mode == 'priority-on'
+        run: |
+          python3 -B perf/chain/cloud_checkout.py --mode priority-control --lanes 8
+          mv target/checkout-cloud.json target/checkout-control.json
+      - name: Publish payment priority control
+        if: matrix.mode == 'priority-on' && success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: checkout-priority-control-8-${{ github.run_attempt }}
+          path: target/checkout-control.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Measure coupon checkout through the gateway
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
       - name: Verify posting across an isolated broker interruption

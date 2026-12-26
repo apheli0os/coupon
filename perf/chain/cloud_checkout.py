@@ -40,11 +40,12 @@ LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons':
                'layout-both': (8, 8), 'layout-optimized': (1, 1)}
 STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
 ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
-OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target')
+PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
+OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', *PRIORITY_RUNS)
 OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
 OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota', 'target', *STACKED_RUNS)
+QUOTA_RUNS = ('gateway-quota', 'target', *STACKED_RUNS, *PRIORITY_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
@@ -172,7 +173,7 @@ def compiler_ticks(pid):
 
 
 def layout_buckets(mode, lanes):
-    expected, buckets = ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
+    expected, buckets = (8, 8) if mode in PRIORITY_RUNS else ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
     require(lanes == expected and lanes in (1, 8), 'Inconsistent activity layout')
     return buckets
 
@@ -252,7 +253,29 @@ def sample_routes(payload, seconds):
         active = value(payload, 'mall_gateway_adaptive_inflight', f'route="{route}"')
         require(limit is not None and limit > 0 and active is not None and active >= 0, 'Missing admission sample')
         row[route] = [int(active), int(limit)]
+    share = value(payload, 'mall_gateway_payment_intake_percent')
+    if share is not None:
+        require(25 <= share <= 100, 'Invalid intake share')
+        row['intake_percent'] = int(share)
     return row
+
+
+def priority_counters(payload, mode):
+    expected = {'shadow': -1, 'enforce': 1}.get(PRIORITY_RUNS.get(mode), 0)
+    require(value(payload, 'mall_gateway_payment_priority_mode') == expected, 'Unexpected payment priority mode')
+    if not expected:
+        return {}
+    share = value(payload, 'mall_gateway_payment_intake_percent')
+    require(share is not None and 25 <= share <= 100, 'Missing intake pressure observation')
+    result = {}
+    for route in ('seckill-buy', 'coupon-claim'):
+        for name, metric, label in (('shed', 'rejected', 'reason'), ('observed', 'would_reject', 'scope')):
+            reading = value(payload, 'mall_gateway_adaptive_' + metric + '_total',
+                            f'route="{route}"', f'{label}="payment_pressure"')
+            require(reading is not None and reading >= 0, 'Missing intake counter')
+            require(not reading or (name == 'shed') == (expected == 1), 'Intake policy mismatch')
+            result[route + '_priority_' + name] = int(reading)
+    return result
 
 
 def gateway_flags(mode):
@@ -262,6 +285,8 @@ def gateway_flags(mode):
                '--mall.gateway.identity-cache.enabled=' + str(mode in REUSE_RUNS).lower()]
     if mode in QUOTA_RUNS:
         options.append('--mall.gateway.combined-quota.enabled=true')
+    if mode in PRIORITY_RUNS:
+        options.append('--mall.gateway.payment-priority.mode=' + PRIORITY_RUNS[mode])
     return options
 
 
@@ -386,6 +411,7 @@ class Runner:
         self.data['page_reads'] = mode in PAGE_RUNS
         self.data['optimized_pricing'] = mode in OPTIMIZED_PRICING_RUNS
         self.data['outbox_wake_delay_ms'] = outbox_wake_delay_ms(mode)
+        self.data['payment_priority'] = PRIORITY_RUNS.get(mode, 'off')
         self.data['identity_reuse'] = mode in REUSE_RUNS
         self.data['combined_quota'] = mode in QUOTA_RUNS
         self.data['await_delivery'] = mode in DELIVERY_RUNS
@@ -596,6 +622,7 @@ class Runner:
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
+        counts.update(priority_counters(gateway, self.data['workload']))
         if self.data['await_delivery'] or self.data['workload'] in OBSERVED_LAYOUTS:
             coupon = fetch(PORTS['coupon'], 'prometheus')
         if self.data['workload'] in OBSERVED_LAYOUTS:
@@ -1196,6 +1223,10 @@ def probe_plan(mode):
         return [('probe', 3, 20)] * 3
     if mode in ('paired', 'split'):
         return [(kind, rate, 20) for rate in (5, 10, 20, 40, 80) for kind in ('bound', 'probe')]
+    if mode in PRIORITY_RUNS:
+        return [('conditioning', 5, 20)] * 4 + [
+            ('probe', rate, seconds) for rate in (5, 10, 20, 40, 80, 160)
+            for seconds in ((30, 60) if rate == 40 else (30,))]
     if mode == 'target':
         return [('conditioning', 5, 20)] * 4 + [
             ('probe', rate, seconds) for rate in TARGET_RATES
@@ -1264,6 +1295,9 @@ def stage_summary(row):
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
                 recovery=row.get('recovery'),
+                pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
+                intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
+                                    for route in ('coupon-claim', 'seckill-buy')),
                 seconds=steady.get('steady_seconds'), calls=steady.get('http_calls'), completions=steady.get('paid'),
                 http_qps=steady.get('http_qps'), paid_tps=steady.get('paid_tps'),
                 net=steady.get('net_backlog'), inflight=steady.get('effective_inflight'),
@@ -1275,7 +1309,7 @@ def stage_summary(row):
 def publish_summary(data):
     rows = [stage_summary(row) for row in data['stages']]
     header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps',
-              'inflight', 'p99_ms', 'net', 'accepted']
+              'inflight', 'p99_ms', 'pay_rejected', 'intake_rejected', 'net', 'accepted']
     lines = ['### Checkout stages', '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
     for row in rows:
         print('Checkout summary ' + json.dumps(row, allow_nan=False))

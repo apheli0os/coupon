@@ -2,7 +2,7 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from cloud_checkout import Runner, WORKLOADS, recovery_identities
+from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters
 
 import cloud_profile as profile
 
@@ -16,6 +16,31 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_priority_comparison_holds_layout_and_defaults_constant_and_checks_actual_shedding(self):
+        self.assertEqual(probe_plan('priority-on'), probe_plan('priority-control'))
+        self.assertEqual([5, 10, 20, 40, 40, 80, 160],
+                         [r for k, r, _ in probe_plan('priority-on') if k == 'probe'])
+        self.assertEqual({}, priority_counters('mall_gateway_payment_priority_mode 0.0', 'target'))
+        for mode, label, value in (('priority-control', 'shadow', -1), ('priority-on', 'enforce', 1)):
+            with self.assertRaises(RuntimeError):
+                layout_buckets(mode, 1)
+            self.assertEqual(8, layout_buckets(mode, 8))
+            self.assertEqual(gateway_flags('target') + ['--mall.gateway.payment-priority.mode=' + label],
+                             gateway_flags(mode))
+            payload = [f'mall_gateway_payment_priority_mode {value}', 'mall_gateway_payment_intake_percent 80.0']
+            for route in ('seckill-buy', 'coupon-claim'):
+                payload.append('mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="'
+                               + route + '"} ' + ('2' if value > 0 else '0'))
+                payload.append('mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="'
+                               + route + '"} ' + ('0' if value > 0 else '2'))
+            raw = '\n'.join(payload)
+            counts = priority_counters(raw, mode)
+            self.assertEqual(2 if value > 0 else 0, counts['coupon-claim_priority_shed'])
+            self.assertEqual(2 if value < 0 else 0, counts['seckill-buy_priority_observed'])
+            for wrong in (raw.replace('80.0', '2'), raw.replace('} 0', '} 5'), '\n'.join(payload[:-1])):
+                with self.assertRaises(RuntimeError):
+                    priority_counters(wrong, mode)
+
     def test_target_uses_the_verified_quota_stack_without_changing_scale_or_accounting(self):
         self.assertEqual(len(WORKLOADS), len(set(WORKLOADS)))
         self.assertEqual(gateway_flags('layout-both-quota'), gateway_flags('target'))
