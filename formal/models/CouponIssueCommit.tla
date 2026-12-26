@@ -48,9 +48,18 @@ Reserve(k,i) ==
   /\ tx' = tx \cup {k} /\ hold' = [hold EXCEPT ![k] = i]
   /\ UNCHANGED <<issuer, pending, wallet, evicted, credited, received, done, inFlight>>
 
+BoundIssuerRows(rows) ==
+  IF rows = tx THEN [k \in Keys |-> IF k \in rows THEN hold[k] ELSE issuer[k]]
+  ELSE issuer
+
+PreparedLedgerAtomic ==
+  /\ \A subset \in SUBSET tx : subset # tx => BoundIssuerRows(subset) = issuer
+  /\ \A k \in Keys : BoundIssuerRows(tx)[k] = (IF k \in tx THEN hold[k] ELSE issuer[k])
+  /\ \A k \in Issued : BoundIssuerRows(tx)[k] = issuer[k]
+
 IssuerCommit ==
   /\ tx # {}
-  /\ issuer' = [k \in Keys |-> IF k \in tx THEN hold[k] ELSE issuer[k]]
+  /\ issuer' = BoundIssuerRows(tx)
   /\ pending' = pending \cup {hold[k] : k \in tx} /\ tx' = {}
   /\ UNCHANGED <<stock, hold, wallet, evicted, credited, received, done, inFlight>>
 

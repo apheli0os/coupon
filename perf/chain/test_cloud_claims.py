@@ -243,6 +243,20 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
         self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])
 
+    def test_ledger_pair_observes_both_read_and_write_gauges_with_wallet_held_constant(self):
+        report = ('mall_coupon_issue_ledger_prepared 1.0\nmall_coupon_issue_ledger_lookups_total 101\n'
+                  'mall_coupon_issue_ledger_inserts_total 50')
+        self.assertEqual(dict(ledger_lookups=101, ledger_inserts=50), claims.ledger_measurements(report, 'prepared'))
+        self.assertEqual({}, claims.ledger_measurements('', 'mapper'))
+        for data, arm in [(report, 'mapper'), ('', 'prepared'), (report.replace('1.0', '0'), 'prepared')]:
+            with self.assertRaises(RuntimeError):
+                claims.ledger_measurements(data, arm)
+        for mode in ('mapper', 'prepared'):
+            claims.validate_pair(64, None, 'prepared', mode)
+            for bad in ((64, None, None), (32, None, 'prepared'), (64, 'async', 'prepared'), (64, None, 'mapper')):
+                with self.assertRaises(RuntimeError):
+                    claims.validate_pair(*bad, mode)
+
     def test_wallet_pair_keeps_other_factors_constant_and_proves_actual_writes(self):
         for mode in ('mapper', 'prepared'):
             claims.validate_pair(64, None, mode)

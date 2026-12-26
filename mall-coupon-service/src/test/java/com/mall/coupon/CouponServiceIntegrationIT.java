@@ -344,6 +344,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void preparedIssuerPreservesRequestPairsRollbackAndWalletReplay() {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedLedger();
+    }
+
+    @Test
     void preparedWalletReplaysMixedBatchAndRollsBackNewRowsWhenOneOwnerConflicts() {
         new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedWallet();
     }
@@ -750,7 +755,7 @@ class CouponServiceIntegrationIT {
                     "coupon_stock_operation", "coupon_template_audit_log", "coupon_merchant_account")) {
                 admin.execute("CREATE TABLE coupon_probe_ds0." + table + " LIKE mall_coupon." + table);
             }
-            com.mall.coupon.service.impl.CouponIssueShardingTest.verifyWalletReplay(port, serverId, MYSQL.getPassword());
+            com.mall.coupon.service.impl.CouponIssueShardingTest.verifyPhysicalRouting(port, serverId, MYSQL.getPassword());
         } finally {
             for (String name : created) {
                 admin.execute("DROP DATABASE " + name);

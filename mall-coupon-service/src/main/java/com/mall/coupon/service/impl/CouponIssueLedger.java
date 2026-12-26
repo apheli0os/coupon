@@ -68,6 +68,7 @@ public class CouponIssueLedger {
     private Counter batchQuotaHits;
     private CouponIssueShardExecutor admissionReads;
     private volatile CouponTemplateBuckets templateBuckets;
+    private CouponIssueBatchStore batchStore;
     private final CouponTemplateGate templateGate = new CouponTemplateGate();
     private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
 
@@ -123,6 +124,11 @@ public class CouponIssueLedger {
                 && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
         registry.gauge("mall.coupon.issue.batch_quota_read", this, ledger -> ledger.batchQuotaRead ? 1.0 : 0.0);
         batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
+    }
+
+    @Autowired(required = false)
+    void attachBatchStore(CouponIssueBatchStore store) {
+        batchStore = store.enabled() ? store : null;
     }
 
     @Autowired(required = false)
@@ -645,7 +651,10 @@ public class CouponIssueLedger {
     }
 
     private void loadExisting(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
-        for (var issue : issues.requests(template, List.copyOf(missing.keySet()))) {
+        var keys = List.copyOf(missing.keySet());
+        boolean direct = batchStore != null && keys.stream().allMatch(key -> externalKey(key.key()));
+        var existing = direct ? batchStore.find(template, keys) : issues.requests(template, keys);
+        for (var issue : existing) {
             var key = new RequestKey(issue.userId(), issue.requestKey());
             if (issue.templateId() != template || missing.remove(key) == null) {
                 throw new DataIntegrityViolationException("Unexpected coupon request identity");
@@ -958,8 +967,14 @@ public class CouponIssueLedger {
         CouponIssueSnapshot.verify(request, snapshots.decode(entry));
     }
 
+    private static boolean externalKey(String key) {
+        return key != null && !key.startsWith("!");
+    }
+
     private void persist(List<CouponIssue> rows) {
-        if (issues.insert(rows) != rows.size()) {
+        boolean direct = batchStore != null && rows.stream().allMatch(row -> externalKey(row.requestKey()));
+        int affected = direct ? batchStore.insert(rows) : issues.insert(rows);
+        if (affected != rows.size()) {
             throw new DataIntegrityViolationException("Missing coupon issuance inserts");
         }
     }

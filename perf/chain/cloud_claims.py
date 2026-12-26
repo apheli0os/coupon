@@ -242,7 +242,20 @@ def verify_wallet_arm(coupon, prepared):
     return bound
 
 
-def validate_pair(batch, admission, wallet):
+def ledger_measurements(payload, mode):
+    gauge = lab.value(payload, 'mall_coupon_issue_ledger_prepared')
+    lookups = lab.value(payload, 'mall_coupon_issue_ledger_lookups_total')
+    inserts = lab.value(payload, 'mall_coupon_issue_ledger_inserts_total')
+    if mode == 'prepared':
+        lab.require(gauge == 1 and lookups is not None and inserts is not None and min(lookups, inserts) >= 0,
+                    'Prepared ledger measurements unavailable')
+        return dict(ledger_lookups=lookups, ledger_inserts=inserts)
+    lab.require(gauge is None and lookups is None and inserts is None, 'Unexpected prepared ledger')
+    return {}
+
+
+def validate_pair(batch, admission, wallet, ledger=None):
+    lab.require(ledger is None or (wallet == 'prepared' and ledger in ('mapper', 'prepared')), 'Invalid ledger pair')
     lab.require(admission is None or (batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
     lab.require(wallet is None or (batch == 64 and wallet in ('mapper', 'prepared')), 'Invalid wallet pair')
     lab.require(not (wallet and admission), 'One factor per comparison')
@@ -318,7 +331,7 @@ def verify_limits(row, arm):
 
 class ClaimRunner(lab.Runner):
     def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None,
-                 admission=None, wallet=None):
+                 admission=None, wallet=None, ledger=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -331,18 +344,22 @@ class ClaimRunner(lab.Runner):
             variant = arm
         self.direct_batch = direct_batch
         self.admission_arm = admission
+        self.ledger_arm = ledger
+        self.data['ledger_arm'] = ledger
         self.wallet_arm = wallet
         self.data['wallet_arm'] = wallet
         self.profiling = admission is not None or wallet is not None
         self.boundary_rechecks = 0
         self.data['admission_arm'] = admission
-        validate_pair(direct_batch, admission, wallet)
+        validate_pair(direct_batch, admission, wallet, ledger)
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots
         if direct_batch:
             lab.require(arm == 'direct' and slots is None and direct_batch in DIRECT_BATCHES, 'Invalid direct arm')
             variant = f'direct-{direct_batch}' if not admission else f'admission-{admission}'
             if wallet:
                 variant = f'wallet-{wallet}'
+            if ledger:
+                variant = f'ledger-{ledger}'
         elif slots is not None:
             lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
             variant = f'slots-{slots}'
@@ -379,6 +396,8 @@ class ClaimRunner(lab.Runner):
                 settings['mall.coupon.issue.async-admission'] = self.admission_arm == 'async'
             if self.wallet_arm:
                 settings['mall.coupon.issue.prepared-wallet'] = self.wallet_arm == 'prepared'
+            if self.ledger_arm:
+                settings['mall.coupon.issue.prepared-ledger'] = self.ledger_arm == 'prepared'
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         recording = []
         if self.profiling:
@@ -441,6 +460,8 @@ class ClaimRunner(lab.Runner):
         if self.wallet_arm:
             verify_admission_arm(coupon, False)
             counts['wallet_bound'] = verify_wallet_arm(coupon, self.wallet_arm == 'prepared')
+        if self.ledger_arm:
+            counts.update(ledger_measurements(coupon, self.ledger_arm))
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(read_counters(coupon, self.flags))
@@ -516,6 +537,10 @@ class ClaimRunner(lab.Runner):
                 and buckets_match(self.lanes, row['planned'], entries, buckets)
                 and row['redis'] == [str(row['planned'] - len(entries)), str(len(entries)), '0'])
 
+    def issue_traffic(self, row, first, rate, seconds):
+        return lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
+                           str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
+
     def stage(self, kind, rate, seconds):
         index = len(self.data['stages'])
         first = 800000000 + (SLOT_STRIDE if self.slots else 100000) * index
@@ -528,8 +553,7 @@ class ClaimRunner(lab.Runner):
             row['admission_before'] = self.admission
             threads = {name: profile.scheduler(self.pids[name]) for name in self.apps}
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
-        raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
-                           str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
+        raw = self.issue_traffic(row, first, rate, seconds)
         driver = json.loads(raw)
         if self.profiling:
             self.sample_windows.append(sample_span(driver, seconds))
@@ -573,6 +597,10 @@ class ClaimRunner(lab.Runner):
                         'Worker admission mismatch')
         if self.wallet_arm == 'prepared':
             lab.require(row['delta']['wallet_bound'] >= row['delivered'], 'Unverified wallet write path')
+        if self.ledger_arm == 'prepared':
+            lab.require(row['delta']['ledger_inserts'] >= row['delivered'], 'Missing durable ledger bindings')
+            if row['rate'] >= 400 and row['accepted'] > 0:
+                lab.require(row['delta']['ledger_lookups'] > 0, 'Batch receipt lookup not exercised')
         row['qualified'] = qualified(row)
         if row['qualified']:
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
@@ -715,8 +743,9 @@ def main():
     parser.add_argument('--direct-batch', type=int, choices=DIRECT_BATCHES)
     parser.add_argument('--admission', choices=('sync', 'async'))
     parser.add_argument('--wallet', choices=('mapper', 'prepared'))
+    parser.add_argument('--ledger', choices=('mapper', 'prepared'))
     args = parser.parse_args()
-    validate_pair(args.direct_batch, args.admission, args.wallet)
+    validate_pair(args.direct_batch, args.admission, args.wallet, args.ledger)
     lab.check_host()
     if args.direct_batch:
         arm = direct_arm(args)
@@ -726,7 +755,7 @@ def main():
         wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission, args.wallet)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission, args.wallet, args.ledger)
         try:
             runner.run()
         except Exception as error:

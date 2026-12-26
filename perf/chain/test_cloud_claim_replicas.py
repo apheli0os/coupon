@@ -1,11 +1,26 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cloud_checkout as lab
 import cloud_claim_replicas as issuer
 
 
 class IssuerReplicaTest(unittest.TestCase):
+    def test_wait_samples_keep_table_totals_separate_and_aggregate_only_observed_edges(self):
+        stopper = Mock()
+        stopper.wait.side_effect = [False, False, False, True]
+        sql = Mock(side_effect=['mall_coupon\tcoupon_template\tprimary\t3', '',
+                                'mall_coupon\tcoupon_template\tprimary\t2\nmall_coupon\tcoupon_template_bucket\tother\t1'])
+        observation = issuer.sample_waits(stopper, sql)
+        self.assertEqual(3, observation['samples'])
+        self.assertEqual(2, observation['with_waits'])
+        self.assertEqual({'mall_coupon:coupon_template:primary': 5, 'mall_coupon:coupon_template_bucket:other': 1},
+                         observation['edges'])
+        with self.assertRaises(RuntimeError):
+            issuer.Replicas(None, 'single', 8)
+        with self.assertRaises(RuntimeError):
+            issuer.Replicas(None, 'handoff', 1)
+
     def test_real_members_use_unique_workers_and_preserve_total_connection_and_consumer_budgets(self):
         for count in (1, 2):
             for name, port, worker in [('coupon', lab.PORTS['coupon'], 1), ('peer', lab.PEER_PORT, 2),
