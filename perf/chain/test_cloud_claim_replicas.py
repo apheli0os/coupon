@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import cloud_checkout as lab
 import cloud_claim_replicas as issuer
@@ -26,6 +27,33 @@ class IssuerReplicaTest(unittest.TestCase):
             self.assertTrue(any('readiness' in v for v in config))
         with self.assertRaises(RuntimeError):
             issuer.options([], 'coupon', 'peer', lab.PORTS['order'], 2)
+
+    def test_replacement_reuses_issuer_environment_after_gateway_overwrites_its_settings(self):
+        runner = issuer.Replicas.__new__(issuer.Replicas)
+        runner.replicas = 2
+        runner.members = {'coupon': lab.PORTS['coupon']}
+        runner.data = {'worker_ids': [1]}
+        runner.app_environment = {'SPRING_APPLICATION_JSON': 'issuer', 'KAFKA_CONCURRENCY': '2'}
+        launches = {}
+
+        def launch(service, name, port, recording):
+            launches[name] = runner.app_environment.copy()
+            if name == 'bad-start':
+                raise RuntimeError('boot failed')
+
+        with patch.object(lab.Runner, 'start_service', side_effect=launch):
+            runner.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+            runner.app_environment['SPRING_APPLICATION_JSON'] = 'gateway'
+            runner.start_service('gateway', 'gateway', lab.PORTS['gateway'], [])
+            runner.add_peer('returned', 3)
+            self.assertEqual([1, 2, 3], runner.data['worker_ids'])
+            self.assertEqual(launches['coupon'], launches['peer'])
+            self.assertEqual(launches['coupon'], launches['returned'])
+            self.assertNotEqual(launches['returned'], launches['gateway'])
+            self.assertEqual(launches['gateway'], runner.app_environment)
+            with self.assertRaises(RuntimeError):
+                runner.add_peer('bad-start', 4)
+            self.assertEqual(launches['gateway'], runner.app_environment)
 
     def test_quota_ownership_and_kafka_assignments_are_observed_after_rebalance(self):
         node = dict(capacity=128, sentinel=128, assigned=[4], connections=8)

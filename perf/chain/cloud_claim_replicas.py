@@ -82,20 +82,29 @@ class Replicas(claims.ClaimRunner):
         self.data.update(variant='issuers-' + variant, issuer_replicas=self.replicas, worker_ids=[1],
                          connections_per_instance=16 // self.replicas, batch_size=64)
         self.first_stage = None
+        self.issuer_environment = None
 
     def service_options(self, service, name, port):
         base = super().service_options(service, name, port)
         return options(base, service, name, port, self.replicas)
 
     def start_service(self, service, name, port, recording):
+        if name == 'coupon':
+            self.issuer_environment = self.app_environment.copy()
         super().start_service(service, name, port, recording)
         if name == 'coupon' and self.replicas == 2:
             self.add_peer('peer', 2)
 
     def add_peer(self, name, worker):
+        lab.require(self.issuer_environment is not None, 'Primary issuer configuration missing')
         self.members[name] = lab.PEER_PORT
         self.data['worker_ids'].append(worker)
-        super().start_service('coupon', name, lab.PEER_PORT, [])
+        previous = self.app_environment
+        try:
+            self.app_environment = self.issuer_environment.copy()
+            super().start_service('coupon', name, lab.PEER_PORT, [])
+        finally:
+            self.app_environment = previous
 
     def ready(self):
         self.check_apps()
