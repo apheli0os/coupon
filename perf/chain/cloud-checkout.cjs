@@ -48,7 +48,7 @@ function request(token, path, method = 'GET', key, body) {
   });
 }
 
-async function setup(first, total, seconds) {
+async function setup(first, total, seconds, templateOnly = false) {
   const token = credential(first - 1, 'ADMIN');
   const time = delta => new Date(Date.now() + (28800 + delta) * 1000).toISOString().slice(0, 19).replace('T', ' ');
   const publish = async (path, body) => {
@@ -62,6 +62,7 @@ async function setup(first, total, seconds) {
   };
   const template = await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
     total, target: 0, perUserLimit: 1, startTime: time(-1200), endTime: time(7200) });
+  if (templateOnly) return { template };
   const activity = await publish('/api/seckill/activities', { name: 'Checkout ' + first, productCode: 'BENCH-' + first,
     productName: 'Benchmark item', seckillPrice: 1, originalPrice: 10, totalStock: total, startTime: time(-60), endTime: time(seconds + 90) });
   return { template, activity };
@@ -660,4 +661,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

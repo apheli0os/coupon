@@ -1,0 +1,50 @@
+import unittest
+from unittest.mock import Mock
+
+import cloud_claims as claims
+
+
+class ClaimTest(unittest.TestCase):
+    def setUp(self):
+        self.driver = dict(epoch=100000, samples=[[1, 5000, 5010, '9'], [2, 28900, 28910, '8']], failures={}, stop='')
+        self.entries = [[1, 9, 105004, 105040], [2, 8, 128905, 130100]]
+        self.row = dict(planned=2, launched=2, seconds=30, audited=True, stop='', failures={})
+
+    def test_window_and_confirmation_differ(self):
+        self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
+        self.assertEqual(self.row['window_accepts'], 2)
+        self.assertEqual(self.row['window_deliveries'], 1)
+        self.assertEqual(self.row['send_to_confirm_ms']['p99'], 1200)
+        self.assertEqual(self.row['register_to_confirm_ms']['p99'], 1195)
+        self.assertEqual(self.row['tail_ms'], 100)
+        self.assertFalse(claims.qualified(self.row))
+
+    def test_issued_without_reply_cannot_qualify(self):
+        self.driver['samples'][1][3] = None
+        self.driver.update(failures={'timeout': 1}, stop='request_failed')
+        self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
+        self.assertEqual(self.row['unacknowledged'], 1)
+        self.assertNotIn('accepted_tps', self.row)
+        self.assertFalse(claims.qualified(self.row))
+
+    def test_mismatched_identity_fails(self):
+        for invalid in (self.entries[:1], self.entries * 2, [self.entries[0], [2, 4, 2, 3]],
+                        [self.entries[0], [2, 8, 128910, 128905]]):
+            self.assertFalse(claims.reconcile(1, self.row, self.driver, invalid))
+
+    def test_quota_and_owner_check(self):
+        good = [[0, 2, 1, 1], [1, 1, 1, 1]]
+        self.assertTrue(claims.buckets_match(2, 3, self.entries, good))
+        self.assertFalse(claims.buckets_match(2, 2, self.entries, good))
+        self.assertFalse(claims.buckets_match(2, 3, self.entries, [[0, 2, 2, 2], [1, 1, 0, 0]]))
+
+    def test_redis_and_sql_totals_are_both_required(self):
+        runner = object.__new__(claims.ClaimRunner)
+        runner.lanes = 1
+        runner.redis = 'isolated'
+        sql = ['1 9 105004 105040\n2 8 128905 128999', '2 2 2 2', '']
+        with unittest.mock.patch.object(claims.lab, 'execute', side_effect=['0\n2\n0', '0\n2\n1']):
+            runner.sql = Mock(side_effect=sql * 2)
+            self.assertTrue(runner.audit_claims(self.row, 1, self.driver, 100))
+            self.assertTrue(claims.qualified(self.row))
+            self.assertFalse(runner.audit_claims(self.row, 1, self.driver, 100))

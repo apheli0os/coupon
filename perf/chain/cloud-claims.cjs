@@ -1,0 +1,72 @@
+const { setTimeout: wait } = require('node:timers/promises');
+const { request, credential, setup, id, close } = require('./cloud-checkout.cjs');
+
+const rates = new Set([10, 25, 50, 100, 200, 400, 800, 1600]);
+
+function validate(first, rate, seconds) {
+  if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
+      !rates.has(rate) || ![15, 30, 60].includes(seconds)) throw new Error('invalid_cohort');
+}
+
+function receiptId(receipt) {
+  if (!id(receipt?.claimId) || receipt.claimId !== receipt.userCouponId ||
+      !['PENDING', 'DELIVERED'].includes(receipt.state)) throw new Error('invalid_receipt');
+  return receipt.claimId;
+}
+
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait) {
+  validate(first, rate, seconds);
+  if (!id(template)) throw new Error('invalid_template');
+  const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
+  const pending = new Set();
+  const samples = [];
+  const failures = {};
+  let peak = 0;
+  let stop = '';
+  let delay = 0;
+  const epoch = Date.now();
+  const start = now();
+  for (let index = 0; index < rate * seconds && !stop; index++) {
+    const due = start + index * 1000 / rate;
+    while (now() < due && !stop) await pause(Math.max(1, Math.floor(due - now())));
+    if (stop) break;
+    const sent = now() - start;
+    delay = Math.max(delay, sent - index * 1000 / rate);
+    if (delay > 100 || pending.size >= 256 || sent >= seconds * 1000) {
+      stop = pending.size >= 256 ? 'inflight' : 'scheduler';
+      break;
+    }
+    const user = first + index;
+    const sample = [user, sent];
+    samples.push(sample);
+    const job = send(user, path, 'issue-' + user).then(receiptId).catch(error => {
+      const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
+        ? error.message : 'other';
+      failures[reason] = (failures[reason] || 0) + 1;
+      stop = 'request_failed';
+      return null;
+    }).then(claim => sample.push(now() - start, claim)).finally(() => pending.delete(job));
+    pending.add(job);
+    peak = Math.max(peak, pending.size);
+  }
+  await Promise.all(pending);
+  return { epoch, samples, peak, failures, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+}
+
+async function main() {
+  const [first, rate, seconds] = process.argv.slice(2, 5).map(Number);
+  validate(first, rate, seconds);
+  if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CHECKOUT_GATEWAY_PORT !== '23180' ||
+      process.env.CHECKOUT_SECOND_STACK !== 'false' || !process.env.JWT_SECRET) throw new Error('invalid_environment');
+  const { template } = await setup(first, rate * seconds, seconds, true);
+  const result = await drive(first, rate, seconds, template,
+    (user, path, key) => request(credential(user), path, 'POST', key));
+  process.stdout.write(JSON.stringify({ template, ...result }));
+}
+
+if (require.main === module) main().catch(error => {
+  console.error(/^[a-z0-9_]{1,64}$/.test(error.message) ? error.message : 'driver_failed');
+  process.exitCode = 1;
+}).finally(close);
+
+module.exports = { validate, drive, receiptId };

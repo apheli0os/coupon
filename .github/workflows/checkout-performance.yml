@@ -15,7 +15,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
 
@@ -35,6 +35,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
+            (inputs.mode == 'claims' || contains(github.event.pull_request.body, '[checkout-claims]')) &&
+            '[{"mode":"claims","lanes":1},{"mode":"claims","lanes":8}]' ||
             (inputs.mode == 'acceptance' || contains(github.event.pull_request.body, '[checkout-acceptance]')) &&
             '[{"mode":"profile","lanes":1},{"mode":"split","lanes":1},{"mode":"warmed","lanes":1},{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1},{"mode":"replica","lanes":8},{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
             (inputs.mode == 'gateway' || contains(github.event.pull_request.body, '[checkout-gateway]')) &&
@@ -88,7 +90,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Verify isolated coupon drivers
+        run: |
+          node --test perf/chain/cloud-claims.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_claims.py
+      - name: Build and measure isolated coupon issuance
+        if: matrix.mode == 'claims'
+        run: |
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }}
       - name: Verify driver and build four applications
+        if: matrix.mode != 'claims'
         run: |
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
@@ -107,6 +119,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure coupon checkout through the gateway
+        if: matrix.mode != 'claims'
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
