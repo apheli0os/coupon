@@ -224,6 +224,30 @@ class CouponIssueBatcherTest {
         assertEquals(0, batcher.inflight());
     }
 
+    @Test
+    void admissionPeakSurvivesDrainAndNeverCountsAnOverflowTwice() throws Exception {
+        batcher.configureLinger(0, registry);
+        var active = registry.get("mall.coupon.issue.admission.active").gauge();
+        var peak = registry.get("mall.coupon.issue.admission.peak").gauge();
+        assertEquals(4.0, registry.get("mall.coupon.issue.admission.capacity").gauge().value());
+        assertEquals(0.0, peak.value());
+        var first = blockFirst();
+        when(ledger.acceptBatch(44, pair)).thenReturn(List.of(new Outcome(accepted(2), null), new Outcome(accepted(3), null)));
+        when(ledger.accept(44, 4, "D")).thenReturn(accepted(4));
+        var second = submit(2, "B", false);
+        var third = submit(3, "C", false);
+        var fourth = submit(4, "D", false);
+        assertThrows(CouponClaimThrottledException.class, () -> batcher.accept(55, 5, "E", CouponClaimThrottledException::new));
+        assertEquals(4.0, active.value());
+        assertEquals(4.0, peak.value());
+        resume.countDown();
+        for (var call : List.of(first, second, third, fourth)) {
+            assertTrue(call.get(5, TimeUnit.SECONDS).created());
+        }
+        assertEquals(0.0, active.value());
+        assertEquals(4.0, peak.value());
+    }
+
     private CouponIssueBatcher controlledWindow() {
         var target = spy(new CouponIssueBatcher(ledger, metrics, 32, 16, 10000));
         doAnswer(call -> TimeUnit.MILLISECONDS.toNanos(24)).when(target).remainingBudget(anyLong());
