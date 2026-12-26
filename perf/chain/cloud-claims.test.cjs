@@ -6,6 +6,7 @@ const accepted = user => ({ claimId: String(user), userCouponId: String(user), s
 const first = 800000000;
 
 test('only fixed cohorts with bounded arrivals are allowed', () => {
+  assert.doesNotThrow(() => validate(first, 1000, 60));
   for (const invalid of [[0, 25, 30], [first, 2500, 30], [first, 10, 90]]) {
     assert.throws(() => validate(...invalid));
   }
@@ -37,4 +38,20 @@ test('driver starvation and rejected requests stop further arrivals', async () =
   assert.ok(rejected.samples.length < 750);
   assert.equal(rejected.failures.not_forwarded, rejected.samples.length);
   assert.ok(rejected.samples.every(s => s[3] === null));
+});
+
+test('transport failures preserve only bounded phase labels and stop issuance', async () => {
+  const { transportError } = require('./cloud-checkout.cjs');
+  const socket = { connecting: true };
+  assert.equal(transportError({}, 'timeout', false).phase, 'no_socket');
+  assert.equal(transportError({ socket }, 'network', false).phase, 'connecting');
+  assert.equal(transportError({ socket: {} }, 'network', false).phase, 'writing');
+  assert.equal(transportError({ writableFinished: true }, 'read_error', true).phase, 'response_started');
+  let clock = 0;
+  const counters = await drive(first, 25, 30, '123', async () => {
+    throw transportError({ writableFinished: true, reusedSocket: true }, 'timeout', false);
+  }, () => clock, async delta => { clock += delta; });
+  assert.equal(counters.stop, 'request_failed');
+  assert.deepEqual(counters.transport, { 'timeout.flushed.reused': counters.failures.timeout });
+  assert.ok(counters.samples.length < 750);
 });

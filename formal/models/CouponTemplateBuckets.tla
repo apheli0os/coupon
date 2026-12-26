@@ -83,6 +83,13 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
+OneLanePerAdmission ==
+    [][issued' # issued =>
+        \E b \in Buckets :
+            /\ issued'[b] > issued[b]
+            /\ \A other \in Buckets \ {b} : issued'[other] = issued[other]
+            /\ \A u \in Buyers \ BucketBuyers(b) : userIssued'[u] = userIssued[u]]_vars
+
 BucketIdentity ==
     \A b \in Buckets : issued[b] = userIssued[b + 2] + userIssued[IF b = 0 THEN 4 ELSE 1]
 
