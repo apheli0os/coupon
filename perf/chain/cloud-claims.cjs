@@ -21,6 +21,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const pending = new Set();
   const samples = [];
   const failures = {};
+  const transport = {};
   let peak = 0;
   let stop = '';
   let delay = 0;
@@ -43,6 +44,12 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
         ? error.message : 'other';
       failures[reason] = (failures[reason] || 0) + 1;
+      if (['timeout', 'network', 'read_error'].includes(reason)) {
+        const phase = ['response_started', 'flushed', 'no_socket', 'connecting', 'writing'].includes(error.phase)
+          ? error.phase : 'unknown';
+        const label = [reason, phase, error.reused ? 'reused' : 'not_reused'].join('.');
+        transport[label] = (transport[label] || 0) + 1;
+      }
       stop = 'request_failed';
       return null;
     }).then(claim => sample.push(now() - start, claim)).finally(() => pending.delete(job));
@@ -50,7 +57,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     peak = Math.max(peak, pending.size);
   }
   await Promise.all(pending);
-  return { epoch, samples, peak, failures, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  return { epoch, samples, peak, failures, transport, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 async function main() {

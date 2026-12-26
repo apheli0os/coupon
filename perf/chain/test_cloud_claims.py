@@ -79,3 +79,19 @@ class ClaimTest(unittest.TestCase):
             claims.read_counters(report, claims.read_flags(1, False))
         with self.assertRaises(RuntimeError):
             claims.read_counters(report.split('mall_checkout')[0], flags)
+
+    def test_control_does_not_enable_a_second_factor(self):
+        claims.validate_arm(2, False, 0, False)
+        claims.validate_arm(2, False, 24, True)
+        for invalid in [(2, True, 24, True), (1, False, 24, True), (2, False, 24, False), (2, False, 0, True)]:
+            with self.assertRaises(RuntimeError):
+                claims.validate_arm(*invalid)
+
+    def test_linger_requires_both_runtime_setting_and_counter(self):
+        report = ('mall_coupon_issue_batch_linger_ms 24\n'
+                  'mall_coupon_issue_wait_seconds_count{phase="admission_linger"} 17\n'
+                  'mall_coupon_issue_wait_seconds_count{phase="admission_gate"} 50')
+        self.assertEqual(17, claims.linger_observation(report, 24))
+        for payload in (report.replace(' 24', ' 0'), report.replace('admission_linger', 'other'), report.replace('17', '17.2')):
+            with self.assertRaises(RuntimeError):
+                claims.linger_observation(payload, 24)

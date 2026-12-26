@@ -8,12 +8,15 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-vars == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+VARIABLE window
+work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+vars == <<work, window>>
 Inflight == Members(queue) \cup Members(batch)
 Issued == Keys(creators)
 Ready == Issued \ (running \cup failed \cup delivered)
 
 Init ==
+  /\ window = "idle"
   /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
   /\ running = {} /\ failed = {} /\ delivered = {} /\ result = "open"
   /\ gateOwner = "idle" /\ confirmWaiters = <<>>
@@ -33,6 +36,7 @@ Withdraw(j) ==
   /\ UNCHANGED <<batch, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 
 Lead ==
+  /\ window # "collect"
   /\ Len(batch) = 0 /\ Len(queue) > 0
   /\ LET n == IF Len(queue) <= BatchSize THEN Len(queue) ELSE BatchSize
      IN /\ batch' = SubSeq(queue, 1, n)
@@ -130,7 +134,18 @@ Drain ==
   /\ result' = IF failed = {} THEN "ack" ELSE "retry"
   /\ UNCHANGED <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 
-Next ==
+OpenWindow ==
+  /\ window = "idle" /\ Len(batch) = 0
+  /\ Len(queue) > 0 /\ Len(queue) < BatchSize /\ Cardinality(Inflight) < MaxInflight
+  /\ window' = "collect"
+  /\ UNCHANGED work
+
+ExpireOrInterrupt ==
+  /\ window = "collect"
+  /\ window' = "ready"
+  /\ UNCHANGED work
+
+WorkStep ==
   \/ \E i \in Requests : Arrive(i)
   \/ \E j \in DOMAIN queue : Withdraw(j)
   \/ Lead \/ AcquireAdmissionGate \/ Finish
@@ -138,6 +153,21 @@ Next ==
   \/ \E s \in Issued : Start(s) \/ QueueConfirm(s) \/ Settle(s)
   \/ AcquireConfirmGate \/ SplitDeferredTickets
   \/ Drain
+
+Next ==
+  \/ OpenWindow
+  \/ ExpireOrInterrupt
+  \/ /\ WorkStep
+     /\ window' = IF Len(batch) = 0 /\ Len(batch') > 0 THEN "idle"
+                  ELSE IF window = "collect" /\ Len(queue') >= BatchSize THEN "ready"
+                  ELSE window
+
+WindowBound ==
+  /\ (window # "idle" => Len(batch) = 0 /\ Len(queue) > 0 /\ gateOwner # "admit")
+  /\ (window = "collect" => Len(queue) < BatchSize)
+
+WindowPreservesLeader ==
+  [][window = "collect" => Head(queue) = Head(queue') /\ creators' = creators]_vars
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 QueueBound == /\ Len(batch) <= BatchSize

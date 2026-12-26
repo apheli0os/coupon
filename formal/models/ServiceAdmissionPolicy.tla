@@ -10,10 +10,13 @@ Ceiling(m) == IF m = "capacity" THEN 2 * Slots ELSE Slots
 AllowedForRun(m, expanded) ==
   Concurrent(m) /\ Ceiling(m) = (IF expanded THEN 2 * Slots ELSE Slots)
 
-VARIABLES mode, capacity, started, active, inWindow, rejection
-vars == <<mode, capacity, started, active, inWindow, rejection>>
+VARIABLES mode, capacity, started, active, inWindow, rejection, waiting
+admissions == <<mode, capacity, started, active, inWindow, rejection>>
+
+vars == <<admissions, waiting>>
 
 Init ==
+  /\ waiting = 0
   /\ mode \in [Services -> Modes]
   /\ capacity \in BOOLEAN
   /\ started = FALSE
@@ -36,7 +39,7 @@ Accept(s) ==
   /\ UNCHANGED <<mode, capacity, started>>
 
 Release(s) ==
-  /\ active[s] > 0
+  /\ active[s] > (IF s = "couponClaim" THEN waiting ELSE 0)
   /\ active' = [active EXCEPT ![s] = @ - 1]
   /\ UNCHANGED <<mode, capacity, started, inWindow>>
 
@@ -58,7 +61,23 @@ RejectAfterAdmission ==
   /\ Release("couponClaim")
   /\ rejection' \in {"queueFull", "timeout"}
 
-Next == (Traffic /\ UNCHANGED rejection) \/ RejectBeforeAdmission \/ RejectAfterAdmission
+Linger ==
+  /\ waiting < active["couponClaim"]
+  /\ waiting' = waiting + 1
+  /\ UNCHANGED admissions
+
+Wake ==
+  /\ waiting > 0
+  /\ waiting' = waiting - 1
+  /\ UNCHANGED admissions
+
+Next ==
+  \/ /\ (Traffic /\ UNCHANGED rejection) \/ RejectBeforeAdmission \/ RejectAfterAdmission
+     /\ UNCHANGED waiting
+  \/ Linger
+  \/ Wake
+
+WaitingUsesPermit == waiting \in 0..active["couponClaim"]
 
 RejectionPreservesPermits ==
   [][(rejection' # rejection) => UNCHANGED <<active["seckill"], inWindow>>]_vars

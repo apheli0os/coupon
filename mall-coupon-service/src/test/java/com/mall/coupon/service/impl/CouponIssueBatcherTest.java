@@ -8,6 +8,7 @@ import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
@@ -28,15 +29,19 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class CouponIssueBatcherTest {
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final CouponIssueLedger ledger = mock();
     private final CouponIssueMetrics metrics = mock();
     private final CouponIssueBatcher batcher = new CouponIssueBatcher(ledger, metrics, 2, 4, 10000);
@@ -49,6 +54,7 @@ class CouponIssueBatcherTest {
     void close() throws InterruptedException {
         resume.countDown();
         pool.shutdownNow();
+        registry.close();
         assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
     }
 
@@ -132,6 +138,7 @@ class CouponIssueBatcherTest {
     @Test
     void expiredQueueMemberCannotBeAdmittedAfterTheCallerSawThrottling() throws Exception {
         var bounded = new CouponIssueBatcher(ledger, metrics, 2, 2, 50);
+        bounded.configureLinger(20, registry);
         when(ledger.accept(44, 1, "A")).thenAnswer(invocation -> {
             entered.countDown();
             assertTrue(resume.await(10, TimeUnit.SECONDS));
@@ -164,5 +171,95 @@ class CouponIssueBatcherTest {
         }
         assertEquals(accepted(4), fourth.get(5, TimeUnit.SECONDS));
         assertEquals(0, batcher.inflight());
+    }
+
+    @Test
+    void boundsTheWindowByQueueAgeAndPublishesTheConfiguredDuration() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> batcher.configureLinger(-1, registry));
+        assertThrows(IllegalArgumentException.class, () -> batcher.configureLinger(51, registry));
+        var shortQueue = new CouponIssueBatcher(ledger, metrics, 2, 3, 10);
+        assertThrows(IllegalArgumentException.class, () -> shortQueue.configureLinger(10, registry));
+        batcher.configureLinger(24, registry);
+        assertEquals(24.0, registry.get("mall.coupon.issue.batch.linger.ms").gauge().value());
+        var filled = mock(CountDownLatch.class);
+        batcher.awaitFill(filled, System.nanoTime() - TimeUnit.SECONDS.toNanos(1));
+        verify(filled, never()).await(anyLong(), any());
+        batcher.awaitFill(filled, System.nanoTime());
+        verify(filled).await(anyLong(), eq(TimeUnit.NANOSECONDS));
+    }
+
+    private Future<Acceptance> busySibling(CouponIssueBatcher target) throws Exception {
+        target.configureBucketCount(2);
+        target.configureLinger(50, registry);
+        when(ledger.acceptBucket(eq(44L), eq(1), any())).thenAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(resume.await(10, TimeUnit.SECONDS));
+            return accepted(1);
+        });
+        var first = pool.submit(() -> target.accept(44, 1, "A", CouponClaimThrottledException::new));
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        return first;
+    }
+
+    @Test
+    void wakesAtFillWithoutHoldingTheLaneMonitorOrDelayingAnotherTemplate() throws Exception {
+        var target = spy(batcher);
+        var collecting = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            var filled = invocation.getArgument(0, CountDownLatch.class);
+            collecting.countDown();
+            assertTrue(filled.await(5, TimeUnit.SECONDS));
+            return null;
+        }).when(target).awaitFill(any(), anyLong());
+        when(ledger.acceptBucket(eq(55L), eq(1), any())).thenReturn(accepted(5));
+        when(ledger.acceptBucketBatch(eq(44L), eq(0), any())).thenAnswer(invocation -> {
+            List<Request> group = invocation.getArgument(2);
+            assertEquals(List.of(2L, 4L), group.stream().map(Request::buyer).toList());
+            return List.of(new Outcome(accepted(2), null), new Outcome(accepted(4), null));
+        });
+        var first = busySibling(target);
+        var second = pool.submit(() -> target.accept(44, 2, "B", CouponClaimThrottledException::new));
+        assertTrue(collecting.await(5, TimeUnit.SECONDS));
+        assertEquals(accepted(5), target.accept(55, 5, "E", CouponClaimThrottledException::new));
+        assertEquals(accepted(4), target.accept(44, 4, "D", CouponClaimThrottledException::new));
+        assertEquals(accepted(2), second.get(5, TimeUnit.SECONDS));
+        resume.countDown();
+        assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
+        verify(metrics).observeWait(eq("admission_linger"), anyLong());
+        assertEquals(0, target.activeLaneCount());
+        assertEquals(0, target.inflight());
+    }
+
+    @Test
+    void sparseLaneExpiresWithoutAnotherArrival() throws Exception {
+        var first = busySibling(batcher);
+        when(ledger.acceptBucket(eq(44L), eq(0), any())).thenReturn(accepted(2));
+        var sparse = pool.submit(() -> batcher.accept(44, 2, "B", CouponClaimThrottledException::new));
+        assertEquals(accepted(2), sparse.get(3, TimeUnit.SECONDS));
+        verify(metrics).observeWait(eq("admission_linger"), anyLong());
+        resume.countDown();
+        assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
+        assertEquals(0, batcher.inflight());
+    }
+
+    @Test
+    void interruptedLeaderCompletesTheSameTicketAndRestoresItsInterrupt() throws Exception {
+        var target = spy(batcher);
+        doAnswer(invocation -> {
+            throw new InterruptedException();
+        }).when(target).awaitFill(any(), anyLong());
+        var first = busySibling(target);
+        when(ledger.acceptBucket(eq(44L), eq(0), any())).thenAnswer(invocation -> {
+            assertFalse(Thread.currentThread().isInterrupted());
+            return accepted(2);
+        });
+        var worker = pool.submit(() -> {
+            assertEquals(accepted(2), target.accept(44, 2, "B", CouponClaimThrottledException::new));
+            return Thread.interrupted();
+        });
+        assertTrue(worker.get(5, TimeUnit.SECONDS));
+        resume.countDown();
+        assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
+        assertEquals(0, target.inflight());
     }
 }

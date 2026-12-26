@@ -19,6 +19,14 @@ function credential(userId, role = 'USER') {
   return data + '.' + createHmac('sha512', process.env.JWT_SECRET).update(data).digest('base64url');
 }
 
+function transportError(req, reason, responseStarted) {
+  const error = new Error(reason);
+  error.phase = responseStarted ? 'response_started' : req.writableFinished ? 'flushed' :
+    !req.socket ? 'no_socket' : req.socket.connecting ? 'connecting' : 'writing';
+  error.reused = req.reusedSocket === true;
+  return error;
+}
+
 function request(token, path, method = 'GET', key, body) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
@@ -28,12 +36,14 @@ function request(token, path, method = 'GET', key, body) {
     headers['Content-Length'] = Buffer.byteLength(payload);
   }
   return new Promise((resolve, reject) => {
+    let responseStarted = false;
     const req = http.request({ hostname: '127.0.0.1', port: gatewayPort, path, method, headers, agent,
       signal: AbortSignal.timeout(3000) }, res => {
+      responseStarted = true;
       let text = '';
       res.setEncoding('utf8');
       res.on('data', chunk => { text += chunk; });
-      res.on('error', () => reject(new Error('read_error')));
+      res.on('error', () => reject(transportError(req, 'read_error', true)));
       res.on('end', () => {
         let json;
         try { json = JSON.parse(text); } catch { json = {}; }
@@ -43,7 +53,7 @@ function request(token, path, method = 'GET', key, body) {
         resolve(json.data);
       });
     });
-    req.on('error', e => reject(new Error(e.name === 'AbortError' ? 'timeout' : 'network')));
+    req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
     req.end(payload);
   });
 }
@@ -661,4 +671,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { transportError, credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
