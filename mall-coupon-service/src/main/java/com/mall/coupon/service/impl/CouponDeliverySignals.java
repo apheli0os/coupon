@@ -5,6 +5,7 @@ import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
@@ -20,7 +21,13 @@ import java.util.concurrent.TimeUnit;
 public final class CouponDeliverySignals {
     private static final String METRIC = "mall.coupon.issue.receipt";
     private final ConcurrentHashMap<Key, CompletableFuture<CouponClaimReceipt>> waiting = new ConcurrentHashMap<>();
+    private static final long GRACE_DEADLINE_MS = 250L;
     private final Semaphore available;
+    private final Semaphore graceSlots;
+    private final int gracePercent;
+    private final Counter selected;
+    private final Counter extended;
+    private final Counter deliveredInGrace;
     private final long timeoutMillis;
     private final Counter direct;
     private final Counter notified;
@@ -28,14 +35,33 @@ public final class CouponDeliverySignals {
 
     private record Key(long template, long buyer, long claim) { }
 
-    @Autowired
     public CouponDeliverySignals(MeterRegistry meters) {
-        this(meters, 256, 100L);
+        this(meters, 0);
+    }
+
+    @Autowired
+    public CouponDeliverySignals(MeterRegistry meters,
+                                 @Value("${mall.coupon.issue.delivery-grace-percent:0}") int gracePercent) {
+        this(meters, 256, 100L, gracePercent);
     }
 
     CouponDeliverySignals(MeterRegistry meters, int slots, long timeoutMillis) {
+        this(meters, slots, timeoutMillis, 0);
+    }
+
+    CouponDeliverySignals(MeterRegistry meters, int slots, long timeoutMillis, int gracePercent) {
+        if (gracePercent < 0 || gracePercent > 100) {
+            throw new IllegalArgumentException("Delivery grace percent must be in 0..100");
+        }
         this.timeoutMillis = timeoutMillis;
+        this.gracePercent = gracePercent;
         available = new Semaphore(slots);
+        graceSlots = new Semaphore(slots / 2);
+        meters.gauge(METRIC + ".grace.percent", this, signals -> signals.gracePercent);
+        meters.gauge(METRIC + ".grace.waiting", graceSlots, permits -> slots / 2 - permits.availablePermits());
+        selected = meters.counter(METRIC + ".grace.selected");
+        extended = meters.counter(METRIC + ".grace.extended");
+        deliveredInGrace = meters.counter(METRIC + ".grace.delivered");
         direct = meters.counter(METRIC, "outcome", "direct");
         notified = meters.counter(METRIC, "outcome", "notified");
         expired = meters.counter(METRIC, "outcome", "timeout");
@@ -43,6 +69,23 @@ public final class CouponDeliverySignals {
     }
 
     public CompletionStage<CouponClaimReceipt> await(long template, long buyer, CouponClaimReceipt receipt) {
+        return await(template, buyer, receipt, 0L);
+    }
+
+    static boolean graceEligible(long buyer, int percent) {
+        return buyer > 0 && Math.floorMod(buyer, 100) * 37 % 100 < percent;
+    }
+
+    long notificationBudgetMillis(long admissionNanos) {
+        long spent = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, admissionNanos));
+        return Math.max(timeoutMillis, GRACE_DEADLINE_MS - spent);
+    }
+
+    public CompletionStage<CouponClaimReceipt> await(long template, long buyer, CouponClaimReceipt receipt, long admissionNanos) {
+        boolean candidate = graceEligible(buyer, gracePercent);
+        if (candidate) {
+            count(selected);
+        }
         if (receipt.state() != CouponClaimReceipt.State.PENDING) {
             return immediate(receipt);
         }
@@ -55,12 +98,24 @@ public final class CouponDeliverySignals {
             available.release();
             return immediate(receipt);
         }
+        long budget = candidate ? notificationBudgetMillis(admissionNanos) : timeoutMillis;
+        boolean longer = budget > timeoutMillis && graceSlots.tryAcquire();
+        if (longer) {
+            count(extended);
+        }
         result.whenComplete((response, failure) -> {
             waiting.remove(key, result);
+            boolean delivered = response != null && response.state() == CouponClaimReceipt.State.DELIVERED;
+            if (longer) {
+                graceSlots.release();
+                if (delivered) {
+                    count(deliveredInGrace);
+                }
+            }
             available.release();
-            count(response != null && response.state() == CouponClaimReceipt.State.DELIVERED ? notified : expired);
+            count(delivered ? notified : expired);
         });
-        return result.completeOnTimeout(receipt, timeoutMillis, TimeUnit.MILLISECONDS);
+        return result.completeOnTimeout(receipt, longer ? budget : timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
     void afterConfirmation(List<CouponIssue> pending, int credited) {

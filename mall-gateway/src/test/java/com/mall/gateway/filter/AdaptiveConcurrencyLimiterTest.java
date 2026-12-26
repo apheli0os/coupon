@@ -23,6 +23,25 @@ class AdaptiveConcurrencyLimiterTest {
             new AdaptiveConcurrencyLimiter.Policy(2, 10, 12, WINDOW, 100, Duration.ofMillis(100)), time::get);
 
     @Test
+    void deepPaymentCutReturnsIntakeGraduallyWithoutChangingPaymentLimits() {
+        assertEquals(100, limiter.intakePercent());
+        for (int i = 0; i < 5; i++) {
+            record(limiter, 100, 10, FAILURE);
+            endWindow();
+        }
+        assertEquals(2, limiter.limit());
+        assertEquals(25, limiter.intakePercent());
+        for (int expected : new int[]{25, 25, 37, 50, 62, 75, 87, 100}) {
+            time.addAndGet(WINDOW.toNanos() / 2);
+            assertEquals(expected, limiter.intakePercent());
+        }
+        assertEquals(2, limiter.limit());
+        record(limiter, 100, 10, FAILURE);
+        endWindow();
+        assertEquals(25, limiter.intakePercent());
+    }
+
+    @Test
     void limitsOutstandingRequestsAndReusesCompletedSlots() {
         for (int i = 0; i < 10; i++) {
             assertTrue(limiter.tryAcquire());

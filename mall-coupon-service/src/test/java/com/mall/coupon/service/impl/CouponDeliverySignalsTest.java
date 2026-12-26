@@ -120,6 +120,58 @@ class CouponDeliverySignalsTest {
         verifyNoInteractions(requests);
     }
 
+    @Test
+    void graceIsBoundedByAdmissionTimeAndLeavesRoomForOriginalWaiters() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var arm = new CouponDeliverySignals(registry, 2, 100L, 100);
+            assertEquals(250L, arm.notificationBudgetMillis(0));
+            assertEquals(190L, arm.notificationBudgetMillis(TimeUnit.MILLISECONDS.toNanos(60)));
+            assertEquals(100L, arm.notificationBudgetMillis(TimeUnit.MILLISECONDS.toNanos(150)));
+            assertEquals(100L, arm.notificationBudgetMillis(Long.MAX_VALUE));
+            var grace = registry.get("mall.coupon.issue.receipt.grace.waiting").gauge();
+            var first = arm.await(41, 23, pending, 0).toCompletableFuture();
+            assertEquals(1, grace.value());
+            var second = arm.await(41, 24, CouponClaimReceipt.of(8L, false), 0).toCompletableFuture();
+            assertEquals(1, grace.value());
+            arm.afterConfirmation(List.of(row(41, 23, 7)), 1);
+            assertEquals(delivered, first.getNow(null));
+            assertEquals(0, grace.value());
+            second.cancel(false);
+            var slow = arm.await(41, 25, pending, TimeUnit.SECONDS.toNanos(2)).toCompletableFuture();
+            assertEquals(0, grace.value());
+            slow.cancel(false);
+            var cancelled = arm.await(41, 26, pending, 0).toCompletableFuture();
+            cancelled.cancel(false);
+            assertEquals(0, grace.value());
+            assertEquals(0, registry.get("mall.coupon.issue.receipt.waiting").gauge().value());
+            assertEquals(4, registry.get("mall.coupon.issue.receipt.grace.selected").counter().count());
+            assertEquals(2, registry.get("mall.coupon.issue.receipt.grace.extended").counter().count());
+            assertEquals(1, registry.get("mall.coupon.issue.receipt.grace.delivered").counter().count());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void graceRolloutRemainsStableAcrossRetriesAndDistributesAcrossBuckets() {
+        assertThrows(IllegalArgumentException.class, () -> new CouponDeliverySignals(meters, -1));
+        assertThrows(IllegalArgumentException.class, () -> new CouponDeliverySignals(meters, 101));
+        assertFalse(CouponDeliverySignals.graceEligible(0, 100));
+        int[] selected = new int[8];
+        for (long buyer = 510000000L; buyer < 510000200L; buyer++) {
+            assertFalse(CouponDeliverySignals.graceEligible(buyer, 0));
+            assertTrue(CouponDeliverySignals.graceEligible(buyer, 100));
+            if (CouponDeliverySignals.graceEligible(buyer, 50)) {
+                selected[Math.floorMod(buyer, 8)]++;
+            }
+        }
+        assertEquals(100, java.util.Arrays.stream(selected).sum());
+        for (int count : selected) {
+            assertTrue(count == 12 || count == 13);
+        }
+    }
+
     private CouponIssue row(long template, long buyer, long claim) {
         return new CouponIssue(claim, template, buyer, null, "action", 1, "{}", "test", 1, false);
     }

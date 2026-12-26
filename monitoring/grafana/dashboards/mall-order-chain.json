@@ -7,7 +7,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -504,6 +504,218 @@
           "refId": "A",
           "expr": "sum by (outcome) (rate(mall_coupon_issue_expedite_operations_total{outcome=~\"wait_deferred|timeout\"}[$__rate_interval]))",
           "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "支付保护 · 新增流量可受理比例",
+      "description": "每个网关根据最近的支付降载和恢复进度给出准入比例。观察模式只记录决定，执行模式才会减少新请求。100% 仍受原有防刷与过载规则约束。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 74
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mall_gateway_payment_intake_percent and on(job, instance) (mall_gateway_payment_priority_mode == 1)",
+          "legendFormat": "{{instance}} 执行"
+        },
+        {
+          "refId": "B",
+          "expr": "mall_gateway_payment_intake_percent and on(job, instance) (mall_gateway_payment_priority_mode == -1)",
+          "legendFormat": "{{instance}} 观察"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "网关 · 支付拒绝与入口降载",
+      "description": "同一位买家可以同时请求抢购和领券，按接口分开观察。这里的请求次数不能当成流失买家人数。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 74
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route) (rate(mall_gateway_adaptive_rejected_total{reason=\"payment_pressure\"}[$__rate_interval]))",
+          "legendFormat": "{{route}} 因支付压力拒绝"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (route) (rate(mall_gateway_adaptive_would_reject_total{scope=\"payment_pressure\"}[$__rate_interval]))",
+          "legendFormat": "{{route}} 预计拒绝"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(mall_gateway_adaptive_rejected_total{route=\"order-confirmed-pay\",reason=\"concurrency\"}[$__rate_interval]))",
+          "legendFormat": "支付并发拒绝"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "建单 · 首次查单通知",
+      "description": "普通查询不进入此面板。通知只唤醒按原买家和订单号执行的真实查询。timeout 表示等待信号到期，skipped 表示满额或重复等待。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 82
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (rate(mall_seckill_creation_read_total[$__rate_interval]))",
+          "legendFormat": "查单 {{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "领券 · 等待与到账通知",
+      "description": "selected 为分配到延长等待策略的请求，extended 为获得额外等待时间的请求，delivered 为其中收到到账通知的请求。三者有包含关系。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 82
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(mall_coupon_issue_receipt_grace_selected_total[$__rate_interval]))",
+          "legendFormat": "策略选中"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(mall_coupon_issue_receipt_grace_extended_total[$__rate_interval]))",
+          "legendFormat": "允许延长"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(mall_coupon_issue_receipt_grace_delivered_total[$__rate_interval]))",
+          "legendFormat": "延长组收到到账通知"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(mall_coupon_issue_receipt_total{outcome=\"timeout\"}[$__rate_interval]))",
+          "legendFormat": "全体回执等待超时"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "支付 · 商户入账与异常处理",
+      "description": "异步消费者确认的商户入账数。客户端收到确认可能更晚。请结合账本和订单核对判断全流程成交数。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 90
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(mall_order_payment_merchant_posted_total[$__rate_interval]))",
+          "legendFormat": "异步入账"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(mall_order_payment_merchant_failed_total[$__rate_interval]))",
+          "legendFormat": "处理失败"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(mall_order_payment_merchant_quarantined_total[$__rate_interval]))",
+          "legendFormat": "隔离记录"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "回执等待 · 实例在途数",
+      "description": "延长等待的领券请求属于全部领券等待请求的子集。各个服务的记录按实例展示，避免把同一买家重复统计为不同用户。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 90
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "mall_coupon_issue_receipt_waiting",
+          "legendFormat": "{{instance}} 领券等待"
+        },
+        {
+          "refId": "B",
+          "expr": "mall_coupon_issue_receipt_grace_waiting",
+          "legendFormat": "{{instance}} 其中延长等待"
+        },
+        {
+          "refId": "C",
+          "expr": "mall_seckill_creation_read_waiting",
+          "legendFormat": "{{instance}} 建单等待"
+        },
+        {
+          "refId": "D",
+          "expr": "mall_order_payment_receipt_read_waiting",
+          "legendFormat": "{{instance}} 入账等待"
         }
       ]
     }

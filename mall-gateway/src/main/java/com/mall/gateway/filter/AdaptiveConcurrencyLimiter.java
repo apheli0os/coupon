@@ -145,10 +145,16 @@ final class AdaptiveConcurrencyLimiter {
 
     int intakePercent() {
         int limit = limit();
-        if (!hasCut || limit >= policy.initial() || (clock.getAsLong() - lastCut) / windowNanos >= 2) {
+        if (!hasCut || limit >= policy.initial()) {
             return 100;
         }
-        return Math.max(25, (int) (100L * limit / policy.initial()));
+        double elapsedWindows = (double) (clock.getAsLong() - lastCut) / windowNanos;
+        if (elapsedWindows >= 4.0) {
+            return 100;
+        }
+        int base = Math.max(25, (int) (100L * limit / policy.initial()));
+        int restored = (int) (25.0 * Math.max(0.0, elapsedWindows - 1.0));
+        return Math.min(100, base + restored);
     }
 
     int inFlight() {

@@ -37,7 +37,8 @@ public class CouponDeliveryController {
             throw new BizException(ResultCode.PARAM_ERROR);
         }
         long buyer = UserContext.getRequired();
+        long started = System.nanoTime();
         CouponClaimReceipt receipt = requests.accept(templateId, key);
-        return signals.await(templateId, buyer, receipt).thenApply(R::ok);
+        return signals.await(templateId, buyer, receipt, System.nanoTime() - started).thenApply(R::ok);
     }
 }
