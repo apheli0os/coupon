@@ -16,7 +16,7 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(rows), len({row['record'] for row in rows}))
         combined = ' '.join(row['expr'] for row in rows)
         self.assertNotIn('$__', combined)
-        for metric in ('mall_gateway_payment_intake_percent', 'mall_seckill_creation_read_total',
+        for metric in ('mall_gateway_result_unavailable_total', 'mall_gateway_payment_intake_percent', 'mall_seckill_creation_read_total',
                        'mall_coupon_issue_receipt_grace_extended_total', 'mall_order_payment_merchant_posted_total'):
             self.assertIn(metric, combined)
 

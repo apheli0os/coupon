@@ -574,6 +574,9 @@
       "VerifiedRouteQuota",
       "VerifiedGatewayIdentity"
     ],
+    "filter/OrderResultObservation.java": [
+      "VerifiedGatewayIdentity"
+    ],
     "filter/VerifiedIdentities.java": [
       "VerifiedGatewayIdentity"
     ],

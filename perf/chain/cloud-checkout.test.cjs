@@ -1,6 +1,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+test('result failures are independent of the first failed step for a buyer', () => {
+  const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
+  for (const code of ['http_503_503', 'http_503_invalid', 'not_forwarded', 'timeout', 'http_429_429']) {
+    countResultFailure(result, 'result', code);
+    countResultFailure(result, 'claim', code);
+  }
+  assert.deepEqual(result, { client_result_503: 3, failures: { claim_timeout: 1 } });
+});
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
