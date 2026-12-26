@@ -206,3 +206,39 @@ class ClaimTest(unittest.TestCase):
             return rate < 1200
         self.assertEqual(1100, claims.confirm_capacity(stage, lambda _: None, claims.LIMIT_RATES))
         self.assertEqual([('probe', 1100, 30), ('probe', 1200, 30), ('repeat', 1100, 60)], samples[-3:])
+
+    def test_concurrency_arms_keep_the_same_topology_and_exclude_other_options(self):
+        args = Mock(buckets=1, workers=2, reads=False, linger_ms=0, fetch_order=None, gateway_pair=None, limit_order=None)
+        for slots in claims.SLOT_LEVELS:
+            args.slots = slots
+            self.assertEqual('unlimited', claims.slot_arm(args))
+        self.assertGreater(claims.WIDE_CLIENT, max(claims.SLOT_LEVELS))
+        self.assertLess(max(claims.SLOT_RATES) * 60, claims.SLOT_STRIDE)
+        self.assertEqual(3000, max(claims.SLOT_RATES))
+        for field, value in [('slots', 1025), ('workers', 1), ('reads', True), ('buckets', 8),
+                             ('gateway_pair', 75), ('limit_order', 'unlimited-first'), ('fetch_order', 'control-first')]:
+            with unittest.mock.patch.object(args, field, value), self.assertRaises(RuntimeError):
+                claims.slot_arm(args)
+
+    def test_both_guard_values_and_thread_ceiling_must_match(self):
+        payload = ('mall_coupon_claim_local_concurrency 512\nmall_coupon_issue_admission_capacity 512\n'
+                   'mall_coupon_issue_admission_active 8\nmall_coupon_issue_admission_peak 290\n'
+                   'tomcat_threads_config_max_threads{name="http-nio"} 1536')
+        self.assertEqual(290, claims.admission_snapshot(payload, 512)['peak'])
+        for bad in [payload.replace('capacity 512', 'capacity 128'), payload.replace('1536', '200'),
+                    payload.replace('peak 290', 'peak 513'), payload.replace('concurrency 512', 'concurrency 1024')]:
+            with self.assertRaises(RuntimeError):
+                claims.admission_snapshot(bad, 512)
+
+    def test_registration_backlog_excludes_confirmations_at_same_timestamp(self):
+        self.assertEqual(0, claims.registration_pressure([]))
+        self.assertEqual(2, claims.registration_pressure([(1, 5, 20, 60), (2, 6, 30, 60), (3, 7, 60, 120),
+                                                          (4, 8, 40, 40)]))
+
+    def test_slot_staircase_stops_at_first_failure_with_repetition_below_it(self):
+        seen = []
+        def stage(kind, rate, seconds):
+            seen.append((kind, rate, seconds))
+            return rate < 1600
+        self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
+        self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])

@@ -91,3 +91,28 @@ test('an actual scheduling overrun never launches a late final buyer', async () 
   assert.equal(result.stop_at.observed_ms, 15000);
   assert.ok(result.samples.every(sample => sample[1] < 15000));
 });
+
+test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {
+  for (const rate of [2000, 3000]) {
+    assert.throws(() => validate(first, rate, 60));
+    assert.doesNotThrow(() => validate(first, rate, 60, true));
+    assert.ok(rate * 60 < 200000);
+  }
+  assert.throws(() => validate(first, 3001, 30, true));
+});
+
+test('the wider client refuses a 1537th outstanding claim and drains the rest', async () => {
+  let clock = 0;
+  let release;
+  const barrier = new Promise(resolve => { release = resolve; });
+  const row = await drive(first, 3000, 15, '123', async user => {
+    if (user === first + 1535) setImmediate(release);
+    await barrier;
+    return accepted(user);
+  }, () => clock, async delta => { clock += delta; }, undefined, true);
+  assert.equal(row.stop, 'inflight');
+  assert.equal(row.peak, 1536);
+  assert.equal(row.client_limit, 1536);
+  assert.equal(row.samples.length, 1536);
+  assert.ok(row.samples.every(sample => sample[3] === String(sample[0])));
+});

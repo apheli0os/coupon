@@ -8,15 +8,16 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-VARIABLE window, limit
+VARIABLE window, limit, peak
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
-vars == <<work, window, limit>>
+vars == <<work, window, limit, peak>>
 WakeAt == IF limit <= 8 THEN limit ELSE 8
 Inflight == Members(queue) \cup Members(batch)
 Issued == Keys(creators)
 Ready == Issued \ (running \cup failed \cup delivered)
 
 Init ==
+  /\ peak = 0
   /\ limit \in BatchSize..MaxInflight
   /\ window = "idle"
   /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
@@ -164,7 +165,13 @@ WindowStep ==
                   ELSE IF window = "collect" /\ Len(queue') >= WakeAt THEN "full"
                   ELSE window
 
-Next == WindowStep /\ UNCHANGED limit
+Next ==
+  /\ WindowStep
+  /\ UNCHANGED limit
+  /\ peak' = IF Cardinality(Inflight') > peak THEN Cardinality(Inflight') ELSE peak
+
+AdmissionHighWater == Cardinality(Inflight) <= peak /\ peak <= MaxInflight
+PeakTracksArrivals == [][peak' >= peak /\ (peak' > peak => Inflight' \ Inflight # {})]_vars
 
 RequiresSameLaneDemand ==
   [][window = "idle" /\ window' = "collect" => Len(queue) >= 2 /\ Len(queue) < WakeAt]_vars

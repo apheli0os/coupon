@@ -196,3 +196,18 @@ Reconcile every entered wait against admission, expiry, cancellation or a health
 On explicit request select `claims-limits` or use `[checkout-claims-limits]` for two single-bucket comparisons in opposite orders. Each runner uses a new stack per arm. Keep the gateway, JWT checks, circuit breaker, 75 ms Kafka fetch setting, two workers, MySQL commit durability, three brokers, service concurrency of 128 and client maximum of 256. The limited arm uses the 48 ms permit wait. The unlimited arm disables only the claim route concurrency filter and omits its user rate limiter in a temporary configuration on the isolated runner. The claim route wait is therefore inactive. Other routes are unchanged. No configuration file is deployed.
 
 Require the expected route enforcement gauge, expected quota response headers, service guard and partition assignments. Check the gateway, Sentinel and admission queue counters before interpreting a stopped stage. The test retains both failed probes and audited lower rates and adds intermediate inputs above 1,000 through a maximum of 1,600 arrivals per second. Both 30 and 60 second windows must meet the original completion and 500 ms confirmation criteria. This measures the capacity of the remaining protected stack, not an unlimited downstream database or payment flow.
+
+## Claim concurrency sweep
+
+Select `claims-slots` or request `[checkout-claims-slots]` for four controlled comparisons on isolated hosted runners. Each job starts the gateway, coupon service, MySQL, Redis and three brokers afresh for each setting. Run A/B/C/D in ascending order on one host and D/C/B/A on another. Each job has a 55 minute deadline. Each arm restarts at low load. Stop increasing traffic on error or client saturation. An unresolved audit aborts the job. A fully reconciled arm missing the latency goal remains failed even if other arms complete.
+
+| Arm | Sentinel claim concurrency | Issuer in-flight limit |
+| --- | ---: | ---: |
+| A | 128 | 128 |
+| B | 256 | 256 |
+| C | 512 | 512 |
+| D | 1024 | 1024 |
+
+Every arm uses one hot template, a single stock lane, the original database reads, a 75 ms Kafka fetch override and two consumers. Disable claim route admission and the claim quota in the temporary runner configuration only. Keep authentication, the breaker, accounting, durability and the 16-connection application pool unchanged. The external client, gateway connection pool and Tomcat thread ceilings are 1536. The open-loop arrival schedule stops at 3000 buyers per second. No arm may exceed 180000 buyers per stage. Require both 30 and 60 seconds at a rate without rejected or missing requests and at least 99 percent confirmed within 500 ms.
+
+Read the actual worker and quota gauges and the cumulative high-water mark for unfinished issuer tickets. That peak is scoped to the running process, including warmup. The driver also records its own in-flight peak and CPU cost per stage. The registration-to-confirmation interval includes Kafka, wallet writes and confirmation work. It is not a broker lag measurement. Registration timestamps precede final transaction commit. Compare CPU, runnable time, lock waits, commits and queue timers at matched loads. The gate data alone does not measure production capacity.

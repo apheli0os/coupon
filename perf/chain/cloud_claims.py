@@ -13,6 +13,10 @@ import cloud_profile as profile
 
 RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600)
 LIMIT_RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600)
+SLOT_LEVELS = (128, 256, 512, 1024)
+SLOT_RATES = (10, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1600, 2000, 3000)
+SLOT_STRIDE = 200000
+WIDE_CLIENT = 1536
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
@@ -21,6 +25,18 @@ def quantiles(values):
         return {}
     values = sorted(values)
     return {f'p{p}': round(values[math.ceil(len(values) * p / 100) - 1], 3) for p in (50, 95, 99, 100)}
+
+
+def registration_pressure(entries):
+    changes = {}
+    for _, _, start, end in entries:
+        changes[start] = changes.get(start, 0) + 1
+        changes[end] = changes.get(end, 0) - 1
+    active = peak = 0
+    for instant in sorted(changes):
+        active += changes[instant]
+        peak = max(peak, active)
+    return peak
 
 
 def pressure_at_error(entries, epoch, failure):
@@ -47,6 +63,8 @@ def reconcile(first, row, driver, entries):
     if any(by_user.get(user) != int(key) for user, key in receipts.items()):
         return False
     start = driver['epoch']
+    row['registered_pending_peak'] = registration_pressure(entries)
+    row['send_to_register_ms'] = quantiles([a - start - samples[user - first][1] for user, _, a, _ in entries])
     row['first_error'] = pressure_at_error(entries, start, driver.get('first_error'))
     window = row['seconds'] * 1000
     lower, upper = 5000, window - 1000
@@ -169,6 +187,30 @@ def last_saturation(payload, rejected):
     return snapshot
 
 
+def slot_arm(args):
+    lab.require(args.slots in SLOT_LEVELS and args.buckets == 1 and args.workers == 2
+                and not args.linger_ms and not args.reads and args.gateway_pair is None
+                and args.fetch_order is None and args.limit_order is None, 'Invalid claim concurrency comparison')
+    return 'unlimited'
+
+
+def admission_snapshot(coupon, slots):
+    limit = lab.value(coupon, 'mall_coupon_claim_local_concurrency')
+    capacity = lab.value(coupon, 'mall_coupon_issue_admission_capacity')
+    active = lab.value(coupon, 'mall_coupon_issue_admission_active')
+    peak = lab.value(coupon, 'mall_coupon_issue_admission_peak')
+    threads = lab.value(coupon, 'tomcat_threads_config_max_threads')
+    if threads is None:
+        threads = lab.value(coupon, 'tomcat_threads_config_max')
+    lab.require(limit == capacity == slots, 'Claim capacity settings differ')
+    lab.require(threads == WIDE_CLIENT, 'Unexpected servlet thread ceiling')
+    lab.require(active is not None and peak is not None and 0 <= active <= peak <= slots,
+                'Invalid admission peak')
+    return dict(capacity=capacity, active=active, peak=peak, threads=threads,
+                allocated=lab.value(coupon, 'tomcat_threads_current_threads'),
+                pool=lab.value(coupon, 'hikaricp_connections_max'))
+
+
 def gateway_arm(args, second):
     if not args.limit_order:
         return 'standard'
@@ -210,7 +252,7 @@ def verify_limits(row, arm):
 
 
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm):
+    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -221,9 +263,14 @@ class ClaimRunner(lab.Runner):
             variant += '-wait'
         if arm != 'standard':
             variant = arm
+        self.slots = slots
+        if slots is not None:
+            lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
+            variant = f'slots-{slots}'
         self.data['limit_arm'] = arm
         self.data['gateway_wait_ms'] = gateway_wait
-        self.data.update(fetch_ms=fetch_ms, fetch_order=order, workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
+        self.data.update(fetch_ms=fetch_ms, fetch_order=order, workload='claims', partitions=8, coupon_pool=16, slots=slots,
+                         inflight_limit=WIDE_CLIENT if slots else 256,
                          issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
                          linger_ms=linger, variant=f'linger-{linger}' if linger else variant)
 
@@ -240,10 +287,17 @@ class ClaimRunner(lab.Runner):
                     for path, value in self.flags.items()}
         settings['mall.coupon.issue.batch-linger-ms'] = self.data['linger_ms']
         settings['mall.coupon.issue.fetch-wait-ms'] = self.data['fetch_ms']
+        if self.slots:
+            settings.update({'mall.sentinel.coupon-claim-max-concurrent': self.slots,
+                             'mall.coupon.issue.max-inflight': self.slots,
+                             'server.tomcat.threads.max': WIDE_CLIENT,
+                             'server.tomcat.mbeanregistry.enabled': True})
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps({
             'mall.gateway.claim-wait-ms': self.data['gateway_wait_ms']})
+        if self.slots:
+            self.app_environment['GATEWAY_HTTP_MAX_CONNECTIONS'] = str(WIDE_CLIENT)
         if self.data['limit_arm'] == 'unlimited':
             lab.check_host()
             source = lab.ROOT / 'mall-gateway/src/main/resources/application.yml'
@@ -265,14 +319,23 @@ class ClaimRunner(lab.Runner):
         workers = self.data['issue_workers']
         self.data['assignment'] = lab.assignments(coupon, 'coupon-issue-v2-group')
         expected = int(self.data['limit_arm'] != 'unlimited')
-        return (self.data['guards'] == dict(enforced=expected, concurrency=128)
+        return (self.data['guards'] == dict(enforced=expected, concurrency=self.slots or 128)
                 and self.data['assignment'] == [8 // workers] * workers)
+
+    def driver_environment(self):
+        env = super().driver_environment()
+        if self.slots:
+            env.update(CLAIM_CAPACITY_RUN='true', CHECKOUT_SCALE='true')
+        return env
 
     def metrics(self):
         gw = lab.fetch(lab.PORTS['gateway'], 'prometheus')
         coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
+        if self.slots:
+            self.admission = admission_snapshot(coupon, self.slots)
         values = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits',"
-                          "'Innodb_row_lock_time','Innodb_data_written','Innodb_deadlocks')")
+                          "'Innodb_log_waits','Innodb_buffer_pool_wait_free','Innodb_row_lock_time',"
+                          "'Innodb_data_written','Innodb_deadlocks')")
         counts = {line.split()[0]: int(line.split()[1]) for line in values.splitlines()}
         for key in ('accepted', 'delivered', 'conflict', 'dispatch_failed', 'sentinel_rejected', 'admission_overflow',
                     'linger_target', 'linger_deadline', 'linger_interrupted',
@@ -343,12 +406,15 @@ class ClaimRunner(lab.Runner):
 
     def stage(self, kind, rate, seconds):
         index = len(self.data['stages'])
-        first = 800000000 + 100000 * index
+        first = 800000000 + (SLOT_STRIDE if self.slots else 100000) * index
         self.phase(f'{kind} {rate}/s for {seconds}s')
         row = dict(kind=kind, rate=rate, seconds=seconds, planned=rate * seconds, audited=False, qualified=False)
         self.data['stages'].append(row)
         self.save()
         before, timers, statements, limit, _ = self.metrics()
+        if self.slots:
+            row['admission_before'] = self.admission
+            threads = {name: profile.scheduler(self.pids[name]) for name in ('coupon', 'gateway')}
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
@@ -357,6 +423,12 @@ class ClaimRunner(lab.Runner):
         row['quota_headers'] = driver['quota_headers']
         row.update(launched=len(driver['samples']), cpu=lab.busy_pct(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
+        lab.require(driver['client_limit'] == self.data['inflight_limit'], 'Unexpected client ceiling')
+        row['client_cpu_cores'] = driver['client_cpu_cores']
+        if self.slots:
+            row['cpu_detail'] = profile.cpu_breakdown(cpu, lab.cpu_ticks())
+            row['scheduler'] = {name: profile.schedule_delta(previous, profile.scheduler(self.pids[name]))
+                                for name, previous in threads.items()}
         self.save()
         lab.require(re.fullmatch(r'[1-9]\d{0,18}', driver['template']), 'Invalid coupon template')
         template = int(driver['template'])
@@ -364,6 +436,9 @@ class ClaimRunner(lab.Runner):
             time.sleep(3)
         self.drain(template, sum(1 for r in driver['samples'] if r[3]))
         after, finish, end, last, gateway = self.metrics()
+        if self.slots:
+            row['admission_after'] = self.admission
+            lab.require(self.admission['peak'] >= row['admission_before']['peak'], 'Admission peak regressed')
         row['gateway_limits'] = [limit, last]
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_wakes(row['delta'])
@@ -393,7 +468,7 @@ class ClaimRunner(lab.Runner):
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
-        self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=rates)
+        self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
                                              if r['kind'] != 'warmup' and r['qualified']) for k in self.flags}
         waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
@@ -451,6 +526,18 @@ def publish_summary(data):
         delivered = round(delta['delivery_sum'] / delta['delivery_count'], 2) if delta.get('delivery_count') else '-'
         lines.append(f"| {r['kind']} | {r['rate']} | {delta['admission_linger']} | {size} | {fetched} | {delivered} | {cost} | "
                      f"{delta.get('Innodb_row_lock_time', '-')} |")
+    if data.get('slots'):
+        lines.extend(['', '| Rate | Client peak | Issuer peak so far | DB registration P99 | Confirmation after DB P99 |'
+                      ' CPU busy | Client cores | Sentinel refusals |',
+                      '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'])
+        for row in data['stages']:
+            if not row.get('audited'):
+                continue
+            cpu = [row['cpu']['cpu' + key] for key in data['cpu_set']['services'].split(',') if 'cpu' + key in row['cpu']]
+            load = round(sum(cpu) / len(cpu), 2) if cpu else '-'
+            lines.append(f"| {row['rate']} × {row['seconds']} | {row['peak']} | {row['admission_after']['peak']} | "
+                         f"{row['send_to_register_ms'].get('p99', '-')} | {row['register_to_confirm_ms'].get('p99', '-')} | "
+                         f"{load} | {row['client_cpu_cores']:.2f} | {row['delta']['sentinel_rejected']} |")
     with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf8') as report:
         report.write('\n'.join(lines) + '\n\n')
 
@@ -464,13 +551,14 @@ def main():
     parser.add_argument('--fetch-order', choices=('control-first', 'candidate-first'))
     parser.add_argument('--gateway-pair', type=int, choices=(0, 75))
     parser.add_argument('--limit-order', choices=('limited-first', 'unlimited-first'))
+    parser.add_argument('--slots', type=int, choices=SLOT_LEVELS)
     args = parser.parse_args()
     lab.check_host()
-    arm = gateway_arm(args, lab.SECOND_STACK)
+    arm = slot_arm(args) if args.slots else gateway_arm(args, lab.SECOND_STACK)
     wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots)
         try:
             runner.run()
         except Exception as error:

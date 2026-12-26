@@ -34,6 +34,7 @@ public final class CouponIssueBatcher {
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
     private int inflight;
+    private int peakInflight;
 
     private record LaneKey(long template, int bucket) { }
 
@@ -68,6 +69,9 @@ public final class CouponIssueBatcher {
             throw new IllegalArgumentException("Coupon batch linger must be 0..50 ms and below the queue timeout");
         }
         lingerNanos = nanos;
+        registry.gauge("mall.coupon.issue.admission.capacity", this, batcher -> batcher.maxInflight);
+        registry.gauge("mall.coupon.issue.admission.active", this, CouponIssueBatcher::inflight);
+        registry.gauge("mall.coupon.issue.admission.peak", this, CouponIssueBatcher::peakInflight);
         registry.gauge("mall.coupon.issue.batch.linger.ms", this,
                 batcher -> TimeUnit.NANOSECONDS.toMillis(batcher.lingerNanos));
     }
@@ -109,6 +113,10 @@ public final class CouponIssueBatcher {
         return inflight;
     }
 
+    private synchronized int peakInflight() {
+        return peakInflight;
+    }
+
     synchronized int activeLaneCount() {
         return lanes.size();
     }
@@ -128,6 +136,7 @@ public final class CouponIssueBatcher {
             lane.getFirst().filled.countDown();
         }
         inflight++;
+        peakInflight = Math.max(peakInflight, inflight);
         return true;
     }
 
