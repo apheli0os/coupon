@@ -344,6 +344,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void preparedWalletReplaysMixedBatchAndRollsBackNewRowsWhenOneOwnerConflicts() {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedWallet();
+    }
+
+    @Test
     void asynchronousClaimRecoversAfterFirstSendFailsAndWorkerCloses() throws Exception {
         new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).recoverAsyncAdmissionWithoutFirstSend();
     }

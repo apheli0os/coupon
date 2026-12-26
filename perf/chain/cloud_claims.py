@@ -232,6 +232,22 @@ def verify_admission_arm(coupon, asynchronous):
     return submitted
 
 
+def verify_wallet_arm(coupon, prepared):
+    enabled = lab.value(coupon, 'mall_coupon_issue_wallet_prepared')
+    bound = lab.value(coupon, 'mall_coupon_issue_wallet_bound_total')
+    if prepared:
+        lab.require(enabled == 1 and bound is not None and bound >= 0, 'Prepared wallet not enabled')
+    else:
+        lab.require(enabled is None and bound is None, 'Unexpected prepared wallet')
+    return bound
+
+
+def validate_pair(batch, admission, wallet):
+    lab.require(admission is None or (batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
+    lab.require(wallet is None or (batch == 64 and wallet in ('mapper', 'prepared')), 'Invalid wallet pair')
+    lab.require(not (wallet and admission), 'One factor per comparison')
+
+
 def slot_arm(args):
     lab.require(args.slots in SLOT_LEVELS and args.buckets == 1 and args.workers == 2
                 and not args.linger_ms and not args.reads and args.gateway_pair is None
@@ -302,7 +318,7 @@ def verify_limits(row, arm):
 
 class ClaimRunner(lab.Runner):
     def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None,
-                 admission=None):
+                 admission=None, wallet=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -315,14 +331,18 @@ class ClaimRunner(lab.Runner):
             variant = arm
         self.direct_batch = direct_batch
         self.admission_arm = admission
-        self.profiling = admission is not None
+        self.wallet_arm = wallet
+        self.data['wallet_arm'] = wallet
+        self.profiling = admission is not None or wallet is not None
         self.boundary_rechecks = 0
         self.data['admission_arm'] = admission
-        lab.require(admission is None or (direct_batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
+        validate_pair(direct_batch, admission, wallet)
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots
         if direct_batch:
             lab.require(arm == 'direct' and slots is None and direct_batch in DIRECT_BATCHES, 'Invalid direct arm')
             variant = f'direct-{direct_batch}' if not admission else f'admission-{admission}'
+            if wallet:
+                variant = f'wallet-{wallet}'
         elif slots is not None:
             lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
             variant = f'slots-{slots}'
@@ -357,6 +377,8 @@ class ClaimRunner(lab.Runner):
             settings.update(direct_settings(self.direct_batch))
             if self.admission_arm:
                 settings['mall.coupon.issue.async-admission'] = self.admission_arm == 'async'
+            if self.wallet_arm:
+                settings['mall.coupon.issue.prepared-wallet'] = self.wallet_arm == 'prepared'
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         recording = []
         if self.profiling:
@@ -423,6 +445,9 @@ class ClaimRunner(lab.Runner):
                     'Unexpected coupon fetch setting')
         if self.admission_arm:
             counts['worker_submissions'] = verify_admission_arm(coupon, self.admission_arm == 'async')
+        if self.wallet_arm:
+            verify_admission_arm(coupon, False)
+            counts['wallet_bound'] = verify_wallet_arm(coupon, self.wallet_arm == 'prepared')
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(read_counters(coupon, self.flags))
@@ -540,6 +565,8 @@ class ClaimRunner(lab.Runner):
         if self.admission_arm == 'async':
             lab.require(row['accepted'] <= row['delta']['worker_submissions'] <= row['launched'],
                         'Worker admission mismatch')
+        if self.wallet_arm == 'prepared':
+            lab.require(row['delta']['wallet_bound'] >= row['delivered'], 'Unverified wallet write path')
         row['qualified'] = qualified(row)
         if row['qualified']:
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
@@ -565,7 +592,7 @@ class ClaimRunner(lab.Runner):
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
         self.launch()
-        self.stage('warmup', 10, 15)
+        self.stage('warmup', 10, 60 if self.wallet_arm else 15)
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
@@ -681,8 +708,9 @@ def main():
     parser.add_argument('--slots', type=int, choices=SLOT_LEVELS)
     parser.add_argument('--direct-batch', type=int, choices=DIRECT_BATCHES)
     parser.add_argument('--admission', choices=('sync', 'async'))
+    parser.add_argument('--wallet', choices=('mapper', 'prepared'))
     args = parser.parse_args()
-    lab.require(not args.admission or args.direct_batch == 64, 'Expected a direct admission test')
+    validate_pair(args.direct_batch, args.admission, args.wallet)
     lab.check_host()
     if args.direct_batch:
         arm = direct_arm(args)
@@ -692,7 +720,7 @@ def main():
         wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission, args.wallet)
         try:
             runner.run()
         except Exception as error:

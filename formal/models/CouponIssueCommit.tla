@@ -78,12 +78,24 @@ CommitWallet(i) ==
   /\ wallet' = wallet \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+WrittenSubset(group) == (group \cap pending) \ wallet
+WalletReadback(group, rows, conflict) ==
+  IF ~conflict /\ group \cap pending \subseteq (wallet \cup rows) THEN wallet \cup rows ELSE wallet
+
 CommitFetchedGroup(group) ==
   /\ group \subseteq inFlight
   /\ Cardinality(group) > 1
   /\ group \cap pending # {}
-  /\ wallet' = wallet \cup (group \cap pending)
+  /\ wallet' = WalletReadback(group, WrittenSubset(group), FALSE)
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
+
+WalletReadbackSafety ==
+  \A group \in SUBSET inFlight :
+    LET rows == WrittenSubset(group)
+    IN /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
+       /\ WalletReadback(group, rows, TRUE) = wallet
+       /\ \A partial \in SUBSET rows :
+            partial # rows => WalletReadback(group, partial, FALSE) = wallet
 
 ForgetAttempt(i) ==
   /\ i \in inFlight /\ inFlight' = inFlight \ {i}
