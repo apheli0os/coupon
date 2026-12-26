@@ -27,7 +27,7 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
-function request(token, path, method = 'GET', key, body) {
+function request(token, path, method = 'GET', key, body, observeHeaders) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
   const payload = body && JSON.stringify(body);
@@ -50,6 +50,7 @@ function request(token, path, method = 'GET', key, body) {
         const code = Number.isInteger(json?.code) ? json.code : 'invalid';
         if (res.statusCode === 503 && json?.admission === 'NOT_FORWARDED') return reject(new Error('not_forwarded'));
         if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(new Error('http_' + res.statusCode + '_' + code));
+        if (observeHeaders) observeHeaders(res.headers);
         resolve(json.data);
       });
     });

@@ -12,6 +12,7 @@ import cloud_checkout as lab
 import cloud_profile as profile
 
 RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600)
+LIMIT_RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600)
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
@@ -168,8 +169,48 @@ def last_saturation(payload, rejected):
     return snapshot
 
 
+def gateway_arm(args, second):
+    if not args.limit_order:
+        return 'standard'
+    lab.require(args.limit_order in ('limited-first', 'unlimited-first') and args.buckets == 1
+                and args.workers == 2 and not args.linger_ms and not args.reads
+                and args.gateway_pair is None and args.fetch_order is None, 'Invalid claim limit comparison')
+    return 'unlimited' if second == (args.limit_order == 'limited-first') else 'limited'
+
+
+def isolated_routes(source):
+    routes = '      routes:\n'
+    end = '      default-filters:\n'
+    lab.require(source.count(routes) == source.count(end) == 1, 'Unexpected gateway route structure')
+    block = source[source.index(routes):source.index(end)]
+    route = '        - id: coupon-claim-route\n'
+    lab.require(block.count(route) == 1, 'Missing unique claim route')
+    start = block.index(route)
+    finish = block.index('        - id: ', start + len(route))
+    original = block[start:finish]
+    filters = re.findall(r'^            - name: (\w+)$', original, re.MULTILINE)
+    lab.require(filters == ['RequestRateLimiter', 'LatencyAdmission', 'CircuitBreaker']
+                and 'Path=/api/coupon/claim/**\n' in original and 'Method=POST\n' in original
+                and 'metricTag: coupon-claim\n' in original and 'name: couponClaimCb\n' in original,
+                'Unexpected claim filters')
+    first = original.index('            - name: RequestRateLimiter\n')
+    second = original.index('            - name: LatencyAdmission\n')
+    route_only = original[:first] + original[second:]
+    return 'spring:\n  cloud:\n    gateway:\n' + block[:start] + route_only + block[finish:]
+
+
+def verify_limits(row, arm):
+    if arm == 'standard':
+        return
+    lab.require(row['quota_headers'] == (0 if arm == 'unlimited' else row['accepted']),
+                'Unexpected successful claim quota headers')
+    if arm == 'unlimited':
+        lab.require(row['delta']['gateway_rejected'] == 0 and row['delta']['permit_entered'] == 0,
+                    'Unexpected gateway admission in isolated arm')
+
+
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait):
+    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -178,6 +219,9 @@ class ClaimRunner(lab.Runner):
             variant = f'fetch-{fetch_ms}'
         if gateway_wait:
             variant += '-wait'
+        if arm != 'standard':
+            variant = arm
+        self.data['limit_arm'] = arm
         self.data['gateway_wait_ms'] = gateway_wait
         self.data.update(fetch_ms=fetch_ms, fetch_order=order, workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
                          issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
@@ -200,6 +244,13 @@ class ClaimRunner(lab.Runner):
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps({
             'mall.gateway.claim-wait-ms': self.data['gateway_wait_ms']})
+        if self.data['limit_arm'] == 'unlimited':
+            lab.check_host()
+            source = lab.ROOT / 'mall-gateway/src/main/resources/application.yml'
+            override = self.directory / 'isolated-claim-routes.yml'
+            override.write_text(isolated_routes(source.read_text(encoding='utf8')), encoding='utf8')
+            self.app_environment['SPRING_CONFIG_ADDITIONAL_LOCATION'] = override.as_uri()
+            self.app_environment['GATEWAY_ADAPTIVE_COUPON_CLAIM_ENABLED'] = 'false'
         self.start_service('gateway', 'gateway', lab.PORTS['gateway'], [])
         self.phase('claim guards')
         lab.until(self.ready, 60, 'Coupon admission controls unavailable')
@@ -213,7 +264,8 @@ class ClaimRunner(lab.Runner):
             concurrency=lab.value(coupon, 'mall_coupon_claim_local_concurrency'))
         workers = self.data['issue_workers']
         self.data['assignment'] = lab.assignments(coupon, 'coupon-issue-v2-group')
-        return (self.data['guards'] == dict(enforced=1, concurrency=128)
+        expected = int(self.data['limit_arm'] != 'unlimited')
+        return (self.data['guards'] == dict(enforced=expected, concurrency=128)
                 and self.data['assignment'] == [8 // workers] * workers)
 
     def metrics(self):
@@ -231,6 +283,8 @@ class ClaimRunner(lab.Runner):
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(claim_wait_counters(gw, self.data['gateway_wait_ms']))
+        lab.require(lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"')
+                    == int(self.data['limit_arm'] != 'unlimited'), 'Unexpected claim admission mode')
         counts.update(read_counters(coupon, self.flags))
         counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
         counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
@@ -299,7 +353,8 @@ class ClaimRunner(lab.Runner):
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
         driver = json.loads(raw)
-        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport')})
+        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport', 'stop_at')})
+        row['quota_headers'] = driver['quota_headers']
         row.update(launched=len(driver['samples']), cpu=lab.busy_pct(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
         self.save()
@@ -317,6 +372,8 @@ class ClaimRunner(lab.Runner):
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)
+        if row['audited']:
+            verify_limits(row, self.data['limit_arm'])
         row['qualified'] = qualified(row)
         if row['qualified']:
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
@@ -335,7 +392,8 @@ class ClaimRunner(lab.Runner):
         self.stage('warmup', 10, 15)
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
-        self.data['confirmed_rate'] = confirm_capacity(self.stage)
+        rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
+        self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
                                              if r['kind'] != 'warmup' and r['qualified']) for k in self.flags}
         waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
@@ -350,9 +408,9 @@ class ClaimRunner(lab.Runner):
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
-def confirm_capacity(stage, pause=time.sleep):
+def confirm_capacity(stage, pause=time.sleep, rates=RATES):
     passed = []
-    for rate in RATES:
+    for rate in rates:
         if not stage('probe', rate, 30):
             break
         passed.append(rate)
@@ -405,12 +463,14 @@ def main():
     parser.add_argument('--linger-ms', type=int, choices=(0, 24), default=0)
     parser.add_argument('--fetch-order', choices=('control-first', 'candidate-first'))
     parser.add_argument('--gateway-pair', type=int, choices=(0, 75))
+    parser.add_argument('--limit-order', choices=('limited-first', 'unlimited-first'))
     args = parser.parse_args()
     lab.check_host()
-    wait, gateway_wait = compare_options(args, lab.SECOND_STACK)
+    arm = gateway_arm(args, lab.SECOND_STACK)
+    wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait)
+                             wait, args.fetch_order, gateway_wait, arm)
         try:
             runner.run()
         except Exception as error:

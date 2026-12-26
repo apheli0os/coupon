@@ -1,7 +1,7 @@
-const { setTimeout: wait } = require('node:timers/promises');
+const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
 const { request, credential, setup, id, close } = require('./cloud-checkout.cjs');
 
-const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600]);
+const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds) {
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
@@ -14,7 +14,7 @@ function receiptId(receipt) {
   return receipt.claimId;
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldLoop) {
   validate(first, rate, seconds);
   if (!id(template)) throw new Error('invalid_template');
   const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
@@ -28,14 +28,24 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   let delay = 0;
   const epoch = Date.now();
   const start = now();
+  const end = start + seconds * 1000;
+  let stopAt = null;
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const due = start + index * 1000 / rate;
-    while (now() < due && !stop) await pause(Math.max(1, Math.floor(due - now())));
+    let tick = now();
+    while (tick < due && !stop) {
+      const remaining = due - tick;
+      if (end - tick <= 10 && remaining < 3) await yieldOnce();
+      else await pause(Math.max(1, Math.floor(remaining)));
+      tick = now();
+    }
     if (stop) break;
     const sent = now() - start;
     delay = Math.max(delay, sent - index * 1000 / rate);
     if (delay > 100 || pending.size >= 256 || sent >= seconds * 1000) {
       stop = pending.size >= 256 ? 'inflight' : 'scheduler';
+      stopAt = { reason: stop === 'inflight' ? stop : delay > 100 ? 'late' : 'window_end',
+        due_ms: due - start, observed_ms: sent, remaining: rate * seconds - index };
       break;
     }
     const user = first + index;
@@ -65,7 +75,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     peak = Math.max(peak, pending.size);
   }
   await Promise.all(pending);
-  return { epoch, samples, peak, failures, transport, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  return { epoch, samples, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 async function main() {
@@ -74,9 +84,13 @@ async function main() {
   if (process.env.GITHUB_ACTIONS !== 'true' || !['true', 'false'].includes(process.env.CHECKOUT_SECOND_STACK) ||
       process.env.CHECKOUT_GATEWAY_PORT !== (process.env.CHECKOUT_SECOND_STACK === 'true' ? '24180' : '23180') || !process.env.JWT_SECRET) throw new Error('invalid_environment');
   const { template } = await setup(first, rate * seconds, seconds, true);
+  let quotaHeaders = 0;
+  const observe = headers => {
+    if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
+  };
   const result = await drive(first, rate, seconds, template,
-    (user, path, key) => request(credential(user), path, 'POST', key));
-  process.stdout.write(JSON.stringify({ template, ...result }));
+    (user, path, key) => request(credential(user), path, 'POST', key, null, observe));
+  process.stdout.write(JSON.stringify({ template, quota_headers: quotaHeaders, ...result }));
 }
 
 if (require.main === module) main().catch(error => {
