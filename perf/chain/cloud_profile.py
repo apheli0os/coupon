@@ -114,6 +114,7 @@ def scheduler(pid):
             continue
         group = next((k for k, parts in [
             ('compiler', ('Compiler',)),
+            ('admission', ('coupon-admiss',)),
             ('http', ('http-nio', 'reactor-', 'parallel-')),
             ('broker', ('Kafka', 'kafka-')),
             ('redis', ('lettuce', 'redisson')),

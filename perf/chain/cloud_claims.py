@@ -204,6 +204,34 @@ def direct_settings(batch):
             'mall.coupon.issue.max-inflight': UNREACHABLE_LIMIT}
 
 
+def window_miss(row):
+    boundary = row.get('stop_at') or {}
+    remaining = row['planned'] - row['launched']
+    return (row['stop'] == 'scheduler' and boundary.get('reason') == 'window_end'
+            and row['audited'] and not row['failures'] and row['peak'] < WIDE_CLIENT
+            and row['delay_ms'] <= 100 and row['delivered'] == row['accepted'] == row['launched']
+            and 0 < remaining == boundary.get('remaining') and remaining * 1000 <= 10 * row['rate']
+            and row['within_500ms'] * 100 >= row['launched'] * 99)
+
+
+def sample_span(driver, seconds):
+    start = driver['epoch']
+    if driver['stop']:
+        elapsed = max((s[2] for s in driver['samples']), default=0)
+        return start, start + max(1, math.ceil(elapsed))
+    return start + 5000, start + (seconds - 1) * 1000
+
+
+def verify_admission_arm(coupon, asynchronous):
+    count = lab.value(coupon, 'mall_coupon_issue_admission_workers')
+    submitted = lab.value(coupon, 'mall_coupon_issue_admission_submitted_total')
+    if asynchronous:
+        lab.require(count == 4 and submitted is not None and submitted >= 0, 'Missing worker counters')
+    else:
+        lab.require(count is None and submitted is None, 'Unexpected admission workers')
+    return submitted
+
+
 def slot_arm(args):
     lab.require(args.slots in SLOT_LEVELS and args.buckets == 1 and args.workers == 2
                 and not args.linger_ms and not args.reads and args.gateway_pair is None
@@ -273,7 +301,8 @@ def verify_limits(row, arm):
 
 
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None):
+    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None,
+                 admission=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -285,10 +314,15 @@ class ClaimRunner(lab.Runner):
         if arm != 'standard':
             variant = arm
         self.direct_batch = direct_batch
+        self.admission_arm = admission
+        self.profiling = admission is not None
+        self.boundary_rechecks = 0
+        self.data['admission_arm'] = admission
+        lab.require(admission is None or (direct_batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots
         if direct_batch:
             lab.require(arm == 'direct' and slots is None and direct_batch in DIRECT_BATCHES, 'Invalid direct arm')
-            variant = f'direct-{direct_batch}'
+            variant = f'direct-{direct_batch}' if not admission else f'admission-{admission}'
         elif slots is not None:
             lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
             variant = f'slots-{slots}'
@@ -321,8 +355,15 @@ class ClaimRunner(lab.Runner):
         if self.direct_batch:
             lab.check_host()
             settings.update(direct_settings(self.direct_batch))
+            if self.admission_arm:
+                settings['mall.coupon.issue.async-admission'] = self.admission_arm == 'async'
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
-        self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+        recording = []
+        if self.profiling:
+            jfc = self.directory / 'issuer.jfc'
+            jfc.write_text(profile.PROFILE, encoding='utf8')
+            recording = [f'-XX:StartFlightRecording=name=checkout,settings={jfc},maxsize=64m']
+        self.start_service('coupon', 'coupon', lab.PORTS['coupon'], recording)
         if self.direct_batch:
             self.phase('direct coupon readiness')
             lab.until(self.ready, 60, 'Direct claim guard configuration unavailable')
@@ -380,6 +421,8 @@ class ClaimRunner(lab.Runner):
             counts[key] = lab.value(coupon, 'mall_coupon_issue_operations_total', f'outcome="{key}"')
         lab.require(lab.value(coupon, 'mall_coupon_issue_fetch_override_ms') == self.data['fetch_ms'],
                     'Unexpected coupon fetch setting')
+        if self.admission_arm:
+            counts['worker_submissions'] = verify_admission_arm(coupon, self.admission_arm == 'async')
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(read_counters(coupon, self.flags))
@@ -458,6 +501,8 @@ class ClaimRunner(lab.Runner):
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
         driver = json.loads(raw)
+        if self.profiling:
+            self.sample_windows.append(sample_span(driver, seconds))
         row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport', 'stop_at')})
         row['endpoint_port'] = driver['port']
         expected_port = lab.PORTS['coupon' if self.direct_batch else 'gateway']
@@ -492,6 +537,9 @@ class ClaimRunner(lab.Runner):
         row['audited'] = self.audit_claims(row, first, driver, template)
         if row['audited']:
             verify_limits(row, self.data['limit_arm'])
+        if self.admission_arm == 'async':
+            lab.require(row['accepted'] <= row['delta']['worker_submissions'] <= row['launched'],
+                        'Worker admission mismatch')
         row['qualified'] = qualified(row)
         if row['qualified']:
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
@@ -500,6 +548,16 @@ class ClaimRunner(lab.Runner):
         print(json.dumps({k: v for k, v in row.items() if k not in ('timers', 'sql')}), flush=True)
         lab.require(row['audited'], 'Coupon accounting mismatch')
         return row['qualified']
+
+    def measure_direct(self, kind, rate, seconds):
+        passed = self.stage(kind, rate, seconds)
+        latest = self.data['stages'][-1]
+        if passed or self.boundary_rechecks >= 2 or not window_miss(latest):
+            return passed
+        latest['recheck'] = 'window_end'
+        self.boundary_rechecks += 1
+        time.sleep(6)
+        return self.stage(kind, rate, seconds)
 
     def run(self):
         self.phase('claims listener preflight')
@@ -512,7 +570,7 @@ class ClaimRunner(lab.Runner):
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
         if self.direct_batch:
-            self.data['confirmed_rate'] = direct_capacity(self.stage)
+            self.data['confirmed_rate'] = direct_capacity(self.measure_direct)
         else:
             self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
@@ -524,6 +582,9 @@ class ClaimRunner(lab.Runner):
         for key, enabled in self.flags.items():
             if bool(self.data['verified_hits'][key]) != bool(enabled):
                 self.data['passed'] = False
+        if self.profiling:
+            self.phase('aggregate issuer samples')
+            self.capture_profiles()
         self.phase('finished')
         lab.require(self.data['confirmed_rate'] is not None, 'No repeated issuance rate met the delivery objective')
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
@@ -619,7 +680,9 @@ def main():
     parser.add_argument('--limit-order', choices=('limited-first', 'unlimited-first'))
     parser.add_argument('--slots', type=int, choices=SLOT_LEVELS)
     parser.add_argument('--direct-batch', type=int, choices=DIRECT_BATCHES)
+    parser.add_argument('--admission', choices=('sync', 'async'))
     args = parser.parse_args()
+    lab.require(not args.admission or args.direct_batch == 64, 'Expected a direct admission test')
     lab.check_host()
     if args.direct_batch:
         arm = direct_arm(args)
@@ -629,7 +692,7 @@ def main():
         wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission)
         try:
             runner.run()
         except Exception as error:

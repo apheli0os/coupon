@@ -243,6 +243,40 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
         self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])
 
+    def test_worker_samples_cover_the_steady_window_or_actual_time_before_a_stop(self):
+        driver = dict(epoch=10000, stop='', samples=[])
+        self.assertEqual((15000, 39000), claims.sample_span(driver, 30))
+        driver.update(stop='inflight', samples=[(1, 2, 5134.7, '11'), (2, 5, 5100, '12')])
+        self.assertEqual((10000, 15135), claims.sample_span(driver, 30))
+
+    def test_window_retry_is_limited_to_audited_tail_misses_with_healthy_service(self):
+        edge = dict(planned=30000, launched=29999, accepted=29999, delivered=29999, failures={}, stop='scheduler',
+                    rate=1000, peak=55, delay_ms=13, audited=True, within_500ms=29999,
+                    stop_at={'reason': 'window_end', 'remaining': 1})
+        runner = claims.ClaimRunner.__new__(claims.ClaimRunner)
+        runner.data = {'stages': [edge]}
+        runner.boundary_rechecks = 0
+        runner.stage = Mock(side_effect=[False, True, False, False, False])
+        with unittest.mock.patch.object(claims.time, 'sleep') as pause:
+            self.assertTrue(runner.measure_direct('probe', 1000, 30))
+            self.assertFalse(runner.measure_direct('probe', 1000, 30))
+            self.assertFalse(runner.measure_direct('probe', 1000, 30))
+            self.assertEqual(2, pause.call_count)
+        self.assertEqual(5, runner.stage.call_count)
+        self.assertTrue(all(args.args == ('probe', 1000, 30) for args in runner.stage.call_args_list))
+        for changes in (dict(peak=1536), dict(stop='inflight'), dict(audited=False), dict(accepted=29998),
+                        dict(failures={'timeout': 1}), dict(within_500ms=29000), dict(delay_ms=121),
+                        dict(stop_at={'reason': 'late'}), dict(planned=30010, stop_at={'reason': 'window_end', 'remaining': 11})):
+            self.assertFalse(claims.window_miss(dict(edge, **changes)))
+
+    def test_worker_configuration_and_activity_cannot_be_inferred_from_requested_arm(self):
+        report = 'mall_coupon_issue_admission_workers 4.0\nmall_coupon_issue_admission_submitted_total 173'
+        self.assertEqual(173, claims.verify_admission_arm(report, True))
+        self.assertIsNone(claims.verify_admission_arm('', False))
+        for text, enabled in [(report, False), ('', True), (report.splitlines()[0], True), (report.replace('4.0','1'), True)]:
+            with self.assertRaises(RuntimeError):
+                claims.verify_admission_arm(text, enabled)
+
     def test_direct_stack_disables_sentinel_and_has_no_reachable_admission_ceiling(self):
         args = Mock(buckets=1, workers=2, reads=False, linger_ms=0, gateway_pair=None, fetch_order=None, limit_order=None, slots=None)
         for batch in claims.DIRECT_BATCHES:

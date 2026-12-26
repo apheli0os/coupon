@@ -38,6 +38,11 @@ public class CouponDeliveryController {
         }
         long buyer = UserContext.getRequired();
         long started = System.nanoTime();
+        if (requests.asynchronous()) {
+            return requests.acceptAsync(templateId, key)
+                    .thenCompose(receipt -> signals.await(templateId, buyer, receipt, System.nanoTime() - started))
+                    .thenApply(R::ok);
+        }
         CouponClaimReceipt receipt = requests.accept(templateId, key);
         return signals.await(templateId, buyer, receipt, System.nanoTime() - started).thenApply(R::ok);
     }

@@ -344,6 +344,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void asynchronousClaimRecoversAfterFirstSendFailsAndWorkerCloses() throws Exception {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).recoverAsyncAdmissionWithoutFirstSend();
+    }
+
+    @Test
     void managementEndpointsRequireCurrentMerchantCredentialAndIgnoreClientRoleHeaders() throws Exception {
         String path = "/api/coupon/templates/merchant-accounts/751/91/credentials";
         http.perform(get("/api/auth/token").param("userId", "751").param("role", "MERCHANT"))
