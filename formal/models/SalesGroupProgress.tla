@@ -30,6 +30,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(ProcessGroup) /\ WF_vars(FinishBatch)
 HealthyGroupsAttempted == cursor = 4 => attempted = Scopes
 NoFalseAck == committed => completed = Scopes
 OncePerOrder == \A i \in Scopes : sold[i] = IF i \in completed THEN 1 ELSE 0
+NotifyAfterSuccess == [][(FinishBatch /\ committed') => (failed = {} /\ completed = Scopes)]_vars
 HealthyConfirmed == \A i \in Scopes : (i \notin invalid) ~> (i \in completed)
 AfterRepair == (invalid = {}) ~> committed
 ====

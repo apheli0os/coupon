@@ -365,6 +365,24 @@ class SeckillServiceImplTest {
     }
 
     @Test
+    void preparedOrderLookupCapturesTheOriginalBuyerBeforeDeferring() {
+        OrderQueryResult committed = new OrderQueryResult();
+        committed.setOrderId("current");
+        committed.setUserId(1001L);
+        committed.setStatus(0);
+        when(orderFeignClient.findByActivity(2001L, 1001L, "current")).thenReturn(R.ok(committed));
+        var query = seckillService.prepareResult(2001L, "current");
+        UserContext.set(1002L);
+        assertEquals("current", query.get().getOrderId());
+        verify(orderFeignClient).findByActivity(2001L, 1001L, "current");
+        committed.setUserId(1002L);
+        assertThrows(BizException.class, query::get);
+        assertThrows(BizException.class, () -> seckillService.prepareResult(2001L, " "));
+        UserContext.clear();
+        assertThrows(BizException.class, () -> seckillService.prepareResult(2001L, "current"));
+    }
+
+    @Test
     void resultWithoutReceiptKeepsTheActivityLookupAndReportsCancellation() {
         OrderQueryResult previous = new OrderQueryResult();
         previous.setOrderId("previous");

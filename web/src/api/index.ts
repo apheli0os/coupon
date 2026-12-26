@@ -173,8 +173,11 @@ export async function seckillBuy(activityId: string, requestId?: string, signal?
   }
   throw new RequestFailure('抢购回执格式或状态无效', response.status)
 }
-export const seckillResult = (activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) => request<SeckillResult>({
-  url: '/api/seckill/result', method: 'get', params: { activityId, orderId },
+export const seckillResult = (
+  activityId: string, orderId?: string, signal?: AbortSignal, purchaseSession?: PurchaseSession, awaitCreation = false,
+) => request<SeckillResult>({
+  url: '/api/seckill/result', method: 'get',
+  params: awaitCreation && orderId ? { activityId, orderId, awaitCreation: true } : { activityId, orderId },
   signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
 })
 export async function seckillReceipt(activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {

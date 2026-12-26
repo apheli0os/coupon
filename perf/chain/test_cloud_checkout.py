@@ -2,12 +2,12 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters
+from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters, verify_creation_pair
 
 import cloud_profile as profile
 
 from cloud_checkout import PAGE_RUNS, verify_page_observations
-from cloud_checkout import LAB_PORTS, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
+from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
 from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
@@ -16,6 +16,20 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_creation_pair_requires_balanced_clients_and_one_server_read_per_await(self):
+        self.assertEqual(8, layout_buckets('creation-pair', 8))
+        self.assertEqual(gateway_flags('target'), gateway_flags('creation-pair'))
+        self.assertEqual(probe_plan('priority-on'), probe_plan('creation-pair'))
+        arm = dict(launched=4, paid=4, reads=5, waited=0, order_ms=dict(count=4), checkout_ms=dict(count=4))
+        readings = dict(creation_direct=1, creation_timeout=1, creation_skipped=0, creation_signalled=2)
+        row = dict(launched=8, paid=8, planned=8, kind='probe', delta=readings, requests=dict(result=10),
+                   creation_groups=dict(poll=arm, signal=dict(arm, waited=4)))
+        verify_creation_pair(row)
+        for changes in [dict(requests=dict(result=9)), dict(launched=7), dict(delta=dict(readings, creation_direct=0)),
+                        dict(creation_groups=dict(poll=arm, signal=dict(arm, waited=4, checkout_ms=None)))]:
+            with self.assertRaises(RuntimeError):
+                verify_creation_pair(dict(row, **changes))
+
     def test_priority_comparison_holds_layout_and_defaults_constant_and_checks_actual_shedding(self):
         self.assertEqual(probe_plan('priority-on'), probe_plan('priority-control'))
         self.assertEqual([5, 10, 20, 40, 40, 80, 160],
@@ -180,6 +194,19 @@ class CloudCheckoutTest(unittest.TestCase):
             raise OSError('busy')
         with self.assertRaisesRegex(RuntimeError, 'unavailable on loopback port 23184'):
             check_lab_ports((23184,), (32768, 60999), occupied)
+
+    def test_priority_run_uses_an_independent_loopback_port_set_for_every_listener(self):
+        first = listener_ports(False)
+        second = listener_ports(True)
+        self.assertEqual((23180, 24180), (first[0]['gateway'], second[0]['gateway']))
+        def ports(layout):
+            services, peer, mysql, redis, brokers = layout
+            return (*services.values(), peer, mysql, redis, *brokers)
+        self.assertFalse(set(ports(first)).intersection(ports(second)))
+        all_ports = ports(first) + ports(second)
+        checked = []
+        check_lab_ports(all_ports, (32768, 60999), checked.append)
+        self.assertEqual(list(all_ports), checked)
 
     def test_reject_duplicate_offset_wrong_buyer_and_partition_skew(self):
         receipts = [(i, i + 100, i + 900, (i + 3) % 8, 0, '1:1:1') for i in range(8)]

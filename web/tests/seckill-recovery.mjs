@@ -42,17 +42,41 @@ const flush = async () => {
   for (let i = 0; i < 8; i++) await Promise.resolve()
 }
 
-function fixture(t, endpoints, pending, alignOrderRead, quickRecheck) {
+function fixture(t, endpoints, pending, alignOrderRead, quickRecheck, awaitCreation) {
   const state = ref({ ...initialScope })
   const store = new Map(pending ? [[attemptKey, JSON.stringify(pending)]] : [])
   const lifetime = effectScope()
   const view = lifetime.run(() => useSeckillAttempt(() => state.value, endpoints, () => ({
     getItem: key => store.get(key) ?? null,
     setItem: (key, value) => store.set(key, value),
-  }), endpoints ? () => true : undefined, alignOrderRead, quickRecheck))
+  }), endpoints ? () => true : undefined, alignOrderRead, quickRecheck, awaitCreation))
   t.after(() => lifetime.stop())
   return { view, state, store, lifetime }
 }
+
+test('a new durable order waits once then reads the original receipt without another purchase', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.mock.method(Math, 'random', () => 0)
+  let posts = 0
+  const reads = []
+  const { view, store } = fixture(t, {
+    buy: async () => { posts++; return kafkaReceipt },
+    receipt: async () => assert.fail('already accepted'),
+    result: async (activity, id, signal, session, wait) => {
+      reads.push([activity, id, session.userId, wait])
+      return wait ? { message: 'pending' } : { orderId: originalId, orderStatus: 0 }
+    },
+  }, undefined, false, false, true)
+  await view.buy()
+  await flush()
+  assert.deepEqual(reads, [['11', originalId, '7', true]])
+  assert.equal(JSON.parse(store.get(attemptKey)).orderId, originalId)
+  t.mock.timers.tick(1000)
+  await flush()
+  assert.deepEqual(reads[1], ['11', originalId, '7', false])
+  assert.equal(view.result.value.orderId, originalId)
+  assert.equal(posts, 1)
+})
 
 test('an ambiguous POST only reads the same key and polls the returned order ID', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })

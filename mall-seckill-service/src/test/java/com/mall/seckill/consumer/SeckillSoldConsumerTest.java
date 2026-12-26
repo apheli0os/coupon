@@ -7,6 +7,7 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.OrderCreationSignals;
 import com.mall.seckill.mapper.SoldContribution;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
@@ -36,6 +37,43 @@ class SeckillSoldConsumerTest {
     private final AdmissionInventory inventory = mock();
     private final PlatformTransactionManager manager = mock();
     private final SeckillSoldConsumer consumer = new SeckillSoldConsumer(mapper, admissions, inventory, new TransactionTemplate(manager));
+
+    @Test
+    void creationSignalFollowsACommittedBatchAndNeverComesFromCancellationOrRollback() {
+        var signals = mock(OrderCreationSignals.class);
+        consumer.attachSignals(signals);
+        var first = new SimpleTransactionStatus();
+        var second = new SimpleTransactionStatus();
+        var third = new SimpleTransactionStatus();
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenReturn(first, second, third);
+        var message = message("notify");
+        message.setStockBucket(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        var batch = List.of(message);
+        when(mapper.lockActivity(1)).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> consumer.onSoldBatch(batch));
+        verifyNoInteractions(signals);
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        consumer.onCancelBatch(batch);
+        verifyNoInteractions(signals);
+        consumer.onSoldBatch(batch);
+        var order = org.mockito.Mockito.inOrder(manager, signals);
+        order.verify(manager).commit(third);
+        order.verify(signals).afterCreation(batch);
+    }
+
+    @Test
+    void failedNotificationCannotReplayCommittedSales() {
+        var signals = mock(OrderCreationSignals.class);
+        consumer.attachSignals(signals);
+        var event = message("event");
+        event.setStockBucket(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        var batch = List.of(event);
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        org.mockito.Mockito.doThrow(new IllegalStateException("unavailable")).when(signals).afterCreation(batch);
+        consumer.onSoldBatch(batch);
+        verify(mapper).addContributions(1, 3);
+        verify(signals).afterCreation(batch);
+    }
 
     @Test
     void ordinaryAndActivityReleasesNeverHoldEachOthersLocks() {

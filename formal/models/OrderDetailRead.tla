@@ -159,6 +159,7 @@ Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuo
 Spec == Init /\ [][Next]_vars
 BoundedReads == attempts \in 1..2
 FallbackOnly == attempts = 2 => first = "orderFallback"
+WrongOrderNeverDisplayed == [][Receive("wrongOrder") => (visible' = NoOwner /\ UNCHANGED writes)]_vars
 NoStaleDetail == visible = NoOwner \/ (visible = live /\ live = origin)
 SingleNotice == notices \in 0..1 /\ (phase = "waiting" => notices = 0)
 CancellationFinal == [][phase = "cancelled" => UNCHANGED vars]_vars

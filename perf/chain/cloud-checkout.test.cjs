@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -136,6 +136,38 @@ test('a capture alone never completes a pending payment', async () => {
   await pay(mockPayment('PENDING'), '11', '88', () => n++);
   await assert.rejects(pay(mockPayment('PENDING', { payment_lookup: { orderId: '99' } }), '11', '88', () => n++), /ledger/);
   assert.equal(n, 2);
+});
+
+test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {
+  const accepted = { orderId: '123', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 3, offset: 1, allocationToken: '1:4:1' };
+  const paths = [], sleeps = [];
+  const send = async (operation, url) => {
+    if (operation === 'buy') return accepted;
+    paths.push(url);
+    return paths.length === 1 ? { message: 'pending' } : { orderId: '123' };
+  };
+  assert.equal(await buy(send, '7', 12, 'test', true, n => sleeps.push(n)), accepted);
+  assert.deepEqual(paths, ['/api/seckill/result?activityId=7&orderId=123&awaitCreation=true',
+    '/api/seckill/result?activityId=7&orderId=123']);
+  assert.equal(sleeps.length, 1);
+  assert.ok(sleeps[0] >= 1000 && sleeps[0] < 1500);
+  await assert.rejects(buy(async op => op === 'buy' ? accepted : { orderId: '99' }, '7', 12, 'test', true, assert.fail),
+    /order_identity/);
+  const delays = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return { ...accepted, state: 'PENDING_CONFIRMATION' };
+    if (op === 'admission') return accepted;
+    assert.ok(!url.includes('awaitCreation'));
+    return { orderId: '123' };
+  }, '7', 12, 'test', true, n => delays.push(n));
+  assert.equal(delays.length, 2);
+  assert.ok(delays[1] >= 200 && delays[1] < 350);
+  const groups = creationTrials();
+  groups.signal.timings.push({ ready: 40, orderVisible: 23, quote: 12, apply: 5, pay: 7,
+    postingWait: 1, postingRead: 4, other: 0, checkout: 69 });
+  assert.equal(creationSummary(groups).signal.order_ms.p99, 23);
+  assert.equal(creationSummary(groups).poll.checkout_ms, null);
 });
 
 test('incorrect coupon and unpaid order fail before counting the transaction', async () => {
