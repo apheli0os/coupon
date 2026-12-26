@@ -243,6 +243,19 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
         self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])
 
+    def test_wallet_pair_keeps_other_factors_constant_and_proves_actual_writes(self):
+        for mode in ('mapper', 'prepared'):
+            claims.validate_pair(64, None, mode)
+            for values in ((64, 'sync', mode), (32, None, mode), (None, None, mode), (64, None, 'unknown')):
+                with self.assertRaises(RuntimeError):
+                    claims.validate_pair(*values)
+        report = 'mall_coupon_issue_wallet_prepared 1.0\nmall_coupon_issue_wallet_bound_total 3000'
+        self.assertIsNone(claims.verify_wallet_arm('', False))
+        self.assertEqual(3000, claims.verify_wallet_arm(report, True))
+        for text, enabled in [(report, False), ('', True), (report.splitlines()[0], True), (report.replace('1.0', '0'), True)]:
+            with self.assertRaises(RuntimeError):
+                claims.verify_wallet_arm(text, enabled)
+
     def test_worker_samples_cover_the_steady_window_or_actual_time_before_a_stop(self):
         driver = dict(epoch=10000, stop='', samples=[])
         self.assertEqual((15000, 39000), claims.sample_span(driver, 30))

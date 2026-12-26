@@ -169,6 +169,48 @@ public final class CouponIssueHttpFixture {
         }
     }
 
+    public void verifyPreparedWallet() {
+        var data = new CouponTemplateCreateDTO();
+        data.setName("Prepared wallet verification");
+        data.setType(1);
+        data.setDiscountValue(new BigDecimal("1.50"));
+        data.setTotal(3);
+        data.setPerUserLimit(1);
+        data.setStartTime(LocalDateTime.now().minusHours(2));
+        data.setEndTime(LocalDateTime.now().plusDays(2));
+        long template = templates.create(data);
+        var registry = new SimpleMeterRegistry();
+        try {
+            templates.publish(template);
+            var source = context.getBean(javax.sql.DataSource.class);
+            var writer = new CouponWalletBatchWriter(source, registry);
+            assertTrue(writer.enabled());
+            var wallet = new CouponIssueWallet(wallets, context.getBean(CouponIssueTransactions.class), source);
+            wallet.configureWriter(writer);
+            var ids = context.getBean(IdGenerator.class);
+            var current = totals.selectById(template);
+            var now = LocalDateTime.now().withNano(0);
+            var first = CouponIssueSnapshot.create(current, 13013, ids.nextId(), now);
+            var second = CouponIssueSnapshot.create(current, 13014, ids.nextId(), now);
+            var third = CouponIssueSnapshot.create(current, 13015, ids.nextId(), now);
+            wallet.materialize(List.of(first));
+            wallet.materialize(List.of(first, second));
+            wallet.materialize(List.of(first, second));
+            assertEquals(2, wallets.countByTemplate(template));
+            CouponIssueSnapshot.verify(first, wallets.selectById(first.getId()));
+            CouponIssueSnapshot.verify(second, wallets.selectById(second.getId()));
+            var conflict = CouponIssueSnapshot.create(current, 13015, second.getId(), now);
+            assertThrows(DataIntegrityViolationException.class, () -> wallet.materialize(List.of(third, conflict)));
+            assertNull(wallets.selectById(third.getId()));
+            assertEquals(2, wallets.countByTemplate(template));
+            CouponIssueSnapshot.verify(second, wallets.selectById(second.getId()));
+            assertEquals(7, registry.get("mall.coupon.issue.wallet.bound").counter().count());
+        } finally {
+            registry.close();
+            cleanup(template);
+        }
+    }
+
     public void recoverAsyncAdmissionWithoutFirstSend() throws Exception {
         var data = new CouponTemplateCreateDTO();
         data.setName("Asynchronous coupon acceptance recovery");

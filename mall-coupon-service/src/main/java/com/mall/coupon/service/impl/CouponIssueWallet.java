@@ -5,6 +5,7 @@ import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.mapper.UserCouponMapper;
 import lombok.RequiredArgsConstructor;
 import org.apache.shardingsphere.infra.datanode.DataNode;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
 
@@ -20,6 +21,12 @@ public class CouponIssueWallet {
     private final UserCouponMapper coupons;
     private final CouponIssueTransactions transactions;
     private final DataSource dataSource;
+    private CouponWalletBatchWriter writer;
+
+    @Autowired(required = false)
+    void configureWriter(CouponWalletBatchWriter writer) {
+        this.writer = writer;
+    }
 
     Map<Long, Long> counts(long templateId, List<Long> users) {
         var counts = new HashMap<Long, Long>();
@@ -30,9 +37,13 @@ public class CouponIssueWallet {
     }
 
     Map<Long, UserCoupon> existing(List<CouponClaimMessage> batch) {
+        return index(coupons.issuedCoupons(batch.stream().map(CouponClaimMessage::getUserId).distinct().toList(),
+                batch.stream().map(CouponClaimMessage::getId).toList()));
+    }
+
+    private static Map<Long, UserCoupon> index(List<UserCoupon> rows) {
         var byId = new HashMap<Long, UserCoupon>();
-        for (var row : coupons.issuedCoupons(batch.stream().map(CouponClaimMessage::getUserId).distinct().toList(),
-                batch.stream().map(CouponClaimMessage::getId).toList())) {
+        for (var row : rows) {
             if (byId.putIfAbsent(row.getId(), row) != null) {
                 throw new DataIntegrityViolationException("Claim ID appears in multiple wallets");
             }
@@ -54,8 +65,14 @@ public class CouponIssueWallet {
 
     void materialize(List<CouponClaimMessage> batch) {
         transactions.commit(() -> {
-            coupons.batchInsertIgnore(batch.stream().map(CouponIssueSnapshot::wallet).toList());
-            var persisted = existing(batch);
+            var rows = batch.stream().map(CouponIssueSnapshot::wallet).toList();
+            Map<Long, UserCoupon> persisted;
+            if (writer != null && writer.enabled()) {
+                persisted = index(writer.insertAndRead(rows));
+            } else {
+                coupons.batchInsertIgnore(rows);
+                persisted = existing(batch);
+            }
             batch.forEach(message -> CouponIssueSnapshot.verify(message, persisted.get(message.getId())));
             return batch.size();
         });

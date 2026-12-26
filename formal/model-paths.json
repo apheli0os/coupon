@@ -513,6 +513,9 @@
     "service/impl/CouponIssueSnapshot.java": [
       "CouponIssueCommit"
     ],
+    "service/impl/CouponWalletBatchWriter.java": [
+      "CouponIssueCommit"
+    ],
     "service/impl/CouponIssueWallet.java": [
       "CouponIssueCommit"
     ],
