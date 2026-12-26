@@ -566,10 +566,19 @@ public class SeckillServiceImpl implements SeckillService {
 
     @Override
     public SeckillResultVO result(Long activityId, String orderId) {
+        return prepareResult(activityId, orderId).get();
+    }
+
+    @Override
+    public Supplier<SeckillResultVO> prepareResult(Long activityId, String orderId) {
         long userId = UserContext.getRequired();
         if (orderId != null && (orderId.isBlank() || orderId.length() > 64)) {
             throw new BizException(ResultCode.PARAM_ERROR, "无效的订单号");
         }
+        return () -> ownedResult(userId, activityId, orderId);
+    }
+
+    private SeckillResultVO ownedResult(long userId, Long activityId, String orderId) {
         SeckillActivity activity = activityService.getDetail(activityId);
         SeckillResultVO vo = new SeckillResultVO();
         if (activity != null) {
@@ -581,6 +590,9 @@ public class SeckillServiceImpl implements SeckillService {
             throw new BizException(ResultCode.SYSTEM_ERROR, "订单查询暂时不可用，请稍后重新查询");
         }
         OrderQueryResult order = response.getData();
+        if (order != null && order.getUserId() != null && order.getUserId() != userId) {
+            throw new BizException(ResultCode.SYSTEM_ERROR, "订单查询身份不匹配");
+        }
         if (order != null && orderId != null && orderId.equals(order.getReceiptOrderId()) && order.getReleaseReason() != null) {
             vo.setReceiptOrderId(orderId);
             vo.setReleaseReason(order.getReleaseReason());

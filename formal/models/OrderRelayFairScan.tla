@@ -2,9 +2,9 @@
 EXTENDS Naturals, FiniteSets
 
 VARIABLES after, through, pending, delivered, acknowledged, available, inserted,
-          rounds, scanning, blocked, locked, contended, scope
+          rounds, scanning, blocked, locked, contended, scope, wakePending
 relay == <<after, through, pending, delivered, acknowledged, available, inserted,
-           rounds, scanning, blocked, locked, contended>>
+           rounds, scanning, blocked, locked, contended, wakePending>>
 vars == <<relay, scope>>
 Ids == 1..4
 First == 1..3
@@ -17,6 +17,7 @@ Init == /\ after = 0 /\ through = 0
         /\ rounds = 0 /\ scanning = TRUE /\ blocked = FALSE
         /\ locked = {} /\ contended = {}
         /\ scope \in {"disabled", "outbox"}
+        /\ wakePending = FALSE
 Candidates == {i \in pending: i > after /\ (through = 0 \/ i <= through)}
 CompleteWindow == after = 0 /\ ~blocked /\ Cardinality(pending) < PageSize
 FairPage == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize}
@@ -40,32 +41,41 @@ Scan == /\ scope # "idle" /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds 
             /\ LET blockedPage == blocked \/ confirmed # Page
                IN /\ blocked' = (after' # 0 /\ blockedPage)
                   /\ scanning' = (FullPage /\ (after' # 0 \/ ~blockedPage))
-        /\ UNCHANGED <<available, inserted, locked, contended>>
+        /\ UNCHANGED <<available, inserted, locked, contended, wakePending>>
 ReturnFromSweep ==
             /\ scope # "idle" /\ (~scanning \/ rounds = MaxRounds)
             /\ scope' = "idle"
             /\ UNCHANGED relay
-NextTick == /\ scope = "idle" /\ pending # {}
+WakeTick == /\ scope = "idle" /\ wakePending
+            /\ scope' \in {"disabled", "outbox"}
+            /\ rounds' = 0 /\ scanning' = TRUE /\ wakePending' = FALSE
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended>>
+WakeRejected ==
+            /\ wakePending
+            /\ wakePending' = FALSE
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, locked, contended, scope>>
+PollTick == /\ scope = "idle" /\ ~wakePending /\ pending # {}
             /\ scope' \in {"disabled", "outbox"}
             /\ rounds' = 0 /\ scanning' = TRUE
-            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended>>
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended, wakePending>>
 Insert == /\ ~inserted /\ inserted' = TRUE /\ pending' = pending \cup {4}
+          /\ wakePending' = TRUE
           /\ UNCHANGED <<after, through, delivered, acknowledged, available, rounds, scanning, blocked, locked, contended>>
 Repair == /\ available # Ids /\ available' = Ids
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked, locked, contended>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked, locked, contended, wakePending>>
 AcquireLock(i) ==
           /\ i \in pending /\ i \notin contended /\ locked = {}
           /\ locked' = {i} /\ contended' = contended \cup {i}
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, wakePending>>
 ReleaseAllLocks ==
           /\ locked # {}
           /\ locked' = {}
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended, wakePending>>
 RelayStep == Scan \/ Insert \/ Repair \/ (\E i \in Ids : AcquireLock(i)) \/ ReleaseAllLocks
-EmptyProbe == /\ scope = "idle" /\ pending = {} /\ UNCHANGED vars
-Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ NextTick \/ EmptyProbe
+EmptyProbe == /\ scope = "idle" /\ pending = {} /\ ~wakePending /\ UNCHANGED vars
+Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ WakeTick \/ WakeRejected \/ PollTick \/ EmptyProbe
 Spec == Init /\ [][Next]_vars
-        /\ WF_relay(Scan) /\ WF_vars(ReturnFromSweep) /\ WF_vars(NextTick) /\ WF_relay(ReleaseAllLocks)
+        /\ WF_relay(Scan) /\ WF_vars(ReturnFromSweep) /\ WF_vars(WakeTick) /\ WF_vars(PollTick) /\ WF_relay(ReleaseAllLocks)
 ScopeReleased == (scope = "outbox") ~> (scope = "idle")
 SweepOwnsScope == scanning /\ rounds < MaxRounds => scope # "idle"
 BoundedRounds == rounds \in 0..MaxRounds

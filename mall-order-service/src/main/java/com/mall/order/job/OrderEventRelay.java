@@ -7,6 +7,7 @@ import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.service.OrderDbCategory;
 import com.mall.order.service.OrderDbContext;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,8 +24,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -38,33 +39,53 @@ public final class OrderEventRelay implements DisposableBean {
     private final int pageSize;
     private final int maxRounds;
     private final boolean skipLocked;
+    private final long wakeDelayMs;
     private final Map<Integer, Cursor> cursors = new HashMap<>();
     private final Set<Integer> blockedSweeps = new HashSet<>();
     private final AtomicBoolean wakeScheduled = new AtomicBoolean();
     private volatile OrderDbContext dbContext;
-    private final ExecutorService wakeExecutor = Executors.newSingleThreadExecutor(task -> {
-        Thread worker = new Thread(task, "order-event-relay-wake");
-        worker.setDaemon(true);
-        return worker;
-    });
+    private final ScheduledExecutorService wakeExecutor;
+
+    private static ScheduledExecutorService defaultWakeExecutor() {
+        return Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread worker = new Thread(task, "order-event-relay-wake");
+            worker.setDaemon(true);
+            return worker;
+        });
+    }
 
     public OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
                            int pageSize, int maxRounds) {
-        this(orders, kafka, TransactionOperations.withoutTransaction(), pageSize, maxRounds, false);
+        this(orders, kafka, TransactionOperations.withoutTransaction(), pageSize, maxRounds, false, 0L, defaultWakeExecutor());
+    }
+
+    public OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
+                           TransactionOperations transactions, int pageSize, int maxRounds) {
+        this(orders, kafka, transactions, pageSize, maxRounds, true, 0L, defaultWakeExecutor());
     }
 
     @Autowired
     public OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
                            TransactionOperations transactions,
                            @Value("${mall.order.outbox-page-size:512}") int pageSize,
-                           @Value("${mall.order.outbox-max-rounds:32}") int maxRounds) {
-        this(orders, kafka, transactions, pageSize, maxRounds, true);
+                           @Value("${mall.order.outbox-max-rounds:32}") int maxRounds,
+                           @Value("${mall.order.outbox-wake-delay-ms:0}") long wakeDelayMs) {
+        this(orders, kafka, transactions, pageSize, maxRounds, true, wakeDelayMs, defaultWakeExecutor());
     }
 
     OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
                     TransactionOperations transactions, int pageSize, int maxRounds, boolean skipLocked) {
+        this(orders, kafka, transactions, pageSize, maxRounds, skipLocked, 0L, defaultWakeExecutor());
+    }
+
+    OrderEventRelay(SeckillOrderMapper orders, KafkaTemplate<String, Object> kafka,
+                    TransactionOperations transactions, int pageSize, int maxRounds,
+                    boolean skipLocked, long wakeDelayMs, ScheduledExecutorService wakeExecutor) {
         if (pageSize < 1 || maxRounds < 1) {
             throw new IllegalArgumentException("Outbox page size and max rounds must be positive");
+        }
+        if (wakeDelayMs < 0) {
+            throw new IllegalArgumentException("Outbox wake delay must be non-negative");
         }
         this.orders = orders;
         this.kafka = kafka;
@@ -72,6 +93,8 @@ public final class OrderEventRelay implements DisposableBean {
         this.pageSize = pageSize;
         this.maxRounds = maxRounds;
         this.skipLocked = skipLocked;
+        this.wakeDelayMs = wakeDelayMs;
+        this.wakeExecutor = wakeExecutor;
     }
 
     private record Cursor(String after, String through) { }
@@ -99,19 +122,40 @@ public final class OrderEventRelay implements DisposableBean {
         this.dbContext = dbContext;
     }
 
+    @Autowired(required = false)
+    void bindMeters(MeterRegistry registry) {
+        if (registry != null) {
+            registry.gauge("mall.order.outbox.wake_delay_ms", this, relay -> relay.wakeDelayMs);
+        }
+    }
+
     public void wake() {
         if (!wakeExecutor.isShutdown() && wakeScheduled.compareAndSet(false, true)) {
-            try {
-                wakeExecutor.execute(() -> {
-                    wakeScheduled.set(false);
-                    try {
-                        publishPending();
-                    } catch (RuntimeException failure) {
-                        log.warn("Immediate order event relay sweep failed", failure);
-                    }
-                });
-            } catch (RuntimeException rejected) {
+            Runnable task = () -> {
                 wakeScheduled.set(false);
+                try {
+                    publishPending();
+                } catch (RuntimeException failure) {
+                    log.warn("Order event relay wake sweep failed", failure);
+                } catch (Error error) {
+                    log.error("Order event relay wake sweep aborted", error);
+                    throw error;
+                }
+            };
+            boolean submitted = false;
+            try {
+                if (wakeDelayMs > 0) {
+                    wakeExecutor.schedule(task, wakeDelayMs, TimeUnit.MILLISECONDS);
+                } else {
+                    wakeExecutor.execute(task);
+                }
+                submitted = true;
+            } catch (RuntimeException rejected) {
+                log.debug("Order event relay wake rejected", rejected);
+            } finally {
+                if (!submitted) {
+                    wakeScheduled.set(false);
+                }
             }
         }
     }
@@ -119,10 +163,14 @@ public final class OrderEventRelay implements DisposableBean {
     @Override
     public void destroy() {
         wakeExecutor.shutdownNow();
+        wakeScheduled.set(false);
     }
 
     @Scheduled(fixedDelayString = "${mall.order.outbox-poll-ms:100}")
     public void poll() {
+        if (wakeDelayMs > 0 && wakeScheduled.get() && !wakeExecutor.isShutdown()) {
+            return;
+        }
         publishPending();
     }
 

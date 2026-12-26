@@ -4,16 +4,24 @@ import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.SeckillOrderMapper;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
@@ -213,6 +221,68 @@ class OrderEventRelayTest {
         verify(mapper).acknowledgeEvents(2, List.of(paid));
         verify(mapper, never()).acknowledgeEvents(1, List.of(both));
         verify(mapper).acknowledgeEvents(2, List.of(both));
+    }
+
+    @Test
+    void delayedWakeCoalescesBurstsSuppressesPollAndExposesDelayGauge() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock();
+        assertThrows(IllegalArgumentException.class,
+                () -> new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32, -1L));
+
+        var sweeps = new AtomicInteger();
+        when(mapper.pendingEventWindow(512)).thenAnswer(invocation -> {
+            sweeps.incrementAndGet();
+            return List.of();
+        });
+
+        var scheduledTasks = new ArrayList<Runnable>();
+        var scheduledDelays = new ArrayList<Long>();
+        var scheduler = mock(ScheduledExecutorService.class);
+        when(scheduler.isShutdown()).thenReturn(false);
+        when(scheduler.schedule(org.mockito.ArgumentMatchers.any(Runnable.class),
+                org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
+                .thenAnswer(invocation -> {
+                    scheduledTasks.add(invocation.getArgument(0));
+                    scheduledDelays.add(invocation.getArgument(1));
+                    return null;
+                });
+
+        var registry = new SimpleMeterRegistry();
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32, true, 100L, scheduler);
+        try {
+            relay.bindMeters(registry);
+            assertEquals(100.0, registry.get("mall.order.outbox.wake_delay_ms").gauge().value());
+            for (int i = 0; i < 8; i++) {
+                relay.wake();
+            }
+            assertEquals(1, scheduledTasks.size());
+            assertEquals(List.of(100L), scheduledDelays);
+
+            relay.poll();
+            assertEquals(0, sweeps.get());
+
+            scheduledTasks.remove(0).run();
+            assertEquals(1, sweeps.get());
+
+            relay.poll();
+            assertEquals(2, sweeps.get());
+
+            relay.wake();
+            assertEquals(1, scheduledTasks.size());
+            scheduledTasks.remove(0).run();
+            assertEquals(3, sweeps.get());
+
+            when(scheduler.schedule(org.mockito.ArgumentMatchers.any(Runnable.class),
+                    org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.eq(TimeUnit.MILLISECONDS)))
+                    .thenThrow(new OutOfMemoryError("thread limit"));
+            assertThrows(OutOfMemoryError.class, relay::wake);
+            relay.poll();
+            assertEquals(4, sweeps.get());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
     }
 
     private static SeckillOrder order(int id, int flags) {

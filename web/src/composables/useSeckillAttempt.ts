@@ -149,6 +149,7 @@ export function useSeckillAttempt(
   sessionMatches: typeof matchesPurchaseSession = matchesPurchaseSession,
   alignOrderRead = import.meta.env.VITE_SECKILL_ALIGN_ORDER_READ === 'true',
   quickRecheck = import.meta.env.VITE_SECKILL_QUICK_RECHECK === 'true',
+  awaitCreation = import.meta.env.VITE_SECKILL_AWAIT_CREATION === 'true',
 ) {
   const attempts = ref(new Map<string, Attempt>())
   const scope = computed(getScope)
@@ -237,11 +238,11 @@ export function useSeckillAttempt(
     }
   }
 
-  async function pollOrder(run: Run, expected?: string, round = 1, retryMode: OrderRetryMode = 'standard') {
+  async function pollOrder(run: Run, expected?: string, round = 1, retryMode: OrderRetryMode = 'standard', waitForCommit = false) {
     checking.value = true
     let emptyPending = false
     try {
-      const found = await operations.result(run.scope.activityId, expected, run.controller.signal, run.scope)
+      const found = await operations.result(run.scope.activityId, expected, run.controller.signal, run.scope, waitForCommit)
       if (!current(run)) return
       if (found && ((expected && ((found.orderId != null && found.orderId !== expected)
         || (found.receiptOrderId != null && found.receiptOrderId !== expected)))
@@ -307,6 +308,10 @@ export function useSeckillAttempt(
       || (alignOrderRead && (found.state === 'PROVISIONAL' || found.state === 'DURABLY_ACCEPTED')))) {
       const retryMode: OrderRetryMode = quickRecheck && found.state === 'KAFKA_DURABLE_ACCEPTED' ? 'quick-first' : 'standard'
       notice.value = found.state === 'PROVISIONAL' ? '库存暂扣处理中，正在查询订单…' : '请求已持久受理，等待订单生成…'
+      if (awaitCreation && found.state === 'KAFKA_DURABLE_ACCEPTED') {
+        void pollOrder(run, found.orderId, 1, retryMode, true)
+        return
+      }
       timer = setTimeout(() => {
         if (!current(run)) return
         if (Date.now() >= run.deadline) notice.value = '订单尚未确认，可以稍后重新查询。'

@@ -9,6 +9,8 @@ import io.micrometer.core.instrument.MeterRegistry;
 import lombok.Getter;
 import lombok.Setter;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cloud.gateway.filter.GatewayFilter;
 import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
 import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
@@ -37,7 +39,9 @@ public class LatencyAdmissionGatewayFilterFactory
     private static final String BUSINESS_CODE_HEADER = "X-Mall-Business-Code";
     private static final Pattern ACTIVITY_BUY_PATH = Pattern.compile("^/api/seckill/([0-9]{1,19})/buy/?$");
 
+    private static final String PAYMENT = "order-confirmed-pay";
     private final MeterRegistry metrics;
+    private PaymentPriority paymentPriority;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
     private final ConcurrentMap<String, RouteLimiters> routes = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, AtomicInteger> enforcement = new ConcurrentHashMap<>();
@@ -46,6 +50,27 @@ public class LatencyAdmissionGatewayFilterFactory
         super(Config.class);
         this.metrics = metrics;
         this.backlogGuard = backlogGuard;
+    }
+
+    @Autowired
+    void configurePriority(@Value("${mall.gateway.payment-priority.mode:off}") String mode) {
+        installPriority("off".equals(mode) ? null : new PaymentPriority(mode, metrics.config().clock()::monotonicTime));
+    }
+
+    void installPriority(PaymentPriority priority) {
+        paymentPriority = priority;
+        Gauge.builder("mall.gateway.payment.priority.mode", this,
+                factory -> factory.paymentPriority == null ? 0 : factory.paymentPriority.enforcing() ? 1 : -1).register(metrics);
+        Gauge.builder("mall.gateway.payment.intake.percent", this, factory -> factory.intakePercent()).register(metrics);
+    }
+
+    private int intakePercent() {
+        var state = enforcement.get(PAYMENT);
+        var payment = routes.get(PAYMENT);
+        if (paymentPriority == null || state == null || state.get() == 0 || payment == null) {
+            return 100;
+        }
+        return payment.admission().intakePercent();
     }
 
     @Override
@@ -89,6 +114,9 @@ public class LatencyAdmissionGatewayFilterFactory
         }).set(!config.enabled ? 0 : shadow ? -1 : 1);
         Counter concurrencyRejected = rejectionCounter(config, "concurrency");
         Counter backlogRejected = rejectionCounter(config, "backlog");
+        PaymentPriority priority = PaymentPriority.isIntake(config.metricTag) ? paymentPriority : null;
+        Counter shed = priority == null ? null : rejectionCounter(config, "payment_pressure");
+        Counter wouldShed = priority == null ? null : observationCounter(config, "payment_pressure");
         Counter activitySaturation = activities == null ? null : saturationCounter(config, "activity");
         Counter routeSaturation = saturationCounter(config, "route");
         Counter observedActivity = observationCounter(config, "activity");
@@ -96,7 +124,7 @@ public class LatencyAdmissionGatewayFilterFactory
         KafkaBacklogGuard guard = config.checkBacklog ? backlogGuard.getIfAvailable() : null;
 
         return (exchange, chain) -> Mono.defer(() -> {
-            if ("order-confirmed-pay".equals(config.metricTag)) {
+            if (PAYMENT.equals(config.metricTag)) {
                 PaymentGatewayTiming.enteredAdmission(exchange);
             }
             if (!config.enabled || !matches(config, exchange)) {
@@ -110,6 +138,15 @@ public class LatencyAdmissionGatewayFilterFactory
             Long activityId = activities == null ? null : activityId(exchange);
             if (activities != null && activityId == null) {
                 return reject(exchange, HttpStatus.BAD_REQUEST, "无效的活动编号");
+            }
+            if (priority != null && priority.defer(exchange, intakePercent())) {
+                var state = enforcement.get(PAYMENT);
+                if (!shadow && priority.enforcing() && state != null && state.get() == 1) {
+                    shed.increment();
+                    return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
+                            "seckill-buy".equals(config.metricTag));
+                }
+                wouldShed.increment();
             }
             var activity = activities == null ? null : activities.acquire(activityId, limiter.limit() - 1,
                     limiter.maximum() - 1, shadow);

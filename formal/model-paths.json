@@ -577,10 +577,14 @@
     "filter/VerifiedIdentities.java": [
       "VerifiedGatewayIdentity"
     ],
+    "filter/PaymentPriority.java": [
+      "PaymentPriority"
+    ],
     "filter/PaymentGatewayTiming.java": [
       "AdaptiveFeedback"
     ],
     "filter/AdaptiveConcurrencyLimiter.java": [
+      "PaymentPriority",
       "AdaptiveAdmission",
       "AdaptiveFeedback",
       "GatewayActivityAdmission"
@@ -600,6 +604,7 @@
       "ProgressiveBacklog"
     ],
     "filter/LatencyAdmissionGatewayFilterFactory.java": [
+      "PaymentPriority",
       "AdaptiveAdmission",
       "GatewayActivityAdmission",
       "ReceiptBackpressure",
@@ -886,7 +891,17 @@
       "ReceiptBackpressure",
       "RedisKafkaDurable"
     ],
+    "service/OrderCreationSignals.java": [
+      "OrderCreationSignal"
+    ],
+    "service/SeckillService.java": [
+      "OrderCreationSignal"
+    ],
+    "controller/OrderCreationController.java": [
+      "OrderCreationSignal"
+    ],
     "consumer/SeckillSoldConsumer.java": [
+      "OrderCreationSignal",
       "DeliveryCoverage",
       "SeckillProtocol",
       "SeckillAdmission",
@@ -1005,6 +1020,7 @@
       "DurableLaneLifecycle"
     ],
     "service/impl/SeckillServiceImpl.java": [
+      "OrderCreationSignal",
       "SeckillProtocol",
       "SeckillAdmission",
       "SeckillReservationRecovery",
@@ -1058,6 +1074,7 @@
       "OptionalCouponCheckout"
     ],
     "composables/useSeckillAttempt.ts": [
+      "OrderCreationSignal",
       "SeckillReceiptClient",
       "RedisKafkaDurable"
     ],
@@ -1082,6 +1099,7 @@
       "OrderDetailRead"
     ],
     "api/index.ts": [
+      "OrderCreationSignal",
       "CouponClaimClient",
       "OrderDetailRead",
       "OrderPageSession",

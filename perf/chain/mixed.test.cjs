@@ -141,11 +141,17 @@ test('bounds polling and reports a visibility timeout without sending a transiti
   const c = config('--visibility-ms=140');
   const r = makeReport(c);
   r.activity_id = '12';
-  const deps = { credential: String, gatewayRequest: async path =>
-    path.endsWith('/buy') ? success(idFor(base)) : success({ message: 'pending' }) };
+  let elapsed = 0;
+  const delays = [];
+  const deps = { credential: String, now: () => elapsed, pause: async ms => {
+    delays.push(ms);
+    elapsed += ms;
+  }, gatewayRequest: async path => path.endsWith('/buy') ? success(idFor(base)) : success({ message: 'pending' }) };
   await journey(0, { c, r, deps, signal: new AbortController().signal, ids: new BigUint64Array(3) });
   assert.equal(r.visibility_timeout, 1);
-  assert.ok(r.poll_requests > 0 && r.poll_requests <= 4);
+  assert.equal(r.poll_requests, 3);
+  assert.deepEqual(delays, [50, 50, 40]);
+  assert.equal(elapsed, 140);
   assert.deepEqual(r.transitions, {});
 });
 

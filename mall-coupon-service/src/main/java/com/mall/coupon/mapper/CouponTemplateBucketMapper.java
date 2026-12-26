@@ -17,6 +17,8 @@ public interface CouponTemplateBucketMapper {
         }
     }
 
+    record BucketDelta(int bucketId, int delta) { }
+
     record Usage(int bucketId, long issued, long confirmed) { }
 
     @Select("""
@@ -86,6 +88,26 @@ public interface CouponTemplateBucketMapper {
               AND confirmed + #{delta} <= issued
             """)
     int confirmIssued(@Param("templateId") long templateId, @Param("bucketId") int bucketId, @Param("delta") int delta);
+
+    @Update("""
+            <script>
+            UPDATE coupon_template_bucket
+            SET confirmed = confirmed + CASE bucket_id
+            <foreach collection="deltas" item="item">
+                WHEN #{item.bucketId} THEN #{item.delta}
+            </foreach>
+            END
+            WHERE template_id = #{templateId}
+              AND bucket_id IN
+            <foreach collection="deltas" item="item" open="(" separator="," close=")">#{item.bucketId}</foreach>
+              AND confirmed + CASE bucket_id
+            <foreach collection="deltas" item="item">
+                WHEN #{item.bucketId} THEN #{item.delta}
+            </foreach>
+            END &lt;= issued
+            </script>
+            """)
+    int confirmIssuedBatch(@Param("templateId") long templateId, @Param("deltas") List<BucketDelta> deltas);
 
     @Update("""
             UPDATE coupon_template_bucket

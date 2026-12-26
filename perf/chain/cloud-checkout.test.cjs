@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -15,6 +15,31 @@ function mockPayment(merchantStatus, change = {}) {
     return steps[label];
   };
 }
+
+test('unconfirmed payment recovery only reads the original owned paid order and merchant ledger', async () => {
+  const owner = { orderId: '11', userId: '510000001', status: 1, couponId: '88', payAmount: 0.9 };
+  const ledger = await mockPayment('PAID')('payment_lookup');
+  const input = [510000001, '11', '88'];
+  const calls = [];
+  const read = (user, path) => {
+    calls.push([user, path]);
+    return path.endsWith('/payment') ? ledger : owner;
+  };
+  assert.deepEqual(await recoverPayments(510000000, [input], read), { confirmed: 1, reads: 2 });
+  assert.deepEqual(calls, [[510000001, '/api/orders/11'], [510000001, '/api/orders/11/payment']]);
+  for (const rows of [[], [input, input], [[509999999, '11', '88']], [[510000001, '../11', '88']]]) {
+    await assert.rejects(recoverPayments(510000000, rows, assert.fail), /recovery_/);
+  }
+  for (const change of [{ userId: '10' }, { couponId: '66' }, { status: 3 }, { payAmount: 1 }]) {
+    await assert.rejects(recoverPayments(510000000, [input], () => ({ ...owner, ...change })), /wrong_page/);
+  }
+  await assert.rejects(recoverPayments(510000000, [input], (_, path) =>
+    path.endsWith('/payment') ? { ...ledger, refundedAmount: 0.9 } : owner), /ledger/);
+  for (const scale of [true, false]) {
+    assert.equal(validPlan(510000000, 1, 1, scale, 'recover'), true);
+    assert.equal(validPlan(510000000, 5, 20, scale, 'recover'), false);
+  }
+});
 
 test('only a matching paid order and its ledger suppress the extra checkout request', async () => {
   const owner = { orderId: '11', userId: '42', status: 1, couponId: '88', payAmount: 0.90 };
@@ -111,6 +136,38 @@ test('a capture alone never completes a pending payment', async () => {
   await pay(mockPayment('PENDING'), '11', '88', () => n++);
   await assert.rejects(pay(mockPayment('PENDING', { payment_lookup: { orderId: '99' } }), '11', '88', () => n++), /ledger/);
   assert.equal(n, 2);
+});
+
+test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {
+  const accepted = { orderId: '123', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 3, offset: 1, allocationToken: '1:4:1' };
+  const paths = [], sleeps = [];
+  const send = async (operation, url) => {
+    if (operation === 'buy') return accepted;
+    paths.push(url);
+    return paths.length === 1 ? { message: 'pending' } : { orderId: '123' };
+  };
+  assert.equal(await buy(send, '7', 12, 'test', true, n => sleeps.push(n)), accepted);
+  assert.deepEqual(paths, ['/api/seckill/result?activityId=7&orderId=123&awaitCreation=true',
+    '/api/seckill/result?activityId=7&orderId=123']);
+  assert.equal(sleeps.length, 1);
+  assert.ok(sleeps[0] >= 1000 && sleeps[0] < 1500);
+  await assert.rejects(buy(async op => op === 'buy' ? accepted : { orderId: '99' }, '7', 12, 'test', true, assert.fail),
+    /order_identity/);
+  const delays = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return { ...accepted, state: 'PENDING_CONFIRMATION' };
+    if (op === 'admission') return accepted;
+    assert.ok(!url.includes('awaitCreation'));
+    return { orderId: '123' };
+  }, '7', 12, 'test', true, n => delays.push(n));
+  assert.equal(delays.length, 2);
+  assert.ok(delays[1] >= 200 && delays[1] < 350);
+  const groups = creationTrials();
+  groups.signal.timings.push({ ready: 40, orderVisible: 23, quote: 12, apply: 5, pay: 7,
+    postingWait: 1, postingRead: 4, other: 0, checkout: 69 });
+  assert.equal(creationSummary(groups).signal.order_ms.p99, 23);
+  assert.equal(creationSummary(groups).poll.checkout_ms, null);
 });
 
 test('incorrect coupon and unpaid order fail before counting the transaction', async () => {

@@ -68,7 +68,9 @@ async function journey(index, b) {
   const operation = action(index, c);
   count(r.actions, operation);
   const jwt = deps.credential(userBase + index);
-  const started = performance.now();
+  const now = deps.now ?? (() => performance.now());
+  const pause = deps.pause ?? wait;
+  const started = now();
   const send = (path, method, key, deadlineMs = 3000) => deps.gatewayRequest(path, jwt, method, key,
     AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.ceil(Math.min(3000, deadlineMs))))]));
   let response;
@@ -82,7 +84,7 @@ async function journey(index, b) {
     count(r.buy_outcomes, transport(e, signal));
     return;
   }
-  observe(r.latency_ms_upper_buckets.admission, performance.now() - started);
+  observe(r.latency_ms_upper_buckets.admission, now() - started);
   count(r.buy_outcomes, response.http + '/' + (response.json?.code ?? 'invalid'));
   const id = response.json?.data;
   const kind = classifyPurchase(response);
@@ -96,11 +98,11 @@ async function journey(index, b) {
   r.accepted++;
   const deadline = started + c['visibility-ms'];
   const path = '/api/seckill/result?activityId=' + r.activity_id + '&orderId=' + id;
-  while (!signal.aborted && performance.now() < deadline) {
+  while (!signal.aborted && now() < deadline) {
     let found = false;
     r.poll_requests++;
     try {
-      const result = await send(path, 'GET', undefined, deadline - performance.now());
+      const result = await send(path, 'GET', undefined, deadline - now());
       const data = result.json?.data;
       if (ok(result) && data?.orderId === id) {
         count(r.poll_outcomes, 'visible');
@@ -119,7 +121,7 @@ async function journey(index, b) {
     }
     if (found) {
       r.visible++;
-      observe(r.latency_ms_upper_buckets.visibility, performance.now() - started);
+      observe(r.latency_ms_upper_buckets.visibility, now() - started);
       if (operation === 'expire' || signal.aborted) return;
       try {
         const transition = await send('/api/orders/' + id + '/' + operation, 'POST');
@@ -131,8 +133,8 @@ async function journey(index, b) {
       }
       return;
     }
-    const remaining = deadline - performance.now();
-    if (remaining > 0 && !signal.aborted) await wait(Math.min(c['poll-ms'], remaining), undefined, { signal });
+    const remaining = deadline - now();
+    if (remaining > 0 && !signal.aborted) await pause(Math.min(c['poll-ms'], remaining), undefined, { signal });
   }
   if (!signal.aborted) r.visibility_timeout++;
 }

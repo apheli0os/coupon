@@ -177,6 +177,10 @@ Next ==
           ELSE {"NONE"}
      /\ UNCHANGED <<client, scheduledLookup>>
 
+FirstResultReadOnly ==
+  [][(LookupReady /\ scheduledLookup' = NoRequest /\ SessionMatches' /\ user' = user) =>
+       UNCHANGED posted]_vars
+
 ScheduledLookupBound ==
   scheduledLookup = NoRequest \/ (LookupReady /\ scheduledLookup \in committed /\ buying = NoRequest)
 

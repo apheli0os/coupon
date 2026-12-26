@@ -3,7 +3,7 @@ const { createHmac } = require('node:crypto');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { createTimeline, evaluateSteadyState } = require('./steady-state.cjs');
 
-const gatewayPort = 23180;
+const gatewayPort = process.env.CHECKOUT_SECOND_STACK === 'true' ? 24180 : 23180;
 const target = process.env.CHECKOUT_SCALE === 'true';
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
@@ -90,13 +90,14 @@ async function claim(send, template, user, key) {
   }
 }
 
-async function buy(send, activity, user, key) {
+async function buy(send, activity, user, key, waitForCreation = false, pause = sleep) {
   const path = '/api/seckill/' + activity;
   let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
   const order = receipt?.orderId;
+  const wait = waitForCreation && receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
   const seed = user * 31 + 19;
   for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
-    await sleep(200 * (i + 1));
+    await pause(200 * (i + 1));
     receipt = await send('admission', path + '/receipt?receiptVersion=2', 'GET', key);
   }
   if (!id(order) || receipt?.orderId !== order || receipt.protocolVersion !== 'redis-kafka-durable-v1'
@@ -104,13 +105,14 @@ async function buy(send, activity, user, key) {
       || receipt.partition >= 8 || !/^\d+$/.test(String(receipt.offset)) || !/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(receipt.allocationToken)) {
     throw new Error('order_receipt');
   }
-  await sleep(200 + Math.floor(150 * jitter(seed, 0)));
+  if (!wait) await pause(200 + Math.floor(150 * jitter(seed, 0)));
   for (let i = 0; i < 14; i++) {
-    const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order);
+    const query = wait && i === 0 ? '&awaitCreation=true' : '';
+    const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
     if (value?.orderId === order) return receipt;
-    if (i < 13) await sleep(Math.min(5000, 1000 * 2 ** i) + Math.floor(500 * jitter(seed, i + 1)));
+    if (i < 13) await pause(Math.min(5000, 1000 * 2 ** i) + Math.floor(500 * jitter(seed, i + 1)));
   }
   throw new Error('order_incomplete');
 }
@@ -229,6 +231,34 @@ function assertPaidLedger(ledger, order) {
       || Number(ledger.refundedAmount) !== 0) throw new Error('ledger');
 }
 
+async function recoverPayments(first, rows, read) {
+  const users = new Set();
+  const orders = new Set();
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > inflightLimit) throw new Error('recovery_size');
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 3) throw new Error('recovery_identity');
+    const [user, order, coupon] = row;
+    if (!Number.isInteger(user) || user < first || user >= first + (target ? 1000000 : 100000)
+        || !id(order) || !id(coupon) || users.has(user) || orders.has(order)) throw new Error('recovery_identity');
+    users.add(user);
+    orders.add(order);
+  }
+  let next = 0;
+  let confirmed = 0;
+  async function check() {
+    while (next < rows.length) {
+      const [user, order, coupon] = rows[next++];
+      const path = '/api/orders/' + order;
+      const detail = await read(user, path);
+      checkPageOrder(detail, order, user, [1], coupon);
+      assertPaidLedger(await read(user, path + '/payment'), order);
+      confirmed++;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(rows.length, 4) }, check));
+  return { confirmed, reads: confirmed * 2 };
+}
+
 async function readDuringWithdrawal(order, read, now, delay, ready) {
   assertPaidLedger(await read(), order);
   const start = now();
@@ -264,8 +294,8 @@ function distribution(values) {
   return { count: values.length, p50: at(0.5), p95: at(0.95), p99: at(0.99) };
 }
 
-async function enroll(send, ids, user, key) {
-  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key)]);
+async function enroll(send, ids, user, key, waitForCreation = false) {
+  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key, waitForCreation)]);
   for (const item of pair) if (item.status === 'rejected') throw item.reason;
   const { orderId, partition, offset, allocationToken } = pair[1].value;
   return [user, orderId, pair[0].value, partition, String(offset), allocationToken];
@@ -350,6 +380,20 @@ function readPolicy(index) {
   return (Math.floor(index / 8) + index) % 2 === 0 ? 'signal' : 'poll';
 }
 
+function creationTrials() {
+  const arm = () => ({ launched: 0, reads: 0, waited: 0, timings: [] });
+  return { poll: arm(), signal: arm() };
+}
+
+function creationSummary(trials) {
+  return Object.fromEntries(Object.entries(trials).map(([name, row]) => [name, {
+    launched: row.launched, paid: row.timings.length, reads: row.reads, waited: row.waited,
+    stages_ms: stageShares(row.timings),
+    order_ms: row.timings.length ? distribution(row.timings.map(t => t.orderVisible)) : null,
+    checkout_ms: row.timings.length ? distribution(row.timings.map(t => t.checkout)) : null,
+  }]));
+}
+
 function postingTrials() {
   const arm = () => ({ launched: 0, captured: 0, reads: 0, timings: [] });
   return { poll: arm(), signal: arm() };
@@ -375,6 +419,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const active = new Set();
   const samples = {};
   const receipts = [];
+  const unconfirmed = [];
+  const creation = process.env.CHECKOUT_CREATION_PAIR === 'true' ? creationTrials() : null;
+  if (creation && prepared) throw new Error('invalid_creation_setup');
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
   const pageSamples = { separate: [], combined: [] };
@@ -390,6 +437,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
+    const creationMode = creation ? readPolicy(user - first) : null;
+    const arm = creation?.[creationMode];
+    if (arm) arm.launched++;
     const policy = trials ? readPolicy(user - first) : null;
     const trial = trials?.[policy];
     if (trial) trial.launched++;
@@ -401,15 +451,21 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
     const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
+    let paymentAttempt;
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
       const before = performance.now();
+      if (arm && label === 'result') {
+        arm.reads++;
+        if (args[0].endsWith('&awaitCreation=true')) arm.waited++;
+      }
       try { return await request(token, ...args); }
       catch (e) { throw new Error(label + '_' + e.message); }
       finally {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
+        if (arm && label === 'result') t.orderVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
           t.postingRead += elapsed;
@@ -421,7 +477,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key);
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, creationMode === 'signal');
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -435,6 +491,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
+      paymentAttempt = [user, orderId, coupon];
       await payBound(send, orderId, coupon, () => {
         captureTime = performance.now();
         result.captured++;
@@ -452,6 +509,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       t.other = t.checkout - t.ready - t.quote - t.apply - t.pay - posting;
       successful.push(t);
       if (trial) trial.timings.push(t);
+      if (arm) arm.timings.push(t);
       if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
       receipts.push(row);
       result.paid++;
@@ -461,6 +519,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     } catch (e) {
       increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
     } finally {
+      if (paymentAttempt && !paid) unconfirmed.push(paymentAttempt);
       timeline.recordOutcome(paid ? 'paid' : 'failure');
     }
   }
@@ -495,6 +554,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.journey_ms = stageShares(successful);
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
+  if (creation) result.creation_groups = creationSummary(creation);
   if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
     key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
       posting_ms: rows.length ? distribution(rows.map(x => x.posting)) : null },
@@ -502,6 +562,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.capture_bins = captureBins;
   result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
+  result.unconfirmed = unconfirmed;
   return result;
 }
 
@@ -511,8 +572,9 @@ function validPlan(first, rate, seconds, large, step) {
   return Number.isInteger(first) && first >= 500000000 && first <= 600000000 - stride
     && Number.isInteger(rate) && rate >= 1 && rate <= cap
     && [1, 4, 20, 30, 60].includes(seconds) && rate * seconds < stride
-    && (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
-      || (step === 'observe' && rate === 1 && seconds === 1));
+    && ((step === 'recover' && rate === 1 && seconds === 1)
+      || (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
+        || (step === 'observe' && rate === 1 && seconds === 1)));
 }
 
 async function main() {
@@ -520,6 +582,12 @@ async function main() {
   const step = process.argv[5] || 'journey';
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
       || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
+  if (step === 'recover') {
+    const rows = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const result = await recoverPayments(first, rows, (user, path) => request(credential(user), path));
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
   if (step === 'observe') {
     const row = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     if (row[0] !== first || !id(row[1])) throw new Error('probe_identity');
@@ -552,4 +620,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

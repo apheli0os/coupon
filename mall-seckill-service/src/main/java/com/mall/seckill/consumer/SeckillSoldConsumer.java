@@ -7,7 +7,10 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.SoldContribution;
 import com.mall.seckill.service.AdmissionInventory;
+import com.mall.seckill.service.OrderCreationSignals;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
@@ -22,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 
+@Slf4j
 @Component
 @RequiredArgsConstructor
 public class SeckillSoldConsumer {
@@ -30,6 +34,12 @@ public class SeckillSoldConsumer {
     private final AdmissionMapper admissions;
     private final AdmissionInventory inventory;
     private final TransactionOperations transactions;
+    private OrderCreationSignals signals;
+
+    @Autowired(required = false)
+    void attachSignals(OrderCreationSignals signals) {
+        this.signals = signals;
+    }
 
     private record ActivityBatch(Map<String, Integer> updates, Set<String> durableOrders, Map<String, AdmissionOwner> releases) {
         ActivityBatch() {
@@ -41,6 +51,13 @@ public class SeckillSoldConsumer {
             groupId = "#{@purchaseGroups.sales()}", containerFactory = "soldBatchListenerFactory")
     public void onSoldBatch(List<SeckillOrderMessage> messages) {
         apply(messages, false);
+        if (signals != null) {
+            try {
+                signals.afterCreation(messages);
+            } catch (RuntimeException failure) {
+                log.warn("Order creation notification failed after sales were committed", failure);
+            }
+        }
     }
 
     @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_CANCEL, CommonConstant.MQ_TOPIC_DURABLE_CANCEL},

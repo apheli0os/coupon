@@ -25,11 +25,17 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / 'target' / 'checkout-cloud.json'
 TOPIC = 'seckill-kafka-durable-v1'
 GROUP = 'order-kafka-durable-v1-group'
-PORTS = {'order': 23183, 'seckill': 23182, 'coupon': 23181, 'gateway': 23180}
-PEER_PORT = 23184
-MYSQL_PORT = 23406
-REDIS_PORT = 23479
-BROKER_PORTS = (23491, 23492, 23493)
+
+
+def listener_ports(second):
+    offset = 1000 if second else 0
+    services = {'order': 23183, 'seckill': 23182, 'coupon': 23181, 'gateway': 23180}
+    return ({service: port + offset for service, port in services.items()},
+            23184 + offset, 23406 + offset, 23479 + offset, tuple(port + offset for port in (23491, 23492, 23493)))
+
+
+SECOND_STACK = os.environ.get('CHECKOUT_SECOND_STACK') == 'true'
+PORTS, PEER_PORT, MYSQL_PORT, REDIS_PORT, BROKER_PORTS = listener_ports(SECOND_STACK)
 LAB_PORTS = (*PORTS.values(), PEER_PORT, MYSQL_PORT, REDIS_PORT, *BROKER_PORTS)
 RATES = (5, 10, 20, 40, 80, 160, 320, 640)
 TARGET_RATES = (*RATES, 1280, 2560, 4000, 5120, 8192)
@@ -38,12 +44,18 @@ TARGET_INFLIGHT = 3600
 PAYMENT_RUNS = ('payment', 'merchant-reference', 'merchant-merged', 'merchant-signal', 'payment-paired')
 LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons': (1, 8),
                'layout-both': (8, 8), 'layout-optimized': (1, 1)}
+STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
+ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
+PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
+OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', 'creation-pair', *PRIORITY_RUNS)
+OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
+OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota',)
+QUOTA_RUNS = ('gateway-quota', 'target', 'creation-pair', *STACKED_RUNS, *PRIORITY_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
-WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'target', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
+WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
 
 
 def require(check, message):
@@ -167,17 +179,22 @@ def compiler_ticks(pid):
 
 
 def layout_buckets(mode, lanes):
-    expected, buckets = LAYOUT_RUNS.get(mode, (lanes, lanes))
+    expected, buckets = (8, 8) if mode in (*PRIORITY_RUNS, 'creation-pair') else ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
     require(lanes == expected and lanes in (1, 8), 'Inconsistent activity layout')
     return buckets
 
 
+def outbox_wake_delay_ms(mode):
+    return 100 if mode in OUTBOX_COALESCE_RUNS else 0
+
+
 def pricing_flags(service, mode):
-    if mode not in LAYOUT_RUNS:
+    if mode not in OBSERVED_LAYOUTS:
         return []
-    enabled = str(mode == 'layout-optimized').lower()
+    enabled = str(mode in OPTIMIZED_PRICING_RUNS).lower()
     if service == 'order':
-        return [f'--mall.order.coupon.guarded-bind={enabled}']
+        return [f'--mall.order.coupon.guarded-bind={enabled}',
+                f'--mall.order.outbox-wake-delay-ms={outbox_wake_delay_ms(mode)}']
     if service == 'coupon':
         return [f'--mall.coupon.lock.combined-prefetch={enabled}',
                 f'--mall.coupon.issue.optimistic-confirm={enabled}',
@@ -242,7 +259,29 @@ def sample_routes(payload, seconds):
         active = value(payload, 'mall_gateway_adaptive_inflight', f'route="{route}"')
         require(limit is not None and limit > 0 and active is not None and active >= 0, 'Missing admission sample')
         row[route] = [int(active), int(limit)]
+    share = value(payload, 'mall_gateway_payment_intake_percent')
+    if share is not None:
+        require(25 <= share <= 100, 'Invalid intake share')
+        row['intake_percent'] = int(share)
     return row
+
+
+def priority_counters(payload, mode):
+    expected = {'shadow': -1, 'enforce': 1}.get(PRIORITY_RUNS.get(mode), 0)
+    require(value(payload, 'mall_gateway_payment_priority_mode') == expected, 'Unexpected payment priority mode')
+    if not expected:
+        return {}
+    share = value(payload, 'mall_gateway_payment_intake_percent')
+    require(share is not None and 25 <= share <= 100, 'Missing intake pressure observation')
+    result = {}
+    for route in ('seckill-buy', 'coupon-claim'):
+        for name, metric, label in (('shed', 'rejected', 'reason'), ('observed', 'would_reject', 'scope')):
+            reading = value(payload, 'mall_gateway_adaptive_' + metric + '_total',
+                            f'route="{route}"', f'{label}="payment_pressure"')
+            require(reading is not None and reading >= 0, 'Missing intake counter')
+            require(not reading or (name == 'shed') == (expected == 1), 'Intake policy mismatch')
+            result[route + '_priority_' + name] = int(reading)
+    return result
 
 
 def gateway_flags(mode):
@@ -252,6 +291,8 @@ def gateway_flags(mode):
                '--mall.gateway.identity-cache.enabled=' + str(mode in REUSE_RUNS).lower()]
     if mode in QUOTA_RUNS:
         options.append('--mall.gateway.combined-quota.enabled=true')
+    if mode in PRIORITY_RUNS:
+        options.append('--mall.gateway.payment-priority.mode=' + PRIORITY_RUNS[mode])
     return options
 
 
@@ -291,7 +332,7 @@ def verify_gateway_observation(row, mode):
                 'Unrepresentative identity reuse cohort')
     if mode in QUOTA_RUNS:
         require(row['delta']['quota_combined_checked'] >= row['paid']
-                and row['delta']['quota_combined_reused'] >= row['paid'],
+                and row['delta']['quota_combined_reused'] == row['delta']['quota_combined_checked'],
                 'Unrepresentative combined quota cohort')
 
 
@@ -372,23 +413,27 @@ class Runner:
         self.apps = {}
         self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS) and mode != 'payment-paired'
         self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
+        self.data['creation_pair'] = mode == 'creation-pair'
         self.data['posting_pair'] = mode == 'payment-paired'
         self.data['page_reads'] = mode in PAGE_RUNS
-        self.data['optimized_pricing'] = mode == 'layout-optimized'
+        self.data['optimized_pricing'] = mode in OPTIMIZED_PRICING_RUNS
+        self.data['outbox_wake_delay_ms'] = outbox_wake_delay_ms(mode)
+        self.data['payment_priority'] = PRIORITY_RUNS.get(mode, 'off')
         self.data['identity_reuse'] = mode in REUSE_RUNS
         self.data['combined_quota'] = mode in QUOTA_RUNS
         self.data['await_delivery'] = mode in DELIVERY_RUNS
         self.data['gateway_observation'] = mode in GATEWAY_RUNS
-        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'target', 'replica', *GATEWAY_RUNS) else 800
-        self.data['focused_quote'] = mode in ('target', 'replica', *GATEWAY_RUNS)
+        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'replica', *GATEWAY_RUNS) else 800
+        self.data['focused_quote'] = mode in ('replica', *GATEWAY_RUNS)
         self.data['inflight_limit'] = 8192 if mode == 'target' else 512
         self.data['merge_merchant_poll'] = mode in ('merchant-merged', 'merchant-signal', 'payment-paired',
-                                                     'target', 'replica', *GATEWAY_RUNS)
+                                                     'replica', *GATEWAY_RUNS)
         self.data['await_posting'] = mode in ('merchant-signal', 'gateway-combined', *QUOTA_RUNS, 'payment-paired', *LAYOUT_RUNS, *PAGE_RUNS)
         self.data['guarded_capture_percent'] = capture_percent(mode)
         self.pids = {}
         self.sample_windows = []
         self.expected_receipts = {}
+        self.unconfirmed = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
     def phase(self, name):
@@ -397,8 +442,9 @@ class Runner:
         self.save()
 
     def save(self):
-        OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-        OUTPUT.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
+        output = OUTPUT.with_name('checkout-control.json') if self.data['workload'] == 'priority-control' else OUTPUT
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
     def start(self, suffix, image, port, config, *args):
         alias = self.name + '-' + suffix
@@ -486,6 +532,8 @@ class Runner:
         options = (replica_flags(service, name, port, self.lanes) if self.data['workload'] == 'replica'
                    else flags(service, self.lanes, self.data['buckets']))
         options.extend(pricing_flags(service, self.data['workload']))
+        if service == 'seckill' and self.data['creation_pair']:
+            options.append('--mall.seckill.result.await-creation=true')
         if service == 'coupon' and self.data['await_delivery']:
             options.append('--mall.coupon.issue.await-delivery=true')
         if service == 'gateway':
@@ -584,9 +632,16 @@ class Runner:
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
-        if self.data['await_delivery'] or self.data['workload'] in LAYOUT_RUNS:
+        counts.update(priority_counters(gateway, self.data['workload']))
+        if self.data['creation_pair']:
+            seckill = fetch(PORTS['seckill'], 'prometheus')
+            for outcome in ('direct', 'signalled', 'timeout', 'skipped'):
+                reading = value(seckill, 'mall_seckill_creation_read_total', f'outcome="{outcome}"')
+                require(reading is not None and reading >= 0, 'Missing order creation observation')
+                counts['creation_' + outcome] = int(reading)
+        if self.data['await_delivery'] or self.data['workload'] in OBSERVED_LAYOUTS:
             coupon = fetch(PORTS['coupon'], 'prometheus')
-        if self.data['workload'] in LAYOUT_RUNS:
+        if self.data['workload'] in OBSERVED_LAYOUTS:
             for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
                           'mall_coupon_issue_batch_quota_read'):
                 require(value(coupon, gauge) == int(self.data['optimized_pricing']), 'Unexpected pricing or issuance setting')
@@ -620,9 +675,11 @@ class Runner:
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)
             counts[key] = int(val)
-        if self.data['workload'] in LAYOUT_RUNS:
+        if self.data['workload'] in OBSERVED_LAYOUTS:
             require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
                     'Unexpected guarded coupon setting')
+            require(value(order, 'mall_order_outbox_wake_delay_ms') == self.data['outbox_wake_delay_ms'],
+                    'Unexpected outbox wake delay setting')
         require(value(order, 'mall_order_payment_capture_guarded_percent') == self.data['guarded_capture_percent'],
                 'Unexpected capture rollout')
         require(value(order, 'mall_order_payment_merchant_poll_merge_enabled') == int(self.data['merge_merchant_poll']),
@@ -654,10 +711,11 @@ class Runner:
 
     def driver_environment(self):
         return dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'],
-                    CHECKOUT_GATEWAY_PORT=str(PORTS['gateway']),
+                    CHECKOUT_GATEWAY_PORT=str(PORTS['gateway']), CHECKOUT_SECOND_STACK=str(SECOND_STACK).lower(),
                     CHECKOUT_EARLY_RECEIPT=str(self.data['first_coupon_read_ms'] == 400).lower(),
                     CHECKOUT_AWAIT_DELIVERY=str(self.data['await_delivery']).lower(),
                     CHECKOUT_AWAIT_POSTING=str(self.data['await_posting']).lower(),
+                    CHECKOUT_CREATION_PAIR=str(self.data['creation_pair']).lower(),
                     CHECKOUT_POSTING_PAIR=str(self.data['posting_pair']).lower(),
                     CHECKOUT_PAGE_MODE=self.data['workload'] if self.data['page_reads'] else '',
                     CHECKOUT_SCALE=str(self.data['workload'] == 'target').lower(),
@@ -748,7 +806,7 @@ class Runner:
                                 peak_lag = max(peak_lag, int(lag))
                         except OSError:
                             unavailable += 1
-                        if self.data['workload'] in LAYOUT_RUNS:
+                        if self.data['workload'] in OBSERVED_LAYOUTS:
                             sampled_locks.update(profile.lock_wait_snapshot(self.sql))
                             snapshots += 1
                         time.sleep(1)
@@ -907,9 +965,19 @@ class Runner:
             return False
         matched = self.verified_payments(row)
         row['verified_payments'] = len(matched)
-        if not reconcile_postings(row, matched, self.expected_receipts[act]):
+        receipts = self.expected_receipts[act]
+        if not reconcile_postings(row, matched, receipts):
             return False
-        return not row['audit_passed'] or final == row['audit']
+        if row['audit_passed'] and final != row['audit']:
+            return False
+        if 'recovery' not in row:
+            checks = recovery_identities(row, matched, receipts, self.unconfirmed[act])
+            if checks:
+                result = json.loads(execute(self.driver_command(row['first'], 1, 1, 'recover'),
+                                            self.driver_environment(), data=json.dumps(checks), timeout=45))
+                require(result == dict(confirmed=len(checks), reads=2 * len(checks)), 'Incomplete payment recovery')
+                row['recovery'] = dict(result, replay=row['kind'] == 'single')
+        return True
 
     def measure(self, index, kind, rate, seconds):
         self.phase(f'{kind} {rate}/s for {seconds}s')
@@ -929,6 +997,7 @@ class Runner:
         require(row['inflight_limit'] == self.data['inflight_limit'] and row['peak'] <= row['inflight_limit'],
                 'Unexpected driver limit')
         self.expected_receipts[row['activity']] = receipts
+        self.unconfirmed[row['activity']] = row.pop('unconfirmed')
         row.update(kind=kind, audit_passed=False, expiry_confirmed=False)
         self.data['stages'].append(row)
         self.save()
@@ -937,6 +1006,8 @@ class Runner:
         delta = {k: after[k] - v for k, v in before.items()}
         row['delta'] = delta
         verify_gateway_observation(row, self.data['workload'])
+        if self.data['creation_pair']:
+            verify_creation_pair(row)
         if self.data['page_reads']:
             verify_page_observations(row, self.data['workload'])
         if self.data['workload'] == 'replica':
@@ -1054,7 +1125,7 @@ class Runner:
         self.data['highest_clean_by_scope'] = {scope: max(r['rate'] for r in eligible_probes if r['scope'] == scope)
                                                 for scope in sorted({r['scope'] for r in eligible_probes})}
         self.data['highest_clean_input'] = max(accepted, default=None)
-        if mode in ('warmed', 'target', *GATEWAY_RUNS):
+        if mode in ('warmed', *GATEWAY_RUNS):
             self.data['highest_repeated_input'] = repeated_input(eligible_probes)
         if mode == 'target':
             self.data['objective'] = evaluate_goal(verified)
@@ -1064,7 +1135,8 @@ class Runner:
             complete = replica_evidence(eligible_probes, self.data.get('withdrawal', {}))
             self.data['replica_evidence'] = complete
             require(complete, 'Both order instances must capture and post before and after replacement')
-        self.data['passed'] = bool(accepted)
+        self.data['measurement_valid'] = bool(accepted)
+        self.data['passed'] = self.data['measurement_valid']
         self.save()
         require(accepted, 'No verified measurement')
 
@@ -1091,9 +1163,29 @@ def evaluate_goal(rows):
 
 
 def capture_percent(mode):
-    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'target', 'warmed', 'replica', *GATEWAY_RUNS):
+    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'warmed', 'replica', *GATEWAY_RUNS):
         return 100
     return 50 if mode == 'split' else 0
+
+
+def verify_creation_pair(row):
+    arms = row['creation_groups']
+    require(set(arms) == {'poll', 'signal'}, 'Missing order readiness comparison')
+    for field in ('launched', 'paid'):
+        require(sum(arm[field] for arm in arms.values()) == row[field], 'Order readiness cohort mismatch')
+    require(sum(arm['reads'] for arm in arms.values()) == row['requests'].get('result', 0),
+            'Order readiness queries disagree')
+    require(not arms['poll']['waited'], 'Control requested a creation signal')
+    for arm in arms.values():
+        require(0 <= arm['waited'] <= min(arm['reads'], arm['launched'])
+                and 0 <= arm['paid'] <= min(arm['reads'], arm['launched'])
+                and all((arm[label] or {}).get('count', 0) == arm['paid'] for label in ('order_ms', 'checkout_ms')),
+                'Invalid order readiness sample')
+    if row['paid'] == row['planned']:
+        observed = sum(row['delta']['creation_' + k] for k in ('direct', 'signalled', 'timeout', 'skipped'))
+        require(observed == arms['signal']['waited'], 'Missing server order readiness observations')
+        require(arms['signal']['paid'] == (row['paid'] + 1) // 2, 'Unbalanced order readiness comparison')
+        require(row['kind'] != 'probe' or observed > 0, 'Awaited order results were never tested')
 
 
 def verify_page_observations(row, mode):
@@ -1170,6 +1262,10 @@ def probe_plan(mode):
         return [('probe', 3, 20)] * 3
     if mode in ('paired', 'split'):
         return [(kind, rate, 20) for rate in (5, 10, 20, 40, 80) for kind in ('bound', 'probe')]
+    if mode in (*PRIORITY_RUNS, 'creation-pair'):
+        return [('conditioning', 5, 20)] * 4 + [
+            ('probe', rate, seconds) for rate in (5, 10, 20, 40, 80, 160)
+            for seconds in ((30, 60) if rate == 40 else (30,))]
     if mode == 'target':
         return [('conditioning', 5, 20)] * 4 + [
             ('probe', rate, seconds) for rate in TARGET_RATES
@@ -1185,6 +1281,18 @@ def probe_plan(mode):
         return [('probe', n, 20) for n in (10, 20, 40, 80)]
     require(mode in ('profile', 'capacity'), 'Unknown probe mode')
     return [('probe', n, 30) for n in RATES]
+
+
+def recovery_identities(row, matched, receipts, unconfirmed):
+    client = {tuple(map(str, record)) for record in receipts}
+    late = set(matched) - client
+    known = {(str(user), order, coupon) for user, order, coupon in unconfirmed}
+    require(len(known) == len(unconfirmed) and all(record[:3] in known for record in late),
+            'Posted payment lacks a matching client attempt')
+    if row['kind'] == 'single' and not late:
+        require(len(client) == 1, 'Missing single order for receipt replay')
+        late = client
+    return [[int(record[0]), record[1], record[2]] for record in sorted(late)]
 
 
 def reconcile_postings(row, matched, receipts):
@@ -1225,6 +1333,10 @@ def stage_summary(row):
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
+                recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
+                pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
+                intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
+                                    for route in ('coupon-claim', 'seckill-buy')),
                 seconds=steady.get('steady_seconds'), calls=steady.get('http_calls'), completions=steady.get('paid'),
                 http_qps=steady.get('http_qps'), paid_tps=steady.get('paid_tps'),
                 net=steady.get('net_backlog'), inflight=steady.get('effective_inflight'),
@@ -1235,7 +1347,8 @@ def stage_summary(row):
 
 def publish_summary(data):
     rows = [stage_summary(row) for row in data['stages']]
-    header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps', 'p99_ms', 'net', 'accepted']
+    header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps',
+              'inflight', 'p99_ms', 'pay_rejected', 'intake_rejected', 'net', 'accepted']
     lines = ['### Checkout stages', '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
     for row in rows:
         print('Checkout summary ' + json.dumps(row, allow_nan=False))
@@ -1243,6 +1356,12 @@ def publish_summary(data):
         lines.append('| ' + row['kind'] + ' | ' + ' | '.join(cells) + ' |')
     lines += ['', 'Only reconciled probes qualify. Rates exclude the first five and last one seconds.',
               'Posted includes verified late postings. Paid counts client-confirmed orders only.']
+    recovered = sum(row['recovery']['confirmed'] for row in rows if row['recovery'] and not row['recovery']['replay'])
+    lines += ['', f"Late payments read back through the original buyer account outside the measurement window: {recovered}."]
+    if 'highest_clean_input' in data:
+        lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
+                  f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "
+                  "A successful measurement can include a failed overload probe."]
     if 'withdrawal' in data:
         watch = data['withdrawal']
         lines.extend(['', '### Read continuity during a process withdrawal',
@@ -1266,6 +1385,7 @@ def main():
     parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
     parser.add_argument('--mode', choices=WORKLOADS, required=True)
     args = parser.parse_args()
+    require(SECOND_STACK == (args.mode == 'priority-on'), 'Unexpected checkout port set')
     require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
             and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT
             and not os.getenv('DOCKER_HOST'), 'Requires an isolated GitHub-hosted Ubuntu runner')

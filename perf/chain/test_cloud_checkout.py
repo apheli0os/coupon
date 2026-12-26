@@ -1,10 +1,14 @@
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
+
+from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters, verify_creation_pair
 
 import cloud_profile as profile
 
 from cloud_checkout import PAGE_RUNS, verify_page_observations
-from cloud_checkout import LAB_PORTS, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
-from cloud_checkout import LAYOUT_RUNS, layout_buckets, preparation_rate, pricing_flags, verify_posting_pair
+from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
+from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
 from cloud_checkout import capture_percent, capture_totals_match, repeated_input
 from cloud_checkout import evaluate_goal, first_identity, order_members, replica_evidence, replica_flags
@@ -12,6 +16,67 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_creation_pair_requires_balanced_clients_and_one_server_read_per_await(self):
+        self.assertEqual(8, layout_buckets('creation-pair', 8))
+        self.assertEqual(gateway_flags('target'), gateway_flags('creation-pair'))
+        self.assertEqual(probe_plan('priority-on'), probe_plan('creation-pair'))
+        arm = dict(launched=4, paid=4, reads=5, waited=0, order_ms=dict(count=4), checkout_ms=dict(count=4))
+        readings = dict(creation_direct=1, creation_timeout=1, creation_skipped=0, creation_signalled=2)
+        row = dict(launched=8, paid=8, planned=8, kind='probe', delta=readings, requests=dict(result=10),
+                   creation_groups=dict(poll=arm, signal=dict(arm, waited=4)))
+        verify_creation_pair(row)
+        for changes in [dict(requests=dict(result=9)), dict(launched=7), dict(delta=dict(readings, creation_direct=0)),
+                        dict(creation_groups=dict(poll=arm, signal=dict(arm, waited=4, checkout_ms=None)))]:
+            with self.assertRaises(RuntimeError):
+                verify_creation_pair(dict(row, **changes))
+
+    def test_priority_comparison_holds_layout_and_defaults_constant_and_checks_actual_shedding(self):
+        self.assertEqual(probe_plan('priority-on'), probe_plan('priority-control'))
+        self.assertEqual([5, 10, 20, 40, 40, 80, 160],
+                         [r for k, r, _ in probe_plan('priority-on') if k == 'probe'])
+        self.assertEqual({}, priority_counters('mall_gateway_payment_priority_mode 0.0', 'target'))
+        for mode, label, value in (('priority-control', 'shadow', -1), ('priority-on', 'enforce', 1)):
+            with self.assertRaises(RuntimeError):
+                layout_buckets(mode, 1)
+            self.assertEqual(8, layout_buckets(mode, 8))
+            self.assertEqual(gateway_flags('target') + ['--mall.gateway.payment-priority.mode=' + label],
+                             gateway_flags(mode))
+            payload = [f'mall_gateway_payment_priority_mode {value}', 'mall_gateway_payment_intake_percent 80.0']
+            for route in ('seckill-buy', 'coupon-claim'):
+                payload.append('mall_gateway_adaptive_rejected_total{reason="payment_pressure",route="'
+                               + route + '"} ' + ('2' if value > 0 else '0'))
+                payload.append('mall_gateway_adaptive_would_reject_total{scope="payment_pressure",route="'
+                               + route + '"} ' + ('0' if value > 0 else '2'))
+            raw = '\n'.join(payload)
+            counts = priority_counters(raw, mode)
+            self.assertEqual(2 if value > 0 else 0, counts['coupon-claim_priority_shed'])
+            self.assertEqual(2 if value < 0 else 0, counts['seckill-buy_priority_observed'])
+            for wrong in (raw.replace('80.0', '2'), raw.replace('} 0', '} 5'), '\n'.join(payload[:-1])):
+                with self.assertRaises(RuntimeError):
+                    priority_counters(wrong, mode)
+
+    def test_target_uses_the_verified_quota_stack_without_changing_scale_or_accounting(self):
+        self.assertEqual(len(WORKLOADS), len(set(WORKLOADS)))
+        self.assertEqual(gateway_flags('layout-both-quota'), gateway_flags('target'))
+        for service in ('coupon', 'order'):
+            self.assertEqual(pricing_flags(service, 'layout-both-quota'), pricing_flags(service, 'target'))
+        with ExitStack() as stack, patch.dict('os.environ', GITHUB_SHA='a' * 40), patch(
+                'os.sched_getaffinity', return_value={0, 1, 2, 3}, create=True):
+            baseline = Runner(stack, 8, 'layout-both-quota')
+            for width in (1, 8):
+                target = Runner(stack, width, 'target')
+                for key in ('identity_reuse', 'combined_quota', 'await_delivery', 'await_posting', 'gateway_observation',
+                            'focused_quote', 'merge_merchant_poll', 'optimized_pricing', 'outbox_wake_delay_ms',
+                            'guarded_capture_percent', 'first_coupon_read_ms'):
+                    self.assertEqual(baseline.data[key], target.data[key])
+                self.assertTrue(target.measure_stages)
+                self.assertEqual(width, target.data['buckets'])
+                self.assertEqual(8192, target.data['inflight_limit'])
+                target.jwt = 'test'
+                env = target.driver_environment()
+                for key in ('CHECKOUT_AWAIT_DELIVERY', 'CHECKOUT_AWAIT_POSTING', 'CHECKOUT_SCALE'):
+                    self.assertEqual('true', env[key])
+
     def test_separate_activity_and_coupon_widths_cover_all_four_layouts(self):
         self.assertEqual({(1, 1), (1, 8), (8, 1), (8, 8)}, set(LAYOUT_RUNS.values()))
         for mode, (lanes, width) in LAYOUT_RUNS.items():
@@ -23,10 +88,31 @@ class CloudCheckoutTest(unittest.TestCase):
             self.assertIn(f'--mall.coupon.issue.bucket-count={width}', flags('coupon', lanes, width))
             self.assertIn(f'--mall.seckill.kafka-durable.activity-partitions={lanes}', flags('order', lanes, width))
             enabled = str(mode == 'layout-optimized').lower()
-            self.assertEqual([f'--mall.order.coupon.guarded-bind={enabled}'], pricing_flags('order', mode))
+            self.assertEqual([f'--mall.order.coupon.guarded-bind={enabled}', '--mall.order.outbox-wake-delay-ms=0'],
+                             pricing_flags('order', mode))
             self.assertIn(f'--mall.coupon.lock.combined-prefetch={enabled}', pricing_flags('coupon', mode))
         self.assertEqual([], pricing_flags('order', 'warmed'))
         self.assertEqual(8, layout_buckets('replica', 8))
+
+    def test_stacked_eight_lane_modes_combine_gateway_quota_pricing_and_outbox_coalescing(self):
+        self.assertEqual({'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}, STACKED_RUNS)
+        self.assertEqual(0, outbox_wake_delay_ms('layout-both'))
+        self.assertEqual(0, outbox_wake_delay_ms('layout-both-quota'))
+        self.assertEqual(100, outbox_wake_delay_ms('layout-both-all'))
+        for mode in STACKED_RUNS:
+            self.assertEqual(8, layout_buckets(mode, 8))
+            with self.assertRaises(RuntimeError):
+                layout_buckets(mode, 1)
+            self.assertEqual(probe_plan('warmed'), probe_plan(mode))
+            self.assertEqual(100, capture_percent(mode))
+            self.assertEqual(gateway_flags('gateway-quota'), gateway_flags(mode))
+            enabled = str(mode == 'layout-both-all').lower()
+            expected_order = [f'--mall.order.coupon.guarded-bind={enabled}',
+                              f'--mall.order.outbox-wake-delay-ms={outbox_wake_delay_ms(mode)}']
+            self.assertEqual(expected_order, pricing_flags('order', mode))
+            self.assertIn(f'--mall.coupon.lock.combined-prefetch={enabled}', pricing_flags('coupon', mode))
+            self.assertIn(f'--mall.coupon.issue.optimistic-confirm={enabled}', pricing_flags('coupon', mode))
+            self.assertIn(f'--mall.coupon.issue.batch-quota-read={enabled}', pricing_flags('coupon', mode))
 
     def test_wait_strategies_are_compared_on_one_host_after_complete_preparation(self):
         mode = 'payment-paired'
@@ -109,6 +195,19 @@ class CloudCheckoutTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'unavailable on loopback port 23184'):
             check_lab_ports((23184,), (32768, 60999), occupied)
 
+    def test_priority_run_uses_an_independent_loopback_port_set_for_every_listener(self):
+        first = listener_ports(False)
+        second = listener_ports(True)
+        self.assertEqual((23180, 24180), (first[0]['gateway'], second[0]['gateway']))
+        def ports(layout):
+            services, peer, mysql, redis, brokers = layout
+            return (*services.values(), peer, mysql, redis, *brokers)
+        self.assertFalse(set(ports(first)).intersection(ports(second)))
+        all_ports = ports(first) + ports(second)
+        checked = []
+        check_lab_ports(all_ports, (32768, 60999), checked.append)
+        self.assertEqual(list(all_ports), checked)
+
     def test_reject_duplicate_offset_wrong_buyer_and_partition_skew(self):
         receipts = [(i, i + 100, i + 900, (i + 3) % 8, 0, '1:1:1') for i in range(8)]
         def valid(rows):
@@ -135,6 +234,19 @@ class CloudCheckoutTest(unittest.TestCase):
         data = 'lag_other 99\nlag{group="old"} 44\nlag{group="new"} 2.0\n'
         self.assertEqual(2, value(data, 'lag', 'group="new"'))
         self.assertIsNone(value(data, 'lag', 'group="absent"'))
+
+    def test_recovery_only_reads_known_payments_and_does_not_upgrade_outcomes(self):
+        first = ('1', '11', '21', '0', '1', '1:1:1')
+        late = ('2', '12', '22', '0', '2', '1:2:1')
+        attempt = [2, '12', '22']
+        row = dict(kind='probe', paid=1, status='incomplete')
+        self.assertEqual([attempt], recovery_identities(row, [first, late], [first], [attempt, [3, '13', '23']]))
+        self.assertEqual([], recovery_identities(row, [first], [first], []))
+        self.assertEqual([[1, '11', '21']], recovery_identities(dict(row, kind='single'), [first], [first], []))
+        for unconfirmed in ([], [attempt, attempt], [[2, '13', '22']], [[3, '12', '22']], [[2, '12', '23']]):
+            with self.assertRaises(RuntimeError):
+                recovery_identities(row, [first, late], [first], unconfirmed)
+        self.assertEqual(dict(kind='probe', paid=1, status='incomplete'), row)
 
     def test_late_posting_does_not_raise_client_tps_or_pass_a_failed_stage(self):
         row = dict(paid=1, captured=1, first=1, planned=2, kind='probe', status='incomplete',
@@ -375,6 +487,9 @@ class CloudCheckoutTest(unittest.TestCase):
         verify_gateway_observation(row, reference)
         verify_gateway_observation(row, reuse)
         verify_gateway_observation(row, 'gateway-quota')
+        verify_gateway_observation(row, 'target')
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(dict(row, delta=dict(row['delta'], quota_combined_checked=3)), 'target')
         with self.assertRaises(RuntimeError):
             verify_gateway_observation(dict(row, delta=dict(row['delta'], quota_combined_reused=1)), 'gateway-quota')
         with self.assertRaises(RuntimeError):

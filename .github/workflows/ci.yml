@@ -29,7 +29,7 @@ jobs:
           cache: maven
 
       - name: Unit tests, Checkstyle, and SpotBugs
-        run: mvn -B "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
+        run: python3 -B scripts/ci_maven.py -B "-Djacoco.sessionId=$JACOCO_SESSION" test checkstyle:check spotbugs:check
 
       - name: Verify deployment routing and recovery with simulated cluster responses
         run: |
@@ -37,7 +37,7 @@ jobs:
           python3 -B -m unittest discover -s k8s -p test_checkout_hpa.py
 
       - name: Verify coverage and formal gate regressions
-        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed
+        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed scripts.test_ci_maven
 
       - name: Diff coverage check (>= 75%)
         if: github.event_name == 'pull_request'
@@ -67,7 +67,7 @@ jobs:
           cache: maven
 
       - name: Run Testcontainers integration suite (*IT)
-        run: mvn -B -Dskip.ut=true verify
+        run: python3 -B scripts/ci_maven.py -B -Dskip.ut=true verify
 
       - name: Verify existing MySQL layouts and order sharding
         shell: pwsh

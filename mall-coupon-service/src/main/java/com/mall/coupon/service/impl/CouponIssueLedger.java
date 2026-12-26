@@ -13,6 +13,7 @@ import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketRow;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import io.micrometer.core.instrument.Counter;
@@ -173,6 +174,10 @@ public class CouponIssueLedger {
 
     private static final int CONFIRM_BATCH_LIMIT = 256;
 
+    private static final class RetryLockedAdmission extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+    }
+
     private static final class ConfirmTicket {
         private final List<Long> ids;
         private final Map<Long, Long> userById;
@@ -289,11 +294,7 @@ public class CouponIssueLedger {
                 long started = System.nanoTime();
                 var decisions = new HashMap<RequestKey, Outcome>();
                 try {
-                    int created = templateGate.callBucket(template, bucket, () -> {
-                        metrics.observeWait("admission_gate", started);
-                        return transactions.commit(() -> admitBucketLocked(
-                                template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline));
-                    });
+                    int created = commitBucketAdmission(template, bucket, buckets, missing, decisions, baseline, started);
                     metrics.record("accepted", created);
                 } finally {
                     metrics.duration("admission", started);
@@ -336,6 +337,24 @@ public class CouponIssueLedger {
         }
     }
 
+    private int commitBucketAdmission(long template, int bucket, CouponTemplateBuckets buckets,
+                                      Map<RequestKey, Request> missing, Map<RequestKey, Outcome> decisions,
+                                      Map<Long, Long> baseline, long startedNanos) {
+        return templateGate.callBucket(template, bucket, () -> {
+            if (startedNanos > 0) {
+                metrics.observeWait("admission_gate", startedNanos);
+            }
+            try {
+                return transactions.commit(() -> admitBucketLocked(
+                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, false));
+            } catch (RetryLockedAdmission retry) {
+                decisions.clear();
+                return transactions.commit(() -> admitBucketLocked(
+                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, true));
+            }
+        });
+    }
+
     private static boolean isSoldOutFailure(Outcome outcome) {
         return outcome != null
                 && outcome.failure() instanceof BizException biz
@@ -355,8 +374,7 @@ public class CouponIssueLedger {
                     single.put(request.identity(), request);
                     var baseline = admissionCounts(template, List.of(request.buyer()));
                     var decisions = new HashMap<RequestKey, Outcome>();
-                    int created = templateGate.callBucket(template, bucket, () -> transactions.commit(
-                            () -> admitBucketLocked(template, bucket, buckets, single, decisions, baseline)));
+                    int created = commitBucketAdmission(template, bucket, buckets, single, decisions, baseline, 0L);
                     Outcome decision = decisions.get(request.identity());
                     if (isSoldOutFailure(decision) && rebalanceBudget > 0
                             && buckets.borrowForBucket(template, bucket, 1) > 0) {
@@ -381,51 +399,105 @@ public class CouponIssueLedger {
         }
     }
 
+    private static RequestKey keyOf(CouponIssue issue) {
+        return new RequestKey(issue.userId(), issue.requestKey());
+    }
+
+    private static Map<Long, Long> mergePositions(Map<Long, Long> baseline, List<CouponIssueMapper.Position> rows) {
+        var positions = new HashMap<>(baseline);
+        for (var row : rows) {
+            positions.merge(row.userId(), row.total(), Math::max);
+        }
+        return positions;
+    }
+
     private int admitBucketLocked(long template, int bucket, CouponTemplateBuckets buckets,
                                   Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
-                                  Map<Long, Long> baseline) {
-        var bucketRow = buckets.lockBucket(template, bucket);
-        if (bucketRow == null) {
-            throw new IllegalStateException("Missing coupon template bucket " + bucket);
+                                  Map<Long, Long> baseline, boolean lockBucketFirst) {
+        int requested = missing.size();
+        BucketRow bucketRow = null;
+        if (lockBucketFirst) {
+            bucketRow = buckets.lockBucket(template, bucket);
+            if (bucketRow == null) {
+                throw new IllegalStateException("Missing coupon template bucket " + bucket);
+            }
+        } else if (buckets.reserveQuota(template, bucket, requested) != 1) {
+            throw new RetryLockedAdmission();
         }
         var current = templates.findReadOnly(template);
         var now = LocalDateTime.now();
         var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
         if (unavailable != null) {
-            loadExisting(template, missing, outcomes);
+            if (!lockBucketFirst) {
+                throw new RetryLockedAdmission();
+            }
+            if (current != null) {
+                loadExisting(template, missing, outcomes);
+            }
             missing.keySet().forEach(key -> outcomes.put(key, new Outcome(null, new BizException(unavailable))));
             return 0;
         }
-        loadExisting(template, missing, outcomes);
-        if (missing.isEmpty()) {
-            return 0;
+        var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+        var issueRows = issues.positions(template, buyers);
+        if (!issueRows.isEmpty()) {
+            loadExisting(template, missing, outcomes);
+            if (!lockBucketFirst && missing.size() != requested) {
+                throw new RetryLockedAdmission();
+            }
+            if (missing.isEmpty()) {
+                return 0;
+            }
         }
-        long available = bucketRow.remaining();
-        Map<Long, Long> positions = positions(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList(), baseline);
-        var candidates = new ArrayList<CouponIssue>();
+        var positions = mergePositions(baseline, issueRows);
+        var eligible = new ArrayList<CouponIssue>(missing.size());
         for (var request : missing.values()) {
             var key = request.identity();
             long position = positions.getOrDefault(request.buyer(), 0L);
-            if (available <= 0 || position >= current.getPerUserLimit()) {
-                var reason = position >= current.getPerUserLimit() ? ResultCode.COUPON_LIMIT_EXCEEDED : ResultCode.COUPON_SOLD_OUT;
-                outcomes.put(key, new Outcome(null, new BizException(reason)));
+            if (position >= current.getPerUserLimit()) {
+                if (!lockBucketFirst) {
+                    throw new RetryLockedAdmission();
+                }
+                outcomes.put(key, new Outcome(null, new BizException(ResultCode.COUPON_LIMIT_EXCEEDED)));
                 continue;
             }
             var issue = candidate(current, request, now, Math.addExact(position, 1L));
-            candidates.add(issue);
-            outcomes.put(key, new Outcome(new Acceptance(issue, true), null));
+            eligible.add(issue);
             positions.put(request.buyer(), issue.userOrdinal());
-            available--;
         }
-        if (candidates.isEmpty()) {
+        if (eligible.isEmpty()) {
+            if (!lockBucketFirst) {
+                throw new RetryLockedAdmission();
+            }
             return 0;
         }
-        if (buckets.reserveQuota(template, bucket, candidates.size()) != 1) {
-            throw new IllegalStateException("Bucket quota exceeded during coupon admission");
+        List<CouponIssue> candidates;
+        long availableFloor;
+        if (!lockBucketFirst) {
+            if (eligible.size() != requested) {
+                throw new RetryLockedAdmission();
+            }
+            candidates = eligible;
+            availableFloor = candidates.size();
+        } else {
+            int remaining = Math.max(bucketRow.remaining(), 0);
+            int admitCount = Math.min(remaining, eligible.size());
+            candidates = eligible.subList(0, admitCount);
+            for (int i = admitCount; i < eligible.size(); i++) {
+                outcomes.put(keyOf(eligible.get(i)), new Outcome(null, new BizException(ResultCode.COUPON_SOLD_OUT)));
+            }
+            if (candidates.isEmpty()) {
+                return 0;
+            }
+            if (buckets.reserveQuota(template, bucket, candidates.size()) != 1) {
+                throw new IllegalStateException("Bucket quota exceeded during coupon admission");
+            }
+            availableFloor = remaining;
+        }
+        for (var issue : candidates) {
+            outcomes.put(keyOf(issue), new Outcome(new Acceptance(issue, true), null));
         }
         persist(candidates);
-        long beforeReserve = available + candidates.size();
-        long templateAvailable = Math.max(beforeReserve, (long) current.getTotal() - current.getReceived());
+        long templateAvailable = Math.max(availableFloor, (long) current.getTotal() - current.getReceived());
         reserveCandidates(candidates, current.getPerUserLimit(), templateAvailable);
         return candidates.size();
     }
@@ -780,11 +852,7 @@ public class CouponIssueLedger {
     }
 
     private Map<Long, Long> positions(long template, List<Long> users, Map<Long, Long> baseline) {
-        var positions = new HashMap<>(baseline);
-        for (var row : issues.positions(template, users)) {
-            positions.merge(row.userId(), row.total(), Math::max);
-        }
-        return positions;
+        return mergePositions(baseline, issues.positions(template, users));
     }
 
     private CouponIssue makeIssue(CouponClaimMessage message, String key, long ordinal) {
@@ -1056,7 +1124,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
-            int changed = confirmLocked(template, distinctIds, userById);
+            int changed = confirmPendingIssues(template, distinctIds, userById, true);
             if (changed != distinctIds.size()) {
                 var proof = byId(distinctIds);
                 if (proof.size() == distinctIds.size() && proof.values().stream().allMatch(row -> row.templateId() == template)) {
@@ -1138,11 +1206,13 @@ public class CouponIssueLedger {
                 if (templates.incrReceivedBy(template, ids.size()) != 1) {
                     throw new OptimisticConfirmFallback();
                 }
-                int updated = confirmLocked(template, ids, userById);
+                if (!tryCreditBucketConfirmations(template, ids, ids.size(), userById)) {
+                    throw new OptimisticConfirmFallback();
+                }
+                int updated = confirmPendingIssues(template, ids, userById, false);
                 if (updated != ids.size()) {
                     throw new OptimisticConfirmFallback();
                 }
-                creditBucketConfirmations(template, ids, updated, userById);
                 return updated;
             });
             recordOptimisticConfirmHit(changed);
@@ -1181,7 +1251,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
-            int changed = confirmLocked(template, ids, userById);
+            int changed = confirmPendingIssues(template, ids, userById, true);
             if (changed != ids.size()) {
                 var proof = byId(ids);
                 if (proof.size() != ids.size() || proof.values().stream().anyMatch(row -> row.templateId() != template)) {
@@ -1200,35 +1270,54 @@ public class CouponIssueLedger {
         });
     }
 
-    private int confirmLocked(long template, List<Long> ids, Map<Long, Long> userById) {
+    private int confirmPendingIssues(long template, List<Long> ids, Map<Long, Long> userById, boolean lockBuckets) {
         if (hasStripedBuckets()) {
-            var users = ids.stream().map(userById::get).toList();
-            if (users.contains(null)) {
-                throw new DataIntegrityViolationException("Missing coupon confirmation identity");
+            var users = confirmationUsers(ids, userById, ids.size());
+            if (lockBuckets) {
+                templateBuckets.lockForConfirmation(template, users);
             }
-            templateBuckets.lockForConfirmation(template, users);
         }
         return issues.confirm(template, ids);
     }
 
+    private List<Long> confirmationUsers(List<Long> ids, Map<Long, Long> userById, int expected) {
+        if (userById == null || userById.isEmpty()) {
+            throw new DataIntegrityViolationException("Missing coupon confirmation identity");
+        }
+        var users = new ArrayList<Long>(ids.size());
+        for (Long id : ids) {
+            Long userId = userById.get(id);
+            if (userId == null) {
+                throw new DataIntegrityViolationException("Missing coupon confirmation identity");
+            }
+            users.add(userId);
+        }
+        if (users.size() != expected) {
+            throw new DataIntegrityViolationException("Missing coupon confirmation identity");
+        }
+        return users;
+    }
+
+    private boolean tryCreditBucketConfirmations(long template, List<Long> ids, int changed, Map<Long, Long> userById) {
+        if (changed <= 0) {
+            return true;
+        }
+        CouponTemplateBuckets buckets = templateBuckets;
+        if (buckets == null || !buckets.enabled()) {
+            return true;
+        }
+        return buckets.tryConfirmByUsers(template, confirmationUsers(ids, userById, changed));
+    }
+
     private void creditBucketConfirmations(long template, List<Long> ids, int changed, Map<Long, Long> userById) {
-        if (changed <= 0 || userById == null || userById.isEmpty()) {
+        if (changed <= 0) {
             return;
         }
         CouponTemplateBuckets buckets = templateBuckets;
         if (buckets == null || !buckets.enabled()) {
             return;
         }
-        var users = new ArrayList<Long>(ids.size());
-        for (Long id : ids) {
-            Long userId = userById.get(id);
-            if (userId != null) {
-                users.add(userId);
-            }
-        }
-        if (users.size() == changed) {
-            buckets.confirmByUsers(template, users);
-        }
+        buckets.confirmByUsers(template, confirmationUsers(ids, userById, changed));
     }
 
     public List<CouponIssue> lease(int size) {

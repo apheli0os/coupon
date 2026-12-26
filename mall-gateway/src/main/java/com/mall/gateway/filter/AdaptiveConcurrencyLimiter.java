@@ -48,6 +48,8 @@ final class AdaptiveConcurrencyLimiter {
     private double latencyBeforeCut;
     private volatile double baselineNanos = Double.NaN;
     private volatile double successfulRate = Double.NaN;
+    private volatile long lastCut;
+    private volatile boolean hasCut;
 
     AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock) {
         this.policy = policy;
@@ -139,6 +141,14 @@ final class AdaptiveConcurrencyLimiter {
     int limit() {
         rotate(clock.getAsLong());
         return currentLimit(admissionState.get());
+    }
+
+    int intakePercent() {
+        int limit = limit();
+        if (!hasCut || limit >= policy.initial() || (clock.getAsLong() - lastCut) / windowNanos >= 2) {
+            return 100;
+        }
+        return Math.max(25, (int) (100L * limit / policy.initial()));
     }
 
     int inFlight() {
@@ -285,6 +295,8 @@ final class AdaptiveConcurrencyLimiter {
         int limit = currentLimit(admissionState.get());
         long reduced = urgent ? limit * 4L / 5 : limit * 9L / 10;
         setLimit(Math.max(policy.minimum(), (int) reduced));
+        lastCut = clock.getAsLong();
+        hasCut = true;
         latencyBeforeCut = mean;
         growthCooldown = 0;
         healthyWindows = 0;

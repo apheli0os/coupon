@@ -3,6 +3,7 @@ package com.mall.coupon.service.impl;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponTemplateBucketMapper;
+import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketDelta;
 import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketRow;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -222,9 +223,9 @@ public final class CouponTemplateBuckets {
                 return available;
             }
             BucketRow richest = null;
-            for (var row : rows) {
-                if (row.bucketId() != targetBucket && row.remaining() > 0
-                        && (richest == null || row.remaining() > richest.remaining())) {
+            for (int offset = 1; offset < rows.size(); offset++) {
+                var row = rows.get((targetBucket + offset) % rows.size());
+                if (row.remaining() > 0 && isBetterDonor(row, richest)) {
                     richest = row;
                 }
             }
@@ -241,9 +242,22 @@ public final class CouponTemplateBuckets {
         });
     }
 
+    private static boolean isBetterDonor(BucketRow candidate, BucketRow current) {
+        if (current == null || candidate.remaining() > current.remaining()) {
+            return true;
+        }
+        return candidate.remaining() == current.remaining() && candidate.issued() < current.issued();
+    }
+
     public void confirmByUsers(long templateId, Collection<Long> userIds) {
+        if (!tryConfirmByUsers(templateId, userIds)) {
+            throw new IllegalStateException("Bucket confirmation exceeds issuance");
+        }
+    }
+
+    public boolean tryConfirmByUsers(long templateId, Collection<Long> userIds) {
         if (!enabled() || userIds == null || userIds.isEmpty()) {
-            return;
+            return true;
         }
         var perBucket = new TreeMap<Integer, Integer>();
         for (Long userId : userIds) {
@@ -251,13 +265,24 @@ public final class CouponTemplateBuckets {
                 perBucket.merge(bucketOf(userId), 1, Integer::sum);
             }
         }
-        for (var entry : perBucket.entrySet()) {
-            int bucketId = entry.getKey();
-            int delta = entry.getValue();
-            if (delta > 0 && buckets.confirmIssued(templateId, bucketId, delta) == 0) {
-                throw new IllegalStateException("Bucket confirmation exceeds issuance");
-            }
+        if (perBucket.isEmpty()) {
+            return true;
         }
+        int updated;
+        int expected;
+        if (perBucket.size() == 1) {
+            var entry = perBucket.entrySet().iterator().next();
+            expected = 1;
+            updated = buckets.confirmIssued(templateId, entry.getKey(), entry.getValue());
+        } else {
+            var deltas = new ArrayList<BucketDelta>(perBucket.size());
+            for (var entry : perBucket.entrySet()) {
+                deltas.add(new BucketDelta(entry.getKey(), entry.getValue()));
+            }
+            expected = deltas.size();
+            updated = buckets.confirmIssuedBatch(templateId, deltas);
+        }
+        return updated == expected;
     }
 
     public List<BucketRow> listBuckets(long templateId) {
