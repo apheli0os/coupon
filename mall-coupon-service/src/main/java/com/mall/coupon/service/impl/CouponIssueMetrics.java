@@ -42,6 +42,7 @@ public final class CouponIssueMetrics {
         Gauge.builder("mall.coupon.issue.sample.timestamp.seconds", this, view -> view.sampledAt).register(registry);
         for (var outcome : List.of("accepted", "key_reused", "delivered", "replayed", "conflict", "dispatch_failed",
                 "cleanup_failed", "recovery_error", "retry", "sampling_error", "reindexed", "throttled", "sentinel_rejected",
+                "linger_target", "linger_deadline", "linger_interrupted",
                 "admission_overflow", "admission_timeout", "admission_split", "admission_wallet_failed", "shard_failed",
                 "confirmation_clock_deferred", "confirmation_clock_rescheduled", "recovery_clock_rescheduled")) {
             counters.put(outcome, registry.counter("mall.coupon.issue.operations", "outcome", outcome));
@@ -125,6 +126,14 @@ public final class CouponIssueMetrics {
             } catch (RuntimeException ignored) {
                 return;
             }
+        }
+    }
+
+    void observeBatchWait(String outcome, long start) {
+        observeWait("admission_linger", start);
+        try {
+            record(outcome, 1);
+        } catch (RuntimeException ignored) {
         }
     }
 

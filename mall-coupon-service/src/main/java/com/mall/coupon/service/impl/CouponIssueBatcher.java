@@ -26,7 +26,9 @@ public final class CouponIssueBatcher {
     private final CouponIssueLedger ledger;
     private final CouponIssueMetrics metrics;
     private final int batchSize;
+    private static final int EARLY_WAKE_SIZE = 8;
     private final int maxInflight;
+    private final int wakeSize;
     private final long queueTimeoutNanos;
     private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
     private volatile int bucketCount = 1;
@@ -47,6 +49,7 @@ public final class CouponIssueBatcher {
         this.metrics = metrics;
         this.batchSize = batchSize;
         this.maxInflight = maxInflight;
+        this.wakeSize = Math.min(EARLY_WAKE_SIZE, Math.min(batchSize, maxInflight));
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
     }
 
@@ -90,7 +93,7 @@ public final class CouponIssueBatcher {
             boolean interrupted = Thread.interrupted();
             try {
                 if (!interrupted && lingerNanos > 0) {
-                    interrupted = collect(laneKey, ticket, buckets);
+                    interrupted = collect(laneKey, ticket);
                 }
                 process(laneKey, buckets > 1, take(laneKey));
             } finally {
@@ -121,55 +124,45 @@ public final class CouponIssueBatcher {
             ticket.promote();
         }
         lane.addLast(ticket);
-        if (lane.size() == Math.min(batchSize, maxInflight) && lane.getFirst().filled != null) {
+        if (lane.size() == wakeSize && lane.getFirst().filled != null) {
             lane.getFirst().filled.countDown();
         }
         inflight++;
         return true;
     }
 
-    private boolean collect(LaneKey key, Ticket leader, int buckets) {
-        CountDownLatch filled = subscribe(key, leader, buckets);
+    private boolean collect(LaneKey key, Ticket leader) {
+        CountDownLatch filled = subscribe(key, leader);
         if (filled == null) {
             return false;
         }
         long start = System.nanoTime();
         try {
-            awaitFill(filled, leader.started);
+            boolean reached = awaitFill(filled, leader.started);
+            metrics.observeBatchWait(reached ? "linger_target" : "linger_deadline", start);
             return false;
         } catch (InterruptedException signal) {
+            metrics.observeBatchWait("linger_interrupted", start);
             return true;
-        } finally {
-            metrics.observeWait("admission_linger", start);
         }
     }
 
-    void awaitFill(CountDownLatch filled, long enqueued) throws InterruptedException {
-        long remaining = lingerNanos - (System.nanoTime() - enqueued);
-        if (remaining > 0) {
-            filled.await(remaining, TimeUnit.NANOSECONDS);
-        }
+    boolean awaitFill(CountDownLatch filled, long enqueued) throws InterruptedException {
+        long remaining = remainingBudget(enqueued);
+        return remaining > 0 && filled.await(remaining, TimeUnit.NANOSECONDS);
     }
 
-    private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader, int buckets) {
-        var lane = lanes.get(key);
-        if (lane.size() >= batchSize || inflight >= maxInflight || System.nanoTime() - leader.started >= lingerNanos) {
-            return null;
-        }
-        if (lane.size() == 1 && !hasSibling(key, buckets)) {
+    long remainingBudget(long enqueued) {
+        return lingerNanos - (System.nanoTime() - enqueued);
+    }
+
+    private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
+        int size = lanes.get(key).size();
+        if (size < 2 || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
             return null;
         }
         leader.filled = new CountDownLatch(1);
         return leader.filled;
-    }
-
-    private boolean hasSibling(LaneKey key, int buckets) {
-        for (int other = 0; other < buckets; other++) {
-            if (other != key.bucket() && lanes.containsKey(new LaneKey(key.template(), other))) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private synchronized List<Ticket> take(LaneKey laneKey) {

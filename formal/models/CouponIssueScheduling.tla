@@ -8,14 +8,16 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-VARIABLE window
+VARIABLE window, limit
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
-vars == <<work, window>>
+vars == <<work, window, limit>>
+WakeAt == IF limit <= 8 THEN limit ELSE 8
 Inflight == Members(queue) \cup Members(batch)
 Issued == Keys(creators)
 Ready == Issued \ (running \cup failed \cup delivered)
 
 Init ==
+  /\ limit \in BatchSize..MaxInflight
   /\ window = "idle"
   /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
   /\ running = {} /\ failed = {} /\ delivered = {} /\ result = "open"
@@ -38,7 +40,7 @@ Withdraw(j) ==
 Lead ==
   /\ window # "collect"
   /\ Len(batch) = 0 /\ Len(queue) > 0
-  /\ LET n == IF Len(queue) <= BatchSize THEN Len(queue) ELSE BatchSize
+  /\ LET n == IF Len(queue) <= limit THEN Len(queue) ELSE limit
      IN /\ batch' = SubSeq(queue, 1, n)
         /\ queue' = SubSeq(queue, n + 1, Len(queue))
   /\ UNCHANGED <<gateOwner, resolved, withdrawn, creators, running, failed, delivered, result, confirmWaiters, prefetchState, prefetched, shardReads>>
@@ -136,13 +138,13 @@ Drain ==
 
 OpenWindow ==
   /\ window = "idle" /\ Len(batch) = 0
-  /\ Len(queue) > 0 /\ Len(queue) < BatchSize /\ Cardinality(Inflight) < MaxInflight
+  /\ Len(queue) >= 2 /\ Len(queue) < WakeAt /\ Cardinality(Inflight) < MaxInflight
   /\ window' = "collect"
   /\ UNCHANGED work
 
 ExpireOrInterrupt ==
   /\ window = "collect"
-  /\ window' = "ready"
+  /\ window' \in {"deadline", "interrupted"}
   /\ UNCHANGED work
 
 WorkStep ==
@@ -154,23 +156,33 @@ WorkStep ==
   \/ AcquireConfirmGate \/ SplitDeferredTickets
   \/ Drain
 
-Next ==
+WindowStep ==
   \/ OpenWindow
   \/ ExpireOrInterrupt
   \/ /\ WorkStep
      /\ window' = IF Len(batch) = 0 /\ Len(batch') > 0 THEN "idle"
-                  ELSE IF window = "collect" /\ Len(queue') >= BatchSize THEN "ready"
+                  ELSE IF window = "collect" /\ Len(queue') >= WakeAt THEN "full"
                   ELSE window
+
+Next == WindowStep /\ UNCHANGED limit
+
+RequiresSameLaneDemand ==
+  [][window = "idle" /\ window' = "collect" => Len(queue) >= 2 /\ Len(queue) < WakeAt]_vars
 
 WindowBound ==
   /\ (window # "idle" => Len(batch) = 0 /\ Len(queue) > 0 /\ gateOwner # "admit")
-  /\ (window = "collect" => Len(queue) < BatchSize)
+  /\ (window = "collect" => Len(queue) < WakeAt)
+
+WakeReason ==
+  [][window = "collect" /\ window' # "collect" =>
+       IF Len(queue') >= WakeAt THEN window' = "full"
+       ELSE window' \in {"interrupted", "deadline"}]_vars
 
 WindowPreservesLeader ==
   [][window = "collect" => Head(queue) = Head(queue') /\ creators' = creators]_vars
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
-QueueBound == /\ Len(batch) <= BatchSize
+QueueBound == /\ Len(batch) <= limit
               /\ Len(queue) + Len(batch) = Cardinality(Inflight)
               /\ Cardinality(Inflight) <= MaxInflight
               /\ resolved \cap Inflight = {}
@@ -212,5 +224,5 @@ Joined == result # "open" =>
           /\ (result = "ack") = (failed = {})
           /\ gateOwner = "idle" /\ confirmWaiters = <<>>
 EventuallyDrained == <>(result \in {"ack", "retry"})
-BucketLaneIsolated == (gateOwner = "admit") => (Len(batch) > 0 /\ Cardinality(Members(batch)) <= BatchSize)
+BucketLaneIsolated == (gateOwner = "admit") => (Len(batch) > 0 /\ Cardinality(Members(batch)) <= limit)
 ====

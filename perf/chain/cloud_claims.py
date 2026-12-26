@@ -11,7 +11,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_profile as profile
 
-RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1600)
+RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600)
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
@@ -102,6 +102,12 @@ def linger_observation(payload, millis):
     return int(count)
 
 
+def verify_wakes(delta):
+    causes = [delta.get(k) for k in ('linger_target', 'linger_deadline', 'linger_interrupted')]
+    lab.require(all(n is not None and n >= 0 for n in causes)
+                and sum(causes) == delta.get('admission_linger'), 'Issuer wait outcomes do not reconcile')
+
+
 def validate_arm(workers, reads, linger, second):
     lab.require(sum([workers == 1, reads, linger > 0]) <= 1, 'Change only one issuance option')
     lab.require(second == (workers == 1 or reads or linger > 0), 'Unexpected port set')
@@ -155,6 +161,7 @@ class ClaimRunner(lab.Runner):
                           "'Innodb_row_lock_time','Innodb_data_written','Innodb_deadlocks')")
         counts = {line.split()[0]: int(line.split()[1]) for line in values.splitlines()}
         for key in ('accepted', 'delivered', 'conflict', 'dispatch_failed', 'sentinel_rejected', 'admission_overflow',
+                    'linger_target', 'linger_deadline', 'linger_interrupted',
                     'admission_timeout', 'admission_split', 'retry', 'shard_failed', 'cleanup_failed'):
             counts[key] = lab.value(coupon, 'mall_coupon_issue_operations_total', f'outcome="{key}"')
         counts.update(read_counters(coupon, self.flags))
@@ -235,7 +242,7 @@ class ClaimRunner(lab.Runner):
         after, finish, end, last = self.metrics()
         row['gateway_limits'] = [limit, last]
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
-        lab.require(row['delta']['admission_linger'] >= 0, 'Batch counter reset during stage')
+        verify_wakes(row['delta'])
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)

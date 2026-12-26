@@ -77,6 +77,9 @@ Next ==
   \/ Linger
   \/ Wake
 
+WakeKeepsPermit ==
+  [][waiting' < waiting => UNCHANGED <<active, rejection, inWindow>>]_vars
+
 WaitingUsesPermit == waiting \in 0..active["couponClaim"]
 
 RejectionPreservesPermits ==

@@ -95,3 +95,21 @@ class ClaimTest(unittest.TestCase):
         for payload in (report.replace(' 24', ' 0'), report.replace('admission_linger', 'other'), report.replace('17', '17.2')):
             with self.assertRaises(RuntimeError):
                 claims.linger_observation(payload, 24)
+
+    def test_one_thousand_requires_both_complete_windows(self):
+        steps = []
+
+        def drive(kind, rate, seconds):
+            steps.append((kind, rate, seconds))
+            return rate <= 1000
+
+        self.assertEqual(1000, claims.confirm_capacity(drive, lambda _: None))
+        self.assertIn(('probe', 1000, 30), steps)
+        self.assertEqual(('repeat', 1000, 60), steps[-1])
+
+    def test_wake_reasons_account_for_all_waits(self):
+        counters = dict(linger_target=7, linger_deadline=8, linger_interrupted=1, admission_linger=16)
+        claims.verify_wakes(counters)
+        for bad in (dict(linger_target=None), dict(linger_deadline=-1), dict(admission_linger=15)):
+            with self.assertRaises(RuntimeError):
+                claims.verify_wakes(counters | bad)

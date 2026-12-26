@@ -6,6 +6,7 @@ const accepted = user => ({ claimId: String(user), userCouponId: String(user), s
 const first = 800000000;
 
 test('only fixed cohorts with bounded arrivals are allowed', () => {
+  assert.doesNotThrow(() => validate(first, 1000, 60));
   for (const invalid of [[0, 25, 30], [first, 2500, 30], [first, 10, 90]]) {
     assert.throws(() => validate(...invalid));
   }
