@@ -120,6 +120,36 @@ def has_recorded_approval(runs: Iterator[dict], workflow_id: int, number: int, h
     )
 
 
+def owner_pull(pull: dict, repository: dict) -> bool:
+    owner = repository["owner"]
+    repository_id = repository.get("id")
+    return (owner["type"] == "User" and isinstance(repository_id, int) and repository_id > 0
+            and (pull.get("user") or {}).get("id") == owner["id"]
+            and (pull["head"].get("repo") or {}).get("id") == repository_id
+            and (pull["base"].get("repo") or {}).get("id") == repository_id
+            and pull["base"]["ref"] == "main")
+
+
+def owner_publication(github: GitHub, repository: dict, number: int, head: str, run_id: int) -> bool:
+    owner = repository["owner"]
+    workflow = github.get("/actions/workflows/high-risk-gate.yml")
+    if workflow["path"] != WORKFLOW_PATH:
+        raise GateError("Unexpected publication workflow.")
+    title = f"High-Risk Gate publication {number}/{head}"
+
+    def matches(run: dict) -> bool:
+        return (run["workflow_id"] == workflow["id"] and run["event"] == "pull_request"
+                and run["path"].partition("@")[0] == WORKFLOW_PATH and run["head_sha"] == head
+                and run["display_title"] == title and (run.get("actor") or {}).get("id") == owner["id"]
+                and (run.get("head_repository") or {}).get("id") == repository["id"])
+
+    if matches(github.get(f"/actions/runs/{run_id}")):
+        return True
+    runs = github.pages(f"/actions/workflows/{workflow['id']}/runs", "workflow_runs",
+                       event="pull_request", actor=owner["login"], head_sha=head)
+    return any(matches(run) for run in runs)
+
+
 def evaluate(github: GitHub, directory: Path, number: int, run_id: int, merge_sha: str) -> None:
     pull = github.get(f"/pulls/{number}")
     parents = git(directory, "log", "-1", "--format=%P", sha(merge_sha)).decode().split()
@@ -130,7 +160,15 @@ def evaluate(github: GitHub, directory: Path, number: int, run_id: int, merge_sh
         print("No high-risk paths changed.")
         return
 
-    owner = github.get("")["owner"]
+    repository = github.get("")
+    owner = repository["owner"]
+    if owner_pull(pull, repository) and owner_publication(github, repository, number, head, run_id):
+        current = github.get(f"/pulls/{number}")
+        if (not owner_pull(current, repository) or current["state"] != "open"
+                or [current["base"]["sha"], current["head"]["sha"]] != parents):
+            raise GateError("The pull request revision or source changed during evaluation.")
+        print("Verified the repository owner's publication of this high-risk revision.")
+        return
     label = latest_owner_label(pull, github.pages(f"/issues/{number}/events"), owner["id"])
     if label is None:
         raise GateError(f"Owner must apply {APPROVAL_LABEL} to the current revision.")

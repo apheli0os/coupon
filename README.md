@@ -239,7 +239,7 @@ Swagger UI：<http://localhost:8081/swagger-ui.html>（8082/8083 同理）
 - **流量保护。** 网关按用户限流，并按时延和积压反馈调整抢购并发；服务层使用 Sentinel。评估容量时同时看请求数、成功回执率、受理与可见 P99、窗口内落库数。[逐档原始数据](perf/chain/runs/capacity-9c5790f75948430abf0b9fd6f19ebad6.json)
 - **故障恢复。** 单主机 100 QPS 演练中强停一个订单实例，294 ms 时已从原网关读到旧订单，45.316 秒时幸存消费者持有全部分区。3,694 个成功回执均有订单，期间 4,489 次抢购返回 503。另一次 MySQL 三节点实验中，已预热 Hikari 池在原 Router 地址恢复写入用了 9.451 秒。[订单接管](perf/chain/runs/ha-69081a5cb66c4a67b903ab040c474bcd.json) · [MySQL 自动选主](docs/MySQL自动选主与客户端恢复.md)
 - **支付与对账。** 本地模拟渠道独立提交扣款或退款，订单服务处理通知，按订单核对渠道与商户两份账本。真实商户联调和多主机灾难恢复需要相应的外部环境。[模拟支付与退款](docs/模拟支付与退款.md)
-- **工程验证。** 先用 `python -B scripts/verify_changed.py --plan` 查看变更对应的检查，再运行同一命令并省略 `--plan`。本机复用输入一致的成功结果，`--fresh` 可强制重跑。发布脚本在提交前检查主线保护和候选内容，`-FullLocal` 保留完整离线验收。合并前由 [GitHub Actions](.github/workflows/ci.yml) 对当前版本执行全量单测、静态分析、覆盖率、TLA+、真实容器、前端、脚本和密钥检查。高风险文件继续要求所有者审批。详见[验证流程](docs/verification.md)。
+- **工程验证。** 先用 `python -B scripts/verify_changed.py --plan` 查看变更对应的检查，再运行同一命令并省略 `--plan`。本机复用输入一致的成功结果，`--fresh` 可强制重跑。发布脚本在提交前检查主线保护和候选内容，`-FullLocal` 保留完整离线验收。合并前由 [GitHub Actions](.github/workflows/ci.yml) 对当前版本执行全量单测、静态分析、覆盖率、TLA+、真实容器、前端、脚本和密钥检查。本仓库所有者发布到主线的 PR 在六项检查通过后默认自动合并，其他高风险来源保留人工审批。详见[验证流程](docs/verification.md)。
 
 ### 6.1 启用分库分表
 

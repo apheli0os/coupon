@@ -141,6 +141,62 @@ class ApprovalEventTest(unittest.TestCase):
         self.assertTrue(has_recorded_approval(iter([workflow_run(created=15)]), WORKFLOW_ID, PULL_NUMBER, HEAD, OWNER_ID, relabeled))
 
 
+class OwnerPublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.repo = {"id": REPOSITORY_ID, "owner": {"id": OWNER_ID, "type": "User", "login": "owner"}}
+        self.pull = pull_request(labeled=False)
+        self.pull["user"] = {"id": OWNER_ID}
+        self.pull["head"]["repo"] = {"id": REPOSITORY_ID}
+        self.run = {**workflow_run(), "display_title": f"High-Risk Gate publication {PULL_NUMBER}/{HEAD}",
+                    "head_repository": {"id": REPOSITORY_ID}}
+        self.final = copy.deepcopy(self.pull)
+        self.history = []
+
+    def evaluate_gate(self):
+        github = Mock()
+        pulls = iter([self.pull, self.final])
+        other = {"": self.repo, "/actions/workflows/high-risk-gate.yml": {"id": WORKFLOW_ID, "path": WORKFLOW_PATH},
+                 "/actions/runs/26": self.run}
+        github.get.side_effect = lambda path: next(pulls) if path == f"/pulls/{PULL_NUMBER}" else other[path]
+        github.pages.side_effect = lambda path, *args, **kwargs: iter(self.history if path.startswith("/actions/") else [])
+        with patch("high_risk_gate.git", return_value=f"{BASE} {HEAD}".encode()), patch(
+                "high_risk_gate.changed_high_risk_paths", return_value=[b".github/workflows/ci.yml"]):
+            evaluate(github, Path(), PULL_NUMBER, 26, MERGE)
+        return github
+
+    def test_same_repository_owner_publishes_without_applying_a_label(self):
+        self.evaluate_gate().pages.assert_not_called()
+
+    def test_metadata_event_reuses_only_the_matching_publication(self):
+        self.history = [copy.deepcopy(self.run)]
+        self.run["display_title"] = "High-Risk Gate"
+        self.evaluate_gate().pages.assert_called_once_with(
+            f"/actions/workflows/{WORKFLOW_ID}/runs", "workflow_runs", event="pull_request",
+            actor="owner", head_sha=HEAD)
+        self.history[0]["head_sha"] = NEW_HEAD
+        with self.assertRaises(GateError):
+            self.evaluate_gate()
+
+    def test_fork_wrong_author_destination_or_deleted_repository_requires_review(self):
+        for key, value in [("user", {"id": 123}), ("head", {"sha": HEAD, "repo": {"id": 456}}),
+                           ("head", {"sha": HEAD, "repo": None}), ("base", {**self.pull["base"], "ref": "develop"})]:
+            with self.subTest(key=key, value=value), patch.dict(self.pull, {key: value}), self.assertRaises(GateError):
+                self.evaluate_gate()
+
+    def test_head_repository_actor_and_workflow_must_all_match(self):
+        for key, value in [("actor", {"id": 88}), ("head_repository", {"id": 18}), ("event", "push"),
+                           ("workflow_id", 512), ("path", ".github/workflows/other.yml"),
+                           ("display_title", f"High-Risk Gate publication 44/{HEAD}"), ("head_sha", NEW_HEAD)]:
+            with self.subTest(key=key), patch.dict(self.run, {key: value}), self.assertRaises(GateError):
+                self.evaluate_gate()
+
+    def test_new_head_base_and_closed_pull_fail_during_check(self):
+        for key, value in [("state", "closed"), ("head", {**self.pull["head"], "sha": NEW_HEAD}),
+                           ("base", {**self.pull["base"], "sha": NEW_HEAD}), ("user", {"id": 789})]:
+            with self.subTest(key=key), patch.dict(self.final, {key: value}), self.assertRaises(GateError):
+                self.evaluate_gate()
+
+
 class GateTest(unittest.TestCase):
     def test_ordinary_fork_pr_passes_without_an_owner_label(self) -> None:
         github = Mock()
