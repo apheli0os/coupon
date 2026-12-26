@@ -628,6 +628,9 @@
     ]
   },
   "mall-order-service/src/main/java/com/mall": {
+    "order/config/OrderReadinessDrain.java": [
+      "OrderReadinessDrain"
+    ],
     "order/controller/OrderController.java": [
       "LocalChannelPayment",
       "OptionalCouponCheckout"

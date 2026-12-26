@@ -8,12 +8,14 @@ Existing == {"pay", "read"}
 Routes == NewWork \cup Existing
 vars == <<limit, age, cohort, shadow, inflight, action>>
 Capacity(r) == IF r = "pay" THEN limit ELSE 1
-Fresh == age < 2 /\ limit < 4
+Recovery(t) == IF t > 1 THEN (t - 1) * 25 ELSE 0
+Share(n,t) == IF n * 25 + Recovery(t) > 100 THEN 100 ELSE n * 25 + Recovery(t)
+Fresh == Share(limit,age) < 100
 Rejectable == Fresh /\ ~shadow /\ cohort # "allow"
 Busy == [r \in Routes |-> 0]
 
 Init ==
-    /\ limit = 4 /\ age = 2 /\ cohort = "absent" /\ shadow \in BOOLEAN
+    /\ limit = 4 /\ age = 4 /\ cohort = "absent" /\ shadow \in BOOLEAN
     /\ inflight = Busy /\ action = "initial"
 
 Reduce ==
@@ -26,7 +28,7 @@ Restore ==
     /\ UNCHANGED <<age, cohort, shadow, inflight>>
 
 Tick ==
-    /\ age' = IF age < 2 THEN age + 1 ELSE 2
+    /\ age' = IF age < 4 THEN age + 1 ELSE 4
     /\ cohort' = "absent" /\ action' = "tick"
     /\ UNCHANGED <<limit, shadow, inflight>>
 
@@ -56,8 +58,12 @@ Next ==
     \/ \E r \in Routes : Admit(r) \/ Finish(r) \/ Reject(r)
 
 Bounds ==
-    /\ limit \in 1..4 /\ age \in 0..2
+    /\ limit \in 1..4 /\ age \in 0..4
     /\ \A r \in Routes : inflight[r] \in 0..(IF r = "pay" THEN 4 ELSE 1)
+TimeRecovery ==
+    [][action' = "tick" => (Share(limit',age') >= Share(limit,age)
+        /\ Share(limit',age') <= Share(limit,age) + 25 /\ UNCHANGED inflight)]_vars
+RecoveryBound == Share(limit,age) \in 25..100 /\ (age = 4 => Share(limit,age) = 100)
 PaymentAndReadIsolation ==
     \A r \in Existing : inflight[r] < Capacity(r) => ENABLED Admit(r)
 NoStaleDenials ==

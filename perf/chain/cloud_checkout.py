@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
@@ -36,6 +37,7 @@ def listener_ports(second):
 
 SECOND_STACK = os.environ.get('CHECKOUT_SECOND_STACK') == 'true'
 PORTS, PEER_PORT, MYSQL_PORT, REDIS_PORT, BROKER_PORTS = listener_ports(SECOND_STACK)
+ORDER_DRAIN_MS = 3500
 LAB_PORTS = (*PORTS.values(), PEER_PORT, MYSQL_PORT, REDIS_PORT, *BROKER_PORTS)
 RATES = (5, 10, 20, 40, 80, 160, 320, 640)
 TARGET_RATES = (*RATES, 1280, 2560, 4000, 5120, 8192)
@@ -47,11 +49,14 @@ LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons':
 STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
 ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
 PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
-OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', 'creation-pair', *PRIORITY_RUNS)
+EFFICIENCY_RUNS = {'efficiency-control': 8, 'efficiency-workers': 2}
+PAIRED_STACKS = (*PRIORITY_RUNS, *EFFICIENCY_RUNS)
+EIGHT_LANE_RUNS = (*PAIRED_STACKS, 'creation-pair')
+OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', *EIGHT_LANE_RUNS)
 OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
 OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota', 'target', 'creation-pair', *STACKED_RUNS, *PRIORITY_RUNS)
+QUOTA_RUNS = ('gateway-quota', 'target', *STACKED_RUNS, *EIGHT_LANE_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
@@ -161,6 +166,20 @@ def value(text, name, *tags):
     return None
 
 
+def boot_plan(mode):
+    ramp = [('primer', 1, 20), ('primer', 3, 20)] if mode in PAIRED_STACKS else []
+    return [('single', 1, 1), *ramp, ('warmup', 3 if mode == 'replica' else 5, 20)]
+
+
+def drain_ready(mode, servers, busy, lag, healthy):
+    if lag != 0 or not healthy:
+        return False
+    if mode not in PAIRED_STACKS:
+        return True
+    cores = [busy.get('cpu' + number) for number in servers.split(',')]
+    return all(v is not None and 0 <= v <= 100 for v in cores) and sum(cores) <= 80 * len(cores)
+
+
 def compilation_flags(mode):
     require(mode in WORKLOADS, 'Unexpected measurement mode')
     return ['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1'] if mode in ('smoke', 'replica') else []
@@ -179,7 +198,7 @@ def compiler_ticks(pid):
 
 
 def layout_buckets(mode, lanes):
-    expected, buckets = (8, 8) if mode in (*PRIORITY_RUNS, 'creation-pair') else ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
+    expected, buckets = (8, 8) if mode in EIGHT_LANE_RUNS else ALL_LAYOUT_RUNS.get(mode, (lanes, lanes))
     require(lanes == expected and lanes in (1, 8), 'Inconsistent activity layout')
     return buckets
 
@@ -284,6 +303,32 @@ def priority_counters(payload, mode):
     return result
 
 
+def order_assignment(payload):
+    clients = {}
+    for line in payload.splitlines():
+        if not line.startswith('kafka_consumer_coordinator_assigned_partitions{'):
+            continue
+        match = re.search(r'\bclient_id="consumer-' + re.escape(GROUP) + r'-(\d+)"', line)
+        if match:
+            assigned = float(line.split()[-1])
+            require(assigned.is_integer() and assigned >= 0 and match[1] not in clients, 'Invalid order assignment')
+            clients[match[1]] = int(assigned)
+    return sorted(clients.values())
+
+
+def efficiency_options(options, service, mode):
+    if mode not in EFFICIENCY_RUNS:
+        return options
+    if service == 'coupon':
+        return [*options, '--mall.coupon.issue.delivery-grace-percent=50']
+    if service != 'order':
+        return options
+    setting = '--spring.kafka.listener.concurrency='
+    previous = [option for option in options if option.startswith(setting)]
+    require(previous == [setting + '8'], 'Unexpected reference concurrency')
+    return [setting + str(EFFICIENCY_RUNS[mode]) if option.startswith(setting) else option for option in options]
+
+
 def gateway_flags(mode):
     if mode not in GATEWAY_RUNS:
         return []
@@ -336,6 +381,22 @@ def verify_gateway_observation(row, mode):
                 'Unrepresentative combined quota cohort')
 
 
+def refusing_traffic(port):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/actuator/health/readiness', timeout=0.5):
+            return False
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code != 503:
+                return False
+            try:
+                return json.load(error).get('status') == 'OUT_OF_SERVICE'
+            except (ValueError, AttributeError, OSError):
+                return False
+    except OSError:
+        return False
+
+
 def replica_flags(service, name, port, lanes):
     options = [v for v in flags(service, lanes) if not v.startswith(('--server.port=', '--spring.kafka.listener.concurrency='))]
     options.extend([f'--server.port={port}', '--server.shutdown=graceful',
@@ -357,7 +418,8 @@ def replica_flags(service, name, port, lanes):
     options.extend(f'--spring.cloud.loadbalancer.eager-load.clients[{i}]=mall-{peer}-service'
                    for i, peer in enumerate(targets[service]))
     if service == 'order':
-        options.extend(['--spring.kafka.listener.concurrency=4', '--mall.order.payment.merchant-workers=2',
+        options.extend([f'--mall.order.readiness-drain-ms={ORDER_DRAIN_MS}',
+                        '--spring.kafka.listener.concurrency=4', '--mall.order.payment.merchant-workers=2',
                         '--mall.worker-id=' + {'order': '3', 'second': '13', 'returned': '14'}[name]])
     return options
 
@@ -380,9 +442,13 @@ def order_members(apps):
 
 def replica_evidence(rows, watch):
     expected = [{'order', 'second'}, {'order'}, {'order', 'returned'}]
-    if (len(rows) != 3 or watch.get('consecutive', 0) < 5 or watch.get('elapsed_ms', 0) < 30000
+    refused_at = watch.get('refusing_at_ms')
+    if (watch.get('uninterrupted') is not True or watch.get('failures') != {}
+            or not isinstance(refused_at, (int, float)) or not 0 <= refused_at <= watch.get('shutdown_ms', 0) - 1000
+            or watch.get('shutdown_ms', 0) < ORDER_DRAIN_MS
+            or len(rows) != 3 or watch.get('consecutive', 0) < 5 or watch.get('elapsed_ms', 0) < 30000
             or not 0 < watch.get('shutdown_ms', 0) < watch['elapsed_ms'] - 1500
-            or watch.get('seen', 0) < watch['consecutive']):
+            or watch.get('seen', 0) != watch['consecutive']):
         return False
     for row, active in zip(rows, expected):
         if set(row['replicas']) != active or not eligible(row) or row.get('scope') != 'journey':
@@ -414,6 +480,8 @@ class Runner:
         self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS) and mode != 'payment-paired'
         self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
         self.data['creation_pair'] = mode == 'creation-pair'
+        self.data['delivery_pair'] = mode in EFFICIENCY_RUNS
+        self.data['order_consumers'] = EFFICIENCY_RUNS.get(mode)
         self.data['posting_pair'] = mode == 'payment-paired'
         self.data['page_reads'] = mode in PAGE_RUNS
         self.data['optimized_pricing'] = mode in OPTIMIZED_PRICING_RUNS
@@ -442,7 +510,7 @@ class Runner:
         self.save()
 
     def save(self):
-        output = OUTPUT.with_name('checkout-control.json') if self.data['workload'] == 'priority-control' else OUTPUT
+        output = OUTPUT.with_name('checkout-control.json') if self.data['workload'] in ('priority-control', 'efficiency-control') else OUTPUT
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -532,7 +600,8 @@ class Runner:
         options = (replica_flags(service, name, port, self.lanes) if self.data['workload'] == 'replica'
                    else flags(service, self.lanes, self.data['buckets']))
         options.extend(pricing_flags(service, self.data['workload']))
-        if service == 'seckill' and self.data['creation_pair']:
+        options = efficiency_options(options, service, self.data['workload'])
+        if service == 'seckill' and (self.data['creation_pair'] or self.data['delivery_pair']):
             options.append('--mall.seckill.result.await-creation=true')
         if service == 'coupon' and self.data['await_delivery']:
             options.append('--mall.coupon.issue.await-delivery=true')
@@ -574,7 +643,13 @@ class Runner:
                     self.pids.pop('second')
                     start = time.monotonic()
                     victim.terminate()
-                    code = victim.wait(timeout=45)
+                    refused_at = None
+                    while time.monotonic() - start < ORDER_DRAIN_MS / 1000 and victim.poll() is None:
+                        if refusing_traffic(PEER_PORT):
+                            refused_at = round((time.monotonic() - start) * 1000, 3)
+                            break
+                        time.sleep(0.1)
+                    code = victim.wait(timeout=max(1, 45 - (time.monotonic() - start)))
                     require(code in (0, 143, -15), 'Order process did not shut down normally')
                     latency = round((time.monotonic() - start) * 1000, 3)
                     out, _ = observer.communicate(timeout=40)
@@ -583,10 +658,12 @@ class Runner:
                 finally:
                     stop_app(observer)
         observation['shutdown_ms'] = latency
+        observation['refusing_at_ms'] = refused_at
         observation['uninterrupted'] = not observation['failures']
+        observation['recovered'] = observation['consecutive'] >= 5
         self.data['withdrawal'] = observation
         self.save()
-        require(observation['consecutive'] >= 5, 'Ledger reads did not recover')
+        require(observation['recovered'], 'Ledger reads did not recover')
         self.settle('survivor')
 
     def check_apps(self):
@@ -605,6 +682,11 @@ class Runner:
         if self.data['workload'] == 'replica':
             for member, port in order_members(self.apps).items():
                 checks[member + '_ready'] = int(json.loads(fetch(port, 'health/readiness'))['status'] == 'UP')
+        if self.data['delivery_pair']:
+            expected = self.data['order_consumers']
+            assigned = order_assignment(fetch(PORTS['order'], 'prometheus'))
+            self.data['order_assignment'] = assigned
+            checks['order_assignments'] = int(assigned == [8 // expected] * expected)
         self.data['guards'] = checks
         return all(n == 1 for n in checks.values())
 
@@ -633,7 +715,7 @@ class Runner:
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
         counts.update(priority_counters(gateway, self.data['workload']))
-        if self.data['creation_pair']:
+        if self.data['creation_pair'] or self.data['delivery_pair']:
             seckill = fetch(PORTS['seckill'], 'prometheus')
             for outcome in ('direct', 'signalled', 'timeout', 'skipped'):
                 reading = value(seckill, 'mall_seckill_creation_read_total', f'outcome="{outcome}"')
@@ -649,6 +731,12 @@ class Runner:
                 hits = value(coupon, 'mall_checkout_optimization_hits_total', f'path="{path}"')
                 require(hits is not None, 'Missing coupon optimization counter')
                 counts['hits_' + path] = int(hits)
+        if self.data['delivery_pair']:
+            require(value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 50, 'Unexpected delivery grace rollout')
+            for result in ('selected', 'extended', 'delivered'):
+                count = value(coupon, 'mall_coupon_issue_receipt_grace_' + result + '_total')
+                require(count is not None and count >= 0, 'Missing delivery grace observation')
+                counts['grace_' + result] = int(count)
         if self.data['await_delivery']:
             for outcome in ('direct', 'notified', 'timeout'):
                 observed = value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
@@ -675,6 +763,8 @@ class Runner:
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)
             counts[key] = int(val)
+        if self.data['delivery_pair']:
+            require(order_assignment(order) == self.data['order_assignment'], 'Order partition assignments changed')
         if self.data['workload'] in OBSERVED_LAYOUTS:
             require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
                     'Unexpected guarded coupon setting')
@@ -716,6 +806,7 @@ class Runner:
                     CHECKOUT_AWAIT_DELIVERY=str(self.data['await_delivery']).lower(),
                     CHECKOUT_AWAIT_POSTING=str(self.data['await_posting']).lower(),
                     CHECKOUT_CREATION_PAIR=str(self.data['creation_pair']).lower(),
+                    CHECKOUT_DELIVERY_PAIR=str(self.data['delivery_pair']).lower(),
                     CHECKOUT_POSTING_PAIR=str(self.data['posting_pair']).lower(),
                     CHECKOUT_PAGE_MODE=self.data['workload'] if self.data['page_reads'] else '',
                     CHECKOUT_SCALE=str(self.data['workload'] == 'target').lower(),
@@ -1008,6 +1099,8 @@ class Runner:
         verify_gateway_observation(row, self.data['workload'])
         if self.data['creation_pair']:
             verify_creation_pair(row)
+        if self.data['delivery_pair']:
+            verify_delivery_pair(row)
         if self.data['page_reads']:
             verify_page_observations(row, self.data['workload'])
         if self.data['workload'] == 'replica':
@@ -1068,7 +1161,8 @@ class Runner:
             self.data.setdefault('drain_samples', {})[source] = samples
             if source == 'warmup':
                 self.data['warmup_drain'] = samples
-            consecutive = consecutive + 1 if lag == 0 and self.ready() else 0
+            ready = drain_ready(self.data['workload'], self.servers, busy, lag, lag == 0 and self.ready())
+            consecutive = consecutive + 1 if ready else 0
             if consecutive >= 3:
                 return
         raise RuntimeError('Warmup did not drain')
@@ -1080,8 +1174,7 @@ class Runner:
         check_lab_ports(LAB_PORTS, ephemeral, check_loopback)
         self.dependencies()
         self.launch()
-        schedule = [('single', 1, 1), ('warmup', 3 if mode == 'replica' else 5, 20)]
-        schedule += probe_plan(mode)
+        schedule = boot_plan(mode) + probe_plan(mode)
         if mode == 'target':
             self.data['objective'] = evaluate_goal([])
         for index, step in enumerate(schedule):
@@ -1090,7 +1183,7 @@ class Runner:
             row = self.measure(index, *step)
             if row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']:
                 break
-            if row['kind'] in ('probe', 'conditioning') and not row['steady']['eligible']:
+            if row['kind'] in ('probe', 'conditioning', 'primer') and not row['steady']['eligible']:
                 break
             if mode == 'replica' and index == 2:
                 self.withdraw_replica(row)
@@ -1101,7 +1194,11 @@ class Runner:
                 before = self.data['stages'][-2]
                 if before['rate'] == row['rate'] and meets_window(before):
                     break
-            if row['kind'] == 'warmup':
+            if row['kind'] == 'single' and mode in PAIRED_STACKS:
+                self.settle('cold')
+            elif row['kind'] == 'primer':
+                self.settle('primer-' + str(row['rate']))
+            elif row['kind'] == 'warmup':
                 self.settle()
             elif step[0] == 'conditioning' and schedule[index + 1][0] == 'probe':
                 self.settle('conditioning')
@@ -1134,7 +1231,7 @@ class Runner:
         if mode == 'replica':
             complete = replica_evidence(eligible_probes, self.data.get('withdrawal', {}))
             self.data['replica_evidence'] = complete
-            require(complete, 'Both order instances must capture and post before and after replacement')
+            require(complete, 'Handoff requires readiness withdrawal, uninterrupted reads and balanced capture and posting')
         self.data['measurement_valid'] = bool(accepted)
         self.data['passed'] = self.data['measurement_valid']
         self.save()
@@ -1166,6 +1263,26 @@ def capture_percent(mode):
     if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'warmed', 'replica', *GATEWAY_RUNS):
         return 100
     return 50 if mode == 'split' else 0
+
+
+def verify_delivery_pair(row):
+    arms = row['delivery_groups']
+    require(set(arms) == {'standard', 'extended'}, 'Missing delivery comparison')
+    for field in ('launched', 'paid'):
+        require(sum(arm[field] for arm in arms.values()) == row[field], 'Delivery cohort count mismatch')
+    require(sum(arm['lookups'] for arm in arms.values()) == row['requests'].get('receipt', 0), 'Extra receipt read mismatch')
+    for arm in arms.values():
+        require(0 <= arm['retried'] <= min(arm['lookups'], arm['launched']) and 0 <= arm['paid'] <= arm['launched']
+                and all((arm[label] or {}).get('count', 0) == arm['paid'] for label in ('coupon_ms', 'checkout_ms')),
+                'Inconsistent delivery samples')
+    if row['paid'] == row['planned']:
+        delta = row['delta']
+        expected = sum(uid % 100 * 37 % 100 < 50 for uid in range(row['first'], row['first'] + row['planned']))
+        require(0 <= delta['grace_delivered'] <= delta['grace_extended'] <= delta['grace_selected']
+                == arms['extended']['paid'] == expected, 'Unverified delivery grace assignments')
+        observed = sum(delta['creation_' + k] for k in ('direct', 'signalled', 'timeout', 'skipped'))
+        require(observed > 0 or row['kind'] != 'probe', 'No fresh order notification requests')
+        require(observed <= row['paid'], 'Extra order notification requests')
 
 
 def verify_creation_pair(row):
@@ -1262,7 +1379,7 @@ def probe_plan(mode):
         return [('probe', 3, 20)] * 3
     if mode in ('paired', 'split'):
         return [(kind, rate, 20) for rate in (5, 10, 20, 40, 80) for kind in ('bound', 'probe')]
-    if mode in (*PRIORITY_RUNS, 'creation-pair'):
+    if mode in EIGHT_LANE_RUNS:
         return [('conditioning', 5, 20)] * 4 + [
             ('probe', rate, seconds) for rate in (5, 10, 20, 40, 80, 160)
             for seconds in ((30, 60) if rate == 40 else (30,))]
@@ -1334,6 +1451,7 @@ def stage_summary(row):
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
                 recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
+                delivery_groups=row.get('delivery_groups'),
                 pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
                 intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
                                     for route in ('coupon-claim', 'seckill-buy')),
@@ -1367,6 +1485,8 @@ def publish_summary(data):
         lines.extend(['', '### Read continuity during a process withdrawal',
                       f"Successful reads {watch['seen']}, transport errors {sum(watch['failures'].values())}, "
                       f"longest observed interval {watch['max_success_gap_ms']} ms. "
+                      f"Refused readiness at {watch['refusing_at_ms']} ms. Recovered {watch['recovered']}, "
+                      f"uninterrupted {watch['uninterrupted']}. "
                       "Reads are excluded from transaction throughput. Write stages run on either side of withdrawal."])
     if 'objective' in data:
         goal = data['objective']
@@ -1385,7 +1505,7 @@ def main():
     parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
     parser.add_argument('--mode', choices=WORKLOADS, required=True)
     args = parser.parse_args()
-    require(SECOND_STACK == (args.mode == 'priority-on'), 'Unexpected checkout port set')
+    require(SECOND_STACK == (args.mode in ('priority-on', 'efficiency-workers')), 'Unexpected checkout port set')
     require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
             and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT
             and not os.getenv('DOCKER_HOST'), 'Requires an isolated GitHub-hosted Ubuntu runner')

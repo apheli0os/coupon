@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -136,6 +136,30 @@ test('a capture alone never completes a pending payment', async () => {
   await pay(mockPayment('PENDING'), '11', '88', () => n++);
   await assert.rejects(pay(mockPayment('PENDING', { payment_lookup: { orderId: '99' } }), '11', '88', () => n++), /ledger/);
   assert.equal(n, 2);
+});
+
+test('coupon grace arms account separately for read attempts and original buyer completions', () => {
+  const sample = graceTrials();
+  const perLane = Array(8).fill(0);
+  for (let user = 510000000; user < 510000200; user++) {
+    const name = gracePolicy(user);
+    const trial = sample[name];
+    trial.launched++;
+    if (name === 'extended') perLane[user % 8]++;
+    if (user % 5 === 0) {
+      trial.lookups += 2;
+      trial.retried++;
+    }
+    trial.timings.push({ couponVisible: 50, ready: 100, quote: 10, apply: 20, pay: 12, postingWait: 0,
+      postingRead: 10, other: 0, checkout: 152 });
+  }
+  assert.equal(graceSummary(sample).extended.paid, 100);
+  assert.equal(graceSummary(sample).standard.coupon_ms.p99, 50);
+  assert.equal(graceSummary(sample).standard.checkout_ms.p50, 152);
+  assert.ok(perLane.every(n => n === 12 || n === 13));
+  assert.equal(graceSummary(sample).extended.lookups + graceSummary(sample).standard.lookups, 80);
+  assert.equal(graceSummary(sample).extended.retried + graceSummary(sample).standard.retried, 40);
+  assert.throws(() => gracePolicy(-1), /invalid_buyer/);
 });
 
 test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {

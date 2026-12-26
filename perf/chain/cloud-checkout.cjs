@@ -394,6 +394,25 @@ function creationSummary(trials) {
   }]));
 }
 
+function gracePolicy(buyer) {
+  if (!Number.isSafeInteger(buyer) || buyer < 1) throw new Error('invalid_buyer');
+  return buyer % 100 * 37 % 100 < 50 ? 'extended' : 'standard';
+}
+
+function graceTrials() {
+  const arm = () => ({ launched: 0, lookups: 0, retried: 0, timings: [] });
+  return { standard: arm(), extended: arm() };
+}
+
+function graceSummary(trials) {
+  return Object.fromEntries(Object.entries(trials).map(([name, row]) => [name, {
+    launched: row.launched, paid: row.timings.length, lookups: row.lookups, retried: row.retried,
+    stages_ms: stageShares(row.timings),
+    coupon_ms: row.timings.length ? distribution(row.timings.map(t => t.couponVisible)) : null,
+    checkout_ms: row.timings.length ? distribution(row.timings.map(t => t.checkout)) : null,
+  }]));
+}
+
 function postingTrials() {
   const arm = () => ({ launched: 0, captured: 0, reads: 0, timings: [] });
   return { poll: arm(), signal: arm() };
@@ -422,6 +441,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const unconfirmed = [];
   const creation = process.env.CHECKOUT_CREATION_PAIR === 'true' ? creationTrials() : null;
   if (creation && prepared) throw new Error('invalid_creation_setup');
+  const grace = process.env.CHECKOUT_DELIVERY_PAIR === 'true' ? graceTrials() : null;
+  if (grace && (prepared || creation)) throw new Error('invalid_delivery_setup');
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
   const pageSamples = { separate: [], combined: [] };
@@ -437,6 +458,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
+    const enrollment = grace?.[gracePolicy(user)];
+    if (enrollment) enrollment.launched++;
+    let lookups = 0;
     const creationMode = creation ? readPolicy(user - first) : null;
     const arm = creation?.[creationMode];
     if (arm) arm.launched++;
@@ -456,6 +480,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       increment(result.requests, label);
       timeline.recordHttp();
       const before = performance.now();
+      if (enrollment && label === 'receipt') {
+        enrollment.lookups++;
+        if (++lookups === 1) enrollment.retried++;
+      }
       if (arm && label === 'result') {
         arm.reads++;
         if (args[0].endsWith('&awaitCreation=true')) arm.waited++;
@@ -466,6 +494,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
         if (arm && label === 'result') t.orderVisible = performance.now() - started;
+        if (enrollment && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
           t.postingRead += elapsed;
@@ -477,7 +506,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, creationMode === 'signal');
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, Boolean(grace) || creationMode === 'signal');
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -510,6 +539,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       successful.push(t);
       if (trial) trial.timings.push(t);
       if (arm) arm.timings.push(t);
+      if (enrollment) enrollment.timings.push(t);
       if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
       receipts.push(row);
       result.paid++;
@@ -555,6 +585,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
   if (creation) result.creation_groups = creationSummary(creation);
+  if (grace) result.delivery_groups = graceSummary(grace);
   if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
     key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
       posting_ms: rows.length ? distribution(rows.map(x => x.posting)) : null },
@@ -620,4 +651,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

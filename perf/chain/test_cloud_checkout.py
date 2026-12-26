@@ -1,4 +1,6 @@
+import io
 import unittest
+from urllib.error import HTTPError
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -6,7 +8,9 @@ from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_coun
 
 import cloud_profile as profile
 
-from cloud_checkout import PAGE_RUNS, verify_page_observations
+from cloud_checkout import ORDER_DRAIN_MS, refusing_traffic
+from cloud_checkout import PAGE_RUNS, verify_page_observations, boot_plan, drain_ready, PAIRED_STACKS
+from cloud_checkout import EFFICIENCY_RUNS, efficiency_options, order_assignment, verify_delivery_pair
 from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
 from cloud_checkout import LAYOUT_RUNS, STACKED_RUNS, layout_buckets, outbox_wake_delay_ms, preparation_rate, pricing_flags, verify_posting_pair
 from cloud_checkout import record_checks, gateway_flags, identity_counters, verify_gateway_observation
@@ -16,6 +20,53 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_paired_cold_start_preserves_the_original_workload_and_requires_idle_business_cores(self):
+        for mode in PAIRED_STACKS:
+            self.assertEqual([('single', 1, 1), ('primer', 1, 20), ('primer', 3, 20), ('warmup', 5, 20)], boot_plan(mode))
+            self.assertEqual([('conditioning', 5, 20)] * 4, probe_plan(mode)[:4])
+            busy = dict(cpu0=90, cpu1=80, cpu2=70, cpu3=99)
+            self.assertTrue(drain_ready(mode, '0,1,2', busy, 0, True))
+            self.assertFalse(drain_ready(mode, '0,1,2', busy, 1, True))
+            self.assertFalse(drain_ready(mode, '0,1,2', busy, 0, False))
+            self.assertFalse(drain_ready(mode, '0,1,2', dict(busy, cpu2=71), 0, True))
+            self.assertFalse(drain_ready(mode, '0,1,2', dict(busy, cpu0=None), 0, True))
+            self.assertFalse(drain_ready(mode, '0,1,2', dict(busy, cpu1=float('nan')), 0, True))
+        for mode in ('target', 'creation-pair', 'smoke'):
+            self.assertEqual([('single', 1, 1), ('warmup', 5, 20)], boot_plan(mode))
+        self.assertEqual([('single', 1, 1), ('warmup', 3, 20)], boot_plan('replica'))
+
+    def test_worker_experiment_only_changes_listener_count_and_checks_all_eight_partitions(self):
+        for mode, workers in EFFICIENCY_RUNS.items():
+            self.assertEqual(8, layout_buckets(mode, 8))
+            self.assertEqual(probe_plan('creation-pair'), probe_plan(mode))
+            self.assertEqual(gateway_flags('target'), gateway_flags(mode))
+            old = flags('order', 8)
+            expect = [o.replace('spring.kafka.listener.concurrency=8', 'spring.kafka.listener.concurrency=' + str(workers))
+                      for o in old]
+            self.assertEqual(expect, efficiency_options(old, 'order', mode))
+            self.assertEqual(['--mall.coupon.issue.delivery-grace-percent=50'], efficiency_options([], 'coupon', mode))
+            with self.assertRaises(RuntimeError):
+                efficiency_options([], 'order', mode)
+            values = ['kafka_consumer_coordinator_assigned_partitions{client_id="consumer-order-kafka-durable-v1-group-'
+                      + str(101 + n) + '",} ' + str(8.0 / workers) for n in range(workers)]
+            self.assertEqual([8 // workers] * workers, order_assignment('\n'.join(values)))
+            self.assertEqual([], order_assignment(values[0].replace('v1-group', 'v1-group-peer')))
+            with self.assertRaises(RuntimeError):
+                order_assignment('\n'.join(values + values[:1]))
+
+    def test_grace_requires_matched_wait_assignment_and_client_receipt_counts(self):
+        arm = dict(launched=50, paid=50, coupon_ms=dict(count=50), checkout_ms=dict(count=50), retried=10, lookups=12)
+        evidence = dict(creation_direct=10, creation_signalled=60, creation_skipped=0, creation_timeout=30,
+                        grace_selected=50, grace_extended=47, grace_delivered=43)
+        row = dict(delivery_groups=dict(standard=arm, extended=arm), planned=100, launched=100, paid=100, kind='probe',
+                   first=510000000, requests=dict(receipt=24), delta=evidence)
+        verify_delivery_pair(row)
+        for change in [dict(requests={}), dict(delta=dict(evidence, grace_delivered=48)),
+                       dict(delta=dict(evidence, grace_selected=51)), dict(delta=dict(evidence, creation_skipped=1)),
+                       dict(delivery_groups=dict(extended=arm, standard=dict(arm, retried=13)))]:
+            with self.assertRaises(RuntimeError):
+                verify_delivery_pair(dict(row, **change))
+
     def test_creation_pair_requires_balanced_clients_and_one_server_read_per_await(self):
         self.assertEqual(8, layout_buckets('creation-pair', 8))
         self.assertEqual(gateway_flags('target'), gateway_flags('creation-pair'))
@@ -418,6 +469,19 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual({}, record_checks(payload.replace('RecordCount', 'Private')))
         self.assertEqual({}, record_checks(payload.replace('mall-order-service', 'other')))
 
+    def test_direct_readiness_must_show_out_of_service_before_shutdown(self):
+        for code, body, expected in [(503, b'{"status":"OUT_OF_SERVICE"}', True), (503, b'{"status":"DOWN"}', False),
+                                     (503, b'not-json', False), (404, b'{"status":"OUT_OF_SERVICE"}', False)]:
+            reply = HTTPError('http://127.0.0.1:23184', code, 'readiness', {}, io.BytesIO(body))
+            with patch('urllib.request.urlopen', side_effect=reply):
+                self.assertEqual(expected, refusing_traffic(23184))
+        with patch('urllib.request.urlopen', side_effect=ConnectionError()):
+            self.assertFalse(refusing_traffic(23184))
+        with patch('urllib.request.urlopen'):
+            self.assertFalse(refusing_traffic(23184))
+        self.assertIn(f'--mall.order.readiness-drain-ms={ORDER_DRAIN_MS}', replica_flags('order', 'second', 23184, 8))
+        self.assertFalse(any('readiness-drain' in f for f in flags('order', 8)))
+
     def test_recovery_needs_fresh_postings_on_every_instance_and_ledger_recovery(self):
         def phase(*names):
             replicas = {name: dict(captures=60 // len(names), postings=60 // len(names)) for name in names}
@@ -425,8 +489,14 @@ class CloudCheckoutTest(unittest.TestCase):
                         verified_payments=60, missed_lag_samples=0, expiry_confirmed=True, audit_passed=True,
                         template_closed=True, steady=dict(eligible=True, effective_inflight=2), replicas=replicas)
         rows = [phase('order', 'second'), phase('order'), phase('order', 'returned')]
-        watch = dict(consecutive=8, elapsed_ms=30010, shutdown_ms=1420, seen=99)
+        watch = dict(consecutive=99, elapsed_ms=30010, shutdown_ms=4200, seen=99, failures={},
+                     uninterrupted=True, refusing_at_ms=120)
         self.assertTrue(replica_evidence(rows, watch))
+        self.assertFalse(replica_evidence(rows, watch | dict(uninterrupted=False, failures={'http_503_503': 1})))
+        self.assertFalse(replica_evidence(rows, watch | dict(failures={'http_503_503': 1})))
+        self.assertFalse(replica_evidence(rows, watch | dict(refusing_at_ms=None)))
+        self.assertFalse(replica_evidence(rows, watch | dict(refusing_at_ms=3400)))
+        self.assertFalse(replica_evidence(rows, watch | dict(shutdown_ms=1400)))
         self.assertFalse(replica_evidence(rows[:2], watch))
         self.assertFalse(replica_evidence(rows, watch | dict(consecutive=4)))
         self.assertFalse(replica_evidence(rows, watch | dict(shutdown_ms=30300)))

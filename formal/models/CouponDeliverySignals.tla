@@ -3,41 +3,43 @@ EXTENDS Naturals, FiniteSets
 Items == {1, 2}
 Keys == {<<1, 1, 1>>, <<1, 1, 2>>, <<1, 2, 1>>, <<2, 1, 1>>}
 Owner(id) == <<1, 1, id>>
-VARIABLES wallet, confirmed, waiting, sent, response, call
-vars == <<wallet, confirmed, waiting, sent, response, call>>
+VARIABLES wallet, confirmed, waiting, sent, response, call, admission, budget
+vars == <<wallet, confirmed, waiting, sent, response, call, admission, budget>>
+WaitBudget(spent) == IF spent < 150 THEN 250 - spent ELSE 100
 Init ==
   /\ wallet = {} /\ confirmed = {} /\ waiting = {} /\ sent = {}
-  /\ response = "none" /\ call \in Keys
+  /\ response = "none" /\ call \in Keys /\ budget = 0 /\ admission \in {0,75,150,300}
 
 Observe ==
   /\ response = "none"
   /\ waiting' = {call} /\ response' = "pending"
+  /\ budget' \in {100, WaitBudget(admission)} /\ UNCHANGED admission
   /\ UNCHANGED <<wallet, confirmed, sent, call>>
 
 Materialize(id) ==
   /\ wallet' = wallet \cup {id}
-  /\ UNCHANGED <<waiting, confirmed, sent, response, call>>
+  /\ UNCHANGED <<waiting, confirmed, sent, response, call, admission, budget>>
 
 Commit(batch, changed) ==
   /\ batch \subseteq wallet /\ changed \subseteq batch \ confirmed
   /\ confirmed' = confirmed \cup changed
   /\ sent' = IF Cardinality(changed) = Cardinality(batch)
              THEN sent \cup {Owner(id) : id \in batch} ELSE sent
-  /\ UNCHANGED <<wallet, waiting, response, call>>
+  /\ UNCHANGED <<wallet, waiting, response, call, admission, budget>>
 
 Notify ==
   /\ call \in waiting \cap sent
   /\ response' = "delivered" /\ waiting' = {}
-  /\ UNCHANGED <<wallet, confirmed, sent, call>>
+  /\ budget' = 0 /\ UNCHANGED <<wallet, confirmed, sent, call, admission>>
 
 Timeout ==
   /\ call \in waiting
   /\ waiting' = {} /\ response' = "lookup"
-  /\ UNCHANGED <<wallet, confirmed, sent, call>>
+  /\ budget' = 0 /\ UNCHANGED <<wallet, confirmed, sent, call, admission>>
 
 LoseNotification ==
   /\ sent' = {}
-  /\ UNCHANGED <<wallet, confirmed, response, waiting, call>>
+  /\ UNCHANGED <<wallet, confirmed, response, waiting, call, admission, budget>>
 
 Next ==
   \/ Observe \/ LoseNotification \/ Notify \/ Timeout
@@ -50,6 +52,10 @@ AfterCommitOnly ==
   /\ sent \subseteq {Owner(id) : id \in confirmed}
   /\ (response = "delivered" => call \in {Owner(id) : id \in confirmed})
 Bounded == waiting \subseteq {call} /\ (response = "pending") = (call \in waiting)
+GraceBound ==
+  /\ ((waiting = {}) = (budget = 0))
+  /\ (waiting # {} => budget \in 100..250)
+  /\ (budget > 100 => admission + budget <= 250)
 FallBackIsTerminal == [][response = "lookup" => response' = "lookup"]_vars
 EventuallyReleased == [](response = "pending" => <>(waiting = {}))
 ====
