@@ -1,14 +1,11 @@
 package com.mall.coupon.service.impl;
 
 import com.mall.coupon.domain.entity.UserCoupon;
-import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.sql.DataSource;
 import java.sql.PreparedStatement;
@@ -38,25 +35,23 @@ final class CouponWalletBatchWriter {
     }
 
     boolean enabled() {
-        return dataSource instanceof HikariDataSource pool && pool.getDataSource() == null
-                && pool.getDataSourceClassName() == null && pool.getJdbcUrl() != null
-                && pool.getJdbcUrl().startsWith("jdbc:mysql:");
+        return CouponBatchJdbc.supported(dataSource);
     }
 
     List<UserCoupon> insertAndRead(List<UserCoupon> rows) {
-        if (!enabled() || rows.isEmpty() || !TransactionSynchronizationManager.isActualTransactionActive()
-                || !TransactionSynchronizationManager.hasResource(dataSource)) {
-            throw new IllegalStateException("Coupon wallet insert requires the local transaction");
+        if (!enabled() || rows.isEmpty()) {
+            throw new IllegalArgumentException("Expected a nonempty MySQL wallet batch");
         }
+        CouponBatchJdbc.requireTransaction(dataSource);
         String sql = INSERT + VALUES + ("," + VALUES).repeat(rows.size() - 1);
         jdbc.update(sql, statement -> {
-            requireTransaction(statement);
+            CouponBatchJdbc.requireBound(dataSource, statement);
             bind(statement, rows);
         });
         bound.increment(rows.size());
         String ids = "(?" + ",?".repeat(rows.size() - 1) + ")";
         return jdbc.query(READ + ids + " AND id IN " + ids, statement -> {
-            requireTransaction(statement);
+            CouponBatchJdbc.requireBound(dataSource, statement);
             int index = 1;
             for (var row : rows) {
                 statement.setLong(index++, row.getUserId());
@@ -65,12 +60,6 @@ final class CouponWalletBatchWriter {
                 statement.setLong(index++, row.getId());
             }
         }, (result, index) -> read(result));
-    }
-
-    private void requireTransaction(PreparedStatement statement) throws SQLException {
-        if (!DataSourceUtils.isConnectionTransactional(statement.getConnection(), dataSource)) {
-            throw new IllegalStateException("Wallet connection differs from transaction");
-        }
     }
 
     private static UserCoupon read(ResultSet result) throws SQLException {

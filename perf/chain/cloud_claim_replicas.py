@@ -1,9 +1,12 @@
 import argparse
+import collections
 import json
 import os
 import select
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -74,13 +77,30 @@ def recovered(observation):
             and 0 <= observation['failures'] < observation['seen'])
 
 
+def sample_waits(stop, sql):
+    total = collections.Counter()
+    samples = 0
+    active = 0
+    while not stop.wait(1):
+        edges = profile.lock_wait_snapshot(sql)
+        samples += 1
+        if edges:
+            active += 1
+            total.update(edges)
+    return dict(samples=samples, with_waits=active, edges=dict(total))
+
+
 class Replicas(claims.ClaimRunner):
-    def __init__(self, stack, variant):
-        super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'standard')
+    def __init__(self, stack, variant, buckets=None):
+        lab.require(buckets is None or (variant == 'twin' and buckets in (1, 8)), 'Expected a paired issuer layout')
+        super().__init__(stack, buckets or 1, 2, False, 0, 75, None, 0, 'standard')
+        self.trace_locks = buckets is not None
         self.replicas = 1 if variant == 'single' else 2
         self.members = {'coupon': lab.PORTS['coupon']}
         self.data.update(variant='issuers-' + variant, issuer_replicas=self.replicas, worker_ids=[1],
                          connections_per_instance=16 // self.replicas, batch_size=64)
+        if self.trace_locks:
+            self.data['variant'] = 'stripes-' + str(buckets)
         self.first_stage = None
         self.issuer_environment = None
 
@@ -137,12 +157,26 @@ class Replicas(claims.ClaimRunner):
             self.first_stage = (row, first, driver, template)
         return super().audit_claims(row, first, driver, template)
 
+    def issue_traffic(self, row, first, rate, seconds):
+        if not self.trace_locks or row['kind'] == 'warmup':
+            return super().issue_traffic(row, first, rate, seconds)
+        stop = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            observer = pool.submit(sample_waits, stop, self.sql)
+            try:
+                return super().issue_traffic(row, first, rate, seconds)
+            finally:
+                stop.set()
+                row['lock_samples'] = observer.result(timeout=55)
+
     def stage(self, kind, rate, seconds):
         lab.require(self.ready(), 'Coupon assignments changed before stage')
         result = super().stage(kind, rate, seconds)
         row = self.data['stages'][-1]
         row['membership'] = self.data['membership']
         verify_route(row, list(self.members))
+        if result and self.trace_locks and kind != 'warmup':
+            lab.require(row['lock_samples']['samples'] >= seconds // 2, 'Insufficient database lock observations')
         lab.require(self.ready() and self.data['membership'] == row['membership'], 'Issuer disappeared during stage')
         self.save()
         return result
@@ -218,10 +252,11 @@ class Replicas(claims.ClaimRunner):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--layout', required=True, choices=('single', 'twin', 'handoff'))
+    parser.add_argument('--buckets', type=int, choices=(1, 8))
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = Replicas(stack, args.layout)
+        runner = Replicas(stack, args.layout, args.buckets)
         try:
             runner.run()
         except Exception as error:

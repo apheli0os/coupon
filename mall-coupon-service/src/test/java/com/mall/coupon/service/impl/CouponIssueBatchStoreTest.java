@@ -1,0 +1,106 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class CouponIssueBatchStoreTest {
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final HikariDataSource source = mock();
+    private final Connection connection = mock();
+    private final PreparedStatement statement = mock();
+    private final CouponIssueBatchStore store = new CouponIssueBatchStore(source, registry);
+    private final CouponIssueTransactions transactions = new CouponIssueTransactions(new DataSourceTransactionManager(source));
+    private final CouponIssue row = new CouponIssue(61, 17, 51, null, "same-key", 1, "{}", "demo", 0, false);
+
+    @AfterEach
+    void close() {
+        registry.close();
+    }
+
+    private void mysql() throws Exception {
+        when(source.getJdbcUrl()).thenReturn("jdbc:mysql://localhost/coupons");
+        when(source.getConnection()).thenReturn(connection);
+        when(connection.getAutoCommit()).thenReturn(true);
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        when(statement.getConnection()).thenReturn(connection);
+    }
+
+    @Test
+    void lookupKeepsPairsAndReturnsAllDurableReceiptFields() throws Exception {
+        mysql();
+        ResultSet result = mock();
+        when(statement.executeQuery()).thenReturn(result);
+        when(result.next()).thenReturn(true, false);
+        when(result.getLong("claim_id")).thenReturn(61L);
+        when(result.getLong("template_id")).thenReturn(17L);
+        when(result.getLong("user_id")).thenReturn(51L);
+        when(result.getLong("user_ordinal")).thenReturn(1L);
+        when(result.getString("payload")).thenReturn("{}");
+        when(result.getString("request_key")).thenReturn("same-key");
+        when(result.getString("trace_id")).thenReturn("demo");
+        var keys = List.of(new RequestKey(51, "same-key"), new RequestKey(52, "different-key"));
+        assertEquals(List.of(row), transactions.commit(() -> store.find(17, keys)));
+        verify(statement).setLong(1, 17L);
+        verify(statement).setLong(2, 51L);
+        verify(statement).setString(3, "same-key");
+        verify(statement).setLong(4, 52L);
+        verify(statement).setString(5, "different-key");
+        var sql = ArgumentCaptor.forClass(String.class);
+        verify(connection).prepareStatement(sql.capture());
+        assertFalse(sql.getValue().contains("same-key"));
+        assertEquals(5L, sql.getValue().chars().filter(c -> c == '?').count());
+        assertEquals(2, registry.get("mall.coupon.issue.ledger.lookups").counter().count());
+    }
+
+    @Test
+    void bindsMultiRowIdentityWithoutStartingAnIndependentTransaction() throws Exception {
+        mysql();
+        var other = new CouponIssue(62, 17, 52, 8L, "second", 1, "{}", "other", 0, false);
+        var rows = List.of(row, other);
+        assertThrows(IllegalStateException.class, () -> store.insert(rows));
+        when(statement.executeUpdate()).thenReturn(2);
+        assertEquals(2, transactions.commit(() -> store.insert(rows)).intValue());
+        verify(connection).commit();
+        verify(statement).setLong(1, 61L);
+        verify(statement).setObject(4, null);
+        verify(statement).setString(5, "same-key");
+        verify(statement).setLong(9, 62L);
+        verify(statement).setObject(12, 8L);
+        verify(statement).setString(13, "second");
+        verify(statement).setString(15, "{}");
+        verify(statement).setString(16, "other");
+        assertEquals(2, registry.get("mall.coupon.issue.ledger.inserts").counter().count());
+    }
+
+    @Test
+    void neverRunsOnUnresolvedRoutingOrAnotherConnection() throws Exception {
+        assertFalse(store.enabled());
+        assertThrows(IllegalArgumentException.class, () -> store.find(17, List.of()));
+        assertThrows(IllegalArgumentException.class, () -> store.insert(List.of(row)));
+        mysql();
+        when(statement.getConnection()).thenReturn(mock(Connection.class));
+        assertThrows(IllegalStateException.class, () -> transactions.commit(() -> store.insert(List.of(row))));
+        verify(statement, never()).executeUpdate();
+        verify(connection).rollback();
+    }
+}

@@ -99,6 +99,37 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void internallyGeneratedKeysRetainMapperSemanticsForTheWholeBatch() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        var internal = new Request(12, "!legacy", "unkeyed");
+        var result = ledger.acceptBatch(17, List.of(first, internal));
+        assertTrue(result.get(0).result().created());
+        assertTrue(result.get(1).result().created());
+        verify(issues).insert(anyList());
+        verify(issues, times(2)).requests(eq(17L), anyList());
+        verify(store, never()).insert(anyList());
+        verify(store, never()).find(eq(17L), anyList());
+    }
+
+    @Test
+    void preparedLookupRechecksUnderLockAndNeverAcknowledgesAShortInsert() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        var keys = List.of(new RequestKey(11, "alpha"), new RequestKey(12, "alpha"));
+        when(store.find(17, keys)).thenReturn(List.of());
+        when(store.insert(anyList())).thenReturn(1);
+        assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                () -> ledger.acceptBatch(17, List.of(first, duplicate, second)));
+        verify(store, times(2)).find(17, keys);
+        verify(store).insert(anyList());
+        verify(issues, never()).insert(anyList());
+        verifyNoInteractions(holds);
+    }
+
+    @Test
     void slowWalletReadDoesNotHoldUpDeliveryAndAdmissionRechecksQuotaUnderLock() throws Exception {
         var entered = new CountDownLatch(1);
         var resume = new CountDownLatch(1);

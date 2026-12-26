@@ -47,36 +47,40 @@ public class CouponIssueShardingTest {
 
     private void exercise(boolean mysql) throws Exception {
         try (var fixture = new IssueShardFixture(mysql)) {
-            legacy(fixture, 101, 13, 3, -1, 1, false);
-            legacy(fixture, 102, 9, 3, 0, 1, false);
-            for (int round = 0; round < 3; round++) {
-                legacy(fixture, 200 + round, 13, 3, 0, 2, false);
-                legacy(fixture, 300 + round, 13, 3, 1, 1, false);
-                legacy(fixture, 400 + round, 13, 1, 1, 1, false);
-            }
-            legacy(fixture, 501, 13, 1, 0, 1, true);
-            legacy(fixture, 502, 13, 1, 1, 1, true);
-            legacy(fixture, 503, 13, 1, 0, 2, true);
-            mixedReplay(fixture);
-            duplicateOwner(fixture);
-            concurrentRequests(fixture);
-            partialRecovery(fixture);
-            walletCommitAckLostBeforeIssuanceConfirmation(fixture);
-            ambiguousAcceptance(fixture);
-            replayConflict(fixture);
-            recoverFromSql(fixture);
-            batchAdmission(fixture);
-            rejectWithoutHoldingQuota(fixture);
-            assertEquals(0, fixture.issues.outstanding());
-            assertEquals(0, fixture.issues.oldestMillis());
-            assertNull(fixture.issues.sampleBacklog().oldestClaimId());
-            stockRecovery(fixture.operations);
-            assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(), assertThrows(BizException.class,
-                    () -> fixture.ledger.confirm(999999, List.of(1L))).getCode());
-            if (mysql) {
-                compareReceiptReads(fixture.ledger);
-                compareConfirmationLocks(fixture);
-            }
+            exercise(fixture, mysql);
+        }
+    }
+
+    private void exercise(IssueShardFixture fixture, boolean mysql) throws Exception {
+        legacy(fixture, 101, 13, 3, -1, 1, false);
+        legacy(fixture, 102, 9, 3, 0, 1, false);
+        for (int round = 0; round < 3; round++) {
+            legacy(fixture, 200 + round, 13, 3, 0, 2, false);
+            legacy(fixture, 300 + round, 13, 3, 1, 1, false);
+            legacy(fixture, 400 + round, 13, 1, 1, 1, false);
+        }
+        legacy(fixture, 501, 13, 1, 0, 1, true);
+        legacy(fixture, 502, 13, 1, 1, 1, true);
+        legacy(fixture, 503, 13, 1, 0, 2, true);
+        mixedReplay(fixture);
+        duplicateOwner(fixture);
+        concurrentRequests(fixture);
+        partialRecovery(fixture);
+        walletCommitAckLostBeforeIssuanceConfirmation(fixture);
+        ambiguousAcceptance(fixture);
+        replayConflict(fixture);
+        recoverFromSql(fixture);
+        batchAdmission(fixture);
+        rejectWithoutHoldingQuota(fixture);
+        assertEquals(0, fixture.issues.outstanding());
+        assertEquals(0, fixture.issues.oldestMillis());
+        assertNull(fixture.issues.sampleBacklog().oldestClaimId());
+        stockRecovery(fixture.operations);
+        assertEquals(ResultCode.COUPON_TEMPLATE_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                () -> fixture.ledger.confirm(999999, List.of(1L))).getCode());
+        if (mysql) {
+            compareReceiptReads(fixture.ledger);
+            compareConfirmationLocks(fixture);
         }
     }
 
@@ -215,9 +219,9 @@ public class CouponIssueShardingTest {
         assertEquals(0, f.issues.pending(512));
     }
 
-    public static void verifyWalletReplay(int port, String serverId, String password) throws Exception {
+    public static void verifyPhysicalRouting(int port, String serverId, String password) throws Exception {
         try (var fixture = new IssueShardFixture(port, serverId, "root", password)) {
-            walletCommitAckLostBeforeIssuanceConfirmation(fixture);
+            new CouponIssueShardingTest().exercise(fixture, true);
         }
     }
 

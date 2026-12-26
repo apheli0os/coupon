@@ -116,6 +116,12 @@ final class IssueShardFixture implements AutoCloseable {
         snapshots = new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules());
         metrics = new CouponIssueMetrics(counters);
         ledger = new CouponIssueLedger(templates, issues, wallet, holds, snapshots, tx, generator, metrics, claims);
+        var store = new CouponIssueBatchStore(logical, counters);
+        var writer = new CouponWalletBatchWriter(logical, counters);
+        assertFalse(store.enabled());
+        assertFalse(writer.enabled());
+        ledger.attachBatchStore(store);
+        wallet.configureWriter(writer);
         delivery = new CouponIssueDelivery(ledger, wallet, snapshots, holds, claims, cache,
                 mock(), issues, metrics, executor);
         var handler = new CouponClaimConsumer(coupons, mock(LuaScriptExecutor.class), claims, delivery);

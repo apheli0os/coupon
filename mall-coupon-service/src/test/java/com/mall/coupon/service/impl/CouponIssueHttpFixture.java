@@ -15,6 +15,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
@@ -165,6 +166,62 @@ public final class CouponIssueHttpFixture {
             assertEquals(1L, wallets.countByTemplate(template));
             assertEquals(0L, issues.pending(template));
         } finally {
+            cleanup(template);
+        }
+    }
+
+    public void verifyPreparedLedger() {
+        var data = new CouponTemplateCreateDTO();
+        data.setName("Bound issue keys");
+        data.setType(1);
+        data.setDiscountValue(new BigDecimal("1.50"));
+        data.setTotal(3);
+        data.setPerUserLimit(2);
+        data.setStartTime(LocalDateTime.now().minusHours(2));
+        data.setEndTime(LocalDateTime.now().plusDays(2));
+        long template = templates.create(data);
+        var registry = new SimpleMeterRegistry();
+        try {
+            templates.publish(template);
+            var store = new CouponIssueBatchStore(context.getBean(javax.sql.DataSource.class), registry);
+            assertTrue(store.enabled());
+            var ids = context.getBean(IdGenerator.class);
+            var prior = new CouponIssue(ids.nextId(), template, 13013, null, "q", 1, "{}", "rollback", 0, false);
+            var single = List.of(new RequestKey(13013, "q"));
+            new TransactionTemplate(context.getBean(PlatformTransactionManager.class)).executeWithoutResult(status -> {
+                assertEquals(1, store.insert(List.of(prior)));
+                assertEquals(List.of(prior), store.find(template, single));
+                status.setRollbackOnly();
+            });
+            assertTrue(store.find(template, single).isEmpty());
+            var ledger = new CouponIssueLedger(totals, issues, context.getBean(CouponIssueWallet.class),
+                    context.getBean(CouponIssueHolds.class), context.getBean(CouponIssueSnapshot.class),
+                    context.getBean(CouponIssueTransactions.class), ids, context.getBean(CouponIssueMetrics.class),
+                    context.getBean(CouponClaimReservations.class));
+            ledger.attachBatchStore(store);
+            var batch = List.of(new Request(13013, "q", "first"), new Request(13013, "Q", "case"),
+                    new Request(13014, "q", "other"), new Request(13013, "q", "repeat"));
+            var answers = ledger.acceptBatch(template, batch);
+            var created = answers.stream().map(CouponIssueLedger.Outcome::result)
+                    .filter(CouponIssueLedger.Acceptance::created).map(CouponIssueLedger.Acceptance::issue).toList();
+            assertEquals(3, created.size());
+            assertEquals(created.get(0), answers.get(3).result().issue());
+            assertEquals(1, store.find(template, List.of(new RequestKey(13013, "Q"), new RequestKey(13014, "Q"))).size());
+            assertEquals(created.get(0).claimId(), issues.request(template, 13013, "q").claimId());
+            context.getBean(CouponIssueDelivery.class).recover(created);
+            var replay = ledger.acceptBatch(template, batch);
+            for (int index = 0; index < replay.size(); index++) {
+                var response = replay.get(index).result();
+                assertFalse(response.created());
+                assertTrue(response.issue().delivered());
+                assertEquals(answers.get(index).result().issue().claimId(), response.issue().claimId());
+            }
+            assertEquals(3, totals.selectById(template).getReceived());
+            assertEquals(3, wallets.countByTemplate(template));
+            assertEquals(0L, issues.pending(template));
+            assertEquals("0", redis.opsForValue().get(RedisKey.couponStock(template)));
+        } finally {
+            registry.close();
             cleanup(template);
         }
     }

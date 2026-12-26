@@ -15,7 +15,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-replicas, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-stripes, claims-replicas, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
 
@@ -35,8 +35,12 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
+            inputs.mode == 'claims-stripes' &&
+            '[{"mode":"claims-stripes","lanes":1,"order":"shared-first"},{"mode":"claims-stripes","lanes":8,"order":"striped-first"}]' ||
             (inputs.mode == 'claims-replicas' || contains(github.event.pull_request.body, '[checkout-claims-replicas]')) &&
             '[{"mode":"claims-replicas","lanes":1,"order":"single-first"},{"mode":"claims-replicas","lanes":1,"order":"twin-first"},{"mode":"claims-replicas","lanes":1,"order":"handoff"},{"mode":"smoke","lanes":1}]' ||
+            (inputs.mode == 'claims-ledger' || contains(github.event.pull_request.body, '[checkout-claims-ledger]')) &&
+            '[{"mode":"claims-ledger","lanes":1,"order":"mapper-first"},{"mode":"claims-ledger","lanes":1,"order":"prepared-first"},{"mode":"smoke","lanes":1},{"mode":"issuer-journey","lanes":8,"order":"mapper-first"},{"mode":"issuer-journey","lanes":8,"order":"prepared-first"}]' ||
             (inputs.mode == 'claims-wallet' || contains(github.event.pull_request.body, '[checkout-claims-wallet]')) &&
             '[{"mode":"claims-wallet","lanes":1,"order":"mapper-first"},{"mode":"claims-wallet","lanes":1,"order":"prepared-first"},{"mode":"smoke","lanes":1}]' ||
             (inputs.mode == 'claims-admission' || contains(github.event.pull_request.body, '[checkout-claims-admission]')) &&
@@ -97,7 +101,7 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas') && 55 || 25 }}
+    timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
     steps:
@@ -126,6 +130,19 @@ jobs:
           DIRECT_LAST: ${{ matrix.last }}
         run: |
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
+          if [ "$MODE" = claims-stripes ]; then
+            case "$FETCH_ORDER" in
+              shared-first) widths=(1 8) ;;
+              striped-first) widths=(8 1) ;;
+              *) exit 2 ;;
+            esac
+            second=false
+            for buckets in "${widths[@]}"; do
+              CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_claim_replicas.py --layout twin --buckets "$buckets"
+              second=true
+            done
+            exit 0
+          fi
           if [ "$MODE" = claims-replicas ]; then
             case "$FETCH_ORDER" in
               single-first) arms=(single twin) ;;
@@ -140,19 +157,21 @@ jobs:
             done
             exit 0
           fi
-          if [ "$MODE" = claims-admission ] || [ "$MODE" = claims-wallet ]; then
+          if [ "$MODE" = claims-admission ] || [ "$MODE" = claims-wallet ] || [ "$MODE" = claims-ledger ]; then
             case "$MODE:$FETCH_ORDER" in
               claims-admission:sync-first) arms=(sync async) ;;
               claims-admission:async-first) arms=(async sync) ;;
-              claims-wallet:mapper-first) arms=(mapper prepared) ;;
-              claims-wallet:prepared-first) arms=(prepared mapper) ;;
+              claims-wallet:mapper-first|claims-ledger:mapper-first) arms=(mapper prepared) ;;
+              claims-wallet:prepared-first|claims-ledger:prepared-first) arms=(prepared mapper) ;;
               *) exit 2 ;;
             esac
             second=false
             result=0
             factor="${MODE#claims-}"
+            baseline=()
+            if [ "$factor" = ledger ]; then baseline=(--wallet prepared); fi
             for arm in "${arms[@]}"; do
-              if ! CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_claims.py --buckets 1 --workers 2 --direct-batch 64 "--$factor" "$arm"; then
+              if ! CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_claims.py --buckets 1 --workers 2 --direct-batch 64 "${baseline[@]}" "--$factor" "$arm"; then
                 result=1
                 python3 -B -c 'import json,sys; d=json.load(open("target/claims-"+sys.argv[1]+".json")); sys.exit(0 if d.get("phase")=="finished" and d["stages"] and all(s["audited"] for s in d["stages"]) else 1)' "$factor-$arm"
               fi
@@ -241,6 +260,30 @@ jobs:
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
           python3 -B scripts/ci_maven.py -B -ntp -Dskip.ut=true -Djacoco.skip=true package
+      - name: Compare coupon writes through the protected checkout
+        if: matrix.mode == 'issuer-journey'
+        env:
+          EXECUTION_ORDER: ${{ matrix.order }}
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_checkout.py
+          case "$EXECUTION_ORDER" in
+            mapper-first) arms=(mapper prepared) ;;
+            prepared-first) arms=(prepared mapper) ;;
+            *) exit 2 ;;
+          esac
+          second=false
+          for arm in "${arms[@]}"; do
+            CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_issuer_checkout.py --arm "$arm"
+            second=true
+          done
+      - name: Publish paired checkout evidence
+        if: always() && matrix.mode == 'issuer-journey'
+        uses: actions/upload-artifact@v6
+        with:
+          name: issuer-journey-${{ matrix.order }}-${{ github.run_attempt }}
+          path: target/checkout-issuer-*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Record reference on a separate stack
         if: matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers'
         env:
@@ -255,7 +298,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure coupon checkout through the gateway
-        if: ${{ !startsWith(matrix.mode, 'claims') }}
+        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
@@ -283,7 +326,7 @@ jobs:
           python3 -B -m unittest scripts.test_check_dashboard
           python3 -B scripts/check_dashboard.py | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=4m,mode=1777 --entrypoint /bin/sh prom/prometheus:v2.53.0 -ec 'cat >/tmp/dashboard.yml && /bin/promtool check rules /tmp/dashboard.yml'
       - name: Publish aggregate measurements
-        if: always() && !startsWith(matrix.mode, 'claims')
+        if: always() && !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey'
         uses: actions/upload-artifact@v6
         with:
           name: checkout-${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
