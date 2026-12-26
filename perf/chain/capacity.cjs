@@ -1019,8 +1019,15 @@ function closeClients() {
   observationAgent.destroy();
 }
 
+function metricsEndpoint(isSmoke, env) {
+  if (isSmoke && env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted') {
+    return { port: 0, host: '127.0.0.1' };
+  }
+  return { port: 33184, host: env.BENCH_METRICS_BIND || '127.0.0.1' };
+}
+
 if (require.main === module) {
-  metricsServer.listen(33184, process.env.BENCH_METRICS_BIND || '127.0.0.1');
+  metricsServer.listen(metricsEndpoint(smoke, process.env));
   main().catch((error) => {
     const rate = Number(process.argv.find(arg => arg.startsWith('--rate='))?.slice(7));
     const seconds = Number(process.argv.find(arg => arg.startsWith('--seconds='))?.slice(10) ?? 60);
@@ -1040,6 +1047,6 @@ if (require.main === module) {
   });
 }
 
-module.exports = { stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
+module.exports = { metricsEndpoint, stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
   readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure, runSmoke,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };

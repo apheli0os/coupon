@@ -66,3 +66,16 @@ class ClaimTest(unittest.TestCase):
         payload = '\n'.join(report % record for record in [(group, 1, 4), (group, 2, 4), ('other', 3, 8)])
         self.assertEqual([4, 4], claims.lab.assignments(payload, group))
         self.assertEqual([8], claims.lab.assignments(report % (group, 7, 8), group))
+
+    def test_single_switch_and_runtime_metrics(self):
+        flags = claims.read_flags(1, True)
+        self.assertEqual({'batch_quota_read': 1, 'optimistic_confirm': 0}, flags)
+        self.assertEqual({'batch_quota_read': 0, 'optimistic_confirm': 1}, claims.read_flags(8, True))
+        report = ('mall_coupon_issue_batch_quota_read 1\nmall_coupon_issue_optimistic_confirm 0\n'
+                  'mall_checkout_optimization_hits_total{path="batch_quota_read"} 17\n'
+                  'mall_checkout_optimization_hits_total{path="optimistic_confirm"} 0')
+        self.assertEqual(17, claims.read_counters(report, flags)['hits_batch_quota_read'])
+        with self.assertRaises(RuntimeError):
+            claims.read_counters(report, claims.read_flags(1, False))
+        with self.assertRaises(RuntimeError):
+            claims.read_counters(report.split('mall_checkout')[0], flags)

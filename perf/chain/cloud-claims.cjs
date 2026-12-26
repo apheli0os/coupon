@@ -1,7 +1,7 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { request, credential, setup, id, close } = require('./cloud-checkout.cjs');
 
-const rates = new Set([10, 25, 50, 100, 200, 400, 800, 1600]);
+const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1600]);
 
 function validate(first, rate, seconds) {
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||

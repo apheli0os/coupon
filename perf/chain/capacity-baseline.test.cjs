@@ -10,7 +10,26 @@ const fixture = { exports: {} };
 compileFunction(readFileSync(path, 'utf8'), ['require', 'module', 'process'], { filename: path })(
   name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture' } : localRequire(name),
   fixture, { env: {}, argv: [] });
-const { readSmokeTimingBaseline, baselineFailure, runSmoke } = fixture.exports;
+const { readSmokeTimingBaseline, baselineFailure, runSmoke, metricsEndpoint } = fixture.exports;
+
+test('hosted smoke selects free loopback ports while monitored runs retain the scrape target', async () => {
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', BENCH_METRICS_BIND: '0.0.0.0' };
+  assert.deepEqual(metricsEndpoint(false, hosted), { port: 33184, host: '0.0.0.0' });
+  assert.deepEqual(metricsEndpoint(true, {}), { port: 33184, host: '127.0.0.1' });
+  const endpoint = metricsEndpoint(true, hosted);
+  assert.deepEqual(endpoint, { port: 0, host: '127.0.0.1' });
+  const servers = [require('node:http').createServer(), require('node:http').createServer()];
+  try {
+    for (const server of servers) {
+      await new Promise((resolve, reject) => server.once('error', reject).listen(endpoint, resolve));
+      assert.equal(server.address().address, '127.0.0.1');
+      assert.ok(server.address().port > 0);
+    }
+    assert.notEqual(servers[0].address().port, servers[1].address().port);
+  } finally {
+    await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+  }
+});
 
 function sampleFetchClients(clients) {
   return async (observation) => {

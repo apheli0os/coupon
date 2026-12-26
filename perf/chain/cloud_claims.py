@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -10,7 +11,8 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_profile as profile
 
-RATES = (10, 25, 50, 100, 200, 400, 800, 1600)
+RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1600)
+READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
 def quantiles(values):
@@ -78,15 +80,31 @@ def qualified(row):
             and row['within_500ms'] * 100 >= 99 * row['planned'])
 
 
+def read_flags(width, experiment):
+    return {option: int(experiment and option == READ_PATHS[width]) for option in READ_PATHS.values()}
+
+
+def read_counters(payload, flags):
+    counters = {}
+    for path, expected in flags.items():
+        lab.require(lab.value(payload, 'mall_coupon_issue_' + path) == expected, 'Unexpected issuer optimization')
+        hits = lab.value(payload, 'mall_checkout_optimization_hits_total', f'path="{path}"')
+        lab.require(hits is not None and hits >= 0, 'Missing issuer optimization counter')
+        counters['hits_' + path] = int(hits)
+    return counters
+
+
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers):
+    def __init__(self, stack, buckets, workers, reads):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
+        self.flags = read_flags(buckets, reads)
         self.data.update(workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
-                         issue_workers=workers, second_stack=lab.SECOND_STACK)
+                         issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
+                         variant=READ_PATHS[buckets] if reads else str(workers))
 
     def save(self):
-        path = lab.OUTPUT.with_name('claims-' + str(self.data['issue_workers']) + '.json')
+        path = lab.OUTPUT.with_name('claims-' + self.data['variant'] + '.json')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -94,8 +112,12 @@ class ClaimRunner(lab.Runner):
         self.app_environment = self.application_environment()
         self.app_environment['GATEWAY_ADAPTIVE_KAFKA_ENABLED'] = 'false'
         self.app_environment['KAFKA_CONCURRENCY'] = str(self.data['issue_workers'])
-        for service in ('coupon', 'gateway'):
-            self.start_service(service, service, lab.PORTS[service], [])
+        settings = {'mall.coupon.issue.' + path.replace('_', '-'): bool(value)
+                    for path, value in self.flags.items()}
+        self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
+        self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+        self.app_environment.pop('SPRING_APPLICATION_JSON')
+        self.start_service('gateway', 'gateway', lab.PORTS['gateway'], [])
         self.phase('claim guards')
         lab.until(self.ready, 60, 'Coupon admission controls unavailable')
 
@@ -120,6 +142,7 @@ class ClaimRunner(lab.Runner):
         for key in ('accepted', 'delivered', 'conflict', 'dispatch_failed', 'sentinel_rejected', 'admission_overflow',
                     'admission_timeout', 'admission_split', 'retry', 'shard_failed', 'cleanup_failed'):
             counts[key] = lab.value(coupon, 'mall_coupon_issue_operations_total', f'outcome="{key}"')
+        counts.update(read_counters(coupon, self.flags))
         counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
                                                'route="coupon-claim"', 'reason="concurrency"')
         for phase in ('admission', 'delivery'):
@@ -212,9 +235,15 @@ class ClaimRunner(lab.Runner):
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         self.data['confirmed_rate'] = confirm_capacity(self.stage)
+        self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
+                                             if r['kind'] != 'warmup' and r['qualified']) for k in self.flags}
         self.data['passed'] = self.data['confirmed_rate'] is not None
+        for key, enabled in self.flags.items():
+            if bool(self.data['verified_hits'][key]) != bool(enabled):
+                self.data['passed'] = False
         self.phase('finished')
-        lab.require(self.data['passed'], 'No repeated issuance rate met the delivery objective')
+        lab.require(self.data['confirmed_rate'] is not None, 'No repeated issuance rate met the delivery objective')
+        lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
 def confirm_capacity(stage, pause=time.sleep):
@@ -230,15 +259,37 @@ def confirm_capacity(stage, pause=time.sleep):
     return None
 
 
+def publish_summary(data):
+    if not os.getenv('GITHUB_STEP_SUMMARY'):
+        return
+    lines = [f"### Coupon issuance / {data['buckets']} buckets / {data['issue_workers']} consumers / {data['variant']}",
+             "Middle window skips 5s at the start and 1s at the end. P99 ends at the database confirmation timestamp.",
+             "", "| Stage | Buyers/s | Sent / planned | Receipts / wallet | Accepted/s | Confirmed/s | P99 ms | Result |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
+    for r in data['stages']:
+        label = 'warmup' if r['kind'] == 'warmup' else ('pass' if r['qualified'] else 'failed')
+        if not r['audited']:
+            label = 'incomplete'
+        elif r['stop']:
+            label = r['stop']
+        lines.append(f"| {r['kind']} | {r['rate']} | {r.get('launched','-')} / {r['planned']} | "
+                     f"{r.get('accepted','-')} / {r.get('delivered','-')} | {r.get('accepted_tps','-')} | "
+                     f"{r.get('delivered_tps','-')} | {r.get('send_to_confirm_ms',{}).get('p99','-')} | {label} |")
+    with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf8') as report:
+        report.write('\n'.join(lines) + '\n\n')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--buckets', type=int, choices=(1, 8), required=True)
     parser.add_argument('--workers', type=int, choices=(1, 2), required=True)
+    parser.add_argument('--reads', action='store_true')
     args = parser.parse_args()
     lab.check_host()
-    lab.require(lab.SECOND_STACK == (args.workers == 1), 'Unexpected port set')
+    lab.require(not args.reads or args.workers == 2, 'Read comparison requires two consumers')
+    lab.require(lab.SECOND_STACK == (args.workers == 1 or args.reads), 'Unexpected port set')
     with ExitStack() as stack:
-        runner = ClaimRunner(stack, args.buckets, args.workers)
+        runner = ClaimRunner(stack, args.buckets, args.workers, args.reads)
         try:
             runner.run()
         except Exception as error:
@@ -246,6 +297,8 @@ def main():
             print('Failure during', runner.data.get('phase'), type(error).__name__,
                   str(error)[:140] if isinstance(error, RuntimeError) else '')
             sys.exit(1)
+        finally:
+            publish_summary(runner.data)
 
 
 if __name__ == '__main__':
