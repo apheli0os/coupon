@@ -505,6 +505,10 @@
     "service/impl/CouponIssueTransactions.java": [
       "CouponIssueCommit"
     ],
+    "service/impl/CouponIssuePartitioning.java": [
+      "CouponTemplateBuckets",
+      "CouponIssueCommit"
+    ],
     "service/impl/CouponIssueRequests.java": [
       "CouponIssueCommit",
       "CouponIssueScheduling",

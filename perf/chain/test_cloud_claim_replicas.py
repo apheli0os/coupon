@@ -6,6 +6,17 @@ import cloud_claim_replicas as issuer
 
 
 class IssuerReplicaTest(unittest.TestCase):
+    def test_bucket_routing_requires_healthy_metadata_and_observed_traffic(self):
+        report = 'mall_coupon_issue_partition_enabled 1.0\nmall_coupon_issue_partition_routed_total 311'
+        self.assertEqual(311, issuer.partition_counter(report, 'bucket'))
+        self.assertEqual(0, issuer.partition_counter('', 'native'))
+        for text, mode in [(report, 'native'), ('', 'bucket'), (report.replace('1.0', '0'), 'bucket')]:
+            with self.assertRaises(RuntimeError):
+                issuer.partition_counter(text, mode)
+        for layout, width in [('handoff', 8), ('twin', 1), ('single', 8)]:
+            with self.assertRaises(RuntimeError):
+                issuer.Replicas(None, layout, width, 'bucket')
+
     def test_wait_samples_keep_table_totals_separate_and_aggregate_only_observed_edges(self):
         stopper = Mock()
         stopper.wait.side_effect = [False, False, False, True]

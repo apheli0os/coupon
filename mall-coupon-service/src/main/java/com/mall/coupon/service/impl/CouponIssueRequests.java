@@ -14,6 +14,7 @@ import com.mall.common.metrics.BusinessMetrics;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
@@ -32,6 +33,12 @@ public class CouponIssueRequests {
     private final BusinessMetrics businessMetrics;
     private final KafkaTemplate<String, Object> kafka;
     private final CouponIssueBatcher batcher;
+    private CouponIssuePartitioning partitioning;
+
+    @Autowired(required = false)
+    void configurePartitioning(CouponIssuePartitioning partitioning) {
+        this.partitioning = partitioning;
+    }
 
     public CouponClaimReceipt lookup(long template, String key) {
         validate(template, key);
@@ -84,13 +91,17 @@ public class CouponIssueRequests {
             businessMetrics.recordCouponClaim();
             log.debug("Coupon issue accepted claimId={} origin={}", row.claimId(), row.traceId());
             try {
-                kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, Long.toString(row.claimId()), snapshots.decode(row))
-                        .whenComplete((result, failure) -> {
-                            if (failure != null) {
-                                metrics.record("dispatch_failed", 1);
-                                log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId());
-                            }
-                        });
+                String key = Long.toString(row.claimId());
+                var message = snapshots.decode(row);
+                Integer partition = partitioning == null ? null : partitioning.partition(row);
+                var send = partition == null ? kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message)
+                        : kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, partition, key, message);
+                send.whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        metrics.record("dispatch_failed", 1);
+                        log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId());
+                    }
+                });
             } catch (RuntimeException failure) {
                 metrics.record("dispatch_failed", 1);
                 log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId(), failure);

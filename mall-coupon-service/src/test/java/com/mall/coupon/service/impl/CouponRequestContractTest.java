@@ -98,6 +98,25 @@ class CouponRequestContractTest {
     }
 
     @Test
+    void selectedPartitionKeepsClaimKeyAndSqlReceiptAcrossSendFailureAndReplay() {
+        var router = mock(CouponIssuePartitioning.class);
+        requests.configurePartitioning(router);
+        var pending = issue(false);
+        var message = new CouponClaimMessage();
+        when(router.partition(pending)).thenReturn(3);
+        when(ledger.accept(44, 31, "A")).thenReturn(new CouponIssueLedger.Acceptance(pending, true),
+                new CouponIssueLedger.Acceptance(issue(true), false));
+        when(snapshots.decode(pending)).thenReturn(message);
+        when(kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, 3, Long.toString(ID), message))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("lost ack")));
+        assertEquals(pending.receipt(), requests.accept(44, "A"));
+        assertEquals(issue(true).receipt(), requests.accept(44, "A"));
+        verify(kafka).send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, 3, Long.toString(ID), message);
+        verify(router).partition(pending);
+        assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "dispatch_failed").counter().count());
+    }
+
+    @Test
     void concurrentRetriesPublishOnlyForTheCreatedRequestAndFullQueueReturns429() throws Exception {
         var batcher = new CouponIssueBatcher(ledger, operations, 2, 3, 10000);
         var service = new CouponIssueRequests(ledger, snapshots, operations, metrics, kafka, batcher);
