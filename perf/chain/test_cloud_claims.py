@@ -141,3 +141,21 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(1, evidence['registered_pending'])
         self.assertEqual(6, evidence['oldest_pending_ms'])
         self.assertEqual(0, claims.pressure_at_error(self.entries, 100000, dict(observed_ms=5040))['registered_pending'])
+
+    def test_gateway_experiment_preserves_fetch_settings_and_reconciles_slots(self):
+        args = Mock(gateway_pair=75, fetch_order=None, buckets=1, workers=2, reads=False, linger_ms=0)
+        self.assertEqual((75, 0), claims.compare_options(args, False))
+        self.assertEqual((75, 48), claims.compare_options(args, True))
+        args.reads = True
+        with self.assertRaises(RuntimeError):
+            claims.compare_options(args, True)
+        counts = dict(entered=5, expired=1, admitted=2, cancelled=1, overflow=1, skipped=0, unhealthy=1)
+        lines = ['mall_gateway_claim_wait_budget_ms 48'] + [
+            f'mall_gateway_claim_wait_events_total{{outcome="{key}"}} {v}' for key, v in counts.items()]
+        delta = claims.claim_wait_counters('\n'.join(lines), 48)
+        claims.verify_permits(delta, 48)
+        with self.assertRaises(RuntimeError):
+            claims.verify_permits(delta, 0)
+        delta['permit_admitted'] += 1
+        with self.assertRaises(RuntimeError):
+            claims.verify_permits(delta, 48)

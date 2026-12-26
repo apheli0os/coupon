@@ -43,6 +43,7 @@ public class LatencyAdmissionGatewayFilterFactory
     private static final String PAYMENT = "order-confirmed-pay";
     private final MeterRegistry metrics;
     private PaymentPriority paymentPriority;
+    private ClaimPermitWait claimWait;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
     private final ConcurrentMap<String, RouteLimiters> routes = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, AtomicInteger> enforcement = new ConcurrentHashMap<>();
@@ -51,6 +52,11 @@ public class LatencyAdmissionGatewayFilterFactory
         super(Config.class);
         this.metrics = metrics;
         this.backlogGuard = backlogGuard;
+    }
+
+    @Autowired
+    void configureClaimWait(@Value("${mall.gateway.claim-wait-ms:0}") int millis) {
+        claimWait = new ClaimPermitWait(millis, metrics);
     }
 
     @Autowired
@@ -170,14 +176,18 @@ public class LatencyAdmissionGatewayFilterFactory
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
             var admission = limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, capture);
+            if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED && capture && !shadow
+                    && activities == null && guard == null && claimWait != null && claimWait.enabled()) {
+                return claimWait.defer(limiter, () -> priority == null || !priority.enforcing() || intakePercent() == 100,
+                        () -> chain.filter(exchange), () -> rejectRoute(exchange, concurrencyRejected, routeSaturation),
+                        signal -> outcome(exchange, signal));
+            }
             if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED
                     || admission == AdaptiveConcurrencyLimiter.Acquisition.RETIRED) {
                 if (activities != null) {
                     activities.complete(activityId, activity.limiter(), 0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
                 }
-                concurrencyRejected.increment();
-                routeSaturation.increment();
-                return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
+                return rejectRoute(exchange, concurrencyRejected, routeSaturation);
             }
             long start = clock.getAsLong();
             return Mono.defer(() -> {
@@ -201,6 +211,12 @@ public class LatencyAdmissionGatewayFilterFactory
                 }
             });
         });
+    }
+
+    private static Mono<Void> rejectRoute(ServerWebExchange exchange, Counter concurrencyRejected, Counter routeSaturation) {
+        concurrencyRejected.increment();
+        routeSaturation.increment();
+        return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
     }
 
     private static AdaptiveConcurrencyLimiter.Policy activityPolicy(Config config, AdaptiveConcurrencyLimiter.Policy route) {

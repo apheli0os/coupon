@@ -131,6 +131,30 @@ def fetch_wait(order, workers, reads, linger, second):
     return 75 if second == (order == 'control-first') else 0
 
 
+def compare_options(args, second):
+    if args.gateway_pair is None:
+        return fetch_wait(args.fetch_order, args.workers, args.reads, args.linger_ms, second), 0
+    lab.require(args.buckets == 1 and args.workers == 2 and not args.reads and not args.linger_ms
+                and args.fetch_order is None, 'Unexpected gateway comparison options')
+    return args.gateway_pair, 48 if second else 0
+
+
+def claim_wait_counters(payload, budget):
+    lab.require(lab.value(payload, 'mall_gateway_claim_wait_budget_ms') == budget, 'Incorrect gateway wait budget')
+    results = {}
+    for key in ('entered', 'expired', 'admitted', 'cancelled', 'overflow', 'skipped', 'unhealthy'):
+        value = lab.value(payload, 'mall_gateway_claim_wait_events_total', f'outcome="{key}"')
+        lab.require(value is not None and value >= 0, 'Missing gateway wait outcome')
+        results['permit_' + key] = int(value)
+    return results
+
+
+def verify_permits(delta, budget):
+    entered = delta['permit_entered']
+    completed = sum(delta['permit_' + k] for k in ('admitted', 'expired', 'cancelled', 'unhealthy'))
+    lab.require(entered == completed and (budget or not entered), 'Unresolved gateway waiting slots')
+
+
 def last_saturation(payload, rejected):
     if not rejected:
         return None
@@ -145,13 +169,16 @@ def last_saturation(payload, rejected):
 
 
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order):
+    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
         variant = READ_PATHS[buckets] if reads else str(workers)
         if fetch_ms:
             variant = f'fetch-{fetch_ms}'
+        if gateway_wait:
+            variant += '-wait'
+        self.data['gateway_wait_ms'] = gateway_wait
         self.data.update(fetch_ms=fetch_ms, fetch_order=order, workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
                          issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
                          linger_ms=linger, variant=f'linger-{linger}' if linger else variant)
@@ -171,7 +198,8 @@ class ClaimRunner(lab.Runner):
         settings['mall.coupon.issue.fetch-wait-ms'] = self.data['fetch_ms']
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
-        self.app_environment.pop('SPRING_APPLICATION_JSON')
+        self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps({
+            'mall.gateway.claim-wait-ms': self.data['gateway_wait_ms']})
         self.start_service('gateway', 'gateway', lab.PORTS['gateway'], [])
         self.phase('claim guards')
         lab.until(self.ready, 60, 'Coupon admission controls unavailable')
@@ -202,6 +230,7 @@ class ClaimRunner(lab.Runner):
                     'Unexpected coupon fetch setting')
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
+        counts.update(claim_wait_counters(gw, self.data['gateway_wait_ms']))
         counts.update(read_counters(coupon, self.flags))
         counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
         counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
@@ -283,7 +312,8 @@ class ClaimRunner(lab.Runner):
         row['gateway_limits'] = [limit, last]
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_wakes(row['delta'])
-        row['last_saturation'] = last_saturation(gateway, row['delta']['gateway_rejected'])
+        verify_permits(row['delta'], self.data['gateway_wait_ms'])
+        row['last_saturation'] = last_saturation(gateway, row['delta']['gateway_rejected'] + row['delta']['permit_entered'])
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)
@@ -374,11 +404,13 @@ def main():
     parser.add_argument('--reads', action='store_true')
     parser.add_argument('--linger-ms', type=int, choices=(0, 24), default=0)
     parser.add_argument('--fetch-order', choices=('control-first', 'candidate-first'))
+    parser.add_argument('--gateway-pair', type=int, choices=(0, 75))
     args = parser.parse_args()
     lab.check_host()
-    wait = fetch_wait(args.fetch_order, args.workers, args.reads, args.linger_ms, lab.SECOND_STACK)
+    wait, gateway_wait = compare_options(args, lab.SECOND_STACK)
     with ExitStack() as stack:
-        runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms, wait, args.fetch_order)
+        runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
+                             wait, args.fetch_order, gateway_wait)
         try:
             runner.run()
         except Exception as error:

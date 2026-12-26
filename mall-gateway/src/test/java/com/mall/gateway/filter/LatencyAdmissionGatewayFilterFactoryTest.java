@@ -98,6 +98,40 @@ class LatencyAdmissionGatewayFilterFactoryTest {
         }
     }
 
+    @Test
+    void claimOnlyWaitForExistingPermitForwardsOnceAndReleasesOnCompletion() {
+        var clock = new MockClock();
+        var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+        try {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            factory.configureClaimWait(48);
+            var config = new LatencyAdmissionGatewayFilterFactory.Config();
+            config.setMetricTag("coupon-claim");
+            config.setMinimum(1);
+            config.setInitial(1);
+            config.setMaximum(1);
+            var filter = factory.apply(config);
+            for (int i = 0; i < 25; i++) {
+                filter.filter(get("/claim"), exchange -> Mono.empty()).block();
+            }
+            var active = filter.filter(get("/claim"), exchange -> Mono.never()).subscribe();
+            var calls = new java.util.concurrent.atomic.AtomicInteger();
+            var result = filter.filter(get("/claim"), exchange -> {
+                calls.incrementAndGet();
+                return Mono.empty();
+            }).toFuture();
+            assertEquals(1.0, registry.get("mall.gateway.claim.wait.pending").gauge().value());
+            active.dispose();
+            result.orTimeout(3, TimeUnit.SECONDS).join();
+            assertEquals(1, calls.get());
+            assertEquals(0.0, registry.get("mall.gateway.claim.wait.pending").gauge().value());
+            assertEquals(1.0, registry.get("mall.gateway.claim.wait.events").tag("outcome", "admitted").functionCounter().count());
+        } finally {
+            registry.close();
+        }
+    }
+
     private static double lastSaturation(SimpleMeterRegistry registry, String field) {
         return registry.get("mall.gateway.adaptive.last.saturation").tag("route", "coupon-claim")
                 .tag("field", field).gauge().value();

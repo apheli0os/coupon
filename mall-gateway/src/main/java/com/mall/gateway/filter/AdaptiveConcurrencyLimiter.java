@@ -137,6 +137,18 @@ final class AdaptiveConcurrencyLimiter {
                 recoveryNanos, targetNanos, outstanding, source));
     }
 
+    boolean canAwaitClaim(boolean entering) {
+        Window sample = window.get();
+        long now = clock.getAsLong();
+        long state = admissionState.get();
+        return state >= 0 && currentLimit(state) >= policy.initial()
+                && now - sample.start() < windowNanos
+                && (!entering || sample.success() >= SATURATED_MIN_SAMPLES)
+                && sample.failed() == 0 && sample.slow() == 0 && sample.moderate() == 0
+                && sample.duration() <= sample.success() * (targetNanos / 4.0)
+                && (!hasCut || now - lastCut >= windowNanos);
+    }
+
     Saturation lastSaturation() {
         return lastSaturation;
     }
