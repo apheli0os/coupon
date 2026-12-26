@@ -621,6 +621,11 @@ class Runner:
         self.phase('gateway, delivery and replication guards')
         until(self.ready, 105, 'Application protection not ready')
 
+    def service_options(self, service, name, port):
+        options = (replica_flags(service, name, port, self.lanes) if self.data['workload'] == 'replica'
+                   else flags(service, self.lanes, self.data['buckets']))
+        return options
+
     def start_service(self, service, name, port, recording):
         self.phase('starting ' + name)
         module = 'mall-gateway' if service == 'gateway' else f'mall-{service}-service'
@@ -629,8 +634,7 @@ class Runner:
         work = self.directory / name
         work.mkdir()
         output = self.stack.enter_context((work / 'service.log').open('wb'))
-        options = (replica_flags(service, name, port, self.lanes) if self.data['workload'] == 'replica'
-                   else flags(service, self.lanes, self.data['buckets']))
+        options = self.service_options(service, name, port)
         options.extend(pricing_flags(service, self.data['workload']))
         options = efficiency_options(options, service, self.data['workload'])
         if service == 'seckill' and (self.data['creation_pair'] or self.data['delivery_pair']):

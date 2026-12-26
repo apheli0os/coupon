@@ -208,7 +208,7 @@ def window_miss(row):
     boundary = row.get('stop_at') or {}
     remaining = row['planned'] - row['launched']
     return (row['stop'] == 'scheduler' and boundary.get('reason') == 'window_end'
-            and row['audited'] and not row['failures'] and row['peak'] < WIDE_CLIENT
+            and row['audited'] and not row['failures'] and row['peak'] < row.get('client_limit', WIDE_CLIENT)
             and row['delay_ms'] <= 100 and row['delivered'] == row['accepted'] == row['launched']
             and 0 < remaining == boundary.get('remaining') and remaining * 1000 <= 10 * row['rate']
             and row['within_500ms'] * 100 >= row['launched'] * 99)
@@ -428,15 +428,8 @@ class ClaimRunner(lab.Runner):
             env.update(CLAIM_DIRECT='true', RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'])
         return env
 
-    def metrics(self):
-        gw = '' if self.direct_batch else lab.fetch(lab.PORTS['gateway'], 'prometheus')
-        coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
-        if self.slots:
-            self.admission = admission_snapshot(coupon, self.slots)
-        values = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits',"
-                          "'Innodb_log_waits','Innodb_buffer_pool_wait_free','Innodb_row_lock_time',"
-                          "'Innodb_data_written','Innodb_deadlocks')")
-        counts = {line.split()[0]: int(line.split()[1]) for line in values.splitlines()}
+    def issuer_counters(self, coupon):
+        counts = {}
         for key in ('accepted', 'delivered', 'conflict', 'dispatch_failed', 'sentinel_rejected', 'admission_overflow',
                     'linger_target', 'linger_deadline', 'linger_interrupted',
                     'admission_timeout', 'admission_split', 'retry', 'shard_failed', 'cleanup_failed'):
@@ -452,6 +445,23 @@ class ClaimRunner(lab.Runner):
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(read_counters(coupon, self.flags))
         counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
+        for phase in ('admission', 'delivery'):
+            for kind in ('sum', 'count'):
+                counts[phase + '_' + kind] = lab.value(coupon, 'mall_coupon_issue_batch_size_' + kind, f'phase="{phase}"')
+        lab.require(all(counts[k] is not None for k in ('fetch_records', 'fetch_batches')),
+                    'Missing claim gateway or consumer counters')
+        return counts
+
+    def metrics(self):
+        gw = '' if self.direct_batch else lab.fetch(lab.PORTS['gateway'], 'prometheus')
+        coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
+        if self.slots:
+            self.admission = admission_snapshot(coupon, self.slots)
+        values = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits',"
+                          "'Innodb_log_waits','Innodb_buffer_pool_wait_free','Innodb_row_lock_time',"
+                          "'Innodb_data_written','Innodb_deadlocks')")
+        counts = {line.split()[0]: int(line.split()[1]) for line in values.splitlines()}
+        counts.update(self.issuer_counters(coupon))
         if not self.direct_batch:
             counts.update(claim_wait_counters(gw, self.data['gateway_wait_ms']))
             lab.require(lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"')
@@ -459,11 +469,6 @@ class ClaimRunner(lab.Runner):
             counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
                                                    'route="coupon-claim"', 'reason="concurrency"')
             lab.require(counts['gateway_rejected'] is not None, 'Missing gateway counter')
-        for phase in ('admission', 'delivery'):
-            for kind in ('sum', 'count'):
-                counts[phase + '_' + kind] = lab.value(coupon, 'mall_coupon_issue_batch_size_' + kind, f'phase="{phase}"')
-        lab.require(all(counts[k] is not None for k in ('fetch_records', 'fetch_batches')),
-                    'Missing claim gateway or consumer counters')
         timers = profile.timer_snapshot(coupon)
         timers.update({k: v for k, v in profile.timer_snapshot(gw).items()
                        if k.startswith('spring_cloud_gateway_requests:coupon-claim-route:')})
@@ -529,6 +534,7 @@ class ClaimRunner(lab.Runner):
         if self.profiling:
             self.sample_windows.append(sample_span(driver, seconds))
         row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport', 'stop_at')})
+        row['client_limit'] = driver['client_limit']
         row['endpoint_port'] = driver['port']
         expected_port = lab.PORTS['coupon' if self.direct_batch else 'gateway']
         lab.require(driver['port'] == expected_port, 'Claim endpoint mismatch')
@@ -617,10 +623,10 @@ class ClaimRunner(lab.Runner):
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
-def direct_capacity(stage, pause=time.sleep):
+def direct_capacity(stage, pause=time.sleep, rates=DIRECT_RATES):
     qualified_rates = []
     best = None
-    for rate in DIRECT_RATES:
+    for rate in rates:
         if not stage('probe', rate, 30):
             break
         if rate >= 800:
