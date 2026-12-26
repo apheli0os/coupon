@@ -242,3 +242,39 @@ class ClaimTest(unittest.TestCase):
             return rate < 1600
         self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
         self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])
+
+    def test_direct_stack_disables_sentinel_and_has_no_reachable_admission_ceiling(self):
+        args = Mock(buckets=1, workers=2, reads=False, linger_ms=0, gateway_pair=None, fetch_order=None, limit_order=None, slots=None)
+        for batch in claims.DIRECT_BATCHES:
+            args.direct_batch = batch
+            self.assertEqual('direct', claims.direct_arm(args))
+            props = claims.direct_settings(batch)
+            self.assertFalse(props['spring.cloud.sentinel.enabled'])
+            self.assertFalse(props['spring.cloud.sentinel.filter.enabled'])
+            self.assertEqual(batch, props['mall.coupon.issue.batch-size'])
+            self.assertGreater(props['mall.sentinel.coupon-claim-max-concurrent'], claims.WIDE_CLIENT)
+            self.assertGreater(props['mall.coupon.issue.max-inflight'], claims.WIDE_CLIENT)
+        for key, val in [('buckets', 8), ('workers', 1), ('direct_batch', 255), ('slots', 256),
+                         ('reads', True), ('linger_ms', 24), ('limit_order', 'limited-first')]:
+            with unittest.mock.patch.object(args, key, val), self.assertRaises(RuntimeError):
+                claims.direct_arm(args)
+
+    def test_direct_measurement_rejects_quota_headers_or_admission_rejections(self):
+        row = dict(accepted=8, quota_headers=0, delta=dict(sentinel_rejected=0, admission_overflow=0))
+        claims.verify_limits(row, 'direct')
+        with self.assertRaises(RuntimeError):
+            claims.verify_limits(dict(row, quota_headers=1), 'direct')
+        for key in row['delta']:
+            with self.assertRaises(RuntimeError):
+                claims.verify_limits(dict(row, delta=row['delta'] | {key: 1}), 'direct')
+
+    def test_direct_run_confirms_before_the_next_step_and_never_promotes_a_failed_stage(self):
+        steps = []
+        def drive(kind, rate, duration):
+            steps.append((kind, rate, duration))
+            return (kind, rate) != ('repeat', 1000)
+        self.assertEqual(800, claims.direct_capacity(drive, lambda _: None))
+        self.assertEqual([('probe', 800, 30), ('repeat', 800, 60), ('probe', 1000, 30), ('repeat', 1000, 60)], steps[-4:])
+        self.assertEqual(3000, claims.direct_capacity(lambda *_: True, lambda _: None))
+        self.assertIsNone(claims.direct_capacity(lambda *_: False, lambda _: None))
+        self.assertEqual(600, claims.direct_capacity(lambda kind, rate, seconds: rate < 800, lambda _: None))
