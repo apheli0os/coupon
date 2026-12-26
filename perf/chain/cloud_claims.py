@@ -11,7 +11,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_profile as profile
 
-RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1600)
+RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600)
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
@@ -94,14 +94,34 @@ def read_counters(payload, flags):
     return counters
 
 
+def linger_observation(payload, millis):
+    configured = lab.value(payload, 'mall_coupon_issue_batch_linger_ms')
+    lab.require(configured == millis, 'Unexpected batch linger setting')
+    count = lab.value(payload, 'mall_coupon_issue_wait_seconds_count', 'phase="admission_linger"')
+    lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing batch wait counter')
+    return int(count)
+
+
+def verify_wakes(delta):
+    causes = [delta.get(k) for k in ('linger_target', 'linger_deadline', 'linger_interrupted')]
+    lab.require(all(n is not None and n >= 0 for n in causes)
+                and sum(causes) == delta.get('admission_linger'), 'Issuer wait outcomes do not reconcile')
+
+
+def validate_arm(workers, reads, linger, second):
+    lab.require(sum([workers == 1, reads, linger > 0]) <= 1, 'Change only one issuance option')
+    lab.require(second == (workers == 1 or reads or linger > 0), 'Unexpected port set')
+
+
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads):
+    def __init__(self, stack, buckets, workers, reads, linger):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
+        variant = READ_PATHS[buckets] if reads else str(workers)
         self.data.update(workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
                          issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
-                         variant=READ_PATHS[buckets] if reads else str(workers))
+                         linger_ms=linger, variant=f'linger-{linger}' if linger else variant)
 
     def save(self):
         path = lab.OUTPUT.with_name('claims-' + self.data['variant'] + '.json')
@@ -114,6 +134,7 @@ class ClaimRunner(lab.Runner):
         self.app_environment['KAFKA_CONCURRENCY'] = str(self.data['issue_workers'])
         settings = {'mall.coupon.issue.' + path.replace('_', '-'): bool(value)
                     for path, value in self.flags.items()}
+        settings['mall.coupon.issue.batch-linger-ms'] = self.data['linger_ms']
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
         self.app_environment.pop('SPRING_APPLICATION_JSON')
@@ -140,15 +161,20 @@ class ClaimRunner(lab.Runner):
                           "'Innodb_row_lock_time','Innodb_data_written','Innodb_deadlocks')")
         counts = {line.split()[0]: int(line.split()[1]) for line in values.splitlines()}
         for key in ('accepted', 'delivered', 'conflict', 'dispatch_failed', 'sentinel_rejected', 'admission_overflow',
+                    'linger_target', 'linger_deadline', 'linger_interrupted',
                     'admission_timeout', 'admission_split', 'retry', 'shard_failed', 'cleanup_failed'):
             counts[key] = lab.value(coupon, 'mall_coupon_issue_operations_total', f'outcome="{key}"')
         counts.update(read_counters(coupon, self.flags))
+        counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
         counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
                                                'route="coupon-claim"', 'reason="concurrency"')
         for phase in ('admission', 'delivery'):
             for kind in ('sum', 'count'):
                 counts[phase + '_' + kind] = lab.value(coupon, 'mall_coupon_issue_batch_size_' + kind, f'phase="{phase}"')
-        return (counts, profile.timer_snapshot(coupon), profile.statement_snapshot(self.sql),
+        timers = profile.timer_snapshot(coupon)
+        timers.update({k: v for k, v in profile.timer_snapshot(gw).items()
+                       if k.startswith('spring_cloud_gateway_requests:coupon-claim-route:')})
+        return (counts, timers, profile.statement_snapshot(self.sql),
                 lab.value(gw, 'mall_gateway_adaptive_limit', 'route="coupon-claim"'))
 
     def drain(self, template, expected):
@@ -204,7 +230,7 @@ class ClaimRunner(lab.Runner):
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
         driver = json.loads(raw)
-        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures')})
+        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport')})
         row.update(launched=len(driver['samples']), cpu=lab.busy_pct(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
         self.save()
@@ -216,6 +242,7 @@ class ClaimRunner(lab.Runner):
         after, finish, end, last = self.metrics()
         row['gateway_limits'] = [limit, last]
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
+        verify_wakes(row['delta'])
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)
@@ -237,7 +264,10 @@ class ClaimRunner(lab.Runner):
         self.data['confirmed_rate'] = confirm_capacity(self.stage)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
                                              if r['kind'] != 'warmup' and r['qualified']) for k in self.flags}
-        self.data['passed'] = self.data['confirmed_rate'] is not None
+        waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
+                    if r['qualified'] and r['kind'] != 'warmup')
+        self.data['qualified_waits'] = waits
+        self.data['passed'] = self.data['confirmed_rate'] is not None and bool(waits) == bool(self.data['linger_ms'])
         for key, enabled in self.flags.items():
             if bool(self.data['verified_hits'][key]) != bool(enabled):
                 self.data['passed'] = False
@@ -275,6 +305,18 @@ def publish_summary(data):
         lines.append(f"| {r['kind']} | {r['rate']} | {r.get('launched','-')} / {r['planned']} | "
                      f"{r.get('accepted','-')} / {r.get('delivered','-')} | {r.get('accepted_tps','-')} | "
                      f"{r.get('delivered_tps','-')} | {r.get('send_to_confirm_ms',{}).get('p99','-')} | {label} |")
+    lines.extend(['', '| Stage | Buyers/s | Waited batches | Mean batch | Commits / coupon | Lock wait ms |',
+                  '| --- | ---: | ---: | ---: | ---: | ---: |'])
+    for r in data['stages']:
+        if not r['audited'] or not r['delivered']:
+            continue
+        delta = r['delta']
+        batches = delta.get('admission_count', 0)
+        size = round(delta['admission_sum'] / batches, 2) if batches else '-'
+        commits = r['sql'].get('mall_coupon:COMMIT:other', {}).get('count')
+        cost = round(commits / r['delivered'], 3) if commits is not None else '-'
+        lines.append(f"| {r['kind']} | {r['rate']} | {delta['admission_linger']} | {size} | {cost} | "
+                     f"{delta.get('Innodb_row_lock_time', '-')} |")
     with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf8') as report:
         report.write('\n'.join(lines) + '\n\n')
 
@@ -284,12 +326,12 @@ def main():
     parser.add_argument('--buckets', type=int, choices=(1, 8), required=True)
     parser.add_argument('--workers', type=int, choices=(1, 2), required=True)
     parser.add_argument('--reads', action='store_true')
+    parser.add_argument('--linger-ms', type=int, choices=(0, 24), default=0)
     args = parser.parse_args()
     lab.check_host()
-    lab.require(not args.reads or args.workers == 2, 'Read comparison requires two consumers')
-    lab.require(lab.SECOND_STACK == (args.workers == 1 or args.reads), 'Unexpected port set')
+    validate_arm(args.workers, args.reads, args.linger_ms, lab.SECOND_STACK)
     with ExitStack() as stack:
-        runner = ClaimRunner(stack, args.buckets, args.workers, args.reads)
+        runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms)
         try:
             runner.run()
         except Exception as error:

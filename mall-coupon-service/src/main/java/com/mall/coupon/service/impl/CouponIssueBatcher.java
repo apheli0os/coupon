@@ -5,6 +5,7 @@ import com.mall.common.trace.TraceIdSupport;
 import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -15,6 +16,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -24,10 +26,13 @@ public final class CouponIssueBatcher {
     private final CouponIssueLedger ledger;
     private final CouponIssueMetrics metrics;
     private final int batchSize;
+    private static final int EARLY_WAKE_SIZE = 8;
     private final int maxInflight;
+    private final int wakeSize;
     private final long queueTimeoutNanos;
     private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
     private volatile int bucketCount = 1;
+    private volatile long lingerNanos;
     private int inflight;
 
     private record LaneKey(long template, int bucket) { }
@@ -44,6 +49,7 @@ public final class CouponIssueBatcher {
         this.metrics = metrics;
         this.batchSize = batchSize;
         this.maxInflight = maxInflight;
+        this.wakeSize = Math.min(EARLY_WAKE_SIZE, Math.min(batchSize, maxInflight));
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
     }
 
@@ -53,6 +59,17 @@ public final class CouponIssueBatcher {
             throw new IllegalArgumentException("mall.coupon.issue.bucket-count must be 1, 2, 4, 8, or 16");
         }
         this.bucketCount = bucketCount;
+    }
+
+    @Autowired
+    void configureLinger(@Value("${mall.coupon.issue.batch-linger-ms:0}") long millis, MeterRegistry registry) {
+        long nanos = TimeUnit.MILLISECONDS.toNanos(millis);
+        if (millis < 0 || millis > 50 || nanos >= queueTimeoutNanos) {
+            throw new IllegalArgumentException("Coupon batch linger must be 0..50 ms and below the queue timeout");
+        }
+        lingerNanos = nanos;
+        registry.gauge("mall.coupon.issue.batch.linger.ms", this,
+                batcher -> TimeUnit.NANOSECONDS.toMillis(batcher.lingerNanos));
     }
 
     Acceptance accept(long template, long buyer, String key, Supplier<CouponClaimThrottledException> throttled) {
@@ -75,6 +92,9 @@ public final class CouponIssueBatcher {
         if (ticket.leader) {
             boolean interrupted = Thread.interrupted();
             try {
+                if (!interrupted && lingerNanos > 0) {
+                    interrupted = collect(laneKey, ticket);
+                }
                 process(laneKey, buckets > 1, take(laneKey));
             } finally {
                 if (interrupted) {
@@ -104,8 +124,45 @@ public final class CouponIssueBatcher {
             ticket.promote();
         }
         lane.addLast(ticket);
+        if (lane.size() == wakeSize && lane.getFirst().filled != null) {
+            lane.getFirst().filled.countDown();
+        }
         inflight++;
         return true;
+    }
+
+    private boolean collect(LaneKey key, Ticket leader) {
+        CountDownLatch filled = subscribe(key, leader);
+        if (filled == null) {
+            return false;
+        }
+        long start = System.nanoTime();
+        try {
+            boolean reached = awaitFill(filled, leader.started);
+            metrics.observeBatchWait(reached ? "linger_target" : "linger_deadline", start);
+            return false;
+        } catch (InterruptedException signal) {
+            metrics.observeBatchWait("linger_interrupted", start);
+            return true;
+        }
+    }
+
+    boolean awaitFill(CountDownLatch filled, long enqueued) throws InterruptedException {
+        long remaining = remainingBudget(enqueued);
+        return remaining > 0 && filled.await(remaining, TimeUnit.NANOSECONDS);
+    }
+
+    long remainingBudget(long enqueued) {
+        return lingerNanos - (System.nanoTime() - enqueued);
+    }
+
+    private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
+        int size = lanes.get(key).size();
+        if (size < 2 || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
+            return null;
+        }
+        leader.filled = new CountDownLatch(1);
+        return leader.filled;
     }
 
     private synchronized List<Ticket> take(LaneKey laneKey) {
@@ -177,6 +234,7 @@ public final class CouponIssueBatcher {
         private final Request request;
         private final long started = System.nanoTime();
         private final Semaphore ready = new Semaphore(0);
+        private CountDownLatch filled;
         private boolean leader;
         private Outcome outcome;
         private Throwable failure;

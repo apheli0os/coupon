@@ -40,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -215,6 +216,7 @@ public final class CouponTemplateBucketsMysqlFixture {
             ledger.attachTemplateBuckets(buckets);
             var batcher = new CouponIssueBatcher(ledger, metrics, 16, 128, 5000);
             batcher.configureBucketCount(8);
+            batcher.configureLinger(skewToBucketZero ? 0 : 24, registry);
             assertTrue(buckets.ensureProvisioned(templateId));
 
             var accepted = new CopyOnWriteArrayList<CouponIssue>();
@@ -271,6 +273,10 @@ public final class CouponTemplateBucketsMysqlFixture {
             int totalConfirmed = 0;
             var list = new ArrayList<>(accepted);
             list.sort(java.util.Comparator.comparingLong(CouponIssue::userId));
+            var original = list.get(0);
+            var repeated = batcher.accept(templateId, original.userId(), original.requestKey(), CouponClaimThrottledException::new);
+            assertFalse(repeated.created());
+            assertEquals(original.claimId(), repeated.issue().claimId());
             assertEquals(3, ledger.confirmIssues(templateId, list.subList(0, 3)));
             assertEquals(7, ledger.confirmIssues(templateId, list.subList(0, 10)));
             assertEquals(0, ledger.confirmIssues(templateId, list.subList(0, 10)));
