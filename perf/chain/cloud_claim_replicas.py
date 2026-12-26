@@ -77,6 +77,16 @@ def recovered(observation):
             and 0 <= observation['failures'] < observation['seen'])
 
 
+def partition_counter(payload, mode):
+    enabled = lab.value(payload, 'mall_coupon_issue_partition_enabled')
+    count = lab.value(payload, 'mall_coupon_issue_partition_routed_total')
+    if mode == 'bucket':
+        lab.require(enabled == 1 and count is not None and count >= 0, 'Bucket partition routing unavailable')
+        return count
+    lab.require(enabled is None and count is None, 'Unexpected producer routing')
+    return 0
+
+
 def sample_waits(stop, sql):
     total = collections.Counter()
     samples = 0
@@ -91,7 +101,9 @@ def sample_waits(stop, sql):
 
 
 class Replicas(claims.ClaimRunner):
-    def __init__(self, stack, variant, buckets=None):
+    def __init__(self, stack, variant, buckets=None, partitioning=None):
+        lab.require(partitioning is None or (variant == 'twin' and buckets == 8 and partitioning in ('native', 'bucket')),
+                    'Routing comparison requires two instances and eight buckets')
         lab.require(buckets is None or (variant == 'twin' and buckets in (1, 8)), 'Expected a paired issuer layout')
         super().__init__(stack, buckets or 1, 2, False, 0, 75, None, 0, 'standard')
         self.trace_locks = buckets is not None
@@ -101,12 +113,19 @@ class Replicas(claims.ClaimRunner):
                          connections_per_instance=16 // self.replicas, batch_size=64)
         if self.trace_locks:
             self.data['variant'] = 'stripes-' + str(buckets)
+        self.partitioning = partitioning
+        self.data['partitioning'] = partitioning
+        if partitioning:
+            self.data['variant'] = 'routing-' + partitioning
         self.first_stage = None
         self.issuer_environment = None
 
     def service_options(self, service, name, port):
         base = super().service_options(service, name, port)
-        return options(base, service, name, port, self.replicas)
+        selected = options(base, service, name, port, self.replicas)
+        if service == 'coupon' and self.partitioning == 'bucket':
+            selected.append('--mall.coupon.issue.partition-by-bucket=true')
+        return selected
 
     def start_service(self, service, name, port, recording):
         if name == 'coupon':
@@ -130,9 +149,19 @@ class Replicas(claims.ClaimRunner):
         self.check_apps()
         gateway = lab.fetch(lab.PORTS['gateway'], 'prometheus')
         self.data['enforced'] = lab.value(gateway, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"')
-        states = {k: issuer_state(lab.fetch(v, 'prometheus')) for k, v in self.members.items()}
+        payloads = {name: lab.fetch(port, 'prometheus') for name, port in self.members.items()}
+        if self.partitioning == 'bucket':
+            if any(lab.value(p, 'mall_coupon_issue_partition_enabled') != 1 for p in payloads.values()):
+                return False
+        states = {k: issuer_state(payload) for k, payload in payloads.items()}
         self.data['membership'] = states
         return self.data['enforced'] == 1 and validate_members(list(states.values()), self.replicas)
+
+    def issuer_counters(self, coupon):
+        counts = super().issuer_counters(coupon)
+        if self.partitioning:
+            counts['partitioned'] = partition_counter(coupon, self.partitioning)
+        return counts
 
     def metrics(self):
         counts, timers, sql, limit, gw = super().metrics()
@@ -175,6 +204,9 @@ class Replicas(claims.ClaimRunner):
         row = self.data['stages'][-1]
         row['membership'] = self.data['membership']
         verify_route(row, list(self.members))
+        if self.partitioning == 'bucket':
+            lab.require(row['delta']['partitioned'] == row['delivered'] and row['delta']['dispatch_failed'] == 0,
+                        'Primary sends did not use bucket routing')
         if result and self.trace_locks and kind != 'warmup':
             lab.require(row['lock_samples']['samples'] >= seconds // 2, 'Insufficient database lock observations')
         lab.require(self.ready() and self.data['membership'] == row['membership'], 'Issuer disappeared during stage')
@@ -253,10 +285,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--layout', required=True, choices=('single', 'twin', 'handoff'))
     parser.add_argument('--buckets', type=int, choices=(1, 8))
+    parser.add_argument('--partitioning', choices=('native', 'bucket'))
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = Replicas(stack, args.layout, args.buckets)
+        runner = Replicas(stack, args.layout, args.buckets, args.partitioning)
         try:
             runner.run()
         except Exception as error:

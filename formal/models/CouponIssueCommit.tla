@@ -77,6 +77,16 @@ Dispatch(i) ==
   /\ inFlight' = inFlight \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
 
+BucketDispatch(k) ==
+  /\ k \in Issued
+  /\ Dispatch(issuer[k])
+
+RoutingPreservesCommit == [][
+    (\E k \in Keys : BucketDispatch(k)) =>
+        /\ UNCHANGED <<issuer, pending, credited, received, wallet>>
+        /\ inFlight' \ inFlight \subseteq ById(issuer)
+]_vars
+
 ExpediteDispatch(i) ==
   /\ i \in pending
   /\ inFlight' = inFlight \cup {i}
@@ -169,7 +179,7 @@ Next ==
   \/ BatchReservePrecheckFail
   \/ \E reason \in RejectionReasons : RejectBeforeReservation(reason)
   \/ IssuerCommit \/ IssuerRollback
-  \/ \E k \in Keys : UndoOrphan(k) \/ Finish(k)
+  \/ \E k \in Keys : UndoOrphan(k) \/ Finish(k) \/ BucketDispatch(k)
   \/ \E b \in Buyers : ConfirmShard(b)
   \/ \E group \in SUBSET inFlight : CommitFetchedGroup(group)
   \/ CoalescedConfirmCommit \/ CoalescedConfirmPartialSplit

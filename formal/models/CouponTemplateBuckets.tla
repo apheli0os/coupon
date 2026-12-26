@@ -4,6 +4,11 @@ EXTENDS Naturals, FiniteSets
 Buckets == {0, 1}
 Buyers == 1..4
 BucketOf(u) == u % 2
+DeliveryPartition(u, offset) == (BucketOf(u) + offset) % Cardinality(Buckets)
+BucketAffinity ==
+    \A offset \in Buckets, u,v \in Buyers :
+        /\ DeliveryPartition(u, offset) \in Buckets
+        /\ (DeliveryPartition(u, offset) = DeliveryPartition(v, offset)) = (BucketOf(u) = BucketOf(v))
 InitialTotal == 3
 MaxTotal == 4
 PerUserLimit == 2
