@@ -353,7 +353,7 @@ class ClaimRunner(lab.Runner):
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
         driver = json.loads(raw)
-        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport')})
+        row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport', 'stop_at')})
         row['quota_headers'] = driver['quota_headers']
         row.update(launched=len(driver['samples']), cpu=lab.busy_pct(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))

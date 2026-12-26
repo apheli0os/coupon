@@ -67,3 +67,27 @@ test('intermediate claim probes retain non-overlapping cohort limits', () => {
   }
   assert.throws(() => validate(first, 1601, 30));
 });
+
+test('the last fractional millisecond arrival stays within the original window', async () => {
+  let clock = 0;
+  let yields = 0;
+  const result = await drive(first, 1100, 15, '123', async user => accepted(user), () => clock,
+    async delay => { clock += Math.max(1, delay); },
+    async () => { clock += 0.125; yields++; });
+  assert.equal(result.stop, '');
+  assert.ok(yields > 0 && yields < 100);
+  assert.equal(result.samples.length, 16500);
+  assert.ok(result.samples.every((sample, i) => sample[1] >= i * 1000 / 1100 && sample[1] < 15000));
+});
+
+test('an actual scheduling overrun never launches a late final buyer', async () => {
+  let clock = 0;
+  const result = await drive(first, 400, 15, '123', async user => accepted(user), () => clock,
+    async delay => { clock += delay; }, async () => { clock = 15000; });
+  assert.equal(result.stop, 'scheduler');
+  assert.equal(result.stop_at.reason, 'window_end');
+  assert.equal(result.stop_at.remaining, 6000 - result.samples.length);
+  assert.ok(result.stop_at.remaining > 0);
+  assert.equal(result.stop_at.observed_ms, 15000);
+  assert.ok(result.samples.every(sample => sample[1] < 15000));
+});
