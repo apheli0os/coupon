@@ -328,14 +328,18 @@ def priority_counters(payload, mode):
 
 
 def order_assignment(payload):
+    return assignments(payload, GROUP)
+
+
+def assignments(payload, group):
     clients = {}
     for line in payload.splitlines():
         if not line.startswith('kafka_consumer_coordinator_assigned_partitions{'):
             continue
-        match = re.search(r'\bclient_id="consumer-' + re.escape(GROUP) + r'-(\d+)"', line)
+        match = re.search(r'\bclient_id="consumer-' + re.escape(group) + r'-(\d+)"', line)
         if match:
             assigned = float(line.split()[-1])
-            require(assigned.is_integer() and assigned >= 0 and match[1] not in clients, 'Invalid order assignment')
+            require(assigned.is_integer() and assigned >= 0 and match[1] not in clients, 'Invalid consumer assignment')
             clients[match[1]] = int(assigned)
     return sorted(clients.values())
 
@@ -591,7 +595,7 @@ class Runner:
                 return False
         until(cluster_ready, 100, 'Kafka quorum unavailable')
 
-    def launch(self):
+    def application_environment(self):
         bootstrap = ','.join('127.0.0.1:' + str(port) for port in BROKER_PORTS)
         self.jwt = secrets.token_hex(48)
         env = dict(PATH=os.environ['PATH'], JAVA_HOME=os.environ['JAVA_HOME'], HOME=str(self.directory),
@@ -600,6 +604,10 @@ class Runner:
                    GATEWAY_ADAPTIVE_KAFKA_ENABLED='true', GATEWAY_ADAPTIVE_ENABLED='true', GATEWAY_ADAPTIVE_MODE='enforce',
                    GATEWAY_ADAPTIVE_KAFKA_POLICY='progressive', GATEWAY_ADAPTIVE_KAFKA_TOPIC=TOPIC,
                    GATEWAY_ADAPTIVE_KAFKA_GROUP=GROUP)
+        return env
+
+    def launch(self):
+        env = self.application_environment()
         recording = []
         if self.profiling:
             settings = self.directory / 'checkout.jfc'
@@ -1538,11 +1546,19 @@ def main():
     parser.add_argument('--mode', choices=WORKLOADS, required=True)
     args = parser.parse_args()
     require(SECOND_STACK == (args.mode in ('priority-on', 'efficiency-workers')), 'Unexpected checkout port set')
+    check_host()
+    run_checkout(args)
+
+
+def check_host():
     require(os.getenv('GITHUB_ACTIONS') == 'true' and os.getenv('RUNNER_OS') == 'Linux'
             and os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted' and Path.cwd() == ROOT
             and not os.getenv('DOCKER_HOST'), 'Requires an isolated GitHub-hosted Ubuntu runner')
     require(shutil.which('mysql') and shutil.which('taskset'), 'Runner lacks mysql or taskset')
     require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient runner disk')
+
+
+def run_checkout(args):
     with ExitStack() as stack:
         runner = Runner(stack, args.lanes, args.mode)
         try:
