@@ -146,14 +146,23 @@ class ChangeVerificationTest(unittest.TestCase):
             self.assertLess(ship.index(check), ship.index('git commit -m'))
         self.assertLess(ship.index('scripts/check_project_content.py --outgoing'), ship.index('git push -u'))
 
-    def test_ship_requires_explicit_merge_permission_and_resets_previous_approval(self):
+    def test_ship_requests_owner_auto_merge_and_clears_old_requests(self):
         ship = (vc.ROOT / 'scripts/ai-ship.ps1').read_text(encoding='utf8')
         self.assertIn('[switch]$AutoMerge,', ship)
         self.assertIn('if ($AutoMerge -and $NoAutoMerge)', ship)
-        self.assertIn("if (-not $AutoMerge) { $create += '--draft' }", ship)
+        self.assertIn("if (-not $requestMerge) { $create += '--draft' }", ship)
         self.assertLess(ship.index('--disable-auto'), ship.index('git push -u'))
         self.assertLess(ship.index('gh pr list'), ship.index('git commit -m'))
-        manual = ship.index('if (-not $AutoMerge) {', ship.index('gh @create'))
+        manual = ship.index('if (-not $requestMerge) {', ship.index('gh @create'))
         self.assertLess(ship.index('return', manual), ship.index('gh pr ready'))
         self.assertIn('gh pr merge $prUrl --auto --squash --match-head-commit $head', ship)
         self.assertEqual(1, ship.count('--auto --squash'))
+        self.assertIn('$requestMerge = -not $NoAutoMerge', ship)
+        for check in ('$publisherId -ne [string]$settings.owner.id', '!$settings.allow_auto_merge',
+                      '!$settings.allow_squash_merge', '$existing[0].headRefOid -cne $reviewedHead'):
+            self.assertLess(ship.index(check), ship.index('git commit -m'))
+        for check in ('$published.headRefOid -cne $head', '$published.author.login -cne $settings.owner.login',
+                      '$published.isCrossRepository', "$published.baseRefName -cne 'main'"):
+            self.assertLess(ship.index(check), ship.index('gh pr ready'))
+        self.assertNotIn('--admin', ship)
+        self.assertNotIn('--add-label', ship)

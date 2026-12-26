@@ -2,7 +2,10 @@ name: High-Risk Gate (Commit Approval)
 run-name: >-
   ${{ github.event.action == 'labeled' && github.event.label.name == 'approved-high-risk' &&
       format('High-Risk Gate approval {0}/{1}/{2}', github.event.number,
-      github.event.label.id, github.event.pull_request.head.sha) || 'High-Risk Gate' }}
+      github.event.label.id, github.event.pull_request.head.sha) ||
+      (github.event.action == 'opened' || github.event.action == 'synchronize') &&
+      format('High-Risk Gate publication {0}/{1}', github.event.number,
+      github.event.pull_request.head.sha) || 'High-Risk Gate' }}
 
 on:
   pull_request:
@@ -44,12 +47,5 @@ jobs:
           gate_path=.github/scripts/high_risk_gate.py
           gate_script=$(mktemp "$RUNNER_TEMP/high-risk-gate.XXXXXXXX.py")
           trap 'rm -f -- "$gate_script"' EXIT
-          if git cat-file -e "$BASE_SHA:$gate_path" 2>/dev/null; then
-            git show "$BASE_SHA:$gate_path" > "$gate_script"
-          else
-            git merge-base --is-ancestor b9bfd7c0710245b15d7fb97fda8545b695f41a72 "$BASE_SHA"
-            [[ "$(git rev-parse "$BASE_SHA:.github/workflows/high-risk-gate.yml")" == e2baa819fd64650df1cf572fd3721524ec418b8c ]]
-            git show "$GITHUB_SHA:$gate_path" > "$gate_script"
-            printf '%s  %s\n' ca300fdbc524238fe07ea7655550407d03e7d8f80dc50a29b5ff5c1af969c51c "$gate_script" | sha256sum --check --status
-          fi
+          git show "$BASE_SHA:$gate_path" > "$gate_script"
           python3 -I -B "$gate_script"

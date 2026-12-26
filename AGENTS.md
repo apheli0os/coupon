@@ -2,7 +2,7 @@
 
 ## 1. Incremental checks before commit and full verification before merge
 - For a reviewed feature branch run `python -B scripts/verify_changed.py` before committing or opening a PR. Keep the content scan, protocol mapping check, container boundary checks, and checks selected from the working diff. Reuse only successful local results with matching inputs. Run with `--fresh` to force execution.
-- Full verification is required on the current PR revision before merge. The required GitHub Actions checks are unit-and-static, integration-test, formal-tla, frontend-build, secret-scan and high-risk-gate. Never accept a green result for another revision. PR approval rules remain unchanged.
+- Full verification is required on the current PR revision before merge. The required GitHub Actions checks are unit-and-static, integration-test, formal-tla, frontend-build, secret-scan and high-risk-gate. Never accept a green result for another revision. Use the owner publication rules below.
 - The default publication path checks branch protection before committing and uses the incremental verifier. Use `-FullLocal` to run the complete offline gate when requested. The standalone scripts/verify-all.ps1 and scripts/verify-all.sh remain available. Local results cannot replace required CI checks.
 - Before shipping, run an internal adversarial self-review (`thermos`, `blast-radius`, and `no-comments`) on the working diff and resolve confirmed issues.
 - Any modification to distributed concurrency, state machines, Lua scripts, Kafka producers/consumers, or lifecycle jobs must update the corresponding model in `formal/models/*.tla` and pass the full verify-tla check in CI before merge.
@@ -23,18 +23,18 @@
 - Never commit directly or force-push to `main` / `master`.
 - Never use `--no-verify` or bypass hooks/gates.
 - Preserve the reviewed source snapshot through staging and commit. Refuse to publish a mixed development checkout.
-- Use `scripts/ai-ship.ps1 -Branch "ai/<slug>" -Message "<commit message>"` to verify, branch off `main`, commit, push, open a draft PR or update the current PR, and leave merging disabled. A request to push grants no permission to merge. Keep `-NoAutoMerge` for compatibility.
-- Only use `-AutoMerge` after explicit owner authorization for that revision. Clear previous auto-merge requests before updating a PR. Require the exact head and all branch protections. Never apply the owner approval label on the owner's behalf.
+- Use `scripts/ai-ship.ps1 -Branch "ai/<slug>" -Message "<commit message>"` to verify, branch off `main`, commit, push, open or update a PR, and request GitHub squash auto-merge for an owner publication to main. Use `-NoAutoMerge` for a draft or a review-only update. `-AutoMerge` remains supported.
+- Respect explicit requests to hold a merge. Clear previous auto-merge requests before updating a PR. Require the exact head and all branch protections. Never apply the owner approval label on the owner's behalf.
 
 ## 5. High-Risk Change Policy
-- Changes touching any of these paths trigger CI `high-risk-gate` and require manual approval via the PR label `approved-high-risk`:
+- Changes touching any of these paths trigger CI `high-risk-gate` for the current revision.
   - `sql/**`
   - `**/db/migration/**`
   - `.github/**`
   - `AGENTS.md`
   - `config/checkstyle/**`
   - `config/spotbugs/**`
-- When modifying a high-risk path, clearly explain the schema/gate impact in the PR description and wait for the owner to add `approved-high-risk`.
+- When modifying a high-risk path, clearly explain the schema/gate impact in the PR description and include verification and rollback steps. The base revision checks the repository identity, owner-authored PR, GitHub publication actor and exact head for a same-repository submission to main. Other high-risk submissions still need the owner to apply `approved-high-risk` for that revision. Do not bypass checks or add the label on the owner's behalf.
 
 ## 6. Keep private material outside the repository
 

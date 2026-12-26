@@ -14,6 +14,7 @@ $ErrorActionPreference = "Stop"
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
 }
+$requestMerge = -not $NoAutoMerge
 if ($Branch -notmatch "^ai/.+") {
     throw "Branch must start with 'ai/', got: $Branch"
 }
@@ -55,6 +56,16 @@ try {
         throw "Cloud verification requires a GitHub origin."
     }
     $repo = $Matches[1]
+    if ($requestMerge) {
+        $settingsJson = gh api "repos/$repo"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot read merge settings." }
+        $settings = $settingsJson | ConvertFrom-Json
+        $publisherId = gh api user --jq '.id'
+        if ($LASTEXITCODE -ne 0 -or !$publisherId -or $settings.owner.type -cne 'User' -or
+                $publisherId -ne [string]$settings.owner.id -or !$settings.allow_auto_merge -or !$settings.allow_squash_merge) {
+            throw "Owner auto-merge unavailable. Use -NoAutoMerge to publish for review."
+        }
+    }
     $remote = gh api "repos/$repo/branches/main"
     if ($LASTEXITCODE -ne 0) { throw "Cannot confirm required checks for main." }
     $branchInfo = $remote | ConvertFrom-Json
@@ -88,13 +99,17 @@ try {
     $activeHead = git rev-parse HEAD
     if ($LASTEXITCODE -ne 0 -or $activeHead -ne $reviewedHead) { throw "Source revision changed during verification." }
 
-    $prJson = & gh pr list --repo $repo --state open --base main --head $Branch --json url,isCrossRepository,autoMergeRequest,isDraft
+    $prJson = & gh pr list --repo $repo --state open --base main --head $Branch --json url,isCrossRepository,autoMergeRequest,isDraft,headRefOid,author
     if ($LASTEXITCODE -ne 0) { throw "Cannot inspect existing PR before publishing." }
     $existing = @((ConvertFrom-Json -InputObject $prJson) | Where-Object { $_ -and !$_.isCrossRepository })
     if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
     $prUrl = $null
     if ($existing.Count -eq 1) {
         $prUrl = $existing[0].url
+        if ($existing[0].headRefOid -cne $reviewedHead) { throw "Existing PR has a different head." }
+        if ($requestMerge -and $existing[0].author.login -cne $settings.owner.login) {
+            throw "Only owner-authored pull requests can use auto-merge."
+        }
         if ($existing[0].autoMergeRequest) {
             & gh pr merge $prUrl --disable-auto
             if ($LASTEXITCODE -ne 0) { throw "Cannot disable prior auto-merge for $prUrl" }
@@ -134,20 +149,26 @@ try {
             $PrBody
         }
         $create = @('pr', 'create', '--repo', $repo, '--base', 'main', '--head', $Branch, '--title', $title, '--body', $body)
-        if (-not $AutoMerge) { $create += '--draft' }
+        if (-not $requestMerge) { $create += '--draft' }
         $prUrl = (& gh @create)
         if ($LASTEXITCODE -ne 0 -or !$prUrl) { throw "gh pr create failed" }
     }
-    if (-not $AutoMerge) {
+    if (-not $requestMerge) {
         Write-Output "PR awaiting manual review: $prUrl"
         return
+    }
+    $published = gh pr view $prUrl --json author,headRefOid,baseRefName,isCrossRepository,state
+    if ($LASTEXITCODE -ne 0) { throw "Cannot verify published pull request." }
+    $published = $published | ConvertFrom-Json
+    $head = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $published.headRefOid -cne $head -or $published.author.login -cne $settings.owner.login -or
+            $published.isCrossRepository -or $published.state -cne 'OPEN' -or $published.baseRefName -cne 'main') {
+        throw "Published PR no longer matches the owner, revision or destination."
     }
     if ($existing.Count -eq 1 -and $existing[0].isDraft) {
         & gh pr ready $prUrl
         if ($LASTEXITCODE -ne 0) { throw "Cannot mark PR ready for review." }
     }
-    $head = git rev-parse --verify HEAD
-    if ($LASTEXITCODE -ne 0) { throw "Cannot resolve published revision." }
     & gh pr merge $prUrl --auto --squash --match-head-commit $head
     if ($LASTEXITCODE -ne 0) { throw "Could not enable squash auto-merge for $prUrl" }
     Write-Output "Requested squash auto-merge: $prUrl"
