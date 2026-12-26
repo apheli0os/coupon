@@ -80,6 +80,21 @@ test('the last fractional millisecond arrival stays within the original window',
   assert.ok(result.samples.every((sample, i) => sample[1] >= i * 1000 / 1100 && sample[1] < 15000));
 });
 
+test('boundary yields receive the original absolute deadline without advancing a buyer', async () => {
+  let clock = 123;
+  const deadlines = [];
+  const result = await drive(first, 1000, 15, '123', async user => accepted(user), () => clock,
+    async delay => { clock += delay; }, async due => {
+      assert.ok(due > clock);
+      deadlines.push(due);
+      clock = due;
+    });
+  assert.equal(result.samples.length, 15000);
+  assert.equal(result.stop, '');
+  assert.equal(deadlines.at(-1), 15122);
+  assert.ok(result.samples.every((sample, i) => sample[1] === i));
+});
+
 test('an actual scheduling overrun never launches a late final buyer', async () => {
   let clock = 0;
   const result = await drive(first, 400, 15, '123', async user => accepted(user), () => clock,

@@ -1,5 +1,8 @@
 package com.mall.coupon.service.impl;
 
+import com.alibaba.csp.sentinel.AsyncEntry;
+import com.alibaba.csp.sentinel.EntryType;
+import com.alibaba.csp.sentinel.SphU;
 import com.alibaba.csp.sentinel.annotation.SentinelResource;
 import com.alibaba.csp.sentinel.slots.block.BlockException;
 import com.mall.common.ResultCode;
@@ -15,6 +18,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 
 import java.util.UUID;
+import java.util.concurrent.CompletionStage;
 import java.util.regex.Pattern;
 
 @Slf4j
@@ -40,6 +44,28 @@ public class CouponIssueRequests {
         return issue(template, key);
     }
 
+    public boolean asynchronous() {
+        return batcher.asynchronous();
+    }
+
+    public CompletionStage<CouponClaimReceipt> acceptAsync(long template, String key) {
+        validate(template, key);
+        long buyer = UserContext.getRequired();
+        AsyncEntry entry;
+        try {
+            entry = SphU.asyncEntry("couponClaim", EntryType.OUT);
+        } catch (BlockException failure) {
+            throw sentinelBlocked();
+        }
+        try {
+            return batcher.submit(template, buyer, key, this::throttled)
+                    .thenApply(this::finish).whenComplete((value, failure) -> entry.exit());
+        } catch (RuntimeException | Error failure) {
+            entry.exit();
+            throw failure;
+        }
+    }
+
     public void acceptUnkeyed(long template) {
         if (template <= 0) {
             throw new BizException(ResultCode.PARAM_ERROR);
@@ -49,7 +75,10 @@ public class CouponIssueRequests {
 
     private CouponClaimReceipt issue(long template, String key) {
         long buyer = UserContext.getRequired();
-        var decision = batcher.accept(template, buyer, key, this::throttled);
+        return finish(batcher.accept(template, buyer, key, this::throttled));
+    }
+
+    private CouponClaimReceipt finish(CouponIssueLedger.Acceptance decision) {
         var row = decision.issue();
         if (decision.created()) {
             businessMetrics.recordCouponClaim();

@@ -16,7 +16,11 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
@@ -31,6 +35,7 @@ public final class CouponIssueBatcher {
     private final int wakeSize;
     private final long queueTimeoutNanos;
     private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
+    private CouponAdmissionWorkers workers;
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
     private int inflight;
@@ -52,6 +57,11 @@ public final class CouponIssueBatcher {
         this.maxInflight = maxInflight;
         this.wakeSize = Math.min(EARLY_WAKE_SIZE, Math.min(batchSize, maxInflight));
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
+    }
+
+    @Autowired(required = false)
+    void configureWorkers(CouponAdmissionWorkers workers) {
+        this.workers = workers;
     }
 
     @Autowired
@@ -77,11 +87,24 @@ public final class CouponIssueBatcher {
     }
 
     Acceptance accept(long template, long buyer, String key, Supplier<CouponClaimThrottledException> throttled) {
+        if (workers != null) {
+            try {
+                return submit(template, buyer, key, throttled).toCompletableFuture().join();
+            } catch (CompletionException failure) {
+                if (failure.getCause() instanceof RuntimeException error) {
+                    throw error;
+                }
+                if (failure.getCause() instanceof Error error) {
+                    throw error;
+                }
+                throw failure;
+            }
+        }
         int buckets = bucketCount;
         int bucket = buckets == 1 ? 0 : Math.floorMod(buyer, buckets);
         var laneKey = new LaneKey(template, bucket);
-        var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()));
-        if (!enqueue(laneKey, ticket)) {
+        var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()), null);
+        if (enqueue(laneKey, ticket) == Position.REJECTED) {
             metrics.record("admission_overflow", 1);
             throw throttled.get();
         }
@@ -99,7 +122,7 @@ public final class CouponIssueBatcher {
                 if (!interrupted && lingerNanos > 0) {
                     interrupted = collect(laneKey, ticket);
                 }
-                process(laneKey, buckets > 1, take(laneKey));
+                process(laneKey, buckets > 1, take(laneKey), throttled);
             } finally {
                 if (interrupted) {
                     Thread.currentThread().interrupt();
@@ -107,6 +130,93 @@ public final class CouponIssueBatcher {
             }
         }
         return ticket.result(template);
+    }
+
+    boolean asynchronous() {
+        return workers != null;
+    }
+
+    CompletionStage<Acceptance> submit(long template, long buyer, String key, Supplier<CouponClaimThrottledException> throttled) {
+        if (workers == null) {
+            throw new IllegalStateException("Asynchronous coupon admission is disabled");
+        }
+        var laneKey = new LaneKey(template, Math.floorMod(buyer, bucketCount));
+        var promise = new CompletableFuture<Acceptance>();
+        var ticket = new Ticket(new Request(buyer, key, TraceIdSupport.currentOrNew()), promise);
+        var position = enqueue(laneKey, ticket);
+        if (position == Position.REJECTED) {
+            metrics.record("admission_overflow", 1);
+            throw throttled.get();
+        }
+        try {
+            long remaining = queueTimeoutNanos - (System.nanoTime() - ticket.started);
+            var timer = workers.expire(() -> withdrawAsync(laneKey, ticket, throttled, "admission_timeout"), remaining);
+            promise.whenComplete((value, error) -> timer.cancel(false));
+        } catch (RuntimeException unavailable) {
+            withdrawAsync(laneKey, ticket, throttled, "admission_overflow");
+        } finally {
+            if (position == Position.FIRST) {
+                dispatch(laneKey, throttled);
+            }
+        }
+        return promise.minimalCompletionStage();
+    }
+
+    private void withdrawAsync(LaneKey laneKey, Ticket ticket, Supplier<CouponClaimThrottledException> throttled,
+                               String reason) {
+        if (withdraw(laneKey, ticket)) {
+            try {
+                metrics.duration("admission_queue", ticket.started);
+                metrics.record(reason, 1);
+                ticket.promise.completeExceptionally(throttled.get());
+            } catch (RuntimeException | Error error) {
+                ticket.promise.completeExceptionally(error);
+            }
+        }
+    }
+
+    private void dispatch(LaneKey key, Supplier<CouponClaimThrottledException> throttled) {
+        try {
+            workers.execute(() -> runBatch(key, throttled));
+        } catch (RejectedExecutionException closed) {
+            List<Ticket> remaining;
+            synchronized (this) {
+                remaining = List.copyOf(lanes.remove(key));
+                inflight -= remaining.size();
+            }
+            for (var ticket : remaining) {
+                try {
+                    metrics.record("admission_overflow", 1);
+                    ticket.promise.completeExceptionally(throttled.get());
+                } catch (RuntimeException | Error failure) {
+                    ticket.promise.completeExceptionally(failure);
+                }
+            }
+        }
+    }
+
+    private void runBatch(LaneKey key, Supplier<CouponClaimThrottledException> throttled) {
+        Ticket leader;
+        synchronized (this) {
+            var lane = lanes.get(key);
+            if (lane.isEmpty()) {
+                lanes.remove(key);
+                return;
+            }
+            leader = lane.getFirst();
+            leader.leader = true;
+        }
+        boolean interrupted = false;
+        try {
+            if (lingerNanos > 0) {
+                interrupted = collect(key, leader);
+            }
+        } finally {
+            process(key, bucketCount > 1, take(key), throttled);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     synchronized int inflight() {
@@ -121,15 +231,20 @@ public final class CouponIssueBatcher {
         return lanes.size();
     }
 
-    private synchronized boolean enqueue(LaneKey laneKey, Ticket ticket) {
+    private enum Position { FIRST, FOLLOWER, REJECTED }
+
+    private synchronized Position enqueue(LaneKey laneKey, Ticket ticket) {
         if (inflight >= maxInflight) {
-            return false;
+            return Position.REJECTED;
         }
         var lane = lanes.get(laneKey);
-        if (lane == null) {
+        boolean first = lane == null;
+        if (first) {
             lane = new ArrayDeque<>();
             lanes.put(laneKey, lane);
-            ticket.promote();
+            if (ticket.promise == null) {
+                ticket.promote();
+            }
         }
         lane.addLast(ticket);
         if (lane.size() == wakeSize && lane.getFirst().filled != null) {
@@ -137,7 +252,7 @@ public final class CouponIssueBatcher {
         }
         inflight++;
         peakInflight = Math.max(peakInflight, inflight);
-        return true;
+        return first ? Position.FIRST : Position.FOLLOWER;
     }
 
     private boolean collect(LaneKey key, Ticket leader) {
@@ -193,7 +308,8 @@ public final class CouponIssueBatcher {
         return true;
     }
 
-    private void process(LaneKey laneKey, boolean striped, List<Ticket> batch) {
+    private void process(LaneKey laneKey, boolean striped, List<Ticket> batch,
+                         Supplier<CouponClaimThrottledException> throttled) {
         try {
             for (var ticket : batch) {
                 metrics.duration("admission_queue", ticket.started);
@@ -201,7 +317,7 @@ public final class CouponIssueBatcher {
             metrics.admissionBatch(batch.size());
             if (batch.size() == 1) {
                 var ticket = batch.get(0);
-                Acceptance decision = striped
+                Acceptance decision = striped || ticket.promise != null
                         ? ledger.acceptBucket(laneKey.template(), laneKey.bucket(), ticket.request)
                         : ledger.accept(laneKey.template(), ticket.request.buyer(), ticket.request.key());
                 ticket.outcome = new Outcome(decision, null);
@@ -222,34 +338,54 @@ public final class CouponIssueBatcher {
                 ticket.failure = failure;
             }
         } finally {
-            handoff(laneKey, batch.size());
-            for (int index = 1; index < batch.size(); index++) {
-                batch.get(index).ready.release();
+            if (handoff(laneKey, batch.size())) {
+                dispatch(laneKey, throttled);
+            }
+            for (var ticket : batch) {
+                ticket.finish(laneKey.template());
             }
         }
     }
 
-    private synchronized void handoff(LaneKey laneKey, int size) {
+    private synchronized boolean handoff(LaneKey laneKey, int size) {
         inflight -= size;
         var lane = lanes.get(laneKey);
         if (lane.isEmpty()) {
             lanes.remove(laneKey);
+        } else if (workers != null) {
+            return true;
         } else {
             lane.getFirst().promote();
         }
+        return false;
     }
 
     private static final class Ticket {
         private final Request request;
         private final long started = System.nanoTime();
-        private final Semaphore ready = new Semaphore(0);
+        private final Semaphore ready;
+        private final CompletableFuture<Acceptance> promise;
         private CountDownLatch filled;
         private boolean leader;
         private Outcome outcome;
         private Throwable failure;
 
-        private Ticket(Request request) {
+        private Ticket(Request request, CompletableFuture<Acceptance> promise) {
             this.request = request;
+            this.promise = promise;
+            this.ready = promise == null ? new Semaphore(0) : null;
+        }
+
+        private void finish(long template) {
+            if (promise != null) {
+                try {
+                    promise.complete(result(template));
+                } catch (RuntimeException | Error error) {
+                    promise.completeExceptionally(error);
+                }
+            } else if (!leader) {
+                ready.release();
+            }
         }
 
         private void promote() {

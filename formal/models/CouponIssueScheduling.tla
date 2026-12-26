@@ -38,6 +38,20 @@ Withdraw(j) ==
   /\ withdrawn' = withdrawn \cup {queue[j]}
   /\ UNCHANGED <<batch, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 
+ExpireScheduledHead ==
+  /\ window = "idle" /\ Len(batch) = 0 /\ Len(queue) > 0
+  /\ queue' = Tail(queue)
+  /\ resolved' = resolved \cup {Head(queue)}
+  /\ withdrawn' = withdrawn \cup {Head(queue)}
+  /\ UNCHANGED <<batch, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+
+DispatchRejected ==
+  /\ window = "idle" /\ Len(batch) = 0 /\ Len(queue) > 0
+  /\ queue' = <<>>
+  /\ resolved' = resolved \cup Members(queue)
+  /\ withdrawn' = withdrawn \cup Members(queue)
+  /\ UNCHANGED <<batch, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
+
 Lead ==
   /\ window # "collect"
   /\ Len(batch) = 0 /\ Len(queue) > 0
@@ -151,6 +165,7 @@ ExpireOrInterrupt ==
 WorkStep ==
   \/ \E i \in Requests : Arrive(i)
   \/ \E j \in DOMAIN queue : Withdraw(j)
+  \/ ExpireScheduledHead \/ DispatchRejected
   \/ Lead \/ AcquireAdmissionGate \/ Finish
   \/ PrefetchCommit \/ PrefetchFallback \/ PrefetchOutage
   \/ \E s \in Issued : Start(s) \/ QueueConfirm(s) \/ Settle(s)
@@ -196,6 +211,8 @@ QueueBound == /\ Len(batch) <= limit
 OnePublisher == /\ creators \subseteq (resolved \ withdrawn)
                 /\ withdrawn \subseteq resolved
                 /\ Cardinality(creators) = Cardinality(Issued)
+NoLateAdmission == [][withdrawn \cap (Members(batch') \cup creators') = {}]_vars
+ClaimedBatchCannotExpire == [][Members(batch) \cap withdrawn' = {}]_vars
 ShardBound == /\ Cardinality(running) <= Parallelism
               /\ (running \cup failed \cup delivered) \subseteq Issued
               /\ (failed \cap delivered) = {}

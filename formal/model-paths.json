@@ -478,7 +478,14 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "service/impl/CouponAdmissionWorkers.java": [
+      "CouponIssueScheduling"
+    ],
+    "controller/CouponAsyncAdmissionController.java": [
+      "CouponIssueScheduling"
+    ],
     "controller/CouponDeliveryController.java": [
+      "CouponIssueScheduling",
       "CouponDeliverySignals"
     ],
     "service/impl/CouponDeliverySignals.java": [

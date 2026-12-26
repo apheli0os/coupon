@@ -15,7 +15,12 @@ function receiptId(receipt) {
   return receipt.claimId;
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldLoop, wide = false) {
+async function yieldAtBoundary(due) {
+  await yieldLoop();
+  while (performance.now() < due) {}
+}
+
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false) {
   validate(first, rate, seconds, wide);
   const limit = wide ? 1536 : 256;
   if (!id(template)) throw new Error('invalid_template');
@@ -38,7 +43,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     let tick = now();
     while (tick < due && !stop) {
       const remaining = due - tick;
-      if (end - tick <= 10 && remaining < 3) await yieldOnce();
+      if (end - tick <= 10 && remaining < 3) await yieldOnce(due);
       else await pause(Math.max(1, Math.floor(remaining)));
       tick = now();
     }

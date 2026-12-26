@@ -2,6 +2,7 @@ package com.mall.coupon.service.impl;
 
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
+import com.mall.coupon.controller.CouponAsyncAdmissionController;
 import com.mall.coupon.controller.CouponController;
 import com.mall.coupon.controller.CouponDeliveryController;
 import com.mall.coupon.domain.model.CouponIssue;
@@ -13,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -109,6 +111,32 @@ class CouponDeliverySignalsTest {
                 .andExpect(jsonPath("$.data.claimId").value("7"))
                 .andExpect(jsonPath("$.data.userCouponId").value("7"));
         verify(requests, times(2)).accept(41, "action");
+    }
+
+    @Test
+    void asynchronousMappingStillWaitsForPersistenceAndUsesTheOriginalBuyerForDelivery() throws Exception {
+        var ordinary = new CouponController(mock(CouponService.class), requests);
+        var mvc = MockMvcBuilders.standaloneSetup(ordinary, controller, new CouponAsyncAdmissionController(requests)).build();
+        String path = "/api/coupon/claim/41/requests";
+        UserContext.set(23L);
+        var direct = new CompletableFuture<CouponClaimReceipt>();
+        var deferred = new CompletableFuture<CouponClaimReceipt>();
+        when(requests.asynchronous()).thenReturn(true);
+        when(requests.acceptAsync(41, "one")).thenReturn(direct);
+        when(requests.acceptAsync(41, "two")).thenReturn(deferred);
+        var a = mvc.perform(post(path).accept("application/json").param("receiptVersion", "2").header("Idempotency-Key", "one"))
+                .andExpect(request().asyncStarted()).andReturn();
+        var b = mvc.perform(post(path).accept("application/json").param("awaitDelivery", "true").header("Idempotency-Key", "two"))
+                .andExpect(request().asyncStarted()).andReturn();
+        UserContext.clear();
+        assertEquals(0, waiting());
+        direct.complete(pending);
+        deferred.complete(pending);
+        assertEquals(1, waiting());
+        signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
+        mvc.perform(asyncDispatch(a)).andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("PENDING"));
+        mvc.perform(asyncDispatch(b)).andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
+        assertEquals(0, waiting());
     }
 
     @Test

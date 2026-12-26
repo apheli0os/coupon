@@ -5,7 +5,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.constants.RedisKey;
+import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.JwtUtil;
 import com.mall.common.util.LuaScriptExecutor;
@@ -17,6 +20,7 @@ import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
@@ -25,6 +29,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -36,6 +41,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -45,6 +51,12 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 
@@ -152,6 +164,61 @@ public final class CouponIssueHttpFixture {
             }
             assertEquals(1L, wallets.countByTemplate(template));
             assertEquals(0L, issues.pending(template));
+        } finally {
+            cleanup(template);
+        }
+    }
+
+    public void recoverAsyncAdmissionWithoutFirstSend() throws Exception {
+        var data = new CouponTemplateCreateDTO();
+        data.setName("Asynchronous coupon acceptance recovery");
+        data.setType(1);
+        data.setDiscountValue(new BigDecimal("1.50"));
+        data.setTotal(1);
+        data.setPerUserLimit(1);
+        data.setStartTime(LocalDateTime.now().minusHours(2));
+        data.setEndTime(LocalDateTime.now().plusDays(2));
+        long template = templates.create(data);
+        String key = "worker-retry";
+        String topic = CommonConstant.MQ_TOPIC_COUPON_ISSUE;
+        try {
+            templates.publish(template);
+            KafkaTemplate<String, Object> sender = mock();
+            when(sender.send(eq(topic), anyString(), any(CouponClaimMessage.class)))
+                    .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("offline")));
+            String id;
+            var registry = new SimpleMeterRegistry();
+            try (var workers = new CouponAdmissionWorkers(2, 8, registry)) {
+                var ledger = context.getBean(CouponIssueLedger.class);
+                var metrics = new CouponIssueMetrics(registry);
+                var batcher = new CouponIssueBatcher(ledger, metrics, 4, 8, 5000);
+                batcher.configureWorkers(workers);
+                var requests = new CouponIssueRequests(ledger, context.getBean(CouponIssueSnapshot.class),
+                        metrics, mock(BusinessMetrics.class), sender, batcher);
+                UserContext.set(13015L);
+                try {
+                    id = requests.acceptAsync(template, key).toCompletableFuture().get(15, TimeUnit.SECONDS).claimId();
+                } finally {
+                    UserContext.clear();
+                }
+                assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "dispatch_failed").counter().count());
+                verify(sender).send(eq(topic), eq(id), any(CouponClaimMessage.class));
+            } finally {
+                registry.close();
+            }
+            var recorded = issues.request(template, 13015, key);
+            assertEquals(id, Long.toString(recorded.claimId()));
+            var recovery = context.getBean(CouponIssueDelivery.class);
+            recovery.recover(List.of(recorded));
+            recovery.recover(List.of(recorded));
+            var receipt = call(post("/api/coupon/claim/" + template + "/requests"), 13015, key, 0).path("data");
+            assertEquals(id, receipt.path("claimId").asText());
+            assertEquals("DELIVERED", receipt.path("state").asText());
+            assertEquals(13015L, wallets.selectById(recorded.claimId()).getUserId());
+            assertEquals(1, wallets.countByTemplate(template));
+            assertEquals(1, totals.selectById(template).getReceived());
+            assertEquals(0L, issues.pending(template));
+            assertEquals("0", redis.opsForValue().get(RedisKey.couponStock(template)));
         } finally {
             cleanup(template);
         }
