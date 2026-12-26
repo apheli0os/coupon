@@ -13,6 +13,9 @@ import cloud_profile as profile
 
 RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1600)
 LIMIT_RATES = (10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600)
+DIRECT_BATCHES = (32, 64, 128)
+DIRECT_RATES = (100, 200, 400, 600, 800, 1000, 1200, 1600, 2000, 3000)
+UNREACHABLE_LIMIT = 2**31 - 1
 SLOT_LEVELS = (128, 256, 512, 1024)
 SLOT_RATES = (10, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1600, 2000, 3000)
 SLOT_STRIDE = 200000
@@ -187,6 +190,20 @@ def last_saturation(payload, rejected):
     return snapshot
 
 
+def direct_arm(args):
+    lab.require(args.direct_batch in DIRECT_BATCHES and args.buckets == 1 and args.workers == 2
+                and not args.slots and not args.linger_ms and not args.reads and args.limit_order is None
+                and args.gateway_pair is None and args.fetch_order is None, 'Unexpected direct claim settings')
+    return 'direct'
+
+
+def direct_settings(batch):
+    lab.require(batch in DIRECT_BATCHES, 'Unbounded batch size')
+    return {'spring.cloud.sentinel.enabled': False, 'spring.cloud.sentinel.filter.enabled': False,
+            'mall.coupon.issue.batch-size': batch, 'mall.sentinel.coupon-claim-max-concurrent': UNREACHABLE_LIMIT,
+            'mall.coupon.issue.max-inflight': UNREACHABLE_LIMIT}
+
+
 def slot_arm(args):
     lab.require(args.slots in SLOT_LEVELS and args.buckets == 1 and args.workers == 2
                 and not args.linger_ms and not args.reads and args.gateway_pair is None
@@ -244,6 +261,10 @@ def isolated_routes(source):
 def verify_limits(row, arm):
     if arm == 'standard':
         return
+    if arm == 'direct':
+        lab.require(row['quota_headers'] == 0 and not row['delta']['sentinel_rejected']
+                    and not row['delta']['admission_overflow'], 'Unexpected direct admission guard')
+        return
     lab.require(row['quota_headers'] == (0 if arm == 'unlimited' else row['accepted']),
                 'Unexpected successful claim quota headers')
     if arm == 'unlimited':
@@ -252,7 +273,7 @@ def verify_limits(row, arm):
 
 
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None):
+    def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
         self.flags = read_flags(buckets, reads)
@@ -263,14 +284,19 @@ class ClaimRunner(lab.Runner):
             variant += '-wait'
         if arm != 'standard':
             variant = arm
-        self.slots = slots
-        if slots is not None:
+        self.direct_batch = direct_batch
+        self.slots = UNREACHABLE_LIMIT if direct_batch else slots
+        if direct_batch:
+            lab.require(arm == 'direct' and slots is None and direct_batch in DIRECT_BATCHES, 'Invalid direct arm')
+            variant = f'direct-{direct_batch}'
+        elif slots is not None:
             lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
             variant = f'slots-{slots}'
+        self.data['direct_batch'] = direct_batch
         self.data['limit_arm'] = arm
         self.data['gateway_wait_ms'] = gateway_wait
         self.data.update(fetch_ms=fetch_ms, fetch_order=order, workload='claims', partitions=8, coupon_pool=16, slots=slots,
-                         inflight_limit=WIDE_CLIENT if slots else 256,
+                         inflight_limit=WIDE_CLIENT if self.slots else 256,
                          issue_workers=workers, second_stack=lab.SECOND_STACK, query_flags=self.flags,
                          linger_ms=linger, variant=f'linger-{linger}' if linger else variant)
 
@@ -292,8 +318,15 @@ class ClaimRunner(lab.Runner):
                              'mall.coupon.issue.max-inflight': self.slots,
                              'server.tomcat.threads.max': WIDE_CLIENT,
                              'server.tomcat.mbeanregistry.enabled': True})
+        if self.direct_batch:
+            lab.check_host()
+            settings.update(direct_settings(self.direct_batch))
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps(settings)
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+        if self.direct_batch:
+            self.phase('direct coupon readiness')
+            lab.until(self.ready, 60, 'Direct claim guard configuration unavailable')
+            return
         self.app_environment['SPRING_APPLICATION_JSON'] = json.dumps({
             'mall.gateway.claim-wait-ms': self.data['gateway_wait_ms']})
         if self.slots:
@@ -311,14 +344,16 @@ class ClaimRunner(lab.Runner):
 
     def ready(self):
         self.check_apps()
-        gw = lab.fetch(lab.PORTS['gateway'], 'prometheus')
+        gw = '' if self.direct_batch else lab.fetch(lab.PORTS['gateway'], 'prometheus')
         coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
         self.data['guards'] = dict(
             enforced=lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"'),
             concurrency=lab.value(coupon, 'mall_coupon_claim_local_concurrency'))
         workers = self.data['issue_workers']
         self.data['assignment'] = lab.assignments(coupon, 'coupon-issue-v2-group')
-        expected = int(self.data['limit_arm'] != 'unlimited')
+        expected = None if self.direct_batch else int(self.data['limit_arm'] != 'unlimited')
+        if self.direct_batch:
+            lab.require(set(self.apps) == {'coupon'}, 'Unexpected process on direct path')
         return (self.data['guards'] == dict(enforced=expected, concurrency=self.slots or 128)
                 and self.data['assignment'] == [8 // workers] * workers)
 
@@ -326,10 +361,12 @@ class ClaimRunner(lab.Runner):
         env = super().driver_environment()
         if self.slots:
             env.update(CLAIM_CAPACITY_RUN='true', CHECKOUT_SCALE='true')
+        if self.direct_batch:
+            env.update(CLAIM_DIRECT='true', RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'])
         return env
 
     def metrics(self):
-        gw = lab.fetch(lab.PORTS['gateway'], 'prometheus')
+        gw = '' if self.direct_batch else lab.fetch(lab.PORTS['gateway'], 'prometheus')
         coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
         if self.slots:
             self.admission = admission_snapshot(coupon, self.slots)
@@ -345,17 +382,19 @@ class ClaimRunner(lab.Runner):
                     'Unexpected coupon fetch setting')
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
-        counts.update(claim_wait_counters(gw, self.data['gateway_wait_ms']))
-        lab.require(lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"')
-                    == int(self.data['limit_arm'] != 'unlimited'), 'Unexpected claim admission mode')
         counts.update(read_counters(coupon, self.flags))
         counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
-        counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
-                                               'route="coupon-claim"', 'reason="concurrency"')
+        if not self.direct_batch:
+            counts.update(claim_wait_counters(gw, self.data['gateway_wait_ms']))
+            lab.require(lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"')
+                        == int(self.data['limit_arm'] != 'unlimited'), 'Unexpected claim admission mode')
+            counts['gateway_rejected'] = lab.value(gw, 'mall_gateway_adaptive_rejected_total',
+                                                   'route="coupon-claim"', 'reason="concurrency"')
+            lab.require(counts['gateway_rejected'] is not None, 'Missing gateway counter')
         for phase in ('admission', 'delivery'):
             for kind in ('sum', 'count'):
                 counts[phase + '_' + kind] = lab.value(coupon, 'mall_coupon_issue_batch_size_' + kind, f'phase="{phase}"')
-        lab.require(all(counts[k] is not None for k in ('gateway_rejected', 'fetch_records', 'fetch_batches')),
+        lab.require(all(counts[k] is not None for k in ('fetch_records', 'fetch_batches')),
                     'Missing claim gateway or consumer counters')
         timers = profile.timer_snapshot(coupon)
         timers.update({k: v for k, v in profile.timer_snapshot(gw).items()
@@ -414,12 +453,15 @@ class ClaimRunner(lab.Runner):
         before, timers, statements, limit, _ = self.metrics()
         if self.slots:
             row['admission_before'] = self.admission
-            threads = {name: profile.scheduler(self.pids[name]) for name in ('coupon', 'gateway')}
+            threads = {name: profile.scheduler(self.pids[name]) for name in self.apps}
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
         raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', str(first),
                            str(rate), str(seconds)], self.driver_environment(), timeout=seconds + 25)
         driver = json.loads(raw)
         row.update({k: driver[k] for k in ('peak', 'delay_ms', 'stop', 'failures', 'transport', 'stop_at')})
+        row['endpoint_port'] = driver['port']
+        expected_port = lab.PORTS['coupon' if self.direct_batch else 'gateway']
+        lab.require(driver['port'] == expected_port, 'Claim endpoint mismatch')
         row['quota_headers'] = driver['quota_headers']
         row.update(launched=len(driver['samples']), cpu=lab.busy_pct(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
@@ -442,8 +484,9 @@ class ClaimRunner(lab.Runner):
         row['gateway_limits'] = [limit, last]
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_wakes(row['delta'])
-        verify_permits(row['delta'], self.data['gateway_wait_ms'])
-        row['last_saturation'] = last_saturation(gateway, row['delta']['gateway_rejected'] + row['delta']['permit_entered'])
+        if not self.direct_batch:
+            verify_permits(row['delta'], self.data['gateway_wait_ms'])
+            row['last_saturation'] = last_saturation(gateway, row['delta']['gateway_rejected'] + row['delta']['permit_entered'])
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)
@@ -468,7 +511,10 @@ class ClaimRunner(lab.Runner):
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
-        self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
+        if self.direct_batch:
+            self.data['confirmed_rate'] = direct_capacity(self.stage)
+        else:
+            self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
                                              if r['kind'] != 'warmup' and r['qualified']) for k in self.flags}
         waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
@@ -481,6 +527,26 @@ class ClaimRunner(lab.Runner):
         self.phase('finished')
         lab.require(self.data['confirmed_rate'] is not None, 'No repeated issuance rate met the delivery objective')
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
+
+
+def direct_capacity(stage, pause=time.sleep):
+    qualified_rates = []
+    best = None
+    for rate in DIRECT_RATES:
+        if not stage('probe', rate, 30):
+            break
+        if rate >= 800:
+            if not stage('repeat', rate, 60):
+                break
+            best = rate
+        else:
+            qualified_rates.append(rate)
+    if best is None:
+        for rate in reversed(qualified_rates[-2:]):
+            pause(6)
+            if stage('repeat', rate, 60):
+                return rate
+    return best
 
 
 def confirm_capacity(stage, pause=time.sleep, rates=RATES):
@@ -526,7 +592,7 @@ def publish_summary(data):
         delivered = round(delta['delivery_sum'] / delta['delivery_count'], 2) if delta.get('delivery_count') else '-'
         lines.append(f"| {r['kind']} | {r['rate']} | {delta['admission_linger']} | {size} | {fetched} | {delivered} | {cost} | "
                      f"{delta.get('Innodb_row_lock_time', '-')} |")
-    if data.get('slots'):
+    if data.get('slots') or data.get('direct_batch'):
         lines.extend(['', '| Rate | Client peak | Issuer peak so far | DB registration P99 | Confirmation after DB P99 |'
                       ' CPU busy | Client cores | Sentinel refusals |',
                       '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'])
@@ -552,13 +618,18 @@ def main():
     parser.add_argument('--gateway-pair', type=int, choices=(0, 75))
     parser.add_argument('--limit-order', choices=('limited-first', 'unlimited-first'))
     parser.add_argument('--slots', type=int, choices=SLOT_LEVELS)
+    parser.add_argument('--direct-batch', type=int, choices=DIRECT_BATCHES)
     args = parser.parse_args()
     lab.check_host()
-    arm = slot_arm(args) if args.slots else gateway_arm(args, lab.SECOND_STACK)
-    wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
+    if args.direct_batch:
+        arm = direct_arm(args)
+        wait, gateway_wait = 75, 0
+    else:
+        arm = slot_arm(args) if args.slots else gateway_arm(args, lab.SECOND_STACK)
+        wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm, args.slots)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch)
         try:
             runner.run()
         except Exception as error:

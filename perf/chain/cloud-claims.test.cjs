@@ -116,3 +116,17 @@ test('the wider client refuses a 1537th outstanding claim and drains the rest', 
   assert.equal(row.samples.length, 1536);
   assert.ok(row.samples.every(sample => sample[3] === String(sample[0])));
 });
+
+test('direct traffic is restricted to the coupon loopback port on the hosted capacity runner', () => {
+  const { execFileSync } = require('node:child_process');
+  function selected(extra) {
+    return Number(execFileSync(process.execPath, ['-e', "console.log(require('./cloud-checkout.cjs').port)"],
+      { cwd: __dirname, env: { ...process.env, CLAIM_DIRECT: 'true', GITHUB_ACTIONS: 'true', CLAIM_CAPACITY_RUN: 'true',
+        CHECKOUT_SECOND_STACK: 'false', RUNNER_ENVIRONMENT: 'github-hosted', ...extra } }));
+  }
+  assert.equal(selected({}), 23181);
+  assert.equal(selected({ CHECKOUT_SECOND_STACK: 'true' }), 24181);
+  assert.equal(selected({ RUNNER_ENVIRONMENT: 'self-hosted' }), 23180);
+  assert.equal(selected({ CLAIM_DIRECT: 'false' }), 23180);
+  assert.equal(selected({ CLAIM_CAPACITY_RUN: 'false' }), 23180);
+});

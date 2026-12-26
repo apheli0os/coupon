@@ -1,5 +1,5 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
-const { request, credential, setup, id, close } = require('./cloud-checkout.cjs');
+const { request, credential, setup, id, close, port } = require('./cloud-checkout.cjs');
 
 const wideRates = new Set([2000, 3000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
@@ -90,6 +90,8 @@ async function main() {
   validate(first, rate, seconds, wide);
   if (process.env.GITHUB_ACTIONS !== 'true' || !['true', 'false'].includes(process.env.CHECKOUT_SECOND_STACK) ||
       process.env.CHECKOUT_GATEWAY_PORT !== (process.env.CHECKOUT_SECOND_STACK === 'true' ? '24180' : '23180') || !process.env.JWT_SECRET) throw new Error('invalid_environment');
+  const expectedPort = Number(process.env.CHECKOUT_GATEWAY_PORT) + (process.env.CLAIM_DIRECT === 'true' ? 1 : 0);
+  if (port !== expectedPort) throw new Error('unexpected_listener');
   const { template } = await setup(first, rate * seconds, seconds, true);
   let quotaHeaders = 0;
   const observe = headers => {
@@ -98,7 +100,7 @@ async function main() {
   const result = await drive(first, rate, seconds, template,
     (user, path, key) => request(credential(user), path, 'POST', key, null, observe),
     undefined, undefined, undefined, wide);
-  process.stdout.write(JSON.stringify({ template, quota_headers: quotaHeaders, ...result }));
+  process.stdout.write(JSON.stringify({ template, port, quota_headers: quotaHeaders, ...result }));
 }
 
 if (require.main === module) main().catch(error => {

@@ -4,6 +4,9 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { createTimeline, evaluateSteadyState } = require('./steady-state.cjs');
 
 const gatewayPort = process.env.CHECKOUT_SECOND_STACK === 'true' ? 24180 : 23180;
+const directClaim = process.env.CLAIM_DIRECT === 'true' && process.env.GITHUB_ACTIONS === 'true' &&
+  process.env.RUNNER_ENVIRONMENT === 'github-hosted' && process.env.CLAIM_CAPACITY_RUN === 'true';
+const port = directClaim ? gatewayPort + 1 : gatewayPort;
 const target = process.env.CHECKOUT_SCALE === 'true';
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
@@ -37,7 +40,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders) {
   }
   return new Promise((resolve, reject) => {
     let responseStarted = false;
-    const req = http.request({ hostname: '127.0.0.1', port: gatewayPort, path, method, headers, agent,
+    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent,
       signal: AbortSignal.timeout(3000) }, res => {
       responseStarted = true;
       let text = '';
@@ -672,4 +675,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { transportError, credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { port, transportError, credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
