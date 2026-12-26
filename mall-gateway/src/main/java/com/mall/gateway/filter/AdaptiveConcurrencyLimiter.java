@@ -22,6 +22,9 @@ final class AdaptiveConcurrencyLimiter {
         ACQUIRED, OBSERVED, SATURATED, RETIRED
     }
 
+    record Saturation(int inFlight, int limit, int maximum, double windowMillis, long successes, long failures,
+                      long moderate, long slow, double meanMillis, int completedPeak) { }
+
     record Policy(int minimum, int initial, int maximum, Duration window, int minSamples, Duration target) {
         Policy {
             if (minimum < 1 || initial < minimum || maximum < initial
@@ -50,6 +53,7 @@ final class AdaptiveConcurrencyLimiter {
     private volatile double successfulRate = Double.NaN;
     private volatile long lastCut;
     private volatile boolean hasCut;
+    private volatile Saturation lastSaturation;
 
     AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock) {
         this.policy = policy;
@@ -74,6 +78,10 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     Acquisition acquire(int ceiling, int hardCeiling, boolean shadow) {
+        return acquire(ceiling, hardCeiling, shadow, false);
+    }
+
+    Acquisition acquire(int ceiling, int hardCeiling, boolean shadow, boolean observeSaturation) {
         rotate(clock.getAsLong());
         long current;
         int inFlight;
@@ -87,6 +95,13 @@ final class AdaptiveConcurrencyLimiter {
             limit = currentLimit(current);
             if (inFlight >= policy.maximum() || inFlight >= hardCeiling
                     || !shadow && (inFlight >= limit || inFlight >= ceiling)) {
+                if (observeSaturation) {
+                    Window seen = window.get();
+                    double average = seen.success() == 0 ? 0 : seen.duration() / seen.success() / 1_000_000.0;
+                    double age = Math.max(0, clock.getAsLong() - seen.start()) / 1_000_000.0;
+                    lastSaturation = new Saturation(inFlight, limit, policy.maximum(), age, seen.success(),
+                            seen.failed(), seen.moderate(), seen.slow(), average, seen.peak());
+                }
                 return Acquisition.SATURATED;
             }
         } while (!admissionState.compareAndSet(current, packAdmissionState(limit, inFlight + 1)));
@@ -120,6 +135,10 @@ final class AdaptiveConcurrencyLimiter {
         rotate(clock.getAsLong());
         window.updateAndGet(current -> current.record(outcome, Math.max(0, elapsedNanos),
                 recoveryNanos, targetNanos, outstanding, source));
+    }
+
+    Saturation lastSaturation() {
+        return lastSaturation;
     }
 
     double baselineMillis() {

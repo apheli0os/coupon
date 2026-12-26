@@ -22,6 +22,7 @@ test('independent arrivals use one key per buyer and no polling or payment', asy
     return accepted(buyer);
   }, () => clock, async delta => { clock += delta; });
   assert.equal(row.stop, '');
+  assert.equal(row.first_error, null);
   assert.equal(row.samples.length, 150);
   assert.deepEqual(row.samples.map(s => s[1]), Array.from({length: 150}, (_, i) => 100 * i));
   assert.equal(new Set(row.samples.map(s => s[3])).size, 150);
@@ -35,6 +36,9 @@ test('driver starvation and rejected requests stop further arrivals', async () =
   const rejected = await drive(first, 25, 30, '123', async () => { throw new Error('not_forwarded'); },
     () => clock, async delta => { clock += delta; });
   assert.equal(rejected.stop, 'request_failed');
+  assert.equal(rejected.first_error.reason, 'not_forwarded');
+  assert.ok(rejected.first_error.client_pending > 0);
+  assert.ok(rejected.first_error.sent_10ms <= rejected.first_error.sent_100ms);
   assert.ok(rejected.samples.length < 750);
   assert.equal(rejected.failures.not_forwarded, rejected.samples.length);
   assert.ok(rejected.samples.every(s => s[3] === null));

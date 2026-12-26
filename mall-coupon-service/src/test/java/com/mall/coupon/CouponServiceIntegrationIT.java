@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -141,6 +142,7 @@ class CouponServiceIntegrationIT {
         registry.add("mall.kafka.topic.partitions", () -> "1");
         registry.add("mall.kafka.refund.partitions", () -> "2");
         registry.add("mall.kafka.refund.concurrency", () -> "2");
+        registry.add("mall.coupon.issue.fetch-wait-ms", () -> "75");
         registry.add("spring.kafka.listener.concurrency", () -> "1");
         registry.add("spring.datasource.url", MYSQL::getJdbcUrl);
         registry.add("spring.datasource.username", MYSQL::getUsername);
@@ -315,6 +317,18 @@ class CouponServiceIntegrationIT {
         try (var refunds = new CouponRefundKafkaFixture(context, KAFKA.getBootstrapServers())) {
             refunds.verifyWalletCacheInterleavings(walletCache);
         }
+    }
+
+    @Test
+    void fetchWaitIsScopedToTheDurableIssueListener() {
+        var byGroup = listeners.getListenerContainers();
+        var issue = byGroup.stream().filter(item -> CommonConstant.MQ_GROUP_COUPON_ISSUE.equals(item.getGroupId()))
+                .findFirst().orElseThrow().getContainerProperties();
+        assertEquals("75", issue.getKafkaConsumerProperties().getProperty("fetch.max.wait.ms"));
+        assertEquals(org.springframework.kafka.listener.ContainerProperties.AckMode.BATCH, issue.getAckMode());
+        var legacy = byGroup.stream().filter(item -> CommonConstant.MQ_GROUP_COUPON_CLAIM.equals(item.getGroupId()))
+                .findFirst().orElseThrow().getContainerProperties();
+        assertFalse(legacy.getKafkaConsumerProperties().containsKey("fetch.max.wait.ms"));
     }
 
     @Test

@@ -34,6 +34,8 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -50,6 +52,34 @@ class CouponClaimConsumerTest {
     @org.junit.jupiter.api.AfterEach
     void close() {
         executor.close();
+    }
+
+    @Test
+    void onlyIssuedCouponsCanOverrideFetchWaitAndFailuresPropagateToKafka() {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        try {
+            var delivery = mock(CouponIssueDelivery.class);
+            var consumer = new CouponClaimConsumer(mock(), mock(), mock(), delivery);
+            consumer.configureIssueFetch(0, registry);
+            assertArrayEquals(new String[0], consumer.issueFetchProperties());
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureIssueFetch(-1, registry));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureIssueFetch(251, registry));
+            consumer.configureIssueFetch(75, registry);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=75"}, consumer.issueFetchProperties());
+            assertEquals(75.0, registry.get("mall.coupon.issue.fetch.override.ms").gauge().value());
+            var batch = List.of(sampleMsg(1, 11, 1), sampleMsg(2, 12, 1));
+            org.mockito.Mockito.doThrow(new IllegalStateException("wallet")).doNothing().when(delivery).consume(batch, true);
+            assertThrows(IllegalStateException.class, () -> consumer.onIssue(batch));
+            consumer.onIssue(batch);
+            consumer.onIssue(List.of());
+            consumer.onIssue(null);
+            verify(delivery, org.mockito.Mockito.times(2)).consume(batch, true);
+            var summary = registry.get("mall.coupon.issue.fetch.records").summary();
+            assertEquals(2, summary.count());
+            assertEquals(4.0, summary.totalAmount());
+        } finally {
+            registry.close();
+        }
     }
 
     @Test

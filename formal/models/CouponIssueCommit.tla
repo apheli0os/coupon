@@ -78,6 +78,13 @@ CommitWallet(i) ==
   /\ wallet' = wallet \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+CommitFetchedGroup(group) ==
+  /\ group \subseteq inFlight
+  /\ Cardinality(group) > 1
+  /\ group \cap pending # {}
+  /\ wallet' = wallet \cup (group \cap pending)
+  /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
+
 ForgetAttempt(i) ==
   /\ i \in inFlight /\ inFlight' = inFlight \ {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
@@ -143,6 +150,7 @@ Next ==
   \/ IssuerCommit \/ IssuerRollback
   \/ \E k \in Keys : UndoOrphan(k) \/ Finish(k)
   \/ \E b \in Buyers : ConfirmShard(b)
+  \/ \E group \in SUBSET inFlight : CommitFetchedGroup(group)
   \/ CoalescedConfirmCommit \/ CoalescedConfirmPartialSplit
   \/ DeferredConfirmation(evicted \cap pending)
   \/ \E i \in Ids : Dispatch(i) \/ ExpediteDispatch(i) \/ CommitWallet(i) \/ EvictIndex(i) \/ ForgetAttempt(i) \/ Confirm(i)
@@ -190,5 +198,9 @@ PostCommitSignal == [][
        /\ i \notin pending'
        /\ \E k \in Issued : issuer[k] = i /\ issuer'[k] = i
 ]_vars
+BatchPreservesOwnership ==
+  [][wallet' # wallet =>
+     /\ (wallet' \ wallet) \subseteq (inFlight \cap pending)
+     /\ UNCHANGED <<received, credited, issuer>>]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
 ====

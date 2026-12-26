@@ -58,6 +58,52 @@ class LatencyAdmissionGatewayFilterFactoryTest {
     }
 
     @Test
+    void aClaimRefusalKeepsThePermitSnapshotAfterRequestsDrain() {
+        var clock = new MockClock();
+        var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);
+        try {
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = new LatencyAdmissionGatewayFilterFactory.Config();
+            config.setMetricTag("coupon-claim");
+            config.setMinimum(1);
+            config.setInitial(2);
+            config.setMaximum(4);
+            var admission = factory.apply(config);
+            assertTrue(Double.isNaN(lastSaturation(registry, "limit")));
+            admission.filter(get("/claim"), exchange -> {
+                clock.add(Duration.ofMillis(20));
+                return Mono.empty();
+            }).block();
+            var first = admission.filter(get("/claim"), exchange -> Mono.never()).subscribe();
+            var second = admission.filter(get("/claim"), exchange -> Mono.never()).subscribe();
+            var rejected = get("/claim");
+            admission.filter(rejected, exchange -> Mono.error(new AssertionError("forwarded"))).block();
+            assertEquals(HttpStatus.TOO_MANY_REQUESTS, rejected.getResponse().getStatusCode());
+            first.dispose();
+            second.dispose();
+            assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
+            assertEquals(2.0, lastSaturation(registry, "limit"));
+            assertEquals(2.0, lastSaturation(registry, "inflight"));
+            assertEquals(4.0, lastSaturation(registry, "maximum"));
+            assertEquals(1.0, lastSaturation(registry, "successes"));
+            assertEquals(0.0, lastSaturation(registry, "failures"));
+            assertEquals(0.0, lastSaturation(registry, "slow"));
+            assertEquals(0.0, lastSaturation(registry, "moderate"));
+            assertEquals(1.0, lastSaturation(registry, "completed_peak"));
+            assertEquals(20.0, lastSaturation(registry, "mean_ms"));
+            assertEquals(20.0, lastSaturation(registry, "window_ms"));
+        } finally {
+            registry.close();
+        }
+    }
+
+    private static double lastSaturation(SimpleMeterRegistry registry, String field) {
+        return registry.get("mall.gateway.adaptive.last.saturation").tag("route", "coupon-claim")
+                .tag("field", field).gauge().value();
+    }
+
+    @Test
     void aCancelledRequestReleasesItsSlotWithoutBlockingOtherPaths() {
         var registry = new SimpleMeterRegistry();
         try {
