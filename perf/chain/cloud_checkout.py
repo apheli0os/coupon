@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from contextlib import ExitStack
 from pathlib import Path
@@ -36,6 +37,7 @@ def listener_ports(second):
 
 SECOND_STACK = os.environ.get('CHECKOUT_SECOND_STACK') == 'true'
 PORTS, PEER_PORT, MYSQL_PORT, REDIS_PORT, BROKER_PORTS = listener_ports(SECOND_STACK)
+ORDER_DRAIN_MS = 3500
 LAB_PORTS = (*PORTS.values(), PEER_PORT, MYSQL_PORT, REDIS_PORT, *BROKER_PORTS)
 RATES = (5, 10, 20, 40, 80, 160, 320, 640)
 TARGET_RATES = (*RATES, 1280, 2560, 4000, 5120, 8192)
@@ -48,7 +50,8 @@ STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
 ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
 PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
 EFFICIENCY_RUNS = {'efficiency-control': 8, 'efficiency-workers': 2}
-EIGHT_LANE_RUNS = (*PRIORITY_RUNS, *EFFICIENCY_RUNS, 'creation-pair')
+PAIRED_STACKS = (*PRIORITY_RUNS, *EFFICIENCY_RUNS)
+EIGHT_LANE_RUNS = (*PAIRED_STACKS, 'creation-pair')
 OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', *EIGHT_LANE_RUNS)
 OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
 OUTBOX_COALESCE_RUNS = ('layout-both-all',)
@@ -161,6 +164,20 @@ def value(text, name, *tags):
             result = float(line.split()[-1])
             return result if math.isfinite(result) else None
     return None
+
+
+def boot_plan(mode):
+    ramp = [('primer', 1, 20), ('primer', 3, 20)] if mode in PAIRED_STACKS else []
+    return [('single', 1, 1), *ramp, ('warmup', 3 if mode == 'replica' else 5, 20)]
+
+
+def drain_ready(mode, servers, busy, lag, healthy):
+    if lag != 0 or not healthy:
+        return False
+    if mode not in PAIRED_STACKS:
+        return True
+    cores = [busy.get('cpu' + number) for number in servers.split(',')]
+    return all(v is not None and 0 <= v <= 100 for v in cores) and sum(cores) <= 80 * len(cores)
 
 
 def compilation_flags(mode):
@@ -364,6 +381,22 @@ def verify_gateway_observation(row, mode):
                 'Unrepresentative combined quota cohort')
 
 
+def refusing_traffic(port):
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{port}/actuator/health/readiness', timeout=0.5):
+            return False
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code != 503:
+                return False
+            try:
+                return json.load(error).get('status') == 'OUT_OF_SERVICE'
+            except (ValueError, AttributeError, OSError):
+                return False
+    except OSError:
+        return False
+
+
 def replica_flags(service, name, port, lanes):
     options = [v for v in flags(service, lanes) if not v.startswith(('--server.port=', '--spring.kafka.listener.concurrency='))]
     options.extend([f'--server.port={port}', '--server.shutdown=graceful',
@@ -385,7 +418,8 @@ def replica_flags(service, name, port, lanes):
     options.extend(f'--spring.cloud.loadbalancer.eager-load.clients[{i}]=mall-{peer}-service'
                    for i, peer in enumerate(targets[service]))
     if service == 'order':
-        options.extend(['--spring.kafka.listener.concurrency=4', '--mall.order.payment.merchant-workers=2',
+        options.extend([f'--mall.order.readiness-drain-ms={ORDER_DRAIN_MS}',
+                        '--spring.kafka.listener.concurrency=4', '--mall.order.payment.merchant-workers=2',
                         '--mall.worker-id=' + {'order': '3', 'second': '13', 'returned': '14'}[name]])
     return options
 
@@ -408,9 +442,13 @@ def order_members(apps):
 
 def replica_evidence(rows, watch):
     expected = [{'order', 'second'}, {'order'}, {'order', 'returned'}]
-    if (len(rows) != 3 or watch.get('consecutive', 0) < 5 or watch.get('elapsed_ms', 0) < 30000
+    refused_at = watch.get('refusing_at_ms')
+    if (watch.get('uninterrupted') is not True or watch.get('failures') != {}
+            or not isinstance(refused_at, (int, float)) or not 0 <= refused_at <= watch.get('shutdown_ms', 0) - 1000
+            or watch.get('shutdown_ms', 0) < ORDER_DRAIN_MS
+            or len(rows) != 3 or watch.get('consecutive', 0) < 5 or watch.get('elapsed_ms', 0) < 30000
             or not 0 < watch.get('shutdown_ms', 0) < watch['elapsed_ms'] - 1500
-            or watch.get('seen', 0) < watch['consecutive']):
+            or watch.get('seen', 0) != watch['consecutive']):
         return False
     for row, active in zip(rows, expected):
         if set(row['replicas']) != active or not eligible(row) or row.get('scope') != 'journey':
@@ -605,7 +643,13 @@ class Runner:
                     self.pids.pop('second')
                     start = time.monotonic()
                     victim.terminate()
-                    code = victim.wait(timeout=45)
+                    refused_at = None
+                    while time.monotonic() - start < ORDER_DRAIN_MS / 1000 and victim.poll() is None:
+                        if refusing_traffic(PEER_PORT):
+                            refused_at = round((time.monotonic() - start) * 1000, 3)
+                            break
+                        time.sleep(0.1)
+                    code = victim.wait(timeout=max(1, 45 - (time.monotonic() - start)))
                     require(code in (0, 143, -15), 'Order process did not shut down normally')
                     latency = round((time.monotonic() - start) * 1000, 3)
                     out, _ = observer.communicate(timeout=40)
@@ -614,10 +658,12 @@ class Runner:
                 finally:
                     stop_app(observer)
         observation['shutdown_ms'] = latency
+        observation['refusing_at_ms'] = refused_at
         observation['uninterrupted'] = not observation['failures']
+        observation['recovered'] = observation['consecutive'] >= 5
         self.data['withdrawal'] = observation
         self.save()
-        require(observation['consecutive'] >= 5, 'Ledger reads did not recover')
+        require(observation['recovered'], 'Ledger reads did not recover')
         self.settle('survivor')
 
     def check_apps(self):
@@ -1115,7 +1161,8 @@ class Runner:
             self.data.setdefault('drain_samples', {})[source] = samples
             if source == 'warmup':
                 self.data['warmup_drain'] = samples
-            consecutive = consecutive + 1 if lag == 0 and self.ready() else 0
+            ready = drain_ready(self.data['workload'], self.servers, busy, lag, lag == 0 and self.ready())
+            consecutive = consecutive + 1 if ready else 0
             if consecutive >= 3:
                 return
         raise RuntimeError('Warmup did not drain')
@@ -1127,8 +1174,7 @@ class Runner:
         check_lab_ports(LAB_PORTS, ephemeral, check_loopback)
         self.dependencies()
         self.launch()
-        schedule = [('single', 1, 1), ('warmup', 3 if mode == 'replica' else 5, 20)]
-        schedule += probe_plan(mode)
+        schedule = boot_plan(mode) + probe_plan(mode)
         if mode == 'target':
             self.data['objective'] = evaluate_goal([])
         for index, step in enumerate(schedule):
@@ -1137,7 +1183,7 @@ class Runner:
             row = self.measure(index, *step)
             if row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']:
                 break
-            if row['kind'] in ('probe', 'conditioning') and not row['steady']['eligible']:
+            if row['kind'] in ('probe', 'conditioning', 'primer') and not row['steady']['eligible']:
                 break
             if mode == 'replica' and index == 2:
                 self.withdraw_replica(row)
@@ -1148,7 +1194,11 @@ class Runner:
                 before = self.data['stages'][-2]
                 if before['rate'] == row['rate'] and meets_window(before):
                     break
-            if row['kind'] == 'warmup':
+            if row['kind'] == 'single' and mode in PAIRED_STACKS:
+                self.settle('cold')
+            elif row['kind'] == 'primer':
+                self.settle('primer-' + str(row['rate']))
+            elif row['kind'] == 'warmup':
                 self.settle()
             elif step[0] == 'conditioning' and schedule[index + 1][0] == 'probe':
                 self.settle('conditioning')
@@ -1181,7 +1231,7 @@ class Runner:
         if mode == 'replica':
             complete = replica_evidence(eligible_probes, self.data.get('withdrawal', {}))
             self.data['replica_evidence'] = complete
-            require(complete, 'Both order instances must capture and post before and after replacement')
+            require(complete, 'Handoff requires readiness withdrawal, uninterrupted reads and balanced capture and posting')
         self.data['measurement_valid'] = bool(accepted)
         self.data['passed'] = self.data['measurement_valid']
         self.save()
@@ -1435,6 +1485,8 @@ def publish_summary(data):
         lines.extend(['', '### Read continuity during a process withdrawal',
                       f"Successful reads {watch['seen']}, transport errors {sum(watch['failures'].values())}, "
                       f"longest observed interval {watch['max_success_gap_ms']} ms. "
+                      f"Refused readiness at {watch['refusing_at_ms']} ms. Recovered {watch['recovered']}, "
+                      f"uninterrupted {watch['uninterrupted']}. "
                       "Reads are excluded from transaction throughput. Write stages run on either side of withdrawal."])
     if 'objective' in data:
         goal = data['objective']

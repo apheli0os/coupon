@@ -129,7 +129,7 @@ jobs:
           print("Verified pending charge and exactly one merchant posting following broker recovery")
           PY
       - name: Check checkout panel queries against the deployment Prometheus version
-        if: matrix.mode == 'efficiency-workers'
+        if: matrix.mode == 'efficiency-workers' && !cancelled()
         run: |
           python3 -B -m unittest scripts.test_check_dashboard
           python3 -B scripts/check_dashboard.py | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=4m,mode=1777 --entrypoint /bin/sh prom/prometheus:v2.53.0 -ec 'cat >/tmp/dashboard.yml && /bin/promtool check rules /tmp/dashboard.yml'
