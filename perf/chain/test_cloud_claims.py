@@ -159,3 +159,50 @@ class ClaimTest(unittest.TestCase):
         delta['permit_admitted'] += 1
         with self.assertRaises(RuntimeError):
             claims.verify_permits(delta, 48)
+
+    def test_hosted_gateway_comparison_orders_and_excludes_other_arms(self):
+        args = Mock(limit_order=None, buckets=1, workers=2, reads=False, linger_ms=0, gateway_pair=None, fetch_order=None)
+        self.assertEqual('standard', claims.gateway_arm(args, False))
+        for order, arms in [('limited-first', ['limited', 'unlimited']), ('unlimited-first', ['unlimited', 'limited'])]:
+            args.limit_order = order
+            self.assertEqual(arms, [claims.gateway_arm(args, second) for second in (False, True)])
+        for field, value in [('workers', 1), ('buckets', 8), ('reads', True), ('linger_ms', 24),
+                             ('gateway_pair', 0), ('fetch_order', 'control-first')]:
+            with self.subTest(field=field), unittest.mock.patch.object(args, field, value):
+                with self.assertRaises(RuntimeError):
+                    claims.gateway_arm(args, False)
+
+    def test_test_routes_remove_only_the_claim_quota_and_fail_closed_on_drift(self):
+        source = (claims.lab.ROOT / 'mall-gateway/src/main/resources/application.yml').read_text(encoding='utf8')
+        original = source.split('      routes:\n', 1)[1].split('      default-filters:\n', 1)[0]
+        rendered = claims.isolated_routes(source).split('      routes:\n', 1)[1]
+        prefix, rest = original.split('        - id: coupon-claim-route\n')
+        claim, suffix = rest.split('        - id: coupon-route\n')
+        self.assertEqual(prefix, rendered.split('        - id: coupon-claim-route\n')[0])
+        self.assertEqual(suffix, rendered.split('        - id: coupon-route\n')[1])
+        other = rendered.split('        - id: coupon-claim-route\n')[1].split('        - id: coupon-route\n')[0]
+        self.assertNotIn('RequestRateLimiter', other)
+        self.assertEqual(claim[claim.index('            - name: LatencyAdmission'):],
+                         other[other.index('            - name: LatencyAdmission'):])
+        self.assertIn('name: couponClaimCb', other)
+        with self.assertRaises(RuntimeError):
+            claims.isolated_routes(source.replace('name: couponClaimCb', 'name: unexpected'))
+
+    def test_unlimited_arm_requires_no_quota_headers_rejections_or_waits(self):
+        row = dict(accepted=3, quota_headers=0, delta={'gateway_rejected': 0, 'permit_entered': 0})
+        claims.verify_limits(row, 'unlimited')
+        claims.verify_limits(dict(row, quota_headers=3), 'limited')
+        for change in [dict(quota_headers=1), dict(delta=dict(row['delta'], gateway_rejected=1)),
+                       dict(delta=dict(row['delta'], permit_entered=1))]:
+            with self.assertRaises(RuntimeError):
+                claims.verify_limits(row | change, 'unlimited')
+        with self.assertRaises(RuntimeError):
+            claims.verify_limits(row, 'limited')
+
+    def test_intermediate_rates_still_need_two_durations_and_stop_after_failure(self):
+        samples = []
+        def stage(kind, rate, duration):
+            samples.append((kind, rate, duration))
+            return rate < 1200
+        self.assertEqual(1100, claims.confirm_capacity(stage, lambda _: None, claims.LIMIT_RATES))
+        self.assertEqual([('probe', 1100, 30), ('probe', 1200, 30), ('repeat', 1100, 60)], samples[-3:])

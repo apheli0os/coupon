@@ -59,3 +59,11 @@ test('transport failures preserve only bounded phase labels and stop issuance', 
   assert.deepEqual(counters.transport, { 'timeout.flushed.reused': counters.failures.timeout });
   assert.ok(counters.samples.length < 750);
 });
+
+test('intermediate claim probes retain non-overlapping cohort limits', () => {
+  for (const rate of [1100, 1200, 1400, 1600]) {
+    assert.doesNotThrow(() => validate(first, rate, 60));
+    assert.ok(rate * 60 < 100000);
+  }
+  assert.throws(() => validate(first, 1601, 30));
+});
