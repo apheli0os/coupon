@@ -344,6 +344,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void lockedQuotaAndPartialConfirmationRollbackKeepOnlyThreeWalletCredits() {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedLedger(true);
+    }
+
+    @Test
     void preparedIssuerPreservesRequestPairsRollbackAndWalletReplay() {
         new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedLedger();
     }

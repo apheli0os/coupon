@@ -243,6 +243,32 @@ class ClaimTest(unittest.TestCase):
         self.assertEqual(1200, claims.confirm_capacity(stage, lambda _: None, claims.SLOT_RATES))
         self.assertEqual([('probe', 1200, 30), ('probe', 1600, 30), ('repeat', 1200, 60)], seen[-3:])
 
+    def test_transaction_experiment_uses_measured_work_and_rejects_crossed_paths(self):
+        self.assertEqual(dict(batch_quota_read=0, optimistic_confirm=0), claims.lock_flags('prepared', 'reference'))
+        self.assertEqual(dict(batch_quota_read=1, optimistic_confirm=0), claims.lock_flags('prepared', 'quota'))
+        self.assertEqual(dict(batch_quota_read=1, optimistic_confirm=1), claims.lock_flags('prepared', 'both'))
+        with self.assertRaises(RuntimeError):
+            claims.lock_flags('mapper', 'quota')
+        counters = dict(admission_sum=200, admission_count=25, ledger_summaries=20, hits_batch_quota_read=20,
+                        ledger_confirmations=30, hits_optimistic_confirm=200)
+        timers = {'mall_coupon_issue_wait:' + key: dict(count=25, mean_ms=1.5)
+                  for key in ('admission_locked', 'confirmation_locked')}
+        row = dict(delta=counters, timers=timers)
+        claims.verify_lock_work(row, 'both')
+        with self.assertRaises(RuntimeError):
+            claims.verify_lock_work(dict(row, timers={}), 'both')
+        for option in ('ledger_summaries', 'hits_batch_quota_read', 'ledger_confirmations', 'hits_optimistic_confirm'):
+            with self.assertRaises(RuntimeError):
+                claims.verify_lock_work(dict(row, delta=dict(counters, **{option: 0})), 'both')
+        with self.assertRaises(RuntimeError):
+            claims.verify_lock_work(row, 'quota')
+        counters.update(ledger_confirmations=0, hits_optimistic_confirm=0)
+        claims.verify_lock_work(row, 'quota')
+        with self.assertRaises(RuntimeError):
+            claims.verify_lock_work(row, 'reference')
+        counters.update(ledger_summaries=0, hits_batch_quota_read=0)
+        claims.verify_lock_work(row, 'reference')
+
     def test_ledger_pair_observes_both_read_and_write_gauges_with_wallet_held_constant(self):
         report = ('mall_coupon_issue_ledger_prepared 1.0\nmall_coupon_issue_ledger_lookups_total 101\n'
                   'mall_coupon_issue_ledger_inserts_total 50')

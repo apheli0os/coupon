@@ -32,7 +32,12 @@ History == {buyer \in Buyers : Owned(buyer) # {}}
 Summary == {[user |-> buyer, last |-> MaxOrdinal(Owned(buyer))] : buyer \in History}
 CombinedLast(buyer) == IF buyer \in History THEN (CHOOSE row \in Summary : row.user = buyer).last ELSE 0
 PendingCount == Cardinality({id \in issued : id \in pending})
-CombinedReplay(buyer) == IF Summary = {} THEN {} ELSE Matching(buyer)
+Selected(buyer) == \E row \in Summary : row.user = buyer
+CombinedReplay(buyer) == IF Selected(buyer) THEN Matching(buyer) ELSE {}
+NoSkippedHistory == \A b \in Buyers :
+    /\ Selected(b) = (Owned(b) # {})
+    /\ (~Selected(b) => Matching(b) = {})
+    /\ CombinedReplay(b) = Matching(b)
 Available(total) == total - Cardinality(issued \ pending) - PendingCount
 Decision(buyer, existing, last, remaining) ==
     IF existing # {} THEN "reuse" ELSE

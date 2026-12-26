@@ -1,6 +1,7 @@
 package com.mall.coupon.service.impl;
 
 import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -19,6 +20,13 @@ final class CouponIssueBatchStore {
             + "payload,trace_id,attempts,(delivered_at IS NOT NULL) AS delivered FROM coupon_claim_issue "
             + "WHERE template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
+    private static final String QUOTA = "SELECT NULL AS user_id,NULL AS last_ordinal,COUNT(*) AS pending "
+            + "FROM coupon_claim_issue WHERE template_id=? AND delivered_at IS NULL "
+            + "UNION ALL SELECT user_id,MAX(user_ordinal),NULL FROM coupon_claim_issue "
+            + "WHERE template_id=? AND user_id IN ";
+    private static final String CONFIRM = "UPDATE coupon_claim_issue SET delivered_at=CURRENT_TIMESTAMP(3),"
+            + "retry_at=NULL,last_failure=NULL WHERE template_id=? AND delivered_at IS NULL "
+            + "AND accepted_at<=CURRENT_TIMESTAMP(3) AND claim_id IN ";
     private static final String INSERT = "INSERT INTO coupon_claim_issue (claim_id,template_id,user_id,merchant_id,"
             + "request_key,user_ordinal,payload,trace_id,retry_at) VALUES ";
     private static final String ROW = "(?,?,?,?,?,?,?,?,TIMESTAMPADD(SECOND,5,CURRENT_TIMESTAMP(3)))";
@@ -26,12 +34,16 @@ final class CouponIssueBatchStore {
     private final JdbcTemplate jdbc;
     private final Counter lookups;
     private final Counter inserts;
+    private final Counter summaries;
+    private final Counter confirmations;
 
     CouponIssueBatchStore(DataSource source, MeterRegistry registry) {
         this.source = source;
         jdbc = new JdbcTemplate(source);
         lookups = registry.counter("mall.coupon.issue.ledger.lookups");
         inserts = registry.counter("mall.coupon.issue.ledger.inserts");
+        summaries = registry.counter("mall.coupon.issue.ledger.summaries");
+        confirmations = registry.counter("mall.coupon.issue.ledger.confirmations");
         registry.gauge("mall.coupon.issue.ledger.prepared", this, store -> store.enabled() ? 1 : 0);
     }
 
@@ -64,6 +76,44 @@ final class CouponIssueBatchStore {
                 rs.getBoolean("delivered")));
         lookups.increment(requests.size());
         return matches;
+    }
+
+    private String parameters(List<Long> ids) {
+        if (!enabled() || ids.isEmpty()) {
+            throw new IllegalArgumentException("Expected nonempty MySQL identifiers");
+        }
+        CouponBatchJdbc.requireTransaction(source);
+        return "(?" + ",?".repeat(ids.size() - 1) + ")";
+    }
+
+    List<BatchQuota> quota(long template, List<Long> buyers) {
+        String sql = QUOTA + parameters(buyers) + " GROUP BY user_id";
+        var rows = jdbc.query(sql, statement -> {
+            CouponBatchJdbc.requireBound(source, statement);
+            statement.setLong(1, template);
+            statement.setLong(2, template);
+            int index = 3;
+            for (long buyer : buyers) {
+                statement.setLong(index++, buyer);
+            }
+        }, (rs, index) -> new BatchQuota(rs.getObject("user_id", Long.class),
+                rs.getObject("last_ordinal", Long.class), rs.getObject("pending", Long.class)));
+        summaries.increment();
+        return rows;
+    }
+
+    int confirm(long template, List<Long> ids) {
+        String sql = CONFIRM + parameters(ids);
+        int matched = jdbc.update(sql, statement -> {
+            CouponBatchJdbc.requireBound(source, statement);
+            statement.setLong(1, template);
+            int index = 2;
+            for (long id : ids) {
+                statement.setLong(index++, id);
+            }
+        });
+        confirmations.increment();
+        return matched;
     }
 
     int insert(List<CouponIssue> rows) {

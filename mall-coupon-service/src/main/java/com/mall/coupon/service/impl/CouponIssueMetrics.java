@@ -7,6 +7,8 @@ import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.util.EnumMap;
@@ -56,7 +58,8 @@ public final class CouponIssueMetrics {
             durations.put(stage, Timer.builder("mall.coupon.issue.stage").tag("phase", stage)
                     .publishPercentileHistogram().register(registry));
         }
-        for (var phase : List.of("admission_wallet", "admission_linger", "admission_gate", "confirmation_gate")) {
+        for (var phase : List.of("admission_wallet", "admission_linger", "admission_gate", "confirmation_gate",
+                "admission_locked", "confirmation_locked")) {
             durations.put(phase, Timer.builder("mall.coupon.issue.wait").tag("phase", phase)
                     .serviceLevelObjectives(Duration.ofMillis(5), Duration.ofMillis(20),
                             Duration.ofMillis(100), Duration.ofMillis(500)).register(registry));
@@ -134,6 +137,19 @@ public final class CouponIssueMetrics {
         try {
             record(outcome, 1);
         } catch (RuntimeException ignored) {
+        }
+    }
+
+    void observeTransactionTail(String phase) {
+        if (TransactionSynchronizationManager.isSynchronizationActive()
+                && TransactionSynchronizationManager.isActualTransactionActive()) {
+            long start = System.nanoTime();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    observeWait(phase, start);
+                }
+            });
         }
     }
 

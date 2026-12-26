@@ -521,7 +521,8 @@
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueBatchStore.java": [
-      "CouponIssueCommit"
+      "CouponIssueCommit",
+      "BatchQuotaRead"
     ],
     "service/impl/CouponWalletBatchWriter.java": [
       "CouponIssueCommit"

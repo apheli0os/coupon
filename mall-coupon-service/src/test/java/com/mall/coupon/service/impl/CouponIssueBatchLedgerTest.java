@@ -237,19 +237,53 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void preparedSummaryChecksOnlyHistoricalBuyersAndPreservesMultipleKeysForOneOwner() {
+        var registry = new SimpleMeterRegistry();
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true"), registry);
+        var next = new Request(11, "other", "next");
+        var old = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "old", 0, false);
+        var fresh = new RequestKey(12, "alpha");
+        var prior = new RequestKey(11, "alpha");
+        var newKey = new RequestKey(11, "other");
+        when(store.quota(17L, List.of(11L, 12L))).thenReturn(List.of(
+                new BatchQuota(null, null, 1L), new BatchQuota(11L, 1L, null)));
+        when(store.find(17L, List.of(prior, newKey))).thenReturn(List.of(old));
+        when(store.insert(anyList())).thenReturn(2);
+        var rows = ledger.acceptBatch(17, List.of(first, second, next, duplicate));
+        assertSame(old, rows.get(0).result().issue());
+        assertSame(old, rows.get(3).result().issue());
+        assertEquals(1L, rows.get(1).result().issue().userOrdinal());
+        assertEquals(2L, rows.get(2).result().issue().userOrdinal());
+        var order = inOrder(store, templates);
+        order.verify(store).find(17, List.of(prior, fresh, newKey));
+        order.verify(templates).findForPublish(17L);
+        order.verify(store).quota(17, List.of(11L, 12L));
+        order.verify(store).find(17, List.of(prior, newKey));
+        order.verify(store).insert(anyList());
+        verify(issues, never()).requests(eq(17L), anyList());
+        verify(issues, never()).batchQuota(eq(17L), anyList());
+        registry.close();
+    }
+
+    @Test
     void concurrentOriginalReceiptWinsEvenWhenSoldOutInCombinedRead() {
         var registry = new SimpleMeterRegistry();
         ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true"), registry);
         var stored = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "old", 0, true);
         var keys = List.of(new RequestKey(11, "alpha"), new RequestKey(12, "alpha"));
-        when(issues.requests(17L, keys)).thenReturn(List.of()).thenReturn(List.of(stored));
+        when(issues.requests(17L, keys)).thenReturn(List.of());
+        when(issues.requests(17L, List.of(keys.get(0)))).thenReturn(List.of(stored));
         when(issues.batchQuota(17L, List.of(11L, 12L))).thenReturn(List.of(
                 new BatchQuota(11L, 1L, null), new BatchQuota(null, null, 3L)));
         var rows = ledger.acceptBatch(17L, List.of(first, second));
         assertSame(stored, rows.get(0).result().issue());
         assertFalse(rows.get(0).result().created());
         assertEquals(ResultCode.COUPON_SOLD_OUT.getCode(), assertThrows(BizException.class, rows.get(1)::result).getCode());
-        verify(issues, times(2)).requests(17L, keys);
+        verify(issues).requests(17L, keys);
+        verify(issues).requests(17L, List.of(keys.get(0)));
         verify(issues, never()).insert(anyList());
         verifyNoInteractions(holds);
     }

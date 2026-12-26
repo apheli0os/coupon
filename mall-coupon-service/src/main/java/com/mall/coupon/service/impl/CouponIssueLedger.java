@@ -651,12 +651,22 @@ public class CouponIssueLedger {
     }
 
     private void loadExisting(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
-        var keys = List.copyOf(missing.keySet());
-        boolean direct = batchStore != null && keys.stream().allMatch(key -> externalKey(key.key()));
+        loadExisting(template, missing, outcomes, null);
+    }
+
+    private void loadExisting(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                              AdmissionQuota quota) {
+        var keys = quota == null ? List.copyOf(missing.keySet())
+                : missing.keySet().stream().filter(key -> quota.ordinals().containsKey(key.buyer())).toList();
+        if (keys.isEmpty()) {
+            return;
+        }
+        boolean direct = batchStore != null && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
         var existing = direct ? batchStore.find(template, keys) : issues.requests(template, keys);
         for (var issue : existing) {
             var key = new RequestKey(issue.userId(), issue.requestKey());
-            if (issue.templateId() != template || missing.remove(key) == null) {
+            boolean unexpectedBuyer = quota != null && !quota.ordinals().containsKey(key.buyer());
+            if (issue.templateId() != template || unexpectedBuyer || missing.remove(key) == null) {
                 throw new DataIntegrityViolationException("Unexpected coupon request identity");
             }
             outcomes.put(key, reused(issue));
@@ -665,11 +675,12 @@ public class CouponIssueLedger {
 
     private record AdmissionQuota(long pending, Map<Long, Long> ordinals) { }
 
-    private AdmissionQuota readQuota(long template, List<Long> buyers) {
+    private AdmissionQuota readQuota(long template, List<Long> buyers, boolean bound) {
         var unresolved = new HashSet<>(buyers);
         var ordinals = new HashMap<Long, Long>();
         Long pending = null;
-        for (var row : issues.batchQuota(template, buyers)) {
+        var rows = bound ? batchStore.quota(template, buyers) : issues.batchQuota(template, buyers);
+        for (var row : rows) {
             if (row == null) {
                 throw new DataIntegrityViolationException("Missing quota row");
             }
@@ -699,10 +710,17 @@ public class CouponIssueLedger {
     private int admitLocked(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
                             Map<Long, Long> baseline) {
         var current = templates.findForPublish(template);
-        var quota = batchQuotaRead && current != null
-                ? readQuota(template, missing.keySet().stream().map(RequestKey::buyer).distinct().toList()) : null;
+        AdmissionQuota quota = null;
+        if (current != null) {
+            metrics.observeTransactionTail("admission_locked");
+            if (batchQuotaRead) {
+                var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+                boolean bound = batchStore != null && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
+                quota = readQuota(template, buyers, bound);
+            }
+        }
         if (quota == null || !quota.ordinals().isEmpty()) {
-            loadExisting(template, missing, outcomes);
+            loadExisting(template, missing, outcomes, quota);
         }
         if (missing.isEmpty()) {
             return 0;
@@ -803,6 +821,7 @@ public class CouponIssueLedger {
         try {
             var result = commitAdmission(template, () -> {
                 var current = lock(template);
+                metrics.observeTransactionTail("admission_locked");
                 var quota = issues.quota(template, buyer, key);
                 if (quota.previousClaim() != null) {
                     CouponIssue original = lookup(template, buyer, key);
@@ -1139,6 +1158,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
+            metrics.observeTransactionTail("confirmation_locked");
             int changed = confirmPendingIssues(template, distinctIds, userById, true);
             if (changed != distinctIds.size()) {
                 var proof = byId(distinctIds);
@@ -1221,10 +1241,12 @@ public class CouponIssueLedger {
                 if (templates.incrReceivedBy(template, ids.size()) != 1) {
                     throw new OptimisticConfirmFallback();
                 }
+                metrics.observeTransactionTail("confirmation_locked");
                 if (!tryCreditBucketConfirmations(template, ids, ids.size(), userById)) {
                     throw new OptimisticConfirmFallback();
                 }
-                int updated = confirmPendingIssues(template, ids, userById, false);
+                int updated = batchStore != null && !hasStripedBuckets() ? batchStore.confirm(template, ids)
+                        : confirmPendingIssues(template, ids, userById, false);
                 if (updated != ids.size()) {
                     throw new OptimisticConfirmFallback();
                 }
@@ -1266,6 +1288,7 @@ public class CouponIssueLedger {
             if (templates.lockForConfirmation(template) == null) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
+            metrics.observeTransactionTail("confirmation_locked");
             int changed = confirmPendingIssues(template, ids, userById, true);
             if (changed != ids.size()) {
                 var proof = byId(ids);

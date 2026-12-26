@@ -139,12 +139,23 @@ ConfirmShard(b) ==
       shard == {issuer[k] : k \in keys}
   IN ConfirmGroup(evicted \cap shard)
 
+BoundConfirmation(rows, due) ==
+  LET changed == rows \cap pending \cap due
+  IN IF changed = rows THEN <<received + Cardinality(rows), pending \ rows>> ELSE <<received, pending>>
+
+BoundConfirmationAtomic ==
+  \A rows \in SUBSET evicted :
+    LET allDue == BoundConfirmation(rows, rows)
+    IN /\ (rows \subseteq pending => allDue = <<received + Cardinality(rows), pending \ rows>>)
+       /\ (~(rows \subseteq pending) => allDue = <<received, pending>>)
+       /\ \A i \in rows : BoundConfirmation(rows, rows \ {i}) = <<received, pending>>
+
 CoalescedConfirmCommit ==
   LET batch == evicted \cap pending
   IN /\ Cardinality(batch) >= 2
-     /\ pending' = pending \ batch
+     /\ pending' = BoundConfirmation(batch, batch)[2]
      /\ credited' = credited \cup batch
-     /\ received' = received + Cardinality(batch)
+     /\ received' = BoundConfirmation(batch, batch)[1]
      /\ UNCHANGED <<stock, hold, tx, issuer, wallet, evicted, done, inFlight>>
 
 CoalescedConfirmPartialSplit ==
