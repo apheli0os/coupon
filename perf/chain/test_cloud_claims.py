@@ -113,3 +113,49 @@ class ClaimTest(unittest.TestCase):
         for bad in (dict(linger_target=None), dict(linger_deadline=-1), dict(admission_linger=15)):
             with self.assertRaises(RuntimeError):
                 claims.verify_wakes(counters | bad)
+
+    def test_native_fetch_experiment_reverses_order_without_changing_workers_or_ingress(self):
+        for order, values in [('control-first', [0, 75]), ('candidate-first', [75, 0])]:
+            self.assertEqual(values, [claims.fetch_wait(order, 2, False, 0, second) for second in (False, True)])
+        self.assertEqual(0, claims.fetch_wait(None, 2, False, 0, False))
+        for workers, reads, linger in [(1, False, 0), (2, True, 0), (2, False, 24)]:
+            with self.assertRaises(RuntimeError):
+                claims.fetch_wait('candidate-first', workers, reads, linger, False)
+
+    def test_saturation_evidence_rejects_stale_or_incomplete_gauges(self):
+        values = dict(limit=79, inflight=79, maximum=128, window_ms=880, successes=811,
+                      failures=0, moderate=0, slow=0, mean_ms=26.3, completed_peak=76)
+        payload = '\n'.join('mall_gateway_adaptive_last_saturation{route="coupon-claim",field="%s"} %s' % kv
+                            for kv in values.items())
+        self.assertEqual(values, claims.last_saturation(payload, 1))
+        self.assertIsNone(claims.last_saturation(payload, 0))
+        for bad in (payload.replace('inflight', 'missing'), payload.replace('limit"} 79', 'limit"} 80'),
+                    payload.replace('coupon-claim', 'seckill-buy')):
+            with self.assertRaises(RuntimeError):
+                claims.last_saturation(bad, 1)
+
+    def test_backlog_is_sampled_at_first_client_error_and_excludes_already_confirmed(self):
+        self.assertIsNone(claims.pressure_at_error(self.entries, 100000, None))
+        failure = dict(reason='http_429_429', observed_ms=5010)
+        evidence = claims.pressure_at_error(self.entries, 100000, failure)
+        self.assertEqual(1, evidence['registered_pending'])
+        self.assertEqual(6, evidence['oldest_pending_ms'])
+        self.assertEqual(0, claims.pressure_at_error(self.entries, 100000, dict(observed_ms=5040))['registered_pending'])
+
+    def test_gateway_experiment_preserves_fetch_settings_and_reconciles_slots(self):
+        args = Mock(gateway_pair=75, fetch_order=None, buckets=1, workers=2, reads=False, linger_ms=0)
+        self.assertEqual((75, 0), claims.compare_options(args, False))
+        self.assertEqual((75, 48), claims.compare_options(args, True))
+        args.reads = True
+        with self.assertRaises(RuntimeError):
+            claims.compare_options(args, True)
+        counts = dict(entered=5, expired=1, admitted=2, cancelled=1, overflow=1, skipped=0, unhealthy=1)
+        lines = ['mall_gateway_claim_wait_budget_ms 48'] + [
+            f'mall_gateway_claim_wait_events_total{{outcome="{key}"}} {v}' for key, v in counts.items()]
+        delta = claims.claim_wait_counters('\n'.join(lines), 48)
+        claims.verify_permits(delta, 48)
+        with self.assertRaises(RuntimeError):
+            claims.verify_permits(delta, 0)
+        delta['permit_admitted'] += 1
+        with self.assertRaises(RuntimeError):
+            claims.verify_permits(delta, 48)

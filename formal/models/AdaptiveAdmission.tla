@@ -108,7 +108,13 @@ ExpireSample(n) ==
     /\ lastEvent' = "Control"
     /\ UNCHANGED <<inFlight, limit, windowOutcomes, streak>>
 
+RejectSaturated(n) ==
+    /\ Cardinality(inFlight[n]) >= limit[n]
+    /\ lastEvent' = "Saturated"
+    /\ UNCHANGED <<inFlight, limit, healthySamples, fresh, windowOutcomes, streak>>
+
 Next ==
+    \/ \E n \in Nodes : RejectSaturated(n)
     \/ \E n \in Nodes, r \in Requests : Admit(n, r)
     \/ \E n \in Nodes, r \in Requests, result \in Outcomes : Complete(n, r, result)
     \/ \E n \in Nodes, sample \in Samples, consecutive, nearCapacity \in BOOLEAN :
@@ -125,7 +131,7 @@ TypeOK ==
     /\ fresh \in [Nodes -> BOOLEAN]
     /\ windowOutcomes \in [Nodes -> SUBSET CountedOutcomes]
     /\ streak \in [Nodes -> {"None", "Healthy", "Slow"}]
-    /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control"}
+    /\ lastEvent \in Outcomes \cup {"None", "Admit", "Control", "Saturated"}
 
 OpenBreakerNeverCuts == BreakerOpen \notin CountedOutcomes
 CapacityBound == \A n \in Nodes : Cardinality(inFlight[n]) <= MaxLimit
@@ -145,6 +151,11 @@ NeutralReleasesOnly ==
     lastEvent' = "Neutral" =>
         /\ UNCHANGED <<limit, healthySamples, fresh, windowOutcomes, streak>>
         /\ \E n \in Nodes : \E r \in inFlight[n] : inFlight' = [inFlight EXCEPT ![n] = @ \ {r}]
+
+SaturationPreservesFeedback ==
+    [][lastEvent' = "Saturated" =>
+        /\ \E n \in Nodes : Cardinality(inFlight[n]) >= limit[n]
+        /\ UNCHANGED <<inFlight, limit, healthySamples, fresh, windowOutcomes, streak>>]_vars
 
 AdmitOnlyWithinBudget == [][AuthorizedAdmission]_vars
 AdjustWithoutRevocation == [][ControlPreservesInFlight]_vars

@@ -24,6 +24,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const transport = {};
   let peak = 0;
   let stop = '';
+  let firstError = null;
   let delay = 0;
   const epoch = Date.now();
   const start = now();
@@ -50,6 +51,13 @@ async function drive(first, rate, seconds, template, send, now = () => performan
         const label = [reason, phase, error.reused ? 'reused' : 'not_reused'].join('.');
         transport[label] = (transport[label] || 0) + 1;
       }
+      if (firstError === null) {
+        const observed = now() - start;
+        const recent = samples.slice(-512);
+        firstError = { reason, observed_ms: Math.round(observed), client_pending: pending.size,
+          sent_10ms: recent.filter(s => s[1] > observed - 10).length,
+          sent_100ms: recent.filter(s => s[1] > observed - 100).length };
+      }
       stop = 'request_failed';
       return null;
     }).then(claim => sample.push(now() - start, claim)).finally(() => pending.delete(job));
@@ -57,7 +65,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     peak = Math.max(peak, pending.size);
   }
   await Promise.all(pending);
-  return { epoch, samples, peak, failures, transport, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  return { epoch, samples, peak, failures, transport, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 async function main() {

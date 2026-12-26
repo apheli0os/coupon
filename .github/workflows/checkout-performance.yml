@@ -15,7 +15,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
 
@@ -35,6 +35,10 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
+            (inputs.mode == 'claims-wait' || contains(github.event.pull_request.body, '[checkout-claims-wait]')) &&
+            '[{"mode":"claims-wait","lanes":1,"order":"original","fetch":0},{"mode":"claims-wait","lanes":1,"order":"batched","fetch":75},{"mode":"smoke","lanes":1}]' ||
+            (inputs.mode == 'claims-fetch' || contains(github.event.pull_request.body, '[checkout-claims-fetch]')) &&
+            '[{"mode":"claims-fetch","lanes":1,"order":"control-first"},{"mode":"claims-fetch","lanes":1,"order":"candidate-first"},{"mode":"smoke","lanes":1}]' ||
             (inputs.mode == 'claims-linger' || contains(github.event.pull_request.body, '[checkout-claims-linger]')) &&
             '[{"mode":"claims-linger","lanes":1},{"mode":"claims-linger","lanes":8},{"mode":"smoke","lanes":1}]' ||
             (inputs.mode == 'claims-reads' || contains(github.event.pull_request.body, '[checkout-claim-reads]')) &&
@@ -102,9 +106,27 @@ jobs:
           python3 -B -m unittest discover -s perf/chain -p test_cloud_claims.py
       - name: Build and measure isolated coupon issuance
         if: startsWith(matrix.mode, 'claims')
+        env:
+          FETCH_ORDER: ${{ matrix.order }}
+          FETCH_WAIT: ${{ matrix.fetch }}
         run: |
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
-          python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }} --workers 2
+          args=()
+          if [ "$MODE" = claims-fetch ]; then args=(--fetch-order "$FETCH_ORDER"); fi
+          if [ "$MODE" = claims-wait ]; then args=(--gateway-pair "$FETCH_WAIT"); fi
+          python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }} --workers 2 "${args[@]}"
+      - name: Compare bounded permit waits at the same Kafka settings
+        if: matrix.mode == 'claims-wait'
+        env:
+          CHECKOUT_SECOND_STACK: 'true'
+          FETCH_WAIT: ${{ matrix.fetch }}
+        run: python3 -B perf/chain/cloud_claims.py --buckets 1 --workers 2 --gateway-pair "$FETCH_WAIT"
+      - name: Compare issuer fetch wait on a fresh stack
+        if: matrix.mode == 'claims-fetch'
+        env:
+          CHECKOUT_SECOND_STACK: 'true'
+          FETCH_ORDER: ${{ matrix.order }}
+        run: python3 -B perf/chain/cloud_claims.py --buckets 1 --workers 2 --fetch-order "$FETCH_ORDER"
       - name: Measure the same cohort with one coupon consumer per group
         if: matrix.mode == 'claims-pair'
         env:
@@ -124,7 +146,7 @@ jobs:
         if: always() && startsWith(matrix.mode, 'claims')
         uses: actions/upload-artifact@v6
         with:
-          name: checkout-claims-${{ matrix.lanes }}-${{ github.run_attempt }}
+          name: checkout-claims-${{ matrix.order || matrix.lanes }}-${{ github.run_attempt }}
           path: target/claims-*.json
           if-no-files-found: error
           retention-days: 7

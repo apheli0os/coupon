@@ -82,6 +82,15 @@ IntakeBounds ==
     /\ (limit >= Initial => IntakePercent(limit, TRUE) = 100)
     /\ \A other \in limit..Ceiling : IntakePercent(limit, TRUE) <= IntakePercent(other, TRUE)
 
+AllowClaimWait(samples, age, faults, ms) ==
+  /\ samples >= 20 /\ age < 2 /\ faults = 0
+  /\ limit >= Initial /\ cutAt = 0 /\ ms * 4 <= Target
+ClaimWaitRequiresHealth ==
+  \A n \in {0,19,20,100}, age \in {1,2}, faults \in {0,1}, ms \in {20,25,26,110} :
+    AllowClaimWait(n, age, faults, ms) =>
+        /\ limit >= Initial /\ cutAt = 0 /\ faults = 0
+        /\ n >= 20 /\ age < 2 /\ ms <= Target \div 4
+
 PaymentTimingOrder ==
   [][(phase' # phase /\ phase' # "start") => phase' = PaymentStages[phase]]_vars
 ObservationDoesNotChangeLimits ==

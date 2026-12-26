@@ -30,6 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
+import java.util.function.ToDoubleFunction;
 import java.util.regex.Pattern;
 
 @Component
@@ -42,6 +43,7 @@ public class LatencyAdmissionGatewayFilterFactory
     private static final String PAYMENT = "order-confirmed-pay";
     private final MeterRegistry metrics;
     private PaymentPriority paymentPriority;
+    private ClaimPermitWait claimWait;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
     private final ConcurrentMap<String, RouteLimiters> routes = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, AtomicInteger> enforcement = new ConcurrentHashMap<>();
@@ -50,6 +52,11 @@ public class LatencyAdmissionGatewayFilterFactory
         super(Config.class);
         this.metrics = metrics;
         this.backlogGuard = backlogGuard;
+    }
+
+    @Autowired
+    void configureClaimWait(@Value("${mall.gateway.claim-wait-ms:0}") int millis) {
+        claimWait = new ClaimPermitWait(millis, metrics);
     }
 
     @Autowired
@@ -98,6 +105,19 @@ public class LatencyAdmissionGatewayFilterFactory
                 .tag("route", config.metricTag).register(metrics);
         Gauge.builder("mall.gateway.adaptive.success.rate", limiter, AdaptiveConcurrencyLimiter::successfulRate)
                 .tag("route", config.metricTag).register(metrics);
+        boolean capture = "coupon-claim".equals(config.metricTag);
+        if (capture) {
+            saturationGauge(limiter, "inflight", AdaptiveConcurrencyLimiter.Saturation::inFlight);
+            saturationGauge(limiter, "limit", AdaptiveConcurrencyLimiter.Saturation::limit);
+            saturationGauge(limiter, "maximum", AdaptiveConcurrencyLimiter.Saturation::maximum);
+            saturationGauge(limiter, "window_ms", AdaptiveConcurrencyLimiter.Saturation::windowMillis);
+            saturationGauge(limiter, "successes", AdaptiveConcurrencyLimiter.Saturation::successes);
+            saturationGauge(limiter, "failures", AdaptiveConcurrencyLimiter.Saturation::failures);
+            saturationGauge(limiter, "moderate", AdaptiveConcurrencyLimiter.Saturation::moderate);
+            saturationGauge(limiter, "slow", AdaptiveConcurrencyLimiter.Saturation::slow);
+            saturationGauge(limiter, "mean_ms", AdaptiveConcurrencyLimiter.Saturation::meanMillis);
+            saturationGauge(limiter, "completed_peak", AdaptiveConcurrencyLimiter.Saturation::completedPeak);
+        }
         if (activities != null) {
             Gauge.builder("mall.gateway.adaptive.activities", activities, ActivityLimiters::tracked)
                     .tag("route", config.metricTag).register(metrics);
@@ -155,15 +175,19 @@ public class LatencyAdmissionGatewayFilterFactory
                 activitySaturation.increment();
                 return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
             }
-            var admission = limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow);
+            var admission = limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, capture);
+            if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED && capture && !shadow
+                    && activities == null && guard == null && claimWait != null && claimWait.enabled()) {
+                return claimWait.defer(limiter, () -> priority == null || !priority.enforcing() || intakePercent() == 100,
+                        () -> chain.filter(exchange), () -> rejectRoute(exchange, concurrencyRejected, routeSaturation),
+                        signal -> outcome(exchange, signal));
+            }
             if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED
                     || admission == AdaptiveConcurrencyLimiter.Acquisition.RETIRED) {
                 if (activities != null) {
                     activities.complete(activityId, activity.limiter(), 0, AdaptiveConcurrencyLimiter.Outcome.NEUTRAL);
                 }
-                concurrencyRejected.increment();
-                routeSaturation.increment();
-                return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
+                return rejectRoute(exchange, concurrencyRejected, routeSaturation);
             }
             long start = clock.getAsLong();
             return Mono.defer(() -> {
@@ -187,6 +211,12 @@ public class LatencyAdmissionGatewayFilterFactory
                 }
             });
         });
+    }
+
+    private static Mono<Void> rejectRoute(ServerWebExchange exchange, Counter concurrencyRejected, Counter routeSaturation) {
+        concurrencyRejected.increment();
+        routeSaturation.increment();
+        return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "当前请求过多，请稍后再试");
     }
 
     private static AdaptiveConcurrencyLimiter.Policy activityPolicy(Config config, AdaptiveConcurrencyLimiter.Policy route) {
@@ -226,6 +256,14 @@ public class LatencyAdmissionGatewayFilterFactory
     private Counter rejectionCounter(Config config, String reason) {
         return Counter.builder("mall.gateway.adaptive.rejected")
                 .tag("route", config.metricTag).tag("reason", reason).register(metrics);
+    }
+
+    private void saturationGauge(AdaptiveConcurrencyLimiter limiter, String field,
+                                 ToDoubleFunction<AdaptiveConcurrencyLimiter.Saturation> read) {
+        Gauge.builder("mall.gateway.adaptive.last.saturation", limiter, current -> {
+            var snapshot = current.lastSaturation();
+            return snapshot == null ? Double.NaN : read.applyAsDouble(snapshot);
+        }).tag("route", "coupon-claim").tag("field", field).register(metrics);
     }
 
     private Counter saturationCounter(Config config, String scope) {

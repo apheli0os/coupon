@@ -586,7 +586,11 @@
     "filter/PaymentGatewayTiming.java": [
       "AdaptiveFeedback"
     ],
+    "filter/ClaimPermitWait.java": [
+      "ClaimPermitWait"
+    ],
     "filter/AdaptiveConcurrencyLimiter.java": [
+      "ClaimPermitWait",
       "PaymentPriority",
       "AdaptiveAdmission",
       "AdaptiveFeedback",
@@ -607,6 +611,7 @@
       "ProgressiveBacklog"
     ],
     "filter/LatencyAdmissionGatewayFilterFactory.java": [
+      "ClaimPermitWait",
       "PaymentPriority",
       "AdaptiveAdmission",
       "GatewayActivityAdmission",

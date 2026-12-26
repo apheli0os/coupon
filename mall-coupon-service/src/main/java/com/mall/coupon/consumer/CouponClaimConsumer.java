@@ -7,8 +7,12 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.impl.CouponIssueDelivery;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
@@ -28,10 +32,34 @@ public class CouponClaimConsumer {
     private final CouponClaimReservations reservations;
     private final CouponIssueDelivery delivery;
 
-    @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_ISSUE, groupId = CommonConstant.MQ_GROUP_COUPON_ISSUE)
+    private int fetchWaitMillis;
+    private DistributionSummary fetched;
+
+    @Autowired
+    void configureIssueFetch(@Value("${mall.coupon.issue.fetch-wait-ms:0}") int millis, MeterRegistry registry) {
+        if (millis < 0 || millis > 250) {
+            throw new IllegalArgumentException("Issue fetch wait must be 0..250 ms");
+        }
+        fetchWaitMillis = millis;
+        registry.gauge("mall.coupon.issue.fetch.override.ms", this, consumer -> consumer.fetchWaitMillis);
+        fetched = registry.summary("mall.coupon.issue.fetch.records");
+    }
+
+    public String[] issueFetchProperties() {
+        return fetchWaitMillis == 0 ? new String[0] : new String[]{"fetch.max.wait.ms=" + fetchWaitMillis};
+    }
+
+    @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_ISSUE, groupId = CommonConstant.MQ_GROUP_COUPON_ISSUE,
+            properties = "#{__listener.issueFetchProperties()}")
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public void onIssue(List<CouponClaimMessage> messages) {
         if (messages != null && !messages.isEmpty()) {
+            if (fetched != null) {
+                try {
+                    fetched.record(messages.size());
+                } catch (RuntimeException ignored) {
+                }
+            }
             delivery.consume(messages, true);
         }
     }
