@@ -1,6 +1,9 @@
 package com.mall.gateway.filter;
 
 import io.jsonwebtoken.Jwts;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.springframework.cloud.gateway.route.Route;
+import org.springframework.cloud.gateway.support.ServerWebExchangeUtils;
 import io.jsonwebtoken.security.Keys;
 import org.junit.jupiter.api.Test;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
@@ -171,6 +174,26 @@ class AuthGlobalFilterTest {
         assertNull(forwarded.get().getRequest().getHeaders().getFirst("X-User-Id"));
         assertNull(forwarded.get().getRequest().getHeaders().getFirst("X-User-Role"));
         assertNull(forwarded.get().getRequest().getHeaders().getFirst("X-Internal-Key"));
+    }
+
+    @Test
+    void resultAuthorizationOutageIsCountedBeforeAnyOrderRequest() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var observation = new OrderResultObservation(meters);
+            ReactiveStringRedisTemplate redis = mock();
+            when(redis.hasKey("auth:jwt:blacklist:down")).thenReturn(Mono.error(new IllegalStateException("offline")));
+            var auth = new AuthGlobalFilter(SECRET, redis);
+            var exchange = MockServerWebExchange.from(MockServerHttpRequest.get("/api/seckill/result")
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + issueTokenWithJti(1001L, "USER", "down")).build());
+            exchange.getAttributes().put(ServerWebExchangeUtils.GATEWAY_ROUTE_ATTR,
+                    Route.async().id("seckill-read-route").uri("http://localhost").predicate(any -> true).build());
+            observation.filter(exchange, request -> auth.filter(request, forwarded -> Mono.error(new AssertionError()))).block();
+            assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exchange.getResponse().getStatusCode());
+            assertEquals(1, meters.get("mall.gateway.result.unavailable").tag("reason", "auth_dependency").counter().count());
+        } finally {
+            meters.close();
+        }
     }
 
     @Test

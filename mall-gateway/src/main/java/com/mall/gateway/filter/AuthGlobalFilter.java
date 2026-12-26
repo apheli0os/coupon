@@ -140,6 +140,7 @@ public final class AuthGlobalFilter implements GlobalFilter, Ordered {
             return authorize(exchange, userId, BLACKLIST_PREFIX + jti)
                     .flatMap(decision -> {
                         if (decision.outcome() == Outcome.UNAVAILABLE) {
+                            OrderResultObservation.authorizationUnavailable(exchange);
                             return writeError(exchange, HttpStatus.SERVICE_UNAVAILABLE, 503, "鉴权服务暂不可用，请稍后重试");
                         }
                         long now = clock.getAsLong();

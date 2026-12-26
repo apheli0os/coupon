@@ -426,13 +426,19 @@ function postingSummary(trials) {
   }]));
 }
 
+function countResultFailure(result, label, code) {
+  if (label === 'result' && (code === 'not_forwarded' || /^http_503_/.test(code))) {
+    result.client_result_503++;
+  }
+}
+
 async function drive(first, rate, seconds, ids, prepared = null) {
   const percent = Number(process.env.CHECKOUT_CAPTURE_PERCENT ?? '0');
   const groups = Object.fromEntries(['guarded', 'locked'].map(strategy =>
     [strategy, { launched: 0, posted: 0, captured: 0, requests: [] }]));
   if (prepared) validateCohort(prepared, first, rate * seconds);
   const result = { ...ids, first, rate, seconds, planned: rate * seconds, launched: 0, late: 0, dropped: 0, peak: 0,
-    captured: 0, paid: 0, requests: {}, failures: {}, stages: {} };
+    captured: 0, paid: 0, client_result_503: 0, requests: {}, failures: {}, stages: {} };
   const orders = new Set();
   const coupons = new Set();
   const active = new Set();
@@ -489,7 +495,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (args[0].endsWith('&awaitCreation=true')) arm.waited++;
       }
       try { return await request(token, ...args); }
-      catch (e) { throw new Error(label + '_' + e.message); }
+      catch (e) {
+        countResultFailure(result, label, e.message);
+        throw new Error(label + '_' + e.message);
+      }
       finally {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
@@ -651,4 +660,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

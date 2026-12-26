@@ -257,6 +257,30 @@ BLOCK_CAUSES = ('order_overdue', 'sales_overdue', 'order_uncovered', 'sales_unco
 GATE_ROUTES = ('seckill-buy', 'coupon-claim', 'order-confirmed-pay')
 
 
+RESULT_FAILURES = ('auth_dependency', 'breaker_open', 'timeout', 'no_instance', 'transport', 'upstream_status', 'other')
+
+
+def result_counters(payload):
+    counts = {}
+    for reason in RESULT_FAILURES:
+        reading = value(payload, 'mall_gateway_result_unavailable_total', f'reason="{reason}"')
+        require(reading is not None and reading >= 0 and reading.is_integer(), 'Missing result failure counter')
+        counts['result_503_' + reason] = int(reading)
+    return counts
+
+
+def result_evidence(row):
+    client = row.get('client_result_503')
+    principal = sum(n for k, n in row.get('failures', {}).items() if k.startswith('result_http_503_') or k == 'result_not_forwarded')
+    require(type(client) is int and principal <= client <= row['requests'].get('result', 0), 'Invalid result response counts')
+    changes = row.get('delta', {})
+    if not all('result_503_' + reason in changes for reason in RESULT_FAILURES):
+        return dict(client=client, first_failure=principal, gateway=None, reasons=None)
+    reasons = {reason: changes['result_503_' + reason] for reason in RESULT_FAILURES}
+    require(min(reasons.values()) >= 0, 'Result counters reset inside observation')
+    return dict(client=client, first_failure=principal, gateway=sum(reasons.values()), reasons=reasons)
+
+
 def pressure_counters(payload):
     counts = {}
     for reason in BLOCK_CAUSES:
@@ -714,6 +738,7 @@ class Runner:
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
+        counts.update(result_counters(gateway))
         counts.update(priority_counters(gateway, self.data['workload']))
         if self.data['creation_pair'] or self.data['delivery_pair']:
             seckill = fetch(PORTS['seckill'], 'prometheus')
@@ -1096,6 +1121,7 @@ class Runner:
         after = self.counters()
         delta = {k: after[k] - v for k, v in before.items()}
         row['delta'] = delta
+        row['result_503'] = result_evidence(row)
         verify_gateway_observation(row, self.data['workload'])
         if self.data['creation_pair']:
             verify_creation_pair(row)
@@ -1450,7 +1476,7 @@ def stage_summary(row):
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
-                recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
+                result_503=row.get('result_503'), recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
                 delivery_groups=row.get('delivery_groups'),
                 pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
                 intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
@@ -1476,6 +1502,12 @@ def publish_summary(data):
               'Posted includes verified late postings. Paid counts client-confirmed orders only.']
     recovered = sum(row['recovery']['confirmed'] for row in rows if row['recovery'] and not row['recovery']['replay'])
     lines += ['', f"Late payments read back through the original buyer account outside the measurement window: {recovered}."]
+    for row in rows:
+        unavailable = row.get('result_503')
+        if unavailable and (unavailable['client'] or unavailable['gateway']):
+            breakdown = ', '.join(f"{k} {v}" for k, v in (unavailable['reasons'] or {}).items() if v)
+            lines.append(f"- {row['kind']} {row['input']}/s, {row['planned']} planned. Result lookup HTTP 503, "
+                         f"client {unavailable['client']}, gateway {unavailable['gateway']}. {breakdown}")
     if 'highest_clean_input' in data:
         lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
                   f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "

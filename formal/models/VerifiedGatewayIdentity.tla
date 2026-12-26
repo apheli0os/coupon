@@ -43,6 +43,9 @@ Next ==
   \/ \E status \in Replies, now \in 0..3 : Check(status, now)
   \/ Evict
 
+UnavailableCannotForward ==
+  [][(\E now \in 0..3 : Check("unavailable", now)) =>
+     (op' = "denied" /\ forwarded' = 0 /\ UNCHANGED parsed)]_vars
 VerifiedOnly == parsed \subseteq Cacheable /\ (~enabled => parsed = {})
 QuotaFailureCannotForward == reply = "quotaDenied" => forwarded = 0 /\ op = "denied"
 BoundIdentity == resolved # 0 => token \in Cacheable /\ resolved = Principal(token)

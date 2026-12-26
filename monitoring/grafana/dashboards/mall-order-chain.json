@@ -7,7 +7,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 2,
+  "version": 3,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -716,6 +716,32 @@
           "refId": "D",
           "expr": "mall_order_payment_receipt_read_waiting",
           "legendFormat": "{{instance}} 入账等待"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "title": "秒杀查单 · HTTP 503 来源",
+      "description": "只统计 GET /api/seckill/result 准备提交的 HTTP 503。按网关内部证据归类，other 保留未归因响应。客户端超时、实际收到的 503 和并发限制 429 分开核对。",
+      "type": "timeseries",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 98
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (rate(mall_gateway_result_unavailable_total[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
         }
       ]
     }

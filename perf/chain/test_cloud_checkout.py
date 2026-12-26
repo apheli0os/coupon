@@ -8,7 +8,7 @@ from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_coun
 
 import cloud_profile as profile
 
-from cloud_checkout import ORDER_DRAIN_MS, refusing_traffic
+from cloud_checkout import ORDER_DRAIN_MS, refusing_traffic, RESULT_FAILURES, result_counters, result_evidence
 from cloud_checkout import PAGE_RUNS, verify_page_observations, boot_plan, drain_ready, PAIRED_STACKS
 from cloud_checkout import EFFICIENCY_RUNS, efficiency_options, order_assignment, verify_delivery_pair
 from cloud_checkout import LAB_PORTS, listener_ports, check_lab_ports, BLOCK_CAUSES, GATE_ROUTES, pressure_counters, sample_routes
@@ -20,6 +20,27 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_http_503_counts_start_at_zero_and_distinguish_frontend_and_gateway(self):
+        empty = '\n'.join('mall_gateway_result_unavailable_total{reason="' + reason + '",} 0.0'
+                          for reason in RESULT_FAILURES)
+        after = empty.replace('breaker_open",} 0.0', 'breaker_open",} 2.0')
+        first = result_counters(empty)
+        last = result_counters(after)
+        delta = {k: last[k] - first[k] for k in first}
+        failures = dict(result_http_503_503=1, result_timeout=1, pay_http_503_503=7, result_http_429_429=1)
+        row = dict(client_result_503=3, failures=failures, requests=dict(result=4))
+        report = result_evidence(dict(row, delta=delta))
+        self.assertEqual((3, 1, 2, 2), (report['client'], report['first_failure'], report['gateway'], report['reasons']['breaker_open']))
+        self.assertIsNone(result_evidence(row)['gateway'])
+        for total in (0, 5, None, True):
+            with self.assertRaises(RuntimeError):
+                result_evidence(dict(row, client_result_503=total))
+        with self.assertRaises(RuntimeError):
+            result_evidence(dict(row, delta=dict(delta, result_503_transport=-1)))
+        for broken in (empty.replace('timeout', 'missing'), empty.replace('0.0', 'NaN'), empty.replace('0.0', '0.5')):
+            with self.assertRaises(RuntimeError):
+                result_counters(broken)
+
     def test_paired_cold_start_preserves_the_original_workload_and_requires_idle_business_cores(self):
         for mode in PAIRED_STACKS:
             self.assertEqual([('single', 1, 1), ('primer', 1, 20), ('primer', 3, 20), ('warmup', 5, 20)], boot_plan(mode))
