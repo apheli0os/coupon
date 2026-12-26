@@ -1,4 +1,8 @@
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
+
+from cloud_checkout import Runner, WORKLOADS, recovery_identities
 
 import cloud_profile as profile
 
@@ -12,6 +16,28 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_target_uses_the_verified_quota_stack_without_changing_scale_or_accounting(self):
+        self.assertEqual(len(WORKLOADS), len(set(WORKLOADS)))
+        self.assertEqual(gateway_flags('layout-both-quota'), gateway_flags('target'))
+        for service in ('coupon', 'order'):
+            self.assertEqual(pricing_flags(service, 'layout-both-quota'), pricing_flags(service, 'target'))
+        with ExitStack() as stack, patch.dict('os.environ', GITHUB_SHA='a' * 40), patch(
+                'os.sched_getaffinity', return_value={0, 1, 2, 3}, create=True):
+            baseline = Runner(stack, 8, 'layout-both-quota')
+            for width in (1, 8):
+                target = Runner(stack, width, 'target')
+                for key in ('identity_reuse', 'combined_quota', 'await_delivery', 'await_posting', 'gateway_observation',
+                            'focused_quote', 'merge_merchant_poll', 'optimized_pricing', 'outbox_wake_delay_ms',
+                            'guarded_capture_percent', 'first_coupon_read_ms'):
+                    self.assertEqual(baseline.data[key], target.data[key])
+                self.assertTrue(target.measure_stages)
+                self.assertEqual(width, target.data['buckets'])
+                self.assertEqual(8192, target.data['inflight_limit'])
+                target.jwt = 'test'
+                env = target.driver_environment()
+                for key in ('CHECKOUT_AWAIT_DELIVERY', 'CHECKOUT_AWAIT_POSTING', 'CHECKOUT_SCALE'):
+                    self.assertEqual('true', env[key])
+
     def test_separate_activity_and_coupon_widths_cover_all_four_layouts(self):
         self.assertEqual({(1, 1), (1, 8), (8, 1), (8, 8)}, set(LAYOUT_RUNS.values()))
         for mode, (lanes, width) in LAYOUT_RUNS.items():
@@ -156,6 +182,19 @@ class CloudCheckoutTest(unittest.TestCase):
         data = 'lag_other 99\nlag{group="old"} 44\nlag{group="new"} 2.0\n'
         self.assertEqual(2, value(data, 'lag', 'group="new"'))
         self.assertIsNone(value(data, 'lag', 'group="absent"'))
+
+    def test_recovery_only_reads_known_payments_and_does_not_upgrade_outcomes(self):
+        first = ('1', '11', '21', '0', '1', '1:1:1')
+        late = ('2', '12', '22', '0', '2', '1:2:1')
+        attempt = [2, '12', '22']
+        row = dict(kind='probe', paid=1, status='incomplete')
+        self.assertEqual([attempt], recovery_identities(row, [first, late], [first], [attempt, [3, '13', '23']]))
+        self.assertEqual([], recovery_identities(row, [first], [first], []))
+        self.assertEqual([[1, '11', '21']], recovery_identities(dict(row, kind='single'), [first], [first], []))
+        for unconfirmed in ([], [attempt, attempt], [[2, '13', '22']], [[3, '12', '22']], [[2, '12', '23']]):
+            with self.assertRaises(RuntimeError):
+                recovery_identities(row, [first, late], [first], unconfirmed)
+        self.assertEqual(dict(kind='probe', paid=1, status='incomplete'), row)
 
     def test_late_posting_does_not_raise_client_tps_or_pass_a_failed_stage(self):
         row = dict(paid=1, captured=1, first=1, planned=2, kind='probe', status='incomplete',
@@ -396,6 +435,9 @@ class CloudCheckoutTest(unittest.TestCase):
         verify_gateway_observation(row, reference)
         verify_gateway_observation(row, reuse)
         verify_gateway_observation(row, 'gateway-quota')
+        verify_gateway_observation(row, 'target')
+        with self.assertRaises(RuntimeError):
+            verify_gateway_observation(dict(row, delta=dict(row['delta'], quota_combined_checked=3)), 'target')
         with self.assertRaises(RuntimeError):
             verify_gateway_observation(dict(row, delta=dict(row['delta'], quota_combined_reused=1)), 'gateway-quota')
         with self.assertRaises(RuntimeError):

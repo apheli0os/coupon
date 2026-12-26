@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 function mockPayment(merchantStatus, change = {}) {
   const steps = {
@@ -15,6 +15,31 @@ function mockPayment(merchantStatus, change = {}) {
     return steps[label];
   };
 }
+
+test('unconfirmed payment recovery only reads the original owned paid order and merchant ledger', async () => {
+  const owner = { orderId: '11', userId: '510000001', status: 1, couponId: '88', payAmount: 0.9 };
+  const ledger = await mockPayment('PAID')('payment_lookup');
+  const input = [510000001, '11', '88'];
+  const calls = [];
+  const read = (user, path) => {
+    calls.push([user, path]);
+    return path.endsWith('/payment') ? ledger : owner;
+  };
+  assert.deepEqual(await recoverPayments(510000000, [input], read), { confirmed: 1, reads: 2 });
+  assert.deepEqual(calls, [[510000001, '/api/orders/11'], [510000001, '/api/orders/11/payment']]);
+  for (const rows of [[], [input, input], [[509999999, '11', '88']], [[510000001, '../11', '88']]]) {
+    await assert.rejects(recoverPayments(510000000, rows, assert.fail), /recovery_/);
+  }
+  for (const change of [{ userId: '10' }, { couponId: '66' }, { status: 3 }, { payAmount: 1 }]) {
+    await assert.rejects(recoverPayments(510000000, [input], () => ({ ...owner, ...change })), /wrong_page/);
+  }
+  await assert.rejects(recoverPayments(510000000, [input], (_, path) =>
+    path.endsWith('/payment') ? { ...ledger, refundedAmount: 0.9 } : owner), /ledger/);
+  for (const scale of [true, false]) {
+    assert.equal(validPlan(510000000, 1, 1, scale, 'recover'), true);
+    assert.equal(validPlan(510000000, 5, 20, scale, 'recover'), false);
+  }
+});
 
 test('only a matching paid order and its ledger suppress the extra checkout request', async () => {
   const owner = { orderId: '11', userId: '42', status: 1, couponId: '88', payAmount: 0.90 };

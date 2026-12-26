@@ -180,6 +180,19 @@ try {
     $driverExit = $LASTEXITCODE
     $report.driver_exit_code = $driverExit
     $driverReport = Join-Path $state 'smoke.json'
+    if ($driverExit -ne 0 -and !(Test-Path -LiteralPath $driverReport)) {
+        $failureText = Get-Content -Raw -LiteralPath (Join-Path $state 'driver.log') -ErrorAction SilentlyContinue
+        $report.driver_start_failure = switch -Regex ([string]$failureText) {
+            'EADDRINUSE' { 'listener_in_use'; break }
+            'ECONNREFUSED' { 'dependency_unavailable'; break }
+            'MODULE_NOT_FOUND' { 'missing_module'; break }
+            'ENOSPC' { 'out_of_space'; break }
+            'ENOMEM|heap out of memory' { 'memory_pressure'; break }
+            'EACCES|EPERM' { 'permission_denied'; break }
+            default { 'missing_driver_report' }
+        }
+        Save-Report
+    }
     if (Test-Path -LiteralPath $driverReport) {
         $driver = Get-Content -Raw -LiteralPath $driverReport | ConvertFrom-Json
         $report.readiness.mysql_cli_ready = $driver.mysql_cli_ready

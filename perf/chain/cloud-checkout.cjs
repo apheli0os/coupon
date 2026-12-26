@@ -229,6 +229,34 @@ function assertPaidLedger(ledger, order) {
       || Number(ledger.refundedAmount) !== 0) throw new Error('ledger');
 }
 
+async function recoverPayments(first, rows, read) {
+  const users = new Set();
+  const orders = new Set();
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > inflightLimit) throw new Error('recovery_size');
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length !== 3) throw new Error('recovery_identity');
+    const [user, order, coupon] = row;
+    if (!Number.isInteger(user) || user < first || user >= first + (target ? 1000000 : 100000)
+        || !id(order) || !id(coupon) || users.has(user) || orders.has(order)) throw new Error('recovery_identity');
+    users.add(user);
+    orders.add(order);
+  }
+  let next = 0;
+  let confirmed = 0;
+  async function check() {
+    while (next < rows.length) {
+      const [user, order, coupon] = rows[next++];
+      const path = '/api/orders/' + order;
+      const detail = await read(user, path);
+      checkPageOrder(detail, order, user, [1], coupon);
+      assertPaidLedger(await read(user, path + '/payment'), order);
+      confirmed++;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(rows.length, 4) }, check));
+  return { confirmed, reads: confirmed * 2 };
+}
+
 async function readDuringWithdrawal(order, read, now, delay, ready) {
   assertPaidLedger(await read(), order);
   const start = now();
@@ -375,6 +403,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const active = new Set();
   const samples = {};
   const receipts = [];
+  const unconfirmed = [];
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
   const pageSamples = { separate: [], combined: [] };
@@ -401,6 +430,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
     const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
+    let paymentAttempt;
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
@@ -435,6 +465,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
+      paymentAttempt = [user, orderId, coupon];
       await payBound(send, orderId, coupon, () => {
         captureTime = performance.now();
         result.captured++;
@@ -461,6 +492,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     } catch (e) {
       increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
     } finally {
+      if (paymentAttempt && !paid) unconfirmed.push(paymentAttempt);
       timeline.recordOutcome(paid ? 'paid' : 'failure');
     }
   }
@@ -502,6 +534,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.capture_bins = captureBins;
   result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
+  result.unconfirmed = unconfirmed;
   return result;
 }
 
@@ -511,8 +544,9 @@ function validPlan(first, rate, seconds, large, step) {
   return Number.isInteger(first) && first >= 500000000 && first <= 600000000 - stride
     && Number.isInteger(rate) && rate >= 1 && rate <= cap
     && [1, 4, 20, 30, 60].includes(seconds) && rate * seconds < stride
-    && (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
-      || (step === 'observe' && rate === 1 && seconds === 1));
+    && ((step === 'recover' && rate === 1 && seconds === 1)
+      || (large ? step === 'journey' : ['journey', 'prepare', 'bound-payment'].includes(step)
+        || (step === 'observe' && rate === 1 && seconds === 1)));
 }
 
 async function main() {
@@ -520,6 +554,12 @@ async function main() {
   const step = process.argv[5] || 'journey';
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
       || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
+  if (step === 'recover') {
+    const rows = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+    const result = await recoverPayments(first, rows, (user, path) => request(credential(user), path));
+    process.stdout.write(JSON.stringify(result));
+    return;
+  }
   if (step === 'observe') {
     const row = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     if (row[0] !== first || !id(row[1])) throw new Error('probe_identity');
@@ -552,4 +592,4 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

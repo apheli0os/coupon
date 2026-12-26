@@ -40,14 +40,15 @@ LAYOUT_RUNS = {'layout-base': (1, 1), 'layout-orders': (8, 1), 'layout-coupons':
                'layout-both': (8, 8), 'layout-optimized': (1, 1)}
 STACKED_RUNS = {'layout-both-quota': (8, 8), 'layout-both-all': (8, 8)}
 ALL_LAYOUT_RUNS = LAYOUT_RUNS | STACKED_RUNS
+OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target')
 OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
 OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota', *STACKED_RUNS)
+QUOTA_RUNS = ('gateway-quota', 'target', *STACKED_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
-WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'target', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
+WORKLOADS = ('smoke', 'capacity', 'profile', 'paired', 'split', 'warmed', 'replica', *PAYMENT_RUNS, *GATEWAY_RUNS)
 
 
 def require(check, message):
@@ -181,7 +182,7 @@ def outbox_wake_delay_ms(mode):
 
 
 def pricing_flags(service, mode):
-    if mode not in ALL_LAYOUT_RUNS:
+    if mode not in OBSERVED_LAYOUTS:
         return []
     enabled = str(mode in OPTIMIZED_PRICING_RUNS).lower()
     if service == 'order':
@@ -300,7 +301,7 @@ def verify_gateway_observation(row, mode):
                 'Unrepresentative identity reuse cohort')
     if mode in QUOTA_RUNS:
         require(row['delta']['quota_combined_checked'] >= row['paid']
-                and row['delta']['quota_combined_reused'] >= row['paid'],
+                and row['delta']['quota_combined_reused'] == row['delta']['quota_combined_checked'],
                 'Unrepresentative combined quota cohort')
 
 
@@ -389,16 +390,17 @@ class Runner:
         self.data['combined_quota'] = mode in QUOTA_RUNS
         self.data['await_delivery'] = mode in DELIVERY_RUNS
         self.data['gateway_observation'] = mode in GATEWAY_RUNS
-        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'target', 'replica', *GATEWAY_RUNS) else 800
-        self.data['focused_quote'] = mode in ('target', 'replica', *GATEWAY_RUNS)
+        self.data['first_coupon_read_ms'] = 400 if mode in ('paired', 'split', 'warmed', 'replica', *GATEWAY_RUNS) else 800
+        self.data['focused_quote'] = mode in ('replica', *GATEWAY_RUNS)
         self.data['inflight_limit'] = 8192 if mode == 'target' else 512
         self.data['merge_merchant_poll'] = mode in ('merchant-merged', 'merchant-signal', 'payment-paired',
-                                                     'target', 'replica', *GATEWAY_RUNS)
+                                                     'replica', *GATEWAY_RUNS)
         self.data['await_posting'] = mode in ('merchant-signal', 'gateway-combined', *QUOTA_RUNS, 'payment-paired', *LAYOUT_RUNS, *PAGE_RUNS)
         self.data['guarded_capture_percent'] = capture_percent(mode)
         self.pids = {}
         self.sample_windows = []
         self.expected_receipts = {}
+        self.unconfirmed = {}
         self.directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
 
     def phase(self, name):
@@ -594,9 +596,9 @@ class Runner:
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
-        if self.data['await_delivery'] or self.data['workload'] in ALL_LAYOUT_RUNS:
+        if self.data['await_delivery'] or self.data['workload'] in OBSERVED_LAYOUTS:
             coupon = fetch(PORTS['coupon'], 'prometheus')
-        if self.data['workload'] in ALL_LAYOUT_RUNS:
+        if self.data['workload'] in OBSERVED_LAYOUTS:
             for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
                           'mall_coupon_issue_batch_quota_read'):
                 require(value(coupon, gauge) == int(self.data['optimized_pricing']), 'Unexpected pricing or issuance setting')
@@ -630,7 +632,7 @@ class Runner:
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)
             counts[key] = int(val)
-        if self.data['workload'] in ALL_LAYOUT_RUNS:
+        if self.data['workload'] in OBSERVED_LAYOUTS:
             require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
                     'Unexpected guarded coupon setting')
             require(value(order, 'mall_order_outbox_wake_delay_ms') == self.data['outbox_wake_delay_ms'],
@@ -760,7 +762,7 @@ class Runner:
                                 peak_lag = max(peak_lag, int(lag))
                         except OSError:
                             unavailable += 1
-                        if self.data['workload'] in ALL_LAYOUT_RUNS:
+                        if self.data['workload'] in OBSERVED_LAYOUTS:
                             sampled_locks.update(profile.lock_wait_snapshot(self.sql))
                             snapshots += 1
                         time.sleep(1)
@@ -919,9 +921,19 @@ class Runner:
             return False
         matched = self.verified_payments(row)
         row['verified_payments'] = len(matched)
-        if not reconcile_postings(row, matched, self.expected_receipts[act]):
+        receipts = self.expected_receipts[act]
+        if not reconcile_postings(row, matched, receipts):
             return False
-        return not row['audit_passed'] or final == row['audit']
+        if row['audit_passed'] and final != row['audit']:
+            return False
+        if 'recovery' not in row:
+            checks = recovery_identities(row, matched, receipts, self.unconfirmed[act])
+            if checks:
+                result = json.loads(execute(self.driver_command(row['first'], 1, 1, 'recover'),
+                                            self.driver_environment(), data=json.dumps(checks), timeout=45))
+                require(result == dict(confirmed=len(checks), reads=2 * len(checks)), 'Incomplete payment recovery')
+                row['recovery'] = dict(result, replay=row['kind'] == 'single')
+        return True
 
     def measure(self, index, kind, rate, seconds):
         self.phase(f'{kind} {rate}/s for {seconds}s')
@@ -941,6 +953,7 @@ class Runner:
         require(row['inflight_limit'] == self.data['inflight_limit'] and row['peak'] <= row['inflight_limit'],
                 'Unexpected driver limit')
         self.expected_receipts[row['activity']] = receipts
+        self.unconfirmed[row['activity']] = row.pop('unconfirmed')
         row.update(kind=kind, audit_passed=False, expiry_confirmed=False)
         self.data['stages'].append(row)
         self.save()
@@ -1066,7 +1079,7 @@ class Runner:
         self.data['highest_clean_by_scope'] = {scope: max(r['rate'] for r in eligible_probes if r['scope'] == scope)
                                                 for scope in sorted({r['scope'] for r in eligible_probes})}
         self.data['highest_clean_input'] = max(accepted, default=None)
-        if mode in ('warmed', 'target', *GATEWAY_RUNS):
+        if mode in ('warmed', *GATEWAY_RUNS):
             self.data['highest_repeated_input'] = repeated_input(eligible_probes)
         if mode == 'target':
             self.data['objective'] = evaluate_goal(verified)
@@ -1076,7 +1089,8 @@ class Runner:
             complete = replica_evidence(eligible_probes, self.data.get('withdrawal', {}))
             self.data['replica_evidence'] = complete
             require(complete, 'Both order instances must capture and post before and after replacement')
-        self.data['passed'] = bool(accepted)
+        self.data['measurement_valid'] = bool(accepted)
+        self.data['passed'] = self.data['measurement_valid']
         self.save()
         require(accepted, 'No verified measurement')
 
@@ -1103,7 +1117,7 @@ def evaluate_goal(rows):
 
 
 def capture_percent(mode):
-    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'target', 'warmed', 'replica', *GATEWAY_RUNS):
+    if mode in ('merchant-merged', 'merchant-reference', 'merchant-signal', 'payment-paired', 'warmed', 'replica', *GATEWAY_RUNS):
         return 100
     return 50 if mode == 'split' else 0
 
@@ -1199,6 +1213,18 @@ def probe_plan(mode):
     return [('probe', n, 30) for n in RATES]
 
 
+def recovery_identities(row, matched, receipts, unconfirmed):
+    client = {tuple(map(str, record)) for record in receipts}
+    late = set(matched) - client
+    known = {(str(user), order, coupon) for user, order, coupon in unconfirmed}
+    require(len(known) == len(unconfirmed) and all(record[:3] in known for record in late),
+            'Posted payment lacks a matching client attempt')
+    if row['kind'] == 'single' and not late:
+        require(len(client) == 1, 'Missing single order for receipt replay')
+        late = client
+    return [[int(record[0]), record[1], record[2]] for record in sorted(late)]
+
+
 def reconcile_postings(row, matched, receipts):
     final = row['final_counts']
     expected = {tuple(map(str, record)) for record in receipts}
@@ -1237,6 +1263,7 @@ def stage_summary(row):
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
+                recovery=row.get('recovery'),
                 seconds=steady.get('steady_seconds'), calls=steady.get('http_calls'), completions=steady.get('paid'),
                 http_qps=steady.get('http_qps'), paid_tps=steady.get('paid_tps'),
                 net=steady.get('net_backlog'), inflight=steady.get('effective_inflight'),
@@ -1247,7 +1274,8 @@ def stage_summary(row):
 
 def publish_summary(data):
     rows = [stage_summary(row) for row in data['stages']]
-    header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps', 'p99_ms', 'net', 'accepted']
+    header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps',
+              'inflight', 'p99_ms', 'net', 'accepted']
     lines = ['### Checkout stages', '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
     for row in rows:
         print('Checkout summary ' + json.dumps(row, allow_nan=False))
@@ -1255,6 +1283,12 @@ def publish_summary(data):
         lines.append('| ' + row['kind'] + ' | ' + ' | '.join(cells) + ' |')
     lines += ['', 'Only reconciled probes qualify. Rates exclude the first five and last one seconds.',
               'Posted includes verified late postings. Paid counts client-confirmed orders only.']
+    recovered = sum(row['recovery']['confirmed'] for row in rows if row['recovery'] and not row['recovery']['replay'])
+    lines += ['', f"Late payments read back through the original buyer account outside the measurement window: {recovered}."]
+    if 'highest_clean_input' in data:
+        lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
+                  f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "
+                  "A successful measurement can include a failed overload probe."]
     if 'withdrawal' in data:
         watch = data['withdrawal']
         lines.extend(['', '### Read continuity during a process withdrawal',
