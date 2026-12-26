@@ -10,7 +10,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_profile as profile
 
-RATES = (25, 50, 100, 200, 400, 800, 1600)
+RATES = (10, 25, 50, 100, 200, 400, 800, 1600)
 
 
 def quantiles(values):
@@ -79,14 +79,21 @@ def qualified(row):
 
 
 class ClaimRunner(lab.Runner):
-    def __init__(self, stack, buckets):
+    def __init__(self, stack, buckets, workers):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
-        self.data.update(workload='claims', partitions=8, coupon_pool=16, inflight_limit=256)
+        self.data.update(workload='claims', partitions=8, coupon_pool=16, inflight_limit=256,
+                         issue_workers=workers, second_stack=lab.SECOND_STACK)
+
+    def save(self):
+        path = lab.OUTPUT.with_name('claims-' + str(self.data['issue_workers']) + '.json')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
     def launch(self):
         self.app_environment = self.application_environment()
         self.app_environment['GATEWAY_ADAPTIVE_KAFKA_ENABLED'] = 'false'
+        self.app_environment['KAFKA_CONCURRENCY'] = str(self.data['issue_workers'])
         for service in ('coupon', 'gateway'):
             self.start_service(service, service, lab.PORTS[service], [])
         self.phase('claim guards')
@@ -99,7 +106,10 @@ class ClaimRunner(lab.Runner):
         self.data['guards'] = dict(
             enforced=lab.value(gw, 'mall_gateway_adaptive_enforcing', 'route="coupon-claim"'),
             concurrency=lab.value(coupon, 'mall_coupon_claim_local_concurrency'))
-        return self.data['guards'] == dict(enforced=1, concurrency=128)
+        workers = self.data['issue_workers']
+        self.data['assignment'] = lab.assignments(coupon, 'coupon-issue-v2-group')
+        return (self.data['guards'] == dict(enforced=1, concurrency=128)
+                and self.data['assignment'] == [8 // workers] * workers)
 
     def metrics(self):
         gw = lab.fetch(lab.PORTS['gateway'], 'prometheus')
@@ -201,29 +211,34 @@ class ClaimRunner(lab.Runner):
         self.stage('warmup', 10, 15)
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
-        last = None
-        for rate in RATES:
-            if not self.stage('probe', rate, 30):
-                break
-            last = rate
-        self.data['confirmed_rate'] = None
-        if last is not None:
-            time.sleep(6)
-            if self.stage('repeat', last, 60):
-                self.data['confirmed_rate'] = last
+        self.data['confirmed_rate'] = confirm_capacity(self.stage)
         self.data['passed'] = self.data['confirmed_rate'] is not None
         self.phase('finished')
         lab.require(self.data['passed'], 'No repeated issuance rate met the delivery objective')
 
 
+def confirm_capacity(stage, pause=time.sleep):
+    passed = []
+    for rate in RATES:
+        if not stage('probe', rate, 30):
+            break
+        passed.append(rate)
+    for rate in reversed(passed[-2:]):
+        pause(6)
+        if stage('repeat', rate, 60):
+            return rate
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--buckets', type=int, choices=(1, 8), required=True)
+    parser.add_argument('--workers', type=int, choices=(1, 2), required=True)
     args = parser.parse_args()
     lab.check_host()
-    lab.require(not lab.SECOND_STACK, 'Unexpected port set')
+    lab.require(lab.SECOND_STACK == (args.workers == 1), 'Unexpected port set')
     with ExitStack() as stack:
-        runner = ClaimRunner(stack, args.buckets)
+        runner = ClaimRunner(stack, args.buckets, args.workers)
         try:
             runner.run()
         except Exception as error:

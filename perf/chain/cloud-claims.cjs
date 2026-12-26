@@ -56,8 +56,8 @@ async function drive(first, rate, seconds, template, send, now = () => performan
 async function main() {
   const [first, rate, seconds] = process.argv.slice(2, 5).map(Number);
   validate(first, rate, seconds);
-  if (process.env.GITHUB_ACTIONS !== 'true' || process.env.CHECKOUT_GATEWAY_PORT !== '23180' ||
-      process.env.CHECKOUT_SECOND_STACK !== 'false' || !process.env.JWT_SECRET) throw new Error('invalid_environment');
+  if (process.env.GITHUB_ACTIONS !== 'true' || !['true', 'false'].includes(process.env.CHECKOUT_SECOND_STACK) ||
+      process.env.CHECKOUT_GATEWAY_PORT !== (process.env.CHECKOUT_SECOND_STACK === 'true' ? '24180' : '23180') || !process.env.JWT_SECRET) throw new Error('invalid_environment');
   const { template } = await setup(first, rate * seconds, seconds, true);
   const result = await drive(first, rate, seconds, template,
     (user, path, key) => request(credential(user), path, 'POST', key));

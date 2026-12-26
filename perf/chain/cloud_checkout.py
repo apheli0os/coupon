@@ -328,14 +328,18 @@ def priority_counters(payload, mode):
 
 
 def order_assignment(payload):
+    return assignments(payload, GROUP)
+
+
+def assignments(payload, group):
     clients = {}
     for line in payload.splitlines():
         if not line.startswith('kafka_consumer_coordinator_assigned_partitions{'):
             continue
-        match = re.search(r'\bclient_id="consumer-' + re.escape(GROUP) + r'-(\d+)"', line)
+        match = re.search(r'\bclient_id="consumer-' + re.escape(group) + r'-(\d+)"', line)
         if match:
             assigned = float(line.split()[-1])
-            require(assigned.is_integer() and assigned >= 0 and match[1] not in clients, 'Invalid order assignment')
+            require(assigned.is_integer() and assigned >= 0 and match[1] not in clients, 'Invalid consumer assignment')
             clients[match[1]] = int(assigned)
     return sorted(clients.values())
 

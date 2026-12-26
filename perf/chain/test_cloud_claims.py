@@ -48,3 +48,21 @@ class ClaimTest(unittest.TestCase):
             self.assertTrue(runner.audit_claims(self.row, 1, self.driver, 100))
             self.assertTrue(claims.qualified(self.row))
             self.assertFalse(runner.audit_claims(self.row, 1, self.driver, 100))
+
+    def test_repeat_descends_after_missing_the_latency_budget(self):
+        seen = []
+
+        def run(kind, rate, seconds):
+            seen.append((kind, rate, seconds))
+            return rate <= (50 if kind == 'probe' else 25)
+
+        self.assertEqual(25, claims.confirm_capacity(run, lambda _: None))
+        self.assertEqual([('probe', 100, 30), ('repeat', 50, 60), ('repeat', 25, 60)], seen[-3:])
+        self.assertIsNone(claims.confirm_capacity(lambda *_: False, lambda _: None))
+
+    def test_issuance_consumer_assignment_ignores_other_groups(self):
+        group = 'coupon-issue-v2-group'
+        report = 'kafka_consumer_coordinator_assigned_partitions{client_id="consumer-%s-%s"} %s'
+        payload = '\n'.join(report % record for record in [(group, 1, 4), (group, 2, 4), ('other', 3, 8)])
+        self.assertEqual([4, 4], claims.lab.assignments(payload, group))
+        self.assertEqual([8], claims.lab.assignments(report % (group, 7, 8), group))

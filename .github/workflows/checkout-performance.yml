@@ -15,7 +15,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
 
@@ -35,7 +35,9 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
-            (inputs.mode == 'claims' || contains(github.event.pull_request.body, '[checkout-claims]')) &&
+            (inputs.mode == 'claims-pair' || contains(github.event.pull_request.body, '[checkout-claims]')) &&
+            '[{"mode":"claims-pair","lanes":1},{"mode":"claims-pair","lanes":8}]' ||
+            inputs.mode == 'claims' &&
             '[{"mode":"claims","lanes":1},{"mode":"claims","lanes":8}]' ||
             (inputs.mode == 'acceptance' || contains(github.event.pull_request.body, '[checkout-acceptance]')) &&
             '[{"mode":"profile","lanes":1},{"mode":"split","lanes":1},{"mode":"warmed","lanes":1},{"mode":"merchant-reference","lanes":1},{"mode":"merchant-merged","lanes":1},{"mode":"merchant-signal","lanes":1},{"mode":"replica","lanes":8},{"mode":"target","lanes":1},{"mode":"target","lanes":8}]' ||
@@ -95,12 +97,25 @@ jobs:
           node --test perf/chain/cloud-claims.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_claims.py
       - name: Build and measure isolated coupon issuance
-        if: matrix.mode == 'claims'
+        if: startsWith(matrix.mode, 'claims')
         run: |
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
-          python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }}
+          python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }} --workers 2
+      - name: Measure the same cohort with one coupon consumer per group
+        if: matrix.mode == 'claims-pair'
+        env:
+          CHECKOUT_SECOND_STACK: 'true'
+        run: python3 -B perf/chain/cloud_claims.py --buckets ${{ matrix.lanes }} --workers 1
+      - name: Publish isolated issuer measurements
+        if: always() && startsWith(matrix.mode, 'claims')
+        uses: actions/upload-artifact@v6
+        with:
+          name: checkout-claims-${{ matrix.lanes }}-${{ github.run_attempt }}
+          path: target/claims-*.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Verify driver and build four applications
-        if: matrix.mode != 'claims'
+        if: ${{ !startsWith(matrix.mode, 'claims') }}
         run: |
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
@@ -119,7 +134,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure coupon checkout through the gateway
-        if: matrix.mode != 'claims'
+        if: ${{ !startsWith(matrix.mode, 'claims') }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
@@ -147,7 +162,7 @@ jobs:
           python3 -B -m unittest scripts.test_check_dashboard
           python3 -B scripts/check_dashboard.py | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=4m,mode=1777 --entrypoint /bin/sh prom/prometheus:v2.53.0 -ec 'cat >/tmp/dashboard.yml && /bin/promtool check rules /tmp/dashboard.yml'
       - name: Publish aggregate measurements
-        if: always()
+        if: always() && !startsWith(matrix.mode, 'claims')
         uses: actions/upload-artifact@v6
         with:
           name: checkout-${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
