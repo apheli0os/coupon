@@ -654,7 +654,10 @@ class ClaimRunner(lab.Runner):
         if self.ledger_arm == 'prepared':
             lab.require(row['delta']['ledger_inserts'] >= row['delivered'], 'Missing durable ledger bindings')
             if row['rate'] >= 400 and row['accepted'] > 0:
-                lab.require(row['delta']['ledger_lookups'] > 0, 'Batch receipt lookup not exercised')
+                if self.data.get('preflight_mode') == 'combined':
+                    lab.require(row['delta']['preflight_fresh'] > 0, 'Combined receipt lookup not exercised')
+                else:
+                    lab.require(row['delta']['ledger_lookups'] > 0, 'Batch receipt lookup not exercised')
         row['qualified'] = qualified(row)
         if row['qualified']:
             if self.lock_plan and kind != 'warmup':

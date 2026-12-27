@@ -208,9 +208,12 @@ UncommittedIsPrivate == /\ tx \subseteq (Held \ Issued)
 IdentityImmutable == [][\A k \in Keys : issuer[k] # 0 => issuer'[k] = issuer[k]]_vars
 CapacityConserved == stock + Cardinality(Occupied) = Capacity
 PersonalLimit == \A k \in Keys : Cardinality(ForBuyer(k)) <= PerBuyer
+VerifiedAfterPreflight(k) ==
+    IF Admission(k).lastOrdinal = 0 THEN 0 ELSE Admission(k).original
 QuotaMatchesIssuer == \A k \in Keys :
     /\ Admission(k).remaining + Cardinality(Issued) = Capacity
     /\ Admission(k).lastOrdinal <= Cardinality(ForBuyer(k))
+    /\ VerifiedAfterPreflight(k) = issuer[k]
     /\ (Admission(k).original # 0) = (k \in Issued)
 NoDuplicateDebit == \A k \in Held \cap Issued : issuer[k] = hold[k]
 ReceiptMatchesCommit == \A k \in Keys, buyer \in Buyers :

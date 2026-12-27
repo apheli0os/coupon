@@ -19,6 +19,33 @@ class IssuerCheckoutTest(unittest.TestCase):
             self.assertEqual(control + (extra if service == 'coupon' else []),
                              runner.service_options(service, service, lab.PORTS[service]))
 
+    def test_preflight_pair_keeps_gateway_and_payment_flags_identical(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.lanes = 1
+        runner.prepared = True
+        for arm in ('combined', 'separate'):
+            runner.data = dict(workload='warmed', buckets=1, issuer_sql=arm, preflight_mode=arm)
+            for service in lab.PORTS:
+                flags = runner.service_options(service, service, lab.PORTS[service])
+                if service == 'coupon':
+                    self.assertIn('--mall.coupon.issue.combined-preflight=' + str(arm == 'combined').lower(), flags)
+                    self.assertIn('--mall.coupon.issue.bucket-count=1', flags)
+                    self.assertIn('--mall.coupon.reconcile-bound-pages=true', flags)
+                    self.assertNotIn('--mall.coupon.issue.max-inflight=2147483647', flags)
+                else:
+                    self.assertEqual(lab.flags(service, 1, 1), flags)
+            delta = dict(preflight_failed=0, preflight_history=0, preflight_fresh=13)
+            row = dict(audit_passed=False, delta=delta)
+            with patch.object(lab.Runner, 'measure', return_value=row):
+                if arm == 'combined':
+                    self.assertIs(runner.measure(1, 'probe', 10, 30), row)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        runner.measure(1, 'probe', 10, 30)
+                delta['preflight_failed'] = 1
+                with self.assertRaises(RuntimeError):
+                    runner.measure(1, 'probe', 10, 30)
+
     def test_prepared_checkout_requires_runtime_gauges_and_sufficient_bound_rows(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.data = dict(issuer_sql='prepared')

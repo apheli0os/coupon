@@ -55,6 +55,10 @@ public class CouponIssueWallet {
         return CouponExpirationRoutes.forDataSource(dataSource);
     }
 
+    boolean backedBy(DataSource source) {
+        return source != null && source == dataSource;
+    }
+
     LongFunction<?> databases() {
         var route = routes();
         return user -> {
