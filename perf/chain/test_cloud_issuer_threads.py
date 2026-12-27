@@ -1,11 +1,173 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cloud_claims as claims
 import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_bounded_publisher_must_drain_and_account_for_synchronous_fallback(self):
+        report = ('mall_coupon_issue_publisher_capacity 128\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="queued"} 9\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="inline"} 1\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="abandoned"} 0\n'
+                  'mall_coupon_issue_publisher_delay_seconds_count 9\n'
+                  'mall_coupon_issue_publisher_delay_seconds_sum 0.123\n'
+                  'mall_coupon_issue_publisher_depth 0')
+        values = driver.publisher_counters(report)
+        driver.verify_publisher(values, 10)
+        self.assertEqual(123000, values['publisher_wait_us'])
+        for field in ('queued', 'started', 'inline', 'abandoned', 'depth'):
+            with self.assertRaises(RuntimeError):
+                driver.verify_publisher({**values, 'publisher_' + field: 7}, 10)
+        with self.assertRaises(RuntimeError):
+            driver.verify_publisher(dict(values, publisher_started=0, publisher_queued=0, publisher_inline=10), 10)
+        for bad in ('', report.replace('128', '127'), report.replace('depth 0', 'depth 129')):
+            with self.assertRaises(RuntimeError):
+                driver.publisher_counters(bad)
+
+    def test_persistent_client_requires_one_complete_frame_before_the_deadline(self):
+        pipe = Mock()
+        with patch.object(driver.select, 'select', return_value=([pipe], [], [])), \
+                patch.object(driver.os, 'read', side_effect=[b'{"a":', b'1}\n', b'', b'1\n2\n']):
+            self.assertEqual('{"a":1}\n', driver.receive_cohort(pipe, 2))
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+        with patch.object(driver.select, 'select', return_value=([], [], [])):
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+
+    def test_exit_between_cohorts_never_restarts_the_client_or_replays_a_request(self):
+        runner = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        runner.generator = Mock()
+        runner.generator.poll.return_value = 1
+        with self.assertRaises(RuntimeError):
+            runner.issue_session(800200000, 100, 30)
+        runner.generator.stdin.write.assert_not_called()
+
+
+    def test_dispatch_must_match_created_tickets_without_replays(self):
+        text = ('mall_coupon_issue_reuse_created 1\n'
+                'mall_coupon_issue_operations_total{outcome="dispatch_created"} 120\n'
+                'mall_coupon_issue_operations_total{outcome="dispatch_decoded"} 0')
+        counters = driver.dispatch_counters(text, True)
+        row = dict(delta=dict(counters, accepted=120))
+        driver.verify_dispatch(row, True)
+        with self.assertRaises(RuntimeError):
+            driver.dispatch_counters(text, False)
+        with self.assertRaises(RuntimeError):
+            driver.dispatch_counters(text.splitlines()[0], True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_dispatch(row, False)
+        with self.assertRaises(RuntimeError):
+            driver.verify_dispatch(dict(delta=dict(counters, accepted=119)), True)
+
+    def test_statement_cache_limit_applies_only_to_the_coupon_candidate(self):
+        subject = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        subject.lanes = 1
+        subject.preflight_mode = 'combined'
+        subject.snapshot_mode = subject.ahead_mode = None
+        subject.data = dict(workload='claims', buckets=1)
+        flag = '--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit=8192'
+        self.assertNotIn(flag, subject.service_options('coupon', 'coupon', 18082))
+        driver.configure_target(subject, 2000, 12)
+        self.assertEqual(subject.service_options('coupon', 'coupon', 18082).count(flag), 1)
+        self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', subject.service_options('coupon', 'coupon', 18082))
+        self.assertNotIn('--mall.coupon.issue.fetch-min-bytes=32768', subject.service_options('order', 'order', 18083))
+        self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', subject.service_options('coupon', 'coupon', 18082))
+        self.assertNotIn(flag, subject.service_options('order', 'order', 18083))
+
+    def test_rejects_absent_or_malformed_registered_read_counts(self):
+        label = 'mall_coupon_issue_ledger_delivery_reads_total '
+        self.assertEqual(driver.delivery_reads(label + '3.0'), 3)
+        for sample in ('', label + '-1', label + '1.5'):
+            with self.assertRaises(RuntimeError):
+                driver.delivery_reads(sample)
+
+    def test_fetch_setting_requires_both_measured_parameters(self):
+        payload = 'mall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
+        driver.verify_issuer_fetch(payload)
+        for sample in ('', payload.replace('32768', '16384'), payload.replace('75', '250')):
+            with self.assertRaises(RuntimeError):
+                driver.verify_issuer_fetch(sample)
+
+    def test_fast_wait_changes_only_the_bounded_admission_budget(self):
+        for wait in (0, 12):
+            runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
+            driver.configure_target(runner, 2000, wait)
+            self.assertEqual(runner.ahead_mode, 'ahead')
+            self.assertEqual(runner.snapshot_mode, 'reuse')
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
+                                               issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
+                                               snapshot_mode='reuse', requested_sql_cache_limit=8192,
+                                               issue_fetch_min_bytes=32768))
+            self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
+        with self.assertRaises(RuntimeError):
+            driver.configure_target(Mock(), 2000, 100)
+
+    def test_tcp_observation_never_treats_unavailable_or_reset_counters_as_zero(self):
+        header = 'TcpExt: ListenOverflows ListenDrops TCPSynRetrans Other\n'
+        a = driver.tcp_stats(header + 'TcpExt: 5 9 7 6')
+        b = driver.tcp_stats(header + 'TcpExt: 8 1 9 10')
+        self.assertEqual({'ListenOverflows': 3, 'TCPSynRetrans': 2}, driver.tcp_delta(a, b))
+        self.assertEqual({}, driver.tcp_stats(header + 'TcpExt: 3 4'))
+        self.assertEqual({}, driver.tcp_delta(a, {}))
+
+    def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
+        for target in driver.FAST_TARGETS:
+            calls = []
+            steps = driver.fast_rates(target)
+            self.assertEqual(list(steps), sorted(set(steps)))
+            self.assertEqual(target, steps[-1])
+            result = claims.direct_capacity(lambda kind, rate, seconds: calls.append((kind, rate, seconds)) or True,
+                                            rates=steps, fallback=False)
+            self.assertEqual(result, target)
+            self.assertEqual([('repeat', target, 60)], [call for call in calls if call[0] == 'repeat'])
+
+    def test_fast_probe_stops_on_overload_and_never_substitutes_a_lower_rate(self):
+        calls = []
+        def overloaded(kind, rate, seconds):
+            calls.append((kind, rate, seconds))
+            return rate < 2000
+        self.assertIsNone(claims.direct_capacity(overloaded, rates=driver.fast_rates(2000), fallback=False))
+        self.assertEqual([('probe', rate, 30) for rate in (100, 200, 400, 600, 1000, 1600, 2000)], calls)
+        calls.clear()
+        self.assertIsNone(claims.direct_capacity(lambda kind, rate, seconds: calls.append(rate) or rate < 400,
+                                                 rates=driver.fast_rates(2250), fallback=False))
+        self.assertEqual([100, 200, 400], calls)
+        calls.clear()
+        self.assertEqual(2000, claims.direct_capacity(lambda kind, rate, seconds: calls.append((rate, seconds)) or True,
+                                                     rates=driver.fast_rates(2000), fallback=False))
+        self.assertEqual([(2000, 30), (2000, 60)], calls[-2:])
+        with self.assertRaises(RuntimeError):
+            driver.fast_rates(13000)
+        rows = [dict(kind=kind, rate=2000, seconds=duration, qualified=True, audited=True, stop='', failures={},
+                     scheduled_within_500ms=2000 * duration) for kind, duration in [('probe', 30), ('repeat', 60)]]
+        sample = dict(passed=True, confirmed_rate=2000, stages=rows)
+        driver.require_target(sample, 2000)
+        rows[1]['scheduled_within_500ms'] = 118799
+        with self.assertRaises(RuntimeError):
+            driver.require_target(sample, 2000)
+        with self.assertRaises(RuntimeError):
+            driver.require_target(dict(sample, confirmed_rate=600), 2000)
+
+    def test_requires_all_writes_and_disallows_early_or_late_sends(self):
+        writes = dict(pacing='tick', observed=2, early=0, past_end=0, max_delay_us=1100, end_margin_us=320)
+        traffic = dict(samples=[1, 2], writes=writes, stop='', failures={})
+        row = {}
+        driver.record_writes(row, traffic, 'tick')
+        self.assertEqual(row['writes'], writes)
+        for invalid in [dict(pacing='loop'), dict(observed=1), dict(early=1), dict(past_end=1, end_margin_us=-1),
+                        dict(max_delay_us=-2), dict(end_margin_us=-8), dict(observed=True)]:
+            with self.assertRaises(RuntimeError):
+                driver.record_writes({}, dict(traffic, writes={**writes, **invalid}), 'tick')
+        late = dict(writes, past_end=1, end_margin_us=-2)
+        driver.record_writes({}, dict(traffic, writes=late, stop='scheduler'), 'tick')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
+
     def test_overlap_only_counts_full_batches_with_evidence(self):
         payload = ('mall_coupon_issue_ahead_enabled 1\n'
                    'mall_coupon_issue_ahead_total{outcome="started"} 128\n'

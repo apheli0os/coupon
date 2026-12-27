@@ -6,7 +6,11 @@ param(
     [switch]$NoAutoMerge,
     [switch]$AutoMerge,
     [switch]$FullLocal,
-    [switch]$WithContainers
+    [switch]$WithContainers,
+    [switch]$BenchmarkOnly,
+    [long]$PromoteBenchmark = 0,
+    [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
+    [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +18,14 @@ $ErrorActionPreference = "Stop"
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
 }
-$requestMerge = -not $NoAutoMerge
+$promoting = $PromoteBenchmark -gt 0
+$experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'
+if ($PromoteBenchmark -lt 0 -or ($BenchmarkOnly -and $promoting) -or
+        (($BenchmarkOnly -or $promoting) -and -not $experiment) -or
+        (($BenchmarkOnly -or $promoting) -and ($FullLocal -or $WithContainers)) -or ($BenchmarkOnly -and $AutoMerge)) {
+    throw "Use a dedicated ai/bench- branch with either -BenchmarkOnly or -PromoteBenchmark RUN_ID."
+}
+$requestMerge = -not $NoAutoMerge -and -not $BenchmarkOnly
 if ($Branch -notmatch "^ai/.+") {
     throw "Branch must start with 'ai/', got: $Branch"
 }
@@ -34,7 +45,8 @@ try {
     & python -B scripts/check_project_content.py
     if ($LASTEXITCODE -ne 0) { throw "Project content check failed before ship." }
     $status = git status --porcelain
-    if (-not $status) {
+    if ($LASTEXITCODE -or ($promoting -and $status)) { throw "Promotion requires a clean checkout." }
+    if (-not $status -and -not $promoting) {
         throw "Working tree is clean; nothing to ship."
     }
 
@@ -45,6 +57,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source branch." }
     $reviewedHead = (git rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source revision." }
+    if ($promoting -and $currentBranch -cne $Branch) { throw "Open the tested branch before promotion." }
     if ($currentBranch -ne $Branch) {
         git show-ref --verify --quiet "refs/heads/$Branch"
         if ($LASTEXITCODE -ne 1) { throw "Open the target branch in its own reviewed checkout before shipping." }
@@ -81,7 +94,13 @@ try {
     }
     $fingerprint = python -B scripts/verify_changed.py --fingerprint
     if ($LASTEXITCODE -ne 0 -or $fingerprint -notmatch '^[0-9a-f]{64}$') { throw "Cannot identify candidate." }
-    if ($WithContainers) {
+    if ($experiment) {
+        git merge-base --is-ancestor $localBase $reviewedHead
+        if ($LASTEXITCODE) { throw "Refresh the experiment with the reviewed main revision." }
+    }
+    if ($promoting) {
+        & python -B scripts/verify_changed.py --against-main
+    } elseif ($WithContainers) {
         & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1") -WithContainers
     } elseif ($FullLocal) {
         & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1")
@@ -103,6 +122,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cannot inspect existing PR before publishing." }
     $existing = @((ConvertFrom-Json -InputObject $prJson) | Where-Object { $_ -and !$_.isCrossRepository })
     if ($existing.Count -gt 1) { throw "Multiple open pull requests for $Branch into main" }
+    if (($BenchmarkOnly -or $promoting) -and $existing.Count) { throw "An active PR already exists." }
+    if ($experiment -and -not ($BenchmarkOnly -or $promoting) -and -not $existing.Count) {
+        throw "New benchmark PRs require -PromoteBenchmark RUN_ID."
+    }
     $prUrl = $null
     if ($existing.Count -eq 1) {
         $prUrl = $existing[0].url
@@ -116,29 +139,50 @@ try {
         }
     }
 
-    git add -A
-    if ($LASTEXITCODE -ne 0) {
-        throw "git add failed"
+    if ($promoting) {
+        & python -B scripts/check_project_content.py --outgoing
+        if ($LASTEXITCODE) { throw "Outgoing history rejected." }
+        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs
+        if ($LASTEXITCODE) { throw "No successful direct benchmark at this revision and target." }
+        $checked = python -B scripts/verify_changed.py --fingerprint
+        if ($LASTEXITCODE -or $checked -cne $fingerprint -or (git rev-parse HEAD) -cne $reviewedHead) {
+            throw "Tested candidate changed."
+        }
+    } else {
+        git add -A
+        if ($LASTEXITCODE -ne 0) {
+            throw "git add failed"
+        }
+        & python -B scripts/check_project_content.py --staged
+        if ($LASTEXITCODE -ne 0) { throw "Index contains material that must stay local." }
+        $checked = python -B scripts/verify_changed.py --fingerprint
+        if ($LASTEXITCODE -ne 0 -or $fingerprint -cne $checked) { throw "Candidate changed after validation." }
+        git diff --quiet
+        if ($LASTEXITCODE -ne 0) { throw "Unstaged changes appeared during verification." }
+        $verifiedTree = git write-tree
+        if ($LASTEXITCODE -ne 0) { throw "Unable to identify staged files." }
+        git commit -m $Message
+        if ($LASTEXITCODE -ne 0) {
+            throw "git commit failed"
+        }
+        $committedTree = git rev-parse 'HEAD^{tree}'
+        if ($LASTEXITCODE -ne 0 -or $verifiedTree -ne $committedTree) { throw "Commit differs from verified tree. Push stopped." }
+        & python -B scripts/check_project_content.py --outgoing
+        if ($LASTEXITCODE -ne 0) { throw "Outgoing history contains material that must stay local." }
+        git push -u origin $Branch
+        if ($LASTEXITCODE -ne 0) {
+            throw "git push failed"
+        }
     }
-    & python -B scripts/check_project_content.py --staged
-    if ($LASTEXITCODE -ne 0) { throw "Index contains material that must stay local." }
-    $checked = python -B scripts/verify_changed.py --fingerprint
-    if ($LASTEXITCODE -ne 0 -or $fingerprint -cne $checked) { throw "Candidate changed after validation." }
-    git diff --quiet
-    if ($LASTEXITCODE -ne 0) { throw "Unstaged changes appeared during verification." }
-    $verifiedTree = git write-tree
-    if ($LASTEXITCODE -ne 0) { throw "Unable to identify staged files." }
-    git commit -m $Message
-    if ($LASTEXITCODE -ne 0) {
-        throw "git commit failed"
-    }
-    $committedTree = git rev-parse 'HEAD^{tree}'
-    if ($LASTEXITCODE -ne 0 -or $verifiedTree -ne $committedTree) { throw "Commit differs from verified tree. Push stopped." }
-    & python -B scripts/check_project_content.py --outgoing
-    if ($LASTEXITCODE -ne 0) { throw "Outgoing history contains material that must stay local." }
-    git push -u origin $Branch
-    if ($LASTEXITCODE -ne 0) {
-        throw "git push failed"
+    if ($BenchmarkOnly) {
+        $publishedHead = git rev-parse HEAD
+        if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
+            throw "Unexpected experiment head."
+        }
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs"
+        if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
+        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait. No PR opened."
+        return
     }
 
     if (!$prUrl) {

@@ -1,4 +1,7 @@
 import argparse
+import os
+import select
+import subprocess
 import sys
 import threading
 import time
@@ -9,7 +12,161 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_claims as claims
 
-THREAD_LIMITS = (256, 512, claims.WIDE_CLIENT)
+THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
+
+
+FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+ISSUER_FETCH_MIN_BYTES = 32768
+ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
+ISSUER_CACHE_LIMIT = 8192
+ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit={ISSUER_CACHE_LIMIT}'
+
+
+def fast_rates(target):
+    lab.require(target in FAST_TARGETS, 'Unsupported fast target')
+    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500) if n < target) + (target,)
+
+
+def receive_cohort(stream, timeout):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        lab.require(remaining > 0 and select.select([stream], [], [], remaining)[0], 'Issuer client timed out')
+        chunk = os.read(stream.fileno(), 65536)
+        lab.require(chunk and len(data) + len(chunk) <= 32 * 1024 * 1024, 'Invalid issuer client frame')
+        data.extend(chunk)
+        if b'\n' in chunk:
+            lab.require(chunk.endswith(b'\n') and chunk.count(b'\n') == 1, 'Unexpected extra issuer frame')
+            return data.decode('utf8')
+
+
+def stop_client(process):
+    try:
+        process.stdin.close()
+        process.wait(timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        lab.stop_app(process)
+
+
+def tcp_stats(source):
+    lines = source.splitlines()
+    fields = ('ListenOverflows', 'ListenDrops', 'TCPSynRetrans', 'TCPTimeouts')
+    for i in range(len(lines) - 1):
+        if not lines[i].startswith('TcpExt:') or not lines[i + 1].startswith('TcpExt:'):
+            continue
+        names, values = lines[i].split(), lines[i + 1].split()
+        if len(names) != len(values):
+            return {}
+        raw = dict(zip(names, values))
+        return {k: int(raw[k]) for k in fields if raw.get(k, '').isdigit()}
+    return {}
+
+
+def observe_tcp():
+    try:
+        return tcp_stats(Path('/proc/net/netstat').read_text(encoding='ascii'))
+    except OSError:
+        return {}
+
+
+def tcp_delta(before, after):
+    return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
+
+
+def configure_target(runner, target, wait):
+    lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
+    runner.direct_rates = fast_rates(target)
+    runner.ahead_mode = 'ahead'
+    runner.snapshot_mode = 'reuse'
+    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
+                       snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
+                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES)
+
+
+def require_target(data, target):
+    lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
+    for kind, duration in (('probe', 30), ('repeat', 60)):
+        qualified = [r for r in data['stages'] if r['kind'] == kind and r['rate'] == target and r['seconds'] == duration
+                     and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
+        lab.require(len(qualified) == 1 and qualified[0]['scheduled_within_500ms'] * 100 >= 99 * target * duration,
+                    'Scheduled wallet objective missed')
+
+
+def dispatch_counters(payload, enabled):
+    lab.require(lab.value(payload, 'mall_coupon_issue_reuse_created') == int(enabled), 'Unexpected first send mode')
+    counters = {}
+    for name in ('dispatch_created', 'dispatch_decoded'):
+        count = lab.value(payload, 'mall_coupon_issue_operations_total', f'outcome="{name}"')
+        lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing initial dispatch evidence')
+        counters[name] = int(count)
+    return counters
+
+
+def verify_issuer_fetch(payload):
+    lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
+                and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
+                'Unexpected coupon fetch minimum or deadline')
+
+
+def delivery_reads(payload):
+    count = lab.value(payload, 'mall_coupon_issue_ledger_delivery_reads_total')
+    lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing bound claim reads')
+    return int(count)
+
+
+def publisher_counters(payload):
+    lab.require(lab.value(payload, 'mall_coupon_issue_publisher_capacity') == 128,
+                'Incorrect first send queue capacity')
+    values = {}
+    for cause in ('queued', 'inline', 'abandoned'):
+        value = lab.value(payload, 'mall_coupon_issue_publisher_actions_total', f'outcome="{cause}"')
+        lab.require(value is not None and value.is_integer() and value >= 0, 'Missing first send counters')
+        values['publisher_' + cause] = int(value)
+    count = lab.value(payload, 'mall_coupon_issue_publisher_delay_seconds_count')
+    elapsed = lab.value(payload, 'mall_coupon_issue_publisher_delay_seconds_sum')
+    depth = lab.value(payload, 'mall_coupon_issue_publisher_depth')
+    lab.require(count is not None and count.is_integer() and count >= 0 and elapsed is not None and elapsed >= 0
+                and depth is not None and depth.is_integer() and 0 <= depth <= 128, 'Missing first send timing')
+    values.update(publisher_started=int(count), publisher_wait_us=round(elapsed * 1000000), publisher_depth=int(depth))
+    return values
+
+
+def verify_publisher(delta, accepted):
+    queued = delta['publisher_queued']
+    lab.require(0 <= queued == delta['publisher_started'] and delta['publisher_inline'] >= 0
+                and queued + delta['publisher_inline'] == accepted
+                and delta['publisher_abandoned'] == delta['publisher_depth'] == 0,
+                'First sends do not reconcile after drain')
+    if accepted:
+        lab.require(queued > 0, 'Publisher was never used')
+
+
+def verify_dispatch(row, enabled):
+    delta = row['delta']
+    original = delta['dispatch_created']
+    decoded = delta['dispatch_decoded']
+    lab.require(original + decoded == delta['accepted'], 'First sends do not match the accepted issues')
+    lab.require((decoded if enabled else original) == 0, 'Unexpected first dispatch source')
+
+
+def record_writes(row, driver, mode):
+    writes = driver.get('writes', {})
+    count = len(driver['samples'])
+    lab.require(mode in ('loop', 'tick') and writes.get('pacing') == mode, 'Missing pacing evidence')
+    for field in ('early', 'observed', 'past_end', 'max_delay_us'):
+        lab.require(type(writes.get(field)) is int and writes[field] >= 0, 'Invalid request timing')
+    lab.require(writes['early'] == 0 and writes['past_end'] <= writes['observed'] <= count,
+                'Unreliable request timestamps')
+    if not driver['failures']:
+        lab.require(writes['observed'] == count, 'Not all requests reached the send queue')
+    if writes['observed']:
+        margin = writes.get('end_margin_us')
+        lab.require(type(margin) is int and (margin <= 0 or not writes['past_end'])
+                    and (margin >= 0 or writes['past_end']), 'Unexpected request write margin')
+    if not driver['stop']:
+        lab.require(not writes['past_end'], 'Late writes cannot qualify')
+    row['writes'] = writes
 
 
 def ahead_counters(payload, mode):
@@ -122,13 +279,18 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None):
+    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None):
+        lab.require(pacing is None or (pacing in ('loop', 'tick') and not any((snapshot, preflight, ahead))),
+                    'Conflicting client pacing comparison')
+        self.pacing = pacing
+        if pacing:
+            preflight = 'combined'
         lab.require(ahead is None or (ahead in ('inline', 'ahead') and preflight is None and snapshot is None),
                     'Conflicting read experiments')
         if ahead:
             preflight = 'combined'
         self.ahead_mode = ahead
-        lab.require(preflight is None or (preflight in ('separate', 'combined') and limit == 256 and snapshot is None),
+        lab.require(preflight is None or (preflight in ('separate', 'combined') and limit in (128, 256) and snapshot is None),
                     'Invalid wallet preflight comparison')
         lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
                     'Snapshot comparison requires 256 servlet workers')
@@ -139,11 +301,14 @@ class ThreadExperiment(claims.ClaimRunner):
         self.snapshot_mode = snapshot
         self.servlet_limit = limit
         self.process_samples = []
+        self.generator = None
         self.data.update(variant=f'servlet-{limit}', servlet_limit=limit)
 
         if preflight:
             self.direct_rates = tuple(sorted((*claims.DIRECT_RATES, 2250, 2500)))
             self.data.update(variant='preflight-' + preflight, preflight_mode=preflight)
+        if pacing:
+            self.data.update(variant='pacing-' + pacing, pacing=pacing)
         if ahead:
             self.data.update(variant='overlap-' + ahead, ahead_mode=ahead)
         if snapshot:
@@ -155,6 +320,9 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.preflight_mode and service == 'coupon':
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
+        if self.data.get('issuer_target') and service == 'coupon':
+            options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
+                        '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')
         if self.snapshot_mode and service == 'coupon':
@@ -163,6 +331,11 @@ class ThreadExperiment(claims.ClaimRunner):
 
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
+        if self.data.get('issuer_target'):
+            verify_issuer_fetch(coupon)
+            counters.update(dispatch_counters(coupon, True))
+            counters.update(publisher_counters(coupon))
+            counters['delivery_reads'] = delivery_reads(coupon)
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
         if self.ahead_mode:
@@ -171,20 +344,51 @@ class ThreadExperiment(claims.ClaimRunner):
             counters.update(snapshot_counters(coupon, self.snapshot_mode))
         return counters
 
+    def driver_environment(self):
+        env = super().driver_environment()
+        if self.pacing:
+            env['CLAIM_PACING'] = self.pacing
+        return env
+
+    def issue_session(self, first, rate, seconds):
+        if self.generator is None:
+            lab.check_host()
+            command = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', '--session']
+            self.generator = self.stack.enter_context(subprocess.Popen(
+                command, env=self.driver_environment(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
+            self.stack.callback(stop_client, self.generator)
+        lab.require(self.generator.poll() is None, 'Issuer client exited between cohorts')
+        frame = f'{first} {rate} {seconds}\n'.encode('ascii')
+        lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
+        return receive_cohort(self.generator.stdout, seconds + 25)
+
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status')
+            before = observe_tcp() if self.pacing else {}
             try:
-                raw = super().issue_traffic(row, first, rate, seconds)
+                raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
+                       else super().issue_traffic(row, first, rate, seconds))
             finally:
                 stop.set()
+                if self.pacing:
+                    row['host_tcp_delta'] = tcp_delta(before, observe_tcp())
             readings = observer.result(timeout=5)
         self.process_samples = readings
         return raw
 
     def audit_claims(self, row, first, driver, template):
         passed = super().audit_claims(row, first, driver, template)
+        if self.pacing:
+            record_writes(row, driver, self.pacing)
+        if self.data.get('issuer_target'):
+            lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
+            if passed and not row.get('stop'):
+                verify_dispatch(row, True)
+                verify_publisher(row['delta'], row['accepted'])
+                lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
@@ -209,13 +413,26 @@ def main():
     mode.add_argument('--snapshot', choices=('decode', 'reuse'))
     mode.add_argument('--preflight', choices=('separate', 'combined'))
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
+    mode.add_argument('--pacing', choices=('loop', 'tick'))
+    mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()
+    if args.threads == 128 and not args.fast_target:
+        parser.error('The narrow issuer profile requires a separate fast target')
+    if args.fast_wait_ms and not args.fast_target:
+        parser.error('A batch wait comparison requires a fast target')
     lab.check_host()
     with ExitStack() as stack:
-        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap)
+        pacing = 'tick' if args.fast_target else args.pacing
+        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing)
+        if args.fast_target:
+            configure_target(runner, args.fast_target, args.fast_wait_ms)
         try:
             runner.run()
+            if args.fast_target:
+                require_target(runner.data, args.fast_target)
         except Exception as error:
+            runner.data['passed'] = False
             runner.diagnostics()
             print('Thread comparison stopped during', runner.data['phase'], type(error).__name__,
                   str(error)[:140] if isinstance(error, RuntimeError) else '')

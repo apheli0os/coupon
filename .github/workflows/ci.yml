@@ -37,7 +37,7 @@ jobs:
           python3 -B -m unittest discover -s k8s -p test_checkout_hpa.py
 
       - name: Verify coverage and formal gate regressions
-        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_verify_changed scripts.test_ci_maven
+        run: python3 -B -m unittest scripts.test_check_diff_coverage scripts.test_check_tla_models scripts.test_check_tla_suites scripts.test_check_benchmark_run scripts.test_verify_changed scripts.test_ci_maven
 
       - name: Diff coverage check (>= 75%)
         if: github.event_name == 'pull_request'
@@ -105,8 +105,11 @@ jobs:
           path: target/ci-seckill-smoke/smoke.json
           if-no-files-found: ignore
 
-  formal-tla:
+  tla-admission:
     runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.models.outputs.revision }}
+      files: ${{ steps.models.outputs.files }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -118,7 +121,6 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
 
       - name: Cache tla2tools.jar
         uses: actions/cache@v4
@@ -127,6 +129,7 @@ jobs:
           key: tla2tools-v1.8.0
 
       - name: Verify TLA+ specifications
+        id: models
         env:
           TLA_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -138,7 +141,63 @@ jobs:
             echo "Expected the event base commit SHA" >&2
             exit 1
           fi
-          bash scripts/verify-tla.sh --base "$TLA_DIFF_BASE" --committed
+          bash scripts/verify-tla.sh --ci-suite admission --base "$TLA_DIFF_BASE" --committed
+
+  tla-remaining:
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.models.outputs.revision }}
+      files: ${{ steps.models.outputs.files }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: .cache/tla2tools.jar
+          key: tla2tools-v1.8.0
+
+      - name: Verify TLA+ specifications
+        id: models
+        env:
+          TLA_DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$TLA_DIFF_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            if [[ ! "$TLA_DIFF_BASE" =~ ^0+$ ]] && ! git cat-file -e "$TLA_DIFF_BASE^{commit}"; then
+              git fetch --no-tags origin "$TLA_DIFF_BASE"
+            fi
+          else
+            echo "Expected the event base commit SHA" >&2
+            exit 1
+          fi
+          bash scripts/verify-tla.sh --ci-suite remaining --base "$TLA_DIFF_BASE" --committed
+
+  formal-tla:
+    needs: [tla-admission, tla-remaining]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Require every model on the same revision
+        env:
+          ADMISSION_STATUS: ${{ needs.tla-admission.result }}
+          ADMISSION_REVISION: ${{ needs.tla-admission.outputs.revision }}
+          ADMISSION_FILES: ${{ needs.tla-admission.outputs.files }}
+          REMAINING_STATUS: ${{ needs.tla-remaining.result }}
+          REMAINING_REVISION: ${{ needs.tla-remaining.outputs.revision }}
+          REMAINING_FILES: ${{ needs.tla-remaining.outputs.files }}
+        run: python3 -B scripts/check_tla_suites.py
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -175,7 +234,9 @@ jobs:
 
       - name: Verify environment isolation with mocked processes
         shell: pwsh
-        run: ./perf/chain/environment.test.ps1
+        run: |
+          ./perf/chain/ci-smoke-diagnostics.test.ps1
+          ./perf/chain/environment.test.ps1
 
       - name: Typecheck and build frontend
         working-directory: web

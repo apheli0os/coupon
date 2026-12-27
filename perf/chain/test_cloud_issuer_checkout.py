@@ -6,6 +6,43 @@ import cloud_issuer_checkout as journey
 
 
 class IssuerCheckoutTest(unittest.TestCase):
+    def test_post_benchmark_application_settings_preserve_gateway_and_payment_protection(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.lanes = 1
+        runner.prepared = True
+        runner.data = dict(workload='warmed', buckets=1, issuer_sql='issued', preflight_mode='combined')
+        for service in lab.PORTS:
+            flags = runner.service_options(service, service, lab.PORTS[service])
+            if service == 'coupon':
+                self.assertIn('--server.tomcat.threads.max=128', flags)
+                self.assertIn('--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit=8192', flags)
+                self.assertIn('--mall.coupon.issue.read-ahead=true', flags)
+                self.assertIn('--mall.coupon.issue.async-first-send=true', flags)
+                self.assertIn('--mall.coupon.issue.reuse-verified-snapshots=true', flags)
+                self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', flags)
+                self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', flags)
+                self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
+                self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
+                self.assertIn('--mall.coupon.issue.combined-preflight=true', flags)
+                self.assertNotIn('--mall.coupon.issue.max-inflight=2147483647', flags)
+            else:
+                self.assertEqual(lab.flags(service, 1, 1), flags)
+        delta = dict(wallet_bound=7, ledger_inserts=7, delivery_reads=7, dispatch_created=7, dispatch_decoded=0,
+                     preflight_failed=0, ahead_unavailable=0, publisher_queued=6, publisher_started=6,
+                     snapshot_verified=7, snapshot_decoded=0, publisher_inline=1, publisher_abandoned=0, publisher_depth=0)
+        row = dict(audit_passed=True, paid=7, delta=delta)
+        with patch.object(lab.Runner, 'measure', return_value=row):
+            self.assertIs(runner.measure(1, 'probe', 10, 30), row)
+            delta.update(delivery_reads=6)
+            with self.assertRaises(RuntimeError):
+                runner.measure(1, 'probe', 10, 30)
+            delta.update(delivery_reads=7, snapshot_verified=6, snapshot_decoded=1)
+            with self.assertRaises(RuntimeError):
+                runner.measure(1, 'probe', 10, 30)
+            delta.update(snapshot_verified=7, snapshot_decoded=0, dispatch_created=6)
+            with self.assertRaises(RuntimeError):
+                runner.measure(1, 'probe', 10, 30)
+
     def test_only_coupon_service_changes_and_controls_keep_ordinary_limits(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 8

@@ -2,6 +2,9 @@ package com.mall.coupon.service.impl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mall.common.ResultCode;
+import com.mall.common.constants.CommonConstant;
+import com.mall.common.context.UserContext;
+import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.exception.BizException;
 import com.mall.common.exception.CouponClaimThrottledException;
 import com.mall.common.util.IdGenerator;
@@ -23,6 +26,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessResourceException;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.TransactionSystemException;
 
@@ -35,6 +39,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -42,12 +47,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -97,6 +104,79 @@ class CouponIssueBatchLedgerTest {
         var sequence = new AtomicLong(100L);
         when(ids.nextId()).thenAnswer(call -> sequence.incrementAndGet());
         when(issues.insert(anyList())).thenAnswer(call -> call.<List<CouponIssue>>getArgument(0).size());
+    }
+
+    @Test
+    void firstSendAfterCommitUsesTheCreatedPayloadWithoutDecodingOrResendingOnRetry() {
+        var registry = new SimpleMeterRegistry();
+        var operations = new CouponIssueMetrics(registry);
+        var decoder = mock(CouponIssueSnapshot.class);
+        KafkaTemplate<String, Object> sender = mock();
+        var committed = new AtomicReference<CouponIssue>();
+        when(issues.request(17L, 11L, "alpha")).thenAnswer(call -> committed.get());
+        when(issues.quota(17L, 11L, "alpha")).thenReturn(new CouponIssueMapper.Quota(0L, 0L, null));
+        when(issues.insert(anyList())).thenAnswer(call -> {
+            committed.set(call.<List<CouponIssue>>getArgument(0).get(0));
+            return 1;
+        });
+        when(sender.send(eq(CommonConstant.MQ_TOPIC_COUPON_ISSUE), eq("101"), any(CouponClaimMessage.class)))
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("unknown outcome")));
+        var requests = new CouponIssueRequests(ledger, decoder, operations, mock(), sender,
+                new CouponIssueBatcher(ledger, operations, 8, 16, 5000));
+        try {
+            UserContext.set(11L);
+            ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.reuse-created-dispatch", "true"), registry);
+            var receipt = requests.accept(17L, "alpha");
+            assertEquals(receipt, requests.accept(17L, "alpha"));
+            assertEquals(committed.get().receipt(), receipt);
+            verifyNoInteractions(decoder);
+            verify(sender).send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, "101", snapshots.decode(committed.get()));
+            assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "dispatch_created").counter().count());
+            assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "dispatch_failed").counter().count());
+        } finally {
+            UserContext.clear();
+            registry.close();
+        }
+    }
+
+    @Test
+    void onlyTheCommittedCreatorOwnsTheInitialMessageAndCopiesCannotBorrowIt() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.reuse-created-dispatch", "true"), registry);
+            var rows = ledger.acceptBatch(17, List.of(first, second, duplicate));
+            var creator = rows.get(0).result();
+            var other = rows.get(1).result();
+            var repeated = rows.get(2).result();
+            assertThrows(DataIntegrityViolationException.class,
+                    () -> new CouponIssueLedger.Acceptance(other.issue(), true, creator.first()));
+            assertThrows(DataIntegrityViolationException.class,
+                    () -> new CouponIssueLedger.Acceptance(creator.issue(), false, creator.first()));
+            assertFalse(repeated.created());
+            assertNull(repeated.takeCreated());
+            var message = creator.takeCreated();
+            assertEquals(snapshots.decode(creator.issue()), message);
+            assertEquals(snapshots.decode(other.issue()), other.takeCreated());
+            message.setCouponName("mutated after send");
+            assertNull(creator.takeCreated());
+            assertEquals(template.getName(), snapshots.decode(creator.issue()).getCouponName());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void internalAndDisabledAdmissionNeverShareTheFirstSendObject() {
+        var control = ledger.acceptBatch(17, List.of(first, second));
+        assertNull(control.get(0).result().takeCreated());
+        var registry = new SimpleMeterRegistry();
+        try {
+            ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.reuse-created-dispatch", "true"), registry);
+            var legacy = ledger.acceptBatch(17, List.of(new Request(12, "!legacy", "unkeyed")));
+            assertNull(legacy.get(0).result().takeCreated());
+        } finally {
+            registry.close();
+        }
     }
 
     @Test

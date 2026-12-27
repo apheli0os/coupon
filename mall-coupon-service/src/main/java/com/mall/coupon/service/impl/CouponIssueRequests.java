@@ -34,6 +34,12 @@ public class CouponIssueRequests {
     private final KafkaTemplate<String, Object> kafka;
     private final CouponIssueBatcher batcher;
     private CouponIssuePartitioning partitioning;
+    private CouponInitialPublisher initialPublisher;
+
+    @Autowired(required = false)
+    void configureInitialPublisher(CouponInitialPublisher publisher) {
+        this.initialPublisher = publisher;
+    }
 
     @Autowired(required = false)
     void configurePartitioning(CouponIssuePartitioning partitioning) {
@@ -90,26 +96,40 @@ public class CouponIssueRequests {
         if (decision.created()) {
             businessMetrics.recordCouponClaim();
             log.debug("Coupon issue accepted claimId={} origin={}", row.claimId(), row.traceId());
-            try {
-                String key = Long.toString(row.claimId());
-                var message = snapshots.decode(row);
-                Integer partition = partitioning == null ? null : partitioning.partition(row);
-                var send = partition == null ? kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message)
-                        : kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, partition, key, message);
-                send.whenComplete((result, failure) -> {
-                    if (failure != null) {
-                        metrics.record("dispatch_failed", 1);
-                        log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId());
-                    }
-                });
-            } catch (RuntimeException failure) {
-                metrics.record("dispatch_failed", 1);
-                log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId(), failure);
+            if (initialPublisher != null && row.requestKey() != null && !row.requestKey().startsWith("!")) {
+                initialPublisher.submit(() -> dispatch(decision));
+            } else {
+                dispatch(decision);
             }
         } else {
             metrics.record("key_reused", 1);
         }
         return row.receipt();
+    }
+
+    private void dispatch(CouponIssueLedger.Acceptance decision) {
+        var row = decision.issue();
+        try {
+            String key = Long.toString(row.claimId());
+            var message = decision.takeCreated();
+            boolean prepared = message != null;
+            if (!prepared) {
+                message = snapshots.decode(row);
+            }
+            metrics.observeDispatchSource(prepared);
+            Integer partition = partitioning == null ? null : partitioning.partition(row);
+            var send = partition == null ? kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message)
+                    : kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, partition, key, message);
+            send.whenComplete((result, failure) -> {
+                if (failure != null) {
+                    metrics.record("dispatch_failed", 1);
+                    log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId());
+                }
+            });
+        } catch (RuntimeException failure) {
+            metrics.record("dispatch_failed", 1);
+            log.warn("Issue dispatch deferred claimId={} origin={}", row.claimId(), row.traceId(), failure);
+        }
     }
 
     public CouponClaimReceipt blocked(long template, String key, BlockException failure) {

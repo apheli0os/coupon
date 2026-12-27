@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.exception.BizException;
@@ -67,6 +68,7 @@ public class CouponIssueLedger {
     private final boolean optimisticConfirm;
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
+    private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
     private Counter preflightFresh;
     private Counter preflightHistory;
@@ -75,6 +77,7 @@ public class CouponIssueLedger {
     private CouponIssueShardExecutor admissionReads;
     private volatile CouponTemplateBuckets templateBuckets;
     private volatile CouponIssueBatchStore batchStore;
+    private volatile boolean preparedDeliveryRead;
     private final CouponTemplateGate templateGate = new CouponTemplateGate();
     private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
 
@@ -125,6 +128,9 @@ public class CouponIssueLedger {
     @Autowired
     void configureBatchQuota(Environment environment, MeterRegistry registry) {
         boolean sharded = environment.acceptsProfiles(Profiles.of("sharding"));
+        reuseCreated = environment.getProperty("mall.coupon.issue.reuse-created-dispatch", Boolean.class, false);
+        registry.gauge("mall.coupon.issue.reuse.created", this, ledger -> ledger.reuseCreated ? 1.0 : 0.0);
+        preparedDeliveryRead = !sharded && environment.getProperty("mall.coupon.issue.prepared-delivery-read", Boolean.class, false);
         boolean shardingAllowed = environment.getProperty("mall.coupon.issue.sharding-batch-quota-read", Boolean.class, false);
         batchQuotaRead = (!sharded || shardingAllowed)
                 && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
@@ -216,7 +222,37 @@ public class CouponIssueLedger {
         }
     }
 
-    public record Acceptance(CouponIssue issue, boolean created) { }
+    static final class FirstDispatch {
+        private final CouponIssue source;
+        private CouponClaimMessage message;
+
+        private FirstDispatch(CouponIssue source, CouponClaimMessage message) {
+            this.source = source;
+            this.message = message;
+        }
+
+        private synchronized CouponClaimMessage take() {
+            var original = message;
+            message = null;
+            return original;
+        }
+    }
+
+    public record Acceptance(CouponIssue issue, boolean created, @JsonIgnore FirstDispatch first) {
+        public Acceptance(CouponIssue issue, boolean created) {
+            this(issue, created, null);
+        }
+
+        public Acceptance {
+            if (first != null && (!created || first.source != issue || issue.delivered())) {
+                throw new DataIntegrityViolationException("Unrelated initial coupon message");
+            }
+        }
+
+        CouponClaimMessage takeCreated() {
+            return first == null ? null : first.take();
+        }
+    }
 
     public record Request(long buyer, String key, String traceId) {
         private RequestKey identity() {
@@ -824,10 +860,10 @@ public class CouponIssueLedger {
                 outcomes.put(key, new Outcome(null, new BizException(reason)));
                 continue;
             }
-            var issue = candidate(current, request, now, Math.addExact(position, 1L));
-            candidates.add(issue);
-            outcomes.put(key, new Outcome(new Acceptance(issue, true), null));
-            positions.put(request.buyer(), issue.userOrdinal());
+            var decision = prepareAcceptance(current, request, now, Math.addExact(position, 1L));
+            candidates.add(decision.issue());
+            outcomes.put(key, new Outcome(decision, null));
+            positions.put(request.buyer(), decision.issue().userOrdinal());
             available--;
         }
         if (candidates.isEmpty()) {
@@ -839,9 +875,19 @@ public class CouponIssueLedger {
         return candidates.size();
     }
 
+    private CouponClaimMessage createSnapshot(CouponTemplate current, Request request, LocalDateTime now) {
+        return CouponIssueSnapshot.create(current, request.buyer(), ids.nextId(), now.withNano(0), request.traceId());
+    }
+
     private CouponIssue candidate(CouponTemplate current, Request request, LocalDateTime now, long ordinal) {
-        var message = CouponIssueSnapshot.create(current, request.buyer(), ids.nextId(), now.withNano(0), request.traceId());
-        return makeIssue(message, request.key(), ordinal);
+        return makeIssue(createSnapshot(current, request, now), request.key(), ordinal);
+    }
+
+    private Acceptance prepareAcceptance(CouponTemplate current, Request request, LocalDateTime now, long ordinal) {
+        var message = createSnapshot(current, request, now);
+        var issue = makeIssue(message, request.key(), ordinal);
+        var first = reuseCreated && externalKey(request.key()) ? new FirstDispatch(issue, message) : null;
+        return new Acceptance(issue, true, first);
     }
 
     private void reserveCandidates(List<CouponIssue> candidates, int limit, long initialAvailable) {
@@ -917,10 +963,10 @@ public class CouponIssueLedger {
                 if (ordinal > current.getPerUserLimit()) {
                     throw new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
                 }
-                var issue = candidate(current, request, now, ordinal);
-                persist(List.of(issue));
-                holds.reserve(issue, current.getPerUserLimit(), available);
-                return new Acceptance(issue, true);
+                var decision = prepareAcceptance(current, request, now, ordinal);
+                persist(List.of(decision.issue()));
+                holds.reserve(decision.issue(), current.getPerUserLimit(), available);
+                return decision;
             });
             if (result.created()) {
                 metrics.record("accepted", 1);
@@ -1042,7 +1088,11 @@ public class CouponIssueLedger {
 
     List<CouponIssue> registered(long template, List<CouponClaimMessage> messages, VerifiedSnapshots verified) {
         var requests = distinct(template, messages);
-        var previous = byId(List.copyOf(requests.keySet()));
+        var ids = List.copyOf(requests.keySet());
+        var store = batchStore;
+        var previous = preparedDeliveryRead && store != null && !ids.isEmpty()
+                && !TransactionSynchronizationManager.isActualTransactionActive()
+                ? indexById(store.deliveryEntries(ids)) : byId(ids);
         var entries = new ArrayList<CouponIssue>(requests.size());
         var decoded = verified == null ? null : new ArrayList<CouponClaimMessage>(requests.size());
         for (var request : requests.values()) {
@@ -1065,7 +1115,11 @@ public class CouponIssueLedger {
     }
 
     private Map<Long, CouponIssue> byId(List<Long> ids) {
-        return issues.entries(ids).stream().collect(Collectors.toMap(CouponIssue::claimId, Function.identity()));
+        return indexById(issues.entries(ids));
+    }
+
+    private static Map<Long, CouponIssue> indexById(List<CouponIssue> rows) {
+        return rows.stream().collect(Collectors.toMap(CouponIssue::claimId, Function.identity()));
     }
 
     private Map<Long, CouponClaimMessage> distinct(long template, List<CouponClaimMessage> messages) {

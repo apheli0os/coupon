@@ -1,5 +1,5 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
-const { request, credential, setup, id, close, port } = require('./cloud-checkout.cjs');
+const { request, credential, setup, id, idleSockets, close, port } = require('./cloud-checkout.cjs');
 
 const wideRates = new Set([2000, 2250, 2500, 3000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
@@ -9,19 +9,46 @@ function validate(first, rate, seconds, wide = false) {
       !(rates.has(rate) || (wide && wideRates.has(rate))) || ![15, 30, 60].includes(seconds)) throw new Error('invalid_cohort');
 }
 
+function prepareBuyers(first, rate, seconds, sign = credential) {
+  validate(first, rate, seconds, true);
+  const tokens = Array.from({ length: rate * seconds }, (_, index) => sign(first + index));
+  return user => {
+    const index = user - first;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= tokens.length || !tokens[index]) {
+      throw new Error('unexpected_buyer');
+    }
+    const token = tokens[index];
+    tokens[index] = undefined;
+    return token;
+  };
+}
+
 function receiptId(receipt) {
   if (!id(receipt?.claimId) || receipt.claimId !== receipt.userCouponId ||
       !['PENDING', 'DELIVERED'].includes(receipt.state)) throw new Error('invalid_receipt');
   return receipt.claimId;
 }
 
-async function yieldAtBoundary(due) {
-  await yieldLoop();
+const boundaryClock = new Int32Array(new SharedArrayBuffer(4));
+
+function parkBeforeDeadline(due, now, park) {
+  const remaining = due - now();
+  if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
+}
+
+async function yieldAtBoundary(due, precise) {
+  if (precise) {
+    await new Promise(resolve => process.nextTick(resolve));
+    parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
+  } else {
+    await yieldLoop();
+  }
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null) {
   validate(first, rate, seconds, wide);
+  if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
   if (!id(template)) throw new Error('invalid_template');
   const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
@@ -38,12 +65,35 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const start = now();
   const end = start + seconds * 1000;
   let stopAt = null;
+  const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
+  const connection = () => ({ count: 0, max_write_us: 0, over_100ms: 0 });
+  if (pacing) {
+    writes.connections = { fresh: connection(), reused: connection() };
+    writes.tail = [];
+  }
+  function observedWrite(due, sent, reused) {
+    const time = now();
+    const write = writes.connections[reused ? 'reused' : 'fresh'];
+    const elapsed = time - start - sent;
+    write.count++;
+    write.max_write_us = Math.max(write.max_write_us, Math.ceil(elapsed * 1000));
+    if (elapsed > 100) write.over_100ms++;
+    if (end - due <= 10) {
+      writes.tail.push([Math.round((end - due) * 1000), Math.floor((end - start - sent) * 1000),
+        Math.floor((end - time) * 1000), reused ? 1 : 0]);
+    }
+    writes.observed++;
+    if (time < due) writes.early++;
+    if (time >= end) writes.past_end++;
+    writes.end_margin_us = Math.floor((end - time) * 1000);
+    writes.max_delay_us = Math.max(writes.max_delay_us, Math.ceil((time - due) * 1000));
+  }
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const due = start + index * 1000 / rate;
     let tick = now();
     while (tick < due && !stop) {
       const remaining = due - tick;
-      if (end - tick <= 10 && remaining < 3) await yieldOnce(due);
+      if (end - tick <= 10 && remaining < 3) await yieldOnce(due, pacing === 'tick');
       else await pause(Math.max(1, Math.floor(remaining)));
       tick = now();
     }
@@ -59,7 +109,8 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const user = first + index;
     const sample = [user, sent];
     samples.push(sample);
-    const job = send(user, path, 'issue-' + user).then(receiptId).catch(error => {
+    const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
+    const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
         ? error.message : 'other';
       failures[reason] = (failures[reason] || 0) + 1;
@@ -85,16 +136,24 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const busy = (cpu.user + cpu.system) / Math.max(1, (now() - start) * 1000);
-  return { epoch, samples, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  if (pacing && !stop && (writes.observed !== samples.length || writes.early)) throw new Error('incomplete_write_timing');
+  if (pacing && !stop && writes.past_end) {
+    stop = 'scheduler';
+    stopAt = { reason: 'late_write', remaining: 0, past_end: writes.past_end };
+  }
+  return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
-async function main() {
-  const [first, rate, seconds] = process.argv.slice(2, 5).map(Number);
+async function measure(first, rate, seconds) {
   const wide = process.env.CLAIM_CAPACITY_RUN === 'true';
   if (wide && process.env.CHECKOUT_SCALE !== 'true') throw new Error('socket_budget');
   validate(first, rate, seconds, wide);
   if (process.env.GITHUB_ACTIONS !== 'true' || !['true', 'false'].includes(process.env.CHECKOUT_SECOND_STACK) ||
       process.env.CHECKOUT_GATEWAY_PORT !== (process.env.CHECKOUT_SECOND_STACK === 'true' ? '24180' : '23180') || !process.env.JWT_SECRET) throw new Error('invalid_environment');
+  const pacing = process.env.CLAIM_PACING ?? null;
+  if (pacing !== null && (process.env.CLAIM_DIRECT !== 'true' || !wide || !['loop', 'tick'].includes(pacing))) {
+    throw new Error('invalid_pacing');
+  }
   const expectedPort = Number(process.env.CHECKOUT_GATEWAY_PORT) + (process.env.CLAIM_DIRECT === 'true' ? 1 : 0);
   if (port !== expectedPort) throw new Error('unexpected_listener');
   const { template } = await setup(first, rate * seconds, seconds, true);
@@ -102,10 +161,56 @@ async function main() {
   const observe = headers => {
     if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
   };
+  const preparing = performance.now();
+  const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
+  const prepared = performance.now() - preparing;
   const result = await drive(first, rate, seconds, template,
-    (user, path, key) => request(credential(user), path, 'POST', key, null, observe),
-    undefined, undefined, undefined, wide);
-  process.stdout.write(JSON.stringify({ template, port, quota_headers: quotaHeaders, ...result }));
+    (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
+    undefined, undefined, undefined, wide, pacing);
+  if (pacing) {
+    result.writes.prepared_buyers = rate * seconds;
+    result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
+  }
+  return { template, port, quota_headers: quotaHeaders, ...result };
+}
+
+async function cohorts(lines, run, publish) {
+  let index = 0;
+  for await (const line of lines) {
+    if (index >= 16 || !/^\d{9} \d{2,4} \d{2}$/.test(line)) throw new Error('invalid_cohort');
+    const [first, rate, seconds] = line.split(' ').map(Number);
+    validate(first, rate, seconds, true);
+    if (first !== 800000000 + index * 200000) throw new Error('unexpected_cohort_order');
+    const idle = idleSockets();
+    const result = await run(first, rate, seconds);
+    result.writes.cohort = index++;
+    result.writes.idle_before = idle;
+    result.writes.idle_after = idleSockets();
+    await publish(result);
+  }
+}
+
+async function main() {
+  if (process.argv[2] !== '--session') {
+    const args = process.argv.slice(2, 5).map(Number);
+    process.stdout.write(JSON.stringify(await measure(...args)));
+    return;
+  }
+  if (process.argv.length !== 3 || process.env.CLAIM_DIRECT !== 'true' ||
+      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.GITHUB_ACTIONS !== 'true' ||
+      process.env.CLAIM_CAPACITY_RUN !== 'true' || process.env.CHECKOUT_SCALE !== 'true' ||
+      process.env.CLAIM_PACING !== 'tick' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
+      process.env.CHECKOUT_GATEWAY_PORT !== '23180' || port !== 23181) throw new Error('invalid_session');
+  const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    await cohorts(input, measure, async result => {
+      if (!process.stdout.write(JSON.stringify(result) + '\n')) {
+        await require('node:events').once(process.stdout, 'drain');
+      }
+    });
+  } finally {
+    input.close();
+  }
 }
 
 if (require.main === module) main().catch(error => {
@@ -113,4 +218,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId };
+module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts };

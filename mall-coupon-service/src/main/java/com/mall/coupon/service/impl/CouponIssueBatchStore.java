@@ -1,6 +1,7 @@
 package com.mall.coupon.service.impl;
 
 import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import io.micrometer.core.instrument.Counter;
@@ -12,6 +13,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.sql.DataSource;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -21,9 +24,8 @@ import java.util.Optional;
 @Component
 @ConditionalOnProperty(name = "mall.coupon.issue.prepared-ledger", havingValue = "true")
 final class CouponIssueBatchStore {
-    private static final String READ = "SELECT claim_id,template_id,user_id,merchant_id,request_key,user_ordinal,"
-            + "payload,trace_id,attempts,(delivered_at IS NOT NULL) AS delivered FROM coupon_claim_issue "
-            + "WHERE template_id=? AND (";
+    private static final String SELECT = "SELECT " + CouponIssueMapper.FIELDS + " FROM coupon_claim_issue WHERE ";
+    private static final String READ = SELECT + "template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
     private static final String WALLET = "SELECT user_id,COUNT(*) AS owned FROM user_coupon WHERE template_id=? AND user_id IN ";
     private static final String HISTORY = " GROUP BY user_id UNION ALL SELECT NULL,0 FROM DUAL WHERE EXISTS "
@@ -44,6 +46,7 @@ final class CouponIssueBatchStore {
     private final Counter inserts;
     private final Counter summaries;
     private final Counter confirmations;
+    private final Counter deliveryReads;
 
     CouponIssueBatchStore(DataSource source, MeterRegistry registry) {
         this.source = source;
@@ -52,6 +55,7 @@ final class CouponIssueBatchStore {
         inserts = registry.counter("mall.coupon.issue.ledger.inserts");
         summaries = registry.counter("mall.coupon.issue.ledger.summaries");
         confirmations = registry.counter("mall.coupon.issue.ledger.confirmations");
+        deliveryReads = registry.counter("mall.coupon.issue.ledger.delivery.reads");
         registry.gauge("mall.coupon.issue.ledger.prepared", this, store -> store.enabled() ? 1 : 0);
     }
 
@@ -115,12 +119,31 @@ final class CouponIssueBatchStore {
                 statement.setLong(index++, request.buyer());
                 statement.setString(index++, request.key());
             }
-        }, (rs, index) -> new CouponIssue(rs.getLong("claim_id"), rs.getLong("template_id"),
-                rs.getLong("user_id"), rs.getObject("merchant_id", Long.class), rs.getString("request_key"),
-                rs.getLong("user_ordinal"), rs.getString("payload"), rs.getString("trace_id"), rs.getInt("attempts"),
-                rs.getBoolean("delivered")));
+        }, CouponIssueBatchStore::readIssue);
         lookups.increment(requests.size());
         return matches;
+    }
+
+    private static CouponIssue readIssue(ResultSet rs, int index) throws SQLException {
+        return new CouponIssue(rs.getLong("claim_id"), rs.getLong("template_id"),
+                rs.getLong("user_id"), rs.getObject("merchant_id", Long.class), rs.getString("request_key"),
+                rs.getLong("user_ordinal"), rs.getString("payload"), rs.getString("trace_id"), rs.getInt("attempts"),
+                rs.getBoolean("delivered"));
+    }
+
+    List<CouponIssue> deliveryEntries(List<Long> ids) {
+        if (!enabled() || ids.isEmpty() || TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Expected a standalone MySQL delivery lookup");
+        }
+        String sql = SELECT + "claim_id IN (?" + ",?".repeat(ids.size() - 1) + ")";
+        var found = jdbc.query(sql, statement -> {
+            int index = 1;
+            for (long id : ids) {
+                statement.setLong(index++, id);
+            }
+        }, CouponIssueBatchStore::readIssue);
+        deliveryReads.increment(found.size());
+        return found;
     }
 
     private String parameters(List<Long> ids) {

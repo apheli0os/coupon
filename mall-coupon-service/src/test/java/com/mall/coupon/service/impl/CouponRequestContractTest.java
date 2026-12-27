@@ -78,6 +78,43 @@ class CouponRequestContractTest {
     }
 
     @Test
+    void acknowledgementNeverWaitsForThePublisherAndRetryDoesNotQueueASecondSend() throws Exception {
+        var original = issue(false);
+        var message = new CouponClaimMessage();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var completed = new CountDownLatch(1);
+        String key = Long.toString(ID);
+        when(ledger.accept(44, 31, "A")).thenReturn(new CouponIssueLedger.Acceptance(original, true),
+                new CouponIssueLedger.Acceptance(original, false));
+        when(snapshots.decode(original)).thenReturn(message);
+        when(kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message)).thenAnswer(invocation -> {
+            assertNull(UserContext.get());
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Send remained blocked");
+            }
+            completed.countDown();
+            return CompletableFuture.failedFuture(new IllegalStateException("Broker unavailable"));
+        });
+        try (var publisher = new CouponInitialPublisher(2, registry)) {
+            requests.configureInitialPublisher(publisher);
+            try {
+                assertEquals(original.receipt(), requests.accept(44, "A"));
+                assertTrue(entered.await(2, TimeUnit.SECONDS));
+                assertEquals(original.receipt(), requests.accept(44, "A"));
+                assertEquals(1, completed.getCount());
+                assertEquals(1, registry.get("mall.coupon.issue.publisher.actions").tag("outcome", "queued").counter().count());
+            } finally {
+                release.countDown();
+            }
+        }
+        assertEquals(0, completed.getCount());
+        verify(kafka).send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message);
+        assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "dispatch_failed").counter().count());
+    }
+
+    @Test
     void aLostBrokerAcknowledgementCannotRevokeAnIssuedClaimOrPublishItTwiceOnHttpRetry() {
         var pending = issue(false);
         var message = new CouponClaimMessage();

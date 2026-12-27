@@ -1,9 +1,35 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
+
+test('the persistent direct driver drains each cohort and never reuses a buyer range', async () => {
+  const trace = [];
+  const run = async (start, rate, seconds) => {
+    trace.push([start, rate, seconds]);
+    return { writes: {} };
+  };
+  await cohorts(['800000000 10 60', '800200000 100 30'], run, async result => {
+    trace.push(result.writes.cohort);
+    assert.equal(result.writes.idle_before, 0);
+  });
+  assert.deepEqual(trace, [[800000000, 10, 60], 0, [800200000, 100, 30], 1]);
+  for (const lines of [['800000000 10 60', '800000000 100 30'], ['800000000 9000 60'],
+    ['800000000 100 30 extra'], ['800200000 100 30'], ['-1 100 30']]) {
+    await assert.rejects(cohorts(lines, run, async () => {}), /cohort/);
+  }
+  const many = Array.from({ length: 17 }, (_, index) => String(first + index * 200000) + ' 10 60');
+  await assert.rejects(cohorts(many, run, async () => {}), /cohort/);
+});
+
+test('the session entry point is unavailable outside a hosted direct run', () => {
+  const cli = require('node:child_process').spawnSync(process.execPath, ['cloud-claims.cjs', '--session'],
+    { cwd: __dirname, env: {}, encoding: 'utf8', input: '800000000 10 60\n' });
+  assert.notEqual(cli.status, 0);
+  assert.match(cli.stderr, /invalid_session/);
+});
 
 test('only fixed cohorts with bounded arrivals are allowed', () => {
   assert.doesNotThrow(() => validate(first, 1000, 60));
@@ -12,6 +38,22 @@ test('only fixed cohorts with bounded arrivals are allowed', () => {
   }
   assert.throws(() => receiptId({ ...accepted(first), userCouponId: '123' }));
   assert.throws(() => receiptId({ ...accepted(first), state: 'OTHER' }));
+});
+
+test('identity setup signs each buyer once without submitting any requests', () => {
+  const signed = [];
+  const take = prepareBuyers(first, 10, 15, user => {
+    signed.push(user);
+    return 'identity-' + user;
+  });
+  assert.equal(signed.length, 150);
+  assert.equal(new Set(signed).size, 150);
+  assert.equal(take(first + 149), 'identity-' + (first + 149));
+  assert.equal(take(first), 'identity-' + first);
+  for (const invalid of [first, first - 1, first + 150, first + 2.5]) {
+    assert.throws(() => take(invalid), /unexpected_buyer/);
+  }
+  assert.throws(() => prepareBuyers(first, 4000, 30, () => 'unused'), /invalid_cohort/);
 });
 
 test('independent arrivals use one key per buyer and no polling or payment', async () => {
@@ -68,6 +110,14 @@ test('intermediate claim probes retain non-overlapping cohort limits', () => {
   assert.throws(() => validate(first, 1601, 30));
 });
 
+test('submillisecond tail parking holds the original absolute deadline', () => {
+  const parks = [];
+  for (const remaining of [-2, 0, 0.1, 0.15, 0.5, 2, 3, 10]) {
+    parkBeforeDeadline(remaining, () => 0, ms => parks.push(ms));
+  }
+  assert.deepEqual(parks, [0.35, 1.85]);
+});
+
 test('the last fractional millisecond arrival stays within the original window', async () => {
   let clock = 0;
   let yields = 0;
@@ -105,6 +155,51 @@ test('an actual scheduling overrun never launches a late final buyer', async () 
   assert.ok(result.stop_at.remaining > 0);
   assert.equal(result.stop_at.observed_ms, 15000);
   assert.ok(result.samples.every(sample => sample[1] < 15000));
+});
+
+test('tight tail scheduling records the final socket handoff and preserves absolute launch times', async () => {
+  for (const mode of ['tick', 'loop']) {
+    let clock = 430;
+    let calls = 0;
+    const result = await drive(first, 2000, 15, '123', async (buyer, path, key, flush) => {
+      flush(buyer % 2 === 0);
+      return accepted(buyer);
+    }, () => clock, async delta => { clock += delta; }, async (deadline, precise) => {
+      assert.equal(precise, mode === 'tick');
+      assert.ok(deadline > clock && deadline >= 15420);
+      clock = deadline;
+      calls++;
+    }, true, mode);
+    assert.ok(calls > 0);
+    assert.equal(result.stop, '');
+    assert.equal(result.writes.observed, 30000);
+    assert.equal(result.writes.connections.fresh.count, 15000);
+    assert.equal(result.writes.connections.reused.count, 15000);
+    assert.equal(result.writes.connections.fresh.max_write_us, 0);
+    assert.equal(result.writes.early, 0);
+    assert.equal(result.writes.past_end, 0);
+    assert.equal(result.writes.end_margin_us, 500);
+    assert.equal(result.writes.tail.length, 20);
+    assert.deepEqual(result.writes.tail.at(-1), [500, 500, 500, 0]);
+    assert.ok(result.samples.every((s, index) => s[1] >= index * 0.5 && s[1] < 15000));
+  }
+});
+
+test('an on-time call with a late socket write never qualifies', async () => {
+  let clock = 0;
+  const result = await drive(first, 10, 15, '123', async (buyer, path, key, flush) => {
+    if (buyer === first + 149) clock = 15000;
+    flush();
+    return accepted(buyer);
+  }, () => clock, async delta => { clock += delta; }, undefined, true, 'tick');
+  assert.equal(result.stop, 'scheduler');
+  assert.equal(result.writes.observed, 150);
+  assert.deepEqual(result.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+  assert.equal(result.samples.at(-1)[1], 14900);
+  await assert.rejects(drive(first, 10, 15, '123', async buyer => accepted(buyer),
+    () => clock, async delta => { clock += delta; }, undefined, true, 'loop'), /incomplete_write_timing/);
+  await assert.rejects(drive(first, 10, 15, '123', async buyer => accepted(buyer),
+    undefined, undefined, undefined, false, 'tick'), /invalid_pacing/);
 });
 
 test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {

@@ -77,6 +77,19 @@ Dispatch(i) ==
   /\ inFlight' = inFlight \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
 
+CanUseCreated(k, id, owner, alreadySent) ==
+  /\ ~alreadySent /\ owner = k /\ k \in Issued
+  /\ id = issuer[k] /\ id \in pending
+FirstSendRecoverable ==
+  \A id \in ById(issuer) : id \in pending \/ (id \in credited /\ id \in wallet)
+CommittedFirstSend ==
+  /\ FirstSendRecoverable
+  /\ \A k \in Keys :
+       /\ CanUseCreated(k, issuer[k], k, FALSE) = (k \in Issued /\ issuer[k] \in pending)
+       /\ ~CanUseCreated(k, issuer[k], k, TRUE)
+       /\ \A other \in Keys \ {k} : ~CanUseCreated(k, issuer[k], other, FALSE)
+  /\ \A k \in tx : ~CanUseCreated(k, hold[k], k, FALSE)
+
 BucketDispatch(k) ==
   /\ k \in Issued
   /\ Dispatch(issuer[k])
@@ -97,6 +110,14 @@ CommitWallet(i) ==
   /\ wallet' = wallet \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+DeliveryRead(group) == {issuer[k] : k \in {key \in Issued : issuer[key] \in group}}
+DeliveryAuthorization(group, matches) ==
+  IF matches /\ DeliveryRead(group) = group THEN group \cap pending ELSE {}
+DeliveryRequiresProof ==
+  /\ DeliveryRead(inFlight) = inFlight
+  /\ DeliveryAuthorization(inFlight, TRUE) = inFlight \cap pending
+  /\ DeliveryAuthorization(inFlight, FALSE) = {}
+  /\ \A i \in Ids \ ById(issuer) : DeliveryAuthorization(inFlight \cup {i}, TRUE) = {}
 WrittenSubset(group) == (group \cap pending) \ wallet
 WalletReadback(group, rows, conflict) ==
   IF ~conflict /\ group \cap pending \subseteq (wallet \cup rows) THEN wallet \cup rows ELSE wallet
@@ -108,10 +129,17 @@ CommitFetchedGroup(group) ==
   /\ wallet' = WalletReadback(group, WrittenSubset(group), FALSE)
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+FetchWindow(group, enoughBytes, deadline) ==
+  IF enoughBytes \/ deadline THEN group ELSE {}
 WalletReadbackSafety ==
   \A group \in SUBSET inFlight :
     LET rows == WrittenSubset(group)
-    IN /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
+    IN /\ FetchWindow(group, FALSE, FALSE) = {}
+       /\ FetchWindow(group, TRUE, FALSE) = group
+       /\ FetchWindow(group, FALSE, TRUE) = group
+       /\ WalletReadback(FetchWindow(group, FALSE, TRUE), rows, FALSE) =
+          WalletReadback(FetchWindow(group, TRUE, FALSE), rows, FALSE)
+       /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
        /\ WalletReadback(group, rows, TRUE) = wallet
        /\ \A partial \in SUBSET rows :
             partial # rows => WalletReadback(group, partial, FALSE) = wallet

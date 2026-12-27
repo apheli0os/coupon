@@ -11,6 +11,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
@@ -154,6 +156,54 @@ class CouponVerifiedSnapshotTest {
         assertEquals(1, materialized.size());
         verify(ledger, never()).confirm(41L, List.of(3L));
         verify(snapshots, times(3)).decode(database.get(1L));
+    }
+
+    @Test
+    void boundDeliveryOrdersByMessageAndRejectsMissingAndConflictingSnapshots() {
+        var env = new MockEnvironment().withProperty("mall.coupon.issue.prepared-delivery-read", "true");
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(env, registry);
+        var first = message(1, false);
+        var last = message(3, true);
+        var a = database.get(1L);
+        var b = database.get(3L);
+        var requests = List.of(first, last, first);
+        when(store.deliveryEntries(List.of(1L, 3L))).thenReturn(List.of(b, a)).thenReturn(List.of(a)).thenReturn(List.of(a, b));
+        var proof = new VerifiedSnapshots();
+        assertEquals(List.of(a, b), ledger.registered(41, requests, proof));
+        assertEquals(1, proof.forWallet(List.of(a)).size());
+        assertThrows(DataIntegrityViolationException.class, () -> proof.forWallet(List.of(b)));
+        var incomplete = new VerifiedSnapshots();
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registered(41, requests, incomplete));
+        assertThrows(DataIntegrityViolationException.class, () -> incomplete.forWallet(List.of(a)));
+        last.setDiscountValue(new BigDecimal("88.00"));
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registered(41, requests, null));
+        verify(mapper, never()).entries(anyList());
+    }
+
+    @Test
+    void originalReaderRemainsForDefaultsTransactionsAndShardedDelivery() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        var requests = List.of(message(1, false));
+        var expected = List.of(database.get(1L));
+        assertEquals(expected, ledger.registered(41, requests));
+        var env = new MockEnvironment().withProperty("mall.coupon.issue.prepared-delivery-read", "true");
+        ledger.configureBatchQuota(env, registry);
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertEquals(expected, ledger.registered(41, requests));
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        env.setActiveProfiles("sharding");
+        ledger.configureBatchQuota(env, registry);
+        assertEquals(expected, ledger.registered(41, requests));
+        verify(mapper, times(3)).entries(List.of(1L));
+        verify(store, never()).deliveryEntries(anyList());
     }
 
     @Test

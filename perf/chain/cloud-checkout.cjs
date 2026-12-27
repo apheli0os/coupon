@@ -30,7 +30,7 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
-function request(token, path, method = 'GET', key, body, observeHeaders) {
+function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
   const payload = body && JSON.stringify(body);
@@ -58,6 +58,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders) {
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
+    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true));
     req.end(payload);
   });
 }
@@ -675,4 +676,8 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { port, transportError, credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+function idleSockets() {
+  return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
+}
+
+module.exports = { port, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
