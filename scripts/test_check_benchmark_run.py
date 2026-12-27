@@ -13,7 +13,8 @@ class BenchmarkProofTest(unittest.TestCase):
                         head_sha=self.revision, status='completed', conclusion='success')
         self.data = dict(revision=self.revision, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128,
-                         requested_sql_cache_limit=8192, guards=dict(enforced=None, concurrency=2147483647),
+                         requested_sql_cache_limit=8192, issue_fetch_min_bytes=32768, fetch_ms=75,
+                         guards=dict(enforced=None, concurrency=2147483647),
                          durability=dict(mysql=['1', '1', '1', 'ON'], redis='AOF everysec', acks='all', min_isr=2, replicas=3),
                          stages=[])
         for kind, duration in [('probe', 30), ('repeat', 60)]:
@@ -50,6 +51,7 @@ class BenchmarkProofTest(unittest.TestCase):
     def test_rejects_missing_durability_short_only_or_late_credit(self):
         verify_sample(self.data, self.revision, 2000)
         for key, bad in [('stages', self.data['stages'][:1]), ('passed', False), ('issuer_target', 1600),
+                         ('issue_fetch_min_bytes', 16384), ('fetch_ms', 125),
                          ('requested_sql_cache_limit', 2048), ('confirmed_rate', 1600), ('durability', dict(self.data['durability'], replicas=1))]:
             with self.assertRaises(ValueError):
                 verify_sample({**self.data, key: bad}, self.revision, 2000)

@@ -16,6 +16,8 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+ISSUER_FETCH_MIN_BYTES = 32768
+ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
 ISSUER_CACHE_LIMIT = 8192
 ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit={ISSUER_CACHE_LIMIT}'
 
@@ -78,7 +80,8 @@ def configure_target(runner, target, wait):
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
-                       snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT)
+                       snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
+                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES)
 
 
 def require_target(data, target):
@@ -98,6 +101,12 @@ def dispatch_counters(payload, enabled):
         lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing initial dispatch evidence')
         counters[name] = int(count)
     return counters
+
+
+def verify_issuer_fetch(payload):
+    lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
+                and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
+                'Unexpected coupon fetch minimum or deadline')
 
 
 def delivery_reads(payload):
@@ -312,7 +321,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
-            options += [ISSUER_CACHE_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
+            options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')
@@ -323,6 +332,7 @@ class ThreadExperiment(claims.ClaimRunner):
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
+            verify_issuer_fetch(coupon)
             counters.update(dispatch_counters(coupon, True))
             counters.update(publisher_counters(coupon))
             counters['delivery_reads'] = delivery_reads(coupon)

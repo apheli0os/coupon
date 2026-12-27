@@ -32,8 +32,9 @@ public class CouponClaimConsumer {
     private final CouponClaimReservations reservations;
     private final CouponIssueDelivery delivery;
 
-    private int fetchWaitMillis;
-    private int heartbeatMillis;
+    private volatile int fetchWaitMillis;
+    private volatile int fetchMinimumBytes;
+    private volatile int heartbeatMillis;
     private DistributionSummary fetched;
 
     @Autowired
@@ -47,6 +48,15 @@ public class CouponClaimConsumer {
     }
 
     @Autowired
+    void configureIssueFetchMinimum(@Value("${mall.coupon.issue.fetch-min-bytes:0}") int bytes, MeterRegistry registry) {
+        if (bytes < 0 || bytes > 1048576) {
+            throw new IllegalArgumentException("Issue fetch minimum must be 0..1048576 bytes");
+        }
+        fetchMinimumBytes = bytes;
+        registry.gauge("mall.coupon.issue.fetch.override.bytes", this, consumer -> consumer.fetchMinimumBytes);
+    }
+
+    @Autowired
     void configureIssueHeartbeat(@Value("${mall.coupon.issue.heartbeat-ms:0}") int millis, MeterRegistry registry) {
         if (millis < 0) {
             throw new IllegalArgumentException("Issue heartbeat must be nonnegative");
@@ -56,9 +66,12 @@ public class CouponClaimConsumer {
     }
 
     public String[] issueFetchProperties() {
-        var options = new ArrayList<String>(2);
+        var options = new ArrayList<String>(3);
         if (fetchWaitMillis > 0) {
             options.add("fetch.max.wait.ms=" + fetchWaitMillis);
+        }
+        if (fetchMinimumBytes > 0) {
+            options.add("fetch.min.bytes=" + fetchMinimumBytes);
         }
         if (heartbeatMillis > 0) {
             options.add("heartbeat.interval.ms=" + heartbeatMillis);

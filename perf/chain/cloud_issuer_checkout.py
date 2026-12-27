@@ -33,7 +33,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.reconcile-bound-pages=true',
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
-                base += [issuer.ISSUER_CACHE_FLAG, '--server.tomcat.threads.max=128', '--mall.coupon.issue.read-ahead=true',
+                base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG, '--server.tomcat.threads.max=128', '--mall.coupon.issue.read-ahead=true',
                          '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                          '--mall.coupon.issue.reuse-verified-snapshots=true',
                          '--mall.coupon.issue.prepared-delivery-read=true',
@@ -59,7 +59,7 @@ class IssuerCheckout(lab.Runner):
             counts.update(issuer.snapshot_counters(coupon, 'reuse'))
             counts.update(issuer.ahead_counters(coupon, 'ahead'))
             claims.linger_observation(coupon, 12)
-            lab.require(lab.value(coupon, 'mall_coupon_issue_fetch_override_ms') == 75, 'Unexpected issue fetch wait')
+            issuer.verify_issuer_fetch(coupon)
         if self.prepared:
             counts['wallet_bound'] = bound
         return counts

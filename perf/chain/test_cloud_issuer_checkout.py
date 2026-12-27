@@ -20,6 +20,7 @@ class IssuerCheckoutTest(unittest.TestCase):
                 self.assertIn('--mall.coupon.issue.async-first-send=true', flags)
                 self.assertIn('--mall.coupon.issue.reuse-verified-snapshots=true', flags)
                 self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', flags)
+                self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', flags)
                 self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
                 self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
                 self.assertIn('--mall.coupon.issue.combined-preflight=true', flags)

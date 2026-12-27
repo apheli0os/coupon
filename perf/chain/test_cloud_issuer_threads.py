@@ -74,6 +74,8 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertNotIn(flag, subject.service_options('coupon', 'coupon', 18082))
         driver.configure_target(subject, 2000, 12)
         self.assertEqual(subject.service_options('coupon', 'coupon', 18082).count(flag), 1)
+        self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', subject.service_options('coupon', 'coupon', 18082))
+        self.assertNotIn('--mall.coupon.issue.fetch-min-bytes=32768', subject.service_options('order', 'order', 18083))
         self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', subject.service_options('coupon', 'coupon', 18082))
         self.assertNotIn(flag, subject.service_options('order', 'order', 18083))
 
@@ -84,6 +86,13 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.delivery_reads(sample)
 
+    def test_fetch_setting_requires_both_measured_parameters(self):
+        payload = 'mall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
+        driver.verify_issuer_fetch(payload)
+        for sample in ('', payload.replace('32768', '16384'), payload.replace('75', '250')):
+            with self.assertRaises(RuntimeError):
+                driver.verify_issuer_fetch(sample)
+
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
@@ -92,7 +101,8 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(runner.snapshot_mode, 'reuse')
             self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
-                                               snapshot_mode='reuse', requested_sql_cache_limit=8192))
+                                               snapshot_mode='reuse', requested_sql_cache_limit=8192,
+                                               issue_fetch_min_bytes=32768))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

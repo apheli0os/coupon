@@ -55,6 +55,32 @@ class CouponClaimConsumerTest {
     }
 
     @Test
+    void minimumFetchBytesIsScopedToIssuedCouponsWithAnIndependentWaitDeadline() throws Exception {
+        var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        try {
+            var consumer = new CouponClaimConsumer(mock(), mock(), mock(), mock());
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureIssueFetchMinimum(-1, registry));
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureIssueFetchMinimum(1048577, registry));
+            consumer.configureIssueFetchMinimum(0, registry);
+            assertArrayEquals(new String[0], consumer.issueFetchProperties());
+            consumer.configureIssueFetchMinimum(32768, registry);
+            assertEquals(32768.0, registry.get("mall.coupon.issue.fetch.override.bytes").gauge().value());
+            assertArrayEquals(new String[]{"fetch.min.bytes=32768"}, consumer.issueFetchProperties());
+            consumer.configureIssueFetch(75, registry);
+            consumer.configureIssueHeartbeat(250, registry);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=75", "fetch.min.bytes=32768", "heartbeat.interval.ms=250"},
+                    consumer.issueFetchProperties());
+            var listener = org.springframework.kafka.annotation.KafkaListener.class;
+            assertArrayEquals(new String[]{"#{__listener.issueFetchProperties()}"},
+                    CouponClaimConsumer.class.getMethod("onIssue", List.class).getAnnotation(listener).properties());
+            assertArrayEquals(new String[0],
+                    CouponClaimConsumer.class.getMethod("onMessage", List.class).getAnnotation(listener).properties());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @Test
     void onlyIssuedCouponsCanOverrideFetchWaitAndFailuresPropagateToKafka() {
         var registry = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
         try {

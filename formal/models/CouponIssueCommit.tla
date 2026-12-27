@@ -129,10 +129,17 @@ CommitFetchedGroup(group) ==
   /\ wallet' = WalletReadback(group, WrittenSubset(group), FALSE)
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+FetchWindow(group, enoughBytes, deadline) ==
+  IF enoughBytes \/ deadline THEN group ELSE {}
 WalletReadbackSafety ==
   \A group \in SUBSET inFlight :
     LET rows == WrittenSubset(group)
-    IN /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
+    IN /\ FetchWindow(group, FALSE, FALSE) = {}
+       /\ FetchWindow(group, TRUE, FALSE) = group
+       /\ FetchWindow(group, FALSE, TRUE) = group
+       /\ WalletReadback(FetchWindow(group, FALSE, TRUE), rows, FALSE) =
+          WalletReadback(FetchWindow(group, TRUE, FALSE), rows, FALSE)
+       /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
        /\ WalletReadback(group, rows, TRUE) = wallet
        /\ \A partial \in SUBSET rows :
             partial # rows => WalletReadback(group, partial, FALSE) = wallet
