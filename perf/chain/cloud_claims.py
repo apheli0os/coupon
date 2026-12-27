@@ -50,6 +50,12 @@ def pressure_at_error(entries, epoch, failure):
     return dict(failure, registered_pending=len(pending), oldest_pending_ms=max(pending, default=0))
 
 
+def schedule_evidence(first, rate, entries, epoch):
+    timings = [end - epoch - (user - first) * 1000 / rate for user, _, _, end in entries]
+    return dict(scheduled_to_confirm_ms=quantiles(timings),
+                scheduled_within_500ms=sum(t <= 500 for t in timings))
+
+
 def reconcile(first, row, driver, entries):
     samples = driver['samples']
     receipts = {user: key for user, _, _, key in samples if key}
@@ -66,6 +72,8 @@ def reconcile(first, row, driver, entries):
     if any(by_user.get(user) != int(key) for user, key in receipts.items()):
         return False
     start = driver['epoch']
+    if row.get('rate'):
+        row.update(schedule_evidence(first, row['rate'], entries, start))
     row['registered_pending_peak'] = registration_pressure(entries)
     row['send_to_register_ms'] = quantiles([a - start - samples[user - first][1] for user, _, a, _ in entries])
     row['first_error'] = pressure_at_error(entries, start, driver.get('first_error'))
@@ -290,7 +298,7 @@ def slot_arm(args):
     return 'unlimited'
 
 
-def admission_snapshot(coupon, slots):
+def admission_snapshot(coupon, slots, expected_threads=WIDE_CLIENT):
     limit = lab.value(coupon, 'mall_coupon_claim_local_concurrency')
     capacity = lab.value(coupon, 'mall_coupon_issue_admission_capacity')
     active = lab.value(coupon, 'mall_coupon_issue_admission_active')
@@ -299,7 +307,7 @@ def admission_snapshot(coupon, slots):
     if threads is None:
         threads = lab.value(coupon, 'tomcat_threads_config_max')
     lab.require(limit == capacity == slots, 'Claim capacity settings differ')
-    lab.require(threads == WIDE_CLIENT, 'Unexpected servlet thread ceiling')
+    lab.require(threads == expected_threads, 'Unexpected servlet thread ceiling')
     lab.require(active is not None and peak is not None and 0 <= active <= peak <= slots,
                 'Invalid admission peak')
     return dict(capacity=capacity, active=active, peak=peak, threads=threads,
@@ -376,6 +384,7 @@ class ClaimRunner(lab.Runner):
         self.boundary_rechecks = 0
         self.data['admission_arm'] = admission
         validate_pair(direct_batch, admission, wallet, ledger)
+        self.servlet_limit = WIDE_CLIENT
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots
         if direct_batch:
             lab.require(arm == 'direct' and slots is None and direct_batch in DIRECT_BATCHES, 'Invalid direct arm')
@@ -413,7 +422,7 @@ class ClaimRunner(lab.Runner):
         if self.slots:
             settings.update({'mall.sentinel.coupon-claim-max-concurrent': self.slots,
                              'mall.coupon.issue.max-inflight': self.slots,
-                             'server.tomcat.threads.max': WIDE_CLIENT,
+                             'server.tomcat.threads.max': self.servlet_limit,
                              'server.tomcat.mbeanregistry.enabled': True})
         if self.direct_batch:
             lab.check_host()
@@ -508,7 +517,7 @@ class ClaimRunner(lab.Runner):
         gw = '' if self.direct_batch else lab.fetch(lab.PORTS['gateway'], 'prometheus')
         coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
         if self.slots:
-            self.admission = admission_snapshot(coupon, self.slots)
+            self.admission = admission_snapshot(coupon, self.slots, self.servlet_limit)
         values = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits',"
                           "'Innodb_log_waits','Innodb_buffer_pool_wait_free','Innodb_row_lock_time',"
                           "'Innodb_data_written','Innodb_deadlocks')")
