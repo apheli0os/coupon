@@ -34,7 +34,8 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 base += ['--server.tomcat.threads.max=128', '--mall.coupon.issue.read-ahead=true',
-                         '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.batch-linger-ms=12',
+                         '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
+                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.batch-linger-ms=12',
                          '--mall.coupon.issue.batch-size=64', '--mall.coupon.issue.fetch-wait-ms=75']
         return base
 
@@ -51,6 +52,7 @@ class IssuerCheckout(lab.Runner):
                 lab.require(lab.value(coupon, 'mall_coupon_issue_' + name) == 1, 'Unexpected protected quota mode')
         if self.data['issuer_sql'] == 'issued':
             counts.update(issuer.dispatch_counters(coupon, True))
+            counts.update(issuer.publisher_counters(coupon))
             counts.update(issuer.ahead_counters(coupon, 'ahead'))
             claims.linger_observation(coupon, 12)
             lab.require(lab.value(coupon, 'mall_coupon_issue_fetch_override_ms') == 75, 'Unexpected issue fetch wait')
@@ -63,6 +65,7 @@ class IssuerCheckout(lab.Runner):
         if self.prepared:
             verify_writes(row)
         if self.data.get('issuer_sql') == 'issued' and row['audit_passed']:
+            issuer.verify_publisher(row['delta'], row['paid'])
             lab.require(row['delta']['ahead_unavailable'] == 0, 'Read ahead failed during checkout')
             lab.require(row['delta']['dispatch_created'] == row['paid'] and row['delta']['dispatch_decoded'] == 0,
                         'Paid checkout did not use the committed first send')

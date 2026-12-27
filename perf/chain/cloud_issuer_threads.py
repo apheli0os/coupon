@@ -96,6 +96,33 @@ def dispatch_counters(payload, enabled):
     return counters
 
 
+def publisher_counters(payload):
+    lab.require(lab.value(payload, 'mall_coupon_issue_publisher_capacity') == 128,
+                'Incorrect first send queue capacity')
+    values = {}
+    for cause in ('queued', 'inline', 'abandoned'):
+        value = lab.value(payload, 'mall_coupon_issue_publisher_actions_total', f'outcome="{cause}"')
+        lab.require(value is not None and value.is_integer() and value >= 0, 'Missing first send counters')
+        values['publisher_' + cause] = int(value)
+    count = lab.value(payload, 'mall_coupon_issue_publisher_delay_seconds_count')
+    elapsed = lab.value(payload, 'mall_coupon_issue_publisher_delay_seconds_sum')
+    depth = lab.value(payload, 'mall_coupon_issue_publisher_depth')
+    lab.require(count is not None and count.is_integer() and count >= 0 and elapsed is not None and elapsed >= 0
+                and depth is not None and depth.is_integer() and 0 <= depth <= 128, 'Missing first send timing')
+    values.update(publisher_started=int(count), publisher_wait_us=round(elapsed * 1000000), publisher_depth=int(depth))
+    return values
+
+
+def verify_publisher(delta, accepted):
+    queued = delta['publisher_queued']
+    lab.require(0 <= queued == delta['publisher_started'] and delta['publisher_inline'] >= 0
+                and queued + delta['publisher_inline'] == accepted
+                and delta['publisher_abandoned'] == delta['publisher_depth'] == 0,
+                'First sends do not reconcile after drain')
+    if accepted:
+        lab.require(queued > 0, 'Publisher was never used')
+
+
 def verify_dispatch(row, enabled):
     delta = row['delta']
     original = delta['dispatch_created']
@@ -275,7 +302,8 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
-            options.append('--mall.coupon.issue.reuse-created-dispatch=true')
+            options += ['--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
+                        '--mall.coupon.issue.first-send-capacity=128']
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')
         if self.snapshot_mode and service == 'coupon':
@@ -286,6 +314,7 @@ class ThreadExperiment(claims.ClaimRunner):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
             counters.update(dispatch_counters(coupon, True))
+            counters.update(publisher_counters(coupon))
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
         if self.ahead_mode:
@@ -337,6 +366,7 @@ class ThreadExperiment(claims.ClaimRunner):
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
                 verify_dispatch(row, True)
+                verify_publisher(row['delta'], row['accepted'])
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':

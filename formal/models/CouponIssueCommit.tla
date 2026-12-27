@@ -80,7 +80,10 @@ Dispatch(i) ==
 CanUseCreated(k, id, owner, alreadySent) ==
   /\ ~alreadySent /\ owner = k /\ k \in Issued
   /\ id = issuer[k] /\ id \in pending
+FirstSendRecoverable ==
+  \A id \in ById(issuer) : id \in pending \/ (id \in credited /\ id \in wallet)
 CommittedFirstSend ==
+  /\ FirstSendRecoverable
   /\ \A k \in Keys :
        /\ CanUseCreated(k, issuer[k], k, FALSE) = (k \in Issued /\ issuer[k] \in pending)
        /\ ~CanUseCreated(k, issuer[k], k, TRUE)

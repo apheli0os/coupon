@@ -6,6 +6,26 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_bounded_publisher_must_drain_and_account_for_synchronous_fallback(self):
+        report = ('mall_coupon_issue_publisher_capacity 128\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="queued"} 9\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="inline"} 1\n'
+                  'mall_coupon_issue_publisher_actions_total{outcome="abandoned"} 0\n'
+                  'mall_coupon_issue_publisher_delay_seconds_count 9\n'
+                  'mall_coupon_issue_publisher_delay_seconds_sum 0.123\n'
+                  'mall_coupon_issue_publisher_depth 0')
+        values = driver.publisher_counters(report)
+        driver.verify_publisher(values, 10)
+        self.assertEqual(123000, values['publisher_wait_us'])
+        for field in ('queued', 'started', 'inline', 'abandoned', 'depth'):
+            with self.assertRaises(RuntimeError):
+                driver.verify_publisher({**values, 'publisher_' + field: 7}, 10)
+        with self.assertRaises(RuntimeError):
+            driver.verify_publisher(dict(values, publisher_started=0, publisher_queued=0, publisher_inline=10), 10)
+        for bad in ('', report.replace('128', '127'), report.replace('depth 0', 'depth 129')):
+            with self.assertRaises(RuntimeError):
+                driver.publisher_counters(bad)
+
     def test_persistent_client_requires_one_complete_frame_before_the_deadline(self):
         pipe = Mock()
         with patch.object(driver.select, 'select', return_value=([pipe], [], [])), \

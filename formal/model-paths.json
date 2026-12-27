@@ -527,7 +527,11 @@
       "CouponTemplateBuckets",
       "CouponIssueCommit"
     ],
+    "service/impl/CouponInitialPublisher.java": [
+      "CouponInitialPublisher"
+    ],
     "service/impl/CouponIssueRequests.java": [
+      "CouponInitialPublisher",
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "ServiceAdmissionPolicy"
