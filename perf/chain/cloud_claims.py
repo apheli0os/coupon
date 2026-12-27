@@ -227,11 +227,22 @@ def direct_settings(batch):
 def window_miss(row):
     boundary = row.get('stop_at') or {}
     remaining = row['planned'] - row['launched']
-    return (row['stop'] == 'scheduler' and boundary.get('reason') == 'window_end'
-            and row['audited'] and not row['failures'] and row['peak'] < row.get('client_limit', WIDE_CLIENT)
-            and row['delay_ms'] <= 100 and row['delivered'] == row['accepted'] == row['launched']
-            and 0 < remaining == boundary.get('remaining') and remaining * 1000 <= 10 * row['rate']
-            and row['within_500ms'] * 100 >= row['launched'] * 99)
+    if not (row['stop'] == 'scheduler' and row['audited'] and not row['failures']
+            and row['peak'] < row.get('client_limit', WIDE_CLIENT) and row['delay_ms'] <= 100
+            and row['delivered'] == row['accepted'] == row['launched']
+            and row['within_500ms'] * 100 >= row['launched'] * 99):
+        return False
+    if 'writes' in row and row.get('scheduled_within_500ms', 0) * 100 < row['launched'] * 99:
+        return False
+    if boundary.get('reason') == 'window_end':
+        return 0 < remaining == boundary.get('remaining') and remaining * 1000 <= 10 * row['rate']
+    if boundary.get('reason') != 'late_write' or remaining != 0 or boundary.get('remaining') != 0:
+        return False
+    writes = row.get('writes') or {}
+    late = writes.get('past_end', 0)
+    return (writes.get('observed') == row['planned'] and writes.get('early') == 0
+            and 0 < late == boundary.get('past_end') and late * 1000 <= 10 * row['rate']
+            and -10000 <= writes.get('end_margin_us', 1) <= 0 and 0 <= writes.get('max_delay_us', -1) <= 100000)
 
 
 def sample_span(driver, seconds):
@@ -674,7 +685,7 @@ class ClaimRunner(lab.Runner):
         latest = self.data['stages'][-1]
         if passed or self.boundary_rechecks >= 2 or not window_miss(latest):
             return passed
-        latest['recheck'] = 'window_end'
+        latest['recheck'] = latest['stop_at']['reason']
         self.boundary_rechecks += 1
         time.sleep(6)
         return self.stage(kind, rate, seconds)

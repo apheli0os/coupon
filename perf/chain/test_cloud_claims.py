@@ -332,6 +332,32 @@ class ClaimTest(unittest.TestCase):
                         dict(stop_at={'reason': 'late'}), dict(planned=30010, stop_at={'reason': 'window_end', 'remaining': 11})):
             self.assertFalse(claims.window_miss(dict(edge, **changes)))
 
+    def test_late_socket_observation_is_only_retried_for_a_fully_credited_short_tail(self):
+        boundary = dict(reason='late_write', remaining=0, past_end=2)
+        writes = dict(observed=30000, early=0, past_end=2, end_margin_us=-125, max_delay_us=19376)
+        row = dict(planned=30000, launched=30000, accepted=30000, delivered=30000, failures={}, stop='scheduler',
+                   rate=1000, peak=464, delay_ms=13, audited=True, within_500ms=29757, scheduled_within_500ms=29757,
+                   writes=writes, stop_at=boundary)
+        self.assertTrue(claims.window_miss(row))
+        self.assertFalse(claims.qualified(row))
+        for changes in [dict(early=1), dict(observed=29999), dict(past_end=1), dict(end_margin_us=-10001),
+                        dict(end_margin_us=1), dict(max_delay_us=100001)]:
+            self.assertFalse(claims.window_miss(dict(row, writes=dict(writes, **changes))))
+        for changes in [dict(audited=False), dict(within_500ms=29699), dict(scheduled_within_500ms=29699),
+                        dict(accepted=29999), dict(failures={'timeout': 1}), dict(stop_at=dict(boundary, reason='inflight')),
+                        dict(stop_at=dict(boundary, past_end=11), writes=dict(writes, past_end=11))]:
+            self.assertFalse(claims.window_miss(dict(row, **changes)))
+        runner = claims.ClaimRunner.__new__(claims.ClaimRunner)
+        runner.boundary_rechecks = 1
+        runner.data = dict(stages=[row])
+        runner.stage = Mock(return_value=False)
+        with unittest.mock.patch.object(claims.time, 'sleep') as pause:
+            self.assertFalse(runner.measure_direct('probe', 1000, 30))
+            self.assertFalse(runner.measure_direct('probe', 1000, 30))
+        self.assertEqual('late_write', row['recheck'])
+        self.assertEqual(3, runner.stage.call_count)
+        pause.assert_called_once_with(6)
+
     def test_worker_configuration_and_activity_cannot_be_inferred_from_requested_arm(self):
         report = 'mall_coupon_issue_admission_workers 4.0\nmall_coupon_issue_admission_submitted_total 173'
         self.assertEqual(173, claims.verify_admission_arm(report, True))

@@ -234,7 +234,9 @@ jobs:
 
       - name: Verify environment isolation with mocked processes
         shell: pwsh
-        run: ./perf/chain/environment.test.ps1
+        run: |
+          ./perf/chain/ci-smoke-diagnostics.test.ps1
+          ./perf/chain/environment.test.ps1
 
       - name: Typecheck and build frontend
         working-directory: web

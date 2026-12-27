@@ -20,6 +20,7 @@ $env:KAFKA_CONCURRENCY = '8'
 $env:_JAVA_OPTIONS = '-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:ActiveProcessorCount=3'
 $state = & (Join-Path $PSScriptRoot 'state-path.ps1')
 $environment = Join-Path $PSScriptRoot 'environment.ps1'
+. (Join-Path $PSScriptRoot 'ci-smoke-diagnostics.ps1')
 $report = [ordered]@{
     run_id = $env:BENCH_RUN_KEY
     started_utc = [DateTime]::UtcNow.ToString('o')
@@ -235,6 +236,9 @@ try {
         'Smoke stages did not use distinct activities', 'Smoke evidence did not reconcile both stages'
     if ($safeReasons -ccontains $_.Exception.Message -or $_.Exception.Message -cmatch '^Docker exited with [0-9]+$') {
         $report.failure_reason = $_.Exception.Message
+        if ($report.phase -eq 'start_dependencies_and_applications' -and $_.Exception.Message -cmatch '^Docker exited with [0-9]+$') {
+            $report.startup_cause = Get-SmokeStartupCause -Lines $startup
+        }
     }
 } finally {
     if ($ownsState) {
