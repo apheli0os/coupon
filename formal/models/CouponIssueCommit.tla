@@ -77,6 +77,16 @@ Dispatch(i) ==
   /\ inFlight' = inFlight \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
 
+CanUseCreated(k, id, owner, alreadySent) ==
+  /\ ~alreadySent /\ owner = k /\ k \in Issued
+  /\ id = issuer[k] /\ id \in pending
+CommittedFirstSend ==
+  /\ \A k \in Keys :
+       /\ CanUseCreated(k, issuer[k], k, FALSE) = (k \in Issued /\ issuer[k] \in pending)
+       /\ ~CanUseCreated(k, issuer[k], k, TRUE)
+       /\ \A other \in Keys \ {k} : ~CanUseCreated(k, issuer[k], other, FALSE)
+  /\ \A k \in tx : ~CanUseCreated(k, hold[k], k, FALSE)
+
 BucketDispatch(k) ==
   /\ k \in Issued
   /\ Dispatch(issuer[k])

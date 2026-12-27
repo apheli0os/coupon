@@ -43,6 +43,7 @@ public final class CouponIssueMetrics {
         Gauge.builder("mall.coupon.issue.sample.duration.ms", this, view -> view.sampleDuration).register(registry);
         Gauge.builder("mall.coupon.issue.sample.timestamp.seconds", this, view -> view.sampledAt).register(registry);
         for (var outcome : List.of("accepted", "key_reused", "delivered", "replayed", "conflict", "dispatch_failed",
+                "dispatch_created", "dispatch_decoded",
                 "cleanup_failed", "recovery_error", "retry", "sampling_error", "reindexed", "throttled", "sentinel_rejected",
                 "linger_target", "linger_deadline", "linger_interrupted",
                 "admission_overflow", "admission_timeout", "admission_split", "admission_wallet_failed", "shard_failed",
@@ -102,6 +103,14 @@ public final class CouponIssueMetrics {
             clockAnomalies.get(anomaly).increment();
         }
         sampledAt = System.currentTimeMillis() / 1000;
+    }
+
+    void observeDispatchSource(boolean prepared) {
+        try {
+            record(prepared ? "dispatch_created" : "dispatch_decoded", 1);
+        } catch (RuntimeException unavailable) {
+            return;
+        }
     }
 
     public void record(String outcome, int size) {

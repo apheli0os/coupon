@@ -92,7 +92,12 @@ public class CouponIssueRequests {
             log.debug("Coupon issue accepted claimId={} origin={}", row.claimId(), row.traceId());
             try {
                 String key = Long.toString(row.claimId());
-                var message = snapshots.decode(row);
+                var message = decision.takeCreated();
+                boolean prepared = message != null;
+                if (!prepared) {
+                    message = snapshots.decode(row);
+                }
+                metrics.observeDispatchSource(prepared);
                 Integer partition = partitioning == null ? null : partitioning.partition(row);
                 var send = partition == null ? kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, key, message)
                         : kafka.send(CommonConstant.MQ_TOPIC_COUPON_ISSUE, partition, key, message);

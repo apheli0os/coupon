@@ -16,13 +16,13 @@ def verify_writes(row):
 
 class IssuerCheckout(lab.Runner):
     def __init__(self, stack, arm):
-        lab.require(arm in ('mapper', 'prepared', 'separate', 'combined'), 'Unknown issuer comparison')
-        preflight = arm in ('separate', 'combined')
+        lab.require(arm in ('mapper', 'prepared', 'separate', 'combined', 'issued'), 'Unknown issuer comparison')
+        preflight = arm in ('separate', 'combined', 'issued')
         super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
         self.prepared = arm != 'mapper'
         if preflight:
-            self.data['preflight_mode'] = arm
+            self.data['preflight_mode'] = 'combined' if arm == 'issued' else arm
 
     def service_options(self, service, name, port):
         base = super().service_options(service, name, port)
@@ -32,6 +32,9 @@ class IssuerCheckout(lab.Runner):
                 base += ['--mall.coupon.issue.batch-quota-read=true', '--mall.coupon.issue.optimistic-confirm=true',
                          '--mall.coupon.reconcile-bound-pages=true',
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
+            if self.data.get('issuer_sql') == 'issued':
+                base += ['--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.batch-linger-ms=12',
+                         '--mall.coupon.issue.batch-size=64', '--mall.coupon.issue.fetch-wait-ms=75']
         return base
 
     def counters(self):
@@ -45,6 +48,10 @@ class IssuerCheckout(lab.Runner):
             counts.update(claims.reconcile_scans(coupon))
             for name in ('batch_quota_read', 'optimistic_confirm'):
                 lab.require(lab.value(coupon, 'mall_coupon_issue_' + name) == 1, 'Unexpected protected quota mode')
+        if self.data['issuer_sql'] == 'issued':
+            counts.update(issuer.dispatch_counters(coupon, True))
+            claims.linger_observation(coupon, 12)
+            lab.require(lab.value(coupon, 'mall_coupon_issue_fetch_override_ms') == 75, 'Unexpected issue fetch wait')
         if self.prepared:
             counts['wallet_bound'] = bound
         return counts
@@ -53,6 +60,9 @@ class IssuerCheckout(lab.Runner):
         row = super().measure(index, kind, rate, seconds)
         if self.prepared:
             verify_writes(row)
+        if self.data.get('issuer_sql') == 'issued' and row['audit_passed']:
+            lab.require(row['delta']['dispatch_created'] == row['paid'] and row['delta']['dispatch_decoded'] == 0,
+                        'Paid checkout did not use the committed first send')
         if self.data.get('preflight_mode'):
             delta = row['delta']
             lab.require(delta['preflight_failed'] == 0, 'Unexpected protected preflight failure')
@@ -68,7 +78,7 @@ class IssuerCheckout(lab.Runner):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--arm', choices=('mapper', 'prepared', 'separate', 'combined'), required=True)
+    parser.add_argument('--arm', choices=('mapper', 'prepared', 'separate', 'combined', 'issued'), required=True)
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:

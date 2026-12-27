@@ -19,6 +19,7 @@ class BenchmarkProofTest(unittest.TestCase):
         for kind, duration in [('probe', 30), ('repeat', 60)]:
             n = duration * 2000
             self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True,
+                                            delta=dict(dispatch_created=n, dispatch_decoded=0),
                                             audited=True, failures={}, stop='', launched=n, accepted=n,
                                             delivered=n, planned=n, inventory=[n] * 4, redis=['0', str(n), '0'],
                                             within_500ms=n, scheduled_within_500ms=n,
@@ -48,6 +49,7 @@ class BenchmarkProofTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_sample({**self.data, key: bad}, self.revision, 2000)
         for key, bad in [('within_500ms', 118799), ('scheduled_within_500ms', 118799), ('delivered', 100),
+                         ('delta', dict(dispatch_created=119999, dispatch_decoded=1)),
                          ('stop', 'scheduler'), ('writes', dict(observed=120000, early=0, past_end=1)),
                          ('inventory', [120000, 120000, 119999, 120000])]:
             data = deepcopy(self.data)

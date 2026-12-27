@@ -6,6 +6,22 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_dispatch_must_match_created_tickets_without_replays(self):
+        text = ('mall_coupon_issue_reuse_created 1\n'
+                'mall_coupon_issue_operations_total{outcome="dispatch_created"} 120\n'
+                'mall_coupon_issue_operations_total{outcome="dispatch_decoded"} 0')
+        counters = driver.dispatch_counters(text, True)
+        row = dict(delta=dict(counters, accepted=120))
+        driver.verify_dispatch(row, True)
+        with self.assertRaises(RuntimeError):
+            driver.dispatch_counters(text, False)
+        with self.assertRaises(RuntimeError):
+            driver.dispatch_counters(text.splitlines()[0], True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_dispatch(row, False)
+        with self.assertRaises(RuntimeError):
+            driver.verify_dispatch(dict(delta=dict(counters, accepted=119)), True)
+
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))

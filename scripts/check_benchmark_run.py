@@ -38,6 +38,8 @@ def verify_sample(data, revision, target, wait=0):
         require(len(rows) == 1, 'Missing successful target window')
         row = rows[0]
         total = target * seconds
+        require(row['delta']['dispatch_created'] == total and row['delta']['dispatch_decoded'] == 0,
+                'First sends did not match the new issuance path')
         require(not row['stop'] and row['launched'] == row['accepted'] == row['delivered'] == row['planned'] == total
                 and row['writes']['observed'] == total and row['writes']['early'] == row['writes']['past_end'] == 0
                 and row['inventory'] == [total] * 4 and list(map(int, row['redis'])) == [0, total, 0]

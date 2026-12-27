@@ -6,6 +6,28 @@ import cloud_issuer_checkout as journey
 
 
 class IssuerCheckoutTest(unittest.TestCase):
+    def test_post_benchmark_application_settings_preserve_gateway_and_payment_protection(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.lanes = 1
+        runner.prepared = True
+        runner.data = dict(workload='warmed', buckets=1, issuer_sql='issued', preflight_mode='combined')
+        for service in lab.PORTS:
+            flags = runner.service_options(service, service, lab.PORTS[service])
+            if service == 'coupon':
+                self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
+                self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
+                self.assertIn('--mall.coupon.issue.combined-preflight=true', flags)
+                self.assertNotIn('--mall.coupon.issue.max-inflight=2147483647', flags)
+            else:
+                self.assertEqual(lab.flags(service, 1, 1), flags)
+        delta = dict(wallet_bound=7, ledger_inserts=7, dispatch_created=7, dispatch_decoded=0, preflight_failed=0)
+        row = dict(audit_passed=True, paid=7, delta=delta)
+        with patch.object(lab.Runner, 'measure', return_value=row):
+            self.assertIs(runner.measure(1, 'probe', 10, 30), row)
+            delta['dispatch_created'] = 6
+            with self.assertRaises(RuntimeError):
+                runner.measure(1, 'probe', 10, 30)
+
     def test_only_coupon_service_changes_and_controls_keep_ordinary_limits(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 8

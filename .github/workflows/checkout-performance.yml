@@ -45,6 +45,8 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
+            contains(github.event.pull_request.body, '[checkout-issuer-verified]') &&
+            '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
             inputs.mode == 'claims-fast' &&
             '[{"mode":"claims-fast","lanes":1}]' ||
             (inputs.mode == 'claims-continuity' || contains(github.event.pull_request.body, '[checkout-claims-continuity]')) &&
@@ -385,6 +387,7 @@ jobs:
             prepared-first) arms=(prepared mapper) ;;
             separate-first) arms=(separate combined) ;;
             combined-first) arms=(combined separate) ;;
+            issued) arms=(issued) ;;
             *) exit 2 ;;
           esac
           second=false

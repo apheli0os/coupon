@@ -60,6 +60,24 @@ def require_target(data, target):
                     'Scheduled wallet objective missed')
 
 
+def dispatch_counters(payload, enabled):
+    lab.require(lab.value(payload, 'mall_coupon_issue_reuse_created') == int(enabled), 'Unexpected first send mode')
+    counters = {}
+    for name in ('dispatch_created', 'dispatch_decoded'):
+        count = lab.value(payload, 'mall_coupon_issue_operations_total', f'outcome="{name}"')
+        lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing initial dispatch evidence')
+        counters[name] = int(count)
+    return counters
+
+
+def verify_dispatch(row, enabled):
+    delta = row['delta']
+    original = delta['dispatch_created']
+    decoded = delta['dispatch_decoded']
+    lab.require(original + decoded == delta['accepted'], 'First sends do not match the accepted issues')
+    lab.require((decoded if enabled else original) == 0, 'Unexpected first dispatch source')
+
+
 def record_writes(row, driver, mode):
     writes = driver.get('writes', {})
     count = len(driver['samples'])
@@ -229,6 +247,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.preflight_mode and service == 'coupon':
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
+        if self.data.get('issuer_target') and service == 'coupon':
+            options.append('--mall.coupon.issue.reuse-created-dispatch=true')
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')
         if self.snapshot_mode and service == 'coupon':
@@ -237,6 +257,8 @@ class ThreadExperiment(claims.ClaimRunner):
 
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
+        if self.data.get('issuer_target'):
+            counters.update(dispatch_counters(coupon, True))
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
         if self.ahead_mode:
@@ -270,6 +292,8 @@ class ThreadExperiment(claims.ClaimRunner):
         passed = super().audit_claims(row, first, driver, template)
         if self.pacing:
             record_writes(row, driver, self.pacing)
+        if passed and self.data.get('issuer_target') and not row.get('stop'):
+            verify_dispatch(row, True)
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
