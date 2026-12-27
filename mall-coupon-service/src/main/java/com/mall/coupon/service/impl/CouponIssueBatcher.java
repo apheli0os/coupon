@@ -30,7 +30,6 @@ public final class CouponIssueBatcher {
     private final CouponIssueLedger ledger;
     private final CouponIssueMetrics metrics;
     private final int batchSize;
-    private static final int EARLY_WAKE_SIZE = 8;
     private final int maxInflight;
     private final int wakeSize;
     private final long queueTimeoutNanos;
@@ -44,11 +43,17 @@ public final class CouponIssueBatcher {
 
     private record LaneKey(long template, int bucket) { }
 
+    public CouponIssueBatcher(CouponIssueLedger ledger, CouponIssueMetrics metrics,
+                              int batchSize, int maxInflight, long queueTimeoutMillis) {
+        this(ledger, metrics, batchSize, maxInflight, queueTimeoutMillis, 8);
+    }
+
     @Autowired
     public CouponIssueBatcher(CouponIssueLedger ledger, CouponIssueMetrics metrics,
                               @Value("${mall.coupon.issue.batch-size:32}") int batchSize,
                               @Value("${mall.coupon.issue.max-inflight:128}") int maxInflight,
-                              @Value("${mall.coupon.issue.queue-timeout-ms:2000}") long queueTimeoutMillis) {
+                              @Value("${mall.coupon.issue.queue-timeout-ms:2000}") long queueTimeoutMillis,
+                              @Value("${mall.coupon.issue.batch-wake-size:8}") int batchWakeSize) {
         if (batchSize < 1 || maxInflight < 1 || queueTimeoutMillis < 1) {
             throw new IllegalArgumentException("Coupon admission limits must be positive");
         }
@@ -56,7 +61,10 @@ public final class CouponIssueBatcher {
         this.metrics = metrics;
         this.batchSize = batchSize;
         this.maxInflight = maxInflight;
-        this.wakeSize = Math.min(EARLY_WAKE_SIZE, Math.min(batchSize, maxInflight));
+        if (batchWakeSize < 2) {
+            throw new IllegalArgumentException("Expected at least two requests for early wake");
+        }
+        this.wakeSize = Math.min(batchWakeSize, Math.min(batchSize, maxInflight));
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
     }
 
@@ -85,6 +93,7 @@ public final class CouponIssueBatcher {
             throw new IllegalArgumentException("Coupon batch linger must be 0..50 ms and below the queue timeout");
         }
         lingerNanos = nanos;
+        registry.gauge("mall.coupon.issue.batch.wake.size", this, batcher -> batcher.wakeSize);
         registry.gauge("mall.coupon.issue.admission.capacity", this, batcher -> batcher.maxInflight);
         registry.gauge("mall.coupon.issue.admission.active", this, CouponIssueBatcher::inflight);
         registry.gauge("mall.coupon.issue.admission.peak", this, CouponIssueBatcher::peakInflight);

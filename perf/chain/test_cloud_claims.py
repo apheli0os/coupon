@@ -20,6 +20,35 @@ class ClaimTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 claims.reconcile_scans(invalid)
 
+    def test_late_receipts_are_classified_per_buyer_without_adding_percentiles(self):
+        samples = [[10 + i, i * 500, i * 500 + 20, str(20 + i)] for i in range(5)]
+        spans = [(500, 0), (501, 22), (20, 501), (501, 501), (300, 201)]
+        entries = [[10 + i, 20 + i, 10000 + i * 500 + a, 10000 + i * 500 + a + b]
+                   for i, (a, b) in enumerate(spans)]
+        result = claims.confirmation_tail(10, 10000, samples, list(reversed(entries)))
+        self.assertEqual(result, dict(admission_only=1, delivery_only=1, both=1, combined=1,
+                                      seconds_with_late_arrivals=3, worst_second_count=2))
+        self.assertEqual(claims.confirmation_tail(10, 10000, samples, [])['worst_second_count'], 0)
+        self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
+        self.assertEqual(self.row['confirmation_tail']['delivery_only'], 1)
+        self.assertEqual(self.row['within_500ms'], 1)
+
+    def test_timeline_uses_the_buyer_start_for_latency_and_event_time_for_backlog(self):
+        self.driver['writes'] = {'pacing': 'tick'}
+        self.driver['samples'] = [[1, 998.5, 1050, '9'], [2, 1100, 1120, '8']]
+        self.entries = [[2, 8, 101109, 101600], [1, 9, 100999, 102100]]
+        self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
+        timeline = self.row['timeline']
+        self.assertEqual([1, 1, 0], [s['sent'] for s in timeline])
+        self.assertEqual([1, 1, 0], [s['registered'] for s in timeline])
+        self.assertEqual([0, 1, 1], [s['credited'] for s in timeline])
+        self.assertEqual([1, 1, 0], [s['pending_end'] for s in timeline])
+        self.assertEqual([1, 0, 0], [s['late'] for s in timeline])
+        self.assertEqual([1101.5, 500, None], [s['total_p99'] for s in timeline])
+        self.assertEqual(0.5, timeline[0]['admission_p99'])
+        self.assertEqual(1101, timeline[0]['delivery_p99'])
+        self.assertFalse(any('user' in s or 'id' in s or 'delays' in s for s in timeline))
+
     def test_window_and_confirmation_differ(self):
         self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
         self.assertEqual(self.row['window_accepts'], 2)

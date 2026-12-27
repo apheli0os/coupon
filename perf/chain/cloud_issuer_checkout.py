@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import cloud_checkout as lab
 import cloud_claims as claims
+import cloud_expiry
 import cloud_issuer_threads as issuer
 
 
@@ -15,11 +16,18 @@ def verify_writes(row):
 
 
 class IssuerCheckout(lab.Runner):
-    def __init__(self, stack, arm):
+    def __init__(self, stack, arm, profile='64x128', wait_ms=12):
+        lab.require(wait_ms in (0, 12), 'Unsupported issuer wait')
+        lab.require(profile in ('64x128', '64x256', '128x256') and (arm == 'issued' or profile == '64x128'),
+                    'Unsupported protected profile')
         lab.require(arm in ('mapper', 'prepared', 'separate', 'combined', 'issued'), 'Unknown issuer comparison')
         preflight = arm in ('separate', 'combined', 'issued')
         super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
+        if arm == 'issued':
+            self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
+            self.data['issuer_initial_mib'] = 384
+        self.data.update(issuer_profile=profile, issuer_wait_ms=wait_ms)
         self.prepared = arm != 'mapper'
         if preflight:
             self.data['preflight_mode'] = 'combined' if arm == 'issued' else arm
@@ -33,12 +41,16 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.reconcile-bound-pages=true',
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
-                base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG, '--server.tomcat.threads.max=128', '--mall.coupon.issue.read-ahead=true',
+                width, threads = self.data['issuer_profile'].split('x')
+                base.append('--spring.kafka.producer.compression-type=lz4')
+                base.append('--mall.coupon.issue.batch-wake-size=' + str(issuer.ISSUER_WAKE_SIZE))
+                base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG,
+                         '--server.tomcat.threads.max=' + threads, '--mall.coupon.issue.read-ahead=true',
                          '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                          '--mall.coupon.issue.reuse-verified-snapshots=true',
                          '--mall.coupon.issue.prepared-delivery-read=true',
-                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.batch-linger-ms=12',
-                         '--mall.coupon.issue.batch-size=64', '--mall.coupon.issue.fetch-wait-ms=75']
+                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.batch-linger-ms=' + str(self.data['issuer_wait_ms']),
+                         '--mall.coupon.issue.batch-size=' + width, '--mall.coupon.issue.fetch-wait-ms=75']
         return base
 
     def counters(self):
@@ -58,7 +70,7 @@ class IssuerCheckout(lab.Runner):
             counts['delivery_reads'] = issuer.delivery_reads(coupon)
             counts.update(issuer.snapshot_counters(coupon, 'reuse'))
             counts.update(issuer.ahead_counters(coupon, 'ahead'))
-            claims.linger_observation(coupon, 12)
+            claims.linger_observation(coupon, self.data['issuer_wait_ms'])
             issuer.verify_issuer_fetch(coupon)
         if self.prepared:
             counts['wallet_bound'] = bound
@@ -91,13 +103,19 @@ class IssuerCheckout(lab.Runner):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--wait-ms', type=int, choices=(0, 12), default=12)
+    parser.add_argument('--profile', choices=('64x128', '64x256', '128x256'), default='64x128')
     parser.add_argument('--arm', choices=('mapper', 'prepared', 'separate', 'combined', 'issued'), required=True)
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = IssuerCheckout(stack, args.arm)
+        runner = IssuerCheckout(stack, args.arm, args.profile, args.wait_ms)
         try:
             runner.run()
+            if args.arm == 'issued':
+                runner.data['issuer_logs'] = issuer.observe_segments(runner.name, 'lz4')
+                runner.save()
+                cloud_expiry.observe_returns(runner)
         except Exception as error:
             runner.data['passed'] = False
             runner.diagnostics()

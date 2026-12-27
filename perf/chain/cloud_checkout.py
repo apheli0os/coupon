@@ -500,6 +500,34 @@ def replica_evidence(rows, watch):
     return True
 
 
+def issuer_heap_args(data, service):
+    initial = data.get('issuer_initial_mib', 128) if service == 'coupon' else 128
+    require(type(initial) is int and initial in (128, 384)
+            and (initial == 128 or data.get('issuer_sql') == 'issued' or data.get('issuer_target')),
+            'Unexpected initial issuer heap')
+    return [f'-Xms{initial}m', '-Xmx384m']
+
+
+def issuer_heap_limits(flags, initial):
+    result = {}
+    for label in ('InitialHeapSize', 'MaxHeapSize'):
+        values = re.findall(r'(?:^|\s)-XX:' + label + r'=(\d+)(?=\s|$)', flags)
+        require(len(values) == 1, 'Missing JVM heap measurements')
+        result[label] = int(values[0])
+    require(result['InitialHeapSize'] == initial * 1024**2 and result['MaxHeapSize'] == 384 * 1024**2,
+            'Unexpected runtime heap sizes')
+    return result
+
+
+def issuer_redo_options(data):
+    if 'issuer_redo_mib' not in data:
+        return []
+    size = data['issuer_redo_mib']
+    require(type(size) is int and size in (100, 512)
+            and (data.get('issuer_sql') == 'issued' or data.get('issuer_target')), 'Unsafe redo comparison')
+    return [f'--innodb-redo-log-capacity={size}M']
+
+
 class Runner:
     def __init__(self, stack, lanes, mode):
         self.stack = stack
@@ -578,7 +606,8 @@ class Runner:
         self.mysql = self.start('mysql', 'mysql:8.0', f'{MYSQL_PORT}:3306',
                                 dict(MYSQL_ROOT_PASSWORD=self.password, MYSQL_ROOT_HOST='%', TZ='Asia/Shanghai'),
                                 '--default-time-zone=+08:00', '--innodb-buffer-pool-size=256M', '--sync-binlog=1',
-                                '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog')
+                                '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog',
+                                *issuer_redo_options(self.data))
         self.redis = self.start('redis', 'redis:7.2-alpine', f'{REDIS_PORT}:6379', {}, 'redis-server', '--appendonly', 'yes',
                                 '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction')
         cluster = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode().rstrip('=')
@@ -592,6 +621,11 @@ class Runner:
                 return False
         until(mysql_ready, 90, 'MySQL unavailable')
         self.sql((ROOT / 'sql/init.sql').read_text(encoding='utf8'))
+        if 'issuer_redo_mib' in self.data:
+            capacity = self.sql("SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'").split()
+            require(len(capacity) == 2 and int(capacity[1]) == self.data['issuer_redo_mib'] * 1024**2,
+                    'InnoDB redo capacity was not applied')
+            self.data['issuer_redo_bytes'] = int(capacity[1])
         durability = self.sql('SELECT @@log_bin,@@sync_binlog,@@innodb_flush_log_at_trx_commit,@@innodb_doublewrite')
         require(durability in ('1\t1\t1\tON', '1\t1\t1\t1'), 'Unexpected MySQL durability')
         redis_info = execute(['docker', 'exec', self.redis, 'redis-cli', 'CONFIG', 'GET', 'appendonly', 'appendfsync']).splitlines()
@@ -661,7 +695,7 @@ class Runner:
             options.append('--mall.order.payment.merchant-merge-poll=' + str(self.data['merge_merchant_poll']).lower())
             if self.measure_stages:
                 options.append('--mall.order.db-observation.enabled=true')
-        cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+        cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, *issuer_heap_args(self.data, service), '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *options]
         app = subprocess.Popen(cmd, cwd=work, env=self.app_environment, stdout=output, stderr=subprocess.STDOUT)
@@ -672,6 +706,9 @@ class Runner:
             self.check_apps()
             return json.loads(fetch(port, 'health'))['status'] == 'UP'
         until(healthy, 100, 'Application not healthy')
+        if service == 'coupon' and 'issuer_initial_mib' in self.data:
+            flags = execute(['jcmd', str(app.pid), 'VM.flags'])
+            self.data['issuer_heap'] = issuer_heap_limits(flags, self.data['issuer_initial_mib'])
 
     def withdraw_replica(self, row):
         self.phase('withdraw second order instance')

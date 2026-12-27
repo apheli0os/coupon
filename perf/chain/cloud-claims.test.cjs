@@ -1,9 +1,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
+
+test('a continuous session only uses the fixed local port for its own stack', () => {
+  assert.ok(sessionEndpoint('false', '23180', 23181));
+  assert.ok(sessionEndpoint('true', '24180', 24181));
+  for (const args of [['false', '23180', 24181], ['true', '24180', 23181], ['true', '23180', 23181],
+    ['true', '24180', 24180], ['yes', '24180', 24181], ['false', '23181', 23182]]) {
+    assert.equal(sessionEndpoint(...args), false);
+  }
+});
 
 test('the persistent direct driver drains each cohort and never reuses a buyer range', async () => {
   const trace = [];

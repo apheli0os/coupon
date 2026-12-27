@@ -12,8 +12,12 @@ class BenchmarkProofTest(unittest.TestCase):
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
         self.data = dict(revision=self.revision, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
-                         snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128,
-                         requested_sql_cache_limit=8192, issue_fetch_min_bytes=32768, fetch_ms=75,
+                         snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
+                         issuer_codec='lz4', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
+                             partition_bytes=[10000] * 8, bytes_per_replica=80000, total_bytes=240000),
+                         issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
+                         issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
+                         batch_wake_size=8, second_stack=False, requested_sql_cache_limit=8192, issue_fetch_min_bytes=32768, fetch_ms=75,
                          guards=dict(enforced=None, concurrency=2147483647),
                          durability=dict(mysql=['1', '1', '1', 'ON'], redis='AOF everysec', acks='all', min_isr=2, replicas=3),
                          stages=[])
@@ -22,6 +26,7 @@ class BenchmarkProofTest(unittest.TestCase):
             self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True,
                                             admission_before=dict(threads=128), admission_after=dict(threads=128),
                                             client_limit=1536, delta=dict(dispatch_created=n, dispatch_decoded=0,
+                                                                         admission_sum=n, admission_count=n//40,
                                                                          delivery_reads=n, snapshot_verified=n, snapshot_decoded=0,
                                                                          publisher_queued=n, publisher_started=n,
                                                                          publisher_inline=0, publisher_abandoned=0, publisher_depth=0,
@@ -48,9 +53,27 @@ class BenchmarkProofTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_sample(dict(enabled, qualified_waits=0), self.revision, 2000, 12)
 
+    def test_approved_width_has_to_match_runtime_workers_and_prefetched_groups(self):
+        sample = deepcopy(self.data)
+        sample.update(direct_batch=128, servlet_limit=256)
+        for r in sample['stages']:
+            r['admission_before']['threads'] = r['admission_after']['threads'] = 256
+            r['delta'].update(ahead_used=128, ahead_started=128)
+        verify_sample(sample, self.revision, 2000, 0, '128x256')
+        for profile in ('64x128', '64x256', '128x128'):
+            with self.assertRaises(ValueError):
+                verify_sample(sample, self.revision, 2000, 0, profile)
+        sample['stages'][-1]['delta']['ahead_used'] = 64
+        with self.assertRaises(ValueError):
+            verify_sample(sample, self.revision, 2000, 0, '128x256')
+
     def test_rejects_missing_durability_short_only_or_late_credit(self):
         verify_sample(self.data, self.revision, 2000)
         for key, bad in [('stages', self.data['stages'][:1]), ('passed', False), ('issuer_target', 1600),
+                         ('issuer_codec', 'none'), ('issuer_logs', dict(self.data['issuer_logs'], total_bytes=80000)),
+                         ('issuer_heap', {}), ('issuer_initial_mib', 128),
+                         ('issuer_control', 'redo'), ('issuer_redo_bytes', 100 * 1024**2),
+                         ('batch_wake_size', 24), ('second_stack', True),
                          ('issue_fetch_min_bytes', 16384), ('fetch_ms', 125),
                          ('requested_sql_cache_limit', 2048), ('confirmed_rate', 1600), ('durability', dict(self.data['durability'], replicas=1))]:
             with self.assertRaises(ValueError):

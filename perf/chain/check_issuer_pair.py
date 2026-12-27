@@ -1,0 +1,80 @@
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def require(valid, message):
+    if not valid:
+        raise ValueError(message)
+
+
+def check_arm(data, sha, target, wait, profile, reference, comparison='wake'):
+    require(comparison in ('wake', 'redo', 'heap', 'compression'), 'Unknown paired measurement')
+    control = comparison if reference else 'none'
+    expected = 'none' if control == 'compression' else 'lz4'
+    require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
+    initial = 128 if control == 'heap' else 384
+    require(data['issuer_initial_mib'] == initial and data.get('issuer_heap') == dict(
+        InitialHeapSize=initial * 1024**2, MaxHeapSize=384 * 1024**2), 'Incorrect heap evidence')
+    redo = 100 if control == 'redo' else 512
+    require(data['issuer_control'] == control and data['issuer_redo_mib'] == redo
+            and data['issuer_redo_bytes'] == redo * 1024**2, 'Unexpected measured redo capacity')
+    require(profile in ('64x128', '64x256', '128x256'), 'Unexpected issuer profile')
+    width, threads = map(int, profile.split('x'))
+    prefix = 'reference' if reference else 'fast'
+    require(data['revision'] == sha and data['variant'] == f'{prefix}-{target}'
+            and data['second_stack'] is reference and data['phase'] == 'finished'
+            and data['batch_wake_size'] == (24 if control == 'wake' else 8)
+            and data['issuer_target'] == target and data['linger_ms'] == wait
+            and data['workload'] == 'claims' and data['limit_arm'] == 'direct'
+            and data['guards'] == dict(enforced=None, concurrency=2147483647)
+            and data['direct_batch'] == width and data['servlet_limit'] == threads,
+            'Incorrect profile or incomplete issuer experiment')
+    require(data['stages'] and data['stages'][0]['kind'] == 'warmup', 'Missing warmup')
+    for row in data['stages']:
+        n = row['delivered']
+        require(row['audited'] and row['inventory'] == [row['planned'], n, n, n]
+                and list(map(int, row['redis'])) == [row['planned'] - n, n, 0]
+                and n == row['accepted'] + row['unacknowledged']
+                and row['launched'] == row['accepted'] + sum(row['failures'].values()),
+                'Unresolved coupon accounting')
+        require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
+                and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
+                'Unexpected client or server limits')
+        timeline = row['timeline']
+        require(sum(t['sent'] for t in timeline) == row['launched']
+                and sum(t['late'] for t in timeline) == n - row['within_500ms']
+                and sum(t['registered'] for t in timeline) == sum(t['credited'] for t in timeline) == n
+                and all(t['pending_end'] >= 0 for t in timeline)
+                and (not timeline or timeline[-1]['pending_end'] == 0), 'Timeline totals differ from receipts')
+
+
+def compare(candidate, reference):
+    for field in ('revision', 'cpu_set', 'cpus', 'machine', 'java', 'processors_per_service', 'durability',
+                  'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'buckets', 'pacing',
+                  'fetch_ms', 'issue_fetch_min_bytes', 'requested_sql_cache_limit', 'preflight_mode',
+                  'snapshot_mode', 'lock_plan', 'ahead_mode', 'assignment', 'application_compilation_flags'):
+        require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
+
+
+def main(phase):
+    require(phase in ('before', 'after'), 'Unknown comparison step')
+    sha = os.environ['GITHUB_SHA']
+    target = int(os.environ['ISSUER_TARGET'])
+    wait = int(os.environ['ISSUER_WAIT_MS'])
+    arm = os.environ['ISSUER_PROFILE']
+    control = os.environ['ISSUER_CONTROL']
+    require(wait == 12, 'The issuer comparison needs a positive wait budget')
+    root = Path('target')
+    candidate = json.loads((root / f'claims-fast-{target}.json').read_text(encoding='utf8'))
+    check_arm(candidate, sha, target, wait, arm, False, control)
+    if phase == 'after':
+        reference = json.loads((root / f'claims-reference-{target}.json').read_text(encoding='utf8'))
+        check_arm(reference, sha, target, wait, arm, True, control)
+        compare(candidate, reference)
+        print('Verified same-runner issuer comparison', control, arm)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])

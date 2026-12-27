@@ -11,11 +11,15 @@ from pathlib import Path
 
 import cloud_checkout as lab
 import cloud_claims as claims
+import cloud_profile as profile
 
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+ISSUER_REDO_MIB = 512
+ISSUER_WAKE_SIZE = 8
+REFERENCE_WAKE_SIZE = 24
 ISSUER_FETCH_MIN_BYTES = 32768
 ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
 ISSUER_CACHE_LIMIT = 8192
@@ -74,14 +78,59 @@ def tcp_delta(before, after):
     return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
 
 
+ISSUER_LOG_STATS = r"""
+for part in 0 1 2 3 4 5 6 7; do
+  for segment in /tmp/kraft-combined-logs/coupon-issue-v2-"$part"/[0-9]*.log; do
+    if test ! -s "$segment"; then continue; fi
+    bytes=$(stat -c '%s' "$segment")
+    header=$(od -An -tu1 -j 16 -N 7 "$segment")
+    set -- $header
+    test "$#" = 7
+    printf '%s %s %s %s\n' "$part" "$bytes" "$1" "$(($7 & 7))"
+  done
+done
+"""
+
+
+def log_sizes(raw, codec):
+    lab.require(codec in ('none', 'lz4'), 'Unexpected Kafka compression')
+    expected = 3 if codec == 'lz4' else 0
+    sizes = [0] * 8
+    for line in raw.splitlines():
+        fields = line.split()
+        lab.require(len(fields) == 4 and all(v.isascii() and v.isdigit() for v in fields), 'Invalid local segment report')
+        part, size, magic, compression = map(int, fields)
+        lab.require(part in range(8) and size >= 61 and magic == 2 and compression == expected,
+                    'Unexpected topic record batch header')
+        sizes[part] += size
+    lab.require(min(sizes) > 0, 'Missing populated issuer partition')
+    return sizes
+
+
+def observe_segments(name, codec):
+    lab.check_host()
+    sizes = [log_sizes(lab.execute(['docker', 'exec', name + '-' + str(node), 'sh', '-ec', ISSUER_LOG_STATS]), codec)
+             for node in (1, 2, 3)]
+    lab.require(sizes[0] == sizes[1] == sizes[2], 'Issuer log replica sizes do not match at drain')
+    return dict(codec=codec, partitions=8, replicas=3, partition_bytes=sizes[0],
+                bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = fast_rates(target)
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
-    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
+    prefix = 'reference' if lab.SECOND_STACK else 'fast'
+    control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
+    lab.require(control in ('wake', 'redo', 'heap', 'compression') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
+    runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
-                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES)
+                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
+                       issuer_codec='none' if control == 'compression' else 'lz4',
+                       issuer_initial_mib=128 if control == 'heap' else 384,
+                       issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
+                       batch_wake_size=REFERENCE_WAKE_SIZE if control == 'wake' else ISSUER_WAKE_SIZE)
 
 
 def require_target(data, target):
@@ -103,7 +152,8 @@ def dispatch_counters(payload, enabled):
     return counters
 
 
-def verify_issuer_fetch(payload):
+def verify_issuer_fetch(payload, wake=ISSUER_WAKE_SIZE):
+    lab.require(lab.value(payload, 'mall_coupon_issue_batch_wake_size') == wake, 'Unexpected early wake size')
     lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
                 and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
                 'Unexpected coupon fetch minimum or deadline')
@@ -184,15 +234,16 @@ def ahead_counters(payload, mode):
     return result
 
 
-def verify_ahead(row):
+def verify_ahead(row, batch=64):
+    lab.require(batch in (64, 128), 'Invalid read-ahead width')
     delta = row['delta']
     started, used = delta['ahead_started'], delta['ahead_used']
     lab.require(delta['ahead_unavailable'] == 0 and 0 <= used <= started and used <= delta['preflight_fresh']
-                and all(delta['ahead_' + k] % 64 == 0 for k in ('started', 'skipped', 'used')),
+                and all(delta['ahead_' + k] % batch == 0 for k in ('started', 'skipped', 'used')),
                 'Speculative reads do not match complete admission batches')
     if used:
         timing = row['timers'].get('mall_coupon_issue_wait:admission_ahead', {})
-        lab.require(timing.get('count', 0) * 64 >= used, 'Missing prefetched batch timer')
+        lab.require(timing.get('count', 0) * batch >= used, 'Missing prefetched batch timer')
 
 
 def preflight_counters(payload, mode):
@@ -262,11 +313,89 @@ def read_process(path):
     return fields
 
 
-def observe(stop, path):
+COMMIT_COUNTERS = b'''SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED),COUNT_STAR,SUM_TIMER_WAIT,
+    (SELECT COALESCE(SUM(SUM_TIMER_WRITE),0) FROM performance_schema.file_summary_by_event_name
+        WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog')),
+    (SELECT COALESCE(SUM(SUM_TIMER_MISC),0) FROM performance_schema.file_summary_by_event_name
+        WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog'))
+    ,counters.*
+    FROM performance_schema.events_statements_summary_global_by_event_name
+    CROSS JOIN (SELECT
+        MAX(IF(VARIABLE_NAME='Innodb_redo_log_current_lsn', VARIABLE_VALUE, NULL)) AS log_lsn,
+        MAX(IF(VARIABLE_NAME='Innodb_redo_log_checkpoint_lsn', VARIABLE_VALUE, NULL)) AS checkpoint_lsn,
+        MAX(IF(VARIABLE_NAME='Innodb_buffer_pool_pages_dirty', VARIABLE_VALUE, NULL)) AS dirty_pages,
+        MAX(IF(VARIABLE_NAME='Innodb_data_written', VARIABLE_VALUE, NULL)) AS engine_written,
+        MAX(IF(VARIABLE_NAME='Innodb_buffer_pool_wait_free', VARIABLE_VALUE, NULL)) AS wait_free,
+        MAX(IF(VARIABLE_NAME='Innodb_log_waits', VARIABLE_VALUE, NULL)) AS log_waits
+        FROM performance_schema.global_status
+        WHERE VARIABLE_NAME IN ('Innodb_redo_log_current_lsn','Innodb_redo_log_checkpoint_lsn',
+              'Innodb_buffer_pool_pages_dirty','Innodb_data_written','Innodb_buffer_pool_wait_free','Innodb_log_waits')
+    ) AS counters WHERE EVENT_NAME='statement/sql/commit';\n'''
+
+
+def read_commits(client):
+    lab.require(client.poll() is None, 'MySQL counter connection exited')
+    begin = time.monotonic_ns()
+    lab.require(client.stdin.write(COMMIT_COUNTERS) == len(COMMIT_COUNTERS), 'MySQL observation interrupted')
+    reply = receive_cohort(client.stdout, 4).strip().split('\t')
+    lab.require(len(reply) == 11 and all(v.isascii() and v.isdigit() for v in reply), 'Malformed MySQL observation')
+    return (*map(int, reply), round((time.monotonic_ns() - begin) / 1000000, 3))
+
+
+def commit_intervals(samples, start, end):
+    points = [v['commits'] for _, v in samples if 'commits' in v]
+    result = []
+    for a, b in zip(points, points[1:]):
+        if a[0] >= end or b[0] <= start:
+            continue
+        lab.require(b[0] > a[0] and all(b[i] >= a[i] for i in range(1, 5)), 'MySQL observation reset')
+        lab.require(b[5] >= b[6] and all(b[i] >= a[i] for i in (5, 6, 8, 9, 10)), 'InnoDB counter reset')
+        count = b[1] - a[1]
+        elapsed = (b[2] - a[2]) / 1e9
+        result.append(dict(from_ms=a[0] - start, to_ms=b[0] - start, commits=count,
+                           commit_ms=round(elapsed, 3), mean_ms=round(elapsed / count, 3) if count else None,
+                           log_write_ms=round((b[3] - a[3]) / 1e9, 3), log_misc_ms=round((b[4] - a[4]) / 1e9, 3),
+                           redo_bytes=b[5] - a[5], checkpoint_bytes=b[6] - a[6],
+                           checkpoint_age_bytes=b[5] - b[6], dirty_pages=b[7], written_bytes=b[8] - a[8],
+                           buffer_waits=b[9] - a[9], log_waits=b[10] - a[10], observation_ms=b[11]))
+    return result
+
+
+def observe(stop, path, processes=None, client=None):
     readings = []
+    sample_at = 0
     while not stop.wait(.25):
-        readings.append((time.time_ns() // 1_000_000, read_process(path)))
+        values = read_process(path)
+        if processes:
+            values.update(cpu=lab.cpu_ticks(), cores=profile.cpu_snapshot(processes))
+        at = time.time_ns() // 1_000_000
+        if client is not None and at >= sample_at:
+            values['commits'] = read_commits(client)
+            sample_at = at + 1000
+        readings.append((at, values))
     return readings
+
+
+def host_intervals(samples, start, end, servers):
+    groups = {}
+    for stamp, record in samples:
+        if start <= stamp < end and 'cpu' in record:
+            groups.setdefault((stamp - start) // 1000, []).append((stamp, record))
+    result = []
+    for second, values in sorted(groups.items()):
+        if len(values) < 2:
+            continue
+        when, first = values[0]
+        until, last = values[-1]
+        cpu = lab.busy_pct(first['cpu'], last['cpu'])
+        ratios = profile.cpu_breakdown(first['cpu'], last['cpu'])
+        if not all('cpu' + i in cpu and 'cpu' + i in ratios for i in servers):
+            continue
+        busy = sum(cpu['cpu' + i] for i in servers) / len(servers)
+        waiting = sum(ratios['cpu' + i]['iowait'] for i in servers) / len(servers)
+        result.append(dict(second=second, span_ms=until - when, busy_pct=round(busy, 2),
+                           iowait_pct=round(waiting, 2), cores=profile.core_delta(first['cores'], last['cores'])))
+    return result
 
 
 def summarize(samples, start, end):
@@ -279,7 +408,9 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None):
+    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None, fast_batch=None):
+        lab.require(fast_batch is None or ((fast_batch, limit) in ((64, 128), (64, 256), (128, 256))
+                                           and pacing == 'tick'), 'Unsupported batch and thread limits')
         lab.require(pacing is None or (pacing in ('loop', 'tick') and not any((snapshot, preflight, ahead))),
                     'Conflicting client pacing comparison')
         self.pacing = pacing
@@ -295,13 +426,14 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
                     'Snapshot comparison requires 256 servlet workers')
         lab.require(limit in THREAD_LIMITS, 'Unsupported servlet budget')
-        super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'direct', direct_batch=64,
+        super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'direct', direct_batch=fast_batch or 64,
                          wallet='prepared', ledger='prepared', lock_plan='both')
         self.preflight_mode = preflight
         self.snapshot_mode = snapshot
         self.servlet_limit = limit
         self.process_samples = []
         self.generator = None
+        self.monitor = None
         self.data.update(variant=f'servlet-{limit}', servlet_limit=limit)
 
         if preflight:
@@ -321,6 +453,8 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append('--spring.kafka.producer.compression-type=' + self.data['issuer_codec'])
+            options.append('--mall.coupon.issue.batch-wake-size=' + str(self.data['batch_wake_size']))
             options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
         if self.ahead_mode == 'ahead' and service == 'coupon':
@@ -332,7 +466,7 @@ class ThreadExperiment(claims.ClaimRunner):
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
-            verify_issuer_fetch(coupon)
+            verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             counters.update(dispatch_counters(coupon, True))
             counters.update(publisher_counters(coupon))
             counters['delivery_reads'] = delivery_reads(coupon)
@@ -363,10 +497,31 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
         return receive_cohort(self.generator.stdout, seconds + 25)
 
+    def capture_profiles(self):
+        super().capture_profiles()
+        if self.data.get('issuer_target'):
+            self.data['issuer_logs'] = observe_segments(self.name, self.data['issuer_codec'])
+            self.save()
+
+    def commit_monitor(self):
+        if not self.data.get('issuer_target'):
+            return None
+        if self.monitor is None:
+            lab.check_host()
+            command = ['mysql', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', f'--port={lab.MYSQL_PORT}',
+                       '--user=root', '--batch', '--skip-column-names', '--unbuffered', '--connect-timeout=4']
+            self.monitor = self.stack.enter_context(subprocess.Popen(
+                command, env=os.environ | {'MYSQL_PWD': self.password}, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
+            self.stack.callback(stop_client, self.monitor)
+            read_commits(self.monitor)
+        return self.monitor
+
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status')
+            observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status',
+                                   dict(self.pids) if self.data.get('issuer_target') else None, self.commit_monitor())
             before = observe_tcp() if self.pacing else {}
             try:
                 raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
@@ -386,19 +541,28 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
+                groups = row['delta']['admission_count']
+                if not row['failures']:
+                    lab.require(0 <= row['delta']['admission_sum'] == row['accepted'] <= self.direct_batch * groups,
+                                'Admission batch counts do not match candidate width')
                 verify_dispatch(row, True)
                 verify_publisher(row['delta'], row['accepted'])
                 lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
-            verify_ahead(row)
+            verify_ahead(row, self.direct_batch)
         if passed and self.snapshot_mode:
             verify_source(row, self.snapshot_mode)
         start = driver['epoch']
         end = start + row['seconds'] * 1000
         if driver['stop']:
             end = start + max((item[2] for item in driver['samples']), default=0)
+        if self.data.get('issuer_target'):
+            row['host_intervals'] = host_intervals(self.process_samples, start, end, self.servers.split(','))
+            row['commit_intervals'] = commit_intervals(self.process_samples, start, end)
+            left, right = claims.sample_span(driver, row['seconds'])
+            row['profile_range_ms'] = [left - start, right - start]
         row['process_envelope'] = summarize(self.process_samples, start, end)
         self.process_samples = []
         if passed and not row.get('stop'):
@@ -415,16 +579,20 @@ def main():
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
     mode.add_argument('--pacing', choices=('loop', 'tick'))
     mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    parser.add_argument('--fast-batch', type=int, choices=(64, 128))
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()
     if args.threads == 128 and not args.fast_target:
         parser.error('The narrow issuer profile requires a separate fast target')
+    if args.fast_batch and not args.fast_target:
+        parser.error('Fast width requires an isolated target')
     if args.fast_wait_ms and not args.fast_target:
         parser.error('A batch wait comparison requires a fast target')
     lab.check_host()
     with ExitStack() as stack:
         pacing = 'tick' if args.fast_target else args.pacing
-        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing)
+        batch = (args.fast_batch or 64) if args.fast_target else None
+        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing, batch)
         if args.fast_target:
             configure_target(runner, args.fast_target, args.fast_wait_ms)
         try:

@@ -12,6 +12,13 @@ Init ==
     /\ header = [i \in Ids |-> "none"] /\ copied = {}
     /\ sampled = {} /\ links = {} /\ parent = "none"
 
+Normalize(raw, fresh) == IF raw \in Sources THEN raw ELSE fresh
+ValidatedOrigin ==
+    \A i \in Ids :
+        /\ Normalize(snapshot[i], sender) = snapshot[i]
+        /\ Normalize("invalid", snapshot[i]) = snapshot[i]
+        /\ snapshot[i] \in Sources
+
 SwitchSender ==
     /\ sender' \in Sources
     /\ UNCHANGED <<snapshot, header, worker, batch, copied, sampled, links, parent>>

@@ -87,11 +87,118 @@ class ThreadComparisonTest(unittest.TestCase):
                 driver.delivery_reads(sample)
 
     def test_fetch_setting_requires_both_measured_parameters(self):
-        payload = 'mall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
+        payload = 'mall_coupon_issue_batch_wake_size 8\nmall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
         driver.verify_issuer_fetch(payload)
+        driver.verify_issuer_fetch(payload.replace('size 8', 'size 24'), 24)
+        with self.assertRaises(RuntimeError):
+            driver.verify_issuer_fetch(payload.replace('size 8', 'size 24'))
         for sample in ('', payload.replace('32768', '16384'), payload.replace('75', '250')):
             with self.assertRaises(RuntimeError):
                 driver.verify_issuer_fetch(sample)
+
+    def test_mysql_commit_intervals_use_sample_bounds_and_picosecond_deltas(self):
+        points = [(0, dict(commits=(800, 3, 3500000000, 0, 0, 200, 100, 90, 15, 0, 0, 1))), (1, {}),
+                  (2, dict(commits=(1800, 5, 8500000000, 2000000000, 2500000000, 480, 380, 20, 47, 1, 0, 7))),
+                  (3, dict(commits=(2800, 5, 8500000000, 2000000000, 2500000000, 500, 380, 25, 48, 1, 0, 5)))]
+        result = driver.commit_intervals(points, 1000, 2500)
+        self.assertEqual(result[0], dict(from_ms=-200, to_ms=800, commits=2, commit_ms=5, mean_ms=2.5,
+                                         log_write_ms=2, log_misc_ms=2.5, observation_ms=7, redo_bytes=280,
+                                         checkpoint_bytes=280, checkpoint_age_bytes=100, dirty_pages=20,
+                                         written_bytes=32, buffer_waits=1, log_waits=0))
+        self.assertIsNone(result[1]['mean_ms'])
+        self.assertEqual(driver.commit_intervals(points, 2900, 3200), [])
+        with self.assertRaises(RuntimeError):
+            driver.commit_intervals([(0, dict(commits=(800, 6, 0, 0, 0, 50, 30, 2, 5, 0, 0, 0))), points[2]], 1000, 2500)
+
+    def test_mysql_observer_is_read_only_and_rejects_unexpected_results(self):
+        client = Mock()
+        client.poll.return_value = None
+        client.stdin.write.return_value = len(driver.COMMIT_COUNTERS)
+        with patch.object(driver, 'receive_cohort', return_value='900\t1\t3\t4\t7\t12\t5\t0\t0\t0\t0\n'):
+            self.assertEqual((900, 1, 3, 4, 7), driver.read_commits(client)[:5])
+        self.assertTrue(driver.COMMIT_COUNTERS.startswith(b'SELECT '))
+        self.assertEqual(driver.COMMIT_COUNTERS.count(b';'), 1)
+        for invalid in ('', '900 1', '900\t-1\t3\t4\t7\n'):
+            with patch.object(driver, 'receive_cohort', return_value=invalid), self.assertRaises(RuntimeError):
+                driver.read_commits(client)
+
+    def test_host_samples_do_not_bridge_missing_seconds_or_mix_in_client_cpu(self):
+        def point(elapsed, count):
+            ticks = [count * x for x in (30, 0, 20, 40, 10, 0, 0, 0)]
+            return elapsed, dict(cpu=dict(cpu0=ticks, cpu1=[0] * 8), cores=(elapsed / 1000, dict(coupon=count / 10)))
+        readings = [point(1001, 0), point(1501, 1), point(2800, 2), point(3000, 3), point(3500, 5)]
+        data = driver.host_intervals(readings, 1000, 3900, ['0'])
+        self.assertEqual([0, 2], [s['second'] for s in data])
+        self.assertEqual([50, 50], [s['busy_pct'] for s in data])
+        self.assertEqual([10, 10], [s['iowait_pct'] for s in data])
+        self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
+
+    def test_topic_evidence_requires_all_partitions_and_matching_replicas(self):
+        sample = '\n'.join(f'{i} 1024 2 3' for i in range(8))
+        self.assertEqual([1024] * 8, driver.log_sizes(sample, 'lz4'))
+        self.assertEqual(2048, driver.log_sizes(sample + '\n0 1024 2 3', 'lz4')[0])
+        plain = sample.replace('2 3', '2 0')
+        self.assertEqual([1024] * 8, driver.log_sizes(plain, 'none'))
+        for bad in (plain, sample[:-12], sample.replace('2 3', '1 3'), 'none', '', '8 128 2 3'):
+            with self.assertRaises(RuntimeError):
+                driver.log_sizes(bad, 'lz4')
+        with patch.object(driver.lab, 'check_host'), patch.object(driver.lab, 'execute') as run:
+            run.return_value = sample
+            self.assertEqual(driver.observe_segments('issuer', 'lz4')['total_bytes'], 24576)
+            run.side_effect = [sample, sample, sample.replace('1024', '1025')]
+            with self.assertRaises(RuntimeError):
+                driver.observe_segments('issuer', 'lz4')
+
+    def test_compression_control_only_changes_producer_encoding(self):
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual('none', subject.data['issuer_codec'])
+            self.assertEqual(384, subject.data['issuer_initial_mib'])
+            self.assertEqual(512, subject.data['issuer_redo_mib'])
+            self.assertEqual(8, subject.data['batch_wake_size'])
+
+    def test_only_the_isolated_coupon_heap_starts_at_the_existing_maximum(self):
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, ISSUER_CONTROL='heap'):
+                subject = Mock(data={})
+                driver.configure_target(subject, 2250, 12)
+                args = driver.lab.issuer_heap_args(subject.data, 'coupon')
+                self.assertEqual(['-Xms128m' if reference else '-Xms384m', '-Xmx384m'], args)
+                self.assertEqual(driver.lab.issuer_heap_args(subject.data, 'order'), ['-Xms128m', '-Xmx384m'])
+                self.assertEqual(8, subject.data['batch_wake_size'])
+        for bad in (0, 640, '384', 384.0):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_heap_args(dict(issuer_initial_mib=bad, issuer_target=2250), 'coupon')
+        flags = '-XX:InitialHeapSize=134217728 -XX:MaxHeapSize=402653184 -XX:+UseG1GC'
+        self.assertEqual(driver.lab.issuer_heap_limits(flags, 128)['MaxHeapSize'], 384 * 1024**2)
+        for bad in ('', flags + ' ' + flags, flags.replace('402653184', '805306368')):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_heap_limits(bad, 128)
+
+    def test_redo_control_holds_the_request_parameters_constant(self):
+        self.assertEqual(driver.lab.issuer_redo_options(dict(workload='smoke')), [])
+        for invalid in (0, 256, '100', 100.0):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_redo_options(dict(issuer_target=2250, issuer_redo_mib=invalid))
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='redo'):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual(['--innodb-redo-log-capacity=100M'], driver.lab.issuer_redo_options(subject.data))
+            self.assertEqual(8, subject.data['batch_wake_size'])
+        with patch.object(driver.lab, 'SECOND_STACK', False):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual(['--innodb-redo-log-capacity=512M'], driver.lab.issuer_redo_options(subject.data))
+            self.assertEqual(8, subject.data['batch_wake_size'])
+
+    def test_reference_stack_cannot_replace_a_candidate_report(self):
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='wake'):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual('reference-2250', subject.data['variant'])
+            self.assertEqual(24, subject.data['batch_wake_size'])
+            self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
@@ -102,7 +209,8 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
-                                               issue_fetch_min_bytes=32768))
+                                               issue_fetch_min_bytes=32768, batch_wake_size=8,
+                                               issuer_codec='lz4', issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)
@@ -167,6 +275,37 @@ class ThreadComparisonTest(unittest.TestCase):
         driver.record_writes({}, dict(traffic, writes=late, stop='scheduler'), 'tick')
         with self.assertRaises(RuntimeError):
             driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
+
+    def test_promotable_profiles_preserve_the_same_arrivals_and_deadline(self):
+        with patch.dict(driver.os.environ, GITHUB_SHA='a'*40), patch.object(
+                driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))):
+            for batch, threads in ((64, 128), (64, 256), (128, 256)):
+                with driver.ExitStack() as stack:
+                    subject = driver.ThreadExperiment(stack, threads, pacing='tick', fast_batch=batch)
+                    driver.configure_target(subject, 2250, 12)
+                    self.assertEqual(batch, subject.direct_batch)
+                    self.assertEqual(subject.data['direct_batch'], batch)
+                    self.assertEqual(subject.data['servlet_limit'], threads)
+                    self.assertEqual(subject.data['inflight_limit'], 1536)
+                    self.assertEqual(subject.data['linger_ms'], 12)
+                    self.assertEqual(subject.data['fetch_ms'], 75)
+                    self.assertEqual(subject.direct_rates, driver.fast_rates(2250))
+                    self.assertEqual(subject.data['limit_arm'], 'direct')
+
+    def test_wider_pair_requires_the_prepared_path_and_complete_speculative_groups(self):
+        claims.validate_pair(128, None, 'prepared', 'prepared', 'both')
+        for arm in (None, 'reference', 'quota'):
+            with self.assertRaises(RuntimeError):
+                claims.validate_pair(128, None, 'prepared', 'prepared', arm)
+        for threads, width, pace in [(128, 128, 'tick'), (256, 96, 'tick'), (256, 128, 'loop')]:
+            with self.assertRaises(RuntimeError):
+                driver.ThreadExperiment(None, threads, pacing=pace, fast_batch=width)
+        delta = dict(ahead_started=128, ahead_used=128, ahead_skipped=0, ahead_unavailable=0, preflight_fresh=128)
+        timers = {'mall_coupon_issue_wait:admission_ahead': dict(count=1)}
+        driver.verify_ahead(dict(delta=delta, timers=timers), 128)
+        for key in ('ahead_started', 'ahead_used', 'ahead_skipped'):
+            with self.assertRaises(RuntimeError):
+                driver.verify_ahead(dict(delta={**delta, key: 64}, timers=timers), 128)
 
     def test_overlap_only_counts_full_batches_with_evidence(self):
         payload = ('mall_coupon_issue_ahead_enabled 1\n'

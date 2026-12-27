@@ -190,6 +190,11 @@ async function cohorts(lines, run, publish) {
   }
 }
 
+function sessionEndpoint(second, gateway, coupon) {
+  return second === 'false' && gateway === '23180' && coupon === 23181 ||
+    second === 'true' && gateway === '24180' && coupon === 24181;
+}
+
 async function main() {
   if (process.argv[2] !== '--session') {
     const args = process.argv.slice(2, 5).map(Number);
@@ -199,8 +204,10 @@ async function main() {
   if (process.argv.length !== 3 || process.env.CLAIM_DIRECT !== 'true' ||
       process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.GITHUB_ACTIONS !== 'true' ||
       process.env.CLAIM_CAPACITY_RUN !== 'true' || process.env.CHECKOUT_SCALE !== 'true' ||
-      process.env.CLAIM_PACING !== 'tick' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
-      process.env.CHECKOUT_GATEWAY_PORT !== '23180' || port !== 23181) throw new Error('invalid_session');
+      process.env.CLAIM_PACING !== 'tick' ||
+      !sessionEndpoint(process.env.CHECKOUT_SECOND_STACK, process.env.CHECKOUT_GATEWAY_PORT, port)) {
+    throw new Error('invalid_session');
+  }
   const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
     await cohorts(input, measure, async result => {
@@ -218,4 +225,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts };
+module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint };
