@@ -14,6 +14,7 @@ class IssuerCheckoutTest(unittest.TestCase):
         for service in lab.PORTS:
             flags = runner.service_options(service, service, lab.PORTS[service])
             if service == 'coupon':
+                self.assertIn('--server.tomcat.threads.max=128', flags)
                 self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
                 self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
                 self.assertIn('--mall.coupon.issue.combined-preflight=true', flags)

@@ -9,7 +9,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_claims as claims
 
-THREAD_LIMITS = (256, 512, claims.WIDE_CLIENT)
+THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
@@ -218,7 +218,7 @@ class ThreadExperiment(claims.ClaimRunner):
         if ahead:
             preflight = 'combined'
         self.ahead_mode = ahead
-        lab.require(preflight is None or (preflight in ('separate', 'combined') and limit == 256 and snapshot is None),
+        lab.require(preflight is None or (preflight in ('separate', 'combined') and limit in (128, 256) and snapshot is None),
                     'Invalid wallet preflight comparison')
         lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
                     'Snapshot comparison requires 256 servlet workers')
@@ -322,6 +322,8 @@ def main():
     mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()
+    if args.threads == 128 and not args.fast_target:
+        parser.error('The narrow issuer profile requires a separate fast target')
     if args.fast_wait_ms and not args.fast_target:
         parser.error('A batch wait comparison requires a fast target')
     lab.check_host()

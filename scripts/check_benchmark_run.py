@@ -23,7 +23,7 @@ def verify_sample(data, revision, target, wait=0):
     require(data['revision'] == revision and data['workload'] == 'claims' and data['phase'] == 'finished'
             and data['passed'] is True and data['variant'] == 'fast-' + str(target)
             and data['confirmed_rate'] == data['issuer_target'] == target, 'Incorrect benchmark target')
-    require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536
+    require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536 and data['servlet_limit'] == 128
             and data['guards'] == dict(enforced=None, concurrency=2147483647), 'Unexpected admission mode')
     require(wait in (0, 12) and data['linger_ms'] == wait
             and bool(data['qualified_waits']) == bool(wait), 'Incorrect coalescing budget or no observations')
@@ -38,6 +38,8 @@ def verify_sample(data, revision, target, wait=0):
         require(len(rows) == 1, 'Missing successful target window')
         row = rows[0]
         total = target * seconds
+        require(row['admission_before']['threads'] == row['admission_after']['threads'] == data['servlet_limit']
+                and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
         require(row['delta']['dispatch_created'] == total and row['delta']['dispatch_decoded'] == 0,
                 'First sends did not match the new issuance path')
         require(not row['stop'] and row['launched'] == row['accepted'] == row['delivered'] == row['planned'] == total

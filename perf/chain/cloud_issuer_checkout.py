@@ -33,7 +33,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.reconcile-bound-pages=true',
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
-                base += ['--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.batch-linger-ms=12',
+                base += ['--server.tomcat.threads.max=128', '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.batch-linger-ms=12',
                          '--mall.coupon.issue.batch-size=64', '--mall.coupon.issue.fetch-wait-ms=75']
         return base
 

@@ -166,7 +166,7 @@ jobs:
           python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
           if [ "$MODE" = claims-fast ]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
-            CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
+            CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_issuer_threads.py --threads 128 --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
             exit 0
           fi
           if [ "$MODE" = claims-snapshots ] || [ "$MODE" = claims-preflight ] || [ "$MODE" = claims-overlap ] || [ "$MODE" = claims-pacing ]; then
