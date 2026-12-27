@@ -40,10 +40,10 @@ public class CouponDeliveryController {
         long started = System.nanoTime();
         if (requests.asynchronous()) {
             return requests.acceptAsync(templateId, key)
-                    .thenCompose(receipt -> signals.await(templateId, buyer, receipt, System.nanoTime() - started))
+                    .thenCompose(receipt -> signals.awaitSince(templateId, buyer, receipt, started))
                     .thenApply(R::ok);
         }
         CouponClaimReceipt receipt = requests.accept(templateId, key);
-        return signals.await(templateId, buyer, receipt, System.nanoTime() - started).thenApply(R::ok);
+        return signals.awaitSince(templateId, buyer, receipt, started).thenApply(R::ok);
     }
 }

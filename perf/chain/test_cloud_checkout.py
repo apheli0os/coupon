@@ -4,6 +4,7 @@ from urllib.error import HTTPError
 from contextlib import ExitStack
 from unittest.mock import patch
 
+from cloud_checkout import SIGNAL_REASONS, receipt_signal_counters
 from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters, verify_creation_pair
 
 import cloud_profile as profile
@@ -20,6 +21,16 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_signal_counts_cover_each_reason_and_reject_missing_or_fractional_observations(self):
+        readings = [f'mall_coupon_issue_receipt_signal_total{{reason="{reason}"}} {i}.0'
+                    for i, reason in enumerate(SIGNAL_REASONS)]
+        payload = '\n'.join(readings)
+        self.assertEqual({'signal_' + key: i for i, key in enumerate(SIGNAL_REASONS)}, receipt_signal_counters(payload))
+        for invalid in ('\n'.join(readings[1:]), payload.replace('1.0', '-1'), payload.replace('2.0', '1.5')):
+            with self.assertRaises(RuntimeError):
+                receipt_signal_counters(invalid)
+
+
     def test_http_503_counts_start_at_zero_and_distinguish_frontend_and_gateway(self):
         empty = '\n'.join('mall_gateway_result_unavailable_total{reason="' + reason + '",} 0.0'
                           for reason in RESULT_FAILURES)
