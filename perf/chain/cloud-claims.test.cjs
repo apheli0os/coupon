@@ -112,7 +112,7 @@ test('tight tail scheduling records the final socket handoff and preserves absol
     let clock = 430;
     let calls = 0;
     const result = await drive(first, 2000, 15, '123', async (buyer, path, key, flush) => {
-      flush();
+      flush(buyer % 2 === 0);
       return accepted(buyer);
     }, () => clock, async delta => { clock += delta; }, async (deadline, precise) => {
       assert.equal(precise, mode === 'tick');
@@ -123,6 +123,9 @@ test('tight tail scheduling records the final socket handoff and preserves absol
     assert.ok(calls > 0);
     assert.equal(result.stop, '');
     assert.equal(result.writes.observed, 30000);
+    assert.equal(result.writes.connections.fresh.count, 15000);
+    assert.equal(result.writes.connections.reused.count, 15000);
+    assert.equal(result.writes.connections.fresh.max_write_us, 0);
     assert.equal(result.writes.early, 0);
     assert.equal(result.writes.past_end, 0);
     assert.equal(result.writes.end_margin_us, 500);

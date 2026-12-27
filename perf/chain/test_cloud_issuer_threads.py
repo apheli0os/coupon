@@ -6,13 +6,32 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_tcp_observation_never_treats_unavailable_or_reset_counters_as_zero(self):
+        header = 'TcpExt: ListenOverflows ListenDrops TCPSynRetrans Other\n'
+        a = driver.tcp_stats(header + 'TcpExt: 5 9 7 6')
+        b = driver.tcp_stats(header + 'TcpExt: 8 1 9 10')
+        self.assertEqual({'ListenOverflows': 3, 'TCPSynRetrans': 2}, driver.tcp_delta(a, b))
+        self.assertEqual({}, driver.tcp_stats(header + 'TcpExt: 3 4'))
+        self.assertEqual({}, driver.tcp_delta(a, {}))
+
+    def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
+        for target in driver.FAST_TARGETS:
+            calls = []
+            steps = driver.fast_rates(target)
+            self.assertEqual(list(steps), sorted(set(steps)))
+            self.assertEqual(target, steps[-1])
+            result = claims.direct_capacity(lambda kind, rate, seconds: calls.append((kind, rate, seconds)) or True,
+                                            rates=steps, fallback=False)
+            self.assertEqual(result, target)
+            self.assertEqual([('repeat', target, 60)], [call for call in calls if call[0] == 'repeat'])
+
     def test_fast_probe_stops_on_overload_and_never_substitutes_a_lower_rate(self):
         calls = []
         def overloaded(kind, rate, seconds):
             calls.append((kind, rate, seconds))
             return rate < 2000
         self.assertIsNone(claims.direct_capacity(overloaded, rates=driver.fast_rates(2000), fallback=False))
-        self.assertEqual([('probe', rate, 30) for rate in (100, 200, 400, 600, 2000)], calls)
+        self.assertEqual([('probe', rate, 30) for rate in (100, 200, 400, 600, 1000, 1600, 2000)], calls)
         calls.clear()
         self.assertIsNone(claims.direct_capacity(lambda kind, rate, seconds: calls.append(rate) or rate < 400,
                                                  rates=driver.fast_rates(2250), fallback=False))

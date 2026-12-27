@@ -717,7 +717,7 @@ def direct_capacity(stage, pause=time.sleep, rates=DIRECT_RATES, fallback=True):
     for rate in rates:
         if not stage('probe', rate, 30):
             break
-        if rate >= 800:
+        if rate >= 800 and (fallback or rate == rates[-1]):
             if not stage('repeat', rate, 60):
                 break
             best = rate

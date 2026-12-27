@@ -17,7 +17,32 @@ FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
 
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
-    return 100, 200, 400, 600, target
+    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500) if n < target) + (target,)
+
+
+def tcp_stats(source):
+    lines = source.splitlines()
+    fields = ('ListenOverflows', 'ListenDrops', 'TCPSynRetrans', 'TCPTimeouts')
+    for i in range(len(lines) - 1):
+        if not lines[i].startswith('TcpExt:') or not lines[i + 1].startswith('TcpExt:'):
+            continue
+        names, values = lines[i].split(), lines[i + 1].split()
+        if len(names) != len(values):
+            return {}
+        raw = dict(zip(names, values))
+        return {k: int(raw[k]) for k in fields if raw.get(k, '').isdigit()}
+    return {}
+
+
+def observe_tcp():
+    try:
+        return tcp_stats(Path('/proc/net/netstat').read_text(encoding='ascii'))
+    except OSError:
+        return {}
+
+
+def tcp_delta(before, after):
+    return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
 
 
 def require_target(data, target):
@@ -224,10 +249,13 @@ class ThreadExperiment(claims.ClaimRunner):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status')
+            before = observe_tcp() if self.pacing else {}
             try:
                 raw = super().issue_traffic(row, first, rate, seconds)
             finally:
                 stop.set()
+                if self.pacing:
+                    row['host_tcp_delta'] = tcp_delta(before, observe_tcp())
             readings = observer.result(timeout=5)
         self.process_samples = readings
         return raw

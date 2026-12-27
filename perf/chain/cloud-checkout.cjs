@@ -58,7 +58,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
-    if (observeWrite) req.once('finish', observeWrite);
+    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true));
     req.end(payload);
   });
 }
