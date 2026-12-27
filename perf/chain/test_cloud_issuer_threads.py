@@ -1,11 +1,33 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import cloud_claims as claims
 import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_persistent_client_requires_one_complete_frame_before_the_deadline(self):
+        pipe = Mock()
+        with patch.object(driver.select, 'select', return_value=([pipe], [], [])), \
+                patch.object(driver.os, 'read', side_effect=[b'{"a":', b'1}\n', b'', b'1\n2\n']):
+            self.assertEqual('{"a":1}\n', driver.receive_cohort(pipe, 2))
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+        with patch.object(driver.select, 'select', return_value=([], [], [])):
+            with self.assertRaises(RuntimeError):
+                driver.receive_cohort(pipe, 2)
+
+    def test_exit_between_cohorts_never_restarts_the_client_or_replays_a_request(self):
+        runner = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        runner.generator = Mock()
+        runner.generator.poll.return_value = 1
+        with self.assertRaises(RuntimeError):
+            runner.issue_session(800200000, 100, 30)
+        runner.generator.stdin.write.assert_not_called()
+
+
     def test_dispatch_must_match_created_tickets_without_replays(self):
         text = ('mall_coupon_issue_reuse_created 1\n'
                 'mall_coupon_issue_operations_total{outcome="dispatch_created"} 120\n'

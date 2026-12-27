@@ -676,4 +676,8 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-module.exports = { port, transportError, credential, request, setup, id, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+function idleSockets() {
+  return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
+}
+
+module.exports = { port, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

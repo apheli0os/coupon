@@ -1,5 +1,5 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
-const { request, credential, setup, id, close, port } = require('./cloud-checkout.cjs');
+const { request, credential, setup, id, idleSockets, close, port } = require('./cloud-checkout.cjs');
 
 const wideRates = new Set([2000, 2250, 2500, 3000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
@@ -144,8 +144,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
-async function main() {
-  const [first, rate, seconds] = process.argv.slice(2, 5).map(Number);
+async function measure(first, rate, seconds) {
   const wide = process.env.CLAIM_CAPACITY_RUN === 'true';
   if (wide && process.env.CHECKOUT_SCALE !== 'true') throw new Error('socket_budget');
   validate(first, rate, seconds, wide);
@@ -172,7 +171,46 @@ async function main() {
     result.writes.prepared_buyers = rate * seconds;
     result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
   }
-  process.stdout.write(JSON.stringify({ template, port, quota_headers: quotaHeaders, ...result }));
+  return { template, port, quota_headers: quotaHeaders, ...result };
+}
+
+async function cohorts(lines, run, publish) {
+  let index = 0;
+  for await (const line of lines) {
+    if (index >= 16 || !/^\d{9} \d{2,4} \d{2}$/.test(line)) throw new Error('invalid_cohort');
+    const [first, rate, seconds] = line.split(' ').map(Number);
+    validate(first, rate, seconds, true);
+    if (first !== 800000000 + index * 200000) throw new Error('unexpected_cohort_order');
+    const idle = idleSockets();
+    const result = await run(first, rate, seconds);
+    result.writes.cohort = index++;
+    result.writes.idle_before = idle;
+    result.writes.idle_after = idleSockets();
+    await publish(result);
+  }
+}
+
+async function main() {
+  if (process.argv[2] !== '--session') {
+    const args = process.argv.slice(2, 5).map(Number);
+    process.stdout.write(JSON.stringify(await measure(...args)));
+    return;
+  }
+  if (process.argv.length !== 3 || process.env.CLAIM_DIRECT !== 'true' ||
+      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.GITHUB_ACTIONS !== 'true' ||
+      process.env.CLAIM_CAPACITY_RUN !== 'true' || process.env.CHECKOUT_SCALE !== 'true' ||
+      process.env.CLAIM_PACING !== 'tick' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
+      process.env.CHECKOUT_GATEWAY_PORT !== '23180' || port !== 23181) throw new Error('invalid_session');
+  const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    await cohorts(input, measure, async result => {
+      if (!process.stdout.write(JSON.stringify(result) + '\n')) {
+        await require('node:events').once(process.stdout, 'drain');
+      }
+    });
+  } finally {
+    input.close();
+  }
 }
 
 if (require.main === module) main().catch(error => {
@@ -180,4 +218,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline };
+module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts };

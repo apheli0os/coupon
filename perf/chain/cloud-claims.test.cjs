@@ -1,9 +1,35 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
+
+test('the persistent direct driver drains each cohort and never reuses a buyer range', async () => {
+  const trace = [];
+  const run = async (start, rate, seconds) => {
+    trace.push([start, rate, seconds]);
+    return { writes: {} };
+  };
+  await cohorts(['800000000 10 60', '800200000 100 30'], run, async result => {
+    trace.push(result.writes.cohort);
+    assert.equal(result.writes.idle_before, 0);
+  });
+  assert.deepEqual(trace, [[800000000, 10, 60], 0, [800200000, 100, 30], 1]);
+  for (const lines of [['800000000 10 60', '800000000 100 30'], ['800000000 9000 60'],
+    ['800000000 100 30 extra'], ['800200000 100 30'], ['-1 100 30']]) {
+    await assert.rejects(cohorts(lines, run, async () => {}), /cohort/);
+  }
+  const many = Array.from({ length: 17 }, (_, index) => String(first + index * 200000) + ' 10 60');
+  await assert.rejects(cohorts(many, run, async () => {}), /cohort/);
+});
+
+test('the session entry point is unavailable outside a hosted direct run', () => {
+  const cli = require('node:child_process').spawnSync(process.execPath, ['cloud-claims.cjs', '--session'],
+    { cwd: __dirname, env: {}, encoding: 'utf8', input: '800000000 10 60\n' });
+  assert.notEqual(cli.status, 0);
+  assert.match(cli.stderr, /invalid_session/);
+});
 
 test('only fixed cohorts with bounded arrivals are allowed', () => {
   assert.doesNotThrow(() => validate(first, 1000, 60));

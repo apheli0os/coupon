@@ -1,4 +1,7 @@
 import argparse
+import os
+import select
+import subprocess
 import sys
 import threading
 import time
@@ -18,6 +21,28 @@ FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
     return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500) if n < target) + (target,)
+
+
+def receive_cohort(stream, timeout):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        lab.require(remaining > 0 and select.select([stream], [], [], remaining)[0], 'Issuer client timed out')
+        chunk = os.read(stream.fileno(), 65536)
+        lab.require(chunk and len(data) + len(chunk) <= 32 * 1024 * 1024, 'Invalid issuer client frame')
+        data.extend(chunk)
+        if b'\n' in chunk:
+            lab.require(chunk.endswith(b'\n') and chunk.count(b'\n') == 1, 'Unexpected extra issuer frame')
+            return data.decode('utf8')
+
+
+def stop_client(process):
+    try:
+        process.stdin.close()
+        process.wait(timeout=4)
+    except (OSError, subprocess.TimeoutExpired):
+        lab.stop_app(process)
 
 
 def tcp_stats(source):
@@ -229,6 +254,7 @@ class ThreadExperiment(claims.ClaimRunner):
         self.snapshot_mode = snapshot
         self.servlet_limit = limit
         self.process_samples = []
+        self.generator = None
         self.data.update(variant=f'servlet-{limit}', servlet_limit=limit)
 
         if preflight:
@@ -273,13 +299,27 @@ class ThreadExperiment(claims.ClaimRunner):
             env['CLAIM_PACING'] = self.pacing
         return env
 
+    def issue_session(self, first, rate, seconds):
+        if self.generator is None:
+            lab.check_host()
+            command = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', '--session']
+            self.generator = self.stack.enter_context(subprocess.Popen(
+                command, env=self.driver_environment(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
+            self.stack.callback(stop_client, self.generator)
+        lab.require(self.generator.poll() is None, 'Issuer client exited between cohorts')
+        frame = f'{first} {rate} {seconds}\n'.encode('ascii')
+        lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
+        return receive_cohort(self.generator.stdout, seconds + 25)
+
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status')
             before = observe_tcp() if self.pacing else {}
             try:
-                raw = super().issue_traffic(row, first, rate, seconds)
+                raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
+                       else super().issue_traffic(row, first, rate, seconds))
             finally:
                 stop.set()
                 if self.pacing:
@@ -292,8 +332,10 @@ class ThreadExperiment(claims.ClaimRunner):
         passed = super().audit_claims(row, first, driver, template)
         if self.pacing:
             record_writes(row, driver, self.pacing)
-        if passed and self.data.get('issuer_target') and not row.get('stop'):
-            verify_dispatch(row, True)
+        if self.data.get('issuer_target'):
+            lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
+            if passed and not row.get('stop'):
+                verify_dispatch(row, True)
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
