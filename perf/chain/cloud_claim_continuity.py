@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -196,8 +197,26 @@ class LiveHandoff(replicas.Replicas):
 
         def rejoin():
             start = now_ms()
-            add(name, worker)
-            lab.until(self.ready, 60, 'Returning issuer never became ready')
+            servers = self.servers
+            core = servers.split(',')[-1]
+            lab.require(core != self.client and len(servers.split(',')) >= 2, 'No isolated startup CPU')
+            self.servers = core
+            try:
+                add(name, worker)
+            finally:
+                self.servers = servers
+            process = self.apps[name]
+            lab.until(lambda: process.poll() is None and os.sched_getaffinity(process.pid) == {int(core)},
+                      3, 'Replacement issuer did not start on its assigned CPU')
+            lab.until(lambda: json.loads(lab.fetch(lab.PEER_PORT, 'health/readiness')).get('status') == 'UP',
+                      SECONDS - (now_ms() - start) / 1000, 'Replacement JVM not ready within live window')
+            lab.require(process.poll() is None, 'Replacement exited before CPU restore')
+            lab.execute(['taskset', '-apc', servers, str(process.pid)], timeout=5)
+            restored = os.sched_getaffinity(process.pid)
+            lab.require(restored == set(map(int, servers.split(','))), 'Replacement CPU budget was not restored')
+            self.data['startup'] = dict(cpu=core, restored=sorted(restored), elapsed_ms=round(now_ms() - start, 3))
+            remaining = SECONDS - (now_ms() - start) / 1000
+            lab.until(self.ready, remaining, 'Returning issuer never became ready')
             self.boundaries = start, now_ms()
 
         self.run_transition('return', rejoin)

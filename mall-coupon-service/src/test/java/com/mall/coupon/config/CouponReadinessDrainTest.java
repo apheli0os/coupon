@@ -39,6 +39,9 @@ class CouponReadinessDrainTest {
     @Test
     void enforcesBoundedShutdown() {
         try (var context = new GenericApplicationContext()) {
+            var disabled = new CouponReadinessDrain(context, 0);
+            assertEquals(org.springframework.core.Ordered.HIGHEST_PRECEDENCE, disabled.getOrder());
+            disabled.onApplicationEvent(new ContextClosedEvent(context));
             assertThrows(IllegalArgumentException.class, () -> new CouponReadinessDrain(context, -1));
             assertThrows(IllegalArgumentException.class, () -> new CouponReadinessDrain(context, 60001));
         }

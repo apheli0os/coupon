@@ -59,6 +59,30 @@ class LiveHandoffTest(unittest.TestCase):
         self.assertEqual({808000000, 809000000}, set(live.RANGES.values()))
         self.assertLess(live.RATE * live.SECONDS, 100000)
 
+    def test_returning_process_only_uses_existing_service_cores_and_restores_the_original_budget(self):
+        runner = live.LiveHandoff.__new__(live.LiveHandoff)
+        runner.data = {}
+        runner.client = '3'
+        runner.servers = '0,1,2'
+        child = Mock(pid=9047)
+        child.poll.return_value = None
+        runner.apps = {'returned': child}
+        runner.run_transition = lambda name, operation: operation()
+        runner.ready = Mock(return_value=True)
+        cpus = []
+        with patch.object(replicas.Replicas, 'add_peer', side_effect=lambda *args: cpus.append(runner.servers)), \
+                patch.object(live.os, 'sched_getaffinity', create=True, side_effect=[{2}, {0, 1, 2}]), \
+                patch.object(lab, 'fetch', return_value='{"status":"UP"}'), patch.object(lab, 'execute') as execute:
+            runner.add_peer('returned', 3)
+        self.assertEqual(['2'], cpus)
+        self.assertEqual('0,1,2', runner.servers)
+        self.assertEqual([0, 1, 2], runner.data['startup']['restored'])
+        execute.assert_called_once_with(['taskset', '-apc', '0,1,2', '9047'], timeout=5)
+        with patch.object(replicas.Replicas, 'add_peer', side_effect=RuntimeError('start failed')):
+            with self.assertRaisesRegex(RuntimeError, 'start failed'):
+                runner.add_peer('returned', 3)
+        self.assertEqual('0,1,2', runner.servers)
+
     def test_readiness_must_refuse_before_the_grace_ends(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)
         runner.data = {}
