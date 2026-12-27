@@ -9,6 +9,7 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
+    [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
 )
 
@@ -141,7 +142,7 @@ try {
     if ($promoting) {
         & python -B scripts/check_project_content.py --outgoing
         if ($LASTEXITCODE) { throw "Outgoing history rejected." }
-        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget
+        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs
         if ($LASTEXITCODE) { throw "No successful direct benchmark at this revision and target." }
         $checked = python -B scripts/verify_changed.py --fingerprint
         if ($LASTEXITCODE -or $checked -cne $fingerprint -or (git rev-parse HEAD) -cne $reviewedHead) {
@@ -178,9 +179,9 @@ try {
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget"
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
-        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s. No PR opened."
+        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait. No PR opened."
         return
     }
 

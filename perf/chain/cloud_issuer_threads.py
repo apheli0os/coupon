@@ -45,6 +45,12 @@ def tcp_delta(before, after):
     return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
 
 
+def configure_target(runner, target, wait):
+    lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
+    runner.direct_rates = fast_rates(target)
+    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait)
+
+
 def require_target(data, target):
     lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
     for kind, duration in (('probe', 30), ('repeat', 60)):
@@ -290,14 +296,16 @@ def main():
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
     mode.add_argument('--pacing', choices=('loop', 'tick'))
     mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()
+    if args.fast_wait_ms and not args.fast_target:
+        parser.error('A batch wait comparison requires a fast target')
     lab.check_host()
     with ExitStack() as stack:
         pacing = 'tick' if args.fast_target else args.pacing
         runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing)
         if args.fast_target:
-            runner.direct_rates = fast_rates(args.fast_target)
-            runner.data.update(variant=f'fast-{args.fast_target}', issuer_target=args.fast_target)
+            configure_target(runner, args.fast_target, args.fast_wait_ms)
         try:
             runner.run()
             if args.fast_target:

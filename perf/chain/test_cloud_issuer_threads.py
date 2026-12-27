@@ -6,6 +6,16 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_fast_wait_changes_only_the_bounded_admission_budget(self):
+        for wait in (0, 12):
+            runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
+            driver.configure_target(runner, 2000, wait)
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
+                                               issuer_target=2000, linger_ms=wait))
+            self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
+        with self.assertRaises(RuntimeError):
+            driver.configure_target(Mock(), 2000, 100)
+
     def test_tcp_observation_never_treats_unavailable_or_reset_counters_as_zero(self):
         header = 'TcpExt: ListenOverflows ListenDrops TCPSynRetrans Other\n'
         a = driver.tcp_stats(header + 'TcpExt: 5 9 7 6')

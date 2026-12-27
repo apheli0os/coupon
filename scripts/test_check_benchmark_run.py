@@ -12,7 +12,7 @@ class BenchmarkProofTest(unittest.TestCase):
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
         self.data = dict(revision=self.revision, workload='claims', phase='finished', passed=True, variant='fast-2000',
-                         confirmed_rate=2000, issuer_target=2000, limit_arm='direct', inflight_limit=1536,
+                         confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536,
                          guards=dict(enforced=None, concurrency=2147483647),
                          durability=dict(mysql=['1', '1', '1', 'ON'], redis='AOF everysec', acks='all', min_isr=2, replicas=3),
                          stages=[])
@@ -32,6 +32,14 @@ class BenchmarkProofTest(unittest.TestCase):
                          ('head_repository', dict(full_name='outside/store'))]:
             with self.assertRaises(ValueError):
                 validate({**self.run, key: bad}, *args)
+
+    def test_wait_must_match_the_selected_candidate_and_have_runtime_observations(self):
+        enabled = dict(self.data, linger_ms=12, qualified_waits=40)
+        verify_sample(enabled, self.revision, 2000, 12)
+        with self.assertRaises(ValueError):
+            verify_sample(enabled, self.revision, 2000, 0)
+        with self.assertRaises(ValueError):
+            verify_sample(dict(enabled, qualified_waits=0), self.revision, 2000, 12)
 
     def test_rejects_missing_durability_short_only_or_late_credit(self):
         verify_sample(self.data, self.revision, 2000)

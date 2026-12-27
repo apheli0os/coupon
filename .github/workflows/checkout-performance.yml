@@ -18,6 +18,11 @@ on:
         options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
+      issuer_wait_ms:
+        type: choice
+        options: ['0', '12']
+        default: '0'
+        required: false
       issuer_target:
         type: choice
         options: ['1600', '2000', '2250', '2500', '3000']
@@ -150,6 +155,7 @@ jobs:
           FETCH_ORDER: ${{ matrix.order }}
           FETCH_WAIT: ${{ matrix.fetch }}
           ISSUER_TARGET: ${{ inputs.issuer_target }}
+          ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
           DIRECT_FIRST: ${{ matrix.first }}
           DIRECT_LAST: ${{ matrix.last }}
         run: |
@@ -158,7 +164,7 @@ jobs:
           python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
           if [ "$MODE" = claims-fast ]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
-            CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-target "$ISSUER_TARGET"
+            CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
             exit 0
           fi
           if [ "$MODE" = claims-snapshots ] || [ "$MODE" = claims-preflight ] || [ "$MODE" = claims-overlap ] || [ "$MODE" = claims-pacing ]; then

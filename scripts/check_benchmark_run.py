@@ -19,12 +19,14 @@ def validate(run, repo, branch, revision):
             and run['status'] == 'completed' and run['conclusion'] == 'success', 'Unexpected benchmark run')
 
 
-def verify_sample(data, revision, target):
+def verify_sample(data, revision, target, wait=0):
     require(data['revision'] == revision and data['workload'] == 'claims' and data['phase'] == 'finished'
             and data['passed'] is True and data['variant'] == 'fast-' + str(target)
             and data['confirmed_rate'] == data['issuer_target'] == target, 'Incorrect benchmark target')
     require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536
             and data['guards'] == dict(enforced=None, concurrency=2147483647), 'Unexpected admission mode')
+    require(wait in (0, 12) and data['linger_ms'] == wait
+            and bool(data['qualified_waits']) == bool(wait), 'Incorrect coalescing budget or no observations')
     storage = data['durability']
     require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
             and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'
@@ -43,7 +45,7 @@ def verify_sample(data, revision, target):
                 'Incomplete, late or unbalanced target window')
 
 
-def check(repo, branch, revision, run_id, target):
+def check(repo, branch, revision, run_id, target, wait):
     require(re.fullmatch('ai/bench-[a-z0-9][a-z0-9-]*', branch) and re.fullmatch('[0-9a-f]{40}', revision)
             and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000), 'Invalid promotion parameters')
 
@@ -63,10 +65,10 @@ def check(repo, branch, revision, run_id, target):
         files = archive.infolist()
         require(len(files) == 1 and files[0].filename == f'claims-fast-{target}.json'
                 and files[0].file_size < 10000000, 'Unexpected benchmark report')
-        verify_sample(json.loads(archive.read(files[0])), revision, target)
+        verify_sample(json.loads(archive.read(files[0])), revision, target, wait)
     require(json.loads(fetch('commits/' + branch))['sha'] == revision, 'Experiment head has changed')
     print('Verified direct issuance', target, 'buyers/s at', revision)
 
 
 if __name__ == '__main__':
-    check(*sys.argv[1:4], int(sys.argv[4]), int(sys.argv[5]))
+    check(*sys.argv[1:4], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
