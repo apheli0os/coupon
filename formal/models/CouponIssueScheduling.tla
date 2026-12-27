@@ -12,6 +12,16 @@ VARIABLE window, limit, peak, verified
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 vars == <<work, window, limit, peak, verified>>
 WakeAt == IF limit <= 8 THEN limit ELSE 8
+Candidate(queueAtRead, taken, finished, sameTemplate) ==
+    IF finished /\ sameTemplate /\ queueAtRead = taken /\ Len(taken) = BatchSize
+    THEN Members(queueAtRead) ELSE {}
+SnapshotSafety ==
+    \A prior \in [1..BatchSize -> Requests], taken \in [1..BatchSize -> Requests] :
+      \A done, same \in BOOLEAN :
+        LET applied == Candidate(prior, taken, done, same)
+        IN /\ (applied # {} => (done /\ same /\ taken = prior /\ applied = Members(taken)))
+           /\ ((\E i \in DOMAIN prior : prior[i] # taken[i] /\ Key(prior[i]) = Key(taken[i])) => applied = {})
+ASSUME SnapshotSafety
 Inflight == Members(queue) \cup Members(batch)
 Issued == Keys(creators)
 Ready == Issued \ (running \cup failed \cup delivered)

@@ -223,6 +223,35 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void readAheadStillRechecksTheCommittedOrdinalAndRequestPair() {
+        var store = enablePreflight();
+        var buyers = List.of(11L, 12L);
+        var requests = List.of(first, second);
+        var old = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "old", 0, false);
+        when(store.freshWallet(17L, buyers)).thenReturn(Optional.of(Map.of(12L, 1L)));
+        when(store.quota(17L, buyers)).thenReturn(List.of(new BatchQuota(null, null, 1L), new BatchQuota(11L, 1L, null)));
+        when(store.find(17L, List.of(new RequestKey(11L, "alpha")))).thenReturn(List.of(old));
+        when(store.insert(anyList())).thenReturn(1);
+        var meters = new SimpleMeterRegistry();
+        try (var reader = new CouponAdmissionReadAhead(ledger, meters)) {
+            var pending = reader.plan(17L, requests);
+            pending.submit();
+            await().atMost(Duration.ofSeconds(5)).until(pending::finished);
+            verifyNoInteractions(templates, holds);
+            var reply = ledger.acceptBatch(17L, requests, pending);
+            assertSame(old, reply.get(0).result().issue());
+            assertFalse(reply.get(0).result().created());
+            assertEquals(2L, reply.get(1).result().issue().userOrdinal());
+            verify(store, times(1)).freshWallet(17L, buyers);
+            verify(store).quota(17L, buyers);
+            verify(templates).findForPublish(17L);
+            assertEquals(2, meters.get("mall.coupon.issue.ahead").tag("outcome", "used").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
     void aCommitBetweenNegativePreflightAndLockReturnsTheConcurrentReceipt() {
         var store = enablePreflight();
         var buyers = List.of(11L, 12L);

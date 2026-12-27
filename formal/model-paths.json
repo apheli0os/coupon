@@ -492,6 +492,10 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "service/impl/CouponAdmissionReadAhead.java": [
+      "CouponIssueScheduling",
+      "BatchQuotaRead"
+    ],
     "service/impl/CouponAdmissionWorkers.java": [
       "CouponIssueScheduling"
     ],

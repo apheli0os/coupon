@@ -521,6 +521,10 @@ public class CouponIssueLedger {
     }
 
     public List<Outcome> acceptBatch(long template, List<Request> requests) {
+        return acceptBatch(template, requests, null);
+    }
+
+    List<Outcome> acceptBatch(long template, List<Request> requests, CouponAdmissionReadAhead.Pending ahead) {
         if (requests.isEmpty()) {
             return List.of();
         }
@@ -528,7 +532,14 @@ public class CouponIssueLedger {
         requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
         var outcomes = new HashMap<RequestKey, Outcome>();
         long started = System.nanoTime();
-        var preflight = initialWallet(template, missing);
+        var preflight = ahead != null && missing.size() == requests.size() && preflightAvailable()
+                && !TransactionSynchronizationManager.isActualTransactionActive()
+                ? ahead.take(template, requests) : Optional.<Map<Long, Long>>empty();
+        if (preflight.isPresent()) {
+            recordPreflight(preflightFresh, missing.size());
+        } else {
+            preflight = initialWallet(template, missing);
+        }
         if (preflight.isEmpty()) {
             loadExisting(template, missing, outcomes);
         }
@@ -554,7 +565,16 @@ public class CouponIssueLedger {
         return List.copyOf(ordered);
     }
 
-    private boolean preflightAvailable() {
+    Optional<Map<Long, Long>> readUpcomingWallet(long template, List<Request> requests) {
+        if (!preflightAvailable() || requests.size() < 2 || TransactionSynchronizationManager.isActualTransactionActive()
+                || !requests.stream().allMatch(request -> externalKey(request.key()))) {
+            return Optional.empty();
+        }
+        var buyers = requests.stream().map(Request::buyer).distinct().toList();
+        return batchStore.freshWallet(template, buyers);
+    }
+
+    boolean preflightAvailable() {
         return combinedPreflight && batchStore != null && batchStore.sharesWallet(wallet);
     }
 

@@ -36,6 +36,7 @@ public final class CouponIssueBatcher {
     private final long queueTimeoutNanos;
     private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
     private CouponAdmissionWorkers workers;
+    private CouponAdmissionReadAhead readAhead;
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
     private int inflight;
@@ -62,6 +63,11 @@ public final class CouponIssueBatcher {
     @Autowired(required = false)
     void configureWorkers(CouponAdmissionWorkers workers) {
         this.workers = workers;
+    }
+
+    @Autowired(required = false)
+    synchronized void configureReadAhead(CouponAdmissionReadAhead reader) {
+        this.readAhead = reader;
     }
 
     @Autowired
@@ -233,7 +239,22 @@ public final class CouponIssueBatcher {
 
     private enum Position { FIRST, FOLLOWER, REJECTED }
 
-    private synchronized Position enqueue(LaneKey laneKey, Ticket ticket) {
+    private Position enqueue(LaneKey laneKey, Ticket ticket) {
+        Position position;
+        CouponAdmissionReadAhead.Pending pending = null;
+        synchronized (this) {
+            position = enqueueLocked(laneKey, ticket);
+            if (position == Position.FOLLOWER) {
+                pending = planNext(laneKey, lanes.get(laneKey));
+            }
+        }
+        if (pending != null) {
+            pending.submit();
+        }
+        return position;
+    }
+
+    private Position enqueueLocked(LaneKey laneKey, Ticket ticket) {
         if (inflight >= maxInflight) {
             return Position.REJECTED;
         }
@@ -289,12 +310,32 @@ public final class CouponIssueBatcher {
         return leader.filled;
     }
 
-    private synchronized List<Ticket> take(LaneKey laneKey) {
-        var lane = lanes.get(laneKey);
-        int size = Math.min(batchSize, lane.size());
-        var batch = new ArrayList<Ticket>(size);
-        for (int index = 0; index < size; index++) {
-            batch.add(lane.removeFirst());
+    private CouponAdmissionReadAhead.Pending planNext(LaneKey laneKey, ArrayDeque<Ticket> lane) {
+        if (readAhead == null || bucketCount != 1 || workers != null || batchSize < 2 || lane.size() < batchSize) {
+            return null;
+        }
+        var head = lane.getFirst();
+        if (head.leader || head.ahead != null) {
+            return null;
+        }
+        head.ahead = readAhead.plan(laneKey.template(), lane.stream().limit(batchSize).map(t -> t.request).toList());
+        return head.ahead;
+    }
+
+    private List<Ticket> take(LaneKey laneKey) {
+        List<Ticket> batch;
+        CouponAdmissionReadAhead.Pending pending;
+        synchronized (this) {
+            var lane = lanes.get(laneKey);
+            int size = Math.min(batchSize, lane.size());
+            batch = new ArrayList<>(size);
+            for (int index = 0; index < size; index++) {
+                batch.add(lane.removeFirst());
+            }
+            pending = planNext(laneKey, lane);
+        }
+        if (pending != null) {
+            pending.submit();
         }
         return batch;
     }
@@ -323,9 +364,11 @@ public final class CouponIssueBatcher {
                 ticket.outcome = new Outcome(decision, null);
             } else {
                 var requests = batch.stream().map(ticket -> ticket.request).toList();
+                var ahead = batch.get(0).ahead;
                 var outcomes = List.copyOf(striped
                         ? ledger.acceptBucketBatch(laneKey.template(), laneKey.bucket(), requests)
-                        : ledger.acceptBatch(laneKey.template(), requests));
+                        : ahead == null ? ledger.acceptBatch(laneKey.template(), requests)
+                        : ledger.acceptBatch(laneKey.template(), requests, ahead));
                 if (outcomes.size() != batch.size()) {
                     throw new IllegalStateException("Incomplete admission outcomes");
                 }
@@ -366,6 +409,7 @@ public final class CouponIssueBatcher {
         private final Semaphore ready;
         private final CompletableFuture<Acceptance> promise;
         private CountDownLatch filled;
+        private CouponAdmissionReadAhead.Pending ahead;
         private boolean leader;
         private Outcome outcome;
         private Throwable failure;
