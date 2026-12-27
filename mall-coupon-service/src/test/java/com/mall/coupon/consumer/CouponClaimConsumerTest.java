@@ -67,6 +67,14 @@ class CouponClaimConsumerTest {
             consumer.configureIssueFetch(75, registry);
             assertArrayEquals(new String[]{"fetch.max.wait.ms=75"}, consumer.issueFetchProperties());
             assertEquals(75.0, registry.get("mall.coupon.issue.fetch.override.ms").gauge().value());
+            assertThrows(IllegalArgumentException.class, () -> consumer.configureIssueHeartbeat(-1, registry));
+            consumer.configureIssueHeartbeat(250, registry);
+            assertArrayEquals(new String[]{"fetch.max.wait.ms=75", "heartbeat.interval.ms=250"}, consumer.issueFetchProperties());
+            assertEquals(250.0, registry.get("mall.coupon.issue.heartbeat.override.ms").gauge().value());
+            consumer.configureIssueFetch(0, registry);
+            assertArrayEquals(new String[]{"heartbeat.interval.ms=250"}, consumer.issueFetchProperties());
+            consumer.configureIssueHeartbeat(0, registry);
+            assertArrayEquals(new String[0], consumer.issueFetchProperties());
             var batch = List.of(sampleMsg(1, 11, 1), sampleMsg(2, 12, 1));
             org.mockito.Mockito.doThrow(new IllegalStateException("wallet")).doNothing().when(delivery).consume(batch, true);
             assertThrows(IllegalStateException.class, () -> consumer.onIssue(batch));

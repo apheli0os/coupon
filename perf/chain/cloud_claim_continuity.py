@@ -11,6 +11,8 @@ import cloud_claim_replicas as replicas
 import cloud_issuer_threads as issuer
 
 RANGES = {'withdrawal': 808000000, 'return': 809000000}
+DRAIN_MS = 3500
+HEARTBEAT_MS = 250
 RATE = 25
 SECONDS = 60
 
@@ -31,6 +33,24 @@ def transition_windows(driver, start, end):
     gaps = [b - a for a, b in zip(acknowledged, acknowledged[1:])]
     return dict(start_ms=round(begin, 3), end_ms=round(finish, 3), receipts=windows,
                 max_receipt_gap_ms=round(max(gaps, default=0), 3))
+
+
+def delivery_tail(first, driver, rows, windows):
+    result = {group: dict(confirmed=0, late=0, pre_registration_late=0, post_registration_late=0)
+              for group in ('before', 'during', 'after')}
+    samples = driver['samples']
+    seen = set()
+    for user, created, confirmed in rows:
+        index = user - first
+        lab.require(0 <= index < len(samples) and index not in seen, 'Unknown or repeated confirmation')
+        seen.add(index)
+        sent = samples[index][1]
+        group = 'before' if sent < windows['start_ms'] else 'during' if sent < windows['end_ms'] else 'after'
+        result[group]['confirmed'] += 1
+        result[group]['late'] += int(confirmed - driver['epoch'] - sent > 500)
+        result[group]['pre_registration_late'] += int(created - driver['epoch'] - sent > 500)
+        result[group]['post_registration_late'] += int(confirmed - created > 500)
+    return result
 
 
 def continuous(row):
@@ -56,6 +76,9 @@ class LiveHandoff(replicas.Replicas):
 
     def service_options(self, service, name, port):
         flags = super().service_options(service, name, port)
+        if service == 'coupon':
+            flags.extend([f'--mall.coupon.readiness-drain-ms={DRAIN_MS}',
+                          f'--mall.coupon.issue.heartbeat-ms={HEARTBEAT_MS}'])
         if self.combined and service == 'coupon':
             flags += ['--mall.coupon.issue.prepared-ledger=true', '--mall.coupon.issue.prepared-wallet=true',
                       '--mall.coupon.issue.combined-preflight=true', '--mall.coupon.reconcile-bound-pages=true']
@@ -63,6 +86,8 @@ class LiveHandoff(replicas.Replicas):
 
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
+        lab.require(lab.value(coupon, 'mall_coupon_issue_heartbeat_override_ms') == HEARTBEAT_MS,
+                    'Unexpected issuer heartbeat')
         if self.combined:
             counters.update(issuer.preflight_counters(coupon, 'combined'))
             counters.update(claims.ledger_measurements(coupon, 'prepared'))
@@ -128,17 +153,41 @@ class LiveHandoff(replicas.Replicas):
             time.sleep(3)
         self.drain(template, sum(1 for item in driver['samples'] if item[3]))
         row['audited'] = super().audit_claims(row, first, driver, template)
+        if row['audited'] and 'windows' in row:
+            rows = self.sql(f"""
+                SELECT user_id,CAST(UNIX_TIMESTAMP(accepted_at)*1000 AS SIGNED),
+                       CAST(UNIX_TIMESTAMP(delivered_at)*1000 AS SIGNED)
+                FROM mall_coupon.coupon_claim_issue WHERE template_id={template} AND delivered_at IS NOT NULL
+            """)
+            timings = [list(map(int, line.split())) for line in rows.splitlines()]
+            tail = delivery_tail(first, driver, timings, row['windows'])
+            row['delivery_windows'] = tail
+            lab.require(len(timings) == row['delivered']
+                        and sum(v['late'] for v in tail.values()) == row['delivered'] - row['within_500ms'],
+                        'Transition timing disagrees with wallet audit')
         self.save()
 
     def withdraw_peer(self, peer):
         start = now_ms()
-        result = super().withdraw_peer(peer)
+        begin = time.monotonic()
+        peer.terminate()
+        refused = None
+        while time.monotonic() - begin < DRAIN_MS / 1000 and peer.poll() is None:
+            if lab.refusing_traffic(lab.PEER_PORT):
+                refused = round((time.monotonic() - begin) * 1000, 3)
+                break
+            time.sleep(0.1)
+        code = peer.wait(timeout=max(1, 40 - (time.monotonic() - begin)))
         self.boundaries = start, now_ms()
-        return result
+        self.data['drain'] = dict(grace_ms=DRAIN_MS, refusing_at_ms=refused, heartbeat_ms=HEARTBEAT_MS)
+        return code
 
     def observe_exit(self, command, env, sample):
         observe = super().observe_exit
         self.run_transition('withdrawal', lambda: observe(command, env, sample))
+        refusal = self.data['drain']['refusing_at_ms']
+        lab.require(refusal is not None and refusal < DRAIN_MS <= self.data['withdrawal']['shutdown_ms'],
+                    'Readiness refusal not observed before shutdown')
 
     def add_peer(self, name, worker):
         if name != 'returned':

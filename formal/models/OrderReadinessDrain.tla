@@ -27,5 +27,6 @@ FailureOnlyDuringDiscoveryGap ==
     [][(Read /\ response' = "unavailable") => (visible /\ ~listener /\ retiring)]_vars
 GraceKeepsReadsAvailable ==
     [][(Read /\ closing) => response' # "unavailable"]_vars
+OnlyOneClose == [][(~listener => ~listener') /\ (retiring => retiring')]_vars
 EventuallyDrained == retiring ~> (~visible /\ ~listener)
 ====

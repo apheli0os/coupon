@@ -17,6 +17,18 @@ class LiveHandoffTest(unittest.TestCase):
         self.assertEqual(49, later['receipts']['during'])
         self.assertEqual(80, later['max_receipt_gap_ms'])
 
+    def test_slow_credits_are_attributed_to_the_actual_send_window(self):
+        driver = dict(epoch=100, samples=[[11, 10], [12, 250], [13, 520]])
+        windows = dict(start_ms=100, end_ms=500)
+        rows = [(11, 120, 610), (12, 360, 901), (13, 1121, 1130)]
+        tail = live.delivery_tail(11, driver, rows, windows)
+        self.assertEqual(0, tail['before']['late'])
+        self.assertEqual(1, tail['during']['post_registration_late'])
+        self.assertEqual(1, tail['after']['pre_registration_late'])
+        for extra in (rows[0], (14, 1200, 1201)):
+            with self.assertRaises(RuntimeError):
+                live.delivery_tail(11, driver, rows + [extra], windows)
+
     def test_receipts_alone_cannot_prove_sufficient_availability(self):
         windows = dict(start_ms=1000, end_ms=3200, receipts=dict(before=20, during=50, after=30))
         row = dict(audited=True, planned=100, seconds=60, windows=windows, stop='', failures={}, launched=100,
@@ -38,12 +50,32 @@ class LiveHandoffTest(unittest.TestCase):
             runner.combined = enabled
             flags = runner.service_options('coupon', 'peer', lab.PEER_PORT)
             self.assertIn('--spring.kafka.listener.concurrency=1', flags)
+            self.assertIn('--mall.coupon.readiness-drain-ms=3500', flags)
+            self.assertIn('--mall.coupon.issue.heartbeat-ms=250', flags)
             self.assertIn('--spring.datasource.hikari.maximum-pool-size=8', flags)
             self.assertEqual(enabled, '--mall.coupon.issue.combined-preflight=true' in flags)
             self.assertEqual(replicas.options(lab.flags('gateway', 1), 'gateway', 'gateway', lab.PORTS['gateway'], 2),
                              runner.service_options('gateway', 'gateway', lab.PORTS['gateway']))
         self.assertEqual({808000000, 809000000}, set(live.RANGES.values()))
         self.assertLess(live.RATE * live.SECONDS, 100000)
+
+    def test_readiness_must_refuse_before_the_grace_ends(self):
+        runner = live.LiveHandoff.__new__(live.LiveHandoff)
+        runner.data = {}
+        peer = Mock()
+        peer.poll.return_value = None
+        peer.wait.return_value = 143
+        with patch.object(lab, 'refusing_traffic', return_value=True) as refused:
+            self.assertEqual(143, runner.withdraw_peer(peer))
+            refused.assert_called_once_with(lab.PEER_PORT)
+        peer.terminate.assert_called_once()
+        self.assertLess(runner.data['drain']['refusing_at_ms'], live.DRAIN_MS)
+        with patch.object(runner, 'run_transition'):
+            runner.data['withdrawal'] = dict(shutdown_ms=live.DRAIN_MS + 100)
+            runner.observe_exit([], {}, {})
+            runner.data['drain']['refusing_at_ms'] = None
+            with self.assertRaises(RuntimeError):
+                runner.observe_exit([], {}, {})
 
     def test_incomplete_window_still_reconciles_before_ending_the_exercise(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)
