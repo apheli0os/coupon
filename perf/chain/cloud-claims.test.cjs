@@ -108,7 +108,7 @@ test('an actual scheduling overrun never launches a late final buyer', async () 
 });
 
 test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {
-  for (const rate of [2000, 3000]) {
+  for (const rate of [2000, 2500, 3000]) {
     assert.throws(() => validate(first, rate, 60));
     assert.doesNotThrow(() => validate(first, rate, 60, true));
     assert.ok(rate * 60 < 200000);

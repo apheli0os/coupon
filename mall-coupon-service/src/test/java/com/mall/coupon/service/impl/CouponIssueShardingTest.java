@@ -245,7 +245,10 @@ public class CouponIssueShardingTest {
             assertEquals(State.PENDING, receipt.state());
             assertEquals(Long.toString(row.claimId()), receipt.claimId());
         }
+        var reused = f.counters.get("mall.coupon.issue.wallet.snapshot").tag("source", "verified").counter();
+        double prior = reused.count();
         f.consumer.onIssue(messages.subList(0, 3));
+        assertEquals(prior + 3, reused.count());
         assertEquals(3, f.received(template));
         assertEquals(7, f.issues.pending(template));
         assertEquals(10, f.copies(template));

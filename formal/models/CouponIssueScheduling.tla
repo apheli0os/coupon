@@ -8,15 +8,16 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-VARIABLE window, limit, peak
+VARIABLE window, limit, peak, verified
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
-vars == <<work, window, limit, peak>>
+vars == <<work, window, limit, peak, verified>>
 WakeAt == IF limit <= 8 THEN limit ELSE 8
 Inflight == Members(queue) \cup Members(batch)
 Issued == Keys(creators)
 Ready == Issued \ (running \cup failed \cup delivered)
 
 Init ==
+  /\ verified = [s \in Keys(Requests) |-> 0]
   /\ peak = 0
   /\ limit \in BatchSize..MaxInflight
   /\ window = "idle"
@@ -182,8 +183,26 @@ WindowStep ==
 
 Next ==
   /\ WindowStep
+  /\ verified' = [s \in Keys(Requests) |->
+       IF s \notin running' THEN 0
+       ELSE IF s \in running THEN verified[s]
+       ELSE IF s \in prefetched' \cup shardReads' THEN CHOOSE c \in creators' : Key(c) = s
+       ELSE 0]
   /\ UNCHANGED limit
   /\ peak' = IF Cardinality(Inflight') > peak THEN Cardinality(Inflight') ELSE peak
+
+ScopedSnapshots ==
+  \A s \in Keys(Requests) :
+    IF s \in running THEN
+      /\ verified[s] \in creators
+      /\ Key(verified[s]) = s
+      /\ s \in (shardReads \cup prefetched)
+    ELSE verified[s] = 0
+
+OnlyVerifiedDelivery ==
+  [][\A s \in delivered' \ delivered :
+       /\ s \in running /\ verified[s] \in creators
+       /\ Key(verified[s]) = s /\ verified'[s] = 0]_vars
 
 AdmissionHighWater == Cardinality(Inflight) <= peak /\ peak <= MaxInflight
 PeakTracksArrivals == [][peak' >= peak /\ (peak' > peak => Inflight' \ Inflight # {})]_vars
