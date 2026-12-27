@@ -73,7 +73,8 @@ def tcp_delta(before, after):
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = fast_rates(target)
-    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait)
+    runner.ahead_mode = 'ahead'
+    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode='ahead')
 
 
 def require_target(data, target):

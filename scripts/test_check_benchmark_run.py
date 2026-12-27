@@ -11,7 +11,7 @@ class BenchmarkProofTest(unittest.TestCase):
         self.run = dict(event='workflow_dispatch', head_repository=dict(full_name='team/store'),
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
-        self.data = dict(revision=self.revision, workload='claims', phase='finished', passed=True, variant='fast-2000',
+        self.data = dict(revision=self.revision, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128,
                          guards=dict(enforced=None, concurrency=2147483647),
                          durability=dict(mysql=['1', '1', '1', 'ON'], redis='AOF everysec', acks='all', min_isr=2, replicas=3),
@@ -20,7 +20,8 @@ class BenchmarkProofTest(unittest.TestCase):
             n = duration * 2000
             self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True,
                                             admission_before=dict(threads=128), admission_after=dict(threads=128),
-                                            client_limit=1536, delta=dict(dispatch_created=n, dispatch_decoded=0),
+                                            client_limit=1536, delta=dict(dispatch_created=n, dispatch_decoded=0,
+                                                                         ahead_started=64, ahead_used=64, ahead_unavailable=0),
                                             audited=True, failures={}, stop='', launched=n, accepted=n,
                                             delivered=n, planned=n, inventory=[n] * 4, redis=['0', str(n), '0'],
                                             within_500ms=n, scheduled_within_500ms=n,
@@ -51,7 +52,10 @@ class BenchmarkProofTest(unittest.TestCase):
                 verify_sample({**self.data, key: bad}, self.revision, 2000)
         for key, bad in [('within_500ms', 118799), ('scheduled_within_500ms', 118799), ('delivered', 100),
                          ('admission_after', dict(threads=256)), ('client_limit', 128),
-                         ('delta', dict(dispatch_created=119999, dispatch_decoded=1)),
+                         ('delta', dict(dispatch_created=119999, dispatch_decoded=1, ahead_started=64,
+                                        ahead_used=64, ahead_unavailable=0)),
+                         ('delta', dict(dispatch_created=120000, dispatch_decoded=0, ahead_started=64,
+                                        ahead_used=128, ahead_unavailable=0)),
                          ('stop', 'scheduler'), ('writes', dict(observed=120000, early=0, past_end=1)),
                          ('inventory', [120000, 120000, 119999, 120000])]:
             data = deepcopy(self.data)

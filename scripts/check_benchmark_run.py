@@ -40,6 +40,10 @@ def verify_sample(data, revision, target, wait=0):
         total = target * seconds
         require(row['admission_before']['threads'] == row['admission_after']['threads'] == data['servlet_limit']
                 and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
+        counters = row['delta']
+        require(data['ahead_mode'] == 'ahead' and counters['ahead_unavailable'] == 0
+                and 0 <= counters['ahead_used'] <= counters['ahead_started'] and counters['ahead_used'] <= total
+                and counters['ahead_used'] % 64 == 0, 'Inconsistent read-ahead evidence')
         require(row['delta']['dispatch_created'] == total and row['delta']['dispatch_decoded'] == 0,
                 'First sends did not match the new issuance path')
         require(not row['stop'] and row['launched'] == row['accepted'] == row['delivered'] == row['planned'] == total
