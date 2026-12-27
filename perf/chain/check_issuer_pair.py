@@ -9,13 +9,18 @@ def require(valid, message):
         raise ValueError(message)
 
 
-def check_arm(data, sha, target, wait, profile, reference):
+def check_arm(data, sha, target, wait, profile, reference, comparison='wake'):
+    require(comparison in ('wake', 'redo'), 'Unknown paired measurement')
+    control = comparison if reference else 'none'
+    redo = 100 if control == 'redo' else 512
+    require(data['issuer_control'] == control and data['issuer_redo_mib'] == redo
+            and data['issuer_redo_bytes'] == redo * 1024**2, 'Unexpected measured redo capacity')
     require(profile in ('64x128', '64x256', '128x256'), 'Unexpected issuer profile')
     width, threads = map(int, profile.split('x'))
     prefix = 'reference' if reference else 'fast'
     require(data['revision'] == sha and data['variant'] == f'{prefix}-{target}'
             and data['second_stack'] is reference and data['phase'] == 'finished'
-            and data['batch_wake_size'] == (8 if reference else 24)
+            and data['batch_wake_size'] == (24 if control == 'wake' else 8)
             and data['issuer_target'] == target and data['linger_ms'] == wait
             and data['workload'] == 'claims' and data['limit_arm'] == 'direct'
             and data['guards'] == dict(enforced=None, concurrency=2147483647)
@@ -54,15 +59,16 @@ def main(phase):
     target = int(os.environ['ISSUER_TARGET'])
     wait = int(os.environ['ISSUER_WAIT_MS'])
     arm = os.environ['ISSUER_PROFILE']
-    require(wait == 12, 'The early wake comparison needs a positive wait budget')
+    control = os.environ['ISSUER_CONTROL']
+    require(wait == 12, 'The issuer comparison needs a positive wait budget')
     root = Path('target')
     candidate = json.loads((root / f'claims-fast-{target}.json').read_text(encoding='utf8'))
-    check_arm(candidate, sha, target, wait, arm, False)
+    check_arm(candidate, sha, target, wait, arm, False, control)
     if phase == 'after':
         reference = json.loads((root / f'claims-reference-{target}.json').read_text(encoding='utf8'))
-        check_arm(reference, sha, target, wait, arm, True)
+        check_arm(reference, sha, target, wait, arm, True, control)
         compare(candidate, reference)
-        print('Verified isolated issuer measurements on this runner with wake thresholds of 24 and 8', arm)
+        print('Verified same-runner issuer comparison', control, arm)
 
 
 if __name__ == '__main__':

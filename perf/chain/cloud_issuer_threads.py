@@ -17,8 +17,9 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
-ISSUER_WAKE_SIZE = 24
-REFERENCE_WAKE_SIZE = 8
+ISSUER_REDO_MIB = 512
+ISSUER_WAKE_SIZE = 8
+REFERENCE_WAKE_SIZE = 24
 ISSUER_FETCH_MIN_BYTES = 32768
 ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
 ISSUER_CACHE_LIMIT = 8192
@@ -83,10 +84,13 @@ def configure_target(runner, target, wait):
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
+    control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
+    lab.require(control in ('wake', 'redo') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
     runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
-                       batch_wake_size=REFERENCE_WAKE_SIZE if lab.SECOND_STACK else ISSUER_WAKE_SIZE)
+                       issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
+                       batch_wake_size=REFERENCE_WAKE_SIZE if control == 'wake' else ISSUER_WAKE_SIZE)
 
 
 def require_target(data, target):
@@ -274,7 +278,19 @@ COMMIT_COUNTERS = b'''SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS U
         WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog')),
     (SELECT COALESCE(SUM(SUM_TIMER_MISC),0) FROM performance_schema.file_summary_by_event_name
         WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog'))
-    FROM performance_schema.events_statements_summary_global_by_event_name WHERE EVENT_NAME='statement/sql/commit';\n'''
+    ,counters.*
+    FROM performance_schema.events_statements_summary_global_by_event_name
+    CROSS JOIN (SELECT
+        MAX(IF(VARIABLE_NAME='Innodb_redo_log_current_lsn', VARIABLE_VALUE, NULL)) AS log_lsn,
+        MAX(IF(VARIABLE_NAME='Innodb_redo_log_checkpoint_lsn', VARIABLE_VALUE, NULL)) AS checkpoint_lsn,
+        MAX(IF(VARIABLE_NAME='Innodb_buffer_pool_pages_dirty', VARIABLE_VALUE, NULL)) AS dirty_pages,
+        MAX(IF(VARIABLE_NAME='Innodb_data_written', VARIABLE_VALUE, NULL)) AS engine_written,
+        MAX(IF(VARIABLE_NAME='Innodb_buffer_pool_wait_free', VARIABLE_VALUE, NULL)) AS wait_free,
+        MAX(IF(VARIABLE_NAME='Innodb_log_waits', VARIABLE_VALUE, NULL)) AS log_waits
+        FROM performance_schema.global_status
+        WHERE VARIABLE_NAME IN ('Innodb_redo_log_current_lsn','Innodb_redo_log_checkpoint_lsn',
+              'Innodb_buffer_pool_pages_dirty','Innodb_data_written','Innodb_buffer_pool_wait_free','Innodb_log_waits')
+    ) AS counters WHERE EVENT_NAME='statement/sql/commit';\n'''
 
 
 def read_commits(client):
@@ -282,7 +298,7 @@ def read_commits(client):
     begin = time.monotonic_ns()
     lab.require(client.stdin.write(COMMIT_COUNTERS) == len(COMMIT_COUNTERS), 'MySQL observation interrupted')
     reply = receive_cohort(client.stdout, 4).strip().split('\t')
-    lab.require(len(reply) == 5 and all(v.isascii() and v.isdigit() for v in reply), 'Malformed MySQL observation')
+    lab.require(len(reply) == 11 and all(v.isascii() and v.isdigit() for v in reply), 'Malformed MySQL observation')
     return (*map(int, reply), round((time.monotonic_ns() - begin) / 1000000, 3))
 
 
@@ -293,12 +309,15 @@ def commit_intervals(samples, start, end):
         if a[0] >= end or b[0] <= start:
             continue
         lab.require(b[0] > a[0] and all(b[i] >= a[i] for i in range(1, 5)), 'MySQL observation reset')
+        lab.require(b[5] >= b[6] and all(b[i] >= a[i] for i in (5, 6, 8, 9, 10)), 'InnoDB counter reset')
         count = b[1] - a[1]
         elapsed = (b[2] - a[2]) / 1e9
         result.append(dict(from_ms=a[0] - start, to_ms=b[0] - start, commits=count,
                            commit_ms=round(elapsed, 3), mean_ms=round(elapsed / count, 3) if count else None,
                            log_write_ms=round((b[3] - a[3]) / 1e9, 3), log_misc_ms=round((b[4] - a[4]) / 1e9, 3),
-                           observation_ms=b[5]))
+                           redo_bytes=b[5] - a[5], checkpoint_bytes=b[6] - a[6],
+                           checkpoint_age_bytes=b[5] - b[6], dirty_pages=b[7], written_bytes=b[8] - a[8],
+                           buffer_waits=b[9] - a[9], log_waits=b[10] - a[10], observation_ms=b[11]))
     return result
 
 

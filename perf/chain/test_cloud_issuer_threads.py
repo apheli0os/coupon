@@ -87,32 +87,34 @@ class ThreadComparisonTest(unittest.TestCase):
                 driver.delivery_reads(sample)
 
     def test_fetch_setting_requires_both_measured_parameters(self):
-        payload = 'mall_coupon_issue_batch_wake_size 24\nmall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
+        payload = 'mall_coupon_issue_batch_wake_size 8\nmall_coupon_issue_fetch_override_bytes 32768\nmall_coupon_issue_fetch_override_ms 75'
         driver.verify_issuer_fetch(payload)
-        driver.verify_issuer_fetch(payload.replace('size 24', 'size 8'), 8)
+        driver.verify_issuer_fetch(payload.replace('size 8', 'size 24'), 24)
         with self.assertRaises(RuntimeError):
-            driver.verify_issuer_fetch(payload.replace('size 24', 'size 8'))
+            driver.verify_issuer_fetch(payload.replace('size 8', 'size 24'))
         for sample in ('', payload.replace('32768', '16384'), payload.replace('75', '250')):
             with self.assertRaises(RuntimeError):
                 driver.verify_issuer_fetch(sample)
 
     def test_mysql_commit_intervals_use_sample_bounds_and_picosecond_deltas(self):
-        points = [(0, dict(commits=(800, 3, 3500000000, 0, 0, 1))), (1, {}),
-                  (2, dict(commits=(1800, 5, 8500000000, 2000000000, 2500000000, 7))),
-                  (3, dict(commits=(2800, 5, 8500000000, 2000000000, 2500000000, 5)))]
+        points = [(0, dict(commits=(800, 3, 3500000000, 0, 0, 200, 100, 90, 15, 0, 0, 1))), (1, {}),
+                  (2, dict(commits=(1800, 5, 8500000000, 2000000000, 2500000000, 480, 380, 20, 47, 1, 0, 7))),
+                  (3, dict(commits=(2800, 5, 8500000000, 2000000000, 2500000000, 500, 380, 25, 48, 1, 0, 5)))]
         result = driver.commit_intervals(points, 1000, 2500)
         self.assertEqual(result[0], dict(from_ms=-200, to_ms=800, commits=2, commit_ms=5, mean_ms=2.5,
-                                         log_write_ms=2, log_misc_ms=2.5, observation_ms=7))
+                                         log_write_ms=2, log_misc_ms=2.5, observation_ms=7, redo_bytes=280,
+                                         checkpoint_bytes=280, checkpoint_age_bytes=100, dirty_pages=20,
+                                         written_bytes=32, buffer_waits=1, log_waits=0))
         self.assertIsNone(result[1]['mean_ms'])
         self.assertEqual(driver.commit_intervals(points, 2900, 3200), [])
         with self.assertRaises(RuntimeError):
-            driver.commit_intervals([(0, dict(commits=(800, 6, 0, 0, 0, 0))), points[2]], 1000, 2500)
+            driver.commit_intervals([(0, dict(commits=(800, 6, 0, 0, 0, 50, 30, 2, 5, 0, 0, 0))), points[2]], 1000, 2500)
 
     def test_mysql_observer_is_read_only_and_rejects_unexpected_results(self):
         client = Mock()
         client.poll.return_value = None
         client.stdin.write.return_value = len(driver.COMMIT_COUNTERS)
-        with patch.object(driver, 'receive_cohort', return_value='900\t1\t3\t4\t7\n'):
+        with patch.object(driver, 'receive_cohort', return_value='900\t1\t3\t4\t7\t12\t5\t0\t0\t0\t0\n'):
             self.assertEqual((900, 1, 3, 4, 7), driver.read_commits(client)[:5])
         self.assertTrue(driver.COMMIT_COUNTERS.startswith(b'SELECT '))
         self.assertEqual(driver.COMMIT_COUNTERS.count(b';'), 1)
@@ -131,12 +133,28 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertEqual([10, 10], [s['iowait_pct'] for s in data])
         self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
 
+    def test_redo_control_holds_the_request_parameters_constant(self):
+        self.assertEqual(driver.lab.issuer_redo_options(dict(workload='smoke')), [])
+        for invalid in (0, 256, '100', 100.0):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_redo_options(dict(issuer_target=2250, issuer_redo_mib=invalid))
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='redo'):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual(['--innodb-redo-log-capacity=100M'], driver.lab.issuer_redo_options(subject.data))
+            self.assertEqual(8, subject.data['batch_wake_size'])
+        with patch.object(driver.lab, 'SECOND_STACK', False):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual(['--innodb-redo-log-capacity=512M'], driver.lab.issuer_redo_options(subject.data))
+            self.assertEqual(8, subject.data['batch_wake_size'])
+
     def test_reference_stack_cannot_replace_a_candidate_report(self):
-        with patch.object(driver.lab, 'SECOND_STACK', True):
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='wake'):
             subject = Mock(data={})
             driver.configure_target(subject, 2250, 12)
             self.assertEqual('reference-2250', subject.data['variant'])
-            self.assertEqual(8, subject.data['batch_wake_size'])
+            self.assertEqual(24, subject.data['batch_wake_size'])
             self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
@@ -148,7 +166,8 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
-                                               issue_fetch_min_bytes=32768, batch_wake_size=24))
+                                               issue_fetch_min_bytes=32768, batch_wake_size=8,
+                                               issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

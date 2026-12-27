@@ -9,7 +9,7 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
-    [switch]$CompareIssuerWake,
+    [ValidateSet('none', 'wake', 'redo', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
@@ -20,8 +20,8 @@ $ErrorActionPreference = "Stop"
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
 }
-if ($CompareIssuerWake -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
-    throw "A wake comparison needs a direct benchmark with a positive wait budget."
+if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
+    throw "A paired comparison needs a direct benchmark with a positive wait budget."
 }
 $promoting = $PromoteBenchmark -gt 0
 $experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'
@@ -193,7 +193,7 @@ try {
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "compare_issuer_wake=$($CompareIssuerWake.IsPresent.ToString().ToLowerInvariant())"
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
         Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
         return

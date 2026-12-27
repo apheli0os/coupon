@@ -500,6 +500,15 @@ def replica_evidence(rows, watch):
     return True
 
 
+def issuer_redo_options(data):
+    if 'issuer_redo_mib' not in data:
+        return []
+    size = data['issuer_redo_mib']
+    require(type(size) is int and size in (100, 512)
+            and (data.get('issuer_sql') == 'issued' or data.get('issuer_target')), 'Unsafe redo comparison')
+    return [f'--innodb-redo-log-capacity={size}M']
+
+
 class Runner:
     def __init__(self, stack, lanes, mode):
         self.stack = stack
@@ -578,7 +587,8 @@ class Runner:
         self.mysql = self.start('mysql', 'mysql:8.0', f'{MYSQL_PORT}:3306',
                                 dict(MYSQL_ROOT_PASSWORD=self.password, MYSQL_ROOT_HOST='%', TZ='Asia/Shanghai'),
                                 '--default-time-zone=+08:00', '--innodb-buffer-pool-size=256M', '--sync-binlog=1',
-                                '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog')
+                                '--innodb-flush-log-at-trx-commit=1', '--innodb-doublewrite=ON', '--log-bin=binlog',
+                                *issuer_redo_options(self.data))
         self.redis = self.start('redis', 'redis:7.2-alpine', f'{REDIS_PORT}:6379', {}, 'redis-server', '--appendonly', 'yes',
                                 '--appendfsync', 'everysec', '--maxmemory-policy', 'noeviction')
         cluster = base64.urlsafe_b64encode(secrets.token_bytes(16)).decode().rstrip('=')
@@ -592,6 +602,11 @@ class Runner:
                 return False
         until(mysql_ready, 90, 'MySQL unavailable')
         self.sql((ROOT / 'sql/init.sql').read_text(encoding='utf8'))
+        if 'issuer_redo_mib' in self.data:
+            capacity = self.sql("SHOW GLOBAL STATUS LIKE 'Innodb_redo_log_capacity_resized'").split()
+            require(len(capacity) == 2 and int(capacity[1]) == self.data['issuer_redo_mib'] * 1024**2,
+                    'InnoDB redo capacity was not applied')
+            self.data['issuer_redo_bytes'] = int(capacity[1])
         durability = self.sql('SELECT @@log_bin,@@sync_binlog,@@innodb_flush_log_at_trx_commit,@@innodb_doublewrite')
         require(durability in ('1\t1\t1\tON', '1\t1\t1\t1'), 'Unexpected MySQL durability')
         redis_info = execute(['docker', 'exec', self.redis, 'redis-cli', 'CONFIG', 'GET', 'appendonly', 'appendfsync']).splitlines()

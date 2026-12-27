@@ -24,6 +24,8 @@ class IssuerCheckout(lab.Runner):
         preflight = arm in ('separate', 'combined', 'issued')
         super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
+        if arm == 'issued':
+            self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
         self.data.update(issuer_profile=profile, issuer_wait_ms=wait_ms)
         self.prepared = arm != 'mapper'
         if preflight:
