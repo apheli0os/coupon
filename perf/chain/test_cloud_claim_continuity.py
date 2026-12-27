@@ -61,26 +61,35 @@ class LiveHandoffTest(unittest.TestCase):
         self.assertEqual({808000000, 809000000}, set(live.RANGES.values()))
         self.assertLess(live.RATE * live.SECONDS, 100000)
 
-    def test_cold_compiler_profile_is_scoped_to_the_returning_process(self):
+    def test_replacement_must_verify_an_existing_warmup_receipt_before_rejoining(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)
         runner.data = {}
         runner.client = '3'
         runner.servers = '0,1,2'
-        runner.compilation = []
+        runner.issuer_environment = {'previous': 'preserved'}
+        runner.first_stage = ({}, 10, dict(samples=[[10, 1, 2, '1234']]), 17)
         runner.run_transition = lambda name, operation: operation()
         runner.ready = Mock(return_value=True)
         settings = []
-        with patch.object(replicas.Replicas, 'add_peer', side_effect=lambda *args: settings.append(runner.compilation)):
+        metrics = ('mall_coupon_issue_startup_check_seconds_count 1.0\n'
+                   'mall_coupon_issue_startup_check_seconds_sum 0.142')
+        with patch.object(replicas.Replicas, 'add_peer', side_effect=lambda *args: settings.append(runner.issuer_environment)), \
+                patch.object(lab, 'fetch', return_value=metrics):
             runner.add_peer('peer', 2)
             runner.add_peer('returned', 3)
-        self.assertEqual([[], ['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1']], settings)
+        self.assertNotIn('MALL_COUPON_ISSUE_READINESS_CLAIM_ID', settings[0])
+        self.assertEqual('1234', settings[1]['MALL_COUPON_ISSUE_READINESS_CLAIM_ID'])
         self.assertEqual('0,1,2', runner.servers)
-        self.assertEqual([], runner.compilation)
+        self.assertEqual({'previous': 'preserved'}, runner.issuer_environment)
+        self.assertEqual(142, runner.data['startup']['check_ms'])
         self.assertGreaterEqual(runner.data['startup']['assigned_ms'], runner.data['startup']['elapsed_ms'])
+        with patch.object(replicas.Replicas, 'add_peer'), patch.object(lab, 'fetch', return_value=''):
+            with self.assertRaisesRegex(RuntimeError, 'Missing readiness proof'):
+                runner.add_peer('returned', 3)
         with patch.object(replicas.Replicas, 'add_peer', side_effect=RuntimeError('start failed')):
             with self.assertRaisesRegex(RuntimeError, 'start failed'):
                 runner.add_peer('returned', 3)
-        self.assertEqual([], runner.compilation)
+        self.assertEqual({'previous': 'preserved'}, runner.issuer_environment)
 
     def test_readiness_must_refuse_before_the_grace_ends(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)

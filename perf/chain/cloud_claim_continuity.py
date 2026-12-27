@@ -203,15 +203,21 @@ class LiveHandoff(replicas.Replicas):
 
         def rejoin():
             start = now_ms()
-            normal = self.compilation
-            replacement = lab.compilation_flags('replica')
-            self.compilation = replacement
+            proof = self.first_stage[2]['samples'][0][3]
+            lab.require(isinstance(proof, str) and re.fullmatch(r'[1-9]\d{0,18}', proof), 'Missing confirmed canary')
+            original = self.issuer_environment
+            self.issuer_environment = dict(original, MALL_COUPON_ISSUE_READINESS_CLAIM_ID=proof)
             try:
                 add(name, worker)
             finally:
-                self.compilation = normal
-            self.data['startup'] = dict(servers=self.servers, compilation=replacement,
-                                        elapsed_ms=round(now_ms() - start, 3))
+                self.issuer_environment = original
+            healthy = now_ms()
+            metrics = lab.fetch(lab.PEER_PORT, 'prometheus')
+            success = lab.value(metrics, 'mall_coupon_issue_startup_check_seconds_count')
+            duration = lab.value(metrics, 'mall_coupon_issue_startup_check_seconds_sum')
+            lab.require(success == 1 and duration is not None and duration > 0, 'Missing readiness proof')
+            self.data['startup'] = dict(servers=self.servers, verified=1, check_ms=round(duration * 1000, 3),
+                                        elapsed_ms=round(healthy - start, 3))
             remaining = SECONDS - (now_ms() - start) / 1000
             lab.until(self.ready, remaining, 'Returning issuer never became ready')
             self.boundaries = start, now_ms()

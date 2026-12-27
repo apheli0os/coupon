@@ -16,7 +16,10 @@ Close == /\ phase = "refusing" /\ grace
 Heartbeat == /\ phase \in {"leaving", "joining"}
              /\ phase' = IF phase = "leaving" THEN "survivor" ELSE "balanced"
              /\ UNCHANGED <<visible, pending, issued, wallet, credits, failures, grace>>
-Rejoin == /\ phase = "survivor" /\ ~visible /\ phase' = "joining"
+ReadinessCheck == /\ phase = "survivor" /\ ~visible
+                  /\ phase' = "verified"
+                  /\ UNCHANGED <<visible, pending, issued, wallet, credits, failures, grace>>
+Rejoin == /\ phase = "verified" /\ ~visible /\ phase' = "joining"
           /\ UNCHANGED <<visible, pending, issued, wallet, credits, failures, grace>>
 Accept(id) == /\ id \in Buyers
               /\ issued' = issued \cup {id}
@@ -29,15 +32,17 @@ Deliver(id) == /\ id \in pending /\ phase \notin {"leaving", "joining"}
                /\ pending' = pending \ {id} /\ wallet' = wallet \cup {id}
                /\ credits' = credits + 1
                /\ UNCHANGED <<phase, visible, issued, failures, grace>>
-Next == Begin \/ Propagate \/ Close \/ Heartbeat \/ Rejoin
+Next == Begin \/ Propagate \/ Close \/ Heartbeat \/ ReadinessCheck \/ Rejoin
         \/ \E id \in Buyers : Accept(id) \/ Miss(id) \/ Deliver(id)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Propagate) /\ WF_vars(Close)
-             /\ WF_vars(Heartbeat) /\ WF_vars(Rejoin) /\ (\A id \in Buyers : WF_vars(Deliver(id)))
+             /\ WF_vars(Heartbeat) /\ WF_vars(ReadinessCheck) /\ WF_vars(Rejoin) /\ (\A id \in Buyers : WF_vars(Deliver(id)))
 NoLostReceipt == /\ issued = pending \cup wallet /\ pending \cap wallet = {}
                  /\ issued \subseteq Buyers /\ credits = Cardinality(wallet)
 NoFailureDuringGrace == grace => (phase = "refusing" /\ failures = {})
 StaleRouteOnly == [][(failures' # failures) => (visible /\ phase \in {"leaving", "survivor"})]_vars
 NoCreditDuringTransfer == [][(phase \in {"leaving", "joining"} => credits' = credits)]_vars
 AllAcceptedCredited == \A id \in Buyers : (id \in issued) ~> (id \in wallet)
+CheckIsReadOnly == [][ReadinessCheck => UNCHANGED <<pending, issued, wallet, credits>>]_vars
+VerifyBeforeRejoin == [][(phase # "joining" /\ phase' = "joining") => phase = "verified"]_vars
 EventuallyBalanced == phase = "refusing" ~> phase = "balanced"
 ====

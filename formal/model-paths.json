@@ -308,6 +308,9 @@
     ]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
+    "service/impl/CouponIssuerReadinessCheck.java": [
+      "CouponIssuerHandoff"
+    ],
     "config/CouponReadinessDrain.java": [
       "OrderReadinessDrain",
       "CouponIssuerHandoff"
