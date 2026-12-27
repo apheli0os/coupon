@@ -8,6 +8,7 @@ class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
         self.data = dict(revision=self.sha, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
+                         issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
                          batch_wake_size=8, second_stack=False, phase='finished', variant='fast-2250', workload='claims', limit_arm='direct',

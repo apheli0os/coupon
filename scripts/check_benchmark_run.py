@@ -38,6 +38,13 @@ def verify_sample(data, revision, target, wait=0, profile='64x128'):
             and data.get('issuer_redo_bytes') == 512 * 1024**2, 'Unexpected redo capacity')
     require(data.get('issuer_initial_mib') == 384 and data.get('issuer_heap') == dict(
         InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2), 'Unverified heap settings')
+    logs = data.get('issuer_logs', {})
+    partitions = logs.get('partition_bytes', [])
+    require(data.get('issuer_codec') == logs.get('codec') == 'lz4'
+            and logs.get('replicas') == 3 and logs.get('partitions') == len(partitions) == 8
+            and all(type(size) is int and size >= 61 for size in partitions)
+            and logs.get('bytes_per_replica') == sum(partitions) and logs.get('total_bytes') == sum(partitions) * 3,
+            'Missing broker segment evidence')
     storage = data['durability']
     require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
             and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'

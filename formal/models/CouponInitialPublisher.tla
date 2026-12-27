@@ -43,7 +43,21 @@ Deliver(i) == /\ i \in sent /\ wallet' = wallet \cup {i}
               /\ pending' = pending \ {i}
               /\ UNCHANGED <<ledger, queued, worker, closing, sent, attempts>>
 
+ReceiveBatch(group) ==
+  /\ group \subseteq sent /\ Cardinality(group) > 1
+  /\ wallet' = wallet \cup group
+  /\ pending' = pending \ group
+  /\ UNCHANGED <<ledger, queued, worker, closing, sent, attempts>>
+
+BatchPreservesIdentity == [][
+  wallet' # wallet =>
+    /\ (wallet' \ wallet) \subseteq (sent \cap pending)
+    /\ pending' = pending \ (wallet' \ wallet)
+    /\ UNCHANGED <<ledger, attempts>>
+]_vars
+
 Next == Start \/ Send \/ Close \/ Loss \/
+        (\E group \in SUBSET sent : ReceiveBatch(group)) \/
         (\E i \in Ids : Commit(i) \/ First(i) \/ Recover(i) \/ Deliver(i))
 
 Spec == Init /\ [][Next]_vars /\ (\A i \in Ids : WF_vars(Recover(i)) /\ WF_vars(Deliver(i)))

@@ -133,6 +133,31 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertEqual([10, 10], [s['iowait_pct'] for s in data])
         self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
 
+    def test_topic_evidence_requires_all_partitions_and_matching_replicas(self):
+        sample = '\n'.join(f'{i} 1024 2 3' for i in range(8))
+        self.assertEqual([1024] * 8, driver.log_sizes(sample, 'lz4'))
+        self.assertEqual(2048, driver.log_sizes(sample + '\n0 1024 2 3', 'lz4')[0])
+        plain = sample.replace('2 3', '2 0')
+        self.assertEqual([1024] * 8, driver.log_sizes(plain, 'none'))
+        for bad in (plain, sample[:-12], sample.replace('2 3', '1 3'), 'none', '', '8 128 2 3'):
+            with self.assertRaises(RuntimeError):
+                driver.log_sizes(bad, 'lz4')
+        with patch.object(driver.lab, 'check_host'), patch.object(driver.lab, 'execute') as run:
+            run.return_value = sample
+            self.assertEqual(driver.observe_segments('issuer', 'lz4')['total_bytes'], 24576)
+            run.side_effect = [sample, sample, sample.replace('1024', '1025')]
+            with self.assertRaises(RuntimeError):
+                driver.observe_segments('issuer', 'lz4')
+
+    def test_compression_control_only_changes_producer_encoding(self):
+        with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual('none', subject.data['issuer_codec'])
+            self.assertEqual(384, subject.data['issuer_initial_mib'])
+            self.assertEqual(512, subject.data['issuer_redo_mib'])
+            self.assertEqual(8, subject.data['batch_wake_size'])
+
     def test_only_the_isolated_coupon_heap_starts_at_the_existing_maximum(self):
         for reference in (False, True):
             with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, ISSUER_CONTROL='heap'):
@@ -185,7 +210,7 @@ class ThreadComparisonTest(unittest.TestCase):
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,
-                                               issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
+                                               issuer_codec='lz4', issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

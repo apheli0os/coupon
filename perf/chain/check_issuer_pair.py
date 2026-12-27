@@ -10,8 +10,10 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake'):
-    require(comparison in ('wake', 'redo', 'heap'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
+    expected = 'none' if control == 'compression' else 'lz4'
+    require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
     initial = 128 if control == 'heap' else 384
     require(data['issuer_initial_mib'] == initial and data.get('issuer_heap') == dict(
         InitialHeapSize=initial * 1024**2, MaxHeapSize=384 * 1024**2), 'Incorrect heap evidence')

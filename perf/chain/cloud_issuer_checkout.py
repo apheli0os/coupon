@@ -42,6 +42,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base.append('--spring.kafka.producer.compression-type=lz4')
                 base.append('--mall.coupon.issue.batch-wake-size=' + str(issuer.ISSUER_WAKE_SIZE))
                 base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG,
                          '--server.tomcat.threads.max=' + threads, '--mall.coupon.issue.read-ahead=true',
@@ -112,6 +113,8 @@ def main():
         try:
             runner.run()
             if args.arm == 'issued':
+                runner.data['issuer_logs'] = issuer.observe_segments(runner.name, 'lz4')
+                runner.save()
                 cloud_expiry.observe_returns(runner)
         except Exception as error:
             runner.data['passed'] = False

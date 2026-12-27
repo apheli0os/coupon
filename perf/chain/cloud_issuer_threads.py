@@ -78,6 +78,44 @@ def tcp_delta(before, after):
     return {k: after[k] - v for k, v in before.items() if k in after and after[k] >= v}
 
 
+ISSUER_LOG_STATS = r"""
+for part in 0 1 2 3 4 5 6 7; do
+  for segment in /tmp/kraft-combined-logs/coupon-issue-v2-"$part"/[0-9]*.log; do
+    if test ! -s "$segment"; then continue; fi
+    bytes=$(stat -c '%s' "$segment")
+    header=$(od -An -tu1 -j 16 -N 7 "$segment")
+    set -- $header
+    test "$#" = 7
+    printf '%s %s %s %s\n' "$part" "$bytes" "$1" "$(($7 & 7))"
+  done
+done
+"""
+
+
+def log_sizes(raw, codec):
+    lab.require(codec in ('none', 'lz4'), 'Unexpected Kafka compression')
+    expected = 3 if codec == 'lz4' else 0
+    sizes = [0] * 8
+    for line in raw.splitlines():
+        fields = line.split()
+        lab.require(len(fields) == 4 and all(v.isascii() and v.isdigit() for v in fields), 'Invalid local segment report')
+        part, size, magic, compression = map(int, fields)
+        lab.require(part in range(8) and size >= 61 and magic == 2 and compression == expected,
+                    'Unexpected topic record batch header')
+        sizes[part] += size
+    lab.require(min(sizes) > 0, 'Missing populated issuer partition')
+    return sizes
+
+
+def observe_segments(name, codec):
+    lab.check_host()
+    sizes = [log_sizes(lab.execute(['docker', 'exec', name + '-' + str(node), 'sh', '-ec', ISSUER_LOG_STATS]), codec)
+             for node in (1, 2, 3)]
+    lab.require(sizes[0] == sizes[1] == sizes[2], 'Issuer log replica sizes do not match at drain')
+    return dict(codec=codec, partitions=8, replicas=3, partition_bytes=sizes[0],
+                bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = fast_rates(target)
@@ -85,10 +123,11 @@ def configure_target(runner, target, wait):
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
-    lab.require(control in ('wake', 'redo', 'heap') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
+    lab.require(control in ('wake', 'redo', 'heap', 'compression') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
     runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
+                       issuer_codec='none' if control == 'compression' else 'lz4',
                        issuer_initial_mib=128 if control == 'heap' else 384,
                        issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
                        batch_wake_size=REFERENCE_WAKE_SIZE if control == 'wake' else ISSUER_WAKE_SIZE)
@@ -414,6 +453,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append('--spring.kafka.producer.compression-type=' + self.data['issuer_codec'])
             options.append('--mall.coupon.issue.batch-wake-size=' + str(self.data['batch_wake_size']))
             options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
@@ -456,6 +496,12 @@ class ThreadExperiment(claims.ClaimRunner):
         frame = f'{first} {rate} {seconds}\n'.encode('ascii')
         lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
         return receive_cohort(self.generator.stdout, seconds + 25)
+
+    def capture_profiles(self):
+        super().capture_profiles()
+        if self.data.get('issuer_target'):
+            self.data['issuer_logs'] = observe_segments(self.name, self.data['issuer_codec'])
+            self.save()
 
     def commit_monitor(self):
         if not self.data.get('issuer_target'):
