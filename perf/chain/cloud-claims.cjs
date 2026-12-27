@@ -29,9 +29,20 @@ function receiptId(receipt) {
   return receipt.claimId;
 }
 
+const boundaryClock = new Int32Array(new SharedArrayBuffer(4));
+
+function parkBeforeDeadline(due, now, park) {
+  const remaining = due - now();
+  if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
+}
+
 async function yieldAtBoundary(due, precise) {
-  if (precise) await new Promise(resolve => process.nextTick(resolve));
-  else await yieldLoop();
+  if (precise) {
+    await new Promise(resolve => process.nextTick(resolve));
+    parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
+  } else {
+    await yieldLoop();
+  }
   while (performance.now() < due) {}
 }
 
@@ -169,4 +180,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers };
+module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline };

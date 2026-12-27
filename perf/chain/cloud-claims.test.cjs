@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate, prepareBuyers } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
@@ -82,6 +82,14 @@ test('intermediate claim probes retain non-overlapping cohort limits', () => {
     assert.ok(rate * 60 < 100000);
   }
   assert.throws(() => validate(first, 1601, 30));
+});
+
+test('submillisecond tail parking holds the original absolute deadline', () => {
+  const parks = [];
+  for (const remaining of [-2, 0, 0.1, 0.15, 0.5, 2, 3, 10]) {
+    parkBeforeDeadline(remaining, () => 0, ms => parks.push(ms));
+  }
+  assert.deepEqual(parks, [0.35, 1.85]);
 });
 
 test('the last fractional millisecond arrival stays within the original window', async () => {
