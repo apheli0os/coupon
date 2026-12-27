@@ -10,9 +10,17 @@ class ThreadComparisonTest(unittest.TestCase):
         calls = []
         def overloaded(kind, rate, seconds):
             calls.append((kind, rate, seconds))
-            return rate == 600
+            return rate < 2000
         self.assertIsNone(claims.direct_capacity(overloaded, rates=driver.fast_rates(2000), fallback=False))
-        self.assertEqual([('probe', 600, 30), ('probe', 2000, 30)], calls)
+        self.assertEqual([('probe', rate, 30) for rate in (100, 200, 400, 600, 2000)], calls)
+        calls.clear()
+        self.assertIsNone(claims.direct_capacity(lambda kind, rate, seconds: calls.append(rate) or rate < 400,
+                                                 rates=driver.fast_rates(2250), fallback=False))
+        self.assertEqual([100, 200, 400], calls)
+        calls.clear()
+        self.assertEqual(2000, claims.direct_capacity(lambda kind, rate, seconds: calls.append((rate, seconds)) or True,
+                                                     rates=driver.fast_rates(2000), fallback=False))
+        self.assertEqual([(2000, 30), (2000, 60)], calls[-2:])
         with self.assertRaises(RuntimeError):
             driver.fast_rates(13000)
         rows = [dict(kind=kind, rate=2000, seconds=duration, qualified=True, audited=True, stop='', failures={},

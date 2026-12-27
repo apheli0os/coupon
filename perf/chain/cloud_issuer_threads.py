@@ -17,7 +17,7 @@ FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
 
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
-    return 600, target
+    return 100, 200, 400, 600, target
 
 
 def require_target(data, target):
