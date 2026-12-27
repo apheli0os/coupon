@@ -322,7 +322,11 @@ class CouponIssueBatcherTest {
     }
 
     private CouponIssueBatcher controlledWindow() {
-        var target = spy(new CouponIssueBatcher(ledger, metrics, 32, 16, 10000));
+        return controlledWindow(new CouponIssueBatcher(ledger, metrics, 32, 16, 10000));
+    }
+
+    private CouponIssueBatcher controlledWindow(CouponIssueBatcher source) {
+        var target = spy(source);
         doAnswer(call -> TimeUnit.MILLISECONDS.toNanos(24)).when(target).remainingBudget(anyLong());
         when(ledger.acceptBucketBatch(eq(44L), eq(1), any())).thenAnswer(call -> {
             assertFalse(Thread.currentThread().isInterrupted());
@@ -379,6 +383,51 @@ class CouponIssueBatcherTest {
         verify(metrics).observeBatchWait(eq("linger_target"), anyLong());
         verify(metrics).admissionBatch(8);
         assertEquals(0, target.activeLaneCount());
+        assertEquals(0, target.inflight());
+    }
+
+    @Test
+    void customWakeIsCappedByBatchAndAdmissionCapacity() {
+        assertThrows(IllegalArgumentException.class, () -> new CouponIssueBatcher(ledger, metrics, 4, 16, 2000, 1));
+        var target = new CouponIssueBatcher(ledger, metrics, 64, 16, 2000, 24);
+        target.configureLinger(12, registry);
+        assertEquals(16, registry.get("mall.coupon.issue.batch.wake.size").gauge().value());
+        registry.clear();
+        var narrow = new CouponIssueBatcher(ledger, metrics, 3, 16, 2000, 24);
+        narrow.configureLinger(12, registry);
+        assertEquals(3, registry.get("mall.coupon.issue.batch.wake.size").gauge().value());
+    }
+
+    @Test
+    void configuredThresholdReleasesOneLaneWithoutChangingReplaySemantics() throws Exception {
+        var target = controlledWindow(new CouponIssueBatcher(ledger, metrics, 32, 16, 10000, 4));
+        var collecting = new CountDownLatch(1);
+        doAnswer(call -> {
+            collecting.countDown();
+            return call.getArgument(0, CountDownLatch.class).await(5, TimeUnit.SECONDS);
+        }).when(target).awaitFill(any(), anyLong());
+        var first = occupyLane(target);
+        var a = enqueueReplay(target);
+        var b = enqueueReplay(target);
+        awaitDepth(target, 3);
+        resume.countDown();
+        assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
+        assertTrue(collecting.await(5, TimeUnit.SECONDS));
+        var c = enqueueReplay(target);
+        awaitDepth(target, 3);
+        assertFalse(c.isDone());
+        var d = enqueueReplay(target);
+        int creations = 0;
+        for (var f : List.of(a, b, c, d)) {
+            var acceptance = f.get(6, TimeUnit.SECONDS);
+            assertEquals(103, acceptance.issue().claimId());
+            if (acceptance.created()) {
+                creations++;
+            }
+        }
+        assertEquals(1, creations);
+        verify(metrics).observeBatchWait(eq("linger_target"), anyLong());
+        verify(metrics).admissionBatch(4);
         assertEquals(0, target.inflight());
     }
 

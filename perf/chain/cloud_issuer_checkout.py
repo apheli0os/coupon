@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import cloud_checkout as lab
 import cloud_claims as claims
+import cloud_expiry
 import cloud_issuer_threads as issuer
 
 
@@ -38,6 +39,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base.append('--mall.coupon.issue.batch-wake-size=' + str(issuer.ISSUER_WAKE_SIZE))
                 base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG,
                          '--server.tomcat.threads.max=' + threads, '--mall.coupon.issue.read-ahead=true',
                          '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
@@ -106,6 +108,8 @@ def main():
         runner = IssuerCheckout(stack, args.arm, args.profile, args.wait_ms)
         try:
             runner.run()
+            if args.arm == 'issued':
+                cloud_expiry.observe_returns(runner)
         except Exception as error:
             runner.data['passed'] = False
             runner.diagnostics()

@@ -17,6 +17,8 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+ISSUER_WAKE_SIZE = 24
+REFERENCE_WAKE_SIZE = 8
 ISSUER_FETCH_MIN_BYTES = 32768
 ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
 ISSUER_CACHE_LIMIT = 8192
@@ -83,7 +85,8 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
-                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES)
+                       issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
+                       batch_wake_size=REFERENCE_WAKE_SIZE if lab.SECOND_STACK else ISSUER_WAKE_SIZE)
 
 
 def require_target(data, target):
@@ -105,7 +108,8 @@ def dispatch_counters(payload, enabled):
     return counters
 
 
-def verify_issuer_fetch(payload):
+def verify_issuer_fetch(payload, wake=ISSUER_WAKE_SIZE):
+    lab.require(lab.value(payload, 'mall_coupon_issue_batch_wake_size') == wake, 'Unexpected early wake size')
     lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
                 and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
                 'Unexpected coupon fetch minimum or deadline')
@@ -265,13 +269,51 @@ def read_process(path):
     return fields
 
 
-def observe(stop, path, processes=None):
+COMMIT_COUNTERS = b'''SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS UNSIGNED),COUNT_STAR,SUM_TIMER_WAIT,
+    (SELECT COALESCE(SUM(SUM_TIMER_WRITE),0) FROM performance_schema.file_summary_by_event_name
+        WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog')),
+    (SELECT COALESCE(SUM(SUM_TIMER_MISC),0) FROM performance_schema.file_summary_by_event_name
+        WHERE EVENT_NAME IN ('wait/io/file/innodb/innodb_log_file','wait/io/file/sql/binlog'))
+    FROM performance_schema.events_statements_summary_global_by_event_name WHERE EVENT_NAME='statement/sql/commit';\n'''
+
+
+def read_commits(client):
+    lab.require(client.poll() is None, 'MySQL counter connection exited')
+    begin = time.monotonic_ns()
+    lab.require(client.stdin.write(COMMIT_COUNTERS) == len(COMMIT_COUNTERS), 'MySQL observation interrupted')
+    reply = receive_cohort(client.stdout, 4).strip().split('\t')
+    lab.require(len(reply) == 5 and all(v.isascii() and v.isdigit() for v in reply), 'Malformed MySQL observation')
+    return (*map(int, reply), round((time.monotonic_ns() - begin) / 1000000, 3))
+
+
+def commit_intervals(samples, start, end):
+    points = [v['commits'] for _, v in samples if 'commits' in v]
+    result = []
+    for a, b in zip(points, points[1:]):
+        if a[0] >= end or b[0] <= start:
+            continue
+        lab.require(b[0] > a[0] and all(b[i] >= a[i] for i in range(1, 5)), 'MySQL observation reset')
+        count = b[1] - a[1]
+        elapsed = (b[2] - a[2]) / 1e9
+        result.append(dict(from_ms=a[0] - start, to_ms=b[0] - start, commits=count,
+                           commit_ms=round(elapsed, 3), mean_ms=round(elapsed / count, 3) if count else None,
+                           log_write_ms=round((b[3] - a[3]) / 1e9, 3), log_misc_ms=round((b[4] - a[4]) / 1e9, 3),
+                           observation_ms=b[5]))
+    return result
+
+
+def observe(stop, path, processes=None, client=None):
     readings = []
+    sample_at = 0
     while not stop.wait(.25):
         values = read_process(path)
         if processes:
             values.update(cpu=lab.cpu_ticks(), cores=profile.cpu_snapshot(processes))
-        readings.append((time.time_ns() // 1_000_000, values))
+        at = time.time_ns() // 1_000_000
+        if client is not None and at >= sample_at:
+            values['commits'] = read_commits(client)
+            sample_at = at + 1000
+        readings.append((at, values))
     return readings
 
 
@@ -332,6 +374,7 @@ class ThreadExperiment(claims.ClaimRunner):
         self.servlet_limit = limit
         self.process_samples = []
         self.generator = None
+        self.monitor = None
         self.data.update(variant=f'servlet-{limit}', servlet_limit=limit)
 
         if preflight:
@@ -351,6 +394,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append('--mall.coupon.issue.batch-wake-size=' + str(self.data['batch_wake_size']))
             options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                         '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
         if self.ahead_mode == 'ahead' and service == 'coupon':
@@ -362,7 +406,7 @@ class ThreadExperiment(claims.ClaimRunner):
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
-            verify_issuer_fetch(coupon)
+            verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             counters.update(dispatch_counters(coupon, True))
             counters.update(publisher_counters(coupon))
             counters['delivery_reads'] = delivery_reads(coupon)
@@ -393,11 +437,25 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
         return receive_cohort(self.generator.stdout, seconds + 25)
 
+    def commit_monitor(self):
+        if not self.data.get('issuer_target'):
+            return None
+        if self.monitor is None:
+            lab.check_host()
+            command = ['mysql', '--no-defaults', '--protocol=TCP', '--host=127.0.0.1', f'--port={lab.MYSQL_PORT}',
+                       '--user=root', '--batch', '--skip-column-names', '--unbuffered', '--connect-timeout=4']
+            self.monitor = self.stack.enter_context(subprocess.Popen(
+                command, env=os.environ | {'MYSQL_PWD': self.password}, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
+            self.stack.callback(stop_client, self.monitor)
+            read_commits(self.monitor)
+        return self.monitor
+
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
             observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status',
-                                   dict(self.pids) if self.data.get('issuer_target') else None)
+                                   dict(self.pids) if self.data.get('issuer_target') else None, self.commit_monitor())
             before = observe_tcp() if self.pacing else {}
             try:
                 raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
@@ -436,6 +494,7 @@ class ThreadExperiment(claims.ClaimRunner):
             end = start + max((item[2] for item in driver['samples']), default=0)
         if self.data.get('issuer_target'):
             row['host_intervals'] = host_intervals(self.process_samples, start, end, self.servers.split(','))
+            row['commit_intervals'] = commit_intervals(self.process_samples, start, end)
             left, right = claims.sample_span(driver, row['seconds'])
             row['profile_range_ms'] = [left - start, right - start]
         row['process_envelope'] = summarize(self.process_samples, start, end)

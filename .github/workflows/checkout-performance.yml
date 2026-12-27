@@ -23,10 +23,9 @@ on:
         options: ['0', '12']
         default: '0'
         required: false
-      issuer_reference:
-        type: choice
-        options: ['none', '64x128', '64x256', '128x256']
-        default: 'none'
+      compare_issuer_wake:
+        type: boolean
+        default: false
         required: false
       issuer_profile:
         type: choice
@@ -387,31 +386,29 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure reference on a fresh stack on the same runner
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && inputs.issuer_reference && inputs.issuer_reference != 'none' }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && inputs.compare_issuer_wake }}
         env:
           CHECKOUT_SECOND_STACK: 'true'
           ISSUER_TARGET: ${{ inputs.issuer_target }}
-          ISSUER_REFERENCE: ${{ inputs.issuer_reference }}
           ISSUER_PROFILE: ${{ inputs.issuer_profile || '64x128' }}
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: |
-          case "$ISSUER_REFERENCE" in
+          case "$ISSUER_PROFILE" in
             64x128|64x256|128x256) ;;
             *) exit 2 ;;
           esac
-          test "$ISSUER_PROFILE" != "$ISSUER_REFERENCE"
+          test "$ISSUER_WAIT_MS" = "12"
           python3 -B perf/chain/check_issuer_pair.py before
-          python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_REFERENCE#*x}" --fast-batch "${ISSUER_REFERENCE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
+          python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_PROFILE#*x}" --fast-batch "${ISSUER_PROFILE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
       - name: Check and publish reference evidence
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && inputs.issuer_reference && inputs.issuer_reference != 'none' }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && inputs.compare_issuer_wake }}
         env:
           ISSUER_TARGET: ${{ inputs.issuer_target }}
-          ISSUER_REFERENCE: ${{ inputs.issuer_reference }}
           ISSUER_PROFILE: ${{ inputs.issuer_profile || '64x128' }}
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: python3 -B perf/chain/check_issuer_pair.py after
       - name: Store separate reference
-        if: ${{ always() && matrix.mode == 'claims-fast' && inputs.issuer_reference && inputs.issuer_reference != 'none' }}
+        if: ${{ always() && matrix.mode == 'claims-fast' && inputs.compare_issuer_wake }}
         uses: actions/upload-artifact@v6
         with:
           name: checkout-reference-${{ inputs.issuer_target }}-${{ github.run_attempt }}
@@ -432,6 +429,7 @@ jobs:
           ISSUER_PROFILE: ${{ contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
         run: |
           python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_checkout.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py
           case "$EXECUTION_ORDER" in
             mapper-first) arms=(mapper prepared) ;;
             prepared-first) arms=(prepared mapper) ;;

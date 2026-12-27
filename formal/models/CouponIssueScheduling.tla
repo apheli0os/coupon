@@ -8,10 +8,10 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-VARIABLE window, limit, peak, verified
+VARIABLE window, limit, peak, verified, threshold
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
-vars == <<work, window, limit, peak, verified>>
-WakeAt == IF limit <= 8 THEN limit ELSE 8
+vars == <<work, window, limit, peak, verified, threshold>>
+WakeAt == IF limit <= threshold THEN limit ELSE threshold
 Candidate(queueAtRead, taken, finished, sameTemplate) ==
     IF finished /\ sameTemplate /\ queueAtRead = taken /\ Len(taken) = BatchSize
     THEN Members(queueAtRead) ELSE {}
@@ -30,6 +30,7 @@ Init ==
   /\ verified = [s \in Keys(Requests) |-> 0]
   /\ peak = 0
   /\ limit \in BatchSize..MaxInflight
+  /\ threshold \in 2..MaxInflight
   /\ window = "idle"
   /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
   /\ running = {} /\ failed = {} /\ delivered = {} /\ result = "open"
@@ -198,7 +199,7 @@ Next ==
        ELSE IF s \in running THEN verified[s]
        ELSE IF s \in prefetched' \cup shardReads' THEN CHOOSE c \in creators' : Key(c) = s
        ELSE 0]
-  /\ UNCHANGED limit
+  /\ UNCHANGED <<limit, threshold>>
   /\ peak' = IF Cardinality(Inflight') > peak THEN Cardinality(Inflight') ELSE peak
 
 ScopedSnapshots ==
@@ -221,6 +222,7 @@ RequiresSameLaneDemand ==
   [][window = "idle" /\ window' = "collect" => Len(queue) >= 2 /\ Len(queue) < WakeAt]_vars
 
 WindowBound ==
+  /\ WakeAt <= limit /\ WakeAt <= MaxInflight /\ WakeAt >= 2
   /\ (window # "idle" => Len(batch) = 0 /\ Len(queue) > 0 /\ gateOwner # "admit")
   /\ (window = "collect" => Len(queue) < WakeAt)
 

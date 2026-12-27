@@ -8,7 +8,7 @@ class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
         self.data = dict(revision=self.sha, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
-                         second_stack=False, phase='finished', variant='fast-2250', workload='claims', limit_arm='direct',
+                         batch_wake_size=24, second_stack=False, phase='finished', variant='fast-2250', workload='claims', limit_arm='direct',
                          guards=dict(enforced=None, concurrency=2147483647), stages=[dict(
                              kind='warmup', inventory=[10, 10, 10, 10], redis=['0', '10', '0'], delivered=10, launched=10,
                              audited=True, planned=10, accepted=10, unacknowledged=0, failures={}, within_500ms=9,
@@ -20,7 +20,7 @@ class IssuerPairTest(unittest.TestCase):
         args = self.sha, 2250, 12, '64x256', False
         check_arm(self.data, *args)
         for key, value in [('phase', 'running'), ('variant', 'reference-2250'), ('servlet_limit', 128),
-                           ('second_stack', True), ('issuer_target', 2000)]:
+                           ('batch_wake_size', 8), ('second_stack', True), ('issuer_target', 2000)]:
             with self.assertRaises(ValueError):
                 check_arm(dict(self.data, **{key: value}), *args)
         for key, value in [('audited', False), ('redis', ['0', '9', '0']), ('endpoint_port', 24181), ('timeline', [])]:
@@ -31,7 +31,7 @@ class IssuerPairTest(unittest.TestCase):
 
     def test_reference_uses_an_independent_listener_and_matching_deployment(self):
         ref = deepcopy(self.data)
-        ref.update(second_stack=True, variant='reference-2250')
+        ref.update(second_stack=True, variant='reference-2250', batch_wake_size=8)
         ref['stages'][0]['endpoint_port'] = 24181
         check_arm(ref, self.sha, 2250, 12, '64x256', True)
         with self.assertRaisesRegex(ValueError, 'cpu_set'):

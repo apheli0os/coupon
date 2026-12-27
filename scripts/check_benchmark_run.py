@@ -32,6 +32,8 @@ def verify_sample(data, revision, target, wait=0, profile='64x128'):
             and bool(data['qualified_waits']) == bool(wait), 'Incorrect coalescing budget or no observations')
     require(data.get('requested_sql_cache_limit') == 8192, 'Unexpected SQL cache request')
     require(data.get('issue_fetch_min_bytes') == 32768 and data.get('fetch_ms') == 75, 'Unexpected issue fetch profile')
+    require(data.get('batch_wake_size') == 24 and data.get('second_stack') is False,
+            'Candidate did not use the selected early wake policy')
     storage = data['durability']
     require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
             and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'
