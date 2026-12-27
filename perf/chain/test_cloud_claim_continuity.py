@@ -21,7 +21,9 @@ class LiveHandoffTest(unittest.TestCase):
         driver = dict(epoch=100, samples=[[11, 10], [12, 250], [13, 520]])
         windows = dict(start_ms=100, end_ms=500)
         rows = [(11, 120, 610), (12, 360, 901), (13, 1121, 1130)]
-        tail = live.delivery_tail(11, driver, rows, windows)
+        timeline = {}
+        tail = live.delivery_tail(11, driver, rows, windows, timeline)
+        self.assertEqual({0: dict(late=2, max_registration_ms=501, max_delivery_ms=541)}, timeline)
         self.assertEqual(0, tail['before']['late'])
         self.assertEqual(1, tail['during']['post_registration_late'])
         self.assertEqual(1, tail['after']['pre_registration_late'])
@@ -59,29 +61,26 @@ class LiveHandoffTest(unittest.TestCase):
         self.assertEqual({808000000, 809000000}, set(live.RANGES.values()))
         self.assertLess(live.RATE * live.SECONDS, 100000)
 
-    def test_returning_process_only_uses_existing_service_cores_and_restores_the_original_budget(self):
+    def test_cold_compiler_profile_is_scoped_to_the_returning_process(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)
         runner.data = {}
         runner.client = '3'
         runner.servers = '0,1,2'
-        child = Mock(pid=9047)
-        child.poll.return_value = None
-        runner.apps = {'returned': child}
+        runner.compilation = []
         runner.run_transition = lambda name, operation: operation()
         runner.ready = Mock(return_value=True)
-        cpus = []
-        with patch.object(replicas.Replicas, 'add_peer', side_effect=lambda *args: cpus.append(runner.servers)), \
-                patch.object(live.os, 'sched_getaffinity', create=True, side_effect=[{2}, {0, 1, 2}]), \
-                patch.object(lab, 'fetch', return_value='{"status":"UP"}'), patch.object(lab, 'execute') as execute:
+        settings = []
+        with patch.object(replicas.Replicas, 'add_peer', side_effect=lambda *args: settings.append(runner.compilation)):
+            runner.add_peer('peer', 2)
             runner.add_peer('returned', 3)
-        self.assertEqual(['2'], cpus)
+        self.assertEqual([[], ['-XX:TieredStopAtLevel=1', '-XX:CICompilerCount=1']], settings)
         self.assertEqual('0,1,2', runner.servers)
-        self.assertEqual([0, 1, 2], runner.data['startup']['restored'])
-        execute.assert_called_once_with(['taskset', '-apc', '0,1,2', '9047'], timeout=5)
+        self.assertEqual([], runner.compilation)
+        self.assertGreaterEqual(runner.data['startup']['assigned_ms'], runner.data['startup']['elapsed_ms'])
         with patch.object(replicas.Replicas, 'add_peer', side_effect=RuntimeError('start failed')):
             with self.assertRaisesRegex(RuntimeError, 'start failed'):
                 runner.add_peer('returned', 3)
-        self.assertEqual('0,1,2', runner.servers)
+        self.assertEqual([], runner.compilation)
 
     def test_readiness_must_refuse_before_the_grace_ends(self):
         runner = live.LiveHandoff.__new__(live.LiveHandoff)

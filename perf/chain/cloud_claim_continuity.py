@@ -1,6 +1,5 @@
 import argparse
 import json
-import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -36,7 +35,7 @@ def transition_windows(driver, start, end):
                 max_receipt_gap_ms=round(max(gaps, default=0), 3))
 
 
-def delivery_tail(first, driver, rows, windows):
+def delivery_tail(first, driver, rows, windows, timeline=None):
     result = {group: dict(confirmed=0, late=0, pre_registration_late=0, post_registration_late=0)
               for group in ('before', 'during', 'after')}
     samples = driver['samples']
@@ -47,6 +46,12 @@ def delivery_tail(first, driver, rows, windows):
         seen.add(index)
         sent = samples[index][1]
         group = 'before' if sent < windows['start_ms'] else 'during' if sent < windows['end_ms'] else 'after'
+        if timeline is not None and confirmed - driver['epoch'] - sent > 500:
+            second = int((sent - windows['start_ms']) // 1000)
+            slot = timeline.setdefault(second, dict(late=0, max_registration_ms=0, max_delivery_ms=0))
+            slot['late'] += 1
+            slot['max_registration_ms'] = max(slot['max_registration_ms'], round(created - driver['epoch'] - sent, 3))
+            slot['max_delivery_ms'] = max(slot['max_delivery_ms'], confirmed - created)
         result[group]['confirmed'] += 1
         result[group]['late'] += int(confirmed - driver['epoch'] - sent > 500)
         result[group]['pre_registration_late'] += int(created - driver['epoch'] - sent > 500)
@@ -161,7 +166,8 @@ class LiveHandoff(replicas.Replicas):
                 FROM mall_coupon.coupon_claim_issue WHERE template_id={template} AND delivered_at IS NOT NULL
             """)
             timings = [list(map(int, line.split())) for line in rows.splitlines()]
-            tail = delivery_tail(first, driver, timings, row['windows'])
+            row['late_by_transition_second'] = {}
+            tail = delivery_tail(first, driver, timings, row['windows'], row['late_by_transition_second'])
             row['delivery_windows'] = tail
             lab.require(len(timings) == row['delivered']
                         and sum(v['late'] for v in tail.values()) == row['delivered'] - row['within_500ms'],
@@ -197,27 +203,19 @@ class LiveHandoff(replicas.Replicas):
 
         def rejoin():
             start = now_ms()
-            servers = self.servers
-            core = servers.split(',')[-1]
-            lab.require(core != self.client and len(servers.split(',')) >= 2, 'No isolated startup CPU')
-            self.servers = core
+            normal = self.compilation
+            replacement = lab.compilation_flags('replica')
+            self.compilation = replacement
             try:
                 add(name, worker)
             finally:
-                self.servers = servers
-            process = self.apps[name]
-            lab.until(lambda: process.poll() is None and os.sched_getaffinity(process.pid) == {int(core)},
-                      3, 'Replacement issuer did not start on its assigned CPU')
-            lab.until(lambda: json.loads(lab.fetch(lab.PEER_PORT, 'health/readiness')).get('status') == 'UP',
-                      SECONDS - (now_ms() - start) / 1000, 'Replacement JVM not ready within live window')
-            lab.require(process.poll() is None, 'Replacement exited before CPU restore')
-            lab.execute(['taskset', '-apc', servers, str(process.pid)], timeout=5)
-            restored = os.sched_getaffinity(process.pid)
-            lab.require(restored == set(map(int, servers.split(','))), 'Replacement CPU budget was not restored')
-            self.data['startup'] = dict(cpu=core, restored=sorted(restored), elapsed_ms=round(now_ms() - start, 3))
+                self.compilation = normal
+            self.data['startup'] = dict(servers=self.servers, compilation=replacement,
+                                        elapsed_ms=round(now_ms() - start, 3))
             remaining = SECONDS - (now_ms() - start) / 1000
             lab.until(self.ready, remaining, 'Returning issuer never became ready')
             self.boundaries = start, now_ms()
+            self.data['startup']['assigned_ms'] = round(self.boundaries[1] - start, 3)
 
         self.run_transition('return', rejoin)
 
