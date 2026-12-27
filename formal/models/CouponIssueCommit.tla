@@ -110,6 +110,14 @@ CommitWallet(i) ==
   /\ wallet' = wallet \cup {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, evicted, credited, received, done, inFlight>>
 
+DeliveryRead(group) == {issuer[k] : k \in {key \in Issued : issuer[key] \in group}}
+DeliveryAuthorization(group, matches) ==
+  IF matches /\ DeliveryRead(group) = group THEN group \cap pending ELSE {}
+DeliveryRequiresProof ==
+  /\ DeliveryRead(inFlight) = inFlight
+  /\ DeliveryAuthorization(inFlight, TRUE) = inFlight \cap pending
+  /\ DeliveryAuthorization(inFlight, FALSE) = {}
+  /\ \A i \in Ids \ ById(issuer) : DeliveryAuthorization(inFlight \cup {i}, TRUE) = {}
 WrittenSubset(group) == (group \cap pending) \ wallet
 WalletReadback(group, rows, conflict) ==
   IF ~conflict /\ group \cap pending \subseteq (wallet \cup rows) THEN wallet \cup rows ELSE wallet

@@ -93,7 +93,7 @@ class CouponIssueBatchStoreTest {
         when(result.next()).thenReturn(true, true, false);
         when(result.getObject("user_id", Long.class)).thenReturn(null, 52L);
         when(result.getObject("last_ordinal", Long.class)).thenReturn(null, 3L);
-        when(result.getObject("pending", Long.class)).thenReturn(9L, null);
+        when(result.getObject("pending", Long.class)).thenReturn(9L).thenReturn(null);
         assertEquals(List.of(new BatchQuota(null, null, 9L), new BatchQuota(52L, 3L, null)),
                 transactions.commit(() -> store.quota(17, buyers)));
         verify(statement).setLong(1, 17L);
@@ -129,6 +129,34 @@ class CouponIssueBatchStoreTest {
         for (var phase : List.of("confirmation_locked", "admission_locked")) {
             assertEquals(1, registry.get("mall.coupon.issue.wait").tag("phase", phase).timer().count());
         }
+    }
+
+    @Test
+    void deliveryLookupBindsIdsAndPreservesDeliveredAndPendingRecords() throws Exception {
+        assertThrows(IllegalStateException.class, () -> store.deliveryEntries(List.of(61L)));
+        mysql();
+        assertThrows(IllegalStateException.class, () -> store.deliveryEntries(List.of()));
+        assertThrows(IllegalStateException.class, () -> transactions.commit(() -> store.deliveryEntries(List.of(61L))));
+        ResultSet result = mock();
+        when(statement.executeQuery()).thenReturn(result);
+        when(result.next()).thenReturn(true, true, false);
+        when(result.getLong("claim_id")).thenReturn(62L, 61L);
+        when(result.getLong("template_id")).thenReturn(17L);
+        when(result.getLong("user_id")).thenReturn(52L, 51L);
+        when(result.getObject("merchant_id", Long.class)).thenReturn(8L).thenReturn(null);
+        when(result.getLong("user_ordinal")).thenReturn(2L, 1L);
+        when(result.getString("payload")).thenReturn("{}", "{}");
+        when(result.getString("request_key")).thenReturn("next-key", "same-key");
+        when(result.getString("trace_id")).thenReturn("demo");
+        when(result.getInt("attempts")).thenReturn(3, 0);
+        when(result.getBoolean("delivered")).thenReturn(true, false);
+        var delivered = new CouponIssue(62, 17, 52, 8L, "next-key", 2, "{}", "demo", 3, true);
+        assertEquals(List.of(delivered, row), store.deliveryEntries(List.of(61L, 62L)));
+        verify(statement).setLong(1, 61L);
+        verify(statement).setLong(2, 62L);
+        verify(connection).prepareStatement("SELECT " + com.mall.coupon.mapper.CouponIssueMapper.FIELDS
+                + " FROM coupon_claim_issue WHERE claim_id IN (?,?)");
+        assertEquals(2, registry.get("mall.coupon.issue.ledger.delivery.reads").counter().count());
     }
 
     @Test

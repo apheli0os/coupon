@@ -100,6 +100,12 @@ def dispatch_counters(payload, enabled):
     return counters
 
 
+def delivery_reads(payload):
+    count = lab.value(payload, 'mall_coupon_issue_ledger_delivery_reads_total')
+    lab.require(count is not None and count >= 0 and count.is_integer(), 'Missing bound claim reads')
+    return int(count)
+
+
 def publisher_counters(payload):
     lab.require(lab.value(payload, 'mall_coupon_issue_publisher_capacity') == 128,
                 'Incorrect first send queue capacity')
@@ -307,7 +313,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
             options += [ISSUER_CACHE_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
-                        '--mall.coupon.issue.first-send-capacity=128']
+                        '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.prepared-delivery-read=true']
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')
         if self.snapshot_mode and service == 'coupon':
@@ -319,6 +325,7 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             counters.update(dispatch_counters(coupon, True))
             counters.update(publisher_counters(coupon))
+            counters['delivery_reads'] = delivery_reads(coupon)
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
         if self.ahead_mode:
@@ -371,6 +378,7 @@ class ThreadExperiment(claims.ClaimRunner):
             if passed and not row.get('stop'):
                 verify_dispatch(row, True)
                 verify_publisher(row['delta'], row['accepted'])
+                lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':

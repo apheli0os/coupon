@@ -77,6 +77,7 @@ public class CouponIssueLedger {
     private CouponIssueShardExecutor admissionReads;
     private volatile CouponTemplateBuckets templateBuckets;
     private volatile CouponIssueBatchStore batchStore;
+    private volatile boolean preparedDeliveryRead;
     private final CouponTemplateGate templateGate = new CouponTemplateGate();
     private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
 
@@ -129,6 +130,7 @@ public class CouponIssueLedger {
         boolean sharded = environment.acceptsProfiles(Profiles.of("sharding"));
         reuseCreated = environment.getProperty("mall.coupon.issue.reuse-created-dispatch", Boolean.class, false);
         registry.gauge("mall.coupon.issue.reuse.created", this, ledger -> ledger.reuseCreated ? 1.0 : 0.0);
+        preparedDeliveryRead = !sharded && environment.getProperty("mall.coupon.issue.prepared-delivery-read", Boolean.class, false);
         boolean shardingAllowed = environment.getProperty("mall.coupon.issue.sharding-batch-quota-read", Boolean.class, false);
         batchQuotaRead = (!sharded || shardingAllowed)
                 && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
@@ -1086,7 +1088,11 @@ public class CouponIssueLedger {
 
     List<CouponIssue> registered(long template, List<CouponClaimMessage> messages, VerifiedSnapshots verified) {
         var requests = distinct(template, messages);
-        var previous = byId(List.copyOf(requests.keySet()));
+        var ids = List.copyOf(requests.keySet());
+        var store = batchStore;
+        var previous = preparedDeliveryRead && store != null && !ids.isEmpty()
+                && !TransactionSynchronizationManager.isActualTransactionActive()
+                ? indexById(store.deliveryEntries(ids)) : byId(ids);
         var entries = new ArrayList<CouponIssue>(requests.size());
         var decoded = verified == null ? null : new ArrayList<CouponClaimMessage>(requests.size());
         for (var request : requests.values()) {
@@ -1109,7 +1115,11 @@ public class CouponIssueLedger {
     }
 
     private Map<Long, CouponIssue> byId(List<Long> ids) {
-        return issues.entries(ids).stream().collect(Collectors.toMap(CouponIssue::claimId, Function.identity()));
+        return indexById(issues.entries(ids));
+    }
+
+    private static Map<Long, CouponIssue> indexById(List<CouponIssue> rows) {
+        return rows.stream().collect(Collectors.toMap(CouponIssue::claimId, Function.identity()));
     }
 
     private Map<Long, CouponClaimMessage> distinct(long template, List<CouponClaimMessage> messages) {

@@ -36,6 +36,7 @@ class IssuerCheckout(lab.Runner):
                 base += [issuer.ISSUER_CACHE_FLAG, '--server.tomcat.threads.max=128', '--mall.coupon.issue.read-ahead=true',
                          '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                          '--mall.coupon.issue.reuse-verified-snapshots=true',
+                         '--mall.coupon.issue.prepared-delivery-read=true',
                          '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.batch-linger-ms=12',
                          '--mall.coupon.issue.batch-size=64', '--mall.coupon.issue.fetch-wait-ms=75']
         return base
@@ -54,6 +55,7 @@ class IssuerCheckout(lab.Runner):
         if self.data['issuer_sql'] == 'issued':
             counts.update(issuer.dispatch_counters(coupon, True))
             counts.update(issuer.publisher_counters(coupon))
+            counts['delivery_reads'] = issuer.delivery_reads(coupon)
             counts.update(issuer.snapshot_counters(coupon, 'reuse'))
             counts.update(issuer.ahead_counters(coupon, 'ahead'))
             claims.linger_observation(coupon, 12)
@@ -68,6 +70,7 @@ class IssuerCheckout(lab.Runner):
             verify_writes(row)
         if self.data.get('issuer_sql') == 'issued' and row['audit_passed']:
             issuer.verify_publisher(row['delta'], row['paid'])
+            lab.require(row['delta']['delivery_reads'] >= row['paid'], 'Unverified bound claim reads')
             lab.require(row['delta']['snapshot_verified'] == row['paid'] and row['delta']['snapshot_decoded'] == 0,
                         'Wallet snapshot evidence does not match protected checkout')
             lab.require(row['delta']['ahead_unavailable'] == 0, 'Read ahead failed during checkout')

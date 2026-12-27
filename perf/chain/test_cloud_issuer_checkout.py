@@ -19,19 +19,23 @@ class IssuerCheckoutTest(unittest.TestCase):
                 self.assertIn('--mall.coupon.issue.read-ahead=true', flags)
                 self.assertIn('--mall.coupon.issue.async-first-send=true', flags)
                 self.assertIn('--mall.coupon.issue.reuse-verified-snapshots=true', flags)
+                self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', flags)
                 self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
                 self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
                 self.assertIn('--mall.coupon.issue.combined-preflight=true', flags)
                 self.assertNotIn('--mall.coupon.issue.max-inflight=2147483647', flags)
             else:
                 self.assertEqual(lab.flags(service, 1, 1), flags)
-        delta = dict(wallet_bound=7, ledger_inserts=7, dispatch_created=7, dispatch_decoded=0,
+        delta = dict(wallet_bound=7, ledger_inserts=7, delivery_reads=7, dispatch_created=7, dispatch_decoded=0,
                      preflight_failed=0, ahead_unavailable=0, publisher_queued=6, publisher_started=6,
                      snapshot_verified=7, snapshot_decoded=0, publisher_inline=1, publisher_abandoned=0, publisher_depth=0)
         row = dict(audit_passed=True, paid=7, delta=delta)
         with patch.object(lab.Runner, 'measure', return_value=row):
             self.assertIs(runner.measure(1, 'probe', 10, 30), row)
-            delta.update(snapshot_verified=6, snapshot_decoded=1)
+            delta.update(delivery_reads=6)
+            with self.assertRaises(RuntimeError):
+                runner.measure(1, 'probe', 10, 30)
+            delta.update(delivery_reads=7, snapshot_verified=6, snapshot_decoded=1)
             with self.assertRaises(RuntimeError):
                 runner.measure(1, 'probe', 10, 30)
             delta.update(snapshot_verified=7, snapshot_decoded=0, dispatch_created=6)

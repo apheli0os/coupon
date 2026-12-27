@@ -74,7 +74,15 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertNotIn(flag, subject.service_options('coupon', 'coupon', 18082))
         driver.configure_target(subject, 2000, 12)
         self.assertEqual(subject.service_options('coupon', 'coupon', 18082).count(flag), 1)
+        self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', subject.service_options('coupon', 'coupon', 18082))
         self.assertNotIn(flag, subject.service_options('order', 'order', 18083))
+
+    def test_rejects_absent_or_malformed_registered_read_counts(self):
+        label = 'mall_coupon_issue_ledger_delivery_reads_total '
+        self.assertEqual(driver.delivery_reads(label + '3.0'), 3)
+        for sample in ('', label + '-1', label + '1.5'):
+            with self.assertRaises(RuntimeError):
+                driver.delivery_reads(sample)
 
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):

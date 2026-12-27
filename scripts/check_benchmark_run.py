@@ -42,6 +42,7 @@ def verify_sample(data, revision, target, wait=0):
         require(row['admission_before']['threads'] == row['admission_after']['threads'] == data['servlet_limit']
                 and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
         counters = row['delta']
+        require(counters.get('delivery_reads') == total, 'Unmatched bound delivery reads')
         require(data.get('snapshot_mode') == 'reuse' and counters.get('snapshot_verified') == total
                 and counters.get('snapshot_decoded') == 0, 'Incomplete verified wallet snapshot reuse')
         require(data['ahead_mode'] == 'ahead' and counters['ahead_unavailable'] == 0

@@ -70,6 +70,15 @@ ReadAheadRemainsAdvisory ==
         \A b \in Buyers :
            /\ (Matching(b) # {} => Selected(b))
            /\ Bigger(wallet[b], CombinedLast(b)) >= MaxOrdinal(Owned(b))
+DeliveryRequest(id) == [claim |-> id, buyer |-> Owner(id), key |-> Request(id)]
+BoundProof(ids) == {DeliveryRequest(id) : id \in ids \cap issued}
+BoundProofMatchesOriginal ==
+    \A ids \in SUBSET Claims :
+        LET primary == {DeliveryRequest(id) : id \in issued}
+            filtered == {row \in primary : row.claim \in ids}
+        IN /\ BoundProof(ids) = filtered
+           /\ (Cardinality(BoundProof(ids)) = Cardinality(ids)) = (ids \subseteq issued)
+           /\ \A row \in BoundProof(ids) : row.buyer = Owner(row.claim) /\ row.key = Request(row.claim)
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked
