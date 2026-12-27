@@ -33,6 +33,7 @@ public class CouponClaimConsumer {
     private final CouponIssueDelivery delivery;
 
     private int fetchWaitMillis;
+    private int heartbeatMillis;
     private DistributionSummary fetched;
 
     @Autowired
@@ -45,8 +46,24 @@ public class CouponClaimConsumer {
         fetched = registry.summary("mall.coupon.issue.fetch.records");
     }
 
+    @Autowired
+    void configureIssueHeartbeat(@Value("${mall.coupon.issue.heartbeat-ms:0}") int millis, MeterRegistry registry) {
+        if (millis < 0) {
+            throw new IllegalArgumentException("Issue heartbeat must be nonnegative");
+        }
+        heartbeatMillis = millis;
+        registry.gauge("mall.coupon.issue.heartbeat.override.ms", this, consumer -> consumer.heartbeatMillis);
+    }
+
     public String[] issueFetchProperties() {
-        return fetchWaitMillis == 0 ? new String[0] : new String[]{"fetch.max.wait.ms=" + fetchWaitMillis};
+        var options = new ArrayList<String>(2);
+        if (fetchWaitMillis > 0) {
+            options.add("fetch.max.wait.ms=" + fetchWaitMillis);
+        }
+        if (heartbeatMillis > 0) {
+            options.add("heartbeat.interval.ms=" + heartbeatMillis);
+        }
+        return options.toArray(String[]::new);
     }
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_COUPON_ISSUE, groupId = CommonConstant.MQ_GROUP_COUPON_ISSUE,

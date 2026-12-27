@@ -213,6 +213,10 @@ class Replicas(claims.ClaimRunner):
         self.save()
         return result
 
+    def withdraw_peer(self, peer):
+        peer.terminate()
+        return peer.wait(timeout=40)
+
     def observe_exit(self, command, env, sample):
         with tempfile.TemporaryFile() as data:
             data.write(json.dumps(dict(sample, observe=True)).encode())
@@ -224,8 +228,7 @@ class Replicas(claims.ClaimRunner):
                     lab.require(ready and observer.stdout.readline().strip() == 'ready', 'Receipt observer not ready')
                     peer = self.apps['peer']
                     started = time.monotonic()
-                    peer.terminate()
-                    code = peer.wait(timeout=40)
+                    code = self.withdraw_peer(peer)
                     elapsed = round(1000 * (time.monotonic() - started), 3)
                     lab.require(code in (0, 143, -15), 'Issuer was not withdrawn normally')
                     self.apps.pop('peer')

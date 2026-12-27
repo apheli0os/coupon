@@ -4,7 +4,7 @@ from urllib.error import HTTPError
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from cloud_checkout import SIGNAL_REASONS, receipt_signal_counters
+from cloud_checkout import SIGNAL_REASONS, receipt_signal_counters, settlement_summary, settlement_matches
 from cloud_checkout import Runner, WORKLOADS, recovery_identities, priority_counters, verify_creation_pair
 
 import cloud_profile as profile
@@ -21,6 +21,28 @@ from cloud_checkout import broker_settings, busy_pct, compilation_flags, eligibl
 
 
 class CloudCheckoutTest(unittest.TestCase):
+    def test_only_paid_and_verified_credits_may_be_settled(self):
+        summary = settlement_summary('ledger 0 2 0\nledger 1 6 0\nledger 2 1 0\nledger 3 1 0\n'
+                                     'wallet 0 1 0\nwallet 1 6 0\nwallet 2 1 0\nwallet 3 2 0')
+        final = dict(settlements=10, wallet=10)
+        self.assertEqual(dict(locked=2, settled=6, cancelled=1, refunded=1), summary['ledger'])
+        self.assertTrue(settlement_matches(summary, final, 6))
+        self.assertFalse(settlement_matches(summary, final, 5))
+        self.assertFalse(settlement_matches(dict(summary, invalid_links=1), final, 6))
+        self.assertFalse(settlement_matches(summary, dict(final, settlements=9), 6))
+        self.assertFalse(settlement_matches(summary, dict(final, wallet=9), 6))
+        summary['wallet'].update(unused=2, locked=1)
+        self.assertFalse(settlement_matches(summary, final, 6))
+        self.assertTrue(settlement_matches(settlement_summary(''), dict(settlements=0, wallet=0), 0))
+
+    def test_ambiguous_or_malformed_settlement_rows_fail_closed(self):
+        for data in ('ledger 0 2 1\nledger 0 2 0', 'wallet 4 1 0', 'other 0 1 0', 'ledger -1 2 1',
+                     'ledger 0 -1 0', 'ledger 1 5 6', 'wallet 0 3 -1'):
+            with self.assertRaises(RuntimeError):
+                settlement_summary(data)
+        with self.assertRaises(RuntimeError):
+            Runner.__new__(Runner).settlement_states('17x')
+
     def test_signal_counts_cover_each_reason_and_reject_missing_or_fractional_observations(self):
         readings = [f'mall_coupon_issue_receipt_signal_total{{reason="{reason}"}} {i}.0'
                     for i, reason in enumerate(SIGNAL_REASONS)]

@@ -136,6 +136,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "config/ServiceReadinessDrain.java": [
+      "OrderReadinessDrain"
+    ],
     "interceptor/UserContextInterceptor.java": [
       "PostingReadSignal"
     ],
@@ -305,6 +308,13 @@
     ]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
+    "service/impl/CouponIssuerReadinessCheck.java": [
+      "CouponIssuerHandoff"
+    ],
+    "config/CouponReadinessDrain.java": [
+      "OrderReadinessDrain",
+      "CouponIssuerHandoff"
+    ],
     "cache/CouponTemplateBloomFilter.java": [
       "TemplateBloomWarmup"
     ],
@@ -334,6 +344,7 @@
       "OrderShardCutover"
     ],
     "consumer/CouponClaimConsumer.java": [
+      "CouponIssuerHandoff",
       "CouponClaimRecovery",
       "CouponLifecycle",
       "CouponIssueCommit"

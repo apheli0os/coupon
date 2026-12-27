@@ -98,6 +98,9 @@ AcknowledgedEventuallyCredited == \A i \in Ids : (i \in acknowledged) ~> (i \in 
 CompletedClaimsCredited == \A i \in Ids : phase[i] = "complete" => i \in credits
 CompletedClaimsPersisted == \A i \in Ids : phase[i] = "complete" => i \in coupons
 NoOrphans == \A i \in Ids : (i \in due) ~> (i \notin due)
+ConsumerHandoffPreservesEvidence ==
+    [][coupons \subseteq coupons' /\ credits \subseteq credits' /\
+       (acknowledged \ credits') \subseteq due']_vars
 AcknowledgedNeverReleased == acknowledged \subseteq Charged
 AcknowledgedEventuallyGranted == \A i \in Ids : (i \in acknowledged) ~> (i \in coupons)
 TestOwners == [i \in 1..3 |-> IF i = 3 THEN 2 ELSE 1]
