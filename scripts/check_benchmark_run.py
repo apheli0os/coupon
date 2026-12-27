@@ -19,7 +19,8 @@ def validate(run, repo, branch, revision):
             and run['status'] == 'completed' and run['conclusion'] == 'success', 'Unexpected benchmark run')
 
 
-def verify_sample(data, revision, target, wait=0, profile='64x128'):
+def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
+    require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
     require(profile in ('64x128', '64x256', '128x256'), 'Unsupported issuer profile')
     batch, threads = (int(v) for v in profile.split('x'))
     require(data.get('direct_batch') == batch and data.get('servlet_limit') == threads, 'Unexpected issuer profile')
@@ -59,6 +60,15 @@ def verify_sample(data, revision, target, wait=0, profile='64x128'):
         require(row['admission_before']['threads'] == row['admission_after']['threads'] == data['servlet_limit']
                 and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
         counters = row['delta']
+        if buckets == 2:
+            demand = total // 2
+            require(row.get('bucket_counts') == [[i, demand, demand, demand] for i in range(2)]
+                    and counters.get('ledger_bucket_reads') == counters.get('hits_batch_quota_read')
+                    and counters.get('ledger_bucket_reads', 0) >= counters['admission_count']
+                    and counters.get('preflight_fresh') == total and counters.get('ledger_summaries') == 0,
+                    'Unverified bucket ownership or locked read path')
+        else:
+            require(row.get('bucket_counts') == [], 'Unexpected quota stripes')
         require(counters.get('delivery_reads') == total, 'Unmatched bound delivery reads')
         require(data.get('snapshot_mode') == 'reuse' and counters.get('snapshot_verified') == total
                 and counters.get('snapshot_decoded') == 0, 'Incomplete verified wallet snapshot reuse')
@@ -80,7 +90,7 @@ def verify_sample(data, revision, target, wait=0, profile='64x128'):
                 'Incomplete, late or unbalanced target window')
 
 
-def check(repo, branch, revision, run_id, target, wait, profile='64x128'):
+def check(repo, branch, revision, run_id, target, wait, profile='64x128', buckets='1'):
     require(re.fullmatch('ai/bench-[a-z0-9][a-z0-9-]*', branch) and re.fullmatch('[0-9a-f]{40}', revision)
             and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000), 'Invalid promotion parameters')
 
@@ -100,7 +110,7 @@ def check(repo, branch, revision, run_id, target, wait, profile='64x128'):
         files = archive.infolist()
         require(len(files) == 1 and files[0].filename == f'claims-fast-{target}.json'
                 and files[0].file_size < 10000000, 'Unexpected benchmark report')
-        verify_sample(json.loads(archive.read(files[0])), revision, target, wait, profile)
+        verify_sample(json.loads(archive.read(files[0])), revision, target, wait, profile, int(buckets))
     require(json.loads(fetch('commits/' + branch))['sha'] == revision, 'Experiment head has changed')
     print('Verified direct issuance', target, 'buyers/s at', revision)
 

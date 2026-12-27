@@ -149,6 +149,20 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.observe_segments('issuer', 'lz4')
 
+    def test_bucket_control_changes_coupon_quotas_independently_of_order_routing(self):
+        env = dict(ISSUER_CONTROL='buckets', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 2500, 12)
+                expected = 1 if reference else 2
+                self.assertEqual(subject.data['buckets'], expected)
+                self.assertEqual(subject.lanes, 1)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
+                self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
+
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
             subject = Mock(data={})
@@ -200,13 +214,14 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(24, subject.data['batch_wake_size'])
             self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1')
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,

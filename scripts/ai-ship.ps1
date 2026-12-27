@@ -9,7 +9,8 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('1','2')][string]$IssuerBuckets = '1',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
@@ -23,6 +24,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
 }
+if ($IssuerControl -eq 'buckets' -and $IssuerBuckets -ne '2') {
+    throw "A bucket comparison requires the two-bucket candidate."
+}
 $promoting = $PromoteBenchmark -gt 0
 $experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'
 if ($PromoteBenchmark -lt 0 -or ($BenchmarkOnly -and $promoting) -or
@@ -31,13 +35,13 @@ if ($PromoteBenchmark -lt 0 -or ($BenchmarkOnly -and $promoting) -or
     throw "Use a dedicated ai/bench- branch with either -BenchmarkOnly or -PromoteBenchmark RUN_ID."
 }
 if ($promoting) {
-    if ($PrBody -match '\[issuer-(?:[0-9]+x[0-9]+|wait-[0-9]+)\]') {
+    if ($PrBody -match '\[issuer-(?:[0-9]+x[0-9]+|wait-[0-9]+|buckets-[0-9]+)\]') {
         throw "Use IssuerProfile and IssuerWaitMs to match the measured settings."
     }
     if ($PrBody -notmatch '\[checkout-issuer-verified\]') {
         $PrBody = "[checkout-issuer-verified]`n`n" + $PrBody
     }
-    $PrBody = "[issuer-$IssuerProfile] [issuer-wait-$IssuerWaitMs]`n`n" + $PrBody
+    $PrBody = "[issuer-$IssuerProfile] [issuer-wait-$IssuerWaitMs] [issuer-buckets-$IssuerBuckets]`n`n" + $PrBody
 }
 $requestMerge = -not $NoAutoMerge -and -not $BenchmarkOnly
 if ($Branch -notmatch "^ai/.+") {
@@ -156,7 +160,7 @@ try {
     if ($promoting) {
         & python -B scripts/check_project_content.py --outgoing
         if ($LASTEXITCODE) { throw "Outgoing history rejected." }
-        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs $IssuerProfile
+        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs $IssuerProfile $IssuerBuckets
         if ($LASTEXITCODE) { throw "No successful direct benchmark at this revision and target." }
         $checked = python -B scripts/verify_changed.py --fingerprint
         if ($LASTEXITCODE -or $checked -cne $fingerprint -or (git rev-parse HEAD) -cne $reviewedHead) {
@@ -193,7 +197,7 @@ try {
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl"
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
         Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
         return

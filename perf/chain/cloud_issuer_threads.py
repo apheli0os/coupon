@@ -123,8 +123,10 @@ def configure_target(runner, target, wait):
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
-    lab.require(control in ('wake', 'redo', 'heap', 'compression') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
-    runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
+    lab.require(control in ('wake', 'redo', 'heap', 'compression', 'buckets') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
+    buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
+    lab.require(buckets in (1, 2), 'Invalid issuer bucket count')
+    runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
                        issuer_codec='none' if control == 'compression' else 'lz4',

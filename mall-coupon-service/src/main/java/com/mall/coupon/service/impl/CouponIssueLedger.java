@@ -309,13 +309,17 @@ public class CouponIssueLedger {
         var missing = new LinkedHashMap<RequestKey, Request>();
         requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
         var outcomes = new HashMap<RequestKey, Outcome>();
-        loadExisting(template, missing, outcomes);
+        var started = System.nanoTime();
+        var preflight = initialWallet(template, missing, true);
+        if (preflight.isEmpty()) {
+            loadExisting(template, missing, outcomes);
+        }
         if (!missing.isEmpty()) {
             if (!buckets.ensureProvisioned(template)) {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
             try {
-                admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes);
+                admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes, preflight, started);
             } catch (RuntimeException failure) {
                 if (outcomes.isEmpty()) {
                     throw failure;
@@ -336,11 +340,17 @@ public class CouponIssueLedger {
     }
 
     private void admitBucketWithBoundedRetry(long template, int bucket, CouponTemplateBuckets buckets,
-                                             Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+                                             Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                                             Optional<Map<Long, Long>> preflight, long startedNanos) {
         int holdRetries = 0;
         int rebalanceBudget = buckets.autoRebalanceEnabled() ? buckets.bucketCount() : 0;
+        boolean first = true;
         while (!missing.isEmpty()) {
-            var baseline = walletBaseline(template, missing, outcomes);
+            var baseline = first && preflight.isPresent() ? preflight.get() : walletBaseline(template, missing, outcomes);
+            if (first) {
+                metrics.observeWait("admission_prelock", startedNanos);
+                first = false;
+            }
             if (missing.isEmpty()) {
                 return;
             }
@@ -478,6 +488,7 @@ public class CouponIssueLedger {
         } else if (buckets.reserveQuota(template, bucket, requested) != 1) {
             throw new RetryLockedAdmission();
         }
+        metrics.observeTransactionTail("admission_locked");
         var current = templates.findReadOnly(template);
         var now = LocalDateTime.now();
         var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
@@ -492,7 +503,11 @@ public class CouponIssueLedger {
             return 0;
         }
         var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
-        var issueRows = issues.positions(template, buyers);
+        boolean direct = preflightAvailable() && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
+        var issueRows = direct ? batchStore.bucketPositions(template, buyers) : issues.positions(template, buyers);
+        if (direct) {
+            recordQuotaRead();
+        }
         if (!issueRows.isEmpty()) {
             loadExisting(template, missing, outcomes);
             if (!lockBucketFirst && missing.size() != requested) {
@@ -503,7 +518,7 @@ public class CouponIssueLedger {
             }
         }
         var positions = mergePositions(baseline, issueRows);
-        var eligible = new ArrayList<CouponIssue>(missing.size());
+        var eligible = new ArrayList<Acceptance>(missing.size());
         for (var request : missing.values()) {
             var key = request.identity();
             long position = positions.getOrDefault(request.buyer(), 0L);
@@ -514,9 +529,9 @@ public class CouponIssueLedger {
                 outcomes.put(key, new Outcome(null, new BizException(ResultCode.COUPON_LIMIT_EXCEEDED)));
                 continue;
             }
-            var issue = candidate(current, request, now, Math.addExact(position, 1L));
-            eligible.add(issue);
-            positions.put(request.buyer(), issue.userOrdinal());
+            var decision = prepareAcceptance(current, request, now, Math.addExact(position, 1L));
+            eligible.add(decision);
+            positions.put(request.buyer(), decision.issue().userOrdinal());
         }
         if (eligible.isEmpty()) {
             if (!lockBucketFirst) {
@@ -524,31 +539,33 @@ public class CouponIssueLedger {
             }
             return 0;
         }
-        List<CouponIssue> candidates;
+        List<Acceptance> admitted;
         long availableFloor;
         if (!lockBucketFirst) {
             if (eligible.size() != requested) {
                 throw new RetryLockedAdmission();
             }
-            candidates = eligible;
-            availableFloor = candidates.size();
+            admitted = eligible;
+            availableFloor = admitted.size();
         } else {
             int remaining = Math.max(bucketRow.remaining(), 0);
             int admitCount = Math.min(remaining, eligible.size());
-            candidates = eligible.subList(0, admitCount);
+            admitted = eligible.subList(0, admitCount);
             for (int i = admitCount; i < eligible.size(); i++) {
-                outcomes.put(keyOf(eligible.get(i)), new Outcome(null, new BizException(ResultCode.COUPON_SOLD_OUT)));
+                outcomes.put(keyOf(eligible.get(i).issue()), new Outcome(null, new BizException(ResultCode.COUPON_SOLD_OUT)));
             }
-            if (candidates.isEmpty()) {
+            if (admitted.isEmpty()) {
                 return 0;
             }
-            if (buckets.reserveQuota(template, bucket, candidates.size()) != 1) {
+            if (buckets.reserveQuota(template, bucket, admitted.size()) != 1) {
                 throw new IllegalStateException("Bucket quota exceeded during coupon admission");
             }
             availableFloor = remaining;
         }
-        for (var issue : candidates) {
-            outcomes.put(keyOf(issue), new Outcome(new Acceptance(issue, true), null));
+        var candidates = new ArrayList<CouponIssue>(admitted.size());
+        for (var decision : admitted) {
+            candidates.add(decision.issue());
+            outcomes.put(keyOf(decision.issue()), new Outcome(decision, null));
         }
         persist(candidates);
         long templateAvailable = Math.max(availableFloor, (long) current.getTotal() - current.getReceived());
@@ -574,7 +591,7 @@ public class CouponIssueLedger {
         if (preflight.isPresent()) {
             recordPreflight(preflightFresh, missing.size());
         } else {
-            preflight = initialWallet(template, missing);
+            preflight = initialWallet(template, missing, false);
         }
         if (preflight.isEmpty()) {
             loadExisting(template, missing, outcomes);
@@ -614,8 +631,8 @@ public class CouponIssueLedger {
         return combinedPreflight && batchStore != null && batchStore.sharesWallet(wallet);
     }
 
-    private Optional<Map<Long, Long>> initialWallet(long template, Map<RequestKey, Request> missing) {
-        if (!preflightAvailable() || missing.size() < 2 || TransactionSynchronizationManager.isActualTransactionActive()
+    private Optional<Map<Long, Long>> initialWallet(long template, Map<RequestKey, Request> missing, boolean bucket) {
+        if (!preflightAvailable() || missing.size() < (bucket ? 1 : 2) || TransactionSynchronizationManager.isActualTransactionActive()
                 || !missing.keySet().stream().allMatch(key -> externalKey(key.key()))) {
             return Optional.empty();
         }
@@ -810,11 +827,15 @@ public class CouponIssueLedger {
         if (pending == null) {
             throw new DataIntegrityViolationException("Missing pending total");
         }
+        recordQuotaRead();
+        return new AdmissionQuota(pending, ordinals);
+    }
+
+    private void recordQuotaRead() {
         try {
             batchQuotaHits.increment();
         } catch (RuntimeException ignored) {
         }
-        return new AdmissionQuota(pending, ordinals);
     }
 
     private int admitLocked(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
@@ -877,10 +898,6 @@ public class CouponIssueLedger {
 
     private CouponClaimMessage createSnapshot(CouponTemplate current, Request request, LocalDateTime now) {
         return CouponIssueSnapshot.create(current, request.buyer(), ids.nextId(), now.withNano(0), request.traceId());
-    }
-
-    private CouponIssue candidate(CouponTemplate current, Request request, LocalDateTime now, long ordinal) {
-        return makeIssue(createSnapshot(current, request, now), request.key(), ordinal);
     }
 
     private Acceptance prepareAcceptance(CouponTemplate current, Request request, LocalDateTime now, long ordinal) {
@@ -1475,6 +1492,8 @@ public class CouponIssueLedger {
             var users = confirmationUsers(ids, userById, ids.size());
             if (lockBuckets) {
                 templateBuckets.lockForConfirmation(template, users);
+            } else if (preflightAvailable()) {
+                return batchStore.confirm(template, ids);
             }
         }
         return issues.confirm(template, ids);

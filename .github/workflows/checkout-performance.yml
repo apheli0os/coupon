@@ -25,8 +25,13 @@ on:
         required: false
       issuer_control:
         type: choice
-        options: ['none', 'wake', 'redo', 'heap', 'compression']
+        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets']
         default: 'none'
+        required: false
+      issuer_buckets:
+        type: choice
+        options: ['1', '2']
+        default: '1'
         required: false
       issuer_profile:
         type: choice
@@ -168,6 +173,7 @@ jobs:
           FETCH_ORDER: ${{ matrix.order }}
           FETCH_WAIT: ${{ matrix.fetch }}
           ISSUER_TARGET: ${{ inputs.issuer_target }}
+          ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
           ISSUER_CONTROL: ${{ inputs.issuer_control || 'none' }}
           ISSUER_PROFILE: ${{ inputs.issuer_profile || '64x128' }}
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
@@ -388,10 +394,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure reference on a fresh stack on the same runner
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets') }}
         env:
           CHECKOUT_SECOND_STACK: 'true'
           ISSUER_TARGET: ${{ inputs.issuer_target }}
+          ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
           ISSUER_CONTROL: ${{ inputs.issuer_control || 'none' }}
           ISSUER_PROFILE: ${{ inputs.issuer_profile || '64x128' }}
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
@@ -404,15 +411,16 @@ jobs:
           python3 -B perf/chain/check_issuer_pair.py before
           python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_PROFILE#*x}" --fast-batch "${ISSUER_PROFILE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
       - name: Check and publish reference evidence
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets') }}
         env:
           ISSUER_TARGET: ${{ inputs.issuer_target }}
+          ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
           ISSUER_CONTROL: ${{ inputs.issuer_control || 'none' }}
           ISSUER_PROFILE: ${{ inputs.issuer_profile || '64x128' }}
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: python3 -B perf/chain/check_issuer_pair.py after
       - name: Store separate reference
-        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression') }}
+        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets') }}
         uses: actions/upload-artifact@v6
         with:
           name: checkout-reference-${{ inputs.issuer_target }}-${{ github.run_attempt }}
@@ -429,6 +437,7 @@ jobs:
         if: matrix.mode == 'issuer-journey'
         env:
           EXECUTION_ORDER: ${{ matrix.order }}
+          ISSUER_BUCKETS: ${{ contains(github.event.pull_request.body, '[issuer-buckets-2]') && '2' || '1' }}
           ISSUER_WAIT_MS: ${{ contains(github.event.pull_request.body, '[issuer-wait-0]') && '0' || '12' }}
           ISSUER_PROFILE: ${{ contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
         run: |
@@ -444,7 +453,7 @@ jobs:
           esac
           second=false
           for arm in "${arms[@]}"; do
-            CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_issuer_checkout.py --arm "$arm" --profile "$ISSUER_PROFILE" --wait-ms "$ISSUER_WAIT_MS"
+            CHECKOUT_SECOND_STACK="$second" python3 -B perf/chain/cloud_issuer_checkout.py --arm "$arm" --profile "$ISSUER_PROFILE" --wait-ms "$ISSUER_WAIT_MS" --issuer-buckets "$ISSUER_BUCKETS"
             second=true
           done
       - name: Publish paired checkout evidence

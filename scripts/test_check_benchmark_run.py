@@ -11,7 +11,7 @@ class BenchmarkProofTest(unittest.TestCase):
         self.run = dict(event='workflow_dispatch', head_repository=dict(full_name='team/store'),
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
-        self.data = dict(revision=self.revision, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
+        self.data = dict(revision=self.revision, buckets=1, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
                          issuer_codec='lz4', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
                              partition_bytes=[10000] * 8, bytes_per_replica=80000, total_bytes=240000),
@@ -23,7 +23,7 @@ class BenchmarkProofTest(unittest.TestCase):
                          stages=[])
         for kind, duration in [('probe', 30), ('repeat', 60)]:
             n = duration * 2000
-            self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True,
+            self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True, bucket_counts=[],
                                             admission_before=dict(threads=128), admission_after=dict(threads=128),
                                             client_limit=1536, delta=dict(dispatch_created=n, dispatch_decoded=0,
                                                                          admission_sum=n, admission_count=n//40,
@@ -66,6 +66,26 @@ class BenchmarkProofTest(unittest.TestCase):
         sample['stages'][-1]['delta']['ahead_used'] = 64
         with self.assertRaises(ValueError):
             verify_sample(sample, self.revision, 2000, 0, '128x256')
+
+    def test_two_buckets_must_balance_and_recheck_each_admission_batch(self):
+        sample = deepcopy(self.data)
+        sample['buckets'] = 2
+        for row in sample['stages']:
+            n = row['planned']
+            row['bucket_counts'] = [[i, n//2, n//2, n//2] for i in range(2)]
+            row['delta'].update(preflight_fresh=n, ledger_summaries=0,
+                                ledger_bucket_reads=n//40, hits_batch_quota_read=n//40)
+        verify_sample(sample, self.revision, 2000, buckets=2)
+        with self.assertRaises(ValueError):
+            verify_sample(sample, self.revision, 2000)
+        for field in ('ledger_bucket_reads', 'preflight_fresh'):
+            altered = deepcopy(sample)
+            altered['stages'][1]['delta'][field] -= 1
+            with self.assertRaises(ValueError):
+                verify_sample(altered, self.revision, 2000, buckets=2)
+        sample['stages'][0]['bucket_counts'][1][3] -= 1
+        with self.assertRaises(ValueError):
+            verify_sample(sample, self.revision, 2000, buckets=2)
 
     def test_rejects_missing_durability_short_only_or_late_credit(self):
         verify_sample(self.data, self.revision, 2000)

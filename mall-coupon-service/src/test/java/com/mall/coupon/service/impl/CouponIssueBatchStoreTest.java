@@ -83,6 +83,40 @@ class CouponIssueBatchStoreTest {
     }
 
     @Test
+    void bucketPositionsUseTheOwningTransactionAndRetainAllMaximumOrdinals() throws Exception {
+        mysql();
+        var buyers = List.of(17L, 19L);
+        assertThrows(IllegalStateException.class, () -> store.bucketPositions(41L, buyers));
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, true, false);
+        when(rows.getObject("user_id", Long.class)).thenReturn(19L, 17L);
+        when(rows.getObject("ordinal_value", Long.class)).thenReturn(4L, 3L);
+        var positions = transactions.commit(() -> store.bucketPositions(41L, buyers));
+        assertEquals(2, positions.size());
+        assertEquals(19, positions.get(0).userId());
+        assertEquals(3, positions.get(1).total());
+        verify(statement).setLong(1, 41L);
+        verify(statement).setLong(2, 17L);
+        verify(statement).setLong(3, 19L);
+        assertEquals(1, registry.get("mall.coupon.issue.ledger.bucket.reads").counter().count());
+    }
+
+    @Test
+    void bucketPositionsRejectForeignAndDuplicateUsersAndInvalidOrdinals() throws Exception {
+        mysql();
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        when(rows.getObject("user_id", Long.class)).thenReturn(5L, 17L, 17L, 17L, 17L).thenReturn(null);
+        when(rows.getObject("ordinal_value", Long.class)).thenReturn(1L, 0L, 1L, 1L).thenReturn(null);
+        for (int i = 0; i < 5; i++) {
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                    () -> transactions.commit(() -> store.bucketPositions(41L, List.of(17L))));
+        }
+    }
+
+    @Test
     void quotaBindsTheLockedTemplateTwiceAndKeepsThePendingAggregateSeparate() throws Exception {
         mysql();
         var buyers = List.of(51L, 52L);

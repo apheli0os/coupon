@@ -9,9 +9,11 @@ def require(valid, message):
         raise ValueError(message)
 
 
-def check_arm(data, sha, target, wait, profile, reference, comparison='wake'):
-    require(comparison in ('wake', 'redo', 'heap', 'compression'), 'Unknown paired measurement')
+def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
+    require(buckets in (1, 2) and (comparison != 'buckets' or buckets == 2)
+            and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
     expected = 'none' if control == 'compression' else 'lz4'
     require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
     initial = 128 if control == 'heap' else 384
@@ -52,7 +54,7 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake'):
 
 def compare(candidate, reference):
     for field in ('revision', 'cpu_set', 'cpus', 'machine', 'java', 'processors_per_service', 'durability',
-                  'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'buckets', 'pacing',
+                  'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'pacing',
                   'fetch_ms', 'issue_fetch_min_bytes', 'requested_sql_cache_limit', 'preflight_mode',
                   'snapshot_mode', 'lock_plan', 'ahead_mode', 'assignment', 'application_compilation_flags'):
         require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
@@ -65,13 +67,14 @@ def main(phase):
     wait = int(os.environ['ISSUER_WAIT_MS'])
     arm = os.environ['ISSUER_PROFILE']
     control = os.environ['ISSUER_CONTROL']
+    buckets = int(os.environ['ISSUER_BUCKETS'])
     require(wait == 12, 'The issuer comparison needs a positive wait budget')
     root = Path('target')
     candidate = json.loads((root / f'claims-fast-{target}.json').read_text(encoding='utf8'))
-    check_arm(candidate, sha, target, wait, arm, False, control)
+    check_arm(candidate, sha, target, wait, arm, False, control, buckets)
     if phase == 'after':
         reference = json.loads((root / f'claims-reference-{target}.json').read_text(encoding='utf8'))
-        check_arm(reference, sha, target, wait, arm, True, control)
+        check_arm(reference, sha, target, wait, arm, True, control, buckets)
         compare(candidate, reference)
         print('Verified same-runner issuer comparison', control, arm)
 

@@ -45,6 +45,20 @@ class IssuerCheckoutTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner.measure(1, 'probe', 10, 30)
 
+    def test_protected_two_buckets_do_not_change_seckill_lanes(self):
+        with patch.dict(lab.os.environ, GITHUB_SHA='a'*40), patch.object(
+                lab.os, 'sched_getaffinity', create=True, return_value=set(range(4))), journey.ExitStack() as stack:
+            runner = journey.IssuerCheckout(stack, 'issued', '64x256', 12, 2)
+            self.assertEqual(runner.lanes, 1)
+            for service in lab.PORTS:
+                options = runner.service_options(service, service, lab.PORTS[service])
+                if service == 'coupon':
+                    self.assertIn('--mall.coupon.issue.bucket-count=2', options)
+                else:
+                    self.assertEqual(lab.flags(service, 1, 1), options)
+            with self.assertRaises(RuntimeError):
+                journey.IssuerCheckout(stack, 'mapper', buckets=2)
+
     def test_wider_issuer_preserves_the_protected_admission_limit(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 1
