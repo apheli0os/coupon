@@ -1080,6 +1080,24 @@ class Runner:
         row.update(owners=owners, redis_stock=stock)
         return owners == total and len(stock) == 16 and all(s == '0' for s in stock)
 
+    def settlement_states(self, template):
+        require(re.fullmatch('[1-9][0-9]{0,18}', str(template)), 'Invalid settlement cohort')
+        data = self.sql(f"""
+            SELECT 'ledger', s.status, COUNT(*), SUM(CASE
+              WHEN w.id IS NULL THEN 1
+              WHEN s.status=0 AND (w.status<>3 OR NOT (w.order_id <=> s.order_id)) THEN 1
+              WHEN s.status=1 AND (w.status<>1 OR NOT (w.order_id <=> s.order_id)) THEN 1
+              WHEN s.status IN (2,3) AND (w.order_id <=> s.order_id) THEN 1
+              ELSE 0 END)
+            FROM mall_coupon.coupon_settlement s
+            LEFT JOIN mall_coupon.user_coupon w ON w.id=s.user_coupon_id AND w.user_id=s.user_id AND w.template_id=s.template_id
+            WHERE s.template_id={template} GROUP BY s.status
+            UNION ALL
+            SELECT 'wallet', status, COUNT(*), 0 FROM mall_coupon.user_coupon
+            WHERE template_id={template} GROUP BY status
+        """)
+        return settlement_summary(data)
+
     def closed(self, row):
         act = row['activity']
         product = 'BENCH-' + str(row['first'])
@@ -1106,6 +1124,9 @@ class Runner:
             return False
         matched = self.verified_payments(row)
         row['verified_payments'] = len(matched)
+        row['settlement_states'] = self.settlement_states(row['template'])
+        if not settlement_matches(row['settlement_states'], final, len(matched)):
+            return False
         receipts = self.expected_receipts[act]
         if not reconcile_postings(row, matched, receipts):
             return False
@@ -1466,6 +1487,29 @@ def recovery_identities(row, matched, receipts, unconfirmed):
     return [[int(record[0]), record[1], record[2]] for record in sorted(late)]
 
 
+def settlement_summary(data):
+    labels = dict(ledger=('locked', 'settled', 'cancelled', 'refunded'), wallet=('unused', 'used', 'expired', 'locked'))
+    summary = {group: dict.fromkeys(names, 0) for group, names in labels.items()}
+    summary['invalid_links'] = 0
+    for line in data.splitlines():
+        group, code, size, invalid = line.split()
+        status, count, errors = int(code), int(size), int(invalid)
+        require(group in labels and 0 <= status < len(labels[group]) and 0 <= errors <= count and count > 0,
+                'Invalid settlement observation')
+        field = labels[group][status]
+        require(summary[group][field] == 0, 'Duplicate settlement observation')
+        summary[group][field] = count
+        summary['invalid_links'] += errors
+    return summary
+
+
+def settlement_matches(summary, final, verified):
+    ledger, wallet = summary['ledger'], summary['wallet']
+    return (not summary['invalid_links'] and sum(ledger.values()) == final['settlements']
+            and sum(wallet.values()) == final['wallet'] and ledger['locked'] == wallet['locked']
+            and ledger['settled'] == wallet['used'] == verified)
+
+
 def reconcile_postings(row, matched, receipts):
     final = row['final_counts']
     expected = {tuple(map(str, record)) for record in receipts}
@@ -1504,6 +1548,7 @@ def stage_summary(row):
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
+                settlement_states=row.get('settlement_states'),
                 result_503=row.get('result_503'), recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
                 delivery_groups=row.get('delivery_groups'),
                 receipt_signals={k: row['delta']['signal_' + k] for k in SIGNAL_REASONS
