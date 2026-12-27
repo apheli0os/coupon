@@ -327,6 +327,18 @@ def priority_counters(payload, mode):
     return result
 
 
+SIGNAL_REASONS = ('early', 'late_near', 'late_far', 'saturated', 'duplicate', 'cancelled')
+
+
+def receipt_signal_counters(payload):
+    counts = {}
+    for reason in SIGNAL_REASONS:
+        observed = value(payload, 'mall_coupon_issue_receipt_signal_total', f'reason="{reason}"')
+        require(observed is not None and observed >= 0 and observed.is_integer(), 'Invalid delivery signal counter')
+        counts['signal_' + reason] = int(observed)
+    return counts
+
+
 def order_assignment(payload):
     return assignments(payload, GROUP)
 
@@ -775,6 +787,7 @@ class Runner:
                 require(count is not None and count >= 0, 'Missing delivery grace observation')
                 counts['grace_' + result] = int(count)
         if self.data['await_delivery']:
+            counts.update(receipt_signal_counters(coupon))
             for outcome in ('direct', 'notified', 'timeout'):
                 observed = value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
                 require(observed is not None, 'Missing coupon receipt observation counter')
@@ -1147,6 +1160,9 @@ class Runner:
         if self.data['await_delivery'] and row['paid'] == row['planned']:
             require(sum(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')) == row['paid'],
                     'Delivery waits do not match paid buyers')
+            require(0 <= delta['signal_early'] <= delta['delivery_notified'], 'Invalid early confirmation coverage')
+            require(delta['signal_saturated'] + delta['signal_duplicate'] <= delta['delivery_direct'],
+                    'Invalid receipt wait fallback count')
             require(row['requests'].get('receipt', 0) >= delta['delivery_timeout'],
                     'Missing read after pending receipt')
         paired = self.data['posting_pair'] and payment_only
@@ -1490,6 +1506,8 @@ def stage_summary(row):
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
                 result_503=row.get('result_503'), recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
                 delivery_groups=row.get('delivery_groups'),
+                receipt_signals={k: row['delta']['signal_' + k] for k in SIGNAL_REASONS
+                                 if 'signal_' + k in row.get('delta', {})},
                 pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
                 intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
                                     for route in ('coupon-claim', 'seckill-buy')),
@@ -1512,6 +1530,15 @@ def publish_summary(data):
         lines.append('| ' + row['kind'] + ' | ' + ' | '.join(cells) + ' |')
     lines += ['', 'Only reconciled probes qualify. Rates exclude the first five and last one seconds.',
               'Posted includes verified late postings. Paid counts client-confirmed orders only.']
+    if any(row['receipt_signals'] for row in rows):
+        lines += ['', 'Local coupon confirmation diagnostics for each cohort',
+                  '| Input | Early | Within 150 ms after timeout | Later | Full | Duplicate | Cancelled |',
+                  '|---|---|---|---|---|---|---|']
+        for row in rows:
+            if row['receipt_signals']:
+                fields = ' | '.join(str(row['receipt_signals'].get(k, '-')) for k in SIGNAL_REASONS)
+                lines.append(f"| {row['kind']} {row['input']} | {fields} |")
+        lines.append('Late counts match recent local timeouts. Missing signals can also mean another instance or eviction.')
     recovered = sum(row['recovery']['confirmed'] for row in rows if row['recovery'] and not row['recovery']['replay'])
     lines += ['', f"Late payments read back through the original buyer account outside the measurement window: {recovered}."]
     for row in rows:

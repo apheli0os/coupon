@@ -15,6 +15,11 @@ AdmissionComplete ==
   /\ response' \in {"none", "refused"}
   /\ UNCHANGED <<wallet, confirmed, waiting, sent, call, admission, budget>>
 
+ObserveConfirmed ==
+  /\ response = "none" /\ call \in sent
+  /\ response' = "delivered" /\ waiting' = {} /\ budget' = 0
+  /\ UNCHANGED <<wallet, confirmed, sent, call, admission>>
+
 Observe ==
   /\ response = "none"
   /\ waiting' = {call} /\ response' = "pending"
@@ -47,7 +52,7 @@ LoseNotification ==
   /\ UNCHANGED <<wallet, confirmed, response, waiting, call, admission, budget>>
 
 Next ==
-  \/ AdmissionComplete \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ AdmissionComplete \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
   \/ \E id \in Items : Materialize(id)
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
@@ -57,6 +62,13 @@ AfterCommitOnly ==
   /\ sent \subseteq {Owner(id) : id \in confirmed}
   /\ (response = "delivered" => call \in {Owner(id) : id \in confirmed})
 ObserveAfterAdmission == [][response # "pending" /\ response' = "pending" => response = "none"]_vars
+CommittedWakeOnly == [][
+  response # "delivered" /\ response' = "delivered" =>
+     /\ response \in {"none", "pending"}
+     /\ call \in sent
+     /\ call \in {Owner(id) : id \in confirmed}
+     /\ waiting' = {} /\ budget' = 0
+]_vars
 RefusalIsTerminal == [][response = "refused" => response' = "refused"]_vars
 Bounded == waiting \subseteq {call} /\ (response = "pending") = (call \in waiting)
 GraceBound ==

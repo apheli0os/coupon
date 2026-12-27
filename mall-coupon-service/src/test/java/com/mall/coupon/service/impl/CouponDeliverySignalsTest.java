@@ -16,6 +16,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -59,6 +60,7 @@ class CouponDeliverySignalsTest {
         signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
         assertEquals(1, count("notified"));
         assertEquals(1, count("direct"));
+        assertEquals(1, observed(meters, "duplicate"));
         assertEquals(0, waiting());
     }
 
@@ -70,12 +72,80 @@ class CouponDeliverySignalsTest {
         assertEquals(pending, signals.await(42, 23, pending).toCompletableFuture().getNow(null));
         assertEquals(delivered, signals.await(41, 23, delivered).toCompletableFuture().getNow(null));
         assertTrue(a.cancel(false));
+        assertEquals(1, observed(meters, "saturated"));
         assertEquals(1, waiting());
         var retry = signals.await(41, 23, pending).toCompletableFuture();
         signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
         assertEquals(delivered, retry.getNow(null));
         assertFalse(b.isDone());
         assertTrue(b.cancel(false));
+        assertEquals(0, waiting());
+    }
+
+    private double observed(SimpleMeterRegistry registry, String reason) {
+        return registry.get("mall.coupon.issue.receipt.signal").tag("reason", reason).counter().count();
+    }
+
+    @Test
+    void registrationCanObserveOnlyAnExactFullConfirmationDuringTheRequest() {
+        var now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        var arm = new CouponDeliverySignals(meters, 4, 5000, 0, now::get);
+        long started = now.get();
+        now.incrementAndGet();
+        arm.afterConfirmation(List.of(row(42, 23, 7), row(41, 24, 7), row(41, 23, 8)), 3);
+        arm.afterConfirmation(List.of(row(41, 23, 7), row(41, 24, 8)), 1);
+        var before = arm.awaitSince(41, 23, pending, started).toCompletableFuture();
+        assertFalse(before.isDone());
+        assertTrue(before.cancel(false));
+        arm.afterConfirmation(List.of(row(41, 23, 7)), 1);
+        var response = arm.awaitSince(41, 23, pending, started).toCompletableFuture();
+        assertEquals(delivered, response.getNow(null));
+        assertEquals(1, observed(meters, "early"));
+        assertEquals(1, observed(meters, "cancelled"));
+        assertEquals(0, count("timeout"));
+        assertEquals(1, count("notified"));
+        now.incrementAndGet();
+        var newCall = arm.awaitSince(41, 23, pending, now.get()).toCompletableFuture();
+        assertFalse(newCall.isDone());
+        assertTrue(newCall.cancel(false));
+        now.addAndGet(TimeUnit.SECONDS.toNanos(3));
+        var stale = arm.awaitSince(41, 23, pending, started).toCompletableFuture();
+        assertFalse(stale.isDone());
+        assertTrue(stale.cancel(false));
+    }
+
+    @Test
+    void lateConfirmationIsCountedOnceAndNeverChangesATimedOutReceipt() throws Exception {
+        var now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        var arm = new CouponDeliverySignals(meters, 4, 2, 0, now::get);
+        for (int delay : List.of(150, 151, 6000)) {
+            var original = CouponClaimReceipt.of(delay, false);
+            var answer = arm.await(41, 23, original).toCompletableFuture();
+            assertEquals(original, answer.get(2, TimeUnit.SECONDS));
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
+                    .until(() -> count("timeout") == (delay == 150 ? 1 : delay == 151 ? 2 : 3));
+            now.addAndGet(TimeUnit.MILLISECONDS.toNanos(delay));
+            var event = List.of(row(41, 23, delay));
+            arm.afterConfirmation(event, 1);
+            arm.afterConfirmation(event, 1);
+            assertEquals(original, answer.getNow(null));
+        }
+        assertEquals(1, observed(meters, "late_near"));
+        assertEquals(1, observed(meters, "late_far"));
+        assertEquals(0, observed(meters, "early"));
+    }
+
+    @Test
+    void controllerReturnsCommittedReceiptIfKafkaCompletesInsideAdmission() {
+        UserContext.set(23L);
+        when(requests.accept(41, "fast")).thenAnswer(invocation -> {
+            signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
+            return pending;
+        });
+        var reply = controller.request(41, "2", "fast").toCompletableFuture();
+        assertTrue(reply.isDone());
+        assertEquals(delivered, reply.getNow(null).getData());
+        assertEquals(1, observed(meters, "early"));
         assertEquals(0, waiting());
     }
 
