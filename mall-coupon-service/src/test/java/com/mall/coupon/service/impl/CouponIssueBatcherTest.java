@@ -94,6 +94,79 @@ class CouponIssueBatcherTest {
     }
 
     @Test
+    void alreadyQueuedSecondBatchIsPlannedAtHandoffWithoutAnotherArrival() throws Exception {
+        var pipeline = new CouponIssueBatcher(ledger, metrics, 2, 5, 10000);
+        var reader = mock(CouponAdmissionReadAhead.class);
+        var initial = mock(CouponAdmissionReadAhead.Pending.class);
+        var following = mock(CouponAdmissionReadAhead.Pending.class);
+        pipeline.configureReadAhead(reader);
+        var next = List.of(new Request(4, "D", "trace4"), new Request(5, "E", "trace5"));
+        when(reader.plan(44, pair)).thenReturn(initial);
+        when(reader.plan(44, next)).thenReturn(following);
+        when(ledger.accept(44, 1, "A")).thenAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(resume.await(10, TimeUnit.SECONDS));
+            return accepted(1);
+        });
+        var last = new Acceptance(new CouponIssue(105, 44, 5, null, "E", 1, "{}", "trace5", 0, false), true);
+        when(ledger.acceptBatch(44L, pair, initial)).thenAnswer(invocation -> {
+            verify(following).submit();
+            return List.of(new Outcome(accepted(2), null), new Outcome(accepted(3), null));
+        });
+        when(ledger.acceptBatch(44L, next, following)).thenReturn(List.of(new Outcome(accepted(4), null), new Outcome(last, null)));
+        var futures = new ArrayList<Future<Acceptance>>();
+        for (int id = 1; id <= 5; id++) {
+            int buyer = id;
+            futures.add(pool.submit(() -> {
+                MDC.put(CommonConstant.MDC_TRACE_ID, "trace" + buyer);
+                try {
+                    return pipeline.accept(44, buyer, "ABCDE".substring(buyer - 1, buyer), CouponClaimThrottledException::new);
+                } finally {
+                    MDC.remove(CommonConstant.MDC_TRACE_ID);
+                }
+            }));
+            if (buyer == 1) {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+            }
+            await().pollInterval(Duration.ofMillis(5)).atMost(Duration.ofSeconds(5)).until(() -> pipeline.inflight() == buyer);
+        }
+        verify(reader, never()).plan(44, next);
+        resume.countDown();
+        for (var future : futures) {
+            assertTrue(future.get(5, TimeUnit.SECONDS).created());
+        }
+        verify(reader).plan(44, pair);
+        verify(reader).plan(44, next);
+        assertEquals(0, pipeline.inflight());
+    }
+
+    @Test
+    void queuedBatchCanReadWhileThePreviousOwnerIsCommittingButCannotStartItsWrites() throws Exception {
+        var observed = new CountDownLatch(1);
+        when(ledger.preflightAvailable()).thenReturn(true);
+        when(ledger.readUpcomingWallet(44L, pair)).thenAnswer(invocation -> {
+            observed.countDown();
+            return java.util.Optional.of(java.util.Map.of());
+        });
+        when(ledger.acceptBatch(eq(44L), eq(pair), any(CouponAdmissionReadAhead.Pending.class)))
+                .thenReturn(List.of(new Outcome(accepted(2), null), new Outcome(accepted(3), null)));
+        try (var reader = new CouponAdmissionReadAhead(ledger, registry)) {
+            batcher.configureReadAhead(reader);
+            var first = blockFirst();
+            var second = submit(2, "B", false);
+            verify(ledger, never()).readUpcomingWallet(44L, pair);
+            var third = submit(3, "C", false);
+            assertTrue(observed.await(5, TimeUnit.SECONDS));
+            verify(ledger, never()).acceptBatch(eq(44L), eq(pair), any(CouponAdmissionReadAhead.Pending.class));
+            resume.countDown();
+            assertEquals(accepted(1), first.get(5, TimeUnit.SECONDS));
+            assertEquals(accepted(2), second.get(5, TimeUnit.SECONDS));
+            assertEquals(accepted(3), third.get(5, TimeUnit.SECONDS));
+            assertEquals(0, batcher.inflight());
+        }
+    }
+
+    @Test
     void limitsInflightAcrossTemplatesAndHandsOffInOrderWithEachCallersTraceAndDecision() throws Exception {
         var soldOut = new BizException(ResultCode.COUPON_SOLD_OUT);
         when(ledger.acceptBatch(44, pair)).thenAnswer(invocation -> {

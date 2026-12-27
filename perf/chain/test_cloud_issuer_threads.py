@@ -6,6 +6,28 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_overlap_only_counts_full_batches_with_evidence(self):
+        payload = ('mall_coupon_issue_ahead_enabled 1\n'
+                   'mall_coupon_issue_ahead_total{outcome="started"} 128\n'
+                   'mall_coupon_issue_ahead_total{outcome="used"} 64\n'
+                   'mall_coupon_issue_ahead_total{outcome="skipped"} 0\n'
+                   'mall_coupon_issue_ahead_total{outcome="unavailable"} 0')
+        self.assertEqual({}, driver.ahead_counters('', 'inline'))
+        with self.assertRaises(RuntimeError):
+            driver.ahead_counters(payload, 'inline')
+        with self.assertRaises(RuntimeError):
+            driver.ahead_counters('', 'ahead')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 256, preflight='separate', ahead='ahead')
+        delta = dict(driver.ahead_counters(payload, 'ahead'), preflight_fresh=87)
+        timers = {'mall_coupon_issue_wait:admission_ahead': dict(count=1)}
+        driver.verify_ahead(dict(delta=delta, timers=timers))
+        for key, bad in [('ahead_started', 0), ('ahead_used', 65), ('ahead_unavailable', 1), ('preflight_fresh', 63)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_ahead(dict(delta={**delta, key: bad}, timers=timers))
+        with self.assertRaises(RuntimeError):
+            driver.verify_ahead(dict(delta=delta, timers={}))
+
     def test_preflight_proves_first_time_coverage_without_silent_fallback(self):
         payload = ('mall_coupon_issue_preflight_enabled 1.0\n'
                    'mall_coupon_reconcile_page_size 1024.0\n'

@@ -65,6 +65,11 @@ PreflightSafety ==
                /\ \A total \in Cardinality(issued)..5 :
                     Decision(b, after, CombinedLast(b), Available(total)) =
                     Decision(b, Matching(b), MaxOrdinal(Owned(b)), total - Cardinality(issued))
+ReadAheadRemainsAdvisory ==
+    locked => \A before \in SUBSET issued : SeenBefore(before) = {} =>
+        \A b \in Buyers :
+           /\ (Matching(b) # {} => Selected(b))
+           /\ Bigger(wallet[b], CombinedLast(b)) >= MaxOrdinal(Owned(b))
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked

@@ -12,6 +12,32 @@ import cloud_claims as claims
 THREAD_LIMITS = (256, 512, claims.WIDE_CLIENT)
 
 
+def ahead_counters(payload, mode):
+    enabled = lab.value(payload, 'mall_coupon_issue_ahead_enabled')
+    lab.require(mode in ('inline', 'ahead') and (enabled == 1 if mode == 'ahead' else enabled is None),
+                'Unexpected speculative wallet reader')
+    result = {}
+    for outcome in ('started', 'used', 'skipped', 'unavailable'):
+        count = lab.value(payload, 'mall_coupon_issue_ahead_total', f'outcome="{outcome}"')
+        if mode == 'ahead':
+            lab.require(count is not None and count.is_integer() and count >= 0, 'Missing prefetch evidence')
+            result['ahead_' + outcome] = int(count)
+        else:
+            lab.require(count is None, 'Control used a speculative reader')
+    return result
+
+
+def verify_ahead(row):
+    delta = row['delta']
+    started, used = delta['ahead_started'], delta['ahead_used']
+    lab.require(delta['ahead_unavailable'] == 0 and 0 <= used <= started and used <= delta['preflight_fresh']
+                and all(delta['ahead_' + k] % 64 == 0 for k in ('started', 'skipped', 'used')),
+                'Speculative reads do not match complete admission batches')
+    if used:
+        timing = row['timers'].get('mall_coupon_issue_wait:admission_ahead', {})
+        lab.require(timing.get('count', 0) * 64 >= used, 'Missing prefetched batch timer')
+
+
 def preflight_counters(payload, mode):
     enabled = lab.value(payload, 'mall_coupon_issue_preflight_enabled')
     lab.require(mode in ('separate', 'combined') and enabled == int(mode == 'combined'),
@@ -96,7 +122,12 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit, snapshot=None, preflight=None):
+    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None):
+        lab.require(ahead is None or (ahead in ('inline', 'ahead') and preflight is None and snapshot is None),
+                    'Conflicting read experiments')
+        if ahead:
+            preflight = 'combined'
+        self.ahead_mode = ahead
         lab.require(preflight is None or (preflight in ('separate', 'combined') and limit == 256 and snapshot is None),
                     'Invalid wallet preflight comparison')
         lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
@@ -113,6 +144,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if preflight:
             self.direct_rates = tuple(sorted((*claims.DIRECT_RATES, 2250, 2500)))
             self.data.update(variant='preflight-' + preflight, preflight_mode=preflight)
+        if ahead:
+            self.data.update(variant='overlap-' + ahead, ahead_mode=ahead)
         if snapshot:
             self.direct_rates = tuple(sorted((*claims.DIRECT_RATES, 2500)))
             self.data.update(variant='snapshot-' + snapshot, snapshot_mode=snapshot)
@@ -122,6 +155,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.preflight_mode and service == 'coupon':
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
+        if self.ahead_mode == 'ahead' and service == 'coupon':
+            options.append('--mall.coupon.issue.read-ahead=true')
         if self.snapshot_mode and service == 'coupon':
             options.append('--mall.coupon.issue.reuse-verified-snapshots=' + str(self.snapshot_mode == 'reuse').lower())
         return options
@@ -130,6 +165,8 @@ class ThreadExperiment(claims.ClaimRunner):
         counters = super().issuer_counters(coupon)
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
+        if self.ahead_mode:
+            counters.update(ahead_counters(coupon, self.ahead_mode))
         if self.snapshot_mode:
             counters.update(snapshot_counters(coupon, self.snapshot_mode))
         return counters
@@ -150,6 +187,8 @@ class ThreadExperiment(claims.ClaimRunner):
         passed = super().audit_claims(row, first, driver, template)
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
+        if passed and self.ahead_mode == 'ahead':
+            verify_ahead(row)
         if passed and self.snapshot_mode:
             verify_source(row, self.snapshot_mode)
         start = driver['epoch']
@@ -169,10 +208,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--snapshot', choices=('decode', 'reuse'))
     mode.add_argument('--preflight', choices=('separate', 'combined'))
+    mode.add_argument('--overlap', choices=('inline', 'ahead'))
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight)
+        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap)
         try:
             runner.run()
         except Exception as error:
