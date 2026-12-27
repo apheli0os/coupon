@@ -168,6 +168,37 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
 
+    def test_promotable_profiles_preserve_the_same_arrivals_and_deadline(self):
+        with patch.dict(driver.os.environ, GITHUB_SHA='a'*40), patch.object(
+                driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))):
+            for batch, threads in ((64, 128), (64, 256), (128, 256)):
+                with driver.ExitStack() as stack:
+                    subject = driver.ThreadExperiment(stack, threads, pacing='tick', fast_batch=batch)
+                    driver.configure_target(subject, 2250, 12)
+                    self.assertEqual(batch, subject.direct_batch)
+                    self.assertEqual(subject.data['direct_batch'], batch)
+                    self.assertEqual(subject.data['servlet_limit'], threads)
+                    self.assertEqual(subject.data['inflight_limit'], 1536)
+                    self.assertEqual(subject.data['linger_ms'], 12)
+                    self.assertEqual(subject.data['fetch_ms'], 75)
+                    self.assertEqual(subject.direct_rates, driver.fast_rates(2250))
+                    self.assertEqual(subject.data['limit_arm'], 'direct')
+
+    def test_wider_pair_requires_the_prepared_path_and_complete_speculative_groups(self):
+        claims.validate_pair(128, None, 'prepared', 'prepared', 'both')
+        for arm in (None, 'reference', 'quota'):
+            with self.assertRaises(RuntimeError):
+                claims.validate_pair(128, None, 'prepared', 'prepared', arm)
+        for threads, width, pace in [(128, 128, 'tick'), (256, 96, 'tick'), (256, 128, 'loop')]:
+            with self.assertRaises(RuntimeError):
+                driver.ThreadExperiment(None, threads, pacing=pace, fast_batch=width)
+        delta = dict(ahead_started=128, ahead_used=128, ahead_skipped=0, ahead_unavailable=0, preflight_fresh=128)
+        timers = {'mall_coupon_issue_wait:admission_ahead': dict(count=1)}
+        driver.verify_ahead(dict(delta=delta, timers=timers), 128)
+        for key in ('ahead_started', 'ahead_used', 'ahead_skipped'):
+            with self.assertRaises(RuntimeError):
+                driver.verify_ahead(dict(delta={**delta, key: 64}, timers=timers), 128)
+
     def test_overlap_only_counts_full_batches_with_evidence(self):
         payload = ('mall_coupon_issue_ahead_enabled 1\n'
                    'mall_coupon_issue_ahead_total{outcome="started"} 128\n'

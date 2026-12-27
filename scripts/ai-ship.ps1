@@ -9,6 +9,7 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
+    [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
 )
@@ -24,6 +25,15 @@ if ($PromoteBenchmark -lt 0 -or ($BenchmarkOnly -and $promoting) -or
         (($BenchmarkOnly -or $promoting) -and -not $experiment) -or
         (($BenchmarkOnly -or $promoting) -and ($FullLocal -or $WithContainers)) -or ($BenchmarkOnly -and $AutoMerge)) {
     throw "Use a dedicated ai/bench- branch with either -BenchmarkOnly or -PromoteBenchmark RUN_ID."
+}
+if ($promoting) {
+    if ($PrBody -match '\[issuer-(?:[0-9]+x[0-9]+|wait-[0-9]+)\]') {
+        throw "Use IssuerProfile and IssuerWaitMs to match the measured settings."
+    }
+    if ($PrBody -notmatch '\[checkout-issuer-verified\]') {
+        $PrBody = "[checkout-issuer-verified]`n`n" + $PrBody
+    }
+    $PrBody = "[issuer-$IssuerProfile] [issuer-wait-$IssuerWaitMs]`n`n" + $PrBody
 }
 $requestMerge = -not $NoAutoMerge -and -not $BenchmarkOnly
 if ($Branch -notmatch "^ai/.+") {
@@ -142,7 +152,7 @@ try {
     if ($promoting) {
         & python -B scripts/check_project_content.py --outgoing
         if ($LASTEXITCODE) { throw "Outgoing history rejected." }
-        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs
+        & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs $IssuerProfile
         if ($LASTEXITCODE) { throw "No successful direct benchmark at this revision and target." }
         $checked = python -B scripts/verify_changed.py --fingerprint
         if ($LASTEXITCODE -or $checked -cne $fingerprint -or (git rev-parse HEAD) -cne $reviewedHead) {
@@ -179,9 +189,9 @@ try {
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs"
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
-        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait. No PR opened."
+        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
         return
     }
 

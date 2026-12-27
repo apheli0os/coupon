@@ -19,11 +19,14 @@ def validate(run, repo, branch, revision):
             and run['status'] == 'completed' and run['conclusion'] == 'success', 'Unexpected benchmark run')
 
 
-def verify_sample(data, revision, target, wait=0):
+def verify_sample(data, revision, target, wait=0, profile='64x128'):
+    require(profile in ('64x128', '64x256', '128x256'), 'Unsupported issuer profile')
+    batch, threads = (int(v) for v in profile.split('x'))
+    require(data.get('direct_batch') == batch and data.get('servlet_limit') == threads, 'Unexpected issuer profile')
     require(data['revision'] == revision and data['workload'] == 'claims' and data['phase'] == 'finished'
             and data['passed'] is True and data['variant'] == 'fast-' + str(target)
             and data['confirmed_rate'] == data['issuer_target'] == target, 'Incorrect benchmark target')
-    require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536 and data['servlet_limit'] == 128
+    require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536
             and data['guards'] == dict(enforced=None, concurrency=2147483647), 'Unexpected admission mode')
     require(wait in (0, 12) and data['linger_ms'] == wait
             and bool(data['qualified_waits']) == bool(wait), 'Incorrect coalescing budget or no observations')
@@ -48,7 +51,9 @@ def verify_sample(data, revision, target, wait=0):
                 and counters.get('snapshot_decoded') == 0, 'Incomplete verified wallet snapshot reuse')
         require(data['ahead_mode'] == 'ahead' and counters['ahead_unavailable'] == 0
                 and 0 <= counters['ahead_used'] <= counters['ahead_started'] and counters['ahead_used'] <= total
-                and counters['ahead_used'] % 64 == 0, 'Inconsistent read-ahead evidence')
+                and counters['ahead_used'] % batch == counters['ahead_started'] % batch == 0, 'Inconsistent read-ahead evidence')
+        require(counters['admission_sum'] == total and 0 < counters['admission_count'] <= total <= counters['admission_count'] * batch,
+                'Inconsistent admission batch counts')
         require(0 < counters['publisher_queued'] == counters['publisher_started']
                 and counters['publisher_inline'] >= 0 and counters['publisher_queued'] + counters['publisher_inline'] == total
                 and counters['publisher_abandoned'] == counters['publisher_depth'] == 0,
@@ -62,7 +67,7 @@ def verify_sample(data, revision, target, wait=0):
                 'Incomplete, late or unbalanced target window')
 
 
-def check(repo, branch, revision, run_id, target, wait):
+def check(repo, branch, revision, run_id, target, wait, profile='64x128'):
     require(re.fullmatch('ai/bench-[a-z0-9][a-z0-9-]*', branch) and re.fullmatch('[0-9a-f]{40}', revision)
             and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000), 'Invalid promotion parameters')
 
@@ -82,10 +87,10 @@ def check(repo, branch, revision, run_id, target, wait):
         files = archive.infolist()
         require(len(files) == 1 and files[0].filename == f'claims-fast-{target}.json'
                 and files[0].file_size < 10000000, 'Unexpected benchmark report')
-        verify_sample(json.loads(archive.read(files[0])), revision, target, wait)
+        verify_sample(json.loads(archive.read(files[0])), revision, target, wait, profile)
     require(json.loads(fetch('commits/' + branch))['sha'] == revision, 'Experiment head has changed')
     print('Verified direct issuance', target, 'buyers/s at', revision)
 
 
 if __name__ == '__main__':
-    check(*sys.argv[1:4], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
+    check(*sys.argv[1:4], int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]), *sys.argv[7:])

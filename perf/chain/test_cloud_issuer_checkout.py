@@ -10,7 +10,7 @@ class IssuerCheckoutTest(unittest.TestCase):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 1
         runner.prepared = True
-        runner.data = dict(workload='warmed', buckets=1, issuer_sql='issued', preflight_mode='combined')
+        runner.data = dict(workload='warmed', buckets=1, issuer_sql='issued', issuer_profile='64x128', issuer_wait_ms=12, preflight_mode='combined')
         for service in lab.PORTS:
             flags = runner.service_options(service, service, lab.PORTS[service])
             if service == 'coupon':
@@ -42,6 +42,22 @@ class IssuerCheckoutTest(unittest.TestCase):
             delta.update(snapshot_verified=7, snapshot_decoded=0, dispatch_created=6)
             with self.assertRaises(RuntimeError):
                 runner.measure(1, 'probe', 10, 30)
+
+    def test_wider_issuer_preserves_the_protected_admission_limit(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.lanes = 1
+        runner.prepared = True
+        for profile in ('64x128', '64x256', '128x256'):
+            width, threads = profile.split('x')
+            runner.data = dict(workload='warmed', buckets=1, issuer_sql='issued',
+                               issuer_profile=profile, issuer_wait_ms=0, preflight_mode='combined')
+            flags = runner.service_options('coupon', 'coupon', lab.PORTS['coupon'])
+            self.assertIn('--mall.coupon.issue.batch-linger-ms=0', flags)
+            self.assertIn('--mall.coupon.issue.batch-size=' + width, flags)
+            self.assertIn('--server.tomcat.threads.max=' + threads, flags)
+            self.assertFalse(any('max-inflight' in flag or 'sentinel.' in flag for flag in flags))
+        with self.assertRaises(RuntimeError):
+            journey.IssuerCheckout(None, 'mapper', '128x256')
 
     def test_only_coupon_service_changes_and_controls_keep_ordinary_limits(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)

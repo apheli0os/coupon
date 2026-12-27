@@ -56,6 +56,29 @@ def schedule_evidence(first, rate, entries, epoch):
                 scheduled_within_500ms=sum(t <= 500 for t in timings))
 
 
+def confirmation_tail(first, epoch, samples, entries):
+    before = after = shared = both = 0
+    slow_windows = {}
+    for user, _, accepted, confirmed in entries:
+        sent = samples[user - first][1]
+        if confirmed - epoch - sent <= 500:
+            continue
+        stamp = int(sent // 1000)
+        slow_windows[stamp] = slow_windows.get(stamp, 0) + 1
+        admission_late = accepted - epoch - sent > 500
+        delivery_late = confirmed - accepted > 500
+        if admission_late and delivery_late:
+            both += 1
+        elif admission_late:
+            before += 1
+        elif delivery_late:
+            after += 1
+        else:
+            shared += 1
+    return dict(admission_only=before, delivery_only=after, both=both, combined=shared,
+                seconds_with_late_arrivals=len(slow_windows), worst_second_count=max(slow_windows.values(), default=0))
+
+
 def reconcile(first, row, driver, entries):
     samples = driver['samples']
     receipts = {user: key for user, _, _, key in samples if key}
@@ -85,7 +108,11 @@ def reconcile(first, row, driver, entries):
     posted = [d - start - samples[user - first][1] for user, _, _, d in entries]
     if any(ms < -2 for ms in posted):
         return False
-    row.update(accepted=len(receipts), delivered=len(entries), unacknowledged=len(entries) - len(receipts),
+    tail = confirmation_tail(first, start, samples, entries)
+    late = sum(tail[k] for k in ('admission_only', 'delivery_only', 'both', 'combined'))
+    if late != sum(ms > 500 for ms in posted):
+        return False
+    row.update(confirmation_tail=tail, accepted=len(receipts), delivered=len(entries), unacknowledged=len(entries) - len(receipts),
                http_ms=quantiles([end - sent for _, sent, end, key in samples if key]),
                register_to_confirm_ms=quantiles([d - a for _, _, a, d in entries]),
                send_to_confirm_ms=quantiles(posted), within_500ms=sum(ms <= 500 for ms in posted),
@@ -307,10 +334,11 @@ def verify_lock_work(row, plan):
         lab.require(delta['ledger_confirmations'] == 0, 'Unexpected optimistic confirmation')
 
 
-def validate_pair(batch, admission, wallet, ledger=None):
+def validate_pair(batch, admission, wallet, ledger=None, lock_plan=None):
     lab.require(ledger is None or (wallet == 'prepared' and ledger in ('mapper', 'prepared')), 'Invalid ledger pair')
     lab.require(admission is None or (batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
-    lab.require(wallet is None or (batch == 64 and wallet in ('mapper', 'prepared')), 'Invalid wallet pair')
+    wider = batch == 128 and wallet == ledger == 'prepared' and lock_plan == 'both' and admission is None
+    lab.require(wallet is None or wider or (batch == 64 and wallet in ('mapper', 'prepared')), 'Invalid wallet pair')
     lab.require(not (wallet and admission), 'One factor per comparison')
 
 
@@ -406,7 +434,7 @@ class ClaimRunner(lab.Runner):
         self.profiling = admission is not None or wallet is not None
         self.boundary_rechecks = 0
         self.data['admission_arm'] = admission
-        validate_pair(direct_batch, admission, wallet, ledger)
+        validate_pair(direct_batch, admission, wallet, ledger, lock_plan)
         self.direct_rates = DIRECT_RATES
         self.servlet_limit = WIDE_CLIENT
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots

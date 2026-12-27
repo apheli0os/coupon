@@ -20,6 +20,19 @@ class ClaimTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 claims.reconcile_scans(invalid)
 
+    def test_late_receipts_are_classified_per_buyer_without_adding_percentiles(self):
+        samples = [[10 + i, i * 500, i * 500 + 20, str(20 + i)] for i in range(5)]
+        spans = [(500, 0), (501, 22), (20, 501), (501, 501), (300, 201)]
+        entries = [[10 + i, 20 + i, 10000 + i * 500 + a, 10000 + i * 500 + a + b]
+                   for i, (a, b) in enumerate(spans)]
+        result = claims.confirmation_tail(10, 10000, samples, list(reversed(entries)))
+        self.assertEqual(result, dict(admission_only=1, delivery_only=1, both=1, combined=1,
+                                      seconds_with_late_arrivals=3, worst_second_count=2))
+        self.assertEqual(claims.confirmation_tail(10, 10000, samples, [])['worst_second_count'], 0)
+        self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
+        self.assertEqual(self.row['confirmation_tail']['delivery_only'], 1)
+        self.assertEqual(self.row['within_500ms'], 1)
+
     def test_window_and_confirmation_differ(self):
         self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
         self.assertEqual(self.row['window_accepts'], 2)

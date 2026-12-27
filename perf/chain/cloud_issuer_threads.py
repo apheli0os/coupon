@@ -184,15 +184,16 @@ def ahead_counters(payload, mode):
     return result
 
 
-def verify_ahead(row):
+def verify_ahead(row, batch=64):
+    lab.require(batch in (64, 128), 'Invalid read-ahead width')
     delta = row['delta']
     started, used = delta['ahead_started'], delta['ahead_used']
     lab.require(delta['ahead_unavailable'] == 0 and 0 <= used <= started and used <= delta['preflight_fresh']
-                and all(delta['ahead_' + k] % 64 == 0 for k in ('started', 'skipped', 'used')),
+                and all(delta['ahead_' + k] % batch == 0 for k in ('started', 'skipped', 'used')),
                 'Speculative reads do not match complete admission batches')
     if used:
         timing = row['timers'].get('mall_coupon_issue_wait:admission_ahead', {})
-        lab.require(timing.get('count', 0) * 64 >= used, 'Missing prefetched batch timer')
+        lab.require(timing.get('count', 0) * batch >= used, 'Missing prefetched batch timer')
 
 
 def preflight_counters(payload, mode):
@@ -279,7 +280,9 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None):
+    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None, fast_batch=None):
+        lab.require(fast_batch is None or ((fast_batch, limit) in ((64, 128), (64, 256), (128, 256))
+                                           and pacing == 'tick'), 'Unsupported batch and thread limits')
         lab.require(pacing is None or (pacing in ('loop', 'tick') and not any((snapshot, preflight, ahead))),
                     'Conflicting client pacing comparison')
         self.pacing = pacing
@@ -295,7 +298,7 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
                     'Snapshot comparison requires 256 servlet workers')
         lab.require(limit in THREAD_LIMITS, 'Unsupported servlet budget')
-        super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'direct', direct_batch=64,
+        super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'direct', direct_batch=fast_batch or 64,
                          wallet='prepared', ledger='prepared', lock_plan='both')
         self.preflight_mode = preflight
         self.snapshot_mode = snapshot
@@ -386,13 +389,17 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
+                groups = row['delta']['admission_count']
+                if not row['failures']:
+                    lab.require(0 <= row['delta']['admission_sum'] == row['accepted'] <= self.direct_batch * groups,
+                                'Admission batch counts do not match candidate width')
                 verify_dispatch(row, True)
                 verify_publisher(row['delta'], row['accepted'])
                 lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
-            verify_ahead(row)
+            verify_ahead(row, self.direct_batch)
         if passed and self.snapshot_mode:
             verify_source(row, self.snapshot_mode)
         start = driver['epoch']
@@ -415,16 +422,20 @@ def main():
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
     mode.add_argument('--pacing', choices=('loop', 'tick'))
     mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    parser.add_argument('--fast-batch', type=int, choices=(64, 128))
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()
     if args.threads == 128 and not args.fast_target:
         parser.error('The narrow issuer profile requires a separate fast target')
+    if args.fast_batch and not args.fast_target:
+        parser.error('Fast width requires an isolated target')
     if args.fast_wait_ms and not args.fast_target:
         parser.error('A batch wait comparison requires a fast target')
     lab.check_host()
     with ExitStack() as stack:
         pacing = 'tick' if args.fast_target else args.pacing
-        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing)
+        batch = (args.fast_batch or 64) if args.fast_target else None
+        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing, batch)
         if args.fast_target:
             configure_target(runner, args.fast_target, args.fast_wait_ms)
         try:
