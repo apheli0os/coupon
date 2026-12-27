@@ -8,6 +8,7 @@ import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.service.CouponClaimReservations;
+import com.mall.coupon.service.impl.CouponIssueLedger.VerifiedSnapshots;
 import com.mall.coupon.service.impl.CouponIssueShardExecutor.Failures;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -52,6 +53,18 @@ public class CouponIssueDelivery {
     private final boolean prefetchEnabled;
     private volatile Counter prefetchHits;
     private CouponDeliverySignals deliverySignals;
+    private boolean reuseVerified;
+    private Counter reusedSnapshots;
+    private Counter decodedSnapshots;
+
+    @Autowired
+    void configureSnapshotReuse(@Value("${mall.coupon.issue.reuse-verified-snapshots:false}") boolean enabled,
+                                MeterRegistry registry) {
+        reuseVerified = enabled;
+        reusedSnapshots = registry.counter("mall.coupon.issue.wallet.snapshot", "source", "verified");
+        decodedSnapshots = registry.counter("mall.coupon.issue.wallet.snapshot", "source", "decoded");
+        registry.gauge("mall.coupon.issue.reuse.verified", this, delivery -> delivery.reuseVerified ? 1 : 0);
+    }
 
     @Autowired(required = false)
     void bindDeliverySignals(CouponDeliverySignals signals) {
@@ -141,23 +154,30 @@ public class CouponIssueDelivery {
             groups.computeIfAbsent(routes.apply(message.getUserId()), key -> new ArrayList<>()).add(message);
         }
         Consumer<List<CouponClaimMessage>> action = messages -> {
-            var entries = keyed ? ledger.registered(template, messages) : ledger.registerLegacy(template, messages);
-            deliverOrDefer(template, entries);
+            var verified = keyed && reuseVerified ? new VerifiedSnapshots() : null;
+            var entries = keyed ? registered(template, messages, verified) : ledger.registerLegacy(template, messages);
+            deliverOrDefer(template, entries, verified);
         };
-        Map<Long, CouponIssue> prefetched = keyed && prefetchEnabled && !duplicateIds && groups.size() > 1
-                ? prefetchKeyed(template, flatten(groups.values()))
-                : Map.of();
+        boolean prefetch = keyed && prefetchEnabled && !duplicateIds && groups.size() > 1;
+        var proof = prefetch && reuseVerified ? new VerifiedSnapshots() : null;
+        Map<Long, CouponIssue> prefetched = prefetch
+                ? prefetchKeyed(template, flatten(groups.values()), proof) : Map.of();
         var failures = new Failures();
         failures.attempt(() -> executor.execute(groups.values(),
-                group -> process(group, prefetchedAction(template, group, prefetched, action), this::failed)));
+                group -> process(group, prefetchedAction(template, group, prefetched, proof, action), this::failed)));
         for (var duplicate : deferred) {
             failures.attempt(() -> executor.execute(List.of(List.of(duplicate)), group -> process(group, action, this::failed)));
         }
         failures.propagate();
     }
 
+    private List<CouponIssue> registered(long template, List<CouponClaimMessage> messages, VerifiedSnapshots verified) {
+        return verified == null ? ledger.registered(template, messages) : ledger.registered(template, messages, verified);
+    }
+
     private Consumer<List<CouponClaimMessage>> prefetchedAction(long template, List<CouponClaimMessage> group,
                                                                 Map<Long, CouponIssue> prefetched,
+                                                                VerifiedSnapshots verified,
                                                                 Consumer<List<CouponClaimMessage>> fallback) {
         var entries = slicePrefetched(group, prefetched);
         if (entries == null) {
@@ -166,7 +186,7 @@ public class CouponIssueDelivery {
         return messages -> {
             if (messages == group) {
                 recordPrefetchHit(entries.size());
-                deliverOrDefer(template, entries);
+                deliverOrDefer(template, entries, verified);
             } else {
                 fallback.accept(messages);
             }
@@ -185,9 +205,9 @@ public class CouponIssueDelivery {
         }
     }
 
-    private void deliverOrDefer(long template, List<CouponIssue> entries) {
+    private void deliverOrDefer(long template, List<CouponIssue> entries, VerifiedSnapshots verified) {
         try {
-            deliver(template, entries);
+            deliver(template, entries, verified);
         } catch (CouponIssueLedger.ConfirmationClockDeferred clockDeferred) {
             var pending = entries.stream().filter(row -> !row.delivered()).map(CouponIssue::claimId).toList();
             int scheduled = issues.expediteClockRetry(template, pending);
@@ -204,14 +224,15 @@ public class CouponIssueDelivery {
         return ordered;
     }
 
-    private Map<Long, CouponIssue> prefetchKeyed(long template, List<CouponClaimMessage> ordered) {
+    private Map<Long, CouponIssue> prefetchKeyed(long template, List<CouponClaimMessage> ordered,
+                                                 VerifiedSnapshots verified) {
         var prefetched = new LinkedHashMap<Long, CouponIssue>(ordered.size());
         executor.execute(List.of(ordered), batch -> {
             for (int start = 0; start < batch.size(); start += PREFETCH_BATCH_LIMIT) {
                 var chunk = batch.subList(start, Math.min(batch.size(), start + PREFETCH_BATCH_LIMIT));
                 List<CouponIssue> entries;
                 try {
-                    entries = ledger.registered(template, chunk);
+                    entries = registered(template, chunk, verified);
                 } catch (RuntimeException failure) {
                     try {
                         isolate(failure);
@@ -397,10 +418,15 @@ public class CouponIssueDelivery {
     }
 
     private int deliver(long template, List<CouponIssue> entries) {
+        return deliver(template, entries, null);
+    }
+
+    private int deliver(long template, List<CouponIssue> entries, VerifiedSnapshots verified) {
         int credited = 0;
         var pending = entries.stream().filter(entry -> !entry.delivered()).toList();
         if (!pending.isEmpty()) {
-            var messages = pending.stream().map(snapshots::decode).toList();
+            var messages = verified == null ? pending.stream().map(snapshots::decode).toList() : verified.forWallet(pending);
+            recordSnapshotSource(verified == null ? decodedSnapshots : reusedSnapshots, messages.size());
             metrics.deliveryBatch(messages.size());
             long started = System.nanoTime();
             wallet.materialize(messages);
@@ -438,6 +464,16 @@ public class CouponIssueDelivery {
         }
         cleanup(entries);
         return credited;
+    }
+
+    private static void recordSnapshotSource(Counter counter, int size) {
+        if (counter != null) {
+            try {
+                counter.increment(size);
+            } catch (RuntimeException unavailable) {
+                return;
+            }
+        }
     }
 
     private void cleanup(List<CouponIssue> entries) {

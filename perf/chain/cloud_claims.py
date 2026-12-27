@@ -384,6 +384,7 @@ class ClaimRunner(lab.Runner):
         self.boundary_rechecks = 0
         self.data['admission_arm'] = admission
         validate_pair(direct_batch, admission, wallet, ledger)
+        self.direct_rates = DIRECT_RATES
         self.servlet_limit = WIDE_CLIENT
         self.slots = UNREACHABLE_LIMIT if direct_batch else slots
         if direct_batch:
@@ -673,7 +674,7 @@ class ClaimRunner(lab.Runner):
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
         if self.direct_batch:
-            self.data['confirmed_rate'] = direct_capacity(self.measure_direct)
+            self.data['confirmed_rate'] = direct_capacity(self.measure_direct, rates=self.direct_rates)
         else:
             self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']

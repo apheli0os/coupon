@@ -6,6 +6,33 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_observed_snapshot_source_and_recovery_are_distinct(self):
+        payload = ('mall_coupon_issue_reuse_verified 1.0\n'
+                   'mall_coupon_issue_wallet_snapshot_total{source="verified"} 300\n'
+                   'mall_coupon_issue_wallet_snapshot_total{source="decoded"} 0')
+        observed = driver.snapshot_counters(payload, 'reuse')
+        delta = dict(observed, retry=0, dispatch_failed=0)
+        row = dict(delta=delta, delivered=300, stop='')
+        driver.verify_source(row, 'reuse')
+        with self.assertRaises(RuntimeError):
+            driver.verify_source(row, 'decode')
+        with self.assertRaises(RuntimeError):
+            driver.snapshot_counters(payload, 'decode')
+        with self.assertRaises(RuntimeError):
+            driver.snapshot_counters(payload.splitlines()[0], 'reuse')
+        delta.update(snapshot_decoded=1, snapshot_verified=299)
+        with self.assertRaises(RuntimeError):
+            driver.verify_source(row, 'reuse')
+        delta['retry'] = 1
+        driver.verify_source(row, 'reuse')
+        delta.update(snapshot_decoded=300, snapshot_verified=0, retry=0)
+        driver.verify_source(row, 'decode')
+        with self.assertRaises(RuntimeError):
+            driver.verify_source(row, 'reuse')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 1536, 'reuse')
+
+
     def test_observation_is_scoped_to_the_driver_window_and_not_cumulative(self):
         path = Mock()
         path.read_text.return_value = "VmRSS: 3072 kB\nName: java\nThreads: 42\n"

@@ -12,6 +12,29 @@ import cloud_claims as claims
 THREAD_LIMITS = (256, 512, claims.WIDE_CLIENT)
 
 
+def snapshot_counters(payload, mode):
+    enabled = lab.value(payload, 'mall_coupon_issue_reuse_verified')
+    lab.require(mode in ('decode', 'reuse') and enabled == int(mode == 'reuse'), 'Unexpected wallet snapshot mode')
+    counters = {}
+    for source in ('verified', 'decoded'):
+        count = lab.value(payload, 'mall_coupon_issue_wallet_snapshot_total', f'source="{source}"')
+        lab.require(count is not None and count.is_integer() and count >= 0, 'Missing wallet snapshot evidence')
+        counters['snapshot_' + source] = int(count)
+    return counters
+
+
+def verify_source(row, mode):
+    fresh = row['delta']['snapshot_decoded']
+    reused = row['delta']['snapshot_verified']
+    lab.require(fresh >= 0 and reused >= 0 and fresh + reused >= row['delivered'], 'Unmatched wallet sources')
+    if mode == 'decode':
+        lab.require(reused == 0, 'Control reused a decoded snapshot')
+    elif not row.get('stop') and row['delivered']:
+        lab.require(reused > 0, 'No verified snapshot reached the wallet')
+        if not row['delta']['retry'] and not row['delta']['dispatch_failed']:
+            lab.require(reused >= row['delivered'] and fresh == 0, 'Unexplained repeated wallet decode')
+
+
 def read_process(path):
     fields = {}
     for line in path.read_text(encoding='ascii', errors='replace').splitlines():
@@ -43,13 +66,32 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit):
+    def __init__(self, stack, limit, snapshot=None):
+        lab.require(snapshot is None or (snapshot in ('decode', 'reuse') and limit == 256),
+                    'Snapshot comparison requires 256 servlet workers')
         lab.require(limit in THREAD_LIMITS, 'Unsupported servlet budget')
         super().__init__(stack, 1, 2, False, 0, 75, None, 0, 'direct', direct_batch=64,
                          wallet='prepared', ledger='prepared', lock_plan='both')
+        self.snapshot_mode = snapshot
         self.servlet_limit = limit
         self.process_samples = []
         self.data.update(variant=f'servlet-{limit}', servlet_limit=limit)
+
+        if snapshot:
+            self.direct_rates = tuple(sorted((*claims.DIRECT_RATES, 2500)))
+            self.data.update(variant='snapshot-' + snapshot, snapshot_mode=snapshot)
+
+    def service_options(self, service, name, port):
+        options = super().service_options(service, name, port)
+        if self.snapshot_mode and service == 'coupon':
+            options.append('--mall.coupon.issue.reuse-verified-snapshots=' + str(self.snapshot_mode == 'reuse').lower())
+        return options
+
+    def issuer_counters(self, coupon):
+        counters = super().issuer_counters(coupon)
+        if self.snapshot_mode:
+            counters.update(snapshot_counters(coupon, self.snapshot_mode))
+        return counters
 
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
@@ -65,6 +107,8 @@ class ThreadExperiment(claims.ClaimRunner):
 
     def audit_claims(self, row, first, driver, template):
         passed = super().audit_claims(row, first, driver, template)
+        if passed and self.snapshot_mode:
+            verify_source(row, self.snapshot_mode)
         start = driver['epoch']
         end = start + row['seconds'] * 1000
         if driver['stop']:
@@ -79,10 +123,11 @@ class ThreadExperiment(claims.ClaimRunner):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--threads', type=int, choices=THREAD_LIMITS, required=True)
+    parser.add_argument('--snapshot', choices=('decode', 'reuse'))
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = ThreadExperiment(stack, args.threads)
+        runner = ThreadExperiment(stack, args.threads, args.snapshot)
         try:
             runner.run()
         except Exception as error:

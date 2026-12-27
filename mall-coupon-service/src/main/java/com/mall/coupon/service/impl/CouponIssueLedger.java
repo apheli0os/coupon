@@ -37,6 +37,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -946,14 +947,46 @@ public class CouponIssueLedger {
         return new Registration(result, fresh.size());
     }
 
+    static final class VerifiedSnapshots {
+        private final Map<CouponIssue, CouponClaimMessage> committed = new IdentityHashMap<>();
+
+        List<CouponClaimMessage> forWallet(List<CouponIssue> pending) {
+            var messages = new ArrayList<CouponClaimMessage>(pending.size());
+            for (var row : pending) {
+                var message = committed.get(row);
+                if (message == null || row.delivered()) {
+                    throw new DataIntegrityViolationException("Wallet requires a verified pending snapshot");
+                }
+                messages.add(message);
+            }
+            return List.copyOf(messages);
+        }
+    }
+
     public List<CouponIssue> registered(long template, List<CouponClaimMessage> messages) {
+        return registered(template, messages, null);
+    }
+
+    List<CouponIssue> registered(long template, List<CouponClaimMessage> messages, VerifiedSnapshots verified) {
         var requests = distinct(template, messages);
         var previous = byId(List.copyOf(requests.keySet()));
-        var entries = new ArrayList<CouponIssue>();
+        var entries = new ArrayList<CouponIssue>(requests.size());
+        var decoded = verified == null ? null : new ArrayList<CouponClaimMessage>(requests.size());
         for (var request : requests.values()) {
             var entry = previous.get(request.getId());
-            verifyIdentity(entry, request, true);
+            var saved = verifyIdentity(entry, request, true);
+            if (decoded != null) {
+                decoded.add(saved);
+            }
             entries.add(entry);
+        }
+        if (verified != null && decoded != null) {
+            for (int index = 0; index < entries.size(); index++) {
+                var entry = entries.get(index);
+                if (!entry.delivered()) {
+                    verified.committed.put(entry, decoded.get(index));
+                }
+            }
         }
         return entries;
     }
@@ -979,11 +1012,13 @@ public class CouponIssueLedger {
         return requests;
     }
 
-    private void verifyIdentity(CouponIssue entry, CouponClaimMessage request, boolean keyed) {
+    private CouponClaimMessage verifyIdentity(CouponIssue entry, CouponClaimMessage request, boolean keyed) {
         if (entry == null || keyed != (entry.requestKey() != null)) {
             throw new DataIntegrityViolationException("Unknown coupon issuance or incompatible protocol");
         }
-        CouponIssueSnapshot.verify(request, snapshots.decode(entry));
+        var saved = snapshots.decode(entry);
+        CouponIssueSnapshot.verify(request, saved);
+        return saved;
     }
 
     private static boolean externalKey(String key) {

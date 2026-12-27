@@ -1,0 +1,171 @@
+package com.mall.coupon.service.impl;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper;
+import com.mall.coupon.service.impl.CouponIssueLedger.VerifiedSnapshots;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.dao.DataIntegrityViolationException;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongFunction;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class CouponVerifiedSnapshotTest {
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final CouponIssueShardExecutor workers = new CouponIssueShardExecutor(2);
+    private final CouponIssueMapper mapper = mock();
+    private final CouponIssueWallet wallet = mock();
+    private final CouponIssueSnapshot snapshots = spy(new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules()));
+    private final CouponIssueMetrics metrics = new CouponIssueMetrics(registry);
+    private final CouponIssueLedger ledger = spy(new CouponIssueLedger(mock(), mapper, wallet, mock(), snapshots,
+            mock(), mock(), metrics, mock()));
+    private final Map<Long, CouponIssue> database = new HashMap<>();
+    private final Map<Long, CouponClaimMessage> materialized = new ConcurrentHashMap<>();
+
+    @BeforeEach
+    void setup() {
+        doReturn((LongFunction<Integer>) buyer -> Math.floorMod(buyer, 2)).when(wallet).routes();
+        when(mapper.entries(anyList())).thenAnswer(call -> call.<List<Long>>getArgument(0).stream().map(database::get).toList());
+        doAnswer(call -> call.<List<Long>>getArgument(1).size()).when(ledger).confirm(eq(41L), anyList());
+        doAnswer(call -> {
+            for (var message : call.<List<CouponClaimMessage>>getArgument(0)) {
+                materialized.put(message.getId(), message);
+            }
+            return null;
+        }).when(wallet).materialize(anyList());
+    }
+
+    @AfterEach
+    void close() {
+        workers.close();
+        registry.close();
+    }
+
+    private CouponIssueDelivery delivery(boolean reuse, boolean prefetch) {
+        var service = new CouponIssueDelivery(ledger, wallet, snapshots, mock(), mock(), mock(), mock(), mapper,
+                metrics, workers, prefetch);
+        service.configureSnapshotReuse(reuse, registry);
+        return service;
+    }
+
+    private CouponClaimMessage message(long id, boolean delivered) {
+        var template = new CouponTemplate();
+        template.setId(41L);
+        template.setType(1);
+        template.setDiscountValue(new BigDecimal("1.20"));
+        template.setName("test");
+        template.setValidDays(2);
+        var now = LocalDateTime.of(2026, 1, 1, 10, 30);
+        template.setEndTime(now.plusDays(3));
+        var message = CouponIssueSnapshot.create(template, id + 10, id, now, "sql-source");
+        database.put(id, new CouponIssue(id, 41, id + 10, null, "k" + id, 1, snapshots.encode(message),
+                "sql-source", 0, delivered));
+        message.setOriginTraceId("transport");
+        return message;
+    }
+
+    private double total(String source) {
+        return registry.get("mall.coupon.issue.wallet.snapshot").tag("source", source).counter().count();
+    }
+
+    @Test
+    void usesTheVerifiedDatabaseObjectAndNeverTheIncomingMessage() {
+        var request = message(1, false);
+        var replay = message(3, true);
+        delivery(true, false).consume(List.of(request, replay, request), true);
+        verify(snapshots).decode(database.get(1L));
+        verify(snapshots).decode(database.get(3L));
+        assertEquals(1, materialized.size());
+        assertNotSame(request, materialized.get(1L));
+        assertEquals("sql-source", materialized.get(1L).getOriginTraceId());
+        assertEquals(1, total("verified"));
+        assertEquals(0, total("decoded"));
+        verify(ledger).confirm(41L, List.of(1L));
+    }
+
+    @Test
+    void ordinaryDeliveryStillDecodesAfreshAndRecoveryCannotUseAnotherAttempt() {
+        var request = message(1, false);
+        var service = delivery(false, false);
+        service.consume(List.of(request), true);
+        verify(snapshots, times(2)).decode(database.get(1L));
+        var first = materialized.get(1L);
+        service.configureSnapshotReuse(true, registry);
+        service.recover(List.of(database.get(1L)));
+        verify(snapshots, times(3)).decode(database.get(1L));
+        assertNotSame(first, materialized.get(1L));
+        assertEquals(2, total("decoded"));
+        assertEquals(0, total("verified"));
+    }
+
+    @Test
+    void sharedPrefetchVerifiesEachSnapshotOnceBeforeParallelShardWork() {
+        var one = message(1, false);
+        var two = message(2, false);
+        var three = message(3, false);
+        delivery(true, true).consume(List.of(one, two, three), true);
+        verify(mapper).entries(List.of(1L, 3L, 2L));
+        verify(wallet, times(2)).materialize(anyList());
+        assertEquals(3, total("verified"));
+        assertEquals(3, materialized.size());
+        for (var row : database.values()) {
+            verify(snapshots).decode(row);
+            assertEquals(row.userId(), materialized.get(row.claimId()).getUserId());
+        }
+    }
+
+    @Test
+    void failedValidationPublishesNoPartialEvidenceAndTheSplitReloadsGoodClaims() {
+        var one = message(1, false);
+        var three = message(3, false);
+        three.setDiscountValue(new BigDecimal("99.00"));
+        var batch = List.of(one, three);
+        var partial = new VerifiedSnapshots();
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registered(41L, batch, partial));
+        assertThrows(DataIntegrityViolationException.class, () -> partial.forWallet(List.of(database.get(1L))));
+        assertThrows(DataIntegrityViolationException.class, () -> delivery(true, false).consume(batch, true));
+        assertEquals(1, total("verified"));
+        assertTrue(materialized.containsKey(1L));
+        assertEquals(1, materialized.size());
+        verify(ledger, never()).confirm(41L, List.of(3L));
+        verify(snapshots, times(3)).decode(database.get(1L));
+    }
+
+    @Test
+    void proofIsBoundToTheActualRowInstanceNotJustItsIdOrValue() {
+        var request = message(1, false);
+        var rows = new VerifiedSnapshots();
+        var original = ledger.registered(41, List.of(request), rows).get(0);
+        message(1, false);
+        var another = database.get(1L);
+        assertEquals(original, another);
+        assertNotSame(original, another);
+        assertThrows(DataIntegrityViolationException.class, () -> rows.forWallet(List.of(another)));
+        assertEquals(1, rows.forWallet(List.of(original)).size());
+    }
+}
