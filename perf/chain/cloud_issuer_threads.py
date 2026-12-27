@@ -11,6 +11,7 @@ from pathlib import Path
 
 import cloud_checkout as lab
 import cloud_claims as claims
+import cloud_profile as profile
 
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
@@ -79,7 +80,8 @@ def configure_target(runner, target, wait):
     runner.direct_rates = fast_rates(target)
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
-    runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
+    prefix = 'reference' if lab.SECOND_STACK else 'fast'
+    runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES)
 
@@ -263,11 +265,36 @@ def read_process(path):
     return fields
 
 
-def observe(stop, path):
+def observe(stop, path, processes=None):
     readings = []
     while not stop.wait(.25):
-        readings.append((time.time_ns() // 1_000_000, read_process(path)))
+        values = read_process(path)
+        if processes:
+            values.update(cpu=lab.cpu_ticks(), cores=profile.cpu_snapshot(processes))
+        readings.append((time.time_ns() // 1_000_000, values))
     return readings
+
+
+def host_intervals(samples, start, end, servers):
+    groups = {}
+    for stamp, record in samples:
+        if start <= stamp < end and 'cpu' in record:
+            groups.setdefault((stamp - start) // 1000, []).append((stamp, record))
+    result = []
+    for second, values in sorted(groups.items()):
+        if len(values) < 2:
+            continue
+        when, first = values[0]
+        until, last = values[-1]
+        cpu = lab.busy_pct(first['cpu'], last['cpu'])
+        ratios = profile.cpu_breakdown(first['cpu'], last['cpu'])
+        if not all('cpu' + i in cpu and 'cpu' + i in ratios for i in servers):
+            continue
+        busy = sum(cpu['cpu' + i] for i in servers) / len(servers)
+        waiting = sum(ratios['cpu' + i]['iowait'] for i in servers) / len(servers)
+        result.append(dict(second=second, span_ms=until - when, busy_pct=round(busy, 2),
+                           iowait_pct=round(waiting, 2), cores=profile.core_delta(first['cores'], last['cores'])))
+    return result
 
 
 def summarize(samples, start, end):
@@ -369,7 +396,8 @@ class ThreadExperiment(claims.ClaimRunner):
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
-            observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status')
+            observer = pool.submit(observe, stop, Path('/proc') / str(self.pids['coupon']) / 'status',
+                                   dict(self.pids) if self.data.get('issuer_target') else None)
             before = observe_tcp() if self.pacing else {}
             try:
                 raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
@@ -406,6 +434,10 @@ class ThreadExperiment(claims.ClaimRunner):
         end = start + row['seconds'] * 1000
         if driver['stop']:
             end = start + max((item[2] for item in driver['samples']), default=0)
+        if self.data.get('issuer_target'):
+            row['host_intervals'] = host_intervals(self.process_samples, start, end, self.servers.split(','))
+            left, right = claims.sample_span(driver, row['seconds'])
+            row['profile_range_ms'] = [left - start, right - start]
         row['process_envelope'] = summarize(self.process_samples, start, end)
         self.process_samples = []
         if passed and not row.get('stop'):

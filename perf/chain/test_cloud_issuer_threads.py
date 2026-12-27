@@ -93,6 +93,24 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.verify_issuer_fetch(sample)
 
+    def test_host_samples_do_not_bridge_missing_seconds_or_mix_in_client_cpu(self):
+        def point(elapsed, count):
+            ticks = [count * x for x in (30, 0, 20, 40, 10, 0, 0, 0)]
+            return elapsed, dict(cpu=dict(cpu0=ticks, cpu1=[0] * 8), cores=(elapsed / 1000, dict(coupon=count / 10)))
+        readings = [point(1001, 0), point(1501, 1), point(2800, 2), point(3000, 3), point(3500, 5)]
+        data = driver.host_intervals(readings, 1000, 3900, ['0'])
+        self.assertEqual([0, 2], [s['second'] for s in data])
+        self.assertEqual([50, 50], [s['busy_pct'] for s in data])
+        self.assertEqual([10, 10], [s['iowait_pct'] for s in data])
+        self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
+
+    def test_reference_stack_cannot_replace_a_candidate_report(self):
+        with patch.object(driver.lab, 'SECOND_STACK', True):
+            subject = Mock(data={})
+            driver.configure_target(subject, 2250, 12)
+            self.assertEqual('reference-2250', subject.data['variant'])
+            self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
+
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))

@@ -79,6 +79,42 @@ def confirmation_tail(first, epoch, samples, entries):
                 seconds_with_late_arrivals=len(slow_windows), worst_second_count=max(slow_windows.values(), default=0))
 
 
+def confirmation_timeline(first, driver, entries):
+    epoch, samples = driver['epoch'], driver['samples']
+    seconds = {}
+
+    def bucket(ms):
+        second = max(0, math.floor(ms / 1000))
+        if second not in seconds:
+            seconds[second] = dict(second=second, sent=0, registered=0, credited=0, late=0, delays=[])
+        return seconds[second]
+
+    for _, sent, _, _ in samples:
+        bucket(sent)['sent'] += 1
+    for user, _, accepted, delivered in entries:
+        sent = samples[user - first][1]
+        item = bucket(sent)
+        admission = accepted - epoch - sent
+        delivery = delivered - accepted
+        elapsed = delivered - epoch - sent
+        item['delays'].append((admission, delivery, elapsed))
+        item['late'] += int(elapsed > 500)
+        bucket(accepted - epoch)['registered'] += 1
+        bucket(delivered - epoch)['credited'] += 1
+
+    pending = 0
+    rows = []
+    for second in sorted(seconds):
+        item = seconds[second]
+        pending += item['registered'] - item['credited']
+        item['pending_end'] = pending
+        values = item.pop('delays')
+        for index, name in enumerate(('admission_p99', 'delivery_p99', 'total_p99')):
+            item[name] = quantiles([v[index] for v in values]).get('p99')
+        rows.append(item)
+    return rows
+
+
 def reconcile(first, row, driver, entries):
     samples = driver['samples']
     receipts = {user: key for user, _, _, key in samples if key}
@@ -108,6 +144,8 @@ def reconcile(first, row, driver, entries):
     posted = [d - start - samples[user - first][1] for user, _, _, d in entries]
     if any(ms < -2 for ms in posted):
         return False
+    if (driver.get('writes') or {}).get('pacing') == 'tick':
+        row['timeline'] = confirmation_timeline(first, driver, entries)
     tail = confirmation_tail(first, start, samples, entries)
     late = sum(tail[k] for k in ('admission_only', 'delivery_only', 'both', 'combined'))
     if late != sum(ms > 500 for ms in posted):

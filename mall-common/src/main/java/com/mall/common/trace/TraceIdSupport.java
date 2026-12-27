@@ -2,14 +2,12 @@ package com.mall.common.trace;
 
 import com.mall.common.constants.CommonConstant;
 import org.slf4j.MDC;
-import org.springframework.util.StringUtils;
 
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 public final class TraceIdSupport {
 
-    private static final Pattern VALID_TRACE_ID = Pattern.compile("^[a-zA-Z0-9_-]{1,64}$");
+    private static final int MAX_LENGTH = 64;
 
     private TraceIdSupport() {
     }
@@ -19,12 +17,34 @@ public final class TraceIdSupport {
     }
 
     public static boolean isValid(String candidate) {
-        return StringUtils.hasText(candidate) && VALID_TRACE_ID.matcher(candidate.trim()).matches();
+        return normalized(candidate) != null;
+    }
+
+    private static String normalized(String candidate) {
+        if (candidate == null) {
+            return null;
+        }
+        String value = candidate.trim();
+        if (value.isEmpty() || value.length() > MAX_LENGTH) {
+            return null;
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (!allowed(ch)) {
+                return null;
+            }
+        }
+        return value;
+    }
+
+    private static boolean allowed(char ch) {
+        return ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' || ch == '-';
     }
 
     public static String normalizeOrCreate(String candidate) {
-        if (isValid(candidate)) {
-            return candidate.trim();
+        String value = normalized(candidate);
+        if (value != null) {
+            return value;
         }
         return UUID.randomUUID().toString().replace("-", "");
     }

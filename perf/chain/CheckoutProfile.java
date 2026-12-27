@@ -28,7 +28,11 @@ public final class CheckoutProfile {
         samples.computeIfAbsent(category, ignored -> new HashMap<>()).merge(label, weight, Long::sum);
     }
 
-    private void record(RecordedEvent event) {
+    private void record(RecordedEvent event, long relativeMs) {
+        if (event.getEventType().getName().equals("jdk.GCPhasePause")) {
+            count("gc_pause_us", Long.toString(relativeMs / 1000), event.getDuration().toNanos() / 1000);
+            return;
+        }
         var stack = event.getStackTrace();
         if (stack == null || stack.getFrames().isEmpty()) return;
         String kind = event.getEventType().getName();
@@ -76,7 +80,7 @@ public final class CheckoutProfile {
                 var event = file.readEvent();
                 long time = event.getStartTime().toEpochMilli();
                 for (int i = 0; i < windows.length; i++) {
-                    if (time >= starts[i] && time < ends[i]) windows[i].record(event);
+                    if (time >= starts[i] && time < ends[i]) windows[i].record(event, time - starts[i]);
                 }
             }
         }
@@ -84,7 +88,7 @@ public final class CheckoutProfile {
             String prefix = i + "\t";
             windows[i].samples.forEach((category, counters) -> counters.entrySet().stream()
                     .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-                    .limit(16)
+                    .limit(category.equals("gc_pause_us") ? 120 : 16)
                     .forEach(entry -> System.out.println(prefix + category + "\t" + entry.getKey() + "\t" + entry.getValue())));
         }
     }
