@@ -6,6 +6,34 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_preflight_proves_first_time_coverage_without_silent_fallback(self):
+        payload = ('mall_coupon_issue_preflight_enabled 1.0\n'
+                   'mall_coupon_reconcile_page_size 1024.0\n'
+                   'mall_coupon_issue_preflight_requests_total{outcome="fresh"} 99\n'
+                   'mall_coupon_issue_preflight_requests_total{outcome="history"} 0\n'
+                   'mall_coupon_issue_preflight_requests_total{outcome="failed"} 0')
+        observed = driver.preflight_counters(payload, 'combined')
+        delta = dict(observed, admission_sum=100, admission_count=4, ledger_lookups=0)
+        timers = {'mall_coupon_issue_wait:admission_prelock': dict(count=3, mean_ms=1)}
+        driver.verify_preflight(dict(delta=delta, timers=timers), 'combined')
+        with self.assertRaises(RuntimeError):
+            driver.verify_preflight(dict(delta=delta, timers={}), 'combined')
+        for field, invalid in [('preflight_failed', 1), ('preflight_history', 1), ('ledger_lookups', 1),
+                               ('preflight_fresh', 0), ('preflight_fresh', 101)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_preflight(dict(delta={**delta, field: invalid}, timers=timers), 'combined')
+        with self.assertRaises(RuntimeError):
+            driver.verify_preflight(dict(delta=delta, timers=timers), 'separate')
+        with self.assertRaises(RuntimeError):
+            driver.preflight_counters(payload, 'separate')
+        for invalid in (payload.splitlines()[0], payload.replace('1024', '256'), payload.replace('99', '-1')):
+            with self.assertRaises(RuntimeError):
+                driver.preflight_counters(invalid, 'combined')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 256, 'reuse', 'combined')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 512, preflight='separate')
+
     def test_observed_snapshot_source_and_recovery_are_distinct(self):
         payload = ('mall_coupon_issue_reuse_verified 1.0\n'
                    'mall_coupon_issue_wallet_snapshot_total{source="verified"} 300\n'

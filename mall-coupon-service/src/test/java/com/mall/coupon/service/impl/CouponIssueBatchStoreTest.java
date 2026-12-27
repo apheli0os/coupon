@@ -14,10 +14,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -36,6 +38,40 @@ class CouponIssueBatchStoreTest {
     @AfterEach
     void close() {
         registry.close();
+    }
+
+    @Test
+    void freshSummaryKeepsBothBuyerSetsBoundAndDiscardsPartialResultsForReplay() throws Exception {
+        mysql();
+        var buyers = List.of(17L, 32L);
+        assertThrows(IllegalStateException.class, () -> store.freshWallet(11L, List.of()));
+        assertThrows(IllegalStateException.class, () -> transactions.commit(() -> store.freshWallet(11L, buyers)));
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false, true, true, false);
+        when(rows.getObject("user_id", Long.class)).thenReturn(32L, 32L, null);
+        when(rows.getObject("owned", Long.class)).thenReturn(2L, 2L, 0L);
+        assertEquals(Map.of(32L, 2L), store.freshWallet(11L, buyers).orElseThrow());
+        verify(statement).setLong(1, 11L);
+        verify(statement).setLong(2, 17L);
+        verify(statement).setLong(3, 32L);
+        verify(statement).setLong(4, 11L);
+        verify(statement).setLong(5, 17L);
+        verify(statement).setLong(6, 32L);
+        assertTrue(store.freshWallet(11L, buyers).isEmpty());
+    }
+
+    @Test
+    void refusesUnknownDuplicateOrMalformedPreflightRows() throws Exception {
+        mysql();
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        when(rows.getObject("user_id", Long.class)).thenReturn(7L, 9L, 9L, 9L, null, null, null);
+        when(rows.getObject("owned", Long.class)).thenReturn(1L, 2L, 1L, 0L, 1L, 0L, 0L);
+        for (int i = 0; i < 5; i++) {
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () -> store.freshWallet(11L, List.of(9L)));
+        }
     }
 
     private void mysql() throws Exception {

@@ -1,7 +1,7 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
 const { request, credential, setup, id, close, port } = require('./cloud-checkout.cjs');
 
-const wideRates = new Set([2000, 2500, 3000]);
+const wideRates = new Set([2000, 2250, 2500, 3000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false) {

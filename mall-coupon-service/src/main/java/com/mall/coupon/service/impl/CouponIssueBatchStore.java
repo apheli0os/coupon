@@ -6,12 +6,17 @@ import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import javax.sql.DataSource;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 @Component
 @ConditionalOnProperty(name = "mall.coupon.issue.prepared-ledger", havingValue = "true")
@@ -20,6 +25,9 @@ final class CouponIssueBatchStore {
             + "payload,trace_id,attempts,(delivered_at IS NOT NULL) AS delivered FROM coupon_claim_issue "
             + "WHERE template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
+    private static final String WALLET = "SELECT user_id,COUNT(*) AS owned FROM user_coupon WHERE template_id=? AND user_id IN ";
+    private static final String HISTORY = " GROUP BY user_id UNION ALL SELECT NULL,0 FROM DUAL WHERE EXISTS "
+            + "(SELECT 1 FROM coupon_claim_issue WHERE template_id=? AND user_id IN ";
     private static final String QUOTA = "SELECT NULL AS user_id,NULL AS last_ordinal,COUNT(*) AS pending "
             + "FROM coupon_claim_issue WHERE template_id=? AND delivered_at IS NULL "
             + "UNION ALL SELECT user_id,MAX(user_ordinal),NULL FROM coupon_claim_issue "
@@ -49,6 +57,43 @@ final class CouponIssueBatchStore {
 
     boolean enabled() {
         return CouponBatchJdbc.supported(source);
+    }
+
+    boolean sharesWallet(CouponIssueWallet wallet) {
+        return enabled() && wallet.backedBy(source);
+    }
+
+    Optional<Map<Long, Long>> freshWallet(long template, List<Long> buyers) {
+        if (!enabled() || buyers.isEmpty() || TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Combined check requires an independent MySQL read");
+        }
+        String parameters = "(?" + ",?".repeat(buyers.size() - 1) + ")";
+        String sql = WALLET + parameters + HISTORY + parameters + ")";
+        return jdbc.query(sql, statement -> {
+            int index = 1;
+            for (int part = 0; part < 2; part++) {
+                statement.setLong(index++, template);
+                for (long buyer : buyers) {
+                    statement.setLong(index++, buyer);
+                }
+            }
+        }, rows -> {
+            var counts = new HashMap<Long, Long>();
+            var remaining = new HashSet<>(buyers);
+            boolean existing = false;
+            while (rows.next()) {
+                Long buyer = rows.getObject("user_id", Long.class);
+                Long count = rows.getObject("owned", Long.class);
+                if (buyer == null && Long.valueOf(0L).equals(count) && !existing) {
+                    existing = true;
+                } else if (buyer == null || count == null || count < 1 || !remaining.remove(buyer)) {
+                    throw new DataIntegrityViolationException("Unexpected coupon wallet summary");
+                } else {
+                    counts.put(buyer, count);
+                }
+            }
+            return existing ? Optional.empty() : Optional.of(Map.copyOf(counts));
+        });
     }
 
     List<CouponIssue> find(long template, List<RequestKey> requests) {

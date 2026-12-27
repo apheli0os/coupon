@@ -51,6 +51,20 @@ EquivalentReads ==
                   /\ \A total \in Cardinality(issued)..5 :
                       Decision(b, Matching(b), MaxOrdinal(Owned(b)), total - Cardinality(issued)) =
                       Decision(b, CombinedReplay(b), CombinedLast(b), Available(total))
+SeenBefore(previous) == {id \in previous : Owner(id) \in Buyers}
+EarlyMatch(previous, b) ==
+    IF SeenBefore(previous) = {} THEN {}
+    ELSE {id \in previous : Owner(id) = b /\ Request(id) = "same"}
+PreflightSafety ==
+    locked => \A previous \in SUBSET issued :
+        \A b \in Buyers :
+            LET early == EarlyMatch(previous, b)
+                after == IF early # {} THEN early ELSE CombinedReplay(b)
+            IN /\ early = previous \cap Matching(b)
+               /\ after = Matching(b)
+               /\ \A total \in Cardinality(issued)..5 :
+                    Decision(b, after, CombinedLast(b), Available(total)) =
+                    Decision(b, Matching(b), MaxOrdinal(Owned(b)), total - Cardinality(issued))
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked

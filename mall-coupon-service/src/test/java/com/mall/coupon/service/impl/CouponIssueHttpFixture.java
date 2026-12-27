@@ -177,6 +177,10 @@ public final class CouponIssueHttpFixture {
     }
 
     public void verifyPreparedLedger(boolean combined) {
+        verifyPreparedLedger(combined, false);
+    }
+
+    public void verifyPreparedLedger(boolean combined, boolean preflight) {
         var data = new CouponTemplateCreateDTO();
         data.setName("Bound issue keys");
         data.setType(1);
@@ -206,10 +210,17 @@ public final class CouponIssueHttpFixture {
                     context.getBean(CouponClaimReservations.class), combined);
             ledger.attachBatchStore(store);
             ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read",
-                    Boolean.toString(combined)), registry);
+                    Boolean.toString(combined)).withProperty("mall.coupon.issue.combined-preflight",
+                    Boolean.toString(preflight)), registry);
             var batch = List.of(new Request(13013, "q", "first"), new Request(13013, "Q", "case"),
                     new Request(13014, "q", "other"), new Request(13013, "q", "repeat"));
             var answers = ledger.acceptBatch(template, batch);
+            assertEquals(preflight ? 3 : 0,
+                    registry.get("mall.coupon.issue.preflight.requests").tag("outcome", "fresh").counter().count());
+            if (preflight) {
+                assertTrue(store.freshWallet(template, List.of(13013L, 13015L)).isEmpty());
+                assertEquals(Map.of(), store.freshWallet(template, List.of(13015L)).orElseThrow());
+            }
             var created = answers.stream().map(CouponIssueLedger.Outcome::result)
                     .filter(CouponIssueLedger.Acceptance::created).map(CouponIssueLedger.Acceptance::issue).toList();
             assertEquals(3, created.size());
@@ -234,6 +245,9 @@ public final class CouponIssueHttpFixture {
                 context.getBean(CouponIssueDelivery.class).recover(created);
             }
             var replay = ledger.acceptBatch(template, batch);
+            assertEquals(preflight ? 3 : 0,
+                    registry.get("mall.coupon.issue.preflight.requests").tag("outcome", "history").counter().count());
+            assertEquals(0, registry.get("mall.coupon.issue.preflight.requests").tag("outcome", "failed").counter().count());
             for (int index = 0; index < replay.size(); index++) {
                 var response = replay.get(index).result();
                 assertFalse(response.created());
@@ -278,6 +292,10 @@ public final class CouponIssueHttpFixture {
             wallet.materialize(List.of(first, second));
             wallet.materialize(List.of(first, second));
             assertEquals(2, wallets.countByTemplate(template));
+            var preflight = new CouponIssueBatchStore(source, registry);
+            assertTrue(preflight.sharesWallet(wallet));
+            assertEquals(Map.of(13013L, 1L, 13014L, 1L),
+                    preflight.freshWallet(template, List.of(13013L, 13014L, 13015L)).orElseThrow());
             CouponIssueSnapshot.verify(first, wallets.selectById(first.getId()));
             CouponIssueSnapshot.verify(second, wallets.selectById(second.getId()));
             var conflict = CouponIssueSnapshot.create(current, 13015, second.getId(), now);

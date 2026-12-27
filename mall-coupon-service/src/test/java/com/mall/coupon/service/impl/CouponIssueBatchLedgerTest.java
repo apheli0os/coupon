@@ -33,6 +33,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -209,6 +210,82 @@ class CouponIssueBatchLedgerTest {
             pool.shutdownNow();
             assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
         }
+    }
+
+    private CouponIssueBatchStore enablePreflight() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.combined-preflight", "true"), new SimpleMeterRegistry());
+        return store;
+    }
+
+    @Test
+    void aCommitBetweenNegativePreflightAndLockReturnsTheConcurrentReceipt() {
+        var store = enablePreflight();
+        var buyers = List.of(11L, 12L);
+        var key = new RequestKey(11L, "alpha");
+        var old = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "other", 0, false);
+        when(store.freshWallet(17L, buyers)).thenReturn(Optional.of(Map.of(12L, 1L)));
+        when(store.quota(17L, buyers)).thenReturn(List.of(new BatchQuota(null, null, 1L), new BatchQuota(11L, 1L, null)));
+        when(store.find(17L, List.of(key))).thenReturn(List.of(old));
+        when(store.insert(anyList())).thenReturn(1);
+        var results = ledger.acceptBatch(17L, List.of(first, second, duplicate));
+        assertSame(old, results.get(0).result().issue());
+        assertSame(old, results.get(2).result().issue());
+        assertFalse(results.get(0).result().created());
+        assertEquals(2L, results.get(1).result().issue().userOrdinal());
+        var order = inOrder(store, templates);
+        order.verify(store).freshWallet(17L, buyers);
+        order.verify(templates).findForPublish(17L);
+        order.verify(store).quota(17L, buyers);
+        order.verify(store).find(17L, List.of(key));
+        order.verify(store).insert(anyList());
+        verify(store, times(1)).find(eq(17L), anyList());
+        verifyNoInteractions(wallet);
+    }
+
+    @Test
+    void missingSummaryUsesOriginalChecksAndCorruptRowsStopBeforeTheLock() {
+        var store = enablePreflight();
+        var buyers = List.of(11L, 12L);
+        var old = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "other", 0, false);
+        when(store.freshWallet(17L, buyers)).thenThrow(new DataIntegrityViolationException("unexpected buyer"))
+                .thenThrow(new DataAccessResourceFailureException("unavailable")).thenReturn(Optional.empty());
+        when(store.find(17L, List.of(new RequestKey(11L, "alpha"), new RequestKey(12L, "alpha")))).thenReturn(List.of(old));
+        when(store.quota(17L, List.of(12L))).thenReturn(List.of(new BatchQuota(null, null, 1L)));
+        when(wallet.counts(17L, List.of(12L))).thenReturn(Map.of(12L, 2L));
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.acceptBatch(17L, List.of(first, second)));
+        verifyNoInteractions(templates, holds);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var results = ledger.acceptBatch(17L, List.of(first, second));
+            assertSame(old, results.get(0).result().issue());
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), assertThrows(BizException.class, results.get(1)::result).getCode());
+        }
+        verify(store, times(2)).find(eq(17L), anyList());
+        verify(wallet, times(2)).counts(17L, List.of(12L));
+        verify(store, never()).insert(anyList());
+    }
+
+    @Test
+    void preflightIsNeverUsedAcrossDataSourcesOrWhenRouted() {
+        var store = enablePreflight();
+        var buyers = List.of(11L, 12L);
+        when(store.quota(17L, buyers)).thenReturn(List.of(new BatchQuota(null, null, 3L)));
+        when(store.sharesWallet(wallet)).thenReturn(false);
+        ledger.acceptBatch(17L, List.of(first, second));
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        var sharded = new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.sharding-batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.combined-preflight", "true");
+        sharded.setActiveProfiles("sharding");
+        ledger.configureBatchQuota(sharded, new SimpleMeterRegistry());
+        ledger.acceptBatch(17L, List.of(first, second));
+        verify(store, never()).freshWallet(eq(17L), anyList());
+        verify(wallet, times(2)).counts(17L, buyers);
+        verify(store, times(2)).find(eq(17L), anyList());
     }
 
     @Test
@@ -435,6 +512,31 @@ class CouponIssueBatchLedgerTest {
         order.verify(templates).findForPublish(17);
         order.verify(issues).requests(17, keys.subList(1, 3));
         verifyNoInteractions(holds);
+    }
+
+    @Test
+    void splitRetryDiscardsTheFirstCombinedWalletRead() {
+        var store = enablePreflight();
+        var initial = List.of(11L, 12L, 13L);
+        var rest = List.of(11L, 13L);
+        when(store.freshWallet(17L, initial)).thenReturn(Optional.of(Map.of()));
+        when(store.quota(eq(17L), anyList())).thenReturn(List.of(new BatchQuota(null, null, 0L)));
+        when(store.insert(anyList())).thenAnswer(call -> call.<List<CouponIssue>>getArgument(0).size());
+        when(wallet.counts(17L, rest)).thenReturn(Map.of(11L, 1L));
+        var refusal = new BizException(ResultCode.COUPON_LIMIT_EXCEEDED);
+        doAnswer(call -> {
+            List<CouponIssue> batch = call.getArgument(0);
+            throw new CouponIssueHolds.BatchRefusal(batch.get(1), refusal);
+        }).doNothing().when(holds).reserveBatch(anyList(), eq(2), eq(3L));
+        var result = ledger.acceptBatch(17L, List.of(first, second, new Request(13L, "other", "tail")));
+        assertSame(refusal, result.get(1).failure());
+        assertEquals(2L, result.get(0).result().issue().userOrdinal());
+        assertEquals(1L, result.get(2).result().issue().userOrdinal());
+        var order = inOrder(store, wallet);
+        order.verify(store).freshWallet(17L, initial);
+        order.verify(store).quota(17L, initial);
+        order.verify(wallet).counts(17L, rest);
+        order.verify(store).quota(17L, rest);
     }
 
     @Test

@@ -354,6 +354,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void combinedWalletReadRespectsPendingHistoryAndReplaysAfterDelivery() {
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedLedger(true, true);
+    }
+
+    @Test
     void preparedIssuerPreservesRequestPairsRollbackAndWalletReplay() {
         new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).verifyPreparedLedger();
     }

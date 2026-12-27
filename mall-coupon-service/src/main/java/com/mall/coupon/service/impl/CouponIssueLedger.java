@@ -43,6 +43,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
@@ -66,10 +67,14 @@ public class CouponIssueLedger {
     private final boolean optimisticConfirm;
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
+    private volatile boolean combinedPreflight;
+    private Counter preflightFresh;
+    private Counter preflightHistory;
+    private Counter preflightFailed;
     private Counter batchQuotaHits;
     private CouponIssueShardExecutor admissionReads;
     private volatile CouponTemplateBuckets templateBuckets;
-    private CouponIssueBatchStore batchStore;
+    private volatile CouponIssueBatchStore batchStore;
     private final CouponTemplateGate templateGate = new CouponTemplateGate();
     private final Map<Long, ArrayDeque<ConfirmTicket>> confirmLanes = new HashMap<>();
 
@@ -124,7 +129,13 @@ public class CouponIssueLedger {
         batchQuotaRead = (!sharded || shardingAllowed)
                 && environment.getProperty("mall.coupon.issue.batch-quota-read", Boolean.class, false);
         registry.gauge("mall.coupon.issue.batch_quota_read", this, ledger -> ledger.batchQuotaRead ? 1.0 : 0.0);
+        preflightFresh = registry.counter("mall.coupon.issue.preflight.requests", "outcome", "fresh");
+        preflightHistory = registry.counter("mall.coupon.issue.preflight.requests", "outcome", "history");
+        preflightFailed = registry.counter("mall.coupon.issue.preflight.requests", "outcome", "failed");
         batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
+        combinedPreflight = !sharded && batchQuotaRead
+                && environment.getProperty("mall.coupon.issue.combined-preflight", Boolean.class, false);
+        registry.gauge("mall.coupon.issue.preflight.enabled", this, ledger -> ledger.preflightAvailable() ? 1 : 0);
     }
 
     @Autowired(required = false)
@@ -516,10 +527,14 @@ public class CouponIssueLedger {
         var missing = new LinkedHashMap<RequestKey, Request>();
         requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
         var outcomes = new HashMap<RequestKey, Outcome>();
-        loadExisting(template, missing, outcomes);
+        long started = System.nanoTime();
+        var preflight = initialWallet(template, missing);
+        if (preflight.isEmpty()) {
+            loadExisting(template, missing, outcomes);
+        }
         if (!missing.isEmpty()) {
             try {
-                admitWithBoundedRetry(template, missing, outcomes);
+                admitWithBoundedRetry(template, missing, outcomes, preflight, started);
             } catch (RuntimeException failure) {
                 if (outcomes.isEmpty()) {
                     throw failure;
@@ -539,9 +554,47 @@ public class CouponIssueLedger {
         return List.copyOf(ordered);
     }
 
-    private void admitWithBoundedRetry(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes) {
+    private boolean preflightAvailable() {
+        return combinedPreflight && batchStore != null && batchStore.sharesWallet(wallet);
+    }
+
+    private Optional<Map<Long, Long>> initialWallet(long template, Map<RequestKey, Request> missing) {
+        if (!preflightAvailable() || missing.size() < 2 || TransactionSynchronizationManager.isActualTransactionActive()
+                || !missing.keySet().stream().allMatch(key -> externalKey(key.key()))) {
+            return Optional.empty();
+        }
+        var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+        long started = System.nanoTime();
+        try {
+            var result = batchStore.freshWallet(template, buyers);
+            recordPreflight(result.isPresent() ? preflightFresh : preflightHistory, missing.size());
+            return result;
+        } catch (DataIntegrityViolationException invalid) {
+            throw invalid;
+        } catch (DataAccessException unavailable) {
+            recordPreflight(preflightFailed, missing.size());
+            return Optional.empty();
+        } finally {
+            metrics.observeWait("admission_wallet", started);
+        }
+    }
+
+    private static void recordPreflight(Counter counter, int count) {
+        try {
+            counter.increment(count);
+        } catch (RuntimeException unavailable) {
+            return;
+        }
+    }
+
+    private void admitWithBoundedRetry(long template, Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
+                                       Optional<Map<Long, Long>> preflight, long started) {
         for (int attempt = 0; attempt < 2; attempt++) {
-            var baseline = walletBaseline(template, missing, outcomes);
+            var baseline = attempt == 0 && preflight.isPresent()
+                    ? preflight.get() : walletBaseline(template, missing, outcomes);
+            if (attempt == 0) {
+                metrics.observeWait("admission_prelock", started);
+            }
             if (missing.isEmpty()) {
                 return;
             }

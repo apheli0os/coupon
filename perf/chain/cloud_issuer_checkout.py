@@ -5,6 +5,7 @@ from contextlib import ExitStack
 
 import cloud_checkout as lab
 import cloud_claims as claims
+import cloud_issuer_threads as issuer
 
 
 def verify_writes(row):
@@ -15,14 +16,22 @@ def verify_writes(row):
 
 class IssuerCheckout(lab.Runner):
     def __init__(self, stack, arm):
-        super().__init__(stack, 8, 'warmed')
+        lab.require(arm in ('mapper', 'prepared', 'separate', 'combined'), 'Unknown issuer comparison')
+        preflight = arm in ('separate', 'combined')
+        super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
-        self.prepared = arm == 'prepared'
+        self.prepared = arm != 'mapper'
+        if preflight:
+            self.data['preflight_mode'] = arm
 
     def service_options(self, service, name, port):
         base = super().service_options(service, name, port)
         if service == 'coupon' and self.prepared:
-            return base + ['--mall.coupon.issue.prepared-wallet=true', '--mall.coupon.issue.prepared-ledger=true']
+            base += ['--mall.coupon.issue.prepared-wallet=true', '--mall.coupon.issue.prepared-ledger=true']
+            if self.data.get('preflight_mode'):
+                base += ['--mall.coupon.issue.batch-quota-read=true', '--mall.coupon.issue.optimistic-confirm=true',
+                         '--mall.coupon.reconcile-bound-pages=true',
+                         '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
         return base
 
     def counters(self):
@@ -30,7 +39,12 @@ class IssuerCheckout(lab.Runner):
         coupon = lab.fetch(lab.PORTS['coupon'], 'prometheus')
         claims.verify_admission_arm(coupon, False)
         bound = claims.verify_wallet_arm(coupon, self.prepared)
-        counts.update(claims.ledger_measurements(coupon, self.data['issuer_sql']))
+        counts.update(claims.ledger_measurements(coupon, 'prepared' if self.prepared else 'mapper'))
+        if self.data.get('preflight_mode'):
+            counts.update(issuer.preflight_counters(coupon, self.data['preflight_mode']))
+            counts.update(claims.reconcile_scans(coupon))
+            for name in ('batch_quota_read', 'optimistic_confirm'):
+                lab.require(lab.value(coupon, 'mall_coupon_issue_' + name) == 1, 'Unexpected protected quota mode')
         if self.prepared:
             counts['wallet_bound'] = bound
         return counts
@@ -39,6 +53,11 @@ class IssuerCheckout(lab.Runner):
         row = super().measure(index, kind, rate, seconds)
         if self.prepared:
             verify_writes(row)
+        if self.data.get('preflight_mode'):
+            delta = row['delta']
+            lab.require(delta['preflight_failed'] == 0, 'Unexpected protected preflight failure')
+            if self.data['preflight_mode'] == 'separate':
+                lab.require(delta['preflight_fresh'] == delta['preflight_history'] == 0, 'Control used preflight')
         return row
 
     def save(self):
@@ -49,7 +68,7 @@ class IssuerCheckout(lab.Runner):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--arm', choices=('mapper', 'prepared'), required=True)
+    parser.add_argument('--arm', choices=('mapper', 'prepared', 'separate', 'combined'), required=True)
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
