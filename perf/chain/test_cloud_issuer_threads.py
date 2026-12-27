@@ -69,8 +69,9 @@ class ThreadComparisonTest(unittest.TestCase):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
+            self.assertEqual(runner.snapshot_mode, 'reuse')
             self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
-                                               issuer_target=2000, linger_ms=wait, ahead_mode='ahead'))
+                                               issuer_target=2000, linger_ms=wait, ahead_mode='ahead', snapshot_mode='reuse'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)
