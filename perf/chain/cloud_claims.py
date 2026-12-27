@@ -254,6 +254,28 @@ def ledger_measurements(payload, mode):
     return {}
 
 
+def lock_flags(ledger, plan):
+    lab.require(ledger == 'prepared' and plan in ('reference', 'quota', 'both'), 'Invalid template lock experiment')
+    return dict(batch_quota_read=int(plan != 'reference'), optimistic_confirm=int(plan == 'both'))
+
+
+def verify_lock_work(row, plan):
+    delta = row['delta']
+    for phase in ('admission_locked', 'confirmation_locked'):
+        reading = row['timers'].get('mall_coupon_issue_wait:' + phase, {})
+        lab.require(reading.get('count', 0) > 0 and reading.get('mean_ms', -1) >= 0,
+                    'Missing post-lock transaction measurement')
+    if plan != 'reference' and delta['admission_sum'] > delta['admission_count']:
+        lab.require(delta['ledger_summaries'] == delta['hits_batch_quota_read'] > 0, 'Missing locked summary')
+    if plan == 'both':
+        lab.require(delta['ledger_confirmations'] > 0 and delta['hits_optimistic_confirm'] > 0,
+                    'Missing optimistic confirmation evidence')
+    if plan == 'reference':
+        lab.require(delta['ledger_summaries'] == 0, 'Control used combined quota')
+    if plan != 'both':
+        lab.require(delta['ledger_confirmations'] == 0, 'Unexpected optimistic confirmation')
+
+
 def validate_pair(batch, admission, wallet, ledger=None):
     lab.require(ledger is None or (wallet == 'prepared' and ledger in ('mapper', 'prepared')), 'Invalid ledger pair')
     lab.require(admission is None or (batch == 64 and admission in ('sync', 'async')), 'Invalid worker pair')
@@ -331,10 +353,12 @@ def verify_limits(row, arm):
 
 class ClaimRunner(lab.Runner):
     def __init__(self, stack, buckets, workers, reads, linger, fetch_ms, order, gateway_wait, arm, slots=None, direct_batch=None,
-                 admission=None, wallet=None, ledger=None):
+                 admission=None, wallet=None, ledger=None, lock_plan=None):
         super().__init__(stack, buckets, 'capacity')
         self.measure_stages = True
-        self.flags = read_flags(buckets, reads)
+        self.flags = lock_flags(ledger, lock_plan) if lock_plan else read_flags(buckets, reads)
+        self.lock_plan = lock_plan
+        self.data['lock_plan'] = lock_plan
         variant = READ_PATHS[buckets] if reads else str(workers)
         if fetch_ms:
             variant = f'fetch-{fetch_ms}'
@@ -360,6 +384,8 @@ class ClaimRunner(lab.Runner):
                 variant = f'wallet-{wallet}'
             if ledger:
                 variant = f'ledger-{ledger}'
+            if lock_plan:
+                variant = f'lock-{lock_plan}'
         elif slots is not None:
             lab.require(slots in SLOT_LEVELS and arm == 'unlimited', 'Unexpected slot experiment')
             variant = f'slots-{slots}'
@@ -462,6 +488,11 @@ class ClaimRunner(lab.Runner):
             counts['wallet_bound'] = verify_wallet_arm(coupon, self.wallet_arm == 'prepared')
         if self.ledger_arm:
             counts.update(ledger_measurements(coupon, self.ledger_arm))
+        if self.lock_plan:
+            for name in ('summaries', 'confirmations'):
+                value = lab.value(coupon, 'mall_coupon_issue_ledger_' + name + '_total')
+                lab.require(value is not None and value >= 0, 'Missing ledger counters')
+                counts['ledger_' + name] = value
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
         counts.update(read_counters(coupon, self.flags))
@@ -603,6 +634,8 @@ class ClaimRunner(lab.Runner):
                 lab.require(row['delta']['ledger_lookups'] > 0, 'Batch receipt lookup not exercised')
         row['qualified'] = qualified(row)
         if row['qualified']:
+            if self.lock_plan and kind != 'warmup':
+                verify_lock_work(row, self.lock_plan)
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
                         'Insufficient issuer consumer evidence')
         self.save()
@@ -744,6 +777,7 @@ def main():
     parser.add_argument('--admission', choices=('sync', 'async'))
     parser.add_argument('--wallet', choices=('mapper', 'prepared'))
     parser.add_argument('--ledger', choices=('mapper', 'prepared'))
+    parser.add_argument('--lock-plan', choices=('reference', 'quota', 'both'))
     args = parser.parse_args()
     validate_pair(args.direct_batch, args.admission, args.wallet, args.ledger)
     lab.check_host()
@@ -755,7 +789,8 @@ def main():
         wait, gateway_wait = compare_options(args, lab.SECOND_STACK) if arm == 'standard' else (75, 48)
     with ExitStack() as stack:
         runner = ClaimRunner(stack, args.buckets, args.workers, args.reads, args.linger_ms,
-                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission, args.wallet, args.ledger)
+                             wait, args.fetch_order, gateway_wait, arm, args.slots, args.direct_batch, args.admission, args.wallet, args.ledger,
+                             args.lock_plan)
         try:
             runner.run()
         except Exception as error:

@@ -12,6 +12,7 @@ import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.JwtUtil;
 import com.mall.common.util.LuaScriptExecutor;
+import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
@@ -31,6 +32,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -171,11 +173,15 @@ public final class CouponIssueHttpFixture {
     }
 
     public void verifyPreparedLedger() {
+        verifyPreparedLedger(false);
+    }
+
+    public void verifyPreparedLedger(boolean combined) {
         var data = new CouponTemplateCreateDTO();
         data.setName("Bound issue keys");
         data.setType(1);
         data.setDiscountValue(new BigDecimal("1.50"));
-        data.setTotal(3);
+        data.setTotal(combined ? 4 : 3);
         data.setPerUserLimit(2);
         data.setStartTime(LocalDateTime.now().minusHours(2));
         data.setEndTime(LocalDateTime.now().plusDays(2));
@@ -197,8 +203,10 @@ public final class CouponIssueHttpFixture {
             var ledger = new CouponIssueLedger(totals, issues, context.getBean(CouponIssueWallet.class),
                     context.getBean(CouponIssueHolds.class), context.getBean(CouponIssueSnapshot.class),
                     context.getBean(CouponIssueTransactions.class), ids, context.getBean(CouponIssueMetrics.class),
-                    context.getBean(CouponClaimReservations.class));
+                    context.getBean(CouponClaimReservations.class), combined);
             ledger.attachBatchStore(store);
+            ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read",
+                    Boolean.toString(combined)), registry);
             var batch = List.of(new Request(13013, "q", "first"), new Request(13013, "Q", "case"),
                     new Request(13014, "q", "other"), new Request(13013, "q", "repeat"));
             var answers = ledger.acceptBatch(template, batch);
@@ -208,7 +216,23 @@ public final class CouponIssueHttpFixture {
             assertEquals(created.get(0), answers.get(3).result().issue());
             assertEquals(1, store.find(template, List.of(new RequestKey(13013, "Q"), new RequestKey(13014, "Q"))).size());
             assertEquals(created.get(0).claimId(), issues.request(template, 13013, "q").claimId());
-            context.getBean(CouponIssueDelivery.class).recover(created);
+            if (combined) {
+                var delivery = new CouponIssueDelivery(ledger, context.getBean(CouponIssueWallet.class),
+                        context.getBean(CouponIssueSnapshot.class), context.getBean(CouponIssueHolds.class),
+                        context.getBean(CouponClaimReservations.class), context.getBean(UserCouponCacheService.class),
+                        redis, issues, context.getBean(CouponIssueMetrics.class), context.getBean(CouponIssueShardExecutor.class));
+                delivery.recover(List.of(created.get(0)));
+                assertEquals(1, totals.selectById(template).getReceived());
+                var summary = context.getBean(CouponIssueTransactions.class)
+                        .commit(() -> store.quota(template, List.of(13013L, 13014L)));
+                assertTrue(summary.contains(new CouponIssueMapper.BatchQuota(null, null, 2L)));
+                assertTrue(summary.contains(new CouponIssueMapper.BatchQuota(13013L, 2L, null)));
+                delivery.recover(created);
+                assertEquals(2, registry.get("mall.coupon.issue.ledger.summaries").counter().count());
+                assertEquals(2, registry.get("mall.coupon.issue.ledger.confirmations").counter().count());
+            } else {
+                context.getBean(CouponIssueDelivery.class).recover(created);
+            }
             var replay = ledger.acceptBatch(template, batch);
             for (int index = 0; index < replay.size(); index++) {
                 var response = replay.get(index).result();
@@ -219,7 +243,7 @@ public final class CouponIssueHttpFixture {
             assertEquals(3, totals.selectById(template).getReceived());
             assertEquals(3, wallets.countByTemplate(template));
             assertEquals(0L, issues.pending(template));
-            assertEquals("0", redis.opsForValue().get(RedisKey.couponStock(template)));
+            assertEquals(combined ? "1" : "0", redis.opsForValue().get(RedisKey.couponStock(template)));
         } finally {
             registry.close();
             cleanup(template);

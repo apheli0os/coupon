@@ -1,6 +1,7 @@
 package com.mall.coupon.service.impl;
 
 import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import com.zaxxer.hikari.HikariDataSource;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -43,6 +44,55 @@ class CouponIssueBatchStoreTest {
         when(connection.getAutoCommit()).thenReturn(true);
         when(connection.prepareStatement(anyString())).thenReturn(statement);
         when(statement.getConnection()).thenReturn(connection);
+    }
+
+    @Test
+    void quotaBindsTheLockedTemplateTwiceAndKeepsThePendingAggregateSeparate() throws Exception {
+        mysql();
+        var buyers = List.of(51L, 52L);
+        assertThrows(IllegalStateException.class, () -> store.quota(17, buyers));
+        assertThrows(IllegalArgumentException.class, () -> store.quota(17, List.of()));
+        ResultSet result = mock();
+        when(statement.executeQuery()).thenReturn(result);
+        when(result.next()).thenReturn(true, true, false);
+        when(result.getObject("user_id", Long.class)).thenReturn(null, 52L);
+        when(result.getObject("last_ordinal", Long.class)).thenReturn(null, 3L);
+        when(result.getObject("pending", Long.class)).thenReturn(9L, null);
+        assertEquals(List.of(new BatchQuota(null, null, 9L), new BatchQuota(52L, 3L, null)),
+                transactions.commit(() -> store.quota(17, buyers)));
+        verify(statement).setLong(1, 17L);
+        verify(statement).setLong(2, 17L);
+        verify(statement).setLong(3, 51L);
+        verify(statement).setLong(4, 52L);
+        assertEquals(1, registry.get("mall.coupon.issue.ledger.summaries").counter().count());
+    }
+
+    @Test
+    void confirmationReturnsTheActualMatchCountAndObservesBothCommitAndRollback() throws Exception {
+        mysql();
+        var ids = List.of(61L, 62L);
+        var timers = new CouponIssueMetrics(registry);
+        assertThrows(IllegalStateException.class, () -> store.confirm(17, ids));
+        when(statement.executeUpdate()).thenReturn(1);
+        assertThrows(IllegalStateException.class, () -> transactions.commit(() -> {
+            timers.observeTransactionTail("confirmation_locked");
+            if (store.confirm(17, ids) != ids.size()) {
+                throw new IllegalStateException("partial");
+            }
+            return 1;
+        }));
+        verify(statement).setLong(1, 17L);
+        verify(statement).setLong(2, 61L);
+        verify(statement).setLong(3, 62L);
+        verify(connection).rollback();
+        transactions.commit(() -> {
+            timers.observeTransactionTail("admission_locked");
+            return 1;
+        });
+        assertEquals(1, registry.get("mall.coupon.issue.ledger.confirmations").counter().count());
+        for (var phase : List.of("confirmation_locked", "admission_locked")) {
+            assertEquals(1, registry.get("mall.coupon.issue.wait").tag("phase", phase).timer().count());
+        }
     }
 
     @Test
