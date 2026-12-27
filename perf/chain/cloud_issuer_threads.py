@@ -16,6 +16,8 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+ISSUER_CACHE_LIMIT = 8192
+ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit={ISSUER_CACHE_LIMIT}'
 
 
 def fast_rates(target):
@@ -76,7 +78,7 @@ def configure_target(runner, target, wait):
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     runner.data.update(variant=f'fast-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
-                       snapshot_mode=runner.snapshot_mode)
+                       snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT)
 
 
 def require_target(data, target):
@@ -304,7 +306,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
-            options += ['--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
+            options += [ISSUER_CACHE_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
                         '--mall.coupon.issue.first-send-capacity=128']
         if self.ahead_mode == 'ahead' and service == 'coupon':
             options.append('--mall.coupon.issue.read-ahead=true')

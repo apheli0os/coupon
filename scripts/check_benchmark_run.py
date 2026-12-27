@@ -27,6 +27,7 @@ def verify_sample(data, revision, target, wait=0):
             and data['guards'] == dict(enforced=None, concurrency=2147483647), 'Unexpected admission mode')
     require(wait in (0, 12) and data['linger_ms'] == wait
             and bool(data['qualified_waits']) == bool(wait), 'Incorrect coalescing budget or no observations')
+    require(data.get('requested_sql_cache_limit') == 8192, 'Unexpected SQL cache request')
     storage = data['durability']
     require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
             and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'

@@ -39,18 +39,23 @@ public final class CheckoutProfile {
         String leaf = method(stack.getFrames().get(0));
         String first = null;
         String business = null;
+        boolean queryInfo = false;
+        boolean inspector = false;
         for (var frame : stack.getFrames()) {
             if (frame.getMethod() == null) continue;
             String cls = frame.getMethod().getType().getName();
             if (first == null && !cls.startsWith("java.") && !cls.startsWith("jdk.") && !cls.startsWith("sun.")) {
                 first = method(frame);
             }
+            queryInfo |= cls.equals("com.mysql.cj.QueryInfo");
+            inspector |= cls.equals("com.mysql.cj.util.StringInspector");
             if (cls.startsWith("com.mall.")) {
                 business = method(frame);
                 break;
             }
         }
         count(measurement + "_total", "all", weight);
+        count(measurement + "_jdbc", queryInfo ? "query_info" : inspector ? "other_inspector" : "remaining", weight);
         count(measurement + "_leaf", leaf, weight);
         count(measurement + "_caller", first == null ? "platform" : first, weight);
         count(measurement + "_application", business == null ? "framework" : business, weight);

@@ -64,6 +64,18 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.verify_dispatch(dict(delta=dict(counters, accepted=119)), True)
 
+    def test_statement_cache_limit_applies_only_to_the_coupon_candidate(self):
+        subject = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        subject.lanes = 1
+        subject.preflight_mode = 'combined'
+        subject.snapshot_mode = subject.ahead_mode = None
+        subject.data = dict(workload='claims', buckets=1)
+        flag = '--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit=8192'
+        self.assertNotIn(flag, subject.service_options('coupon', 'coupon', 18082))
+        driver.configure_target(subject, 2000, 12)
+        self.assertEqual(subject.service_options('coupon', 'coupon', 18082).count(flag), 1)
+        self.assertNotIn(flag, subject.service_options('order', 'order', 18083))
+
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
@@ -71,7 +83,8 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
             self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
-                                               issuer_target=2000, linger_ms=wait, ahead_mode='ahead', snapshot_mode='reuse'))
+                                               issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
+                                               snapshot_mode='reuse', requested_sql_cache_limit=8192))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

@@ -15,6 +15,7 @@ class IssuerCheckoutTest(unittest.TestCase):
             flags = runner.service_options(service, service, lab.PORTS[service])
             if service == 'coupon':
                 self.assertIn('--server.tomcat.threads.max=128', flags)
+                self.assertIn('--spring.datasource.hikari.data-source-properties.prepStmtCacheSqlLimit=8192', flags)
                 self.assertIn('--mall.coupon.issue.read-ahead=true', flags)
                 self.assertIn('--mall.coupon.issue.async-first-send=true', flags)
                 self.assertIn('--mall.coupon.issue.reuse-verified-snapshots=true', flags)
