@@ -36,6 +36,8 @@ def verify_sample(data, revision, target, wait=0, profile='64x128'):
             'Candidate did not use the selected early wake policy')
     require(data.get('issuer_control') == 'none' and data.get('issuer_redo_mib') == 512
             and data.get('issuer_redo_bytes') == 512 * 1024**2, 'Unexpected redo capacity')
+    require(data.get('issuer_initial_mib') == 384 and data.get('issuer_heap') == dict(
+        InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2), 'Unverified heap settings')
     storage = data['durability']
     require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
             and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'

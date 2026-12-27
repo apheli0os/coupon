@@ -28,14 +28,34 @@ public final class CheckoutProfile {
         samples.computeIfAbsent(category, ignored -> new HashMap<>()).merge(label, weight, Long::sum);
     }
 
+    private void peak(String category, String label, long value) {
+        samples.computeIfAbsent(category, ignored -> new HashMap<>()).merge(label, value, Math::max);
+    }
+
     private void record(RecordedEvent event, long relativeMs) {
-        if (event.getEventType().getName().equals("jdk.GCPhasePause")) {
-            count("gc_pause_us", Long.toString(relativeMs / 1000), event.getDuration().toNanos() / 1000);
+        String kind = event.getEventType().getName();
+        if (kind.equals("jdk.GCHeapSummary") || kind.equals("jdk.G1HeapSummary")) {
+            if ("After GC".equals(event.getString("when"))) {
+                String second = Long.toString(relativeMs / 1000);
+                if (kind.equals("jdk.GCHeapSummary")) {
+                    count("gc_collections", second, 1);
+                    peak("gc_after_bytes", second, event.getLong("heapUsed"));
+                    peak("gc_committed_bytes", second, event.getLong("heapSpace.committedSize"));
+                } else {
+                    peak("gc_eden_bytes", second, event.getLong("edenTotalSize"));
+                    peak("gc_survivor_bytes", second, event.getLong("survivorUsedSize"));
+                }
+            }
+            return;
+        }
+        if (kind.equals("jdk.GCPhasePause")) {
+            String second = Long.toString(relativeMs / 1000);
+            count("gc_pause_us", second, event.getDuration().toNanos() / 1000);
+            peak("gc_longest_us", second, event.getDuration().toNanos() / 1000);
             return;
         }
         var stack = event.getStackTrace();
         if (stack == null || stack.getFrames().isEmpty()) return;
-        String kind = event.getEventType().getName();
         boolean allocations = kind.equals("jdk.ObjectAllocationSample");
         if (!allocations && !kind.equals("jdk.ExecutionSample")) return;
         String measurement = allocations ? "allocated" : "java";
@@ -88,7 +108,7 @@ public final class CheckoutProfile {
             String prefix = i + "\t";
             windows[i].samples.forEach((category, counters) -> counters.entrySet().stream()
                     .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-                    .limit(category.equals("gc_pause_us") ? 120 : 16)
+                    .limit(category.startsWith("gc_") ? 120 : 16)
                     .forEach(entry -> System.out.println(prefix + category + "\t" + entry.getKey() + "\t" + entry.getValue())));
         }
     }

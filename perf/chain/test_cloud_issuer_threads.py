@@ -133,6 +133,24 @@ class ThreadComparisonTest(unittest.TestCase):
         self.assertEqual([10, 10], [s['iowait_pct'] for s in data])
         self.assertEqual([.2, .4], [s['cores']['coupon'] for s in data])
 
+    def test_only_the_isolated_coupon_heap_starts_at_the_existing_maximum(self):
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, ISSUER_CONTROL='heap'):
+                subject = Mock(data={})
+                driver.configure_target(subject, 2250, 12)
+                args = driver.lab.issuer_heap_args(subject.data, 'coupon')
+                self.assertEqual(['-Xms128m' if reference else '-Xms384m', '-Xmx384m'], args)
+                self.assertEqual(driver.lab.issuer_heap_args(subject.data, 'order'), ['-Xms128m', '-Xmx384m'])
+                self.assertEqual(8, subject.data['batch_wake_size'])
+        for bad in (0, 640, '384', 384.0):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_heap_args(dict(issuer_initial_mib=bad, issuer_target=2250), 'coupon')
+        flags = '-XX:InitialHeapSize=134217728 -XX:MaxHeapSize=402653184 -XX:+UseG1GC'
+        self.assertEqual(driver.lab.issuer_heap_limits(flags, 128)['MaxHeapSize'], 384 * 1024**2)
+        for bad in ('', flags + ' ' + flags, flags.replace('402653184', '805306368')):
+            with self.assertRaises(RuntimeError):
+                driver.lab.issuer_heap_limits(bad, 128)
+
     def test_redo_control_holds_the_request_parameters_constant(self):
         self.assertEqual(driver.lab.issuer_redo_options(dict(workload='smoke')), [])
         for invalid in (0, 256, '100', 100.0):
@@ -167,7 +185,7 @@ class ThreadComparisonTest(unittest.TestCase):
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,
-                                               issuer_redo_mib=512, issuer_control='none'))
+                                               issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

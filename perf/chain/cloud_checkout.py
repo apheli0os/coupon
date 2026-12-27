@@ -500,6 +500,25 @@ def replica_evidence(rows, watch):
     return True
 
 
+def issuer_heap_args(data, service):
+    initial = data.get('issuer_initial_mib', 128) if service == 'coupon' else 128
+    require(type(initial) is int and initial in (128, 384)
+            and (initial == 128 or data.get('issuer_sql') == 'issued' or data.get('issuer_target')),
+            'Unexpected initial issuer heap')
+    return [f'-Xms{initial}m', '-Xmx384m']
+
+
+def issuer_heap_limits(flags, initial):
+    result = {}
+    for label in ('InitialHeapSize', 'MaxHeapSize'):
+        values = re.findall(r'(?:^|\s)-XX:' + label + r'=(\d+)(?=\s|$)', flags)
+        require(len(values) == 1, 'Missing JVM heap measurements')
+        result[label] = int(values[0])
+    require(result['InitialHeapSize'] == initial * 1024**2 and result['MaxHeapSize'] == 384 * 1024**2,
+            'Unexpected runtime heap sizes')
+    return result
+
+
 def issuer_redo_options(data):
     if 'issuer_redo_mib' not in data:
         return []
@@ -676,7 +695,7 @@ class Runner:
             options.append('--mall.order.payment.merchant-merge-poll=' + str(self.data['merge_merchant_poll']).lower())
             if self.measure_stages:
                 options.append('--mall.order.db-observation.enabled=true')
-        cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, '-Xms128m', '-Xmx384m', '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
+        cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, *issuer_heap_args(self.data, service), '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *options]
         app = subprocess.Popen(cmd, cwd=work, env=self.app_environment, stdout=output, stderr=subprocess.STDOUT)
@@ -687,6 +706,9 @@ class Runner:
             self.check_apps()
             return json.loads(fetch(port, 'health'))['status'] == 'UP'
         until(healthy, 100, 'Application not healthy')
+        if service == 'coupon' and 'issuer_initial_mib' in self.data:
+            flags = execute(['jcmd', str(app.pid), 'VM.flags'])
+            self.data['issuer_heap'] = issuer_heap_limits(flags, self.data['issuer_initial_mib'])
 
     def withdraw_replica(self, row):
         self.phase('withdraw second order instance')

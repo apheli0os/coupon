@@ -13,6 +13,7 @@ class BenchmarkProofTest(unittest.TestCase):
                         head_sha=self.revision, status='completed', conclusion='success')
         self.data = dict(revision=self.revision, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
+                         issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
                          batch_wake_size=8, second_stack=False, requested_sql_cache_limit=8192, issue_fetch_min_bytes=32768, fetch_ms=75,
                          guards=dict(enforced=None, concurrency=2147483647),
@@ -67,6 +68,7 @@ class BenchmarkProofTest(unittest.TestCase):
     def test_rejects_missing_durability_short_only_or_late_credit(self):
         verify_sample(self.data, self.revision, 2000)
         for key, bad in [('stages', self.data['stages'][:1]), ('passed', False), ('issuer_target', 1600),
+                         ('issuer_heap', {}), ('issuer_initial_mib', 128),
                          ('issuer_control', 'redo'), ('issuer_redo_bytes', 100 * 1024**2),
                          ('batch_wake_size', 24), ('second_stack', True),
                          ('issue_fetch_min_bytes', 16384), ('fetch_ms', 125),

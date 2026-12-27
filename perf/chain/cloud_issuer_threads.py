@@ -85,10 +85,11 @@ def configure_target(runner, target, wait):
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
-    lab.require(control in ('wake', 'redo') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
+    lab.require(control in ('wake', 'redo', 'heap') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
     runner.data.update(variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
+                       issuer_initial_mib=128 if control == 'heap' else 384,
                        issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
                        batch_wake_size=REFERENCE_WAKE_SIZE if control == 'wake' else ISSUER_WAKE_SIZE)
 

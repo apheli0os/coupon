@@ -45,6 +45,12 @@ ROUTES = {'/api/orders', '/api/orders/{orderId}', '/api/orders/{orderId}/pay-con
           '/api/coupon/claim/{templateId}/receipt'}
 PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
 <configuration version="2.0" label="Checkout CPU" description="Bounded method sampling" provider="checkout">
+  <event name="jdk.GCHeapSummary">
+    <setting name="enabled">true</setting>
+  </event>
+  <event name="jdk.G1HeapSummary">
+    <setting name="enabled">true</setting>
+  </event>
   <event name="jdk.GCPhasePause">
     <setting name="enabled">true</setting>
     <setting name="threshold">0 ms</setting>
