@@ -1,5 +1,5 @@
 ---- MODULE StockReconcileDebounce ----
-EXTENDS Naturals
+EXTENDS Naturals, FiniteSets
 
 CONSTANTS Total, MaxAutoFix
 
@@ -20,6 +20,24 @@ VARIABLES
   claimDrift
 
 vars == <<unconfirmed, dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount, alertCount, lastAction, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
+
+MinEnd(page, width, start, n) ==
+  IF start + 2 > n THEN n
+  ELSE IF start + 2 > (page + 1) * width THEN (page + 1) * width ELSE start + 2
+
+PageWindow(page, width, window, n) ==
+  LET start == page * width + window
+  IN IF window < width THEN (start + 1)..MinEnd(page, width, start, n) ELSE {}
+
+PageVisits(width, n, user) ==
+  {pair \in (0..(n \div width)) \X {0, 2, 4, 6} : user \in PageWindow(pair[1], width, pair[2], n)}
+
+CompleteWindows ==
+  \A width \in {2, 8}, n \in 0..(4 * Total + 1) :
+    \A user \in 1..(n + 1) :
+      Cardinality(PageVisits(width, n, user)) = (IF user <= n THEN 1 ELSE 0)
+
+ASSUME CompleteWindows
 
 ExpectedStock == Total - dbCount
 
@@ -102,6 +120,12 @@ SimulateUserDrift ==
   /\ lastAction' = "USER_DRIFT"
   /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock,
                  autoFixCount, alertCount, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs>>
+
+RejectPartialScan ==
+  /\ phase = "IDLE" /\ inFlightToken = 0 /\ dbCount > 0 /\ unconfirmed = 0
+  /\ lastAction' = "SCAN_REJECTED"
+  /\ UNCHANGED <<dbCount, redisStock, inFlightToken, pendingDir, phase, observedStock, autoFixCount,
+                 alertCount, lastHadInFlight, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
 
 ReconcileMatched ==
   /\ phase = "IDLE"
@@ -188,6 +212,7 @@ SkipBusyTemplate ==
                   alertCount, lastHadPendingSameDir, lastDriftAbs, claimDrift>>
 
 GeneralStep ==
+  \/ RejectPartialScan
   \/ SkipBusyTemplate
   \/ ClaimPreDeduct
   \/ SimulateUnderDrift

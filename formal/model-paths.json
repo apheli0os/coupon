@@ -380,6 +380,9 @@
     "job/CouponSettlementSweepJob.java": [
       "SettlementSweep"
     ],
+    "service/impl/CouponClaimCountPages.java": [
+      "StockReconcileDebounce"
+    ],
     "job/CouponStockReconcileJob.java": [
       "StockReconcileDebounce",
       "CouponClaimRecoveryQueue",

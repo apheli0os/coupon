@@ -18,13 +18,17 @@ import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponTemplateService;
+import com.mall.coupon.service.impl.CouponClaimCountPages;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.redisson.api.RedissonClient;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
+import javax.sql.DataSource;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -63,6 +67,112 @@ public final class CouponReconcileRaceFixture {
 
     public static void verify(ApplicationContext context) throws Exception {
         new CouponReconcileRaceFixture(context).exercise();
+    }
+
+    public static void verifyBoundPages(ApplicationContext context) throws Exception {
+        new CouponReconcileRaceFixture(context).exercisePages();
+    }
+
+    private void exercisePages() throws Exception {
+        var jobLock = context.getBean(RedissonClient.class).getLock(RedisKey.couponReconcileJobLock());
+        assertTrue(jobLock.tryLock(5, TimeUnit.SECONDS));
+        try {
+            var service = context.getBean(CouponTemplateService.class);
+            var dto = new CouponTemplateCreateDTO();
+            dto.setName("Reconcile windows");
+            dto.setType(CouponEnums.TYPE_FIXED);
+            dto.setDiscountValue(BigDecimal.ONE);
+            dto.setTotal(4148);
+            dto.setPerUserLimit(2);
+            dto.setStartTime(now.minusHours(1));
+            dto.setEndTime(now.plusDays(1));
+            long id = service.create(dto);
+            try {
+                service.publish(id);
+                seedWallet(id);
+                CouponTemplate template = templates.selectById(id);
+                for (boolean bound : List.of(false, true, true, false)) {
+                    verifyScan(template, bound);
+                }
+            } finally {
+                cleanup(id, List.of());
+            }
+        } finally {
+            jobLock.unlock();
+        }
+    }
+
+    private void seedWallet(long id) {
+        var rows = new ArrayList<UserCoupon>();
+        var claims = new HashMap<String, String>();
+        var ids = context.getBean(IdGenerator.class);
+        for (int i = 0; i < 4098; i++) {
+            long user = ORIGINAL_USER + (i == 4097 ? 1024 : i);
+            var wallet = new UserCoupon();
+            wallet.setId(ids.nextId());
+            wallet.setUserId(user);
+            wallet.setTemplateId(id);
+            wallet.setCouponName("Reconcile windows");
+            wallet.setType(CouponEnums.TYPE_FIXED);
+            wallet.setDiscountValue(BigDecimal.ONE);
+            wallet.setThreshold(BigDecimal.ZERO);
+            wallet.setStatus(CouponEnums.COUPON_UNUSED);
+            wallet.setCreateTime(now);
+            wallet.setUpdateTime(now);
+            wallet.setExpireTime(now.plusDays(1));
+            rows.add(wallet);
+            claims.put(Long.toString(user), i == 4097 ? "2" : "1");
+            if (rows.size() == 256 || i == 4097) {
+                assertEquals(rows.size(), coupons.batchInsertIgnore(rows));
+                redis.<String, String>opsForHash().putAll(RedisKey.couponClaimHash(id), claims);
+                rows.clear();
+                claims.clear();
+            }
+        }
+        assertEquals(1, templates.incrReceivedBy(id, 4098));
+        redis.opsForValue().set(RedisKey.couponStock(id), "50");
+        assertBalance(id, 4098, "50");
+    }
+
+    private void verifyScan(CouponTemplate template, boolean bound) {
+        long id = template.getId();
+        String key = RedisKey.couponClaimHash(id);
+        String pending = RedisKey.couponReconcilePending(id);
+        var hash = redis.<String, String>opsForHash();
+        for (int offset : List.of(255, 256, 1023, 1024, 4096)) {
+            hash.put(key, Long.toString(ORIGINAL_USER + offset), "0");
+        }
+        hash.delete(key, Long.toString(ORIGINAL_USER + 2048));
+        hash.put(key, Long.toString(ORIGINAL_USER + 5000), "1");
+        var metrics = new SimpleMeterRegistry();
+        try {
+            var reader = new CouponClaimCountPages(coupons, context.getBean(DataSource.class), metrics, bound);
+            var checking = new CouponStockReconcileJob(templates, coupons, redis, context.getBean(RedissonClient.class),
+                    context.getBean(LuaScriptExecutor.class), context.getBean(BusinessMetrics.class),
+                    context.getBean(CouponIssueMapper.class), 50, reader);
+            checking.reconcileSingle(template, now);
+            assertEquals("CLAIMS", value(pending));
+            assertEquals("0", count(id, ORIGINAL_USER + 1024));
+            checking.reconcileSingle(template, now);
+            assertNull(value(pending));
+            for (int offset : List.of(255, 256, 1023, 2048, 4096)) {
+                assertEquals("1", count(id, ORIGINAL_USER + offset));
+            }
+            assertEquals("2", count(id, ORIGINAL_USER + 1024));
+            assertNull(count(id, ORIGINAL_USER + 5000));
+            assertEquals(4097L, hash.size(key));
+            assertBalance(id, 4098, "50");
+            checking.reconcileSingle(template, now);
+            assertNull(value(pending));
+            var pages = metrics.get("mall.coupon.reconcile.page").timer();
+            assertEquals(bound ? 15 : 51, pages.count());
+            assertEquals(3 * 4097, metrics.get("mall.coupon.reconcile.scanned.users").counter().count());
+            org.slf4j.LoggerFactory.getLogger(CouponReconcileRaceFixture.class).info(
+                    "Wallet audit bound={} scans=3 users=4097 pages={} readMs={}",
+                    bound, pages.count(), pages.totalTime(TimeUnit.MILLISECONDS));
+        } finally {
+            metrics.close();
+        }
     }
 
     private void exercise() throws Exception {
@@ -213,7 +323,8 @@ public final class CouponReconcileRaceFixture {
                 .eq(CouponTemplateAuditLog::getTemplateId, template));
         templates.deleteById(template);
         var keys = new ArrayList<>(List.of(RedisKey.couponStock(template), RedisKey.couponClaimHash(template),
-                RedisKey.couponStatus(template), RedisKey.couponTemplateCache(template), RedisKey.couponClaimPayloads(template),
+                RedisKey.couponStatus(template), RedisKey.couponTemplateCache(template), RedisKey.couponStockTotal(template),
+                RedisKey.couponClaimPayloads(template),
                 RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template), RedisKey.couponReconcilePending(template)));
         for (var message : messages) {
             keys.add(RedisKey.couponClaimToken(template, message.getId()));

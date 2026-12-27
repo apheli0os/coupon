@@ -234,6 +234,11 @@ class CouponServiceIntegrationIT {
     }
 
     @Test
+    void reconcilesAcrossIndependentWalletAndRedisPageBoundaries() throws Exception {
+        CouponReconcileRaceFixture.verifyBoundPages(context);
+    }
+
+    @Test
     void reconciliationRejectsCompletedClaimsAndRestoredStockWithANewerRevision() throws Exception {
         CouponReconcileRaceFixture.verify(context);
     }
