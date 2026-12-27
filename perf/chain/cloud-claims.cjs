@@ -9,6 +9,20 @@ function validate(first, rate, seconds, wide = false) {
       !(rates.has(rate) || (wide && wideRates.has(rate))) || ![15, 30, 60].includes(seconds)) throw new Error('invalid_cohort');
 }
 
+function prepareBuyers(first, rate, seconds, sign = credential) {
+  validate(first, rate, seconds, true);
+  const tokens = Array.from({ length: rate * seconds }, (_, index) => sign(first + index));
+  return user => {
+    const index = user - first;
+    if (!Number.isSafeInteger(index) || index < 0 || index >= tokens.length || !tokens[index]) {
+      throw new Error('unexpected_buyer');
+    }
+    const token = tokens[index];
+    tokens[index] = undefined;
+    return token;
+  };
+}
+
 function receiptId(receipt) {
   if (!id(receipt?.claimId) || receipt.claimId !== receipt.userCouponId ||
       !['PENDING', 'DELIVERED'].includes(receipt.state)) throw new Error('invalid_receipt');
@@ -42,7 +56,10 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
   const connection = () => ({ count: 0, max_write_us: 0, over_100ms: 0 });
-  if (pacing) writes.connections = { fresh: connection(), reused: connection() };
+  if (pacing) {
+    writes.connections = { fresh: connection(), reused: connection() };
+    writes.tail = [];
+  }
   function observedWrite(due, sent, reused) {
     const time = now();
     const write = writes.connections[reused ? 'reused' : 'fresh'];
@@ -50,6 +67,10 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     write.count++;
     write.max_write_us = Math.max(write.max_write_us, Math.ceil(elapsed * 1000));
     if (elapsed > 100) write.over_100ms++;
+    if (end - due <= 10) {
+      writes.tail.push([Math.round((end - due) * 1000), Math.floor((end - start - sent) * 1000),
+        Math.floor((end - time) * 1000), reused ? 1 : 0]);
+    }
     writes.observed++;
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
@@ -130,9 +151,16 @@ async function main() {
   const observe = headers => {
     if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
   };
+  const preparing = performance.now();
+  const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
+  const prepared = performance.now() - preparing;
   const result = await drive(first, rate, seconds, template,
-    (user, path, key, written) => request(credential(user), path, 'POST', key, null, observe, written),
+    (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
     undefined, undefined, undefined, wide, pacing);
+  if (pacing) {
+    result.writes.prepared_buyers = rate * seconds;
+    result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
+  }
   process.stdout.write(JSON.stringify({ template, port, quota_headers: quotaHeaders, ...result }));
 }
 
@@ -141,4 +169,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId };
+module.exports = { validate, drive, receiptId, prepareBuyers };

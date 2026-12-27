@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
@@ -12,6 +12,22 @@ test('only fixed cohorts with bounded arrivals are allowed', () => {
   }
   assert.throws(() => receiptId({ ...accepted(first), userCouponId: '123' }));
   assert.throws(() => receiptId({ ...accepted(first), state: 'OTHER' }));
+});
+
+test('identity setup signs each buyer once without submitting any requests', () => {
+  const signed = [];
+  const take = prepareBuyers(first, 10, 15, user => {
+    signed.push(user);
+    return 'identity-' + user;
+  });
+  assert.equal(signed.length, 150);
+  assert.equal(new Set(signed).size, 150);
+  assert.equal(take(first + 149), 'identity-' + (first + 149));
+  assert.equal(take(first), 'identity-' + first);
+  for (const invalid of [first, first - 1, first + 150, first + 2.5]) {
+    assert.throws(() => take(invalid), /unexpected_buyer/);
+  }
+  assert.throws(() => prepareBuyers(first, 4000, 30, () => 'unused'), /invalid_cohort/);
 });
 
 test('independent arrivals use one key per buyer and no polling or payment', async () => {
@@ -129,6 +145,8 @@ test('tight tail scheduling records the final socket handoff and preserves absol
     assert.equal(result.writes.early, 0);
     assert.equal(result.writes.past_end, 0);
     assert.equal(result.writes.end_margin_us, 500);
+    assert.equal(result.writes.tail.length, 20);
+    assert.deepEqual(result.writes.tail.at(-1), [500, 500, 500, 0]);
     assert.ok(result.samples.every((s, index) => s[1] >= index * 0.5 && s[1] < 15000));
   }
 });
