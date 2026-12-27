@@ -15,9 +15,14 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
+      issuer_target:
+        type: choice
+        options: ['1600', '2000', '2250', '2500', '3000']
+        default: '2000'
+        required: false
 
 permissions:
   contents: read
@@ -35,8 +40,12 @@ jobs:
       matrix:
         include: >-
           ${{ fromJSON(
+            inputs.mode == 'claims-fast' &&
+            '[{"mode":"claims-fast","lanes":1}]' ||
             (inputs.mode == 'claims-continuity' || contains(github.event.pull_request.body, '[checkout-claims-continuity]')) &&
             '[{"mode":"claims-continuity","lanes":1,"order":"standard"},{"mode":"claims-continuity","lanes":1,"order":"combined"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1},{"mode":"capacity","lanes":1}]' ||
+            (inputs.mode == 'claims-pacing' || contains(github.event.pull_request.body, '[checkout-claims-pacing]')) &&
+            '[{"mode":"claims-pacing","lanes":1,"order":"loop-first"},{"mode":"claims-pacing","lanes":1,"order":"tick-first"},{"mode":"smoke","lanes":1}]' ||
             (inputs.mode == 'claims-overlap' || contains(github.event.pull_request.body, '[checkout-claims-overlap]')) &&
             '[{"mode":"claims-overlap","lanes":1,"order":"inline-first"},{"mode":"claims-overlap","lanes":1,"order":"ahead-first"},{"mode":"smoke","lanes":1}]' ||
             (inputs.mode == 'claims-preflight' || contains(github.event.pull_request.body, '[checkout-claims-preflight]')) &&
@@ -115,7 +124,7 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap') && 55 || 25 }}
+    timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
     steps:
@@ -140,15 +149,25 @@ jobs:
         env:
           FETCH_ORDER: ${{ matrix.order }}
           FETCH_WAIT: ${{ matrix.fetch }}
+          ISSUER_TARGET: ${{ inputs.issuer_target }}
           DIRECT_FIRST: ${{ matrix.first }}
           DIRECT_LAST: ${{ matrix.last }}
         run: |
-          python3 -B scripts/ci_maven.py -B -ntp -pl mall-gateway,mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
-          if [ "$MODE" = claims-snapshots ] || [ "$MODE" = claims-preflight ] || [ "$MODE" = claims-overlap ]; then
+          modules=mall-gateway,mall-coupon-service
+          if [ "$MODE" = claims-fast ]; then modules=mall-coupon-service; fi
+          python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
+          if [ "$MODE" = claims-fast ]; then
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
+            CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-target "$ISSUER_TARGET"
+            exit 0
+          fi
+          if [ "$MODE" = claims-snapshots ] || [ "$MODE" = claims-preflight ] || [ "$MODE" = claims-overlap ] || [ "$MODE" = claims-pacing ]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
             case "$MODE:$FETCH_ORDER" in
               claims-snapshots:decode-first) flag=snapshot; modes=(decode reuse) ;;
               claims-snapshots:reuse-first) flag=snapshot; modes=(reuse decode) ;;
+              claims-pacing:loop-first) flag=pacing; modes=(loop tick) ;;
+              claims-pacing:tick-first) flag=pacing; modes=(tick loop) ;;
               claims-overlap:inline-first) flag=overlap; modes=(inline ahead) ;;
               claims-overlap:ahead-first) flag=overlap; modes=(ahead inline) ;;
               claims-preflight:separate-first) flag=preflight; modes=(separate combined) ;;
@@ -339,7 +358,7 @@ jobs:
         if: always() && startsWith(matrix.mode, 'claims')
         uses: actions/upload-artifact@v6
         with:
-          name: checkout-claims-${{ matrix.order || matrix.lanes }}-${{ github.run_attempt }}
+          name: checkout-claims-${{ matrix.mode == 'claims-fast' && format('fast-{0}', inputs.issuer_target) || matrix.order || matrix.lanes }}-${{ github.run_attempt }}
           path: target/claims-*.json
           if-no-files-found: error
           retention-days: 7

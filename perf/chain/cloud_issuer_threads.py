@@ -12,6 +12,42 @@ import cloud_claims as claims
 THREAD_LIMITS = (256, 512, claims.WIDE_CLIENT)
 
 
+FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+
+
+def fast_rates(target):
+    lab.require(target in FAST_TARGETS, 'Unsupported fast target')
+    return 600, target
+
+
+def require_target(data, target):
+    lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
+    for kind, duration in (('probe', 30), ('repeat', 60)):
+        qualified = [r for r in data['stages'] if r['kind'] == kind and r['rate'] == target and r['seconds'] == duration
+                     and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
+        lab.require(len(qualified) == 1 and qualified[0]['scheduled_within_500ms'] * 100 >= 99 * target * duration,
+                    'Scheduled wallet objective missed')
+
+
+def record_writes(row, driver, mode):
+    writes = driver.get('writes', {})
+    count = len(driver['samples'])
+    lab.require(mode in ('loop', 'tick') and writes.get('pacing') == mode, 'Missing pacing evidence')
+    for field in ('early', 'observed', 'past_end', 'max_delay_us'):
+        lab.require(type(writes.get(field)) is int and writes[field] >= 0, 'Invalid request timing')
+    lab.require(writes['early'] == 0 and writes['past_end'] <= writes['observed'] <= count,
+                'Unreliable request timestamps')
+    if not driver['failures']:
+        lab.require(writes['observed'] == count, 'Not all requests reached the send queue')
+    if writes['observed']:
+        margin = writes.get('end_margin_us')
+        lab.require(type(margin) is int and (margin <= 0 or not writes['past_end'])
+                    and (margin >= 0 or writes['past_end']), 'Unexpected request write margin')
+    if not driver['stop']:
+        lab.require(not writes['past_end'], 'Late writes cannot qualify')
+    row['writes'] = writes
+
+
 def ahead_counters(payload, mode):
     enabled = lab.value(payload, 'mall_coupon_issue_ahead_enabled')
     lab.require(mode in ('inline', 'ahead') and (enabled == 1 if mode == 'ahead' else enabled is None),
@@ -122,7 +158,12 @@ def summarize(samples, start, end):
 
 
 class ThreadExperiment(claims.ClaimRunner):
-    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None):
+    def __init__(self, stack, limit, snapshot=None, preflight=None, ahead=None, pacing=None):
+        lab.require(pacing is None or (pacing in ('loop', 'tick') and not any((snapshot, preflight, ahead))),
+                    'Conflicting client pacing comparison')
+        self.pacing = pacing
+        if pacing:
+            preflight = 'combined'
         lab.require(ahead is None or (ahead in ('inline', 'ahead') and preflight is None and snapshot is None),
                     'Conflicting read experiments')
         if ahead:
@@ -144,6 +185,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if preflight:
             self.direct_rates = tuple(sorted((*claims.DIRECT_RATES, 2250, 2500)))
             self.data.update(variant='preflight-' + preflight, preflight_mode=preflight)
+        if pacing:
+            self.data.update(variant='pacing-' + pacing, pacing=pacing)
         if ahead:
             self.data.update(variant='overlap-' + ahead, ahead_mode=ahead)
         if snapshot:
@@ -171,6 +214,12 @@ class ThreadExperiment(claims.ClaimRunner):
             counters.update(snapshot_counters(coupon, self.snapshot_mode))
         return counters
 
+    def driver_environment(self):
+        env = super().driver_environment()
+        if self.pacing:
+            env['CLAIM_PACING'] = self.pacing
+        return env
+
     def issue_traffic(self, row, first, rate, seconds):
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -185,6 +234,8 @@ class ThreadExperiment(claims.ClaimRunner):
 
     def audit_claims(self, row, first, driver, template):
         passed = super().audit_claims(row, first, driver, template)
+        if self.pacing:
+            record_writes(row, driver, self.pacing)
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
         if passed and self.ahead_mode == 'ahead':
@@ -209,13 +260,22 @@ def main():
     mode.add_argument('--snapshot', choices=('decode', 'reuse'))
     mode.add_argument('--preflight', choices=('separate', 'combined'))
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
+    mode.add_argument('--pacing', choices=('loop', 'tick'))
+    mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap)
+        pacing = 'tick' if args.fast_target else args.pacing
+        runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing)
+        if args.fast_target:
+            runner.direct_rates = fast_rates(args.fast_target)
+            runner.data.update(variant=f'fast-{args.fast_target}', issuer_target=args.fast_target)
         try:
             runner.run()
+            if args.fast_target:
+                require_target(runner.data, args.fast_target)
         except Exception as error:
+            runner.data['passed'] = False
             runner.diagnostics()
             print('Thread comparison stopped during', runner.data['phase'], type(error).__name__,
                   str(error)[:140] if isinstance(error, RuntimeError) else '')

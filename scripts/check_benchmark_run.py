@@ -1,0 +1,72 @@
+import hashlib
+import io
+import json
+import re
+import subprocess
+import sys
+import zipfile
+
+
+def require(valid, message):
+    if not valid:
+        raise ValueError(message)
+
+
+def validate(run, repo, branch, revision):
+    require(run['head_sha'] == revision and run['head_branch'] == branch
+            and run['event'] == 'workflow_dispatch' and run['head_repository']['full_name'] == repo
+            and run['path'] == '.github/workflows/checkout-performance.yml'
+            and run['status'] == 'completed' and run['conclusion'] == 'success', 'Unexpected benchmark run')
+
+
+def verify_sample(data, revision, target):
+    require(data['revision'] == revision and data['workload'] == 'claims' and data['phase'] == 'finished'
+            and data['passed'] is True and data['variant'] == 'fast-' + str(target)
+            and data['confirmed_rate'] == data['issuer_target'] == target, 'Incorrect benchmark target')
+    require(data['limit_arm'] == 'direct' and data['inflight_limit'] == 1536
+            and data['guards'] == dict(enforced=None, concurrency=2147483647), 'Unexpected admission mode')
+    storage = data['durability']
+    require(storage['mysql'][:3] == ['1', '1', '1'] and storage['mysql'][3] in ('ON', '1')
+            and storage['redis'] == 'AOF everysec' and storage['acks'] == 'all'
+            and storage['min_isr'] == 2 and storage['replicas'] == 3, 'Incorrect durability')
+    require(all(r['audited'] and not r['failures'] for r in data['stages']), 'Unresolved accounting')
+    for kind, seconds in [('probe', 30), ('repeat', 60)]:
+        rows = [r for r in data['stages'] if r['kind'] == kind and r['rate'] == target
+                and r['seconds'] == seconds and r['qualified']]
+        require(len(rows) == 1, 'Missing successful target window')
+        row = rows[0]
+        total = target * seconds
+        require(not row['stop'] and row['launched'] == row['accepted'] == row['delivered'] == row['planned'] == total
+                and row['writes']['observed'] == total and row['writes']['early'] == row['writes']['past_end'] == 0
+                and row['inventory'] == [total] * 4 and list(map(int, row['redis'])) == [0, total, 0]
+                and min(row['within_500ms'], row['scheduled_within_500ms']) * 100 >= 99 * total,
+                'Incomplete, late or unbalanced target window')
+
+
+def check(repo, branch, revision, run_id, target):
+    require(re.fullmatch('ai/bench-[a-z0-9][a-z0-9-]*', branch) and re.fullmatch('[0-9a-f]{40}', revision)
+            and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000), 'Invalid promotion parameters')
+
+    def fetch(path):
+        return subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}'])
+
+    base = f'actions/runs/{run_id}'
+    run = json.loads(fetch(base))
+    validate(run, repo, branch, revision)
+    name = f"checkout-claims-fast-{target}-{run['run_attempt']}"
+    rows = [a for a in json.loads(fetch(base + '/artifacts'))['artifacts'] if a['name'] == name and not a['expired']]
+    require(len(rows) == 1 and rows[0]['size_in_bytes'] < 4000000, 'Missing unique fast benchmark artifact')
+    artifact = rows[0]
+    raw = fetch(f"actions/artifacts/{artifact['id']}/zip")
+    require('sha256:' + hashlib.sha256(raw).hexdigest() == artifact['digest'], 'Incorrect artifact digest')
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        files = archive.infolist()
+        require(len(files) == 1 and files[0].filename == f'claims-fast-{target}.json'
+                and files[0].file_size < 10000000, 'Unexpected benchmark report')
+        verify_sample(json.loads(archive.read(files[0])), revision, target)
+    require(json.loads(fetch('commits/' + branch))['sha'] == revision, 'Experiment head has changed')
+    print('Verified direct issuance', target, 'buyers/s at', revision)
+
+
+if __name__ == '__main__':
+    check(*sys.argv[1:4], int(sys.argv[4]), int(sys.argv[5]))

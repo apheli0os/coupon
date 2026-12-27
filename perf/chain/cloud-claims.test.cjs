@@ -107,6 +107,46 @@ test('an actual scheduling overrun never launches a late final buyer', async () 
   assert.ok(result.samples.every(sample => sample[1] < 15000));
 });
 
+test('tight tail scheduling records the final socket handoff and preserves absolute launch times', async () => {
+  for (const mode of ['tick', 'loop']) {
+    let clock = 430;
+    let calls = 0;
+    const result = await drive(first, 2000, 15, '123', async (buyer, path, key, flush) => {
+      flush();
+      return accepted(buyer);
+    }, () => clock, async delta => { clock += delta; }, async (deadline, precise) => {
+      assert.equal(precise, mode === 'tick');
+      assert.ok(deadline > clock && deadline >= 15420);
+      clock = deadline;
+      calls++;
+    }, true, mode);
+    assert.ok(calls > 0);
+    assert.equal(result.stop, '');
+    assert.equal(result.writes.observed, 30000);
+    assert.equal(result.writes.early, 0);
+    assert.equal(result.writes.past_end, 0);
+    assert.equal(result.writes.end_margin_us, 500);
+    assert.ok(result.samples.every((s, index) => s[1] >= index * 0.5 && s[1] < 15000));
+  }
+});
+
+test('an on-time call with a late socket write never qualifies', async () => {
+  let clock = 0;
+  const result = await drive(first, 10, 15, '123', async (buyer, path, key, flush) => {
+    if (buyer === first + 149) clock = 15000;
+    flush();
+    return accepted(buyer);
+  }, () => clock, async delta => { clock += delta; }, undefined, true, 'tick');
+  assert.equal(result.stop, 'scheduler');
+  assert.equal(result.writes.observed, 150);
+  assert.deepEqual(result.stop_at, { reason: 'late_write', remaining: 0, past_end: 1 });
+  assert.equal(result.samples.at(-1)[1], 14900);
+  await assert.rejects(drive(first, 10, 15, '123', async buyer => accepted(buyer),
+    () => clock, async delta => { clock += delta; }, undefined, true, 'loop'), /incomplete_write_timing/);
+  await assert.rejects(drive(first, 10, 15, '123', async buyer => accepted(buyer),
+    undefined, undefined, undefined, false, 'tick'), /invalid_pacing/);
+});
+
 test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {
   for (const rate of [2000, 2250, 2500, 3000]) {
     assert.throws(() => validate(first, rate, 60));

@@ -30,7 +30,7 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
-function request(token, path, method = 'GET', key, body, observeHeaders) {
+function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
   const payload = body && JSON.stringify(body);
@@ -58,6 +58,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders) {
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
+    if (observeWrite) req.once('finish', observeWrite);
     req.end(payload);
   });
 }

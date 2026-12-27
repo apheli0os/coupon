@@ -6,6 +6,40 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_fast_probe_stops_on_overload_and_never_substitutes_a_lower_rate(self):
+        calls = []
+        def overloaded(kind, rate, seconds):
+            calls.append((kind, rate, seconds))
+            return rate == 600
+        self.assertIsNone(claims.direct_capacity(overloaded, rates=driver.fast_rates(2000), fallback=False))
+        self.assertEqual([('probe', 600, 30), ('probe', 2000, 30)], calls)
+        with self.assertRaises(RuntimeError):
+            driver.fast_rates(13000)
+        rows = [dict(kind=kind, rate=2000, seconds=duration, qualified=True, audited=True, stop='', failures={},
+                     scheduled_within_500ms=2000 * duration) for kind, duration in [('probe', 30), ('repeat', 60)]]
+        sample = dict(passed=True, confirmed_rate=2000, stages=rows)
+        driver.require_target(sample, 2000)
+        rows[1]['scheduled_within_500ms'] = 118799
+        with self.assertRaises(RuntimeError):
+            driver.require_target(sample, 2000)
+        with self.assertRaises(RuntimeError):
+            driver.require_target(dict(sample, confirmed_rate=600), 2000)
+
+    def test_requires_all_writes_and_disallows_early_or_late_sends(self):
+        writes = dict(pacing='tick', observed=2, early=0, past_end=0, max_delay_us=1100, end_margin_us=320)
+        traffic = dict(samples=[1, 2], writes=writes, stop='', failures={})
+        row = {}
+        driver.record_writes(row, traffic, 'tick')
+        self.assertEqual(row['writes'], writes)
+        for invalid in [dict(pacing='loop'), dict(observed=1), dict(early=1), dict(past_end=1, end_margin_us=-1),
+                        dict(max_delay_us=-2), dict(end_margin_us=-8), dict(observed=True)]:
+            with self.assertRaises(RuntimeError):
+                driver.record_writes({}, dict(traffic, writes={**writes, **invalid}), 'tick')
+        late = dict(writes, past_end=1, end_margin_us=-2)
+        driver.record_writes({}, dict(traffic, writes=late, stop='scheduler'), 'tick')
+        with self.assertRaises(RuntimeError):
+            driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
+
     def test_overlap_only_counts_full_batches_with_evidence(self):
         payload = ('mall_coupon_issue_ahead_enabled 1\n'
                    'mall_coupon_issue_ahead_total{outcome="started"} 128\n'

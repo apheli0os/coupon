@@ -206,9 +206,10 @@ def remember(path, key):
         stale.unlink(missing_ok=True)
 
 
-def verify(root, preview=False, fresh=False):
+def verify(root, preview=False, fresh=False, against_main=False):
     head = git(root, 'rev-parse', '--verify', 'HEAD').decode().strip()
-    paths = changed_paths(root, head, None)
+    base = git(root, 'rev-parse', '--verify', 'refs/remotes/origin/main').decode().strip() if against_main else head
+    paths = changed_paths(root, base, None)
     names = source_files(root)
     checks = list(plan(root, paths, names))
     if preview:
@@ -222,14 +223,14 @@ def verify(root, preview=False, fresh=False):
                      os.getenv(name, ''), re.I):
             raise ValueError(name + ' can affect test selection')
     invoke(root, ('python', '-B', 'scripts/check_project_content.py'))
-    invoke(root, ('python', '-B', 'scripts/check_tla_models.py', '--repo', '.', '--base', head))
+    invoke(root, ('python', '-B', 'scripts/check_tla_models.py', '--repo', '.', '--base', base))
     invoke(root, ('python', '-B', '-m', 'unittest', 'scripts.test_container_boundary', 'scripts.test_verify_changed'))
-    git(root, 'diff', '--check', head, '--')
+    git(root, 'diff', '--check', base, '--')
     if any(c.name == 'web-types' for c in checks) and not (root / 'web/node_modules').is_dir():
         raise ValueError('Missing frontend dependencies. Restore the locked dependencies before local type checking.')
     for check in checks:
         path = cache_path(root, check)
-        key = cache_key(check, source, head)
+        key = cache_key(check, source, base)
         if not fresh and not path.is_symlink() and path.is_file() and path.read_bytes() == key.encode():
             print('Reusing local check', check.name, key[:12], flush=True)
             continue
@@ -254,12 +255,13 @@ def main():
     parser.add_argument('--fingerprint', action='store_true')
     parser.add_argument('--plan', action='store_true')
     parser.add_argument('--fresh', action='store_true')
+    parser.add_argument('--against-main', action='store_true')
     args = parser.parse_args()
     try:
         if args.fingerprint:
             print(snapshot(ROOT, source_files(ROOT)))
             return 0
-        verify(ROOT, args.plan, args.fresh)
+        verify(ROOT, args.plan, args.fresh, args.against_main)
     except (ValueError, OSError, subprocess.CalledProcessError, ET.ParseError) as failure:
         print(f'Local verification failed: {failure}', file=sys.stderr)
         return 1

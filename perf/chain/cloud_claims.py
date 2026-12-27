@@ -690,7 +690,8 @@ class ClaimRunner(lab.Runner):
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
         if self.direct_batch:
-            self.data['confirmed_rate'] = direct_capacity(self.measure_direct, rates=self.direct_rates)
+            self.data['confirmed_rate'] = direct_capacity(self.measure_direct, rates=self.direct_rates,
+                                                          fallback='issuer_target' not in self.data)
         else:
             self.data['confirmed_rate'] = confirm_capacity(self.stage, rates=SLOT_RATES if self.slots else rates)
         self.data['verified_hits'] = {k: sum(r['delta']['hits_' + k] for r in self.data['stages']
@@ -710,7 +711,7 @@ class ClaimRunner(lab.Runner):
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
-def direct_capacity(stage, pause=time.sleep, rates=DIRECT_RATES):
+def direct_capacity(stage, pause=time.sleep, rates=DIRECT_RATES, fallback=True):
     qualified_rates = []
     best = None
     for rate in rates:
@@ -722,7 +723,7 @@ def direct_capacity(stage, pause=time.sleep, rates=DIRECT_RATES):
             best = rate
         else:
             qualified_rates.append(rate)
-    if best is None:
+    if best is None and fallback:
         for rate in reversed(qualified_rates[-2:]):
             pause(6)
             if stage('repeat', rate, 60):
