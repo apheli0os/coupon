@@ -141,6 +141,18 @@ def linger_observation(payload, millis):
     return int(count)
 
 
+def reconcile_scans(payload):
+    results = {}
+    for field, metric in (('pages', 'page_seconds_count'), ('users', 'scanned_users_total')):
+        value = lab.value(payload, 'mall_coupon_reconcile_' + metric)
+        lab.require(value is not None and value >= 0 and value.is_integer(), 'Missing wallet scan counter')
+        results['reconcile_' + field] = int(value)
+    elapsed = lab.value(payload, 'mall_coupon_reconcile_page_seconds_sum')
+    lab.require(elapsed is not None and elapsed >= 0, 'Missing wallet read time')
+    results['reconcile_read_us'] = round(elapsed * 1000000)
+    return results
+
+
 def verify_wakes(delta):
     causes = [delta.get(k) for k in ('linger_target', 'linger_deadline', 'linger_interrupted')]
     lab.require(all(n is not None and n >= 0 for n in causes)
@@ -505,6 +517,7 @@ class ClaimRunner(lab.Runner):
                 counts['ledger_' + name] = value
         counts['fetch_batches'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_count')
         counts['fetch_records'] = lab.value(coupon, 'mall_coupon_issue_fetch_records_sum')
+        counts.update(reconcile_scans(coupon))
         counts.update(read_counters(coupon, self.flags))
         counts['admission_linger'] = linger_observation(coupon, self.data['linger_ms'])
         for phase in ('admission', 'delivery'):

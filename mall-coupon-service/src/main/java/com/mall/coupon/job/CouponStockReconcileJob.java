@@ -11,6 +11,7 @@ import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
+import com.mall.coupon.service.impl.CouponClaimCountPages;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -50,6 +51,20 @@ public class CouponStockReconcileJob {
     private final BusinessMetrics businessMetrics;
     private final CouponIssueMapper issuance;
     private final long maxAutoFixDiff;
+    private final CouponClaimCountPages claimCounts;
+
+    public CouponStockReconcileJob(
+            CouponTemplateMapper templateMapper,
+            UserCouponMapper userCouponMapper,
+            StringRedisTemplate stringRedisTemplate,
+            RedissonClient redissonClient,
+            LuaScriptExecutor luaExecutor,
+            BusinessMetrics businessMetrics,
+            CouponIssueMapper issuance,
+            long maxAutoFixDiff) {
+        this(templateMapper, userCouponMapper, stringRedisTemplate, redissonClient, luaExecutor, businessMetrics,
+                issuance, maxAutoFixDiff, new CouponClaimCountPages(userCouponMapper));
+    }
 
     @Autowired
     public CouponStockReconcileJob(
@@ -60,7 +75,9 @@ public class CouponStockReconcileJob {
             LuaScriptExecutor luaExecutor,
             BusinessMetrics businessMetrics,
             CouponIssueMapper issuance,
-            @Value("${mall.coupon.reconcile-max-autofix-diff:50}") long maxAutoFixDiff) {
+            @Value("${mall.coupon.reconcile-max-autofix-diff:50}") long maxAutoFixDiff,
+            CouponClaimCountPages claimCounts) {
+        this.claimCounts = claimCounts;
         this.templateMapper = templateMapper;
         this.userCouponMapper = userCouponMapper;
         this.stringRedisTemplate = stringRedisTemplate;
@@ -323,38 +340,37 @@ public class CouponStockReconcileJob {
         String key = RedisKey.couponClaimHash(templateId);
         var hash = stringRedisTemplate.<String, String>opsForHash();
         while (true) {
-            var page = userCouponMapper.pageClaimCounts(templateId, after, SCAN_BATCH_SIZE);
-            if (page.isEmpty()) {
-                break;
-            }
-            List<String> users = page.stream().map(row -> row.get("userId").toString()).toList();
-            List<String> counts = hash.multiGet(key, users);
-            if (counts == null || counts.size() != page.size()) {
-                return false;
-            }
-            for (int i = 0; i < page.size(); i++) {
-                long expected = ((Number) page.get(i).get("cnt")).longValue();
-                String value = counts.get(i);
-                Long current = value == null ? Long.valueOf(0) : parseObservedStock(value);
-                if (current == null || current < 0) {
+            var page = claimCounts.read(templateId, after);
+            for (int start = 0; start < page.size(); start += SCAN_BATCH_SIZE) {
+                List<String> users = page.users(start, Math.min(start + SCAN_BATCH_SIZE, page.size()));
+                List<String> counts = hash.multiGet(key, users);
+                if (counts == null || counts.size() != users.size()) {
                     return false;
                 }
-                total += expected;
-                if (value != null) {
-                    foundUsers++;
-                }
-                if (current != expected) {
-                    remaining -= Math.abs(current - expected);
-                    if (remaining < 0) {
+                for (int i = 0; i < users.size(); i++) {
+                    long expected = page.count(start + i);
+                    String value = counts.get(i);
+                    Long current = value == null ? Long.valueOf(0) : parseObservedStock(value);
+                    if (current == null || current < 0 || expected > dbCount - total) {
                         return false;
                     }
-                    corrections.put(users.get(i), String.valueOf(expected));
+                    total += expected;
+                    if (value != null) {
+                        foundUsers++;
+                    }
+                    if (current != expected) {
+                        remaining -= Math.abs(current - expected);
+                        if (remaining < 0) {
+                            return false;
+                        }
+                        corrections.put(users.get(i), String.valueOf(expected));
+                    }
                 }
             }
-            if (page.size() < SCAN_BATCH_SIZE) {
+            after = page.next();
+            if (after == null) {
                 break;
             }
-            after = Long.valueOf(users.get(users.size() - 1));
         }
         if (total != dbCount) {
             return false;

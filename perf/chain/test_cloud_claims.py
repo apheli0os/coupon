@@ -10,6 +10,16 @@ class ClaimTest(unittest.TestCase):
         self.entries = [[1, 9, 105004, 105040], [2, 8, 128905, 130100]]
         self.row = dict(planned=2, launched=2, seconds=30, audited=True, stop='', failures={})
 
+    def test_scan_activity_is_measured_independently_of_claim_batches(self):
+        payload = ('mall_coupon_reconcile_page_seconds_count 3\n'
+                   'mall_coupon_reconcile_page_seconds_sum 0.003045\n'
+                   'mall_coupon_reconcile_scanned_users_total 559')
+        self.assertEqual(dict(reconcile_pages=3, reconcile_users=559, reconcile_read_us=3045),
+                         claims.reconcile_scans(payload))
+        for invalid in (payload.splitlines()[0], payload.replace('559', '-1'), payload.replace('0.003045', '-1')):
+            with self.assertRaises(RuntimeError):
+                claims.reconcile_scans(invalid)
+
     def test_window_and_confirmation_differ(self):
         self.assertTrue(claims.reconcile(1, self.row, self.driver, self.entries))
         self.assertEqual(self.row['window_accepts'], 2)
