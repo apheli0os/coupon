@@ -21,6 +21,7 @@ def validate(run, repo, branch, revision):
 
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
+    require(data.get('issuer_view') is (buckets == 2), 'Incorrect template view')
     require(data.get('issuer_span') == (4 if buckets == 2 else 0), 'Incorrect partition routing')
     require(data.get('issuer_producer_ms') == data.get('issuer_bound_producer_ms') == 20, 'Unverified producer delay')
     require(profile in ('64x128', '64x256', '128x256'), 'Unsupported issuer profile')
@@ -72,6 +73,8 @@ def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
                         and bool(count) == bool(records), 'Invalid credit batch shape')
             require(counters['credit_single_sum'] + counters['credit_mixed_sum'] >= total,
                     'Unverified confirmation batches')
+            require(counters.get('fresh_views', 0) >= counters['admission_count'] > 0,
+                    'Missing combined bucket reads')
             demand = total // 2
             require(row.get('bucket_counts') == [[i, demand, demand, demand] for i in range(2)]
                     and counters.get('ledger_bucket_reads') == counters.get('hits_batch_quota_read')

@@ -245,6 +245,27 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.verify_producer(value, 20)
 
+    def test_bucket_view_changes_neither_routing_nor_locking_mode(self):
+        env = dict(ISSUER_CONTROL='view', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                self.assertEqual(runner.data['issuer_view'], not reference)
+                self.assertEqual(runner.data['issuer_span'], 4)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.combined-bucket-view=true'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.combined-bucket-view=false'})
+        count = driver.fresh_views('mall_coupon_issue_ledger_bucket_fresh_total 10')
+        driver.verify_views(dict(fresh_views=count), True, 10)
+        for enabled, total in [(True, 9), (False, 1)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_views(dict(fresh_views=total), enabled, 10)
+        with self.assertRaises(RuntimeError):
+            driver.fresh_views('')
+
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
             subject = Mock(data={})
@@ -303,7 +324,7 @@ class ThreadComparisonTest(unittest.TestCase):
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, issuer_span=0, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, issuer_view=False, issuer_span=0, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,

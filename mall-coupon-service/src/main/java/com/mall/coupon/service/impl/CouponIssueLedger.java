@@ -68,6 +68,7 @@ public class CouponIssueLedger {
     private final boolean optimisticConfirm;
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
+    private boolean combinedBucketView;
     private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
     private Counter preflightFresh;
@@ -141,6 +142,8 @@ public class CouponIssueLedger {
         batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
         combinedPreflight = !sharded && batchQuotaRead
                 && environment.getProperty("mall.coupon.issue.combined-preflight", Boolean.class, false);
+        combinedBucketView = combinedPreflight
+                && environment.getProperty("mall.coupon.issue.combined-bucket-view", Boolean.class, false);
         registry.gauge("mall.coupon.issue.preflight.enabled", this, ledger -> ledger.preflightAvailable() ? 1 : 0);
     }
 
@@ -489,7 +492,10 @@ public class CouponIssueLedger {
             throw new RetryLockedAdmission();
         }
         metrics.observeTransactionTail("admission_locked");
-        var current = templates.findReadOnly(template);
+        var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+        boolean direct = preflightAvailable() && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
+        var view = direct && combinedBucketView && !lockBucketFirst ? batchStore.bucketView(template, buyers) : null;
+        var current = view == null ? templates.findReadOnly(template) : view.template();
         var now = LocalDateTime.now();
         var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
         if (unavailable != null) {
@@ -502,9 +508,12 @@ public class CouponIssueLedger {
             missing.keySet().forEach(key -> outcomes.put(key, new Outcome(null, new BizException(unavailable))));
             return 0;
         }
-        var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
-        boolean direct = preflightAvailable() && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
-        var issueRows = direct ? batchStore.bucketPositions(template, buyers) : issues.positions(template, buyers);
+        List<CouponIssueMapper.Position> issueRows;
+        if (view != null && !view.history()) {
+            issueRows = List.of();
+        } else {
+            issueRows = direct ? batchStore.bucketPositions(template, buyers) : issues.positions(template, buyers);
+        }
         if (direct) {
             recordQuotaRead();
         }

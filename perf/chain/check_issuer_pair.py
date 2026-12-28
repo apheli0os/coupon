@@ -10,10 +10,12 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
-    require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets') or buckets == 2)
+    require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
+    view = buckets == 2 and comparison != 'buckets' and control != 'view'
+    require(data.get('issuer_view') is view, 'Unexpected template view selection')
     span = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
     require(data['issuer_span'] == span, 'Unexpected partition block width')
     require(data.get('issuer_bound_producer_ms') == data.get('issuer_producer_ms') == (5 if control == 'producer' else 20),
@@ -44,6 +46,9 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             require(data['partitions'] == 8 and data['issue_workers'] == 2 and data['assignment'] == [4, 4],
                     'Unexpected assignment')
             counters = row['delta']
+            if row.get('qualified'):
+                require(counters['fresh_views'] >= counters['admission_count'] > 0 if view else counters['fresh_views'] == 0,
+                        'Missing template view evidence')
             require(counters['issuer_routed'] == (n if span else 0) and
                     counters['credit_single_sum'] + counters['credit_mixed_sum'] >= n, 'Missing routing evidence')
         require(row['audited'] and row['inventory'] == [row['planned'], n, n, n]

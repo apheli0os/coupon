@@ -11,7 +11,7 @@ class BenchmarkProofTest(unittest.TestCase):
         self.run = dict(event='workflow_dispatch', head_repository=dict(full_name='team/store'),
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
-        self.data = dict(revision=self.revision, buckets=1, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
+        self.data = dict(revision=self.revision, buckets=1, issuer_view=False, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
                              partition_bytes=[10000] * 8, bytes_per_replica=80000, total_bytes=240000),
@@ -69,20 +69,20 @@ class BenchmarkProofTest(unittest.TestCase):
 
     def test_two_buckets_must_balance_and_recheck_each_admission_batch(self):
         sample = deepcopy(self.data)
-        sample.update(buckets=2, issuer_span=4, partitions=8, assignment=[4, 4], issue_workers=2)
+        sample.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, assignment=[4, 4], issue_workers=2)
         for row in sample['stages']:
             n = row['planned']
             row['delta'].update(issuer_routed=n, credit_single_sum=n, credit_single_count=500,
                                 credit_mixed_count=0, credit_mixed_sum=0)
             row['bucket_counts'] = [[i, n//2, n//2, n//2] for i in range(2)]
             row['delta'].update(preflight_fresh=n, ledger_summaries=0,
-                                ledger_bucket_reads=n//40, hits_batch_quota_read=n//40)
+                                ledger_bucket_reads=n//40, hits_batch_quota_read=n//40, fresh_views=n//40)
         verify_sample(sample, self.revision, 2000, buckets=2)
         with self.assertRaises(ValueError):
             verify_sample(sample, self.revision, 2000)
         with self.assertRaises(ValueError):
             verify_sample(dict(sample, issuer_span=0), self.revision, 2000, buckets=2)
-        for field in ('ledger_bucket_reads', 'preflight_fresh', 'issuer_routed', 'credit_single_sum', 'credit_single_count'):
+        for field in ('fresh_views', 'ledger_bucket_reads', 'preflight_fresh', 'issuer_routed', 'credit_single_sum', 'credit_single_count'):
             altered = deepcopy(sample)
             if field == 'credit_single_count':
                 altered['stages'][1]['delta'][field] = 0

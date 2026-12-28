@@ -7,7 +7,7 @@ from check_issuer_pair import check_arm, compare
 class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
-        self.data = dict(revision=self.sha, buckets=1, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
+        self.data = dict(revision=self.sha, buckets=1, issuer_view=False, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
@@ -33,7 +33,7 @@ class IssuerPairTest(unittest.TestCase):
                 check_arm(arm, *args)
 
     def test_two_buckets_need_evidence_for_both_partitioning_arms(self):
-        self.data.update(buckets=2, issuer_span=4, partitions=8, issue_workers=2, assignment=[4, 4])
+        self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2, assignment=[4, 4])
         row = self.data['stages'][0]
         row['delta'] = dict(issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0)
         args = self.sha, 2250, 12, '64x256'

@@ -57,6 +57,7 @@ class IssuerCheckoutTest(unittest.TestCase):
                     self.assertIn('--mall.coupon.issue.bucket-count=2', options)
                     self.assertIn('--mall.coupon.issue.partition-by-bucket=true', options)
                     self.assertIn('--mall.coupon.issue.partitions-per-bucket=4', options)
+                    self.assertIn('--mall.coupon.issue.combined-bucket-view=true', options)
                 else:
                     self.assertEqual(lab.flags(service, 1, 1), options)
             with self.assertRaises(RuntimeError):

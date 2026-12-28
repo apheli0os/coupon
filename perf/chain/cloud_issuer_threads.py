@@ -125,10 +125,11 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
-    lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks') or buckets == 2), 'Invalid issuer bucket count')
+    lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
+    runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
     runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
@@ -147,6 +148,23 @@ def require_target(data, target):
                      and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
         lab.require(len(qualified) == 1 and qualified[0]['scheduled_within_500ms'] * 100 >= 99 * target * duration,
                     'Scheduled wallet objective missed')
+
+
+def view_option(enabled):
+    return '--mall.coupon.issue.combined-bucket-view=' + str(enabled).lower()
+
+
+def fresh_views(payload):
+    count = lab.value(payload, 'mall_coupon_issue_ledger_bucket_fresh_total')
+    lab.require(count is not None and count.is_integer() and count >= 0, 'Missing fresh bucket view counter')
+    return int(count)
+
+
+def verify_views(delta, enabled, minimum):
+    if enabled:
+        lab.require(delta['fresh_views'] >= minimum, 'Missing combined template and history check')
+    else:
+        lab.require(delta['fresh_views'] == 0, 'Unexpected combined template and history check')
 
 
 def producer_option(millis):
@@ -561,6 +579,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append(view_option(self.data['issuer_view']))
             options.append(producer_option(self.data['issuer_producer_ms']))
             options += routing_options(self.data['issuer_span'])
             options.append('--spring.kafka.producer.compression-type=' + self.data['issuer_codec'])
@@ -584,6 +603,7 @@ class ThreadExperiment(claims.ClaimRunner):
             self.data['issuer_bound_producer_ms'] = verify_producer(coupon, self.data['issuer_producer_ms'])
             counters.update(publisher_counters(coupon))
             if self.data['buckets'] == 2:
+                counters['fresh_views'] = fresh_views(coupon)
                 counters.update(credit_counters(coupon, self.data['issuer_span']))
             counters['delivery_reads'] = delivery_reads(coupon)
         if self.preflight_mode:
@@ -662,6 +682,8 @@ class ThreadExperiment(claims.ClaimRunner):
                     lab.require(0 <= row['delta']['admission_sum'] == row['accepted'] <= self.direct_batch * groups,
                                 'Admission batch counts do not match candidate width')
                 if self.data['buckets'] == 2:
+                    if not row['failures']:
+                        verify_views(row['delta'], self.data['issuer_view'], groups)
                     verify_routing(row['delta'], self.data['issuer_span'], row['delivered'])
                 verify_dispatch(row, True)
                 verify_publisher(row['delta'], row['accepted'])

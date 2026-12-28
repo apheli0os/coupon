@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
@@ -9,6 +10,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -25,6 +27,12 @@ import java.util.Optional;
 @Component
 @ConditionalOnProperty(name = "mall.coupon.issue.prepared-ledger", havingValue = "true")
 final class CouponIssueBatchStore {
+    record BucketView(CouponTemplate template, boolean history) { }
+
+    private static final BeanPropertyRowMapper<CouponTemplate> TEMPLATE =
+            new BeanPropertyRowMapper<>(CouponTemplate.class, true);
+    private static final String BUCKET_VIEW = "SELECT t.*, EXISTS (SELECT 1 FROM coupon_claim_issue "
+            + "WHERE template_id=? AND user_id IN ";
     private static final String SELECT = "SELECT " + CouponIssueMapper.FIELDS + " FROM coupon_claim_issue WHERE ";
     private static final String READ = SELECT + "template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
@@ -49,6 +57,7 @@ final class CouponIssueBatchStore {
     private final Counter confirmations;
     private final Counter deliveryReads;
     private final Counter bucketReads;
+    private final Counter freshBucketViews;
 
     CouponIssueBatchStore(DataSource source, MeterRegistry registry) {
         this.source = source;
@@ -59,6 +68,7 @@ final class CouponIssueBatchStore {
         confirmations = registry.counter("mall.coupon.issue.ledger.confirmations");
         deliveryReads = registry.counter("mall.coupon.issue.ledger.delivery.reads");
         bucketReads = registry.counter("mall.coupon.issue.ledger.bucket.reads");
+        freshBucketViews = registry.counter("mall.coupon.issue.ledger.bucket.fresh");
         registry.gauge("mall.coupon.issue.ledger.prepared", this, store -> store.enabled() ? 1 : 0);
     }
 
@@ -155,6 +165,36 @@ final class CouponIssueBatchStore {
         }
         CouponBatchJdbc.requireTransaction(source);
         return "(?" + ",?".repeat(ids.size() - 1) + ")";
+    }
+
+    BucketView bucketView(long template, List<Long> buyers) {
+        String sql = BUCKET_VIEW + parameters(buyers) + ") AS buyer_history FROM coupon_template t WHERE t.id=?";
+        return jdbc.query(sql, statement -> {
+            CouponBatchJdbc.requireBound(source, statement);
+            statement.setLong(1, template);
+            int index = 2;
+            for (long buyer : buyers) {
+                statement.setLong(index++, buyer);
+            }
+            statement.setLong(index, template);
+        }, rows -> {
+            if (!rows.next()) {
+                return new BucketView(null, false);
+            }
+            int history = rows.getInt("buyer_history");
+            if (rows.wasNull() || history < 0 || history > 1) {
+                throw new DataIntegrityViolationException("Missing bucket history marker");
+            }
+            var current = TEMPLATE.mapRow(rows, 0);
+            if (!Long.valueOf(template).equals(current.getId()) || rows.next()) {
+                throw new DataIntegrityViolationException("Unexpected bucket template");
+            }
+            if (history == 0) {
+                bucketReads.increment();
+                freshBucketViews.increment();
+            }
+            return new BucketView(current, history == 1);
+        });
     }
 
     List<Position> bucketPositions(long template, List<Long> buyers) {

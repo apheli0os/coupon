@@ -27,6 +27,7 @@ class IssuerCheckout(lab.Runner):
         self.data['issuer_sql'] = arm
         if arm == 'issued':
             self.data['buckets'] = buckets
+            self.data['issuer_view'] = buckets == 2
             self.data['issuer_span'] = 4 if buckets == 2 else 0
             self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
             self.data['issuer_initial_mib'] = 384
@@ -46,6 +47,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base.append(issuer.view_option(self.data.get('issuer_view', False)))
                 base.append(issuer.producer_option(issuer.ISSUER_PRODUCER_WAIT))
                 base += issuer.routing_options(self.data.get('issuer_span', 0))
                 base.append('--spring.kafka.producer.compression-type=lz4')
@@ -78,6 +80,7 @@ class IssuerCheckout(lab.Runner):
             self.data['issuer_bound_producer_ms'] = issuer.verify_producer(coupon, self.data['issuer_producer_ms'])
             counts.update(issuer.publisher_counters(coupon))
             if self.data['buckets'] == 2:
+                counts['fresh_views'] = issuer.fresh_views(coupon)
                 counts.update(issuer.credit_counters(coupon, self.data['issuer_span']))
             counts['delivery_reads'] = issuer.delivery_reads(coupon)
             counts.update(issuer.snapshot_counters(coupon, 'reuse'))
@@ -94,6 +97,7 @@ class IssuerCheckout(lab.Runner):
             verify_writes(row)
         if self.data.get('issuer_sql') == 'issued' and row['audit_passed']:
             if self.data['buckets'] == 2:
+                issuer.verify_views(row['delta'], self.data['issuer_view'], int(row['paid'] > 0))
                 issuer.verify_routing(row['delta'], self.data['issuer_span'], row['paid'])
             issuer.verify_publisher(row['delta'], row['paid'])
             lab.require(row['delta']['delivery_reads'] >= row['paid'], 'Unverified bound claim reads')

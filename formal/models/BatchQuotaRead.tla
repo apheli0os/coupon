@@ -91,6 +91,13 @@ BoundProofMatchesOriginal ==
         IN /\ BoundProof(ids) = filtered
            /\ (Cardinality(BoundProof(ids)) = Cardinality(ids)) = (ids \subseteq issued)
            /\ \A row \in BoundProof(ids) : row.buyer = Owner(row.claim) /\ row.key = Request(row.claim)
+BucketViewSafety ==
+    locked => \A users \in SUBSET Buyers :
+        LET hit == \E id \in issued : Owner(id) \in users
+            read == IF hit THEN BucketRows(users) ELSE {}
+        IN /\ read = BucketRows(users)
+           /\ (~hit => \A b \in users : Matching(b) = {} /\ MaxOrdinal(Owned(b)) = 0)
+           /\ (hit => \A b \in users : Owned(b) # {} => Selected(b))
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked
