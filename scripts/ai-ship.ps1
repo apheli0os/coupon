@@ -9,6 +9,7 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [switch]$MerchantDrain,
+    [switch]$CheckoutPaths,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -22,6 +23,12 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($CheckoutPaths -and (-not $BenchmarkOnly -or $MerchantDrain -or $WithTransactionChecks -or
+        $PSBoundParameters.ContainsKey('IssuerControl') -or $PSBoundParameters.ContainsKey('IssuerTarget') -or
+        $PSBoundParameters.ContainsKey('IssuerProfile') -or $PSBoundParameters.ContainsKey('IssuerBuckets') -or
+        $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
+    throw "Use -CheckoutPaths with -BenchmarkOnly and no other experiment settings."
 }
 if ($WithTransactionChecks -and (-not $BenchmarkOnly -or $MerchantDrain -or $IssuerControl -ne 'wallet')) {
     throw "The protected wallet and admission companion requires a wallet-only comparison on a benchmark branch."
@@ -219,6 +226,12 @@ try {
         $publishedHead = git rev-parse HEAD
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
+        }
+        if ($CheckoutPaths) {
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=checkout-paths
+            if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested hosted direct and protected checkout for $publishedHead. No PR opened."
+            return
         }
         if ($MerchantDrain) {
             gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=merchant-drain

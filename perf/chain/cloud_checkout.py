@@ -545,6 +545,7 @@ class Runner:
         self.compilation = compilation_flags(mode)
         self.data.update(java='17', processors_per_service=2, workload=mode, application_compilation_flags=self.compilation)
         self.apps = {}
+        self.ports = PORTS
         self.profiling = mode in ('profile', 'paired', 'split', *PAYMENT_RUNS) and mode != 'payment-paired'
         self.measure_stages = self.profiling or mode in GATEWAY_RUNS or mode == 'payment-paired'
         self.data['creation_pair'] = mode == 'creation-pair'
@@ -579,6 +580,8 @@ class Runner:
 
     def save(self):
         output = OUTPUT.with_name('checkout-control.json') if self.data['workload'] in ('priority-control', 'efficiency-control') else OUTPUT
+        if self.data.get('route') == 'direct':
+            output = OUTPUT.with_name('checkout-direct.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -660,11 +663,11 @@ class Runner:
             settings.write_text(profile.PROFILE, encoding='utf8')
             recording = [f'-XX:StartFlightRecording=name=checkout,settings={settings},maxsize=64m']
         self.app_environment = env
-        for service, port in PORTS.items():
+        for service, port in self.ports.items():
             self.start_service(service, service, port, recording)
             if service == 'order' and self.data['workload'] == 'replica':
                 self.start_service('order', 'second', PEER_PORT, [])
-        self.phase('gateway, delivery and replication guards')
+        self.phase('delivery and replication guards')
         until(self.ready, 105, 'Application protection not ready')
 
     def service_options(self, service, name, port):
@@ -793,14 +796,24 @@ class Runner:
         self.data['diagnostics'] = errors
         self.save()
 
-    def counters(self):
-        raw = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_data_written')")
-        counts = {line.split()[0]: int(line.split()[1]) for line in raw.splitlines()}
+    def gateway_counters(self):
+        counts = {}
         gateway = fetch(PORTS['gateway'], 'prometheus')
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
         counts.update(result_counters(gateway))
         counts.update(priority_counters(gateway, self.data['workload']))
+        for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
+            for reason in ('concurrency', 'backlog'):
+                val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
+                require(val is not None, 'Missing gateway rejection counter ' + route)
+                counts[route + '_' + reason] = int(val)
+        return counts
+
+    def counters(self):
+        raw = self.sql("SHOW GLOBAL STATUS WHERE Variable_name IN ('Innodb_row_lock_waits','Innodb_row_lock_time','Innodb_data_written')")
+        counts = {line.split()[0]: int(line.split()[1]) for line in raw.splitlines()}
+        counts.update(self.gateway_counters())
         if self.data['creation_pair'] or self.data['delivery_pair']:
             seckill = fetch(PORTS['seckill'], 'prometheus')
             for outcome in ('direct', 'signalled', 'timeout', 'skipped'):
@@ -829,11 +842,6 @@ class Runner:
                 observed = value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
                 require(observed is not None, 'Missing coupon receipt observation counter')
                 counts['delivery_' + outcome] = int(observed)
-        for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
-            for reason in ('concurrency', 'backlog'):
-                val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
-                require(val is not None, 'Missing gateway rejection counter ' + route)
-                counts[route + '_' + reason] = int(val)
         for member, port in order_members(self.apps).items():
             part = self.order_counters(port)
             for key, counter in part.items():
@@ -884,7 +892,7 @@ class Runner:
         return ticks
 
     def read_timers(self):
-        return {app: profile.timer_snapshot(fetch(port, 'prometheus')) for app, port in PORTS.items()}
+        return {app: profile.timer_snapshot(fetch(port, 'prometheus')) for app, port in self.ports.items()}
 
     def driver_environment(self):
         return dict(GITHUB_ACTIONS='true', JWT_SECRET=self.jwt, PATH=os.environ['PATH'],
@@ -947,6 +955,11 @@ class Runner:
                 sample.setdefault('jfr', {}).setdefault(app, {}).setdefault(category, {})[label] = int(value)
             self.save()
 
+    def delivery_sample(self, elapsed=None):
+        gauge = fetch(PORTS['gateway'], 'prometheus')
+        lag = value(gauge, 'mall_gateway_adaptive_kafka_lag')
+        return lag, sample_routes(gauge, elapsed) if elapsed is not None else None
+
     def run_driver(self, first, rate, seconds, prepared=None):
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as payload:
             scope = 'bound-payment' if prepared is not None else 'journey'
@@ -975,9 +988,8 @@ class Runner:
                         self.check_apps()
                         require(time.monotonic() - started < seconds + 125, 'Buyer deadline exceeded')
                         try:
-                            gauge = fetch(PORTS['gateway'], 'prometheus')
-                            lag = value(gauge, 'mall_gateway_adaptive_kafka_lag')
-                            pressure.append(sample_routes(gauge, time.monotonic() - started))
+                            lag, sample = self.delivery_sample(time.monotonic() - started)
+                            pressure.append(sample)
                             if lag is None or lag < 0:
                                 unavailable += 1
                             else:
@@ -1011,7 +1023,7 @@ class Runner:
             result['scheduler'] = {app: profile.schedule_delta(sched_before[app], profile.scheduler(proc.pid))
                                    for app, proc in self.apps.items()}
             timer_after = self.read_timers()
-            result['timers'] = {app: profile.timer_delta(timer_before[app], timer_after[app]) for app in PORTS}
+            result['timers'] = {app: profile.timer_delta(timer_before[app], timer_after[app]) for app in self.ports}
             result['sql_statements'] = profile.statement_delta(sql_before, profile.statement_snapshot(self.sql))
         result['host_cpu'] = profile.cpu_breakdown(ticks, end_ticks)
         result['mean_service_cores'] = {k: round((t - service_start[k]) / os.sysconf('SC_CLK_TCK') / elapsed, 3)
@@ -1205,7 +1217,8 @@ class Runner:
         delta = {k: after[k] - v for k, v in before.items()}
         row['delta'] = delta
         row['result_503'] = result_evidence(row)
-        verify_gateway_observation(row, self.data['workload'])
+        if self.data['gateway_observation']:
+            verify_gateway_observation(row, self.data['workload'])
         if self.data['creation_pair']:
             verify_creation_pair(row)
         if self.data['delivery_pair']:
@@ -1266,8 +1279,7 @@ class Runner:
             before = cpu_ticks()
             time.sleep(2)
             after = cpu_ticks()
-            gateway = fetch(PORTS['gateway'], 'prometheus')
-            lag = value(gateway, 'mall_gateway_adaptive_kafka_lag')
+            lag, _ = self.delivery_sample()
             busy = busy_pct(before, after)
             samples.append(dict(lag=lag, busy=busy))
             self.data.setdefault('drain_samples', {})[source] = samples
@@ -1279,6 +1291,10 @@ class Runner:
                 return
         raise RuntimeError('Warmup did not drain')
 
+    def schedule(self):
+        mode = self.data['workload']
+        return boot_plan(mode) + probe_plan(mode)
+
     def run(self):
         mode = self.data['workload']
         self.phase('isolated listener preflight')
@@ -1286,14 +1302,15 @@ class Runner:
         check_lab_ports(LAB_PORTS, ephemeral, check_loopback)
         self.dependencies()
         self.launch()
-        schedule = boot_plan(mode) + probe_plan(mode)
+        schedule = self.schedule()
         if mode == 'target':
             self.data['objective'] = evaluate_goal([])
         for index, step in enumerate(schedule):
             if mode == 'target' and step[1] > RATES[-1]:
                 require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient space before high input')
             row = self.measure(index, *step)
-            if row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']:
+            if (row['status'] != 'completed' or row['late'] or row['dropped'] or row['missed_lag_samples']
+                    or row.get('delivery_overdue_samples')):
                 break
             if row['kind'] in ('probe', 'conditioning', 'primer') and not row['steady']['eligible']:
                 break
@@ -1563,7 +1580,8 @@ def reconcile_postings(row, matched, receipts):
 def eligible(row):
     return (row['kind'] == 'probe' and row['status'] == 'completed' and row['steady']['eligible']
             and row['expiry_confirmed'] and row['audit_passed'] and row['template_closed']
-            and not row['missed_lag_samples'] and row['paid'] == row['planned'] == row['verified_payments']
+            and not row['missed_lag_samples'] and not row.get('delivery_overdue_samples')
+            and row['paid'] == row['planned'] == row['verified_payments']
             and row['steady']['effective_inflight'] is not None)
 
 
@@ -1591,8 +1609,9 @@ def stage_summary(row):
                 receipt_signals={k: row['delta']['signal_' + k] for k in SIGNAL_REASONS
                                  if 'signal_' + k in row.get('delta', {})},
                 pay_rejected=row.get('delta', {}).get('order-confirmed-pay_concurrency'),
-                intake_rejected=sum(row.get('delta', {}).get(route + '_priority_shed', 0)
-                                    for route in ('coupon-claim', 'seckill-buy')),
+                intake_rejected=(sum(row.get('delta', {}).get(route + '_priority_shed', 0)
+                                     for route in ('coupon-claim', 'seckill-buy'))
+                                 if 'order-confirmed-pay_concurrency' in row.get('delta', {}) else None),
                 seconds=steady.get('steady_seconds'), calls=steady.get('http_calls'), completions=steady.get('paid'),
                 http_qps=steady.get('http_qps'), paid_tps=steady.get('paid_tps'),
                 net=steady.get('net_backlog'), inflight=steady.get('effective_inflight'),
@@ -1605,7 +1624,7 @@ def publish_summary(data):
     rows = [stage_summary(row) for row in data['stages']]
     header = ['scope', 'input', 'planned', 'launched', 'paid', 'posted', 'seconds', 'http_qps', 'paid_tps',
               'inflight', 'p99_ms', 'pay_rejected', 'intake_rejected', 'net', 'accepted']
-    lines = ['### Checkout stages', '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
+    lines = ['### Checkout stages' + (' · ' + data['route'] if 'route' in data else ''), '', '| Stage | ' + ' | '.join(header) + ' |', '| --- |' + ' ---: |' * len(header)]
     for row in rows:
         print('Checkout summary ' + json.dumps(row, allow_nan=False))
         cells = [str(row[key]) if row[key] is not None else 'n/a' for key in header]

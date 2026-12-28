@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { pathPort, countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
@@ -9,6 +9,26 @@ test('result failures are independent of the first failed step for a buyer', () 
     countResultFailure(result, 'claim', code);
   }
   assert.deepEqual(result, { client_result_503: 3, failures: { claim_timeout: 1 } });
+});
+
+test('direct checkout is limited to three hosted loopback services', () => {
+  const env = { CHECKOUT_ROUTE: 'direct', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    RUNNER_OS: 'Linux', CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180' };
+  for (const [path, destination] of [['/api/coupon/quote', 23181], ['/api/coupon/templates/7/terminate', 23181],
+    ['/api/seckill/9/buy?receiptVersion=2', 23182], ['/api/orders/9/pay-confirmed', 23183],
+    ['/api/orders/9/payment?awaitPosting=true', 23183]]) {
+    assert.equal(pathPort(path, env, 23180), destination);
+    assert.equal(pathPort(path, { CHECKOUT_ROUTE: 'gateway' }, 24180), 24180);
+    assert.equal(pathPort(path, {}, 23181), 23181);
+  }
+  for (const key of Object.keys(env)) {
+    if (key !== 'CHECKOUT_ROUTE') assert.throws(() => pathPort('/api/orders', { ...env, [key]: '' }, 23180));
+  }
+  for (const path of ['https://example.org', '/api/coupon/../orders', '/api/ordersX', '/api//orders', '/actuator']) {
+    assert.throws(() => pathPort(path, env, 23180), /direct_path/);
+  }
+  assert.throws(() => pathPort('/api/orders', { ...env, CLAIM_DIRECT: 'true' }, 23180));
+  assert.throws(() => pathPort('/api/orders', { CHECKOUT_ROUTE: 'other' }, 23180));
 });
 
 function mockPayment(merchantStatus, change = {}) {

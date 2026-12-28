@@ -8,6 +8,25 @@ const directClaim = process.env.CLAIM_DIRECT === 'true' && process.env.GITHUB_AC
   process.env.RUNNER_ENVIRONMENT === 'github-hosted' && process.env.CLAIM_CAPACITY_RUN === 'true';
 const port = directClaim ? gatewayPort + 1 : gatewayPort;
 const target = process.env.CHECKOUT_SCALE === 'true';
+
+const destinations = new Map([['coupon', 23181], ['seckill', 23182], ['orders', 23183]]);
+
+function pathPort(path, env, fallback) {
+  if (env.CHECKOUT_ROUTE !== 'direct') {
+    if (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway') throw new Error('checkout_route');
+    return fallback;
+  }
+  if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux'
+      || env.CHECKOUT_SCALE !== 'true' || env.CLAIM_DIRECT === 'true'
+      || env.CHECKOUT_SECOND_STACK !== 'false' || env.CHECKOUT_GATEWAY_PORT !== '23180') {
+    throw new Error('direct_scope');
+  }
+  const route = path.split('?', 1)[0];
+  if (!/^\/api\/[a-z0-9/-]+$/.test(route) || route.includes('//')) throw new Error('direct_path');
+  const destination = destinations.get(route.split('/')[2]);
+  if (!destination) throw new Error('direct_path');
+  return destination;
+}
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
 const id = v => typeof v === 'string' && /^[1-9]\d{0,18}$/.test(v);
@@ -41,7 +60,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
   }
   return new Promise((resolve, reject) => {
     let responseStarted = false;
-    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent: trial?.agent ?? agent,
+    const req = http.request({ hostname: '127.0.0.1', port: pathPort(path, process.env, port), path, method, headers, agent: trial?.agent ?? agent,
       signal: AbortSignal.timeout(3000) }, res => {
       responseStarted = true;
       let text = '';
@@ -681,4 +700,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { port, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
