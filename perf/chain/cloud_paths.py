@@ -246,6 +246,21 @@ def capture_evidence(row, enabled):
     return result
 
 
+def notification_evidence(row, coverage):
+    lab.verify_coupon_groups(row, coverage)
+    result = profile_evidence(row)
+    delta = row['delta']
+    result.update(lookups=row['requests'].get('receipt', 0),
+                  retried=sum(group['retried'] for group in row['delivery_groups'].values()),
+                  extended=delta['grace_extended'], confirmed=delta['grace_delivered'],
+                  timed_out=delta['delivery_timeout'], saturated=delta['signal_saturated'],
+                  late_near=delta['signal_late_near'], late_far=delta['signal_late_far'],
+                  claim_rejected=delta['coupon-claim_concurrency'],
+                  ready_p99=row['latency_ms'].get('ready', {}).get('p99'),
+                  claim_p99=row['latency_ms'].get('claim', {}).get('p99'))
+    return result
+
+
 def compare_profiles(control, candidate):
     keys = ('revision', 'experiment', 'workload', 'cpu_set', 'mode', 'durability', 'services',
             'observed_limits', 'partitions', 'buckets', 'guarded_capture_percent', 'payment_priority',
@@ -253,16 +268,22 @@ def compare_profiles(control, candidate):
             'first_coupon_read_ms', 'gateway_observation', 'identity_reuse', 'combined_quota')
     dispatch = control['experiment'] == 'checkout-dispatch'
     capture = control['experiment'] == 'checkout-capture'
-    require(control['phase'] == 'checkout path reconciled' and (capture or dispatch or control['experiment'] == 'checkout-tuned')
+    notify = control['experiment'] == 'checkout-notify'
+    require(control['phase'] == 'checkout path reconciled'
+            and (notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
     for subject, second in ((control, False), (candidate, True)):
-        tuned = not capture and (second or dispatch)
+        tuned = not (capture or notify) and (second or dispatch)
         require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
                 and subject['second_stack'] == second
                 and subject['local_session_state'] == subject['optimized_pricing'] == tuned
                 and subject['merchant_batch_limit'] == (16 if tuned else 8)
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
                 and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
+        if notify:
+            require(subject['grace_coverage'] == (100 if second else 50)
+                    and subject['coupon_trial'] and subject['await_delivery'] and not subject['creation_pair']
+                    and subject['first_coupon_read_ms'] == 400, 'Inconsistent notification settings')
         if capture:
             require(subject['guarded_batches'] == second and subject['guarded_capture_percent'] == 100
                     and subject['await_posting'] and subject['merge_merchant_poll'], 'Inconsistent capture settings')
@@ -274,7 +295,10 @@ def compare_profiles(control, candidate):
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
-        if capture:
+        if notify:
+            comparison.append(dict(rate=rate, seconds=seconds, reference=notification_evidence(a, 50),
+                                   tuned=notification_evidence(b, 100)))
+        elif capture:
             comparison.append(dict(rate=rate, seconds=seconds, reference=capture_evidence(a, False),
                                    tuned=capture_evidence(b, True)))
         else:
@@ -325,7 +349,9 @@ class PathRunner(lab.Runner):
         self.hotspots = experiment == 'checkout-hotspots'
         require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
         self.capture_trial = experiment == 'checkout-capture'
-        self.profile_trial = self.capture_trial or self.dispatch_trial or self.hotspots or experiment == 'checkout-tuned'
+        self.notify_trial = experiment == 'checkout-notify'
+        self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
+                                            'checkout-hotspots', 'checkout-notify')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -351,7 +377,9 @@ class PathRunner(lab.Runner):
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
         self.data['services'] = sorted(self.ports)
-        tuned = not self.capture_trial and (self.dispatch_trial or lab.SECOND_STACK)
+        tuned = not (self.capture_trial or self.notify_trial) and (self.dispatch_trial or lab.SECOND_STACK)
+        if self.notify_trial:
+            self.data['grace_coverage'] = 100 if lab.SECOND_STACK else 50
         if self.capture_trial:
             self.data['guarded_batches'] = lab.SECOND_STACK
         if self.jdbc_trial:
@@ -407,7 +435,7 @@ class PathRunner(lab.Runner):
             require(options.count(reference) == 1, 'Unexpected dispatch settings')
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
         if self.data['coupon_trial'] and service == 'coupon':
-            options.append('--mall.coupon.issue.delivery-grace-percent=50')
+            options.append('--mall.coupon.issue.delivery-grace-percent=' + str(self.data.get('grace_coverage', 50)))
         return options
 
     def launch(self):
@@ -497,6 +525,7 @@ class PathRunner(lab.Runner):
     def driver_environment(self):
         env = super().driver_environment()
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
+                   CHECKOUT_GRACE_PERCENT=str(self.data.get('grace_coverage', 50)),
                    CHECKOUT_ORDER_WAIT_TRIAL=str(self.data['order_wait_trial']).lower(),
                    CHECKOUT_ROUTE=self.data['route'], RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'],
                    RUNNER_OS=os.environ['RUNNER_OS'])

@@ -460,9 +460,10 @@ function deliveryPlan(env, large, percent) {
   return 'coupon';
 }
 
-function gracePolicy(buyer) {
+function gracePolicy(buyer, coverage = 50) {
   if (!Number.isSafeInteger(buyer) || buyer < 1) throw new Error('invalid_buyer');
-  return buyer % 100 * 37 % 100 < 50 ? 'extended' : 'standard';
+  if (coverage !== 50 && coverage !== 100) throw new Error('invalid_grace_coverage');
+  return buyer % 100 * 37 % 100 < coverage ? 'extended' : 'standard';
 }
 
 function graceTrials() {
@@ -515,6 +516,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (creation && prepared) throw new Error('invalid_creation_setup');
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
+  const coverage = Number(process.env.CHECKOUT_GRACE_PERCENT ?? 50);
+  if (coverage !== 50 && (coverage !== 100 || !couponTrial || creation || process.env.CHECKOUT_ROUTE !== 'gateway')) {
+    throw new Error('invalid_grace_coverage');
+  }
   const grace = delivery === 'off' ? null : graceTrials();
   if (couponTrial) result.creation_wait_reads = 0;
   const cells = couponTrial && creation && process.env.CHECKOUT_ROUTE === 'gateway' ? readinessTrials() : null;
@@ -536,7 +541,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
-    const couponMode = grace ? gracePolicy(user) : null;
+    const couponMode = grace ? gracePolicy(user, coverage) : null;
     const enrollment = grace?.[couponMode];
     if (enrollment) enrollment.launched++;
     let lookups = 0;

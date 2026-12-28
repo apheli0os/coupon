@@ -375,6 +375,60 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paths.capture_evidence(dict(row, delta=changed), False)
 
+    def test_notification_coverage_keeps_deadlines_and_the_reference_transaction_path(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-notify', False)
+        reference = self.runner('gateway', 'checkout-tuned', False)
+        for second, percent in ((False, 50), (True, 100)):
+            runner = self.runner('gateway', 'checkout-notify', second)
+            self.assertEqual(reference.schedule(), runner.schedule())
+            self.assertEqual(str(percent), runner.driver_environment()['CHECKOUT_GRACE_PERCENT'])
+            self.assertFalse(runner.profiling or runner.data['creation_pair'])
+            for name, port in runner.ports.items():
+                options = reference.service_options(name, name, port)
+                if name == 'coupon':
+                    key = '--mall.coupon.issue.delivery-grace-percent='
+                    options[options.index(key + '50')] = key + str(percent)
+                self.assertEqual(options, runner.service_options(name, name, port))
+                self.assertEqual(lab.pricing_flags(name, 'target', profile=reference.data),
+                                 lab.pricing_flags(name, 'target', profile=runner.data))
+
+    def test_notification_assignment_and_actual_extended_slots_are_distinct(self):
+        def cohort(count):
+            return dict(launched=count, paid=count, retried=0, lookups=0,
+                        checkout_ms=dict(count=count), coupon_ms=dict(count=count))
+
+        def row(percent):
+            return dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                        launched=600, status='completed', paid=600, verified_payments=600,
+                        expiry_confirmed=True, audit_passed=True, template_closed=True, missed_lag_samples=0,
+                        delivery_groups=dict(standard=cohort(600 - 6 * percent), extended=cohort(6 * percent)),
+                        consumer_seconds=30, consumer_activity=dict(legacy=dict(fetch=45), sql=dict(fetch=40)),
+                        buyer_outcomes=dict(paid=600), latency_ms=dict(ready=dict(p99=411)),
+                        steady=dict(eligible=True, effective_inflight=10, paid_tps=20), requests={},
+                        delta=dict(poll_calls=550, bulk_orders=100, hits_batch_quota_read=0, hits_optimistic_confirm=0,
+                                   grace_extended=209, grace_delivered=209, grace_selected=6 * percent,
+                                   delivery_timeout=0, signal_saturated=0, signal_late_near=0, signal_late_far=0,
+                                   **{'order-confirmed-pay_concurrency': 0, 'coupon-claim_concurrency': 0}),
+                        sql_statements={}, including_tail_tps=19)
+
+        a, b = [self.runner('gateway', 'checkout-notify', second).data for second in (False, True)]
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={},
+                        stages=[row(data['grace_coverage'])])
+        comparison, = paths.compare_profiles(a, b)
+        self.assertEqual(209, comparison['tuned']['extended'])
+        self.assertEqual(411, comparison['reference']['ready_p99'])
+        for change in (dict(grace_coverage=50), dict(stages=[row(50)]), dict(first_coupon_read_ms=800)):
+            with self.assertRaises(RuntimeError):
+                paths.compare_profiles(a, dict(b, **change))
+        incomplete = row(100)
+        incomplete['delta']['grace_selected'] -= 1
+        with self.assertRaises(RuntimeError):
+            lab.verify_coupon_groups(incomplete, 100)
+        with self.assertRaises(RuntimeError):
+            lab.verify_coupon_groups(row(100), 101)
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)

@@ -590,7 +590,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -848,7 +848,9 @@ class Runner:
                 require(hits is not None, 'Missing coupon optimization counter')
                 counts['hits_' + path] = int(hits)
         if self.data['delivery_pair'] or self.data.get('coupon_trial'):
-            require(value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 50, 'Unexpected delivery grace rollout')
+            expected = self.data.get('grace_coverage', 50)
+            require(expected in (50, 100) and value(coupon, 'mall_coupon_issue_receipt_grace_percent') == expected,
+                    'Unexpected delivery grace rollout')
             for result in ('selected', 'extended', 'delivered'):
                 count = value(coupon, 'mall_coupon_issue_receipt_grace_' + result + '_total')
                 require(count is not None and count >= 0, 'Missing delivery grace observation')
@@ -1244,7 +1246,7 @@ class Runner:
         if self.data['delivery_pair']:
             verify_delivery_pair(row)
         elif self.data.get('coupon_trial'):
-            verify_coupon_groups(row)
+            verify_coupon_groups(row, self.data.get('grace_coverage', 50))
             if self.data['creation_pair']:
                 verify_readiness_groups(row)
                 if self.data.get('order_wait_trial'):
@@ -1422,8 +1424,12 @@ def capture_percent(mode):
     return 50 if mode == 'split' else 0
 
 
-def verify_coupon_groups(row):
+def verify_coupon_groups(row, coverage=50):
+    require(coverage in (50, 100), 'Unknown notification rollout')
     arms = row['delivery_groups']
+    if coverage == 100:
+        require(arms['standard']['launched'] == arms['standard']['lookups'] == 0,
+                'Unexpected standard arm in full notification trial')
     require(set(arms) == {'standard', 'extended'}, 'Missing delivery comparison')
     for field in ('launched', 'paid'):
         require(sum(arm[field] for arm in arms.values()) == row[field], 'Delivery cohort count mismatch')
@@ -1434,7 +1440,7 @@ def verify_coupon_groups(row):
                 'Inconsistent delivery samples')
     if row['paid'] == row['planned']:
         delta = row['delta']
-        expected = sum(uid % 100 * 37 % 100 < 50 for uid in range(row['first'], row['first'] + row['planned']))
+        expected = sum(uid % 100 * 37 % 100 < coverage for uid in range(row['first'], row['first'] + row['planned']))
         require(0 <= delta['grace_delivered'] <= delta['grace_extended'] <= delta['grace_selected']
                 == arms['extended']['paid'] == expected, 'Unverified delivery grace assignments')
 

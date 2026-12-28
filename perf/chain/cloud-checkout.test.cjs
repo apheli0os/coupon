@@ -180,6 +180,22 @@ test('only the combined experiment couples order notification to coupon timing',
   }
 });
 
+test('full notification coverage leaves the standard arm empty and preserves attempt counts', () => {
+  const trials = graceTrials();
+  for (let buyer = 510000000; buyer < 510000400; buyer++) {
+    assert.equal(gracePolicy(buyer, 50), gracePolicy(buyer));
+    const arm = trials[gracePolicy(buyer, 100)];
+    arm.launched++;
+    arm.lookups += buyer % 3;
+  }
+  const summary = graceSummary(trials);
+  assert.equal(summary.standard.launched, 0);
+  assert.equal(summary.standard.checkout_ms, null);
+  assert.equal(summary.extended.launched, 400);
+  assert.equal(summary.extended.lookups, 399);
+  for (const value of [0, 1, 99, 101, NaN]) assert.throws(() => gracePolicy(10, value), /invalid_grace_coverage/);
+});
+
 test('coupon grace arms account separately for read attempts and original buyer completions', () => {
   const sample = graceTrials();
   const perLane = Array(8).fill(0);
