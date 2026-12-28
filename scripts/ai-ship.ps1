@@ -17,6 +17,7 @@ param(
     [switch]$BackgroundFetch,
     [switch]$JdbcSession,
     [switch]$ProtectedProfile,
+    [switch]$DispatchLinger,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -33,6 +34,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($DispatchLinger -and -not $ProtectedProfile) {
+    throw "The dispatch comparison requires -CheckoutPaths -ProtectedProfile."
 }
 if ($ProtectedProfile -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness -or $BackgroundFetch -or $JdbcSession)) {
     throw "The protected profile requires -CheckoutPaths alone."
@@ -256,7 +260,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($ProtectedProfile) {
+            $pathMode = if ($DispatchLinger) {
+                'checkout-dispatch'
+            } elseif ($ProtectedProfile) {
                 'checkout-tuned'
             } elseif ($JdbcSession) {
                 'checkout-jdbc'

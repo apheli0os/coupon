@@ -207,6 +207,60 @@ class PathTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 paths.compare_profiles(a, dict(b, **change))
 
+    def test_dispatch_changes_only_the_dedicated_producer_and_checks_the_live_setting(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-dispatch', False)
+        for second, linger in ((False, 1), (True, 48)):
+            runner = self.runner('gateway', 'checkout-dispatch', second)
+            settings = self.runner('gateway', 'checkout-tuned', True)
+            self.assertEqual(runner.schedule(), settings.schedule())
+            self.assertEqual(linger, runner.data['capture_linger_ms'])
+            for role, port in runner.ports.items():
+                reference = settings.service_options(role, role, port)
+                candidate = runner.service_options(role, role, port)
+                if role == 'order':
+                    reference[reference.index('--mall.order.payment.capture-linger-ms=1')] = (
+                        '--mall.order.payment.capture-linger-ms=' + str(linger))
+                self.assertEqual(reference, candidate)
+                self.assertEqual(lab.pricing_flags(role, 'target', profile=settings.data),
+                                 lab.pricing_flags(role, 'target', profile=runner.data))
+            payload = 'mall_order_payment_merchant_batch_limit 16\nmall_order_payment_dispatch_linger_ms '
+            with self.assertRaisesRegex(RuntimeError, 'dispatch linger'):
+                runner.observed_order_counters(payload + '0')
+            with patch('cloud_background.counters', return_value={'tag': 1}):
+                self.assertEqual({'tag': 1}, runner.observed_order_counters(payload + str(linger)))
+
+    def test_dispatch_evidence_distinguishes_replay_from_unique_merchant_postings(self):
+        a, b = [self.runner('gateway', 'checkout-dispatch', arm).data for arm in (False, True)]
+        row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                   status='completed', paid=600, verified_payments=600, expiry_confirmed=True,
+                   audit_passed=True, template_closed=True, missed_lag_samples=0, consumer_seconds=30,
+                   consumer_activity=dict(legacy=dict(fetch=45), sql=dict(fetch=40)),
+                   buyer_outcomes=dict(paid=600), latency_ms=dict(posting=dict(p99=85)),
+                   requests=dict(payment_lookup=601), steady=dict(eligible=True, effective_inflight=13, paid_tps=20),
+                   delta=dict(poll_calls=300, poll_records=603, poll_merged=210, bulk_orders=500, read_timeout=1,
+                              hits_batch_quota_read=40, hits_optimistic_confirm=30, **{'order-confirmed-pay_concurrency': 0}),
+                   timers=dict(order=dict(mall_order_payment_merchant_transaction=dict(count=301))),
+                   sql_statements={'mall_order:INSERT:order_payment_ledger': dict(count=299)}, including_tail_tps=19)
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        observed, = paths.compare_profiles(a, b)
+        self.assertEqual(600, observed['tuned']['paid'])
+        self.assertEqual(2.01, observed['reference']['records_per_poll'])
+        self.assertEqual(301, observed['tuned']['transactions'])
+        self.assertEqual(299, observed['tuned']['ledger_inserts'])
+        self.assertEqual(85, observed['tuned']['posting_p99'])
+        for change in (dict(capture_linger_ms=1), dict(merge_merchant_poll=False), dict(optimized_pricing=False),
+                       dict(await_posting=False), dict(stages=[dict(row, timers=dict(order={}))])):
+            with self.assertRaises(RuntimeError):
+                paths.compare_profiles(a, dict(b, **change))
+        for change in (dict(poll_records=599), dict(poll_merged=301), dict(poll_calls=0)):
+            with self.assertRaises(RuntimeError):
+                paths.dispatch_evidence(dict(row, delta=dict(row['delta'], **change)))
+        empty = dict(row, status='incomplete', paid=0, timers=dict(order={}),
+                     delta=dict(row['delta'], poll_records=0, poll_calls=0, poll_merged=0))
+        self.assertIsNone(paths.dispatch_evidence(empty)['records_per_poll'])
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)
