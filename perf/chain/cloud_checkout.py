@@ -555,6 +555,7 @@ class Runner:
         self.data['page_reads'] = mode in PAGE_RUNS
         self.data['optimized_pricing'] = mode in OPTIMIZED_PRICING_RUNS
         self.data['outbox_wake_delay_ms'] = outbox_wake_delay_ms(mode)
+        self.gateway_mode = mode
         self.data['payment_priority'] = PRIORITY_RUNS.get(mode, 'off')
         self.data['identity_reuse'] = mode in REUSE_RUNS
         self.data['combined_quota'] = mode in QUOTA_RUNS
@@ -582,6 +583,8 @@ class Runner:
         output = OUTPUT.with_name('checkout-control.json') if self.data['workload'] in ('priority-control', 'efficiency-control') else OUTPUT
         if self.data.get('route') == 'direct':
             output = OUTPUT.with_name('checkout-direct.json')
+        elif self.data.get('experiment') == 'checkout-intake' and not self.data['second_stack']:
+            output = OUTPUT.with_name('checkout-shadow.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -691,7 +694,7 @@ class Runner:
         if service == 'coupon' and self.data['await_delivery']:
             options.append('--mall.coupon.issue.await-delivery=true')
         if service == 'gateway':
-            options.extend(gateway_flags(self.data['workload']))
+            options.extend(gateway_flags(self.gateway_mode))
         if service == 'order':
             options.append('--mall.order.payment.guarded-capture-percent=' + str(self.data['guarded_capture_percent']))
             options.append('--mall.order.payment.await-posting=' + str(self.data['await_posting']).lower())
@@ -802,7 +805,7 @@ class Runner:
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
         counts.update(result_counters(gateway))
-        counts.update(priority_counters(gateway, self.data['workload']))
+        counts.update(priority_counters(gateway, self.gateway_mode))
         for route in ('seckill-buy', 'seckill-read', 'coupon-claim', 'order-confirmed-pay'):
             for reason in ('concurrency', 'backlog'):
                 val = value(gateway, 'mall_gateway_adaptive_rejected_total', f'route="{route}"', f'reason="{reason}"')
@@ -1657,6 +1660,15 @@ def publish_summary(data):
             breakdown = ', '.join(f"{k} {v}" for k, v in (unavailable['reasons'] or {}).items() if v)
             lines.append(f"- {row['kind']} {row['input']}/s, {row['planned']} planned. Result lookup HTTP 503, "
                          f"client {unavailable['client']}, gateway {unavailable['gateway']}. {breakdown}")
+    if 'priority_comparison' in data:
+        lines += ['', '### Payment priority at matched inputs', '',
+                  '| Buyers/s | Seconds | Shadow paid | Enforced paid | Change in rejected payments | Rejected intake requests | Both qualified |',
+                  '|---:|---:|---:|---:|---:|---:|---|']
+        for pair in data['priority_comparison']:
+            a, b = pair['shadow'], pair['enforce']
+            lines.append(f"| {pair['rate']} | {pair['seconds']} | {a['client_paid']} | {b['client_paid']} | "
+                         f"{pair['pay_rejection_delta']} | {b['intake_rejected']} | {a['eligible'] and b['eligible']} |")
+        lines.append('Parallel claim and buy requests can both be rejected for the same buyer. Zero intake decisions cannot establish a policy effect.')
     if 'highest_clean_input' in data:
         lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
                   f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "

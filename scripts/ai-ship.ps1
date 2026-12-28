@@ -11,6 +11,7 @@ param(
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,
+    [switch]$PaymentPriority,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -24,6 +25,9 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($PaymentPriority -and (-not $CheckoutPaths -or $CouponGrace)) {
+    throw "Payment priority requires -CheckoutPaths alone. Both stacks include the same coupon rollout."
 }
 if ($CouponGrace -and -not $CheckoutPaths) {
     throw "Coupon receipt timing requires -CheckoutPaths."
@@ -232,7 +236,7 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($CouponGrace) { 'checkout-grace' } else { 'checkout-paths' }
+            $pathMode = if ($PaymentPriority) { 'checkout-intake' } elseif ($CouponGrace) { 'checkout-grace' } else { 'checkout-paths' }
             gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$pathMode"
             if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
             Write-Output "Requested hosted $pathMode for $publishedHead. No PR opened."

@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -13,8 +14,9 @@ class PathTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GITHUB_SHA='b' * 40, RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux'))
         self.enterContext(patch('os.sched_getaffinity', return_value={0, 1, 2, 3}, create=True))
 
-    def runner(self, route, experiment='checkout-paths'):
-        second = route == 'gateway'
+    def runner(self, route, experiment='checkout-paths', second=None):
+        if second is None:
+            second = route == 'gateway'
         self.enterContext(patch.object(lab, 'SECOND_STACK', second))
         self.enterContext(patch.object(lab, 'PORTS', lab.listener_ports(second)[0]))
         instance = paths.PathRunner(self.stack, route, experiment)
@@ -62,6 +64,76 @@ class PathTests(unittest.TestCase):
                 self.assertEqual(options, candidate.service_options(service, service, port))
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'unknown')
+
+    def test_priority_uses_the_gateway_for_both_stacks(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-intake')
+        for second, mode in ((False, 'shadow'), (True, 'enforce')):
+            runner = self.runner('gateway', 'checkout-intake', second)
+            self.assertIn('gateway', runner.ports)
+            self.assertTrue(runner.data['coupon_trial'] and runner.data['gateway_observation'])
+            self.assertEqual((1, 1), (runner.lanes, runner.data['buckets']))
+            self.assertEqual(mode, runner.data['payment_priority'])
+            self.assertEqual('gateway', runner.driver_environment()['CHECKOUT_ROUTE'])
+            self.assertEqual(lab.gateway_flags('target') + ['--mall.gateway.payment-priority.mode=' + mode],
+                             lab.gateway_flags(runner.gateway_mode))
+
+    def test_buyer_counts_verify_ownership_and_unpaid_release(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript("""
+            ATTACH DATABASE ':memory:' AS mall_coupon;
+            ATTACH DATABASE ':memory:' AS mall_order;
+            CREATE TABLE mall_order.seckill_order(user_id INTEGER, activity_id INTEGER);
+            CREATE TABLE mall_coupon.user_coupon(user_id INTEGER, template_id INTEGER);
+            INSERT INTO mall_order.seckill_order VALUES (510000000,2),(510000001,2),(510000002,2),(510000015,7);
+            INSERT INTO mall_coupon.user_coupon VALUES (510000000,4),(510000001,4),(510000003,4),(510000017,9);
+        """)
+
+        def sql(query):
+            return ' '.join(map(str, db.execute(query).fetchone()))
+
+        row = dict(activity=2, template=4, planned=6, launched=5, first=510000000,
+                   final_counts=dict(orders=3, wallet=3), expiry_confirmed=True, verified_payments=1,
+                   settlement_states=dict(ledger=dict(locked=1)),
+                   unpaid_recovery=dict(complete=True, returned=2, unlocked=1, still_locked=0))
+        self.assertEqual(dict(paid=1, both_unpaid=1, order_only=1, coupon_only=1, neither=1, not_launched=1),
+                         paths.buyer_outcomes(sql, row))
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(sql, dict(row, unpaid_recovery=dict(complete=False)))
+        db.execute('UPDATE mall_coupon.user_coupon SET user_id=510000000 WHERE user_id=510000003')
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(sql, row)
+        db.execute('UPDATE mall_coupon.user_coupon SET user_id=510000006 WHERE user_id=510000000')
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(sql, row)
+
+    def test_compare_only_matched_inputs_and_keep_rejected_stages(self):
+        def sample(rate, paid, rejects, shed):
+            delta = {'coupon-claim_priority_shed': shed, 'seckill-buy_priority_shed': shed,
+                     'seckill-buy_priority_observed': 0, 'coupon-claim_priority_observed': 0,
+                     'order-confirmed-pay_concurrency': rejects}
+            return dict(kind='probe', scope='journey', rate=rate, seconds=30, planned=rate * 30, first=510000000,
+                        status='incomplete', delta=delta, requests=dict(pay=paid + rejects), paid=paid,
+                        buyer_outcomes=dict(paid=paid), steady=dict(paid_tps=paid / 30), including_tail_tps=paid / 31,
+                        delivery_overdue_samples=0, admission_samples=[dict(intake_percent=75)])
+        a = self.runner('gateway', 'checkout-intake', False).data
+        b = self.runner('gateway', 'checkout-intake', True).data
+        for data in a, b:
+            data.update(passed=True, phase='checkout path reconciled', durability={}, observed_limits={})
+        a['stages'] = [sample(40, 1080, 120, 0)]
+        b['stages'] = [sample(40, 1100, 10, 90), sample(60, 1150, 200, 450)]
+        result, = paths.compare_intake(a, b)
+        self.assertTrue(result['exercised'])
+        self.assertEqual((20, -110), (result['paid_delta'], result['pay_rejection_delta']))
+        self.assertFalse(result['enforce']['eligible'])
+        self.assertEqual(180, result['enforce']['intake_rejected'])
+        b['stages'] = [sample(40, 1100, 10, 0)]
+        self.assertFalse(paths.compare_intake(a, b)[0]['exercised'])
+        for change in (dict(revision='other'), dict(partitions=8), dict(stages=[]), dict(route='direct'),
+                       dict(stages=[dict(b['stages'][0], first=540000000)])):
+            with self.assertRaises(RuntimeError):
+                paths.compare_intake(a, dict(b, **change))
 
     def test_coupon_calls_are_accounted_without_an_order_wait(self):
         group = dict(launched=1, paid=1, lookups=1, retried=1, coupon_ms=dict(count=1), checkout_ms=dict(count=1))

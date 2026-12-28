@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import re
 import select
@@ -83,14 +84,96 @@ def start_observer(runner):
     return probe
 
 
+def buyer_outcomes(sql, row):
+    activity, template, first = cloud_expiry.cohort(row)
+    records = sql(f"""
+        SELECT COUNT(*), COALESCE(SUM(has_order),0), COALESCE(SUM(has_coupon),0),
+               COALESCE(SUM(has_order=1 AND has_coupon=1),0),
+               COALESCE(SUM(user_id IS NULL OR user_id NOT BETWEEN {first} AND {first + row['planned'] - 1}
+                            OR has_order>1 OR has_coupon>1),0)
+        FROM (
+          SELECT user_id, SUM(o) AS has_order, SUM(c) AS has_coupon
+          FROM (
+            SELECT user_id, 1 AS o, 0 AS c FROM mall_order.seckill_order WHERE activity_id={activity}
+            UNION ALL
+            SELECT user_id, 0 AS o, 1 AS c FROM mall_coupon.user_coupon WHERE template_id={template}
+          ) buyer_events GROUP BY user_id
+        ) outcomes
+    """)
+    distinct, orders, coupons, both, invalid = map(int, records.split())
+    counts = row['final_counts']
+    paid = row['verified_payments']
+    require(row['expiry_confirmed'] and not invalid and 0 <= paid <= both <= min(coupons, orders)
+            and orders == counts['orders'] and coupons == counts['wallet']
+            and orders + coupons - both == distinct <= row['launched'], 'Unreconciled parallel checkout outcomes')
+    if orders > paid:
+        recovery = row['unpaid_recovery']
+        require(recovery['complete'] and recovery['returned'] == orders - paid and not recovery['still_locked']
+                and recovery['unlocked'] == row['settlement_states']['ledger']['locked'],
+                'Unreconciled unpaid checkout')
+    return dict(paid=paid, both_unpaid=both - paid, order_only=orders - both, coupon_only=coupons - both,
+                neither=row['launched'] - distinct, not_launched=row['planned'] - row['launched'])
+
+
+def payment_summary(row):
+    delta = row['delta']
+    observed = sum(delta[route + '_priority_observed'] for route in ('coupon-claim', 'seckill-buy'))
+    shed = sum(delta[route + '_priority_shed'] for route in ('coupon-claim', 'seckill-buy'))
+    return dict(eligible=lab.eligible(row), buyers=row['buyer_outcomes'], planned=row['planned'],
+                pay_attempts=row['requests'].get('pay', 0), pay_rejected=delta['order-confirmed-pay_concurrency'],
+                intake_rejected=shed, intake_observed=observed,
+                minimum_share=min(x['intake_percent'] for x in row['admission_samples']),
+                middle_paid_tps=row['steady']['paid_tps'], including_tail_tps=row['including_tail_tps'],
+                client_paid=row['paid'], overdue=row['delivery_overdue_samples'])
+
+
+def compare_intake(control, candidate):
+    require(control['passed'] and candidate['passed'] and control['phase'] == 'checkout path reconciled'
+            and not control['second_stack'] and candidate['second_stack']
+            and control['payment_priority'] == 'shadow' and candidate['payment_priority'] == 'enforce',
+            'Missing matched protected comparison')
+    keys = ('revision', 'experiment', 'route', 'workload', 'mode', 'partitions', 'buckets', 'services', 'cpu_set',
+            'durability', 'observed_limits', 'coupon_trial', 'creation_pair', 'guarded_capture_percent',
+            'merge_merchant_poll', 'await_posting', 'await_delivery', 'combined_quota', 'identity_reuse')
+    require(control['experiment'] == 'checkout-intake' and control['route'] == 'gateway'
+            and all(control[key] == candidate[key] for key in keys), 'Inconsistent protected comparison inputs')
+
+    def probes(data):
+        rows = [r for r in data['stages'] if r['kind'] == 'probe']
+        indexed = {(r['rate'], r['seconds']): r for r in rows}
+        require(len(indexed) == len(rows) and all(r['scope'] == 'journey' for r in rows),
+                'Invalid priority probes')
+        return indexed
+
+    shadow, enforce = probes(control), probes(candidate)
+    results = []
+    for rate, seconds in sorted(shadow.keys() & enforce.keys()):
+        a, b = (table[rate, seconds] for table in (shadow, enforce))
+        require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'],
+                'Different buyer cohorts')
+        left, right = payment_summary(a), payment_summary(b)
+        require(not left['intake_rejected'] and not right['intake_observed'], 'Inverted admission decisions')
+        results.append(dict(rate=rate, seconds=seconds, shadow=left, enforce=right,
+                            exercised=right['intake_rejected'] > 0,
+                            paid_delta=right['client_paid'] - left['client_paid'],
+                            pay_rejection_delta=right['pay_rejected'] - left['pay_rejected']))
+    require(results, 'No matched priority probe')
+    return results
+
+
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
-        require(experiment in ('checkout-paths', 'checkout-grace'), 'Unexpected path experiment')
-        require(route in ('direct', 'gateway') and lab.SECOND_STACK == (route == 'gateway'), 'Unexpected path layout')
+        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake'), 'Unexpected path experiment')
+        intake = experiment == 'checkout-intake'
+        expected = 'gateway' if intake or lab.SECOND_STACK else 'direct'
+        require(route == expected, 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
         self.direct = route == 'direct'
+        if intake:
+            self.gateway_mode = 'priority-on' if lab.SECOND_STACK else 'priority-control'
+            self.data['payment_priority'] = lab.PRIORITY_RUNS[self.gateway_mode]
         self.data.update(route=route, lag_source='standalone' if self.direct else 'gateway',
-                         experiment=experiment, coupon_trial=experiment == 'checkout-grace',
+                         experiment=experiment, coupon_trial=experiment in ('checkout-grace', 'checkout-intake'),
                          service_limits='unchanged', second_stack=lab.SECOND_STACK)
         if self.direct:
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
@@ -202,6 +285,13 @@ class PathRunner(lab.Runner):
     def run(self):
         super().run()
         cloud_expiry.observe_returns(self)
+        if self.data['experiment'] == 'checkout-intake':
+            self.phase('payment intake reconciliation')
+            for row in self.data['stages']:
+                row['buyer_outcomes'] = buyer_outcomes(self.sql, row)
+            if lab.SECOND_STACK:
+                control = json.loads(lab.OUTPUT.with_name('checkout-shadow.json').read_text(encoding='utf8'))
+                self.data['priority_comparison'] = compare_intake(control, self.data)
         self.phase('checkout path reconciled')
 
 
