@@ -590,7 +590,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -839,6 +839,7 @@ class Runner:
                 counts['creation_' + outcome] = int(reading)
         if self.data['await_delivery'] or self.data['workload'] in OBSERVED_LAYOUTS:
             coupon = fetch(PORTS['coupon'], 'prometheus')
+            counts.update(self.observed_coupon_counters(coupon))
         if self.data['workload'] in OBSERVED_LAYOUTS:
             for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
                           'mall_coupon_issue_batch_quota_read'):
@@ -869,6 +870,9 @@ class Runner:
                 counts[member + '_captures'] = part['guarded_committed']
                 counts[member + '_postings'] = part['posted']
         return counts
+
+    def observed_coupon_counters(self, payload):
+        return {}
 
     def observed_order_counters(self, payload):
         return {}

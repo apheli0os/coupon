@@ -21,6 +21,7 @@ param(
     [switch]$CheckoutHotspots,
     [switch]$CaptureBatches,
     [switch]$WiderCouponWait,
+    [switch]$WalletBinding,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -37,6 +38,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($WalletBinding -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots -or $CaptureBatches -or $WiderCouponWait)) {
+    throw "Wallet binding requires the protected profile without other comparisons."
 }
 if ($WiderCouponWait -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots -or $CaptureBatches)) {
     throw "Coupon notification coverage requires the protected profile without other comparisons."
@@ -272,7 +276,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($WiderCouponWait) {
+            $pathMode = if ($WalletBinding) {
+                'checkout-wallet'
+            } elseif ($WiderCouponWait) {
                 'checkout-notify'
             } elseif ($CaptureBatches) {
                 'checkout-capture'

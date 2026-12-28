@@ -429,6 +429,53 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             lab.verify_coupon_groups(row(100), 101)
 
+    def test_direct_wallet_binding_keeps_the_reference_ledger_and_protected_checkout(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-wallet', False)
+        reference = self.runner('gateway', 'checkout-tuned', False)
+        payload = 'mall_coupon_issue_wallet_prepared 1\nmall_coupon_issue_wallet_bound_total 600'
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-wallet', second)
+            self.assertEqual(runner.schedule(), reference.schedule())
+            self.assertEqual(second, runner.data['prepared_wallet'])
+            self.assertEqual({'wallet_bound': 600} if second else {},
+                             runner.observed_coupon_counters(payload if second else ''))
+            for invalid in ('' if second else payload, payload + '\nmall_coupon_issue_ledger_prepared 1'):
+                with self.assertRaises(RuntimeError):
+                    runner.observed_coupon_counters(invalid)
+            for name, port in runner.ports.items():
+                expected = reference.service_options(name, name, port)
+                if name == 'coupon':
+                    expected.append('--mall.coupon.issue.prepared-wallet=' + str(second).lower())
+                self.assertCountEqual(expected, runner.service_options(name, name, port))
+                self.assertEqual(lab.pricing_flags(name, 'target', profile=reference.data),
+                                 lab.pricing_flags(name, 'target', profile=runner.data))
+
+    def test_wallet_bindings_cannot_replace_verified_payments(self):
+        a, b = [self.runner('gateway', 'checkout-wallet', second).data for second in (False, True)]
+        row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                   paid=598, verified_payments=599, status='incomplete', buyer_outcomes=dict(paid=599), consumer_seconds=30,
+                   consumer_activity=dict(legacy=dict(fetch=20), sql=dict(fetch=40)), latency_ms={}, requests={},
+                   delta=dict(poll_calls=300, bulk_orders=500, hits_batch_quota_read=0,
+                              hits_optimistic_confirm=0, **{'order-confirmed-pay_concurrency': 0}),
+                   sql_statements={}, cores=dict(coupon=0.5), timers=dict(coupon={}),
+                   steady=dict(paid_tps=19), including_tail_tps=18)
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        with self.assertRaises(RuntimeError):
+            paths.compare_profiles(a, b)
+        for count in (598, 604):
+            b['stages'] = [dict(row, delta=dict(row['delta'], wallet_bound=count))]
+            if count < row['verified_payments']:
+                with self.assertRaises(RuntimeError):
+                    paths.compare_profiles(a, b)
+            else:
+                result, = paths.compare_profiles(a, b)
+                self.assertEqual(604, result['tuned']['bound'])
+                self.assertFalse(result['tuned']['eligible'])
+                self.assertEqual(598, result['tuned']['paid'])
+                self.assertEqual(599, result['tuned']['buyers']['paid'])
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)

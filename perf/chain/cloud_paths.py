@@ -11,6 +11,7 @@ import zipfile
 from contextlib import ExitStack
 
 import cloud_background
+import cloud_claims
 import cloud_checkout as lab
 import cloud_expiry
 from cloud_checkout import require
@@ -261,6 +262,20 @@ def notification_evidence(row, coverage):
     return result
 
 
+def wallet_evidence(row, prepared):
+    result = profile_evidence(row)
+    bound = row['delta'].get('wallet_bound')
+    if prepared:
+        require(bound is not None and bound >= row['verified_payments'], 'Missing wallet write evidence')
+    else:
+        require(bound is None, 'Unexpected direct wallet writes')
+    wallet = row['timers']['coupon'].get('mall_coupon_issue_stage:wallet', {})
+    result.update(bound=bound, writes=wallet.get('count'), wallet_ms=wallet.get('mean_ms'),
+                  coupon_cores=row['cores']['coupon'], reads=row['requests'].get('receipt', 0),
+                  ready_p99=row['latency_ms'].get('ready', {}).get('p99'))
+    return result
+
+
 def compare_profiles(control, candidate):
     keys = ('revision', 'experiment', 'workload', 'cpu_set', 'mode', 'durability', 'services',
             'observed_limits', 'partitions', 'buckets', 'guarded_capture_percent', 'payment_priority',
@@ -269,17 +284,21 @@ def compare_profiles(control, candidate):
     dispatch = control['experiment'] == 'checkout-dispatch'
     capture = control['experiment'] == 'checkout-capture'
     notify = control['experiment'] == 'checkout-notify'
+    wallet = control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
-            and (notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
+            and (wallet or notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
     for subject, second in ((control, False), (candidate, True)):
-        tuned = not (capture or notify) and (second or dispatch)
+        tuned = dispatch or (control['experiment'] == 'checkout-tuned' and second)
         require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
                 and subject['second_stack'] == second
                 and subject['local_session_state'] == subject['optimized_pricing'] == tuned
                 and subject['merchant_batch_limit'] == (16 if tuned else 8)
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
                 and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
+        if wallet:
+            require(subject['prepared_wallet'] == second and subject['await_delivery'] and subject['coupon_trial']
+                    and not subject['creation_pair'], 'Inconsistent wallet settings')
         if notify:
             require(subject['grace_coverage'] == (100 if second else 50)
                     and subject['coupon_trial'] and subject['await_delivery'] and not subject['creation_pair']
@@ -295,7 +314,10 @@ def compare_profiles(control, candidate):
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
-        if notify:
+        if wallet:
+            comparison.append(dict(rate=rate, seconds=seconds, reference=wallet_evidence(a, False),
+                                   tuned=wallet_evidence(b, True)))
+        elif notify:
             comparison.append(dict(rate=rate, seconds=seconds, reference=notification_evidence(a, 50),
                                    tuned=notification_evidence(b, 100)))
         elif capture:
@@ -350,8 +372,9 @@ class PathRunner(lab.Runner):
         require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
         self.capture_trial = experiment == 'checkout-capture'
         self.notify_trial = experiment == 'checkout-notify'
+        self.wallet_trial = experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
-                                            'checkout-hotspots', 'checkout-notify')
+                                            'checkout-hotspots', 'checkout-notify', 'checkout-wallet')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -377,7 +400,9 @@ class PathRunner(lab.Runner):
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
         self.data['services'] = sorted(self.ports)
-        tuned = not (self.capture_trial or self.notify_trial) and (self.dispatch_trial or lab.SECOND_STACK)
+        tuned = self.dispatch_trial or (lab.SECOND_STACK and not (self.capture_trial or self.notify_trial or self.wallet_trial))
+        if self.wallet_trial:
+            self.data['prepared_wallet'] = lab.SECOND_STACK
         if self.notify_trial:
             self.data['grace_coverage'] = 100 if lab.SECOND_STACK else 50
         if self.capture_trial:
@@ -434,6 +459,8 @@ class PathRunner(lab.Runner):
             reference = '--mall.order.payment.capture-linger-ms=1'
             require(options.count(reference) == 1, 'Unexpected dispatch settings')
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
+        if self.wallet_trial and service == 'coupon':
+            options.append('--mall.coupon.issue.prepared-wallet=' + str(self.data['prepared_wallet']).lower())
         if self.data['coupon_trial'] and service == 'coupon':
             options.append('--mall.coupon.issue.delivery-grace-percent=' + str(self.data.get('grace_coverage', 50)))
         return options
@@ -506,6 +533,13 @@ class PathRunner(lab.Runner):
 
     def gateway_counters(self):
         return {} if self.direct else super().gateway_counters()
+
+    def observed_coupon_counters(self, payload):
+        if not self.wallet_trial:
+            return {}
+        cloud_claims.ledger_measurements(payload, 'mapper')
+        bound = cloud_claims.verify_wallet_arm(payload, self.data['prepared_wallet'])
+        return {} if bound is None else {'wallet_bound': int(bound)}
 
     def observed_order_counters(self, payload):
         if self.profile_trial:
@@ -595,6 +629,8 @@ class PathRunner(lab.Runner):
             self.phase('payment intake reconciliation')
             for row in self.data['stages']:
                 row['buyer_outcomes'] = buyer_outcomes(self.sql, row)
+                if self.wallet_trial and self.data['prepared_wallet']:
+                    require(row['delta']['wallet_bound'] >= row['verified_payments'], 'Unconfirmed wallet path')
             if lab.SECOND_STACK and self.data['experiment'] == 'checkout-intake':
                 control = json.loads(lab.OUTPUT.with_name('checkout-shadow.json').read_text(encoding='utf8'))
                 self.data['priority_comparison'] = compare_intake(control, self.data)
