@@ -10,7 +10,12 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates'), 'Unknown paired measurement')
+    if comparison == 'templates':
+        require(target == 1600 and wait == 12 and profile == '64x256' and buckets == 2 and
+                data.get('template_count') == (10 if reference else 1), 'Wrong active template layout')
+    else:
+        require('template_count' not in data, 'Unexpected template diagnostic')
     control = comparison if reference else 'none'
     require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
@@ -52,6 +57,25 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(data['stages'] and data['stages'][0]['kind'] == 'warmup', 'Missing warmup')
     for row in data['stages']:
         n = row['delivered']
+        if comparison == 'templates':
+            size = data['template_count']
+            slices = row.get('template_slices', [])
+            require(len(slices) == size and row['planned'] % (size * 2) == 0, 'Wrong template count or demand')
+            quota = row['planned'] // size
+            total = 0
+            for index, part in enumerate(slices):
+                credited = part['inventory'][1]
+                require(part['index'] == index and 0 <= credited <= quota
+                        and part['inventory'] == [quota, credited, credited, credited]
+                        and list(map(int, part['redis'])) == [quota - credited, credited, 0],
+                        'Unbalanced template evidence')
+                breakdown = part['bucket_counts']
+                require(len(breakdown) == 2 and sum(b[1] for b in breakdown) == quota
+                        and sum(b[2] for b in breakdown) == credited
+                        and all(b[0] == i and b[1] >= b[2] == b[3] >= 0 for i, b in enumerate(breakdown)),
+                        'Incorrect quota evidence within a template')
+                total += credited
+            require(total == n, 'Template credits differ from the cohort')
         if data['buckets'] == 2:
             require(data['partitions'] == 8 and data['issue_workers'] == 2 and data['assignment'] == [4, 4],
                     'Unexpected assignment')

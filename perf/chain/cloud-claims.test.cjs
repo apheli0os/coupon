@@ -286,6 +286,28 @@ test('only the wide claim experiment can use the high rates with disjoint cohort
   assert.ok(first + 16 * cohortStride < 809000000);
 });
 
+test('ten templates each receive both quota buckets at the same total arrival rate', async () => {
+  let clock = 0;
+  const assignments = new Map();
+  const ids = Array.from({ length: 10 }, (_, i) => String(i + 1));
+  const send = async (user, path, key, write) => {
+    write(true);
+    assert.equal(key, 'issue-' + user);
+    const template = String(1 + Math.floor((user - first) / 2) % 10);
+    assert.equal(path, '/api/coupon/claim/' + template + '/requests?receiptVersion=2');
+    if (!assignments.has(template)) assignments.set(template, [0, 0]);
+    assignments.get(template)[user % 2]++;
+    return accepted(user);
+  };
+  const sample = await drive(first, 100, 30, ids, send, () => clock,
+    async ms => { clock += ms; }, async due => { clock = due; }, true, 'tick');
+  assert.equal(sample.samples.length, 3000);
+  assert.equal(assignments.size, 10);
+  for (const counts of assignments.values()) assert.deepEqual(counts, [150, 150]);
+  await assert.rejects(drive(first, 100, 30, ids, send), /invalid_template/);
+  await assert.rejects(drive(first, 100, 30, Array(10).fill('1'), send), /invalid_template/);
+});
+
 test('the wider client refuses a 1537th outstanding claim and drains the rest', async () => {
   let clock = 0;
   let release;

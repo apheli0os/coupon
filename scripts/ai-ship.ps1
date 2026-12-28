@@ -10,7 +10,7 @@ param(
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000')][string]$IssuerTarget = '2000'
@@ -29,6 +29,9 @@ if ($IssuerControl -in @('buckets', 'blocks', 'view') -and $IssuerBuckets -ne '2
 }
 if ($IssuerControl -eq 'width' -and $IssuerProfile -ne '128x256') {
     throw "A width comparison requires a 128x256 candidate."
+}
+if ($IssuerControl -eq 'templates' -and ($IssuerBuckets -ne '2' -or $IssuerProfile -ne '64x256' -or $IssuerTarget -ne '1600')) {
+    throw "Template diagnostics require two buckets, 64x256 and the bounded 1600 target."
 }
 $promoting = $PromoteBenchmark -gt 0
 $experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'

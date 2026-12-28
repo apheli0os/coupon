@@ -21,6 +21,7 @@ def validate(run, repo, branch, revision):
 
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
+    require('template_count' not in data, 'Template diagnostics are not promotion evidence')
     proof = data.get('revocation_probe', {})
     require(proof.get('issued') == proof.get('denied') == proof.get('denied_replays') == 8
             and proof.get('checked') == 24 and proof.get('reconciled') is True and 2 <= proof.get('calls', 0) <= 24,

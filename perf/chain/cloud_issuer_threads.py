@@ -176,10 +176,14 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
+    if comparison == 'templates':
+        lab.require(target == 1600 and wait == 12 and buckets == 2
+                    and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
+        runner.data['template_count'] = 10 if lab.SECOND_STACK else 1
     runner.data['revocation_wait_us'] = 0 if control == 'revocation' else 1000
     runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
@@ -702,6 +706,8 @@ class ThreadExperiment(claims.ClaimRunner):
         env = super().driver_environment()
         if self.pacing:
             env['CLAIM_PACING'] = self.pacing
+        if self.data.get('template_count'):
+            env['CLAIM_TEMPLATE_COUNT'] = str(self.data['template_count'])
         return env
 
     def issue_session(self, first, rate, seconds):

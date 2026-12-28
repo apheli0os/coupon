@@ -64,6 +64,28 @@ class IssuerPairTest(unittest.TestCase):
             check_arm(self.data, *args, True, 'width')
         check_arm(dict(self.data, direct_batch=64), *args, True, 'width')
 
+    def test_template_pair_validates_each_template_before_the_global_counts(self):
+        report = deepcopy(self.data)
+        report.update(issuer_target=1600, issuer_control='templates', variant='reference-1600',
+                      second_stack=True, template_count=10, buckets=2, issuer_view=True, issuer_span=4,
+                      partitions=8, issue_workers=2, assignment=[4, 4])
+        segment = dict(inventory=[2, 2, 2, 2], redis=['0', '2', '0'], bucket_counts=[[0, 1, 1, 1], [1, 1, 1, 1]])
+        row = report['stages'][0]
+        row.update(endpoint_port=24181, accepted=20, delivered=20, launched=20, planned=20, within_500ms=20,
+                   inventory=[20, 20, 20, 20], redis=['0', '20', '0'],
+                   delta=dict(issuer_routed=20, credit_single_sum=20, credit_mixed_sum=0,
+                              fresh_views=5, admission_count=5), qualified=True,
+                   timeline=[dict(sent=20, registered=20, credited=20, late=0, pending_end=0)],
+                   template_slices=[dict(deepcopy(segment), index=i) for i in range(10)])
+        args = (self.sha, 1600, 12, '64x256', True, 'templates', 2)
+        check_arm(report, *args)
+        row['template_slices'][1]['bucket_counts'][0][3] = 0
+        with self.assertRaisesRegex(ValueError, 'quota'):
+            check_arm(report, *args)
+        row['template_slices'].pop()
+        with self.assertRaisesRegex(ValueError, 'template count'):
+            check_arm(report, *args)
+
     def test_reference_uses_an_independent_listener_and_matching_deployment(self):
         ref = deepcopy(self.data)
         ref.update(issuer_control='wake', second_stack=True, variant='reference-2250', batch_wake_size=24)

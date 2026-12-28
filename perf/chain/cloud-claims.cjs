@@ -52,8 +52,12 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   validate(first, rate, seconds, wide);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
-  if (!id(template)) throw new Error('invalid_template');
-  const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
+  const ids = Array.isArray(template) ? template : [template];
+  if (![1, 10].includes(ids.length) || !ids.every(id) || new Set(ids).size !== ids.length ||
+      (ids.length > 1 && (!wide || pacing !== 'tick' || rate * seconds % (2 * ids.length) !== 0))) {
+    throw new Error('invalid_template');
+  }
+  const paths = ids.map(value => '/api/coupon/claim/' + value + '/requests?receiptVersion=2');
   const pending = new Set();
   const samples = [];
   const failures = {};
@@ -125,6 +129,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const sample = [user, sent];
     samples.push(sample);
     const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
+    const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
         ? error.message : 'other';
@@ -171,7 +176,18 @@ async function measure(first, rate, seconds) {
   }
   const expectedPort = Number(process.env.CHECKOUT_GATEWAY_PORT) + (process.env.CLAIM_DIRECT === 'true' ? 1 : 0);
   if (port !== expectedPort) throw new Error('unexpected_listener');
-  const { template } = await setup(first, rate * seconds, seconds, true);
+  const count = Number(process.env.CLAIM_TEMPLATE_COUNT ?? 1);
+  if (![1, 10].includes(count) || (count > 1 && (process.argv[2] !== '--session' || pacing !== 'tick'
+      || process.env.CHECKOUT_SECOND_STACK !== 'true' || rate * seconds % (2 * count) !== 0))) {
+    throw new Error('invalid_template_count');
+  }
+  const templates = [];
+  const setupStart = performance.now();
+  for (let i = 0; i < count; i++) {
+    templates.push((await setup(first - i, rate * seconds / count, seconds, true)).template);
+  }
+  const setupMs = performance.now() - setupStart;
+  const template = templates[0];
   let quotaHeaders = 0;
   const observe = headers => {
     if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
@@ -179,14 +195,14 @@ async function measure(first, rate, seconds) {
   const preparing = performance.now();
   const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
   const prepared = performance.now() - preparing;
-  const result = await drive(first, rate, seconds, template,
+  const result = await drive(first, rate, seconds, templates,
     (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
     undefined, undefined, undefined, wide, pacing, process.argv[2] === '--session' ? idleSockets : null);
   if (pacing) {
     result.writes.prepared_buyers = rate * seconds;
     result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
   }
-  return { template, port, quota_headers: quotaHeaders, ...result };
+  return { template, templates, setup_ms: Math.round(setupMs * 1000) / 1000, port, quota_headers: quotaHeaders, ...result };
 }
 
 async function cohorts(lines, run, publish) {

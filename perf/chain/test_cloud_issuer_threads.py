@@ -64,6 +64,7 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.verify_dispatch(dict(delta=dict(counters, accepted=119)), True)
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_statement_cache_limit_applies_only_to_the_coupon_candidate(self):
         subject = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
         subject.lanes = 1
@@ -305,6 +306,37 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.validate_revocations(reply, rows, totals, counters, 1000)
 
+    def test_template_split_does_not_mix_identity_or_hide_local_errors_behind_a_correct_total(self):
+        parts = []
+        samples = []
+        for i in range(10):
+            rows = [[100 + 2*i + j, 500 + 2*i + j, 1001, 1002] for j in (0, 1)]
+            samples.extend([user, 0, 3, str(claim)] for user, claim, *_ in rows)
+            parts.append((rows, [2, 2, 2, 2], [[0, 1, 1, 1], [1, 1, 1, 1]], ['0', '2', '0']))
+        row = dict(planned=20, seconds=30)
+        driver_data = dict(epoch=1000, stop='', failures={}, samples=samples, setup_ms=2)
+        self.assertTrue(claims.reconcile_templates(row, 100, driver_data, parts))
+        self.assertEqual(row['inventory'], [20, 20, 20, 20])
+        self.assertEqual(row['bucket_counts'], [[0, 10, 10, 10], [1, 10, 10, 10]])
+        self.assertFalse(claims.reconcile_templates(row, 100, driver_data, parts[::-1]))
+        parts[0][3][0] = '1'
+        self.assertFalse(claims.reconcile_templates(row, 100, driver_data, parts))
+
+    def test_template_ids_and_diagnostic_scope_are_bounded(self):
+        valid = [str(i) for i in range(1, 11)]
+        self.assertEqual(claims.cohort_templates(dict(template='1', templates=valid), 10), list(range(1, 11)))
+        for bad in (valid[:2], valid[::-1], ['1']*10, [*valid[:-1], '1 OR 1=1'], [*valid[:-1], '0']):
+            with self.assertRaises(RuntimeError):
+                claims.cohort_templates(dict(template='1', templates=bad), 10)
+        for other in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', other), patch.dict(
+                    driver.os.environ, ISSUER_CONTROL='templates', ISSUER_BUCKETS='2'):
+                runner = Mock(data={}, direct_batch=64, servlet_limit=256)
+                driver.configure_target(runner, 1600, 12)
+                self.assertEqual(runner.data['template_count'], 10 if other else 1)
+                with self.assertRaises(RuntimeError):
+                    driver.configure_target(runner, 4000, 12)
+
     def test_revocation_pair_preserves_individual_identity_checks_and_the_admission_width(self):
         env = dict(ISSUER_CONTROL='revocation', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
         arms = []
@@ -390,6 +422,7 @@ mall_auth_claim_verify_seconds_sum 0.02"""
             with self.assertRaises(RuntimeError):
                 driver.lab.issuer_heap_limits(bad, 128)
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_redo_control_holds_the_request_parameters_constant(self):
         self.assertEqual(driver.lab.issuer_redo_options(dict(workload='smoke')), [])
         for invalid in (0, 256, '100', 100.0):
@@ -495,6 +528,7 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         with self.assertRaises(RuntimeError):
             driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_promotable_profiles_preserve_the_same_arrivals_and_deadline(self):
         with patch.dict(driver.os.environ, GITHUB_SHA='a'*40), patch.object(
                 driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))):

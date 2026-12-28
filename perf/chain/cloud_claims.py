@@ -182,6 +182,38 @@ def reconcile(first, row, driver, entries):
     return True
 
 
+def cohort_templates(driver, count):
+    ids = driver.get('templates', [driver['template']])
+    lab.require(count in (1, 10) and isinstance(ids, list) and len(ids) == count and ids[0] == driver['template']
+                and all(isinstance(v, str) and re.fullmatch(r'[1-9]\d{0,18}', v) and int(v) < 2**63 for v in ids)
+                and len(set(ids)) == count, 'Invalid coupon template layout')
+    return [int(v) for v in ids]
+
+
+def reconcile_templates(row, first, driver, parts):
+    size = len(parts)
+    lab.require(size in (1, 10) and row['planned'] % (2 * size) == 0, 'Unbalanced template layout')
+    demand = row['planned'] // size
+    entries = []
+    slices = []
+    totals = [[i, 0, 0, 0] for i in range(2)]
+    for index, (rows, inventory, buckets, redis) in enumerate(parts):
+        n = len(rows)
+        if not (inventory == [demand, n, n, n] and redis == [str(demand - n), str(n), '0']
+                and buckets_match(2, demand, rows, buckets)
+                and all(((user - first) // 2) % size == index for user, *_ in rows)):
+            return False
+        for i, bucket in enumerate(buckets):
+            for col in (1, 2, 3):
+                totals[i][col] += bucket[col]
+        entries.extend(rows)
+        slices.append(dict(index=index, inventory=inventory, bucket_counts=buckets, redis=redis))
+    n = len(entries)
+    row.update(template_slices=slices, inventory=[row['planned'], n, n, n], bucket_counts=totals,
+               redis=[str(row['planned'] - n), str(n), '0'], template_setup_ms=driver['setup_ms'])
+    return buckets_match(2, row['planned'], entries, totals) and reconcile(first, row, driver, entries)
+
+
 def buckets_match(width, total, entries, buckets):
     if width == 1:
         return not buckets
@@ -647,17 +679,20 @@ class ClaimRunner(lab.Runner):
                 lab.value(gw, 'mall_gateway_adaptive_limit', 'route="coupon-claim"'), gw)
 
     def drain(self, template, expected):
+        ids = template if isinstance(template, list) else [template]
+        lab.require(len(ids) in (1, 10) and all(type(t) is int and 0 < t < 2**63 for t in ids), 'Unsafe template identifier')
+        selection = ','.join(map(str, ids))
         def complete():
             self.check_apps()
             numbers = self.sql(f"""
                 SELECT COUNT(*), COUNT(delivered_at) FROM mall_coupon.coupon_claim_issue
-                WHERE template_id={template}
+                WHERE template_id IN ({selection})
             """)
             issued, done = map(int, numbers.split())
             return issued >= expected and done == issued
         lab.until(complete, 42, 'Unsettled issuance')
 
-    def audit_claims(self, row, first, driver, template):
+    def template_evidence(self, template):
         details = self.sql(f"""
             SELECT i.user_id,i.claim_id,CAST(UNIX_TIMESTAMP(i.accepted_at)*1000 AS SIGNED),
                    CAST(UNIX_TIMESTAMP(i.delivered_at)*1000 AS SIGNED)
@@ -682,7 +717,15 @@ class ClaimRunner(lab.Runner):
                              "return {redis.call('GET',KEYS[1]) or 'missing',redis.call('HLEN',KEYS[2]),"
                              "redis.call('EXISTS',KEYS[3],KEYS[4],KEYS[5])}", '5',
                              *[prefix + k for k in ('stock', 'claims', 'claim:payloads', 'claim:requests', 'claim:due')]])
-        row.update(inventory=inventory, redis=redis.splitlines(), bucket_counts=buckets)
+        return entries, inventory, buckets, redis.splitlines()
+
+    def audit_claims(self, row, first, driver, template):
+        count = self.data.get('template_count')
+        if count:
+            ids = cohort_templates(driver, count)
+            return reconcile_templates(row, first, driver, [self.template_evidence(t) for t in ids])
+        entries, inventory, buckets, redis = self.template_evidence(template)
+        row.update(inventory=inventory, redis=redis, bucket_counts=buckets)
         return (reconcile(first, row, driver, entries) and inventory == [row['planned'], *([len(entries)] * 3)]
                 and buckets_match(self.data['buckets'], row['planned'], entries, buckets)
                 and row['redis'] == [str(row['planned'] - len(entries)), str(len(entries)), '0'])
@@ -726,7 +769,8 @@ class ClaimRunner(lab.Runner):
         template = int(driver['template'])
         if row['stop']:
             time.sleep(3)
-        self.drain(template, sum(1 for r in driver['samples'] if r[3]))
+        ids = cohort_templates(driver, self.data.get('template_count', 1))
+        self.drain(ids if len(ids) > 1 else template, sum(1 for r in driver['samples'] if r[3]))
         after, finish, end, last, gateway = self.metrics()
         if self.slots:
             row['admission_after'] = self.admission
