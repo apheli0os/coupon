@@ -154,6 +154,47 @@ def profile_evidence(row):
                 tps=row['steady']['paid_tps'], including_tail=row['including_tail_tps'])
 
 
+def payment_sample(payload):
+    route = 'route="order-confirmed-pay"'
+    metrics = dict(threshold_ms=lab.value(payload, 'mall_gateway_adaptive_threshold_ms', route),
+                   success_rate=lab.value(payload, 'mall_gateway_adaptive_success_rate', route),
+                   denied=lab.value(payload, 'mall_gateway_adaptive_saturated_total', route, 'scope="route"'))
+    for phase in ('admission_headers', 'write', 'total'):
+        for field in ('count', 'sum'):
+            metrics[phase + '_' + field] = lab.value(payload, 'mall_gateway_payment_stage_seconds_' + field,
+                                                     'phase="' + phase + '"')
+    require(all(v is not None and v >= 0 for k, v in metrics.items() if k != 'success_rate')
+            and metrics['threshold_ms'] > 0 and (metrics['success_rate'] is None or metrics['success_rate'] >= 0),
+            'Incomplete payment sample')
+    return metrics
+
+
+def sample_interval(row, bounds):
+    if row['kind'] != 'probe':
+        return bounds
+    start, end = bounds
+    first, last = (row['steady'][k] for k in ('from_second', 'to_second'))
+    require(type(first) is int and type(last) is int and 0 <= first < last <= row['seconds']
+            and start + last * 1000 <= end, 'Invalid middle sampling interval')
+    return start + first * 1000, start + last * 1000
+
+
+def sample_totals(row, services):
+    readings = row.get('jfr', {})
+    require(set(services) == set(readings), 'Incomplete service recording')
+    totals = {}
+    for app, sample in readings.items():
+        totals[app] = {}
+        for unit in ('java', 'allocated'):
+            counts = sample.get(unit + '_area', {})
+            observed = sample.get(unit + '_total', {}).get('all', 0)
+            require(all(x >= 0 for x in counts.values()) and sum(counts.values()) == observed,
+                    'Inconsistent method sampling weights')
+            totals[app][unit] = observed
+        require(any(totals[app].values()), 'No recorded service activity')
+    return totals
+
+
 def dispatch_evidence(row):
     result = profile_evidence(row)
     delta = row['delta']
@@ -243,7 +284,9 @@ class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
         single = experiment in ('checkout-ready', 'checkout-window')
         self.dispatch_trial = experiment == 'checkout-dispatch'
-        self.profile_trial = self.dispatch_trial or experiment == 'checkout-tuned'
+        self.hotspots = experiment == 'checkout-hotspots'
+        require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
+        self.profile_trial = self.dispatch_trial or self.hotspots or experiment == 'checkout-tuned'
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -255,6 +298,9 @@ class PathRunner(lab.Runner):
         require(route == expected, 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
         self.direct = route == 'direct'
+        if self.hotspots:
+            self.profiling = True
+            self.data['sample_scope'] = 'middle-probe-window'
         if intake:
             self.gateway_mode = 'priority-on' if lab.SECOND_STACK else 'priority-control'
             self.data['payment_priority'] = lab.PRIORITY_RUNS[self.gateway_mode]
@@ -279,7 +325,23 @@ class PathRunner(lab.Runner):
             self.fetch_times = []
 
     def schedule(self):
-        return path_schedule()
+        return [step for step in path_schedule() if not self.hotspots or step[1] <= 60]
+
+    def capture_profiles(self):
+        if not self.hotspots:
+            return super().capture_profiles()
+        try:
+            rows = self.data['stages']
+            require(len(rows) == len(self.sample_windows), 'Unmatched sampling windows')
+            self.sample_windows = [sample_interval(row, bounds) for row, bounds in zip(rows, self.sample_windows)]
+            super().capture_profiles()
+            for row in rows:
+                if row['kind'] == 'probe':
+                    row['sample_totals'] = sample_totals(row, self.ports)
+            self.data['recording_complete'] = True
+        except Exception as error:
+            self.data.update(recording_complete=False, recording_error=type(error).__name__)
+        self.save()
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
@@ -350,6 +412,8 @@ class PathRunner(lab.Runner):
             gauge = lab.fetch(lab.PORTS['gateway'], 'prometheus')
             lag = lab.value(gauge, 'mall_gateway_adaptive_kafka_lag')
             sample = lab.sample_routes(gauge, elapsed) if elapsed is not None else {}
+            if self.hotspots and elapsed is not None:
+                sample['payment'] = payment_sample(gauge)
             readiness = [lab.value(gauge, 'mall_gateway_delivery_ready', f'group="{group}"')
                          for group in (lab.GROUP, 'seckill-sold-counter-group')]
             require(all(v in (0, 1) for v in readiness), 'Missing protected consumer observation')
@@ -456,9 +520,12 @@ class PathRunner(lab.Runner):
             if lab.SECOND_STACK and self.data['experiment'] == 'checkout-intake':
                 control = json.loads(lab.OUTPUT.with_name('checkout-shadow.json').read_text(encoding='utf8'))
                 self.data['priority_comparison'] = compare_intake(control, self.data)
-            elif lab.SECOND_STACK and self.profile_trial:
+            elif lab.SECOND_STACK and self.profile_trial and not self.hotspots:
                 control = json.loads(lab.OUTPUT.with_name('checkout-baseline.json').read_text(encoding='utf8'))
                 self.data['profile_comparison'] = compare_profiles(control, self.data)
+        if self.hotspots:
+            self.phase('verify bounded method sampling')
+            require(self.data.get('recording_complete'), 'Incomplete sampling after checkout reconciliation')
         self.phase('checkout path reconciled')
 
 

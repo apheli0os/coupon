@@ -18,6 +18,7 @@ param(
     [switch]$JdbcSession,
     [switch]$ProtectedProfile,
     [switch]$DispatchLinger,
+    [switch]$CheckoutHotspots,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -34,6 +35,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($CheckoutHotspots -and (-not $ProtectedProfile -or $DispatchLinger)) {
+    throw "Sampling requires the protected profile without a dispatch comparison."
 }
 if ($DispatchLinger -and -not $ProtectedProfile) {
     throw "The dispatch comparison requires -CheckoutPaths -ProtectedProfile."
@@ -260,7 +264,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($DispatchLinger) {
+            $pathMode = if ($CheckoutHotspots) {
+                'checkout-hotspots'
+            } elseif ($DispatchLinger) {
                 'checkout-dispatch'
             } elseif ($ProtectedProfile) {
                 'checkout-tuned'

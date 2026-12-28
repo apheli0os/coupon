@@ -261,6 +261,62 @@ class PathTests(unittest.TestCase):
                      delta=dict(row['delta'], poll_records=0, poll_calls=0, poll_merged=0))
         self.assertIsNone(paths.dispatch_evidence(empty)['records_per_poll'])
 
+    def test_payment_sampling_preserves_missing_rate_and_requires_finite_timing(self):
+        route = 'route="order-confirmed-pay"'
+        payload = [f'mall_gateway_adaptive_threshold_ms{{{route}}} 250',
+                   f'mall_gateway_adaptive_success_rate{{{route}}} NaN',
+                   f'mall_gateway_adaptive_saturated_total{{{route},scope="route"}} 22']
+        payload.extend(f'mall_gateway_payment_stage_seconds_{field}{{phase="{phase}"}} {value}'
+                       for phase in ('admission_headers', 'write', 'total')
+                       for field, value in (('count', 80), ('sum', 3.2)))
+        text = '\n'.join(payload)
+        sample = paths.payment_sample(text)
+        self.assertIsNone(sample['success_rate'])
+        self.assertEqual(22, sample['denied'])
+        self.assertEqual(80, sample['total_count'])
+        self.assertEqual(3.2, sample['write_sum'])
+        for invalid in (text.replace('3.2', 'NaN'), text.replace('250', '0'), text.replace('22', '-1')):
+            with self.assertRaises(RuntimeError):
+                paths.payment_sample(invalid)
+
+    def test_sampling_uses_optimized_protected_settings_and_no_reference_stack(self):
+        for route in ('direct', 'gateway'):
+            with self.assertRaises(RuntimeError):
+                self.runner(route, 'checkout-hotspots', False)
+        runner = self.runner('gateway', 'checkout-hotspots', True)
+        reference = self.runner('gateway', 'checkout-tuned', True)
+        self.assertTrue(runner.profiling)
+        self.assertFalse(reference.profiling)
+        self.assertEqual(runner.schedule(), [s for s in reference.schedule() if s[1] <= 60])
+        for name, port in runner.ports.items():
+            self.assertEqual(reference.service_options(name, name, port), runner.service_options(name, name, port))
+        self.assertEqual('middle-probe-window', runner.data['sample_scope'])
+
+    def test_profiler_uses_the_same_middle_interval_and_requires_accounted_weights(self):
+        row = dict(kind='probe', steady=dict(from_second=5, to_second=29), seconds=30)
+        self.assertEqual((6200, 30200), paths.sample_interval(row, [1200, 31200]))
+        with self.assertRaises(RuntimeError):
+            paths.sample_interval(row, [1200, 30199])
+        sample = dict(java_total=dict(all=23), java_area=dict(jdbc=10, kafka=12, other=1),
+                      allocated_total=dict(all=200), allocated_area=dict(metrics=200))
+        row['jfr'] = dict(order=sample)
+        self.assertEqual(dict(order=dict(java=23, allocated=200)), paths.sample_totals(row, {'order'}))
+        with self.assertRaises(RuntimeError):
+            paths.sample_totals(row, {'coupon', 'order'})
+        for broken in ({}, dict(sample, java_area={'jdbc': 22}), dict(sample, allocated_area={'other': 201})):
+            with self.assertRaises(RuntimeError):
+                paths.sample_totals(dict(row, jfr=dict(order=broken)), {'order'})
+
+    def test_incomplete_profiling_marks_diagnostics_invalid_without_interrupting_accounting(self):
+        runner = self.runner('gateway', 'checkout-hotspots', True)
+        runner.data['stages'] = [dict(kind='single')]
+        runner.sample_windows = [[100, 1100]]
+        with patch.object(lab.Runner, 'capture_profiles', side_effect=RuntimeError('recording unavailable')), \
+                patch.object(runner, 'save'):
+            runner.capture_profiles()
+        self.assertFalse(runner.data['recording_complete'])
+        self.assertEqual('RuntimeError', runner.data['recording_error'])
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)
