@@ -123,7 +123,7 @@ class GatewayContextIT {
         registry.add("mall.gateway.seckill.empty-list-wait-ms", () -> "100");
         registry.add("spring.cloud.loadbalancer.clients.mall-seckill-query.health-check.interval", () -> "100ms");
         registry.add("spring.cloud.loadbalancer.clients.mall-seckill-query.health-check.refetch-instances-interval", () -> "200ms");
-        registry.add("spring.cloud.discovery.enabled", () -> "false");
+        registry.add("spring.cloud.discovery.enabled", () -> "true");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
         registry.add("spring.data.redis.host", REDIS::getHost);
