@@ -1,7 +1,9 @@
 import os
 import sqlite3
+import tempfile
 import unittest
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 import cloud_checkout as lab
@@ -704,12 +706,30 @@ class PathTests(unittest.TestCase):
             times = dict(redis_reserve=dict(count=300, outcomes=dict(ok=300), mean_ms=8))
             if not inline:
                 times['redis_run_id'] = dict(count=300, mean_ms=3)
+            delta.update(poll_calls=3, bulk_orders=10, hits_batch_quota_read=0, hits_optimistic_confirm=0,
+                         **{'order-confirmed-pay_concurrency': 0})
             row = dict(kind='probe', scope='journey', rate=10, seconds=30, planned=300, first=510000000,
-                       delta=delta, paid=300, admission_times=times)
+                       delta=delta, paid=300, admission_times=times, status='completed', expiry_confirmed=True,
+                       audit_passed=True, template_closed=True, missed_lag_samples=0, verified_payments=300,
+                       steady=dict(eligible=True, effective_inflight=5, paid_tps=10), including_tail_tps=9.8,
+                       sql_statements={'mall_order:COMMIT:other': dict(count=220)}, consumer_seconds=30,
+                       consumer_activity=dict(legacy=dict(fetch=30), sql=dict(fetch=30)),
+                       buyer_outcomes=dict(paid=300), latency_ms={})
             data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
         compared, = paths.compare_profiles(control, candidate)
         self.assertEqual(300, compared['reference']['identity_requests'])
         self.assertEqual(0, compared['tuned']['identity_requests'])
+        self.assertTrue(compared['reference']['eligible'])
+        candidate['stages'][0]['audit_passed'] = False
+        unmatched, = paths.compare_profiles(control, candidate)
+        self.assertFalse(unmatched['tuned']['eligible'])
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / 'summary.md'
+            with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+                lab.publish_summary(dict(stages=[], profile_comparison=[unmatched]))
+            text = summary.read_text(encoding='utf8')
+            self.assertIn('| reference | True | 300 | 220 | 0 | 220 | 2.0 | 0 |', text)
+            self.assertIn('| tuned | False | 300 | 220 | 0 | 220 | 2.0 | 0 |', text)
         candidate['check_serving_node'] = False
         with self.assertRaises(RuntimeError):
             paths.compare_profiles(control, candidate)

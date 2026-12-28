@@ -508,8 +508,9 @@ def compare_profiles(control, candidate):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
         if serving:
-            comparison.append(dict(rate=rate, seconds=seconds, reference=node_evidence(a, False),
-                                   tuned=node_evidence(b, True)))
+            comparison.append(dict(rate=rate, seconds=seconds,
+                                   reference=profile_evidence(a) | node_evidence(a, False),
+                                   tuned=profile_evidence(b) | node_evidence(b, True)))
         elif ledger:
             comparison.append(dict(rate=rate, seconds=seconds, reference=ledger_evidence(a, False),
                                    tuned=ledger_evidence(b, True)))
