@@ -653,7 +653,10 @@ class ClaimRunner(lab.Runner):
         if self.admission_arm:
             counts['worker_submissions'] = verify_admission_arm(coupon, self.admission_arm == 'async')
         if self.wallet_arm:
-            verify_admission_arm(coupon, False)
+            if self.data.get('burst_only') and self.admission_arm == 'async':
+                lab.require(self.data['issuer_target'] == BURST_TARGET, 'Unexpected asynchronous wallet admission')
+            else:
+                verify_admission_arm(coupon, False)
             counts['wallet_bound'] = verify_wallet_arm(coupon, self.wallet_arm == 'prepared')
         if self.ledger_arm:
             counts.update(ledger_measurements(coupon, self.ledger_arm))

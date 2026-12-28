@@ -340,12 +340,15 @@ class ThreadComparisonTest(unittest.TestCase):
         body = '''mall_coupon_issue_wallet_grouping 1
 mall_coupon_issue_wallet_combined_transactions_total 2
 mall_coupon_issue_wallet_combined_rows_total 6
+mall_coupon_issue_wallet_combined_lookups_total 3
+mall_coupon_issue_wallet_combined_evictions_total 3
 mall_coupon_issue_wallet_combined_fallbacks_total 0'''
         counts = driver.wallet_group_counters(body, True)
         counts.update(delivery_count=3, delivery_sum=7)
         driver.verify_wallet_groups(counts, 7, True)
         for change in [dict(wallet_group_fallbacks=1), dict(wallet_group_rows=3), dict(wallet_group_rows=8),
-                       dict(wallet_group_transactions=4), dict(delivery_sum=6)]:
+                       dict(wallet_group_transactions=4), dict(delivery_sum=6), dict(wallet_group_lookups=6),
+                       dict(wallet_group_evictions=0)]:
             with self.assertRaises(RuntimeError):
                 driver.verify_wallet_groups(dict(counts, **change), 7, True)
         with self.assertRaises(RuntimeError):
@@ -544,6 +547,20 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         reply['trial']['timings'][0][1] = 1
         with self.assertRaises(RuntimeError):
             driver.connection_evidence(reply, logs)
+
+    def test_async_burst_is_explicit_and_keeps_real_worker_checks(self):
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2'):
+            base = Mock(data={}, direct_batch=64, servlet_limit=256)
+            driver.configure_target(base, 4000, 12)
+            with self.assertRaises(RuntimeError):
+                driver.enable_async_burst(base)
+            driver.configure_target(base, 10000, 12)
+            driver.enable_async_burst(base)
+            self.assertEqual('async', base.admission_arm)
+            self.assertEqual('async', base.data['admission_arm'])
+            with self.assertRaises(RuntimeError):
+                claims.verify_admission_arm('', True)
 
     def test_burst_is_bounded_and_cannot_count_as_sustained(self):
         self.assertNotIn(10000, driver.FAST_TARGETS)

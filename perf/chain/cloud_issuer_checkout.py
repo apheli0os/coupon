@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sys
 from contextlib import ExitStack
 
@@ -25,6 +26,10 @@ class IssuerCheckout(lab.Runner):
         preflight = arm in ('separate', 'combined', 'issued')
         super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
+        self.data['wallet_stack'] = os.environ.get('ISSUER_WALLET_STACK') == 'true'
+        if self.data['wallet_stack']:
+            lab.require(arm == 'issued' and buckets == 2 and profile == '64x256' and wait_ms == 12
+                        and not lab.SECOND_STACK, 'Unexpected protected wallet settings')
         if arm == 'issued':
             self.data['buckets'] = buckets
             self.data['issuer_view'] = buckets == 2
@@ -47,6 +52,8 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                if self.data.get('wallet_stack'):
+                    base.append('--mall.coupon.issue.combine-wallets=true')
                 base.append('--mall.coupon.issue.revocation-wait-us=1000')
                 base.append(issuer.view_option(self.data.get('issuer_view', False)))
                 base.append(issuer.producer_option(issuer.ISSUER_PRODUCER_WAIT))
@@ -77,6 +84,8 @@ class IssuerCheckout(lab.Runner):
             for name in ('batch_quota_read', 'optimistic_confirm'):
                 lab.require(lab.value(coupon, 'mall_coupon_issue_' + name) == 1, 'Unexpected protected quota mode')
         if self.data['issuer_sql'] == 'issued':
+            if self.data.get('wallet_stack'):
+                counts.update(issuer.wallet_group_counters(coupon, True))
             counts.update(issuer.dispatch_counters(coupon, True))
             self.data['issuer_bound_producer_ms'] = issuer.verify_producer(coupon, self.data['issuer_producer_ms'])
             counts.update(issuer.publisher_counters(coupon))
@@ -100,6 +109,9 @@ class IssuerCheckout(lab.Runner):
             if self.data['buckets'] == 2:
                 issuer.verify_views(row['delta'], self.data['issuer_view'], int(row['paid'] > 0))
                 issuer.verify_routing(row['delta'], self.data['issuer_span'], row['paid'])
+            if self.data.get('wallet_stack'):
+                lab.require(not any(value for key, value in row['delta'].items()
+                                    if key.startswith('wallet_group_')), 'One-template checkout unexpectedly mixed claims')
             issuer.verify_publisher(row['delta'], row['paid'])
             lab.require(row['delta']['delivery_reads'] >= row['paid'], 'Unverified bound claim reads')
             lab.require(row['delta']['snapshot_verified'] == row['paid'] and row['delta']['snapshot_decoded'] == 0,

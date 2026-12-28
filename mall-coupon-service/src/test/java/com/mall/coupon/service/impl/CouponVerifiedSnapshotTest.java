@@ -76,8 +76,12 @@ class CouponVerifiedSnapshotTest {
     }
 
     private CouponClaimMessage message(long id, boolean delivered) {
+        return message(41, id, delivered);
+    }
+
+    private CouponClaimMessage message(long templateId, long id, boolean delivered) {
         var template = new CouponTemplate();
-        template.setId(41L);
+        template.setId(templateId);
         template.setType(1);
         template.setDiscountValue(new BigDecimal("1.20"));
         template.setName("test");
@@ -85,7 +89,7 @@ class CouponVerifiedSnapshotTest {
         var now = LocalDateTime.of(2026, 1, 1, 10, 30);
         template.setEndTime(now.plusDays(3));
         var message = CouponIssueSnapshot.create(template, id + 10, id, now, "sql-source");
-        database.put(id, new CouponIssue(id, 41, id + 10, null, "k" + id, 1, snapshots.encode(message),
+        database.put(id, new CouponIssue(id, templateId, id + 10, null, "k" + id, 1, snapshots.encode(message),
                 "sql-source", 0, delivered));
         message.setOriginTraceId("transport");
         return message;
@@ -93,6 +97,45 @@ class CouponVerifiedSnapshotTest {
 
     private double total(String source) {
         return registry.get("mall.coupon.issue.wallet.snapshot").tag("source", source).counter().count();
+    }
+
+    @Test
+    void mixedProofRequiresOneStoreAndAllIdentitiesBeforePublishingAnySnapshot() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.prepared-delivery-read", "true"),
+                registry);
+        var one = message(41, 1, false);
+        var two = message(42, 2, true);
+        var groups = new java.util.TreeMap<Long, List<CouponClaimMessage>>();
+        groups.put(41L, List.of(one));
+        groups.put(42L, List.of(two));
+        var proof = new VerifiedSnapshots();
+        assertTrue(ledger.registeredTogether(groups, proof).isEmpty());
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertTrue(ledger.registeredTogether(groups, proof).isEmpty());
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        verify(store, never()).deliveryEntries(anyList());
+        var first = database.get(1L);
+        var second = database.get(2L);
+        var ids = List.of(1L, 2L);
+        when(store.deliveryEntries(ids)).thenReturn(List.of(second, first));
+        assertEquals(List.of(first, second), ledger.registeredTogether(groups, proof).orElseThrow());
+        verify(store).deliveryEntries(ids);
+        assertNotSame(one, proof.forWallet(List.of(first)).get(0));
+        assertThrows(DataIntegrityViolationException.class, () -> proof.forWallet(List.of(second)));
+        two.setDiscountValue(new BigDecimal("9.99"));
+        var rejected = new VerifiedSnapshots();
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registeredTogether(groups, rejected));
+        assertThrows(DataIntegrityViolationException.class, () -> rejected.forWallet(List.of(first)));
+        two.setId(1L);
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registeredTogether(groups, rejected));
+        verify(store, times(2)).deliveryEntries(ids);
     }
 
     @Test

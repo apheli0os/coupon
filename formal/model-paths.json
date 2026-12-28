@@ -483,6 +483,7 @@
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueLedger.java": [
+      "CouponWalletGrouping",
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "CouponConfirmationClock",

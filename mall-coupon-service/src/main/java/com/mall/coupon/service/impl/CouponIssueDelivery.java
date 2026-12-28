@@ -28,6 +28,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -64,6 +65,8 @@ public class CouponIssueDelivery {
     private Counter combinedTransactions;
     private Counter combinedRows;
     private Counter combinedFallbacks;
+    private Counter combinedLookups;
+    private Counter combinedEvictions;
 
     @Autowired
     void configureWalletGrouping(@Value("${mall.coupon.issue.combine-wallets:false}") boolean enabled,
@@ -71,6 +74,8 @@ public class CouponIssueDelivery {
         combinedTransactions = registry.counter("mall.coupon.issue.wallet.combined.transactions");
         combinedRows = registry.counter("mall.coupon.issue.wallet.combined.rows");
         combinedFallbacks = registry.counter("mall.coupon.issue.wallet.combined.fallbacks");
+        combinedLookups = registry.counter("mall.coupon.issue.wallet.combined.lookups");
+        combinedEvictions = registry.counter("mall.coupon.issue.wallet.combined.evictions");
         combineWallets = enabled && wallet.supportsGrouping();
         registry.gauge("mall.coupon.issue.wallet.grouping", this, delivery -> delivery.combineWallets ? 1 : 0);
     }
@@ -199,9 +204,16 @@ public class CouponIssueDelivery {
         var byTemplate = new TreeMap<Long, List<CouponIssue>>();
         var verified = reuseVerified ? new VerifiedSnapshots() : null;
         try {
-            for (var group : groups.entrySet()) {
-                var rows = registered(group.getKey(), group.getValue(), verified);
-                byTemplate.put(group.getKey(), rows);
+            var together = ledger.registeredTogether(groups, verified);
+            if (together.isPresent()) {
+                for (var row : together.orElseThrow()) {
+                    byTemplate.computeIfAbsent(row.templateId(), key -> new ArrayList<>()).add(row);
+                }
+                combinedLookups.increment(groups.size() - 1);
+            } else {
+                groups.forEach((key, requests) -> byTemplate.put(key, registered(key, requests, verified)));
+            }
+            for (var rows : byTemplate.values()) {
                 var pending = rows.stream().filter(row -> !row.delivered()).toList();
                 if (!pending.isEmpty()) {
                     all.addAll(verified == null ? pending.stream().map(snapshots::decode).toList() : verified.forWallet(pending));
@@ -225,10 +237,11 @@ public class CouponIssueDelivery {
             retry.addAll(groups.values());
             return;
         }
+        boolean evicted = evictTogether(byTemplate);
         var failures = new Failures();
         byTemplate.forEach((template, rows) -> failures.attempt(() -> {
             try {
-                finishDelivery(template, rows, rows.stream().filter(row -> !row.delivered()).toList());
+                finishDelivery(template, rows, rows.stream().filter(row -> !row.delivered()).toList(), evicted);
             } catch (CouponIssueLedger.ConfirmationClockDeferred deferred) {
                 deferClock(template, rows);
             } catch (RuntimeException failure) {
@@ -540,23 +553,55 @@ public class CouponIssueDelivery {
         return finishDelivery(template, entries, pending);
     }
 
+    private boolean evictTogether(Map<Long, List<CouponIssue>> groups) {
+        int templates = 0;
+        var users = new LinkedHashSet<Long>();
+        for (var rows : groups.values()) {
+            var pending = rows.stream().filter(row -> !row.delivered()).toList();
+            if (!pending.isEmpty()) {
+                templates++;
+                pending.forEach(row -> users.add(row.userId()));
+            }
+        }
+        if (templates < 2) {
+            return false;
+        }
+        try {
+            evictUsers(List.copyOf(users));
+            combinedEvictions.increment(templates - 1);
+            return true;
+        } catch (RuntimeException failure) {
+            metrics.record("cleanup_failed", 1);
+            return false;
+        }
+    }
+
+    private void evictUsers(List<Long> users) {
+        long started = System.nanoTime();
+        if (users.size() == 1) {
+            cache.evictIssuedWallet(users.get(0));
+        } else {
+            cache.evictIssuedWallets(users);
+        }
+        metrics.duration("eviction", started);
+    }
+
     private int finishDelivery(long template, List<CouponIssue> entries, List<CouponIssue> pending) {
+        return finishDelivery(template, entries, pending, false);
+    }
+
+    private int finishDelivery(long template, List<CouponIssue> entries, List<CouponIssue> pending, boolean evicted) {
         int credited = 0;
         if (!pending.isEmpty()) {
-            long started = System.nanoTime();
-            try {
-                var users = pending.stream().map(CouponIssue::userId).distinct().toList();
-                if (users.size() == 1) {
-                    cache.evictIssuedWallet(users.get(0));
-                } else {
-                    cache.evictIssuedWallets(users);
+            if (!evicted) {
+                try {
+                    evictUsers(pending.stream().map(CouponIssue::userId).distinct().toList());
+                } catch (RuntimeException failure) {
+                    metrics.record("cleanup_failed", 1);
+                    throw failure;
                 }
-            } catch (RuntimeException failure) {
-                metrics.record("cleanup_failed", 1);
-                throw failure;
             }
-            metrics.duration("eviction", started);
-            started = System.nanoTime();
+            long started = System.nanoTime();
             credited = ledger.hasStripedBuckets()
                     ? ledger.confirmIssues(template, pending)
                     : ledger.confirm(template, pending.stream().map(CouponIssue::claimId).toList());

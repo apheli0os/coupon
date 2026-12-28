@@ -962,15 +962,17 @@ class CouponIssueDeliveryTest {
     }
 
     @Test
-    void distinctTemplatesShareOnlyTheWalletCommitAndKeepIndependentConfirmations() {
+    void distinctTemplatesShareEvictionAndTheWalletCommitButKeepIndependentConfirmations() {
         mixedWallets();
         var a = keyed(3, 10, 9);
         var b = keyed(4, 10, 2);
         when(ledger.confirm(3, List.of(9L))).thenReturn(1);
         when(ledger.confirm(4, List.of(2L))).thenReturn(1);
         service.consume(List.of(a, b), true);
-        var order = org.mockito.Mockito.inOrder(wallets, ledger);
+        var order = org.mockito.Mockito.inOrder(wallets, cache, ledger);
         order.verify(wallets).materializeTogether("d0", List.of(b, a));
+        order.verify(cache).evictIssuedWallet(10L);
+        verify(cache, times(1)).evictIssuedWallet(10L);
         order.verify(ledger).confirm(3, List.of(9L));
         order.verify(ledger).confirm(4, List.of(2L));
         verify(wallets, never()).materialize(anyList());
@@ -978,6 +980,25 @@ class CouponIssueDeliveryTest {
         verify(holds).finish(rowFor(b));
         assertEquals(1, registry.get("mall.coupon.issue.wallet.combined.transactions").counter().count());
         assertEquals(2, registry.get("mall.coupon.issue.wallet.combined.rows").counter().count());
+    }
+
+    @Test
+    void failedMixedEvictionRequiresEachTemplateToInvalidateBeforeItCanConfirm() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        doThrow(new IllegalStateException("batch lost")).when(cache).evictIssuedWallets(List.of(10L, 11L));
+        doThrow(new IllegalStateException("identity still stale")).when(cache).evictIssuedWallet(10L);
+        assertThrows(IllegalStateException.class, () -> service.consume(List.of(a, b), true));
+        var order = org.mockito.Mockito.inOrder(wallets, cache, ledger);
+        order.verify(wallets).materializeTogether("d0", List.of(a, b));
+        order.verify(cache).evictIssuedWallets(List.of(10L, 11L));
+        order.verify(cache).evictIssuedWallet(10L);
+        order.verify(cache).evictIssuedWallet(11L);
+        order.verify(ledger).confirm(4, List.of(9L));
+        verify(ledger, never()).confirm(eq(3L), anyList());
+        verify(holds, never()).finish(rowFor(a));
+        assertEquals(0, registry.get("mall.coupon.issue.wallet.combined.evictions").counter().count());
     }
 
     @Test

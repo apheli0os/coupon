@@ -9,6 +9,7 @@ param(
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
     [switch]$MerchantDrain,
+    [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
     [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', IgnoreCase = $false)][string]$IssuerControl = 'none',
@@ -21,6 +22,9 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($WithTransactionChecks -and (-not $BenchmarkOnly -or $MerchantDrain -or $IssuerControl -ne 'wallet')) {
+    throw "The protected wallet and admission companion requires a wallet-only comparison on a benchmark branch."
 }
 if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
         $PSBoundParameters.ContainsKey('IssuerTarget') -or $PSBoundParameters.ContainsKey('IssuerProfile') -or
@@ -219,9 +223,10 @@ try {
             Write-Output "Requested isolated merchant drain for $publishedHead. No PR opened."
             return
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
+        $mode = if ($WithTransactionChecks) { 'wallet-checks' } else { 'claims-fast' }
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$mode" -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
-        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
+        Write-Output "Requested $mode for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
         return
     }
 

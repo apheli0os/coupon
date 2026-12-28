@@ -15,7 +15,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -62,6 +62,8 @@ jobs:
           ${{ fromJSON(
             contains(github.event.pull_request.body, '[checkout-issuer-verified]') &&
             '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
+            inputs.mode == 'wallet-checks' &&
+            '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
             inputs.mode == 'claims-fast' &&
@@ -151,6 +153,7 @@ jobs:
     timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
+      SUITE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -182,9 +185,17 @@ jobs:
           DIRECT_FIRST: ${{ matrix.first }}
           DIRECT_LAST: ${{ matrix.last }}
         run: |
+          if [ "$SUITE" = wallet-checks ]; then
+            test "$ISSUER_CONTROL:$ISSUER_TARGET:$ISSUER_WAIT_MS:$ISSUER_PROFILE:$ISSUER_BUCKETS" = wallet:1600:12:64x256:2
+          fi
           modules=mall-gateway,mall-coupon-service
-          if [ "$MODE" = claims-fast ]; then modules=mall-coupon-service; fi
+          if [ "$MODE" = claims-fast ] || [ "$MODE" = claims-async-burst ]; then modules=mall-coupon-service; fi
           python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
+          if [ "$MODE" = claims-async-burst ]; then
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
+            CHECKOUT_SECOND_STACK=false ISSUER_CONTROL=none ISSUER_BUCKETS=2 python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-batch 64 --fast-target 10000 --fast-wait-ms 12 --async-burst
+            exit 0
+          fi
           if [ "$MODE" = claims-fast ]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
             case "$ISSUER_PROFILE" in
@@ -439,9 +450,10 @@ jobs:
         if: matrix.mode == 'issuer-journey'
         env:
           EXECUTION_ORDER: ${{ matrix.order }}
-          ISSUER_BUCKETS: ${{ contains(github.event.pull_request.body, '[issuer-buckets-2]') && '2' || '1' }}
+          ISSUER_WALLET_STACK: ${{ matrix.wallet && 'true' || 'false' }}
+          ISSUER_BUCKETS: ${{ matrix.wallet && '2' || contains(github.event.pull_request.body, '[issuer-buckets-2]') && '2' || '1' }}
           ISSUER_WAIT_MS: ${{ contains(github.event.pull_request.body, '[issuer-wait-0]') && '0' || '12' }}
-          ISSUER_PROFILE: ${{ contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
+          ISSUER_PROFILE: ${{ matrix.wallet && '64x256' || contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
         run: |
           python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_checkout.py
           python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py

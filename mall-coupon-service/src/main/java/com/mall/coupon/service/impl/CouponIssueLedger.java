@@ -1113,7 +1113,30 @@ public class CouponIssueLedger {
     }
 
     List<CouponIssue> registered(long template, List<CouponClaimMessage> messages, VerifiedSnapshots verified) {
-        var requests = distinct(template, messages);
+        return registeredEntries(distinct(template, messages), verified);
+    }
+
+    Optional<List<CouponIssue>> registeredTogether(Map<Long, List<CouponClaimMessage>> groups, VerifiedSnapshots verified) {
+        var store = batchStore;
+        if (!preparedDeliveryRead || store == null || !store.sharesWallet(wallet) || groups.size() < 2
+                || TransactionSynchronizationManager.isActualTransactionActive()) {
+            return Optional.empty();
+        }
+        var requests = new LinkedHashMap<Long, CouponClaimMessage>();
+        for (var group : groups.entrySet()) {
+            for (var row : distinct(group.getKey(), group.getValue()).entrySet()) {
+                if (requests.putIfAbsent(row.getKey(), row.getValue()) != null) {
+                    throw new DataIntegrityViolationException("Ambiguous mixed issuance");
+                }
+            }
+        }
+        if (requests.isEmpty() || requests.size() > CouponIssueDelivery.PREFETCH_BATCH_LIMIT) {
+            return Optional.empty();
+        }
+        return Optional.of(registeredEntries(requests, verified));
+    }
+
+    private List<CouponIssue> registeredEntries(Map<Long, CouponClaimMessage> requests, VerifiedSnapshots verified) {
         var ids = List.copyOf(requests.keySet());
         var store = batchStore;
         var previous = preparedDeliveryRead && store != null && !ids.isEmpty()

@@ -46,6 +46,20 @@ class IssuerCheckoutTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 runner.measure(1, 'probe', 10, 30)
 
+    def test_wallet_companion_changes_only_grouping_and_refuses_unprotected_profiles(self):
+        env = dict(ISSUER_WALLET_STACK='true', GITHUB_SHA='a' * 40)
+        with patch.dict(journey.os.environ, env), patch.object(journey.lab, 'SECOND_STACK', False), patch.object(
+                journey.os, 'sched_getaffinity', create=True, return_value=set(range(4))), journey.ExitStack() as stack:
+            candidate = journey.IssuerCheckout(stack, 'issued', '64x256', 12, 2)
+            with self.assertRaises(RuntimeError):
+                journey.IssuerCheckout(stack, 'issued', '64x128', 12, 2)
+            with patch.dict(journey.os.environ, ISSUER_WALLET_STACK='false'):
+                baseline = journey.IssuerCheckout(stack, 'issued', '64x256', 12, 2)
+            for service, port in journey.lab.PORTS.items():
+                expected = {'--mall.coupon.issue.combine-wallets=true'} if service == 'coupon' else set()
+                old = set(baseline.service_options(service, service, port))
+                self.assertEqual(old | expected, set(candidate.service_options(service, service, port)))
+
     def test_protected_two_buckets_do_not_change_seckill_lanes(self):
         with patch.dict(lab.os.environ, GITHUB_SHA='a'*40), patch.object(
                 lab.os, 'sched_getaffinity', create=True, return_value=set(range(4))), journey.ExitStack() as stack:

@@ -167,10 +167,12 @@ ForgetAttempt(i) ==
   /\ i \in inFlight /\ inFlight' = inFlight \ {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
 
-EvictIndex(i) ==
-  /\ i \in wallet /\ i \notin evicted
-  /\ evicted' = evicted \cup {i}
+EvictWalletGroup(rows) ==
+  /\ rows \subseteq wallet /\ rows \ evicted # {}
+  /\ evicted' = evicted \cup rows
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, credited, received, done, inFlight>>
+
+EvictIndex(i) == EvictWalletGroup({i})
 
 ConfirmGroup(rows) ==
   /\ rows \subseteq evicted /\ rows \cap pending # {}
@@ -233,6 +235,7 @@ RejectBeforeReservation(reason) ==
   /\ UNCHANGED vars
 
 Next ==
+  \/ \E rows \in SUBSET (wallet \ evicted) : Cardinality(rows) > 1 /\ EvictWalletGroup(rows)
   \/ \E k \in Keys, i \in Ids : Reserve(k,i)
   \/ BatchReservePrecheckFail
   \/ \E reason \in RejectionReasons : RejectBeforeReservation(reason)

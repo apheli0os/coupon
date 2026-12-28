@@ -84,7 +84,7 @@ def connection_evidence(driver, timings):
                     'Invalid paired connection trace')
         admit, delivered = driver['issue_times'][user]
         write = us / 1000
-        sample = dict(write=write, write_to_parse=first - sent - write, service=last - first,
+        sample = dict(launch_to_parse=first - sent, write=write, write_to_parse=first - sent - write, service=last - first,
                       response=finished - last, http=finished - sent, parse_to_register=admit - begin,
                       register_to_confirm=delivered - admit, confirmation=delivered - driver['epoch'] - sent)
         groups[('cold', 'warm')[arm]].append(sample)
@@ -236,6 +236,14 @@ def http_boundary(row, samples):
                 difference_ms=round((elapsed - recorded) / count, 3))
 
 
+def enable_async_burst(runner):
+    lab.require(runner.data.get('burst_only') and runner.data.get('issuer_target') == claims.BURST_TARGET
+                and runner.data.get('issuer_control') == 'none' and not lab.SECOND_STACK,
+                'Asynchronous admission requires a dedicated burst')
+    runner.data['admission_arm'] = 'async'
+    runner.admission_arm = 'async'
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = () if target == claims.BURST_TARGET else fast_rates(target)
@@ -330,7 +338,7 @@ def wallet_group_counters(payload, enabled):
     lab.require(lab.value(payload, 'mall_coupon_issue_wallet_grouping') == int(enabled),
                 'Unexpected wallet grouping at runtime')
     result = {}
-    for tag in ('transactions', 'rows', 'fallbacks'):
+    for tag in ('transactions', 'rows', 'fallbacks', 'lookups', 'evictions'):
         value = lab.value(payload, 'mall_coupon_issue_wallet_combined_' + tag + '_total')
         lab.require(value is not None and value >= 0 and value.is_integer(), 'Missing grouping evidence')
         result['wallet_group_' + tag] = int(value)
@@ -342,6 +350,7 @@ def verify_wallet_groups(delta, n, enabled):
     rows = delta['wallet_group_rows']
     lab.require(0 <= groups <= delta['delivery_count'] and groups * 2 <= rows <= min(n, groups * 256)
                 and delta['wallet_group_fallbacks'] == 0 and (enabled or groups == 0)
+                and groups <= delta['wallet_group_lookups'] == delta['wallet_group_evictions'] <= rows - groups
                 and delta['delivery_sum'] == n, 'Wallet groups do not reconcile')
 
 
@@ -982,7 +991,10 @@ def main():
     mode.add_argument('--fast-target', type=int, choices=(*FAST_TARGETS, claims.BURST_TARGET))
     parser.add_argument('--fast-batch', type=int, choices=(64, 128))
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
+    parser.add_argument('--async-burst', action='store_true')
     args = parser.parse_args()
+    if args.async_burst and args.fast_target != claims.BURST_TARGET:
+        parser.error('Async burst not selected')
     if args.threads == 128 and not args.fast_target:
         parser.error('The narrow issuer profile requires a separate fast target')
     if args.fast_batch and not args.fast_target:
@@ -996,6 +1008,8 @@ def main():
         runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing, batch)
         if args.fast_target:
             configure_target(runner, args.fast_target, args.fast_wait_ms)
+            if args.async_burst:
+                enable_async_burst(runner)
         try:
             runner.run()
             if args.fast_target:
