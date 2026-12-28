@@ -30,6 +30,7 @@ class IssuerCheckout(lab.Runner):
             self.data['issuer_span'] = 4 if buckets == 2 else 0
             self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
             self.data['issuer_initial_mib'] = 384
+            self.data['issuer_producer_ms'] = issuer.ISSUER_PRODUCER_WAIT
         self.data.update(issuer_profile=profile, issuer_wait_ms=wait_ms)
         self.prepared = arm != 'mapper'
         if preflight:
@@ -45,6 +46,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base.append(issuer.producer_option(issuer.ISSUER_PRODUCER_WAIT))
                 base += issuer.routing_options(self.data.get('issuer_span', 0))
                 base.append('--spring.kafka.producer.compression-type=lz4')
                 base.append('--mall.coupon.issue.batch-wake-size=' + str(issuer.ISSUER_WAKE_SIZE))
@@ -73,6 +75,7 @@ class IssuerCheckout(lab.Runner):
                 lab.require(lab.value(coupon, 'mall_coupon_issue_' + name) == 1, 'Unexpected protected quota mode')
         if self.data['issuer_sql'] == 'issued':
             counts.update(issuer.dispatch_counters(coupon, True))
+            self.data['issuer_bound_producer_ms'] = issuer.verify_producer(coupon, self.data['issuer_producer_ms'])
             counts.update(issuer.publisher_counters(coupon))
             if self.data['buckets'] == 2:
                 counts.update(issuer.credit_counters(coupon, self.data['issuer_span']))

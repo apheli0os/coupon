@@ -19,6 +19,7 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
 ISSUER_REDO_MIB = 512
 ISSUER_WAKE_SIZE = 8
+ISSUER_PRODUCER_WAIT = 20
 REFERENCE_WAKE_SIZE = 24
 ISSUER_FETCH_MIN_BYTES = 32768
 ISSUER_FETCH_FLAG = f'--mall.coupon.issue.fetch-min-bytes={ISSUER_FETCH_MIN_BYTES}'
@@ -124,7 +125,7 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks') or buckets == 2), 'Invalid issuer bucket count')
@@ -132,6 +133,7 @@ def configure_target(runner, target, wait):
     runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
+                       issuer_producer_ms=5 if control == 'producer' else ISSUER_PRODUCER_WAIT,
                        issuer_codec='none' if control == 'compression' else 'lz4',
                        issuer_initial_mib=128 if control == 'heap' else 384,
                        issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
@@ -145,6 +147,17 @@ def require_target(data, target):
                      and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
         lab.require(len(qualified) == 1 and qualified[0]['scheduled_within_500ms'] * 100 >= 99 * target * duration,
                     'Scheduled wallet objective missed')
+
+
+def producer_option(millis):
+    lab.require(millis in (5, ISSUER_PRODUCER_WAIT), 'Unexpected producer delay')
+    return '--spring.kafka.producer.properties[linger.ms]=' + str(millis)
+
+
+def verify_producer(coupon, expected):
+    actual = lab.value(coupon, 'mall_coupon_issue_producer_linger_ms')
+    lab.require(actual == expected and expected in (5, ISSUER_PRODUCER_WAIT), 'Incorrect producer delay')
+    return int(actual)
 
 
 def routing_options(span):
@@ -548,6 +561,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append(producer_option(self.data['issuer_producer_ms']))
             options += routing_options(self.data['issuer_span'])
             options.append('--spring.kafka.producer.compression-type=' + self.data['issuer_codec'])
             options.append('--mall.coupon.issue.batch-wake-size=' + str(self.data['batch_wake_size']))
@@ -567,6 +581,7 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             counters.update(dispatch_counters(coupon, True))
+            self.data['issuer_bound_producer_ms'] = verify_producer(coupon, self.data['issuer_producer_ms'])
             counters.update(publisher_counters(coupon))
             if self.data['buckets'] == 2:
                 counters.update(credit_counters(coupon, self.data['issuer_span']))

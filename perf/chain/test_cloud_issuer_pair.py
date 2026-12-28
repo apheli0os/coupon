@@ -8,7 +8,7 @@ class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
         self.data = dict(revision=self.sha, buckets=1, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
-                         issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
+                         issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
                          batch_wake_size=8, second_stack=False, phase='finished', variant='fast-2250', workload='claims', limit_arm='direct',
@@ -23,7 +23,7 @@ class IssuerPairTest(unittest.TestCase):
         args = self.sha, 2250, 12, '64x256', False
         check_arm(self.data, *args)
         for key, value in [('phase', 'running'), ('variant', 'reference-2250'), ('servlet_limit', 128),
-                           ('batch_wake_size', 24), ('second_stack', True), ('issuer_target', 2000)]:
+                           ('issuer_bound_producer_ms', 5), ('batch_wake_size', 24), ('second_stack', True), ('issuer_target', 2000)]:
             with self.assertRaises(ValueError):
                 check_arm(dict(self.data, **{key: value}), *args)
         for key, value in [('audited', False), ('redis', ['0', '9', '0']), ('endpoint_port', 24181), ('timeline', [])]:

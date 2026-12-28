@@ -16,9 +16,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.core.ProducerFactory;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -60,6 +62,22 @@ class CouponRequestContractTest {
 
     private static CouponIssue issue(boolean delivered) {
         return new CouponIssue(ID, 44, 31, null, "A", 1, "{}", "original", 0, delivered);
+    }
+
+    @Test
+    void publishWaitGaugeReadsTheBoundFactoryWithoutCreatingAProducer() {
+        ProducerFactory<String, Object> factory = mock();
+        when(kafka.getProducerFactory()).thenReturn(factory);
+        requests.observeProducer(registry);
+        var wait = registry.get("mall.coupon.issue.producer.linger.ms").gauge();
+        assertTrue(Double.isNaN(wait.value()));
+        when(factory.getConfigurationProperties()).thenReturn(Map.of("linger.ms", "20"));
+        assertEquals(20.0, wait.value());
+        when(factory.getConfigurationProperties()).thenReturn(Map.of("linger.ms", 5));
+        assertEquals(5.0, wait.value());
+        when(factory.getConfigurationProperties()).thenThrow(new IllegalStateException());
+        assertTrue(Double.isNaN(wait.value()));
+        org.mockito.Mockito.verify(factory, org.mockito.Mockito.never()).createProducer();
     }
 
     @Test

@@ -22,6 +22,7 @@ class IssuerCheckoutTest(unittest.TestCase):
                 self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', flags)
                 self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
+                self.assertIn('--spring.kafka.producer.properties[linger.ms]=20', flags)
                 self.assertIn('--mall.coupon.issue.batch-wake-size=8', flags)
                 self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
                 self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)

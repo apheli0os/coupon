@@ -22,6 +22,7 @@ def validate(run, repo, branch, revision):
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
     require(data.get('issuer_span') == (4 if buckets == 2 else 0), 'Incorrect partition routing')
+    require(data.get('issuer_producer_ms') == data.get('issuer_bound_producer_ms') == 20, 'Unverified producer delay')
     require(profile in ('64x128', '64x256', '128x256'), 'Unsupported issuer profile')
     batch, threads = (int(v) for v in profile.split('x'))
     require(data.get('direct_batch') == batch and data.get('servlet_limit') == threads, 'Unexpected issuer profile')

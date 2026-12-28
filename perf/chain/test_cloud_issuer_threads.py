@@ -226,6 +226,25 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.verify_routing(dict(delta, **{field: 0}), 4, 11)
 
+    def test_producer_control_only_changes_first_send_buffering_and_proves_factory_setting(self):
+        env = dict(ISSUER_CONTROL='producer', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                delay = runner.data['issuer_producer_ms']
+                self.assertEqual(delay, 5 if reference else 20)
+                self.assertEqual(runner.data['linger_ms'], 12)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+                self.assertEqual(driver.verify_producer(f'mall_coupon_issue_producer_linger_ms {delay}', delay), delay)
+        self.assertEqual(arms[0] - arms[1], {'--spring.kafka.producer.properties[linger.ms]=20'})
+        self.assertEqual(arms[1] - arms[0], {'--spring.kafka.producer.properties[linger.ms]=5'})
+        for value in ['', 'mall_coupon_issue_producer_linger_ms NaN', 'mall_coupon_issue_producer_linger_ms 5']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_producer(value, 20)
+
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
             subject = Mock(data={})
@@ -288,7 +307,7 @@ class ThreadComparisonTest(unittest.TestCase):
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,
-                                               issuer_codec='lz4', issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
+                                               issuer_codec='lz4', issuer_producer_ms=20, issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)
