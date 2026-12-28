@@ -293,6 +293,12 @@ class ThreadComparisonTest(unittest.TestCase):
         counters = dict(auth_checks=24, auth_keys=24, jwt_checks=24, auth_calls=12)
         proof = driver.validate_revocations(reply, rows, totals, counters, 1000)
         self.assertEqual(proof, dict(issued=8, denied=8, denied_replays=8, checked=24, calls=12, reconciled=True))
+        redispatched = dict(counters, auth_checks=32, jwt_checks=32, auth_keys=32)
+        self.assertEqual(driver.validate_revocations(reply, rows, totals, redispatched, 1000, True)['checked'], 32)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 1000, True)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, redispatched, 1000)
         for key in counters:
             with self.assertRaises(RuntimeError):
                 driver.validate_revocations(reply, rows, totals, dict(counters, **{key: 0}), 1000)
@@ -547,6 +553,17 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         reply['trial']['timings'][0][1] = 1
         with self.assertRaises(RuntimeError):
             driver.connection_evidence(reply, logs)
+
+    def test_async_authentication_counts_dispatches_but_admission_counts_buyers(self):
+        evidence = dict(auth_checks=1200, jwt_checks=1200, auth_keys=1200, auth_calls=1198, auth_us=1000, jwt_us=500,
+                        worker_submissions=600, admission_count=10, large_calls=0, large_rows=0)
+        driver.verify_auth(evidence, 600, 1000, 64, True)
+        for change in (dict(auth_checks=600), dict(jwt_checks=1199), dict(auth_keys=1201), dict(auth_calls=74),
+                       dict(worker_submissions=599), dict(admission_count=9)):
+            with self.assertRaises(RuntimeError):
+                driver.verify_auth(dict(evidence, **change), 600, 1000, 64, True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(evidence, 600, 1000, 64)
 
     def test_async_burst_is_explicit_and_keeps_real_worker_checks(self):
         with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(

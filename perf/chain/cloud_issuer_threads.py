@@ -189,7 +189,7 @@ def observe_segments(name, codec):
 REVOCATION_FIRST = 809000000
 
 
-def validate_revocations(reply, issued, totals, counters, wait):
+def validate_revocations(reply, issued, totals, counters, wait, asynchronous=False):
     claims_by_user = reply['claims']
     expected = {}
     lab.require(len(claims_by_user) == 16, 'Missing identity decisions')
@@ -202,8 +202,9 @@ def validate_revocations(reply, issued, totals, counters, wait):
             lab.require(value is None, 'Revoked buyer received a claim')
     lab.require(len(set(expected.values())) == len(issued) == 8 and dict(issued) == expected
                 and totals == [16, 8, 8, 8], 'Wrong owner, wallet, quota or replay after logout')
-    lab.require(counters['auth_checks'] == counters['jwt_checks'] == counters['auth_keys'] == 24
-                and 0 < counters['auth_calls'] <= 24 <= counters['auth_calls'] * (16 if wait else 1),
+    checks = 24 + (len(issued) if asynchronous else 0)
+    lab.require(counters['auth_checks'] == counters['jwt_checks'] == counters['auth_keys'] == checks
+                and 0 < counters['auth_calls'] <= checks <= counters['auth_calls'] * (16 if wait else 1),
                 'Missing identity probe evidence')
     return dict(issued=len(issued), denied=8, denied_replays=8, checked=counters['auth_checks'],
                 calls=counters['auth_calls'], reconciled=True)
@@ -354,9 +355,12 @@ def verify_wallet_groups(delta, n, enabled):
                 and delta['delivery_sum'] == n, 'Wallet groups do not reconcile')
 
 
-def verify_auth(delta, expected, wait, width):
-    lab.require(delta['auth_checks'] == delta['jwt_checks'] == delta['auth_keys'] == expected
-                and 0 <= delta['auth_calls'] <= expected <= delta['auth_calls'] * (16 if wait else 1)
+def verify_auth(delta, expected, wait, width, asynchronous=False):
+    if asynchronous:
+        lab.require(delta['worker_submissions'] == expected, 'Missing async admission submissions')
+    checks = expected * (2 if asynchronous else 1)
+    lab.require(delta['auth_checks'] == delta['jwt_checks'] == delta['auth_keys'] == checks
+                and 0 <= delta['auth_calls'] <= checks <= delta['auth_calls'] * (16 if wait else 1)
                 and min(delta['auth_us'], delta['jwt_us']) >= 0, 'Mismatched verification or revocation population')
     large = delta['large_calls']
     lab.require(0 <= large <= delta['admission_count'] and 65 * large <= delta['large_rows'] <= width * large
@@ -888,7 +892,8 @@ class ThreadExperiment(claims.ClaimRunner):
                                   prefix + 'stock', prefix + 'claims'])
         lab.require(projection.splitlines() == ['8', '8'], 'Revocation projection mismatch')
         return validate_revocations(reply, [tuple(map(int, row.split())) for row in rows.splitlines()],
-                                    list(map(int, totals.split())), {k: after[k] - v for k, v in before.items()}, wait)
+                                    list(map(int, totals.split())), {k: after[k] - v for k, v in before.items()}, wait,
+                                    self.admission_arm == 'async')
 
     def capture_profiles(self):
         super().capture_profiles()
@@ -939,7 +944,8 @@ class ThreadExperiment(claims.ClaimRunner):
             if passed:
                 row['http_boundary'] = http_boundary(row, driver['samples'])
                 if not row['failures']:
-                    verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch)
+                    verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch,
+                                self.admission_arm == 'async')
                     if 'combine_wallets' in self.data:
                         verify_wallet_groups(row['delta'], row['delivered'], self.data['combine_wallets'])
             evidence = row['writes']['boundary']

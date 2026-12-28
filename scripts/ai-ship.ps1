@@ -12,7 +12,7 @@ param(
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '10000')][string]$IssuerTarget = '2000'
@@ -31,7 +31,10 @@ if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
         $PSBoundParameters.ContainsKey('IssuerBuckets') -or $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
     throw "Use -MerchantDrain with -BenchmarkOnly and no issuer settings."
 }
-if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
+if ($IssuerControl -eq 'async' -and $IssuerTarget -ne '10000') {
+    throw "Async diagnostics require the bounded direct burst."
+}
+if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -notin @('none', 'async') -or
         $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256' -or $IssuerBuckets -ne '2')) {
     throw "The short burst is diagnostic only. Use two buckets, 64x256 and 12 ms without a reference."
 }

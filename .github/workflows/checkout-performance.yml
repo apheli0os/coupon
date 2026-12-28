@@ -25,7 +25,7 @@ on:
         required: false
       issuer_control:
         type: choice
-        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet']
+        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'async']
         default: 'none'
         required: false
       issuer_buckets:
@@ -48,7 +48,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: checkout-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -66,6 +66,8 @@ jobs:
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
+            inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' &&
+            '[{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             inputs.mode == 'claims-fast' &&
             '[{"mode":"claims-fast","lanes":1}]' ||
             (inputs.mode == 'claims-continuity' || contains(github.event.pull_request.body, '[checkout-claims-continuity]')) &&
@@ -192,6 +194,9 @@ jobs:
           if [ "$MODE" = claims-fast ] || [ "$MODE" = claims-async-burst ]; then modules=mall-coupon-service; fi
           python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
           if [ "$MODE" = claims-async-burst ]; then
+            if [ "$SUITE" != wallet-checks ]; then
+              test "$ISSUER_CONTROL:$ISSUER_TARGET:$ISSUER_WAIT_MS:$ISSUER_PROFILE:$ISSUER_BUCKETS" = async:10000:12:64x256:2
+            fi
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
             CHECKOUT_SECOND_STACK=false ISSUER_CONTROL=none ISSUER_BUCKETS=2 python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-batch 64 --fast-target 10000 --fast-wait-ms 12 --async-burst
             exit 0
