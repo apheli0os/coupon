@@ -30,6 +30,8 @@ class MerchantDrainTest(unittest.TestCase):
     def test_batch_records_require_real_transactions_and_a_separate_drain_interval(self):
         txn = dict(count=1024, total_ms=2048)
         row = dict(replay=False, expected_posts=16384, producer_exit_ms=600, middle=dict(start=[620, 1700]),
+                   delta=dict(bulk_batches=1024, bulk_orders=16384, posted=16384),
+                   ledger_rows_added=16384, handler_inserts=16384,
                    timers=dict(mall_order_payment_merchant_transaction=txn,
                                **{'mall_order_db_payment_commit:apply:ok': txn}),
                    sql={'mall_order:INSERT:order_payment_ledger': txn})
@@ -56,6 +58,22 @@ class MerchantDrainTest(unittest.TestCase):
                          [*rows[:-1], rows[-1].replace('8 8 0', '8 9 0')], [*rows[:-1], rows[-1].replace('8 8 0', '- 8 -')]):
             self.assertFalse(drain.synced('\n'.join(mismatch), 64))
         self.assertFalse(drain.synced('\n'.join(rows), 63))
+
+    def test_one_singleton_may_have_a_separate_digest_but_not_a_missing_transaction_or_row(self):
+        txn = dict(count=2049, total_ms=1234)
+        row = dict(replay=False, expected_posts=16384, producer_exit_ms=10, middle=dict(start=[20, 1700]),
+                   delta=dict(bulk_batches=2048, bulk_orders=16383, posted=16384),
+                   ledger_rows_added=16384, handler_inserts=16384,
+                   timers=dict(mall_order_payment_merchant_transaction=txn,
+                               **{'mall_order_db_payment_commit:apply:ok': txn}),
+                   sql={'mall_order:INSERT:order_payment_ledger': dict(count=2048)})
+        drain.batch_evidence(row, 8)
+        self.assertEqual(1, row['insert_digest_gap'])
+        for change in (dict(handler_inserts=16383), dict(ledger_rows_added=16383),
+                       dict(delta=dict(row['delta'], bulk_batches=2047)),
+                       dict(sql={'mall_order:INSERT:order_payment_ledger': dict(count=2047)})):
+            with self.assertRaises(RuntimeError):
+                drain.batch_evidence(dict(row, **change), 8)
 
     def test_no_second_ledger_or_accidental_skip_on_duplicate(self):
         counts = dict(posted=0, failed=0, invalid=0, quarantined=0, split=0, poll_records=64, bulk_orders=0)

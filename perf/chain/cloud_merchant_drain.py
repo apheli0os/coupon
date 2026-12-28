@@ -76,12 +76,19 @@ def batch_evidence(row, limit):
     committed = row['timers']['mall_order_db_payment_commit:apply:ok']
     count = transaction['count']
     require(count == committed['count'] and count > 0, 'Missing merchant commit observations')
-    if row['replay']:
-        require('mall_order:INSERT:order_payment_ledger' not in row['sql'], 'Duplicate ledger write')
-        return
     n = row['expected_posts']
-    require(count == row['sql']['mall_order:INSERT:order_payment_ledger']['count']
-            and count <= n <= count * limit, 'Ledger transaction totals disagree')
+    counters = row['delta']
+    inserts = row['sql'].get('mall_order:INSERT:order_payment_ledger', {}).get('count', 0)
+    require(row['ledger_rows_added'] == row['handler_inserts'] == counters['posted'] == n,
+            'Ledger insert rows disagree')
+    if row['replay']:
+        require(not inserts and counters['bulk_batches'] == counters['bulk_orders'] == 0, 'Duplicate ledger write')
+        return
+    batches = counters['bulk_batches']
+    bulk = counters['bulk_orders']
+    require(0 <= 2 * batches <= bulk <= limit * batches and count == batches + n - bulk
+            and batches <= inserts <= count, 'Ledger transaction totals disagree')
+    row['insert_digest_gap'] = count - inserts
     row['posts_per_commit'] = round(n / count, 4)
     row['transaction_ms_per_post'] = round(transaction['total_ms'] / n, 4)
     if n == WAVES[-1][1]:
@@ -141,6 +148,23 @@ class MerchantDrain(lab.Runner):
                    '--producer-property', 'enable.idempotence=true', '--producer-property', 'linger.ms=5'], payload)
         return time.monotonic()
 
+    def order_counters(self, port):
+        counters = super().order_counters(port)
+        batches = lab.value(lab.fetch(port, 'prometheus'), 'mall_order_payment_merchant_bulk_batches_total')
+        require(batches is not None and batches >= 0 and batches.is_integer(), 'Missing committed merchant batches')
+        counters['bulk_batches'] = int(batches)
+        return counters
+
+    def ledger_counts(self):
+        result = self.sql('''
+            SELECT (SELECT COUNT(*) FROM mall_order.order_payment_ledger), COUNT_INSERT
+            FROM performance_schema.table_io_waits_summary_by_table
+            WHERE OBJECT_SCHEMA='mall_order' AND OBJECT_NAME='order_payment_ledger'
+        ''')
+        counts = list(map(int, result.split()))
+        require(len(counts) == 2, 'Ledger handler evidence unavailable')
+        return counts
+
     def wave(self, first, count, previous, replay=False):
         if not replay:
             self.prepare(first, count)
@@ -151,6 +175,7 @@ class MerchantDrain(lab.Runner):
         row['assignment'] = lab.assignments(lab.fetch(PORT, 'prometheus'), GROUP)
         require(row['assignment'] == [4, 4], 'Unexpected merchant partitions')
         self.phase('duplicate delivery' if replay else 'merchant wave ' + str(count))
+        opening_rows, opening_inserts = self.ledger_counts()
         initial = self.order_counters(PORT)
         timers = profile.timer_snapshot(lab.fetch(PORT, 'prometheus'))
         sql = profile.statement_snapshot(self.sql)
@@ -186,6 +211,8 @@ class MerchantDrain(lab.Runner):
         validate_counts(delta, row['expected_posts'], sent)
         row['timers'] = profile.timer_delta(timers, profile.timer_snapshot(lab.fetch(PORT, 'prometheus')))
         row['sql'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        closing_rows, closing_inserts = self.ledger_counts()
+        row.update(ledger_rows_added=closing_rows - opening_rows, handler_inserts=closing_inserts - opening_inserts)
         batch_evidence(row, self.data['batch_limit'])
         row['audited'] = True
         self.save()
