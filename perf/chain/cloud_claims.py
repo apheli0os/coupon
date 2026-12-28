@@ -225,6 +225,21 @@ def buckets_match(width, total, entries, buckets):
                     for index, (k, quota, issued, credited) in enumerate(buckets)))
 
 
+BURST_TARGET = 10000
+BURST_PLAN = (('probe', 1000, 30), ('burst', BURST_TARGET, 15))
+
+
+def burst_qualified(row):
+    return qualified(row) and row['scheduled_within_500ms'] * 100 >= 99 * row['planned']
+
+
+def run_burst(stage, rows):
+    for kind, rate, seconds in BURST_PLAN:
+        if not stage(kind, rate, seconds) or not burst_qualified(rows[-1]):
+            return False
+    return True
+
+
 def qualified(row):
     return (row['audited'] and not row['stop'] and not row['failures']
             and row['launched'] == row['accepted'] == row['delivered'] == row['planned']
@@ -830,7 +845,11 @@ class ClaimRunner(lab.Runner):
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
-        if self.direct_batch:
+        burst = self.data.get('burst_only', False)
+        if burst:
+            self.data['confirmed_rate'] = None
+            self.data['burst_passed'] = run_burst(self.stage, self.data['stages'])
+        elif self.direct_batch:
             self.data['confirmed_rate'] = direct_capacity(self.measure_direct, rates=self.direct_rates,
                                                           fallback='issuer_target' not in self.data)
         else:
@@ -840,7 +859,8 @@ class ClaimRunner(lab.Runner):
         waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
                     if r['qualified'] and r['kind'] != 'warmup')
         self.data['qualified_waits'] = waits
-        self.data['passed'] = self.data['confirmed_rate'] is not None and bool(waits) == bool(self.data['linger_ms'])
+        met = self.data['burst_passed'] if burst else self.data['confirmed_rate'] is not None
+        self.data['passed'] = met and bool(waits) == bool(self.data['linger_ms'])
         for key, enabled in self.flags.items():
             if bool(self.data['verified_hits'][key]) != bool(enabled):
                 self.data['passed'] = False
@@ -848,7 +868,7 @@ class ClaimRunner(lab.Runner):
             self.phase('aggregate issuer samples')
             self.capture_profiles()
         self.phase('finished')
-        lab.require(self.data['confirmed_rate'] is not None, 'No repeated issuance rate met the delivery objective')
+        lab.require(met, 'Burst objective missed' if burst else 'No repeated issuance rate met the delivery objective')
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
@@ -893,7 +913,8 @@ def publish_summary(data):
              "", "| Stage | Buyers/s | Sent / planned | Receipts / wallet | Accepted/s | Confirmed/s | P99 ms | Result |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
     for r in data['stages']:
-        label = 'warmup' if r['kind'] == 'warmup' else ('pass' if r['qualified'] else 'failed')
+        ok = burst_qualified(r) if data.get('burst_only') and r['kind'] != 'warmup' else r['qualified']
+        label = 'warmup' if r['kind'] == 'warmup' else ('pass' if ok else 'failed')
         if not r['audited']:
             label = 'incomplete'
         elif r['stop']:

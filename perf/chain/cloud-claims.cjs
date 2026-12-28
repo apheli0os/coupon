@@ -6,8 +6,10 @@ const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false) {
+  const allowed = rate === 10000 ? wide && seconds === 15
+    : (rates.has(rate) || (wide && wideRates.has(rate))) && [15, 30, 60].includes(seconds);
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
-      !(rates.has(rate) || (wide && wideRates.has(rate))) || ![15, 30, 60].includes(seconds)) throw new Error('invalid_cohort');
+      !allowed) throw new Error('invalid_cohort');
 }
 
 function prepareBuyers(first, rate, seconds, sign = credential) {
@@ -182,6 +184,10 @@ async function measure(first, rate, seconds) {
       || rate * seconds % (2 * count) !== 0))) {
     throw new Error('invalid_template_count');
   }
+  if (rate === 10000 && (process.argv[2] !== '--session' || pacing !== 'tick' || count !== 1
+      || process.env.CLAIM_BURST !== 'true' || process.env.CHECKOUT_SECOND_STACK !== 'false')) {
+    throw new Error('invalid_burst');
+  }
   const templates = [];
   const setupStart = performance.now();
   for (let i = 0; i < count; i++) {
@@ -209,10 +215,11 @@ async function measure(first, rate, seconds) {
 async function cohorts(lines, run, publish) {
   let index = 0;
   for await (const line of lines) {
-    if (index >= 16 || !/^\d{9} \d{2,4} \d{2}$/.test(line)) throw new Error('invalid_cohort');
+    if (index >= 16 || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) throw new Error('invalid_cohort');
     const [first, rate, seconds] = line.split(' ').map(Number);
     validate(first, rate, seconds, true);
     if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
+    if (rate === 10000 && index !== 2) throw new Error('unexpected_burst_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;

@@ -170,7 +170,7 @@ def http_boundary(row, samples):
 
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
-    runner.direct_rates = fast_rates(target)
+    runner.direct_rates = () if target == claims.BURST_TARGET else fast_rates(target)
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
@@ -180,6 +180,10 @@ def configure_target(runner, target, wait):
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
+    if target == claims.BURST_TARGET:
+        lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
+                    and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
+        runner.data['burst_only'] = True
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
@@ -200,6 +204,12 @@ def configure_target(runner, target, wait):
 
 
 def require_target(data, target):
+    if target == claims.BURST_TARGET:
+        rows = data['stages'][1:]
+        lab.require(data.get('burst_only') and data.get('passed') and data['confirmed_rate'] is None
+                    and [(r['kind'], r['rate'], r['seconds']) for r in rows] == list(claims.BURST_PLAN)
+                    and all(claims.burst_qualified(r) for r in rows), 'Short burst not confirmed')
+        return
     lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
     if data.get('combine_wallets'):
         lab.require(all(r['delta']['wallet_group_transactions'] > 0 for r in data['stages']
@@ -734,6 +744,8 @@ class ThreadExperiment(claims.ClaimRunner):
         env = super().driver_environment()
         if self.pacing:
             env['CLAIM_PACING'] = self.pacing
+        if self.data.get('burst_only'):
+            env['CLAIM_BURST'] = 'true'
         if self.data.get('template_count'):
             env['CLAIM_TEMPLATE_COUNT'] = str(self.data['template_count'])
         if self.data.get('combine_wallets'):
@@ -885,7 +897,7 @@ def main():
     mode.add_argument('--preflight', choices=('separate', 'combined'))
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
     mode.add_argument('--pacing', choices=('loop', 'tick'))
-    mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    mode.add_argument('--fast-target', type=int, choices=(*FAST_TARGETS, claims.BURST_TARGET))
     parser.add_argument('--fast-batch', type=int, choices=(64, 128))
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
     args = parser.parse_args()

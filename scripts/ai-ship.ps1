@@ -13,13 +13,17 @@ param(
     [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
-    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000')][string]$IssuerTarget = '2000'
+    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '10000')][string]$IssuerTarget = '2000'
 )
 
 $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
+        $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256' -or $IssuerBuckets -ne '2')) {
+    throw "The short burst is diagnostic only. Use two buckets, 64x256 and 12 ms without a reference."
 }
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."

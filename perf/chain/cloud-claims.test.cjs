@@ -286,6 +286,16 @@ test('only the wide claim experiment can use the high rates with disjoint cohort
   assert.ok(first + 16 * cohortStride < 809000000);
 });
 
+test('the short burst is separate from the sustained cohorts', async () => {
+  const run = async () => ({ writes: {} });
+  const publish = async () => {};
+  assert.throws(() => validate(first, 10000, 15));
+  for (const seconds of [30, 60]) assert.throws(() => validate(first, 10000, seconds, true));
+  await assert.rejects(cohorts(['800000000 10000 15'], run, publish));
+  await cohorts(['800000000 10 60', '800300000 1000 30', '800600000 10000 15'], run, publish);
+  assert.ok(10000 * 15 < cohortStride);
+});
+
 test('ten templates each receive both quota buckets at the same total arrival rate', async () => {
   let clock = 0;
   const assignments = new Map();

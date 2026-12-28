@@ -502,6 +502,45 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         self.assertEqual({}, driver.tcp_stats(header + 'TcpExt: 3 4'))
         self.assertEqual({}, driver.tcp_delta(a, {}))
 
+    def test_burst_is_bounded_and_cannot_count_as_sustained(self):
+        self.assertNotIn(10000, driver.FAST_TARGETS)
+        self.assertLess(10000 * 15, claims.SLOT_STRIDE)
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2'):
+            runner = Mock(data={}, direct_batch=64, servlet_limit=256)
+            driver.configure_target(runner, 10000, 12)
+            self.assertTrue(runner.data['burst_only'])
+            self.assertFalse(runner.direct_rates)
+            with self.assertRaises(RuntimeError):
+                driver.configure_target(runner, 10000, 0)
+        rows = [dict(kind='warmup')]
+        def stage(kind, rate, seconds):
+            n = rate * seconds
+            rows.append(dict(kind=kind, rate=rate, seconds=seconds, planned=n, audited=True,
+                             stop='', failures={}, launched=n, accepted=n, delivered=n,
+                             within_500ms=n, scheduled_within_500ms=n))
+            return True
+        self.assertTrue(claims.run_burst(stage, rows))
+        self.assertEqual([(r['kind'], r['rate'], r['seconds']) for r in rows[1:]],
+                         [('probe', 1000, 30), ('burst', 10000, 15)])
+        sample = dict(stages=rows, passed=True, confirmed_rate=None, burst_only=True)
+        driver.require_target(sample, 10000)
+        with self.assertRaises(RuntimeError):
+            driver.require_target(sample, 4000)
+        for changed in (dict(audited=False), dict(scheduled_within_500ms=148499),
+                        dict(stop='scheduler'), dict(launched=149999)):
+            with self.assertRaises(RuntimeError):
+                driver.require_target(dict(sample, stages=[*rows[:-1], dict(rows[-1], **changed)]), 10000)
+        def late(kind, rate, seconds):
+            stage(kind, rate, seconds)
+            rows[-1]['scheduled_within_500ms'] = 0
+            return True
+        self.assertFalse(claims.run_burst(late, rows))
+        self.assertEqual(len(rows), 4)
+        calls = []
+        self.assertFalse(claims.run_burst(lambda *args: calls.append(args) or False, []))
+        self.assertEqual(calls, [('probe', 1000, 30)])
+
     def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
         self.assertEqual(driver.fast_rates(4000)[-2:], (3000, 4000))
         self.assertLess(max(driver.FAST_TARGETS) * 60, claims.SLOT_STRIDE)
