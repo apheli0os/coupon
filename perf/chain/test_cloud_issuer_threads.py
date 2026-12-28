@@ -277,7 +277,7 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(24, subject.data['batch_wake_size'])
             self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
-    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1')
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1', ISSUER_CONTROL='none')
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
