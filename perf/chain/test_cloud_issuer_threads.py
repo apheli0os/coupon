@@ -522,7 +522,7 @@ mall_auth_claim_verify_seconds_sum 0.02"""
             return True
         self.assertTrue(claims.run_burst(stage, rows))
         self.assertEqual([(r['kind'], r['rate'], r['seconds']) for r in rows[1:]],
-                         [('probe', 1000, 30), ('burst', 10000, 15)])
+                         [('probe', rate, 30) for rate in (100, 200, 400, 600, 1000)] + [('burst', 10000, 15)])
         sample = dict(stages=rows, passed=True, confirmed_rate=None, burst_only=True)
         driver.require_target(sample, 10000)
         with self.assertRaises(RuntimeError):
@@ -536,10 +536,10 @@ mall_auth_claim_verify_seconds_sum 0.02"""
             rows[-1]['scheduled_within_500ms'] = 0
             return True
         self.assertFalse(claims.run_burst(late, rows))
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 8)
         calls = []
         self.assertFalse(claims.run_burst(lambda *args: calls.append(args) or False, []))
-        self.assertEqual(calls, [('probe', 1000, 30)])
+        self.assertEqual(calls, [('probe', 100, 30)])
 
     def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
         self.assertEqual(driver.fast_rates(4000)[-2:], (3000, 4000))

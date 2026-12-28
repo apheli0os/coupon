@@ -292,7 +292,8 @@ test('the short burst is separate from the sustained cohorts', async () => {
   assert.throws(() => validate(first, 10000, 15));
   for (const seconds of [30, 60]) assert.throws(() => validate(first, 10000, seconds, true));
   await assert.rejects(cohorts(['800000000 10000 15'], run, publish));
-  await cohorts(['800000000 10 60', '800300000 1000 30', '800600000 10000 15'], run, publish);
+  const ramp = [100, 200, 400, 600, 1000].map((rate, i) => [first + (i + 1) * cohortStride, rate, 30].join(' '));
+  await cohorts(['800000000 10 60', ...ramp, '801800000 10000 15'], run, publish);
   assert.ok(10000 * 15 < cohortStride);
 });
 

@@ -226,11 +226,12 @@ def buckets_match(width, total, entries, buckets):
 
 
 BURST_TARGET = 10000
-BURST_PLAN = (('probe', 1000, 30), ('burst', BURST_TARGET, 15))
+BURST_PLAN = tuple(('probe', rate, 30) for rate in (100, 200, 400, 600, 1000)) + (('burst', BURST_TARGET, 15),)
 
 
 def burst_qualified(row):
-    return qualified(row) and row['scheduled_within_500ms'] * 100 >= 99 * row['planned']
+    return (qualified(row) and row['planned'] == row['rate'] * row['seconds']
+            and row['scheduled_within_500ms'] * 100 >= 99 * row['planned'])
 
 
 def run_burst(stage, rows):
