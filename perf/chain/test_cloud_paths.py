@@ -720,6 +720,23 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_deadline_comparison_changes_only_the_budget_for_the_same_buyers(self):
+        reference = self.runner('gateway', 'checkout-lean', True)
+        for second in (False, True):
+            active = self.runner('gateway', 'checkout-budget', second)
+            self.assertEqual(350 if second else 250, active.data['grace_deadline_ms'])
+            self.assertEqual(active.driver_environment(), reference.driver_environment())
+            self.assertEqual(active.schedule(), reference.schedule())
+            for name, port in active.ports.items():
+                options = active.service_options(name, name, port)
+                if name == 'coupon':
+                    options.remove('--mall.coupon.issue.extended-delivery-budget=' + str(second).lower())
+                self.assertEqual(reference.service_options(name, name, port), options)
+            with patch.object(paths.cloud_claims, 'ledger_measurements', return_value={}):
+                with self.assertRaisesRegex(RuntimeError, 'Unexpected coupon wait budget'):
+                    active.observed_coupon_counters('mall_coupon_issue_receipt_grace_deadline_ms '
+                                                    + ('250' if second else '350'))
+
     def test_parallel_readiness_excludes_failures_and_counts_overlapping_time_once(self):
         paths.check_ready_split(dict(paid=0, parallel_ready=None))
         order = dict(count=2, p50=100, p95=200, p99=200)

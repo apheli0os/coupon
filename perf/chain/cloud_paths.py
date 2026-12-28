@@ -484,7 +484,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    lean = control['experiment'] == 'checkout-lean'
+    budget = control['experiment'] == 'checkout-budget'
+    lean = budget or control['experiment'] == 'checkout-lean'
     serving = lean or control['experiment'] == 'checkout-node'
     wallet = sales or ledger or serving or control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
@@ -492,7 +493,7 @@ def compare_profiles(control, candidate):
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
     for subject, second in ((control, False), (candidate, True)):
         tuned = dispatch or (control['experiment'] == 'checkout-tuned' and second)
-        low_overhead = tuned or (lean and second)
+        low_overhead = budget or tuned or (lean and second)
         require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
                 and subject['second_stack'] == second
                 and subject['local_session_state'] == low_overhead and subject['optimized_pricing'] == tuned
@@ -502,6 +503,9 @@ def compare_profiles(control, candidate):
         if wallet:
             require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
+        if budget:
+            require(subject['grace_deadline_ms'] == (350 if second else 250)
+                    and subject.get('grace_coverage', 50) == 50, 'Unverified grace deadline comparison')
         if serving:
             require(subject['check_serving_node'] == (lean or second) and not subject.get('fast_sales')
                     and not subject.get('prepared_ledger'), 'Inconsistent serving node experiment')
@@ -597,7 +601,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.lean_trial = experiment == 'checkout-lean'
+        self.budget_trial = experiment == 'checkout-budget'
+        self.lean_trial = self.budget_trial or experiment == 'checkout-lean'
         self.node_trial = self.lean_trial or experiment == 'checkout-node'
         self.fence_trial = self.query_trial or experiment == 'checkout-fence'
         self.time_admission = self.fence_trial or self.node_trial
@@ -610,7 +615,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -650,7 +655,9 @@ class PathRunner(lab.Runner):
             self.data['grace_coverage'] = 100 if lab.SECOND_STACK else 50
         if self.capture_trial:
             self.data['guarded_batches'] = lab.SECOND_STACK
-        low_overhead = tuned or (self.lean_trial and lab.SECOND_STACK)
+        if self.budget_trial:
+            self.data['grace_deadline_ms'] = 350 if lab.SECOND_STACK else 250
+        low_overhead = self.budget_trial or tuned or (self.lean_trial and lab.SECOND_STACK)
         if self.jdbc_trial:
             self.data['local_session_state'] = low_overhead
         if self.profile_trial:
@@ -707,6 +714,9 @@ class PathRunner(lab.Runner):
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
         if self.query_trial and service == 'gateway':
             options.append('--mall.gateway.seckill.isolate-query-discovery=true')
+        if self.budget_trial and service == 'coupon':
+            enabled = self.data['grace_deadline_ms'] == 350
+            options.append('--mall.coupon.issue.extended-delivery-budget=' + str(enabled).lower())
         if self.node_trial and service == 'seckill':
             options.append('--mall.seckill.kafka-durable.check-serving-node=' + str(self.data['check_serving_node']).lower())
         if self.sales_trial and service == 'seckill':
@@ -805,6 +815,9 @@ class PathRunner(lab.Runner):
             return {}
         mode = 'prepared' if self.data.get('prepared_ledger') else 'mapper'
         counts = cloud_claims.ledger_measurements(payload, mode)
+        if self.budget_trial:
+            require(lab.value(payload, 'mall_coupon_issue_receipt_grace_deadline_ms') == self.data['grace_deadline_ms'],
+                    'Unexpected coupon wait budget')
         if self.time_admission:
             counts.update(claim_pressure(payload))
         bound = cloud_claims.verify_wallet_arm(payload, self.data['prepared_wallet'])

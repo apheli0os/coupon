@@ -25,7 +25,7 @@ import java.util.function.LongSupplier;
 public final class CouponDeliverySignals {
     private static final String METRIC = "mall.coupon.issue.receipt";
     private final ConcurrentHashMap<Key, CompletableFuture<CouponClaimReceipt>> waiting = new ConcurrentHashMap<>();
-    private static final long GRACE_DEADLINE_MS = 250L;
+    private final long graceDeadlineMillis;
     private final Semaphore available;
     private final Semaphore graceSlots;
     private final int gracePercent;
@@ -52,10 +52,15 @@ public final class CouponDeliverySignals {
         this(meters, 0);
     }
 
+    public CouponDeliverySignals(MeterRegistry meters, int gracePercent) {
+        this(meters, gracePercent, false);
+    }
+
     @Autowired
     public CouponDeliverySignals(MeterRegistry meters,
-                                 @Value("${mall.coupon.issue.delivery-grace-percent:0}") int gracePercent) {
-        this(meters, 256, 100L, gracePercent);
+                                 @Value("${mall.coupon.issue.delivery-grace-percent:0}") int gracePercent,
+                                 @Value("${mall.coupon.issue.extended-delivery-budget:false}") boolean extendedBudget) {
+        this(meters, 256, 100L, gracePercent, System::nanoTime, extendedBudget);
     }
 
     CouponDeliverySignals(MeterRegistry meters, int slots, long timeoutMillis) {
@@ -67,6 +72,12 @@ public final class CouponDeliverySignals {
     }
 
     CouponDeliverySignals(MeterRegistry meters, int slots, long timeoutMillis, int gracePercent, LongSupplier clock) {
+        this(meters, slots, timeoutMillis, gracePercent, clock, false);
+    }
+
+    CouponDeliverySignals(MeterRegistry meters, int slots, long timeoutMillis, int gracePercent,
+                          LongSupplier clock, boolean extendedBudget) {
+        graceDeadlineMillis = extendedBudget ? 350L : 250L;
         if (gracePercent < 0 || gracePercent > 100) {
             throw new IllegalArgumentException("Delivery grace percent must be in 0..100");
         }
@@ -79,6 +90,7 @@ public final class CouponDeliverySignals {
         this.gracePercent = gracePercent;
         available = new Semaphore(slots);
         graceSlots = new Semaphore(slots / 2);
+        meters.gauge(METRIC + ".grace.deadline.ms", this, signals -> signals.graceDeadlineMillis);
         meters.gauge(METRIC + ".grace.percent", this, signals -> signals.gracePercent);
         meters.gauge(METRIC + ".grace.waiting", graceSlots, permits -> slots / 2 - permits.availablePermits());
         selected = meters.counter(METRIC + ".grace.selected");
@@ -106,7 +118,7 @@ public final class CouponDeliverySignals {
 
     long notificationBudgetMillis(long admissionNanos) {
         long spent = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, admissionNanos));
-        return Math.max(timeoutMillis, GRACE_DEADLINE_MS - spent);
+        return Math.max(timeoutMillis, graceDeadlineMillis - spent);
     }
 
     public CompletionStage<CouponClaimReceipt> await(long template, long buyer, CouponClaimReceipt receipt, long admissionNanos) {

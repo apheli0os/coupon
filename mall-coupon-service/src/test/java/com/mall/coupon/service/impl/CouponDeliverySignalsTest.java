@@ -219,6 +219,33 @@ class CouponDeliverySignalsTest {
     }
 
     @Test
+    void extraNotificationTimeIsOptInAndCannotReplaceTheOtherHalfOfTheWaitingSlots() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var service = new CouponDeliverySignals(registry, 2, 100L, 100, System::nanoTime, true);
+            assertEquals(350, registry.get("mall.coupon.issue.receipt.grace.deadline.ms").gauge().value());
+            assertEquals(350, service.notificationBudgetMillis(0));
+            assertEquals(200, service.notificationBudgetMillis(TimeUnit.MILLISECONDS.toNanos(150)));
+            assertEquals(100, service.notificationBudgetMillis(TimeUnit.MILLISECONDS.toNanos(250)));
+            assertEquals(100, service.notificationBudgetMillis(Long.MAX_VALUE));
+            var longer = service.await(41, 23, pending, 0).toCompletableFuture();
+            var basic = service.await(41, 24, CouponClaimReceipt.of(8L, false), 0).toCompletableFuture();
+            var grace = registry.get("mall.coupon.issue.receipt.grace.waiting").gauge();
+            assertEquals(1, grace.value());
+            assertEquals(2, registry.get("mall.coupon.issue.receipt.waiting").gauge().value());
+            service.afterConfirmation(List.of(row(41, 24, 8)), 1);
+            assertEquals(CouponClaimReceipt.of(8L, true), basic.join());
+            assertFalse(longer.isDone());
+            longer.cancel(false);
+            assertEquals(0, grace.value());
+            assertEquals(0, registry.get("mall.coupon.issue.receipt.waiting").gauge().value());
+        } finally {
+            registry.close();
+        }
+        assertEquals(250, meters.get("mall.coupon.issue.receipt.grace.deadline.ms").gauge().value());
+    }
+
+    @Test
     void graceIsBoundedByAdmissionTimeAndLeavesRoomForOriginalWaiters() {
         var registry = new SimpleMeterRegistry();
         try {
