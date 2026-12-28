@@ -105,13 +105,25 @@ def connection_evidence(driver, timings):
 def read_connection_log(folder, driver):
     count = min(claims.WIDE_CLIENT, len(driver['samples']))
     path = folder / 'burst.log'
-    for _ in range(30):
-        if path.is_file():
-            logs = timing_map(path.read_text(encoding='utf8').splitlines(), count)
-            if len(logs) == count:
-                return connection_evidence(driver, logs)
-        time.sleep(0.1)
-    raise RuntimeError('Missing parsed burst observations')
+    consumed = 0
+    observed = 0
+    logs = {}
+    for _ in range(80):
+        if path.is_file() and path.stat().st_size > observed:
+            with path.open('rb') as source:
+                source.seek(consumed)
+                chunk = source.read(16 * 1024 * 1024)
+                observed = source.tell()
+            completed = chunk.rfind(b'\n') + 1
+            if completed:
+                delta = timing_map(chunk[:completed].decode('utf8').splitlines(), count)
+                lab.require(logs.keys().isdisjoint(delta), 'Duplicate burst timing across flushes')
+                logs.update(delta)
+                consumed += completed
+                if len(logs) == count:
+                    return connection_evidence(driver, logs)
+        time.sleep(0.25)
+    raise RuntimeError(f'Parsed burst observations {len(logs)}/{count} after {consumed} bytes')
 
 
 def listener_capacity(lines, port, ceiling):

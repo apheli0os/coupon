@@ -534,6 +534,30 @@ mall_auth_claim_verify_seconds_sum 0.02"""
             self.assertIn('--server.tomcat.accesslog.enabled=true', extras)
             self.assertTrue(all(v.startswith('--server.tomcat.') for v in extras))
 
+    def test_buffered_access_log_preserves_partial_lines_and_detects_missing_requests(self):
+        from io import BytesIO
+        folder = Mock()
+        path = Mock()
+        folder.__truediv__ = Mock(return_value=path)
+        path.is_file.return_value = True
+        raw = [b'- 3 7 200\n1 10 18 200\n0 8 1']
+        def stat():
+            return Mock(st_size=len(raw[0]))
+        path.stat.side_effect = stat
+        path.open.side_effect = lambda *_: BytesIO(raw[0])
+        reply = dict(samples=[1, 2])
+        with patch.object(driver.time, 'sleep') as pause, patch.object(driver, 'connection_evidence') as evidence:
+            def flush(_):
+                if pause.call_count == 50:
+                    raw[0] += b'5 200\n'
+            pause.side_effect = flush
+            driver.read_connection_log(folder, reply)
+            evidence.assert_called_once_with(reply, {0: (8, 15), 1: (10, 18)})
+            self.assertEqual(2, path.open.call_count)
+            raw[0] = b'1 10 18 200\n'
+            with self.assertRaisesRegex(RuntimeError, '1/2'):
+                driver.read_connection_log(folder, reply)
+
     def test_socket_trace_pairs_by_index_and_preserves_clock_residuals(self):
         logs = driver.timing_map(['- 10 11 200', '1 1004 1008 200', '0 1002 1006 202'], 2)
         reply = dict(epoch=1000, samples=[[10, 0, 7, '11'], [11, 1, 10, '12']],
