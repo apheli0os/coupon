@@ -27,6 +27,7 @@ param(
     [switch]$IssueLedger,
     [switch]$FenceTiming,
     [switch]$QueryRecovery,
+    [switch]$ServingNode,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -43,6 +44,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($ServingNode -and (-not $FenceTiming -or $QueryRecovery)) {
+    throw "Serving node comparison requires -WalletBinding -FenceTiming without query recovery."
 }
 if ($QueryRecovery -and -not $FenceTiming) {
     throw "Query discovery recovery requires -WalletBinding -FenceTiming."
@@ -296,7 +300,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($QueryRecovery) {
+            $pathMode = if ($ServingNode) {
+                'checkout-node'
+            } elseif ($QueryRecovery) {
                 'checkout-query'
             } elseif ($FenceTiming) {
                 'checkout-fence'

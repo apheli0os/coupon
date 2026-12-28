@@ -19,6 +19,7 @@ import reactor.core.publisher.SignalType;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -26,6 +27,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -402,6 +404,67 @@ class LatencyAdmissionGatewayFilterFactoryTest {
             }
             assertEquals(0.0, registry.get("mall.gateway.adaptive.inflight").gauge().value());
         } finally {
+            registry.close();
+        }
+    }
+
+    @Test
+    void activityRejectionsNameOnlyTheBindingLimitsAndNeverExposeBuyerOrActivityIds() {
+        for (String cause : List.of("local", "reserve", "both")) {
+            var registry = new SimpleMeterRegistry();
+            var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                    new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+            var config = buyConfig();
+            int local = cause.equals("reserve") ? 5 : 4;
+            int route = cause.equals("local") ? 6 : 5;
+            config.setInitial(route);
+            config.setActivityInitial(local);
+            config.setActivityMaximum(6);
+            var filter = factory.apply(config);
+            var pending = new ArrayList<Disposable>();
+            try {
+                for (int i = 0; i < 4; i++) {
+                    pending.add(filter.filter(buy("/api/seckill/51352/buy"), exchange -> Mono.never()).subscribe());
+                }
+                var rejected = buy("/api/seckill/51352/buy");
+                filter.filter(rejected, exchange -> Mono.empty()).block();
+                assertEquals(HttpStatus.TOO_MANY_REQUESTS, rejected.getResponse().getStatusCode());
+            } finally {
+                pending.forEach(Disposable::dispose);
+            }
+            var counts = registry.get("mall.gateway.adaptive.activity.rejected").functionCounters();
+            assertEquals(3, counts.size());
+            for (var counter : counts) {
+                assertEquals(2, counter.getId().getTags().size());
+                assertEquals("seckill-buy", counter.getId().getTag("route"));
+                assertEquals(cause.equals(counter.getId().getTag("reason")) ? 1.0 : 0.0, counter.count());
+            }
+            assertEquals(4.0, registry.get("mall.gateway.adaptive.activity.last").tag("field", "held").gauge().value());
+            assertEquals((double) local, registry.get("mall.gateway.adaptive.activity.last").tag("field", "local").gauge().value());
+            assertEquals(route - 1.0, registry.get("mall.gateway.adaptive.activity.last").tag("field", "allowance").gauge().value());
+            registry.close();
+        }
+    }
+
+    @Test
+    void exportsBoundedRejectionReasonsWithoutExposingTheLastActivity() {
+        var registry = new io.micrometer.prometheus.PrometheusMeterRegistry(
+                io.micrometer.prometheus.PrometheusConfig.DEFAULT);
+        var factory = new LatencyAdmissionGatewayFilterFactory(registry,
+                new StaticListableBeanFactory().getBeanProvider(KafkaBacklogGuard.class));
+        var filter = factory.apply(buyConfig());
+        var one = filter.filter(buy("/api/seckill/1234567/buy"), ignored -> Mono.never()).subscribe();
+        var two = filter.filter(buy("/api/seckill/1234567/buy"), ignored -> Mono.never()).subscribe();
+        try {
+            filter.filter(buy("/api/seckill/1234567/buy"), ignored -> Mono.empty()).block();
+            var data = registry.scrape();
+            assertTrue(data.contains("mall_gateway_adaptive_activity_rejected_total{reason=\"local\",route=\"seckill-buy\",} 1.0"));
+            assertTrue(data.contains("mall_gateway_adaptive_activity_last{field=\"held\",route=\"seckill-buy\",} 2.0"));
+            assertFalse(data.lines().filter(line -> line.startsWith("mall_gateway_adaptive_activity_"))
+                    .anyMatch(line -> line.contains("1234567")));
+        } finally {
+            one.dispose();
+            two.dispose();
             registry.close();
         }
     }

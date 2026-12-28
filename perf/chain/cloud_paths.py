@@ -299,6 +299,32 @@ def ledger_evidence(row, prepared):
     return result
 
 
+ACTIVITY_REASONS = ('local', 'reserve', 'both')
+
+
+def activity_counters(payload):
+    result = {}
+    for reason in ACTIVITY_REASONS:
+        value = lab.value(payload, 'mall_gateway_adaptive_activity_rejected_total',
+                          'route="seckill-buy"', f'reason="{reason}"')
+        require(value is not None and value.is_integer() and value >= 0, 'Missing activity attribution')
+        result['activity_denied_' + reason] = int(value)
+    return result
+
+
+def activity_snapshot(payload):
+    return {field: lab.value(payload, 'mall_gateway_adaptive_activity_last', 'route="seckill-buy"', f'field="{field}"')
+            for field in ('held', 'local', 'allowance')}
+
+
+def activity_totals(row):
+    delta = row['delta']
+    totals = {key: delta['activity_denied_' + key] for key in ACTIVITY_REASONS}
+    require(min(totals.values()) >= 0 and sum(totals.values()) == delta['seckill-buy_saturated_activity'],
+            'Unreconciled activity saturation')
+    return totals
+
+
 def query_sample(payload):
     view = {'result_503': lab.result_counters(payload)}
     for key in ('empty', 'recovered', 'unavailable', 'isolated'):
@@ -315,6 +341,19 @@ def query_sample(payload):
         require(count is not None and count.is_integer() and count >= 0, 'Missing purchase rejection count')
         view['buy_' + scope] = int(count)
     return view
+
+
+def node_evidence(row, inline):
+    samples = row['admission_times']
+    info = samples.get('redis_run_id', {})
+    reserve = samples.get('redis_reserve', {})
+    calls = reserve.get('count', 0)
+    identity = info.get('count', 0)
+    require(calls >= row['paid'] and calls > 0 and (identity == 0 if inline else identity >= calls),
+            'Serving node identity path not verified')
+    require(reserve['outcomes'].get('ok', 0) >= row['paid'], 'Missing successful Redis reservations')
+    return dict(reservations=calls, identity_requests=identity, reserve_ms=reserve['mean_ms'],
+                identity_ms=info.get('mean_ms'), paid=row['paid'], activity_denied=activity_totals(row))
 
 
 def admission_times(row):
@@ -417,7 +456,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    wallet = sales or ledger or control['experiment'] == 'checkout-wallet'
+    serving = control['experiment'] == 'checkout-node'
+    wallet = sales or ledger or serving or control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
             and (wallet or notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
@@ -430,8 +470,11 @@ def compare_profiles(control, candidate):
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
                 and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
         if wallet:
-            require(subject['prepared_wallet'] == (sales or ledger or second) and subject['await_delivery'] and subject['coupon_trial']
+            require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
+        if serving:
+            require(subject['check_serving_node'] == second and not subject.get('fast_sales')
+                    and not subject.get('prepared_ledger'), 'Inconsistent serving node experiment')
         if ledger:
             require(subject['prepared_ledger'] == second and not subject.get('fast_sales'),
                     'Inconsistent claim ledger experiment')
@@ -455,7 +498,10 @@ def compare_profiles(control, candidate):
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
-        if ledger:
+        if serving:
+            comparison.append(dict(rate=rate, seconds=seconds, reference=node_evidence(a, False),
+                                   tuned=node_evidence(b, True)))
+        elif ledger:
             comparison.append(dict(rate=rate, seconds=seconds, reference=ledger_evidence(a, False),
                                    tuned=ledger_evidence(b, True)))
         elif sales:
@@ -517,17 +563,19 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
+        self.node_trial = experiment == 'checkout-node'
         self.fence_trial = self.query_trial or experiment == 'checkout-fence'
+        self.time_admission = self.fence_trial or self.node_trial
         require(not (self.hotspots or self.fence_trial) or lab.SECOND_STACK, 'Sampling requires one protected stack')
         self.prebound = experiment == 'checkout-charges'
         self.capture_trial = self.prebound or experiment == 'checkout-capture'
         self.notify_trial = experiment == 'checkout-notify'
         self.sales_trial = experiment == 'checkout-sales'
         self.ledger_trial = experiment == 'checkout-ledger'
-        self.wallet_trial = self.sales_trial or self.ledger_trial or self.fence_trial or experiment == 'checkout-wallet'
+        self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -556,7 +604,9 @@ class PathRunner(lab.Runner):
         self.data['services'] = sorted(self.ports)
         tuned = self.dispatch_trial or (lab.SECOND_STACK and not (self.capture_trial or self.notify_trial or self.wallet_trial))
         if self.wallet_trial:
-            self.data['prepared_wallet'] = self.sales_trial or self.ledger_trial or lab.SECOND_STACK
+            self.data['prepared_wallet'] = self.sales_trial or self.ledger_trial or self.node_trial or lab.SECOND_STACK
+        if self.node_trial:
+            self.data['check_serving_node'] = lab.SECOND_STACK
         if self.ledger_trial:
             self.data['prepared_ledger'] = lab.SECOND_STACK
         if self.sales_trial:
@@ -621,6 +671,8 @@ class PathRunner(lab.Runner):
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
         if self.query_trial and service == 'gateway':
             options.append('--mall.gateway.seckill.isolate-query-discovery=true')
+        if self.node_trial and service == 'seckill':
+            options.append('--mall.seckill.kafka-durable.check-serving-node=' + str(self.data['check_serving_node']).lower())
         if self.sales_trial and service == 'seckill':
             options.append('--mall.seckill.sales.fast-insert=' + str(self.data['fast_sales']).lower())
         if self.ledger_trial and service == 'coupon':
@@ -681,8 +733,9 @@ class PathRunner(lab.Runner):
             sample = lab.sample_routes(gauge, elapsed) if elapsed is not None else {}
             if self.hotspots and elapsed is not None:
                 sample['payment'] = payment_sample(gauge)
-            if self.fence_trial and elapsed is not None:
+            if self.time_admission and elapsed is not None:
                 sample['queries'] = query_sample(gauge)
+                sample['last_activity_denial'] = activity_snapshot(gauge)
             readiness = [lab.value(gauge, 'mall_gateway_delivery_ready', f'group="{group}"')
                          for group in (lab.GROUP, 'seckill-sold-counter-group')]
             require(all(v in (0, 1) for v in readiness), 'Missing protected consumer observation')
@@ -698,6 +751,9 @@ class PathRunner(lab.Runner):
         if not metrics:
             return None, dict(at=elapsed, covered=False)
         return metrics['orders'], dict(at=elapsed, covered=True, **metrics)
+
+    def observed_gateway_counters(self, payload):
+        return activity_counters(payload) if self.time_admission else {}
 
     def gateway_counters(self):
         return {} if self.direct else super().gateway_counters()
@@ -791,8 +847,11 @@ class PathRunner(lab.Runner):
         require(set(row['mean_service_cores']) == set(self.ports), 'Unexpected measured services')
         require(row['admission_samples'], 'No delivery samples')
         row['delivery_overdue_samples'] = sum(sample.get('ready') is False for sample in row['admission_samples'])
-        if self.fence_trial:
+        if self.time_admission:
             row['admission_times'] = admission_times(row)
+            row['activity_denied'] = activity_totals(row)
+        if self.node_trial and row['paid'] > 0:
+            row['node_evidence'] = node_evidence(row, self.data['check_serving_node'])
         if self.query_trial and kind == 'probe':
             gateway = lab.fetch(self.ports['gateway'], 'prometheus')
             require(lab.value(gateway, 'mall_gateway_discovery_isolation', 'client="mall-seckill-query"') == 1,

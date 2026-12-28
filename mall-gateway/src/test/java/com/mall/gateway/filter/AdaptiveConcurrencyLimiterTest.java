@@ -23,6 +23,47 @@ class AdaptiveConcurrencyLimiterTest {
             new AdaptiveConcurrencyLimiter.Policy(2, 10, 12, WINDOW, 100, Duration.ofMillis(100)), time::get);
 
     @Test
+    void rejectionObserverUsesTheSamePermitSnapshotAndOnlyEnforcedCeilings() {
+        var snapshots = new java.util.ArrayList<java.util.List<Integer>>();
+        var observed = new AdaptiveConcurrencyLimiter(
+                new AdaptiveConcurrencyLimiter.Policy(1, 2, 4, WINDOW, 100, Duration.ofMillis(100)), time::get,
+                (held, local, allowance) -> snapshots.add(java.util.List.of(held, local, allowance)));
+        assertTrue(observed.tryAcquire());
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, observed.acquire(1, 6, false));
+        assertTrue(observed.tryAcquire());
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, observed.acquire(3, 6, false));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, observed.acquire(2, 6, false));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.OBSERVED, observed.acquire(1, 3, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, observed.acquire(1, 3, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.OBSERVED, observed.acquire(1, 6, true));
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.SATURATED, observed.acquire(1, 6, true));
+        assertEquals(java.util.List.of(java.util.List.of(1, 2, 1), java.util.List.of(2, 2, 3),
+                java.util.List.of(2, 2, 2), java.util.List.of(3, 4, 3), java.util.List.of(4, 4, 6)), snapshots);
+        assertEquals(4, observed.inFlight());
+        assertEquals(2, observed.limit());
+        for (int i = 0; i < 4; i++) {
+            observed.complete(5, NEUTRAL);
+        }
+        assertTrue(observed.retireIfIdle());
+        assertEquals(AdaptiveConcurrencyLimiter.Acquisition.RETIRED, observed.acquire());
+        assertEquals(5, snapshots.size());
+    }
+
+    @Test
+    void metricsFailuresCannotChangeRejectionOrReturnASecondPermit() {
+        var observed = new AdaptiveConcurrencyLimiter(
+                new AdaptiveConcurrencyLimiter.Policy(1, 1, 2, WINDOW, 100, Duration.ofMillis(100)), time::get,
+                (held, local, allowance) -> { throw new IllegalStateException("metrics unavailable"); });
+        assertTrue(observed.tryAcquire());
+        assertFalse(observed.tryAcquire());
+        assertEquals(1, observed.inFlight());
+        observed.complete(5, NEUTRAL);
+        assertTrue(observed.tryAcquire());
+        observed.complete(5, NEUTRAL);
+        assertEquals(0, observed.inFlight());
+    }
+
+    @Test
     void deepPaymentCutReturnsIntakeGraduallyWithoutChangingPaymentLimits() {
         assertEquals(100, limiter.intakePercent());
         for (int i = 0; i < 5; i++) {

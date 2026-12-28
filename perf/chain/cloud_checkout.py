@@ -593,7 +593,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -809,9 +809,12 @@ class Runner:
         self.data['diagnostics'] = errors
         self.save()
 
+    def observed_gateway_counters(self, payload):
+        return {}
+
     def gateway_counters(self):
-        counts = {}
         gateway = fetch(PORTS['gateway'], 'prometheus')
+        counts = self.observed_gateway_counters(gateway)
         counts.update(identity_counters(gateway, self.data['workload']))
         counts.update(pressure_counters(gateway))
         counts.update(result_counters(gateway))

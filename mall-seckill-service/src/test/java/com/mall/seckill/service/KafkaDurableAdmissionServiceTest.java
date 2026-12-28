@@ -106,6 +106,10 @@ class KafkaDurableAdmissionServiceTest {
     }
 
     private KafkaDurableAdmissionService createService(FenceArbiter customArbiter) {
+        return createService(customArbiter, false);
+    }
+
+    private KafkaDurableAdmissionService createService(FenceArbiter customArbiter, boolean checkServingNode) {
         return new KafkaDurableAdmissionService(
                 store,
                 protectionGuard,
@@ -118,7 +122,8 @@ class KafkaDurableAdmissionServiceTest {
                 soldOutGate,
                 skus,
                 backlog,
-                businessMetrics);
+                businessMetrics,
+                checkServingNode);
     }
 
     private static FenceArbiter defaultWinningArbiter(AtomicLong seq) {
@@ -373,6 +378,34 @@ class KafkaDurableAdmissionServiceTest {
         assertThrows(AdmissionBackpressureException.class, () ->
                 service.purchase(activity(), message("ORD-X", 10L), "req-unprotected", Duration.ofMinutes(5), 0L));
         verify(store, never()).reserve(any(), anyString(), any(), anyString(), anyLong());
+        verify(kafkaTemplate, never()).send(anyString(), anyInt(), anyString(), any());
+    }
+
+    @Test
+    void servingNodeFenceRetainsTheKafkaFloorAndBuyerLaneWithoutASeparateIdentityRead() {
+        service = createService(arbiter, true);
+        kafkaFenceSeq.set(7L);
+        when(protectionGuard.activityPartitions()).thenReturn(8);
+        when(store.reserveOnServingNode(any(), eq("rollback"), any(), eq(7L), eq(8)))
+                .thenReturn(new ReserveResult(ReserveOutcome.FENCE_MISMATCH, null, null, 0L, 0, 0, 0L, -1, -1, -1L));
+        assertThrows(AdmissionBackpressureException.class, () ->
+                service.purchase(activity(), message("ORD-F", 20L), "rollback", Duration.ofMinutes(5), 0L));
+        verify(store).reserveOnServingNode(any(), eq("rollback"), any(), eq(7L), eq(8));
+        verify(store, never()).currentServerRunId();
+        verify(kafkaTemplate, never()).send(anyString(), anyInt(), anyString(), any());
+    }
+
+    @Test
+    void unavailableServingNodeNeverFallsBackToAnUnfencedReservation() {
+        service = createService(arbiter, true);
+        when(protectionGuard.activityPartitions()).thenReturn(1);
+        when(store.reserveOnServingNode(any(), eq("unavailable"), any(), eq(0L), eq(1)))
+                .thenThrow(new IllegalStateException("Unavailable Redis server identity"));
+        assertThrows(AdmissionBackpressureException.class, () ->
+                service.purchase(activity(), message("ORD-N", 20L), "unavailable", Duration.ofMinutes(5), 0L));
+        verify(store, never()).currentServerRunId();
+        verify(store, never()).reserve(any(), anyString(), any(), anyString(), anyLong());
+        verify(store, never()).reserve(any(), anyString(), any(), anyString(), anyLong(), anyInt());
         verify(kafkaTemplate, never()).send(anyString(), anyInt(), anyString(), any());
     }
 

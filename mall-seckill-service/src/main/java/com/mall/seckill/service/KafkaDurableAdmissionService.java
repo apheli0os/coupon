@@ -34,6 +34,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.producer.RecordMetadata;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataAccessException;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -67,6 +68,7 @@ public class KafkaDurableAdmissionService {
     private final AdmissionBacklog backlog;
     private final BusinessMetrics businessMetrics;
     private final ConcurrentHashMap<Long, AtomicLong> maxSeenSeq = new ConcurrentHashMap<>();
+    private final boolean checkServingNode;
     private LocalTracing tracing;
 
     @Autowired(required = false)
@@ -87,9 +89,10 @@ public class KafkaDurableAdmissionService {
             SeckillSoldOutGate soldOutGate,
             SkuSales skus,
             AdmissionBacklog backlog,
-            BusinessMetrics businessMetrics) {
+            BusinessMetrics businessMetrics,
+            @Value("${mall.seckill.kafka-durable.check-serving-node:false}") boolean checkServingNode) {
         this(store, protectionGuard, fenceFollower.asArbiter(), properties, durableMetrics, kafkaTemplate,
-                internalServiceKey, orderFeignClient, soldOutGate, skus, backlog, businessMetrics);
+                internalServiceKey, orderFeignClient, soldOutGate, skus, backlog, businessMetrics, checkServingNode);
     }
 
     public KafkaDurableAdmissionService(
@@ -104,7 +107,9 @@ public class KafkaDurableAdmissionService {
             SeckillSoldOutGate soldOutGate,
             SkuSales skus,
             AdmissionBacklog backlog,
-            BusinessMetrics businessMetrics) {
+            BusinessMetrics businessMetrics,
+            boolean checkServingNode) {
+        this.checkServingNode = checkServingNode;
         this.store = store;
         this.protectionGuard = protectionGuard;
         this.fenceArbiter = fenceArbiter;
@@ -174,7 +179,7 @@ public class KafkaDurableAdmissionService {
         long minSeq;
         ReserveResult reserved;
         try {
-            liveRunId = readServerRunId();
+            liveRunId = checkServingNode ? null : readServerRunId();
             minSeq = resolveAuthoritativeMinSeq(activityId);
             reserved = reserveInRedis(message, requestId, receiptTtl, liveRunId, minSeq);
         } catch (DataAccessException | IllegalStateException unavailable) {
@@ -213,9 +218,14 @@ public class KafkaDurableAdmissionService {
         long started = System.nanoTime();
         try {
             int lanes = protectionGuard.activityPartitions();
-            ReserveResult result = lanes > 1
-                    ? store.reserve(message, requestId, receiptTtl, liveRunId, minSeq, lanes)
-                    : store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
+            ReserveResult result;
+            if (checkServingNode) {
+                result = store.reserveOnServingNode(message, requestId, receiptTtl, minSeq, lanes);
+            } else if (lanes > 1) {
+                result = store.reserve(message, requestId, receiptTtl, liveRunId, minSeq, lanes);
+            } else {
+                result = store.reserve(message, requestId, receiptTtl, liveRunId, minSeq);
+            }
             durableMetrics.recordStageNanos(
                     AdmissionFlow.PURCHASE, AdmissionStage.REDIS_RESERVE, StageOutcome.OK, System.nanoTime() - started);
             return result;

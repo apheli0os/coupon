@@ -632,6 +632,75 @@ class PathTests(unittest.TestCase):
         self.assertTrue(active.fence_trial and active.query_trial)
         self.assertFalse(baseline.query_trial)
 
+    def test_serving_node_keeps_both_protected_arms_identical_except_for_redis_identity(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-node', False)
+        reference = self.runner('gateway', 'checkout-node', False)
+        candidate = self.runner('gateway', 'checkout-node', True)
+        self.assertEqual(reference.schedule(), candidate.schedule())
+        self.assertEqual(reference.driver_environment(), candidate.driver_environment())
+        for runner, second in ((reference, False), (candidate, True)):
+            self.assertTrue(runner.time_admission and runner.wallet_trial and runner.data['prepared_wallet'])
+            self.assertEqual(second, runner.data['check_serving_node'])
+            self.assertFalse(runner.fence_trial or runner.query_trial or runner.ledger_trial)
+        for name, port in reference.ports.items():
+            a = reference.service_options(name, name, port)
+            b = candidate.service_options(name, name, port)
+            if name == 'seckill':
+                flag = '--mall.seckill.kafka-durable.check-serving-node='
+                a.remove(flag + 'false')
+                b.remove(flag + 'true')
+            self.assertEqual(a, b)
+        delta = dict(activity_denied_local=1, activity_denied_reserve=0, activity_denied_both=0)
+        delta['seckill-buy_saturated_activity'] = 1
+        row = dict(paid=3, delta=delta, admission_times=dict(
+            redis_reserve=dict(count=3, outcomes=dict(ok=3), mean_ms=7)))
+        self.assertEqual(0, paths.node_evidence(row, True)['identity_requests'])
+        with self.assertRaises(RuntimeError):
+            paths.node_evidence(row, False)
+        row['admission_times']['redis_run_id'] = dict(count=3, mean_ms=5)
+        self.assertEqual(3, paths.node_evidence(row, False)['identity_requests'])
+        with self.assertRaises(RuntimeError):
+            paths.node_evidence(row, True)
+        row['admission_times']['redis_reserve']['count'] = 2
+        with self.assertRaises(RuntimeError):
+            paths.node_evidence(row, False)
+
+    def test_node_comparison_requires_matched_stacks_and_evidence_from_both_arms(self):
+        control = self.runner('gateway', 'checkout-node', False).data
+        candidate = self.runner('gateway', 'checkout-node', True).data
+        for data, inline in ((control, False), (candidate, True)):
+            delta = dict(activity_denied_local=0, activity_denied_reserve=0, activity_denied_both=0)
+            delta["seckill-buy_saturated_activity"] = 0
+            times = dict(redis_reserve=dict(count=300, outcomes=dict(ok=300), mean_ms=8))
+            if not inline:
+                times['redis_run_id'] = dict(count=300, mean_ms=3)
+            row = dict(kind='probe', scope='journey', rate=10, seconds=30, planned=300, first=510000000,
+                       delta=delta, paid=300, admission_times=times)
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        compared, = paths.compare_profiles(control, candidate)
+        self.assertEqual(300, compared['reference']['identity_requests'])
+        self.assertEqual(0, compared['tuned']['identity_requests'])
+        candidate['check_serving_node'] = False
+        with self.assertRaises(RuntimeError):
+            paths.compare_profiles(control, candidate)
+
+    def test_rejection_breakdown_reconciles_the_activity_counter_without_counting_route_misses(self):
+        payload = '\n'.join(f'mall_gateway_adaptive_activity_rejected_total{{reason="{key}",route="seckill-buy",}} {n}'
+                            for key, n in (('local', 4), ('both', 2), ('reserve', 3)))
+        counts = self.runner('gateway', 'checkout-fence', True).observed_gateway_counters(payload)
+        self.assertEqual({}, self.runner('gateway', 'checkout-wallet', True).observed_gateway_counters(''))
+        self.assertEqual({'held': None, 'local': None, 'allowance': None}, paths.activity_snapshot(payload))
+        counts.update({'seckill-buy_saturated_activity': 9, 'seckill-buy_saturated_route': 23})
+        self.assertEqual(dict(local=4, reserve=3, both=2), paths.activity_totals(dict(delta=counts)))
+        counts['seckill-buy_saturated_activity'] += 1
+        with self.assertRaises(RuntimeError):
+            paths.activity_totals(dict(delta=counts))
+        with self.assertRaises(RuntimeError):
+            paths.activity_counters(payload.replace('local', 'unknown'))
+        with self.assertRaises(RuntimeError):
+            paths.activity_counters(payload.replace(' 4', ' -1'))
+
     def test_query_pressure_samples_preserve_missing_discovery_and_distinguish_buyer_rejections(self):
         payload = [f'mall_gateway_result_unavailable_total{{reason="{reason}"}} {i}'
                    for i, reason in enumerate(lab.RESULT_FAILURES)]

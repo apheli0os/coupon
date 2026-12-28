@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from scripts import check_project_content as policy
@@ -22,6 +23,32 @@ class ProjectContentTest(unittest.TestCase):
     def test_engineering_examples_stay_available(self):
         for path in ['db/migration/V7__resume_legacy_admission_cutover.sql', 'docs/故障恢复.md', 'README.md']:
             self.assertIsNone(policy.reason(path, '消息待投递记录和分片重放'.encode()))
+
+    def test_history_reuses_only_byte_identical_files_at_the_same_path_in_one_check(self):
+        scan = policy.HistoryScan()
+        good = b'normal'
+        bad = ('面' + '试').encode()
+        self.assertEqual(len(good), len(bad))
+        with patch.object(policy, 'reason', wraps=policy.reason) as evaluate:
+            self.assertIsNone(scan.inspect('notes.md', good))
+            self.assertIsNone(scan.inspect('notes.md', bytes(bytearray(good))))
+            self.assertEqual(1, evaluate.call_count)
+            self.assertEqual('personal filename', scan.inspect('notes.private.md', good))
+            self.assertEqual('personal content', scan.inspect('notes.md', bad))
+            self.assertEqual('personal content', scan.inspect('notes.md', bad))
+            self.assertEqual(3, evaluate.call_count)
+            self.assertIsNone(scan.inspect('notes.md', good))
+            self.assertIsNone(policy.HistoryScan().inspect('notes.md', good))
+            self.assertEqual(5, evaluate.call_count)
+
+    def test_history_limits_control_memory_without_changing_the_decision(self):
+        scan = policy.HistoryScan(byte_limit=4, file_limit=1)
+        for name, data in [('a', b'four'), ('b', b''), ('a', b'the entire file'),
+                           ('b', b'ok'), ('b', ('面' + '试').encode()), ('b', b'')]:
+            self.assertEqual(policy.reason(name, data), scan.inspect(name, data))
+            self.assertLessEqual(len(scan.results), 1)
+            self.assertEqual(scan.used, sum(len(row[0]) for row in scan.results.values()))
+            self.assertLessEqual(scan.used, 4)
 
     def test_workspace_index_and_history_cannot_hide_an_earlier_blob(self):
         with tempfile.TemporaryDirectory() as local:

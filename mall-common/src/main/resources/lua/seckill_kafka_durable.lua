@@ -162,7 +162,7 @@ if action == 'pause' then
   return {'PAUSED', epoch}
 end
 
-if action == 'reserve' then
+if action == 'reserve' or action == 'reserve_current' then
   local bucketCount = integer(ARGV[2])
   local startBucket = integer(ARGV[3])
   local userId = ARGV[4]
@@ -179,6 +179,12 @@ if action == 'reserve' then
       or not payload or not expectedRunId or #expectedRunId == 0
       or not nonNegativeLong(minSeqRaw) or #KEYS ~= bucketCount + 12 then
     return {'ERR', 'INVALID_ARGS'}
+  end
+  if action == 'reserve_current' then
+    local server = redis.pcall('INFO', 'server')
+    local live = type(server) == 'string' and string.match(server, '\r\nrun_id:([0-9a-f]+)\r\n')
+    if not live or #live ~= 40 then return {'IDENTITY_UNAVAILABLE'} end
+    expectedRunId = live
   end
   local minSeq = tonumber(minSeqRaw)
   local statusKey = KEYS[bucketCount + 1]
