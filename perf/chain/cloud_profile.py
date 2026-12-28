@@ -22,6 +22,7 @@ TIMERS = {
     'mall_order_db_connection_hold': ('category', 'outcome'),
     'mall_order_db_connection_commit': ('category', 'outcome'),
     'mall_order_payment_capture_single_duration': ('strategy',),
+    'mall_order_payment_capture_queue': (),
     'mall_order_db_payment_commit': ('phase', 'outcome'),
     'mall_order_payment_dispatch_duration': ('phase',),
     'mall_order_payment_merchant_transaction': (),

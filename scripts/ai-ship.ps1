@@ -19,6 +19,7 @@ param(
     [switch]$ProtectedProfile,
     [switch]$DispatchLinger,
     [switch]$CheckoutHotspots,
+    [switch]$CaptureBatches,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -35,6 +36,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($CaptureBatches -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots)) {
+    throw "Capture batching requires the protected profile without other comparisons."
 }
 if ($CheckoutHotspots -and (-not $ProtectedProfile -or $DispatchLinger)) {
     throw "Sampling requires the protected profile without a dispatch comparison."
@@ -264,7 +268,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($CheckoutHotspots) {
+            $pathMode = if ($CaptureBatches) {
+                'checkout-capture'
+            } elseif ($CheckoutHotspots) {
                 'checkout-hotspots'
             } elseif ($DispatchLinger) {
                 'checkout-dispatch'

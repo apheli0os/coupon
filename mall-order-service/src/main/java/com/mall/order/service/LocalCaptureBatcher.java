@@ -59,6 +59,7 @@ final class LocalCaptureBatcher {
     private final Map<ShardKey, Lane> lanes = new HashMap<>();
     private final boolean enabled;
     private final int guardedPercent;
+    private final boolean guardedBatches;
     private final Timer guardedDuration;
     private final Timer lockedDuration;
     private final Counter guardedCommit;
@@ -82,7 +83,8 @@ final class LocalCaptureBatcher {
                         && environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false),
                 OrderShardRouting.sharded(environment), registry, WAIT_MILLIS, configuredWorkers(environment),
                 OrderShardRouting.shardGroupedEnabled(environment)
-                        ? environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) : 0);
+                        ? environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) : 0,
+                environment.getProperty("mall.order.payment.guarded-batches", Boolean.class, false));
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis) {
@@ -95,11 +97,11 @@ final class LocalCaptureBatcher {
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
                         MeterRegistry registry, long waitMillis, int workers) {
-        this(transactions, enabled, sharded, registry, waitMillis, workers, 0);
+        this(transactions, enabled, sharded, registry, waitMillis, workers, 0, false);
     }
 
-    private LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
-                                MeterRegistry registry, long waitMillis, int workers, int guardedPercent) {
+    LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
+                        MeterRegistry registry, long waitMillis, int workers, int guardedPercent, boolean guardedBatches) {
         if (workers != 1 && workers != 2) {
             throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         }
@@ -112,6 +114,11 @@ final class LocalCaptureBatcher {
         if (guardedPercent < 0 || guardedPercent > 100) {
             throw new IllegalArgumentException("mall.order.payment.guarded-capture-percent must be in 0..100");
         }
+        if (guardedBatches && (!enabled || sharded || guardedPercent != 100)) {
+            throw new IllegalArgumentException("Guarded batches require one database, capture batches and 100% guarded capture");
+        }
+        this.guardedBatches = guardedBatches;
+        registry.gauge(METRIC + "guarded.batches.enabled", this, batcher -> batcher.guardedBatches ? 1 : 0);
         this.guardedPercent = guardedPercent;
         registry.gauge(METRIC + "guarded.percent", this, batcher -> batcher.guardedPercent);
         guardedDuration = registry.timer(METRIC + "single.duration", "strategy", "guarded");
@@ -304,8 +311,13 @@ final class LocalCaptureBatcher {
                 success = transactions.captureConfirmedBatch(batch.stream()
                         .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList());
             } else {
-                success = transactions.captureForDeliveryBatch(batch.stream()
-                        .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList());
+                var requests = batch.stream()
+                        .map(ticket -> new ConfirmedCapture(ticket.delivery, ticket.confirmation)).toList();
+                success = guardedBatches ? transactions.tryConfirmedCaptureBatch(requests)
+                        : transactions.captureForDeliveryBatch(requests);
+                if (guardedBatches && success) {
+                    count(guardedCommit, batch.size());
+                }
             }
             if (success) {
                 count(committed, 1);

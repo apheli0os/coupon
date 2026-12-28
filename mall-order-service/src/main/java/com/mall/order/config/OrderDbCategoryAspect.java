@@ -59,7 +59,7 @@ public final class OrderDbCategoryAspect {
     public Object aroundPay(ProceedingJoinPoint pjp) throws Throwable {
         PaymentPhase phase = switch (pjp.getSignature().getName()) {
             case "capture", "captureConfirmed", "captureForDelivery", "tryConfirmedCapture" -> PaymentPhase.CAPTURE;
-            case "captureBatch", "captureConfirmedBatch", "captureForDeliveryBatch" -> PaymentPhase.CAPTURE_BATCH;
+            case "captureBatch", "captureConfirmedBatch", "captureForDeliveryBatch", "tryConfirmedCaptureBatch" -> PaymentPhase.CAPTURE_BATCH;
             case "apply", "postCapturedBatch" -> PaymentPhase.APPLY;
             case "requestRefund" -> PaymentPhase.REQUEST_REFUND;
             case "refundAtChannel" -> PaymentPhase.REFUND_CHANNEL;

@@ -469,6 +469,135 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void guardedBatchRollsBackPartialSelectionDuplicateChargeAndDeliveryFailureBeforeRetry() {
+        var first = new Delivery(910081L, "guarded-r-a");
+        var second = new Delivery(910082L, "guarded-r-b");
+        var total = new BigDecimal("17.00");
+        var discounted = new BigDecimal("15.50");
+        var one = new LocalPaymentTransactions.ConfirmedCapture(first, new ConfirmedPayment(total, null));
+        var two = new LocalPaymentTransactions.ConfirmedCapture(second, new ConfirmedPayment(discounted, 705L));
+        var batch = List.of(two, one);
+        try {
+            insertBatchPaymentOrder(first, 94381L, total, null);
+            insertBatchPaymentOrder(second, 94382L, total, discounted);
+            jdbcTemplate.update("UPDATE seckill_order SET coupon_id=705, discount_amount=1.50 WHERE order_id=?", second.orderId());
+            var stale = new LocalPaymentTransactions.ConfirmedCapture(second, new ConfirmedPayment(discounted, 706L));
+            var alias = new LocalPaymentTransactions.ConfirmedCapture(
+                    new Delivery(second.userId(), "GUARDED-R-B"), two.confirmation());
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(one, stale)));
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(one, alias)));
+            assertEquals(0, orderMapper.paymentStatus(first.orderId(), first.userId()));
+            assertEquals(0, orderMapper.paymentStatus(second.orderId(), second.userId()));
+            assertEquals(1, paymentMapper.capture(second.userId(), second.orderId(), discounted));
+            assertFalse(channel.tryConfirmedCaptureBatch(batch));
+            assertNull(paymentMapper.charge(first.userId(), first.orderId()));
+            assertEquals(0, orderMapper.paymentStatus(first.orderId(), first.userId()));
+            assertEquals(0, orderMapper.paymentStatus(second.orderId(), second.userId()));
+            assertEquals(1, jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id=?",
+                    second.userId(), second.orderId()));
+            jdbcTemplate.execute("""
+                    CREATE TRIGGER reject_guarded_batch_charge BEFORE INSERT ON local_channel_charge
+                    FOR EACH ROW BEGIN
+                        IF NEW.user_id = 910082 AND NEW.order_id = 'guarded-r-b' THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reject guarded second charge';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(DataAccessException.class, () -> channel.tryConfirmedCaptureBatch(batch));
+                for (var row : List.of(first, second)) {
+                    assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+                    assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                }
+            } finally {
+                jdbcTemplate.execute("DROP TRIGGER reject_guarded_batch_charge");
+            }
+            assertTrue(channel.tryConfirmedCaptureBatch(batch));
+            assertFalse(channel.tryConfirmedCaptureBatch(batch));
+            assertEquals(total, paymentMapper.charge(first.userId(), first.orderId()).capturedAmount());
+            assertEquals(discounted, paymentMapper.charge(second.userId(), second.orderId()).capturedAmount());
+            assertEquals(2, channel.postCapturedBatch(List.of(first, second)));
+            assertEquals(0, channel.postCapturedBatch(List.of(first, second)));
+            for (var row : List.of(first, second)) {
+                assertEquals(1, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                assertNotNull(paymentMapper.ledger(row.userId(), row.orderId()));
+            }
+        } finally {
+            for (var row : List.of(first, second)) {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            }
+            deleteBatchPaymentOrders(first, second);
+        }
+    }
+
+    @Test
+    void overlappingGuardedBatchesOnlyChargeTheSharedOrderOnce() throws Exception {
+        var left = new Delivery(910085L, "overlap-a");
+        var right = new Delivery(910086L, "overlap-b");
+        var shared = new Delivery(910087L, "overlap-z");
+        var price = new ConfirmedPayment(new BigDecimal("17.00"), null);
+        var first = new LocalPaymentTransactions.ConfirmedCapture(left, price);
+        var second = new LocalPaymentTransactions.ConfirmedCapture(right, price);
+        var last = new LocalPaymentTransactions.ConfirmedCapture(shared, price);
+        var workers = Executors.newFixedThreadPool(2);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        try {
+            for (var buyer : List.of(left, right, shared)) {
+                insertBatchPaymentOrder(buyer, 94387L, price.payAmount(), null);
+            }
+            var a = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.tryConfirmedCaptureBatch(List.of(last, first));
+            });
+            var b = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.tryConfirmedCaptureBatch(List.of(second, last));
+            });
+            boolean firstWon = a.get(10, TimeUnit.SECONDS);
+            assertTrue(firstWon != b.get(10, TimeUnit.SECONDS));
+            var missed = firstWon ? right : left;
+            for (var buyer : List.of(shared, firstWon ? left : right)) {
+                assertEquals(3, orderMapper.paymentStatus(buyer.orderId(), buyer.userId()));
+                assertEquals(price.payAmount(), paymentMapper.charge(buyer.userId(), buyer.orderId()).capturedAmount());
+            }
+            assertEquals(0, orderMapper.paymentStatus(missed.orderId(), missed.userId()));
+            assertNull(paymentMapper.charge(missed.userId(), missed.orderId()));
+            assertTrue(channel.tryConfirmedCapture(missed.userId(), missed.orderId(), price));
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(first, second)));
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(left, right, shared);
+        }
+    }
+
+    @Test
+    void guardedBatchRechecksDeadlineAfterWaitingForAnotherOrder() throws Exception {
+        var first = new Delivery(910083L, "guarded-w-a");
+        var second = new Delivery(910084L, "guarded-w-b");
+        var amount = new BigDecimal("17.00");
+        var price = new ConfirmedPayment(amount, null);
+        var batch = List.of(new LocalPaymentTransactions.ConfirmedCapture(second, price),
+                new LocalPaymentTransactions.ConfirmedCapture(first, price));
+        try {
+            insertBatchPaymentOrder(first, 94383L, amount, null);
+            insertBatchPaymentOrder(second, 94384L, amount, null);
+            jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW() - INTERVAL 892 SECOND WHERE order_id=?", first.orderId());
+            assertFalse(captureBatchWhileSecondOrderIsLocked(first, second, () -> {
+                assertTrue(beforePaymentDeadline(first));
+                await().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(10))
+                        .until(() -> !beforePaymentDeadline(first));
+            }, () -> channel.tryConfirmedCaptureBatch(batch)));
+            for (var row : List.of(first, second)) {
+                assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+            }
+        } finally {
+            deleteBatchPaymentOrders(first, second);
+        }
+    }
+
+    @Test
     void paymentBatchRollsBackAllChargesAfterInsertFailureAndCanBeRetried() {
         var first = new Delivery(910034L, "d3-fault-a");
         var second = new Delivery(910035L, "d3-fault-b");
@@ -581,13 +710,18 @@ class OrderServiceIntegrationIT {
     }
 
     private boolean captureBatchWhileSecondOrderIsLocked(Delivery first, Delivery second, Runnable onLockWait) throws Exception {
+        return captureBatchWhileSecondOrderIsLocked(first, second, onLockWait, () -> channel.captureBatch(List.of(second, first)));
+    }
+
+    private boolean captureBatchWhileSecondOrderIsLocked(Delivery first, Delivery second, Runnable onLockWait,
+                                                         java.util.concurrent.Callable<Boolean> operation) throws Exception {
         var probe = new TransactionTemplate(transactions.getTransactionManager());
         probe.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         var worker = Executors.newSingleThreadExecutor();
         try {
             var batch = transactions.execute(tx -> {
                 assertNotNull(orderMapper.lockOrderForPayment(second.orderId(), second.userId()));
-                var pending = worker.submit(() -> channel.captureBatch(List.of(second, first)));
+                var pending = worker.submit(operation);
                 await().pollInSameThread().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(4))
                         .until(() -> orderLockHeld(first, probe));
                 onLockWait.run();

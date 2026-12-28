@@ -216,22 +216,56 @@ def dispatch_evidence(row):
     return result
 
 
+def capture_counters(payload, enabled):
+    def read(metric):
+        value = lab.value(payload, 'mall_order_payment_capture_' + metric)
+        require(value is not None and value >= 0 and value.is_integer(), 'Missing capture measurement')
+        return int(value)
+
+    require(read('guarded_batches_enabled') == read('enabled') == read('workers') == int(enabled),
+            'Unverified guarded batch settings')
+    return {'capture_' + key: read(key + '_total') for key in
+            ('batches', 'batched', 'singles', 'fallback', 'failures', 'bypass')}
+
+
+def capture_evidence(row, enabled):
+    result = profile_evidence(row)
+    delta = row['delta']
+    batches, batched = delta['capture_batches'], delta['capture_batched']
+    singles = delta['capture_singles']
+    require(2 * batches <= batched <= 16 * batches and (enabled or batched == 0), 'Invalid batch size')
+    if result['eligible']:
+        require(singles + batched == delta['guarded_committed'] == row['paid']
+                and delta['capture_failures'] == 0, 'Unattributed charge')
+    timers = row['timers']['order']
+    result.update(batch_commits=batches, batch_rows=batched, singles=singles,
+                  fallback=delta['capture_fallback'], bypass=delta['capture_bypass'],
+                  queue_ms=timers.get('mall_order_payment_capture_queue', {}).get('mean_ms'),
+                  inserts=row['sql_statements'].get('mall_order:INSERT:local_channel_charge', {}).get('count'),
+                  pay_p99=row['latency_ms'].get('pay', {}).get('p99'))
+    return result
+
+
 def compare_profiles(control, candidate):
     keys = ('revision', 'experiment', 'workload', 'cpu_set', 'mode', 'durability', 'services',
             'observed_limits', 'partitions', 'buckets', 'guarded_capture_percent', 'payment_priority',
             'inflight_limit', 'merge_merchant_poll', 'await_delivery', 'await_posting', 'creation_pair', 'coupon_trial',
             'first_coupon_read_ms', 'gateway_observation', 'identity_reuse', 'combined_quota')
     dispatch = control['experiment'] == 'checkout-dispatch'
-    require(control['phase'] == 'checkout path reconciled' and (dispatch or control['experiment'] == 'checkout-tuned')
+    capture = control['experiment'] == 'checkout-capture'
+    require(control['phase'] == 'checkout path reconciled' and (capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
     for subject, second in ((control, False), (candidate, True)):
-        tuned = second or dispatch
+        tuned = not capture and (second or dispatch)
         require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
                 and subject['second_stack'] == second
                 and subject['local_session_state'] == subject['optimized_pricing'] == tuned
                 and subject['merchant_batch_limit'] == (16 if tuned else 8)
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
                 and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
+        if capture:
+            require(subject['guarded_batches'] == second and subject['guarded_capture_percent'] == 100
+                    and subject['await_posting'] and subject['merge_merchant_poll'], 'Inconsistent capture settings')
         if dispatch:
             require(subject['capture_linger_ms'] == (48 if second else 1) and subject['await_posting']
                     and subject['merge_merchant_poll'], 'Unexpected merchant dispatch settings')
@@ -240,8 +274,12 @@ def compare_profiles(control, candidate):
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
-        evidence = dispatch_evidence if dispatch else profile_evidence
-        comparison.append(dict(rate=rate, seconds=seconds, reference=evidence(a), tuned=evidence(b)))
+        if capture:
+            comparison.append(dict(rate=rate, seconds=seconds, reference=capture_evidence(a, False),
+                                   tuned=capture_evidence(b, True)))
+        else:
+            evidence = dispatch_evidence if dispatch else profile_evidence
+            comparison.append(dict(rate=rate, seconds=seconds, reference=evidence(a), tuned=evidence(b)))
     require(comparison, 'No common checkout rate')
     return comparison
 
@@ -286,7 +324,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
-        self.profile_trial = self.dispatch_trial or self.hotspots or experiment == 'checkout-tuned'
+        self.capture_trial = experiment == 'checkout-capture'
+        self.profile_trial = self.capture_trial or self.dispatch_trial or self.hotspots or experiment == 'checkout-tuned'
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -312,7 +351,9 @@ class PathRunner(lab.Runner):
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
         self.data['services'] = sorted(self.ports)
-        tuned = self.dispatch_trial or lab.SECOND_STACK
+        tuned = not self.capture_trial and (self.dispatch_trial or lab.SECOND_STACK)
+        if self.capture_trial:
+            self.data['guarded_batches'] = lab.SECOND_STACK
         if self.jdbc_trial:
             self.data['local_session_state'] = tuned
         if self.profile_trial:
@@ -356,6 +397,11 @@ class PathRunner(lab.Runner):
             reference = '--mall.order.payment.merchant-batch-size=8'
             require(options.count(reference) == 1, 'Unexpected merchant settings')
             options[options.index(reference)] = '--mall.order.payment.merchant-batch-size=' + str(self.data['merchant_batch_limit'])
+        if self.capture_trial and service == 'order':
+            enabled = str(self.data['guarded_batches']).lower()
+            options.extend(['--mall.order.payment.capture-batches=' + enabled,
+                            '--mall.order.payment.guarded-batches=' + enabled,
+                            '--mall.order.payment.capture-workers=1'])
         if self.dispatch_trial and service == 'order':
             reference = '--mall.order.payment.capture-linger-ms=1'
             require(options.count(reference) == 1, 'Unexpected dispatch settings')
@@ -443,7 +489,10 @@ class PathRunner(lab.Runner):
         if not self.background:
             return {}
         self.fetch_times.append(time.monotonic())
-        return cloud_background.counters(payload)
+        counts = cloud_background.counters(payload)
+        if self.capture_trial:
+            counts.update(capture_counters(payload, self.data['guarded_batches']))
+        return counts
 
     def driver_environment(self):
         env = super().driver_environment()

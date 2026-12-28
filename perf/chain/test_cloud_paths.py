@@ -317,6 +317,64 @@ class PathTests(unittest.TestCase):
         self.assertFalse(runner.data['recording_complete'])
         self.assertEqual('RuntimeError', runner.data['recording_error'])
 
+    def test_capture_comparison_changes_only_the_guarded_capture_queue(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-capture', False)
+        reference = self.runner('gateway', 'checkout-tuned', False)
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-capture', second)
+            self.assertEqual(reference.schedule(), runner.schedule())
+            self.assertEqual(100, runner.data['guarded_capture_percent'])
+            self.assertEqual(second, runner.data['guarded_batches'])
+            self.assertFalse(runner.profiling)
+            for name, port in runner.ports.items():
+                options = reference.service_options(name, name, port)
+                if name == 'order':
+                    options += ['--mall.order.payment.capture-batches=' + str(second).lower(),
+                                '--mall.order.payment.guarded-batches=' + str(second).lower(),
+                                '--mall.order.payment.capture-workers=1']
+                self.assertEqual(options, runner.service_options(name, name, port))
+                self.assertEqual(lab.pricing_flags(name, 'target', profile=reference.data),
+                                 lab.pricing_flags(name, 'target', profile=runner.data))
+        settings = dict(enabled=1, workers=1, guarded_batches_enabled=1, singles_total=3,
+                        batched_total=2, batches_total=1, failures_total=0, bypass_total=0, fallback_total=0)
+        payload = '\n'.join('mall_order_payment_capture_' + k + ' ' + str(v) for k, v in settings.items())
+        self.assertEqual(2, paths.capture_counters(payload, True)['capture_batched'])
+        with self.assertRaises(RuntimeError):
+            paths.capture_counters(payload, False)
+        with self.assertRaises(RuntimeError):
+            paths.capture_counters(payload.replace('workers 1', 'workers 2'), True)
+
+    def test_capture_pair_requires_disjoint_committed_rows_and_reports_missed_batches(self):
+        a, b = [self.runner('gateway', 'checkout-capture', second).data for second in (False, True)]
+        row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                   status='completed', paid=600, verified_payments=600, expiry_confirmed=True,
+                   audit_passed=True, template_closed=True, missed_lag_samples=0, consumer_seconds=30,
+                   consumer_activity=dict(legacy=dict(fetch=45), sql=dict(fetch=40)),
+                   buyer_outcomes=dict(paid=600), latency_ms=dict(pay=dict(p99=110)),
+                   steady=dict(eligible=True, effective_inflight=10, paid_tps=20),
+                   delta=dict(poll_calls=550, bulk_orders=100, hits_batch_quota_read=0,
+                              hits_optimistic_confirm=0, guarded_committed=600, capture_batched=0,
+                              capture_singles=600, capture_batches=0, capture_failures=0, capture_fallback=0,
+                              capture_bypass=0, **{'order-confirmed-pay_concurrency': 0}),
+                   timers=dict(order={}), sql_statements={}, including_tail_tps=19)
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        self.assertEqual(0, paths.compare_profiles(a, b)[0]['tuned']['batch_rows'])
+        changed = dict(row['delta'], capture_batched=256, capture_singles=344, capture_batches=16)
+        b['stages'] = [dict(row, delta=changed)]
+        result, = paths.compare_profiles(a, b)
+        self.assertEqual(16, result['tuned']['batch_commits'])
+        self.assertEqual(256, result['tuned']['batch_rows'])
+        self.assertEqual(110, result['reference']['pay_p99'])
+        for bad in (dict(capture_singles=345), dict(capture_batches=15), dict(capture_failures=1)):
+            with self.assertRaises(RuntimeError):
+                paths.capture_evidence(dict(row, delta=dict(changed, **bad)), True)
+        with self.assertRaises(RuntimeError):
+            paths.compare_profiles(a, dict(b, guarded_batches=False))
+        with self.assertRaises(RuntimeError):
+            paths.capture_evidence(dict(row, delta=changed), False)
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)

@@ -148,6 +148,36 @@ public interface LocalPaymentMapper {
             """ + SeckillOrderMapper.PAYMENT_CUTOFF)
     int captureMarkedOrder(@Param("userId") long userId, @Param("orderId") String orderId);
 
+    record ConfirmedRow(long userId, String orderId, BigDecimal capturedAmount, Long couponId) { }
+
+    @Update("""
+            <script>
+            UPDATE seckill_order FORCE INDEX (PRIMARY) SET status=3
+            WHERE status=0 AND total_amount &gt;= 0 AND create_time &gt;
+            """ + SeckillOrderMapper.PAYMENT_CUTOFF + """
+             AND
+            <foreach collection="orders" item="item" open="(" separator=" OR " close=")">
+                (order_id=#{item.orderId} AND user_id=#{item.userId}
+                 AND CAST(order_id AS BINARY)=CAST(#{item.orderId} AS BINARY)
+                 AND ((coupon_id IS NULL AND #{item.couponId,jdbcType=BIGINT} IS NULL
+                       AND COALESCE(pay_amount,total_amount)=#{item.capturedAmount})
+                     OR (coupon_id=#{item.couponId,jdbcType=BIGINT} AND pay_amount=#{item.capturedAmount}
+                         AND pay_amount &lt;= total_amount)))
+            </foreach>
+            ORDER BY order_id
+            </script>
+            """)
+    @Lang(CheckoutBatchLanguageDriver.class)
+    int markConfirmedBatch(@Param("orders") List<ConfirmedRow> orders);
+
+    @Insert("<script>INSERT INTO local_channel_charge(user_id, order_id, captured_amount, next_attempt) "
+            + "SELECT user_id, order_id, COALESCE(pay_amount,total_amount), NOW(6) + INTERVAL 5 SECOND "
+            + "FROM seckill_order FORCE INDEX (PRIMARY) WHERE status=3 AND active_flag=1 AND create_time &gt; "
+            + SeckillOrderMapper.PAYMENT_CUTOFF + " AND " + SeckillOrderMapper.PAYMENT_BATCH_KEYS
+            + " ORDER BY order_id</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
+    int captureMarkedBatch(@Param("orders") List<ConfirmedRow> orders);
+
     @Insert(CAPTURE_IF_ABSENT)
     int captureIfAbsent(@Param("userId") long userId, @Param("orderId") String orderId, @Param("amount") BigDecimal amount);
 

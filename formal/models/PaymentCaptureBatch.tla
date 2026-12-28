@@ -115,6 +115,39 @@ Single(i) ==
               /\ published' = IF isDeferred /\ k \notin charged THEN published \cup {k} ELSE published
     /\ UNCHANGED <<fifo, batches, workerLimit, expired, valid, uncertain, withdrawn, merchant>>
 
+GuardedRows(group) ==
+    {i \in group : i \in valid /\ Matches(i) /\ Order(i) \notin expired \cup charged}
+
+GuardedAttempt(w) ==
+    /\ Cardinality(batches[w]) > 1
+    /\ \A i \in batches[w] : phase[i] = "claimed" /\ mode[i] = "deferred"
+
+GuardedBatch(w, late, outcome) ==
+    /\ GuardedAttempt(w)
+    /\ LET group == batches[w]
+           marked == Keys(GuardedRows(group))
+           inserted == IF activeGuard THEN marked \ late ELSE {}
+       IN /\ late \subseteq marked
+          /\ IF Cardinality(marked) = Cardinality(group) /\ inserted = marked
+                THEN Finish(w, outcome)
+                ELSE /\ batches' = [batches EXCEPT ![w] = {}]
+                     /\ phase' = SetPhase(group, "single")
+                     /\ expired' = expired \cup late
+                     /\ UNCHANGED <<charged, debited, published, writes, uncertain,
+                                    fifo, workerLimit, valid, withdrawn, merchant>>
+
+GuardedAllOrNone ==
+    [][\A w \in Workers :
+        GuardedAttempt(w) /\ batches'[w] = {} =>
+            LET group == batches[w] IN
+                /\ (charged' = charged \/ (Eligible(group) /\ activeGuard
+                      /\ charged' = charged \cup Keys(group) /\ debited' = debited \cup Keys(group)))
+                /\ ((\E i \in group : phase'[i] = "single") =>
+                       (UNCHANGED <<charged, debited, writes, published, uncertain>>
+                        /\ \A i \in group : phase'[i] = "single"))
+                /\ ((\E i \in group : i \in uncertain') =>
+                       (UNCHANGED published /\ \A i \in group : phase'[i] = "failed"))]_vars
+
 GuardedSingle(i) ==
     /\ phase[i] = "single" /\ mode[i] = "deferred" /\ activeGuard
     /\ i \in valid /\ Matches(i) /\ Order(i) \notin charged \cup expired
@@ -142,6 +175,8 @@ BulkOnlyFromPending == [][Cardinality(merchant' \ merchant) > 1 =>
     (merchant' \ merchant = charged \ merchant /\ UNCHANGED <<writes, charged>>)]_vars
 
 Advance == \/ \E w \in Workers : Reserve(w)
+           \/ \E w \in Workers, late \in SUBSET Orders, outcome \in {"ack", "lostAck", "rollback"} :
+                   GuardedBatch(w, late, outcome)
            \/ \E w \in Workers, n \in 0..1 : Take(w, n)
            \/ \E i \in Tickets : Withdraw(i) \/ Single(i) \/ GuardedSingle(i)
            \/ \E w \in Workers, result \in {"ack", "lostAck", "rollback", "fallback"} : Finish(w, result)

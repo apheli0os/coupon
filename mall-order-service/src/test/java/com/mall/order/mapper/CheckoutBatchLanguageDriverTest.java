@@ -77,7 +77,7 @@ class CheckoutBatchLanguageDriverTest {
                 }
             }
         }
-        assertEquals(11, compared);
+        assertEquals(13, compared);
     }
 
     @Test
@@ -136,6 +136,9 @@ class CheckoutBatchLanguageDriverTest {
                 order.setUserId(buyer);
                 order.setOrderId(id);
                 rows.add(order);
+            } else if (method.equals("markConfirmedBatch") || method.equals("captureMarkedBatch")) {
+                rows.add(new LocalPaymentMapper.ConfirmedRow(buyer, id, BigDecimal.valueOf(buyer, 2),
+                        (i + flag) % 2 == 0 ? buyer : null));
             } else if (method.equals("enterPosted") || method.equals("postCapturedTogether")) {
                 rows.add(new PostingRow(buyer, id, BigDecimal.valueOf(buyer, 2), LocalDateTime.of(2026, 1, 1, 0, 0).plusSeconds(buyer)));
             } else {
