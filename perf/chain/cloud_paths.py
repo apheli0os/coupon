@@ -173,11 +173,12 @@ def compare_intake(control, candidate):
 
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
-        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-ready', 'checkout-background'),
+        single = experiment in ('checkout-ready', 'checkout-window')
+        require(single or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background'),
                 'Unexpected path experiment')
         self.background = experiment == 'checkout-background'
-        crossed = experiment == 'checkout-ready' or self.background
-        require(experiment != 'checkout-ready' or lab.SECOND_STACK, 'Order readiness requires the protected stack')
+        crossed = single or self.background
+        require(not single or lab.SECOND_STACK, 'Order readiness requires the protected stack')
         intake = experiment == 'checkout-intake'
         expected = 'gateway' if intake or self.background or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
@@ -188,6 +189,7 @@ class PathRunner(lab.Runner):
             self.data['payment_priority'] = lab.PRIORITY_RUNS[self.gateway_mode]
         self.data.update(route=route, lag_source='standalone' if self.direct else 'gateway',
                          experiment=experiment, coupon_trial=experiment != 'checkout-paths', creation_pair=crossed,
+                         order_wait_trial=experiment == 'checkout-window',
                          service_limits='unchanged', second_stack=lab.SECOND_STACK)
         if self.direct:
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
@@ -202,6 +204,8 @@ class PathRunner(lab.Runner):
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if self.data['order_wait_trial'] and service == 'seckill':
+            options.append('--mall.seckill.result.extended-wait-percent=50')
         if self.background and service == 'order':
             options.extend(self.data['background_order_flags'])
         if self.data['coupon_trial'] and service == 'coupon':
@@ -284,6 +288,7 @@ class PathRunner(lab.Runner):
     def driver_environment(self):
         env = super().driver_environment()
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
+                   CHECKOUT_ORDER_WAIT_TRIAL=str(self.data['order_wait_trial']).lower(),
                    CHECKOUT_ROUTE=self.data['route'], RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'],
                    RUNNER_OS=os.environ['RUNNER_OS'])
         return env

@@ -821,6 +821,13 @@ class Runner:
         counts.update(self.gateway_counters())
         if self.data['creation_pair'] or self.data['delivery_pair']:
             seckill = fetch(PORTS['seckill'], 'prometheus')
+            if self.data.get('order_wait_trial'):
+                prefix = 'mall_seckill_creation_read_extended_'
+                require(value(seckill, prefix + 'percent') == 50, 'Unexpected order wait rollout')
+                for metric in ('selected', 'granted', 'timeout'):
+                    count = value(seckill, prefix + metric + '_total')
+                    require(count is not None and count >= 0, 'Missing extended order wait observation')
+                    counts['wait_' + metric] = int(count)
             for outcome in ('direct', 'signalled', 'timeout', 'skipped'):
                 reading = value(seckill, 'mall_seckill_creation_read_total', f'outcome="{outcome}"')
                 require(reading is not None and reading >= 0, 'Missing order creation observation')
@@ -1235,6 +1242,8 @@ class Runner:
             verify_coupon_groups(row)
             if self.data['creation_pair']:
                 verify_readiness_groups(row)
+                if self.data.get('order_wait_trial'):
+                    verify_wait_groups(row)
             else:
                 require(row['creation_wait_reads'] == 0, 'Order notification would confound the coupon trial')
         if self.data['page_reads']:
@@ -1464,6 +1473,40 @@ def verify_readiness_groups(row):
         require(all(cell['launched'] == expected[key] for key, cell in cells.items()), 'Checkout assignment mismatch')
         if row['kind'] == 'probe' and row['paid'] == row['planned']:
             require(all(cells[c + '_signal']['waited'] > 0 for c in coupon_modes), 'Unexercised order wait')
+
+
+def verify_wait_groups(row):
+    groups = row['order_wait_groups']
+    coupons = ('standard', 'extended')
+    policies = ('short', 'long')
+    require(set(groups) == {c + '_' + p for c in coupons for p in policies}, 'Missing order wait cohorts')
+    for arm in groups.values():
+        require(0 <= arm['paid'] <= min(arm['launched'], arm['reads']) and arm['lookups'] >= 0
+                and 0 <= arm['waited'] <= min(arm['reads'], arm['launched']), 'Invalid order wait counts')
+        require(all((arm[k] or {}).get('count', 0) == arm['paid']
+                    for k in ('order_ms', 'coupon_ms', 'ready_ms', 'checkout_ms'))
+                and (arm['stages_ms'] or {}).get('samples', 0) == arm['paid'], 'Invalid order wait timings')
+    for c in coupons:
+        for key in ('launched', 'paid', 'reads', 'waited', 'lookups'):
+            require(sum(groups[c + '_' + p][key] for p in policies) == row['readiness_groups'][c + '_signal'][key],
+                    'Order wait comparison disagrees with parent cohort')
+    if row['launched'] == row['planned']:
+        expected = collections.Counter()
+        for i in range(row['planned']):
+            if (i // 8 + i) % 2 == 0:
+                user = row['first'] + i
+                coupon = 'extended' if user % 100 * 37 % 100 < 50 else 'standard'
+                wait = 'long' if user % 1000 * 137 % 1000 < 500 else 'short'
+                expected[coupon + '_' + wait] += 1
+        require(all(expected[key] == group['launched'] for key, group in groups.items()),
+                'Order wait assignment mismatch')
+    delta = row['delta']
+    require(0 <= delta['wait_timeout'] <= min(delta['wait_granted'], delta['creation_timeout'])
+            and delta['wait_granted'] <= delta['wait_selected'], 'Order wait permit totals disagree')
+    if row['paid'] == row['planned']:
+        require(delta['wait_selected'] == sum(groups[c + '_long']['waited'] for c in coupons),
+                'Server and client picked different order waits')
+        require(row['kind'] != 'probe' or delta['wait_granted'] > 0, 'No extended order wait exercised')
 
 
 def verify_creation_pair(row):

@@ -416,9 +416,14 @@ function readPolicy(index) {
   return (Math.floor(index / 8) + index) % 2 === 0 ? 'signal' : 'poll';
 }
 
-function readinessTrials() {
+function waitPolicy(user) {
+  if (!Number.isSafeInteger(user) || user < 1) throw new Error('invalid_order_buyer');
+  return user % 1000 * 137 % 1000 < 500 ? 'long' : 'short';
+}
+
+function readinessTrials(orders = ['poll', 'signal']) {
   return Object.fromEntries(['standard', 'extended'].flatMap(coupon =>
-    ['poll', 'signal'].map(order => [coupon + '_' + order,
+    orders.map(order => [coupon + '_' + order,
       { launched: 0, reads: 0, waited: 0, lookups: 0, timings: [] }])));
 }
 
@@ -514,6 +519,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (couponTrial) result.creation_wait_reads = 0;
   const cells = couponTrial && creation && process.env.CHECKOUT_ROUTE === 'gateway' ? readinessTrials() : null;
   if (grace && (prepared || (creation && !cells))) throw new Error('invalid_delivery_setup');
+  const waits = process.env.CHECKOUT_ORDER_WAIT_TRIAL === 'true' ? readinessTrials(['short', 'long']) : null;
+  if (waits && !cells) throw new Error('invalid_wait_setup');
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
   const pageSamples = { separate: [], combined: [] };
@@ -537,7 +544,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     const arm = creation?.[creationMode];
     if (arm) arm.launched++;
     const cell = cells?.[couponMode + '_' + creationMode];
-    if (cell) cell.launched++;
+    const windowArm = waits && creationMode === 'signal' ? waits[couponMode + '_' + waitPolicy(user)] : null;
+    const observed = windowArm ? [cell, windowArm] : cell ? [cell] : [];
+    for (const cohort of observed) cohort.launched++;
     const policy = trials ? readPolicy(user - first) : null;
     const trial = trials?.[policy];
     if (trial) trial.launched++;
@@ -556,16 +565,16 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       const before = performance.now();
       if (enrollment && label === 'receipt') {
         enrollment.lookups++;
-        if (cell) cell.lookups++;
+        for (const cohort of observed) cohort.lookups++;
         if (++lookups === 1) enrollment.retried++;
       }
       if (couponTrial && label === 'result' && args[0].includes('awaitCreation=true')) result.creation_wait_reads++;
       if (arm && label === 'result') {
         arm.reads++;
-        if (cell) cell.reads++;
+        for (const cohort of observed) cohort.reads++;
         if (args[0].endsWith('&awaitCreation=true')) {
           arm.waited++;
-          if (cell) cell.waited++;
+          for (const cohort of observed) cohort.waited++;
         }
       }
       try { return await request(token, ...args); }
@@ -622,7 +631,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       successful.push(t);
       if (trial) trial.timings.push(t);
       if (arm) arm.timings.push(t);
-      if (cell) cell.timings.push(t);
+      for (const cohort of observed) cohort.timings.push(t);
       if (enrollment) enrollment.timings.push(t);
       if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
       receipts.push(row);
@@ -670,6 +679,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (trials) result.posting_groups = postingSummary(trials);
   if (creation) result.creation_groups = creationSummary(creation);
   if (cells) result.readiness_groups = readinessSummary(cells);
+  if (waits) result.order_wait_groups = readinessSummary(waits);
   if (grace) result.delivery_groups = graceSummary(grace);
   if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
     key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
@@ -740,4 +750,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

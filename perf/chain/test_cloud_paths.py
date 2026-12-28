@@ -120,6 +120,32 @@ class PathTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'assignment mismatch'):
             lab.verify_readiness_groups(row)
 
+    def test_order_wait_window_is_independent_of_coupon_and_order_selection(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-window')
+        runner = self.runner('gateway', 'checkout-window')
+        self.assertIn('--mall.seckill.result.extended-wait-percent=50',
+                      runner.service_options('seckill', 'seckill', 24182))
+        self.assertTrue(runner.data['creation_pair'] and runner.data['coupon_trial'])
+        self.assertEqual('true', runner.driver_environment()['CHECKOUT_ORDER_WAIT_TRIAL'])
+        self.assertEqual('false', self.runner('gateway', 'checkout-ready').driver_environment()['CHECKOUT_ORDER_WAIT_TRIAL'])
+
+    def test_order_wait_cells_respect_counts_and_server_selection(self):
+        sizes = dict(standard_short=0, standard_long=0, extended_short=0, extended_long=1)
+        def cell(n):
+            return dict(launched=n, paid=n, reads=n, waited=n, lookups=0, stages_ms=dict(samples=n),
+                        order_ms=dict(count=n), coupon_ms=dict(count=n), ready_ms=dict(count=n), checkout_ms=dict(count=n))
+        delta = dict(wait_timeout=0, wait_granted=1, wait_selected=1, creation_timeout=0)
+        row = dict(order_wait_groups={k: cell(v) for k, v in sizes.items()}, kind='single', first=510000000,
+                   planned=1, launched=1, paid=1, delta=delta,
+                   readiness_groups=dict(standard_signal=cell(0), extended_signal=cell(1)))
+        lab.verify_wait_groups(row)
+        for change in (dict(delta=dict(delta, wait_timeout=1)), dict(delta=dict(delta, wait_selected=2)),
+                       dict(order_wait_groups=dict(row['order_wait_groups'], extended_short=cell(1))),
+                       dict(order_wait_groups={}), dict(first=510000004)):
+            with self.assertRaises(RuntimeError):
+                lab.verify_wait_groups(dict(row, **change))
+
     def test_buyer_counts_verify_ownership_and_unpaid_release(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)

@@ -13,6 +13,7 @@ param(
     [switch]$CouponGrace,
     [switch]$PaymentPriority,
     [switch]$OrderReadiness,
+    [switch]$ExtendedOrderWait,
     [switch]$BackgroundFetch,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
@@ -27,6 +28,9 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($ExtendedOrderWait -and -not $OrderReadiness) {
+    throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
 }
 if ($BackgroundFetch -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness)) {
     throw "Background fetch comparison requires -CheckoutPaths alone."
@@ -246,6 +250,8 @@ try {
         if ($CheckoutPaths) {
             $pathMode = if ($BackgroundFetch) {
                 'checkout-background'
+            } elseif ($ExtendedOrderWait) {
+                'checkout-window'
             } elseif ($OrderReadiness) {
                 'checkout-ready'
             } elseif ($PaymentPriority) {

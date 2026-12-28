@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
@@ -220,6 +220,16 @@ test('order wait assignment crosses both coupon groups without pooling their tim
   assert.equal(summary.extended_signal.checkout_ms.p99, 16);
   assert.equal(summary.standard_signal.ready_ms, null);
   assert.equal(summary.extended_poll.checkout_ms, null);
+});
+
+test('extended order waits split only the notification arm across both coupon policies', () => {
+  const cells = readinessTrials(['short', 'long']);
+  for (let i = 0; i < 1200; i++) {
+    if (readPolicy(i) === 'signal') cells[gracePolicy(510000000 + i) + '_' + waitPolicy(510000000 + i)].launched++;
+  }
+  assert.equal(Object.values(cells).reduce((n, c) => n + c.launched, 0), 600);
+  for (const c of Object.values(cells)) assert.ok(c.launched >= 148 && c.launched <= 152);
+  assert.throws(() => waitPolicy(0));
 });
 
 test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {
