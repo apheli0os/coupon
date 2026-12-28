@@ -1,0 +1,189 @@
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from pathlib import Path
+
+import cloud_checkout as lab
+import cloud_profile as profile
+from cloud_checkout import require
+
+TOPIC = 'payment-captured-v1'
+GROUP = 'order-merchant-posting-v1'
+PORT = lab.PORTS['order']
+WAVES = ((870000000, 512), (870100000, 16384))
+REPLAYS = 64
+
+
+def messages(first, count):
+    require((first, count) in WAVES or (first == WAVES[-1][0] and count == REPLAYS),
+            'Unexpected merchant cohort')
+    return ''.join(f'{uid}|{json.dumps(dict(userId=uid, orderId=str(uid)))}\n'
+                   for uid in range(first, first + count))
+
+
+def progress_window(points, count):
+    require(points and points[0] == [0, 0] and points[-1][1] == count, 'Unfinished merchant wave')
+    require(all(t2 > t1 and n2 >= n1 for (t1, n1), (t2, n2) in zip(points, points[1:])),
+            'Non-monotone merchant observations')
+    start = next(item for item in points if item[1] * 10 >= count)
+    end = next(item for item in points if item[1] * 10 >= 9 * count)
+    if end[0] - start[0] < 1000 or (end[1] - start[1]) * 2 < count:
+        return None
+    return dict(start=start, end=end, tps=round((end[1] - start[1]) * 1000 / (end[0] - start[0]), 3))
+
+
+def synced(output, records):
+    offsets = {}
+    for line in output.splitlines():
+        cols = line.split()
+        if cols[:2] != [GROUP, TOPIC]:
+            continue
+        if len(cols) < 6 or not all(v.isdecimal() for v in cols[2:6]):
+            return False
+        partition, current, last, lag = map(int, cols[2:6])
+        if partition in offsets or lag or current != last:
+            return False
+        offsets[partition] = current
+    return set(offsets) == set(range(8)) and sum(offsets.values()) == records
+
+
+def validate_counts(delta, posted, sent):
+    require(all(v >= 0 for v in delta.values()) and delta['posted'] == posted
+            and delta['poll_records'] == sent and 0 <= delta['bulk_orders'] <= posted
+            and not any(delta[k] for k in ('invalid', 'failed', 'quarantined', 'split')),
+            'Merchant counts or duplicate handling failed')
+
+
+class MerchantDrain(lab.Runner):
+    def __init__(self, stack):
+        super().__init__(stack, 1, 'payment-paired')
+        self.data.update(workload='merchant-drain', posting_pair=False, partitions=8,
+                         scope='synthetic-captured-no-coupon', workers=2, batch_limit=8)
+        self.bootstrap = self.name + '-1:9094'
+
+    def service_options(self, service, name, port):
+        return super().service_options(service, name, port) + [
+            '--mall.order.payment.merchant-workers=2', '--mall.kafka.topic.partitions=8']
+
+    def prepare(self, first, count):
+        require((first, count) in WAVES, 'Unexpected capture fixture')
+        for base in range(first, first + count, 512):
+            rows = ','.join(f"('{uid}',{uid},1.00,1.00,1.00,3,NOW())" for uid in range(base, base + 512))
+            self.sql(f"""
+                USE mall_order;
+                START TRANSACTION;
+                INSERT INTO seckill_order(order_id,user_id,seckill_price,total_amount,pay_amount,status,create_time)
+                VALUES {rows};
+                INSERT INTO local_channel_charge(user_id,order_id,captured_amount,captured_at,next_attempt)
+                SELECT user_id,order_id,pay_amount,NOW(6),NOW(6) + INTERVAL 1 HOUR FROM seckill_order
+                WHERE user_id BETWEEN {base} AND {base + 511} AND status=3;
+                COMMIT;
+            """)
+        require(self.check(first, count, False) == count, 'Invalid staged charge')
+
+    def check(self, first, count, paid):
+        state = ("""o.status=1 AND o.pay_time=c.captured_at AND l.paid_at=c.captured_at AND l.state='PAID'
+                    AND l.reason='SETTLED' AND l.captured_amount=1 AND l.refunded_at IS NULL
+                    AND l.refunded_amount=0 AND c.next_attempt IS NULL""" if paid else
+                 """o.status=3 AND o.pay_time IS NULL AND l.order_id IS NULL AND c.next_attempt>NOW()""")
+        return int(self.sql(f"""
+            SELECT COUNT(*) FROM mall_order.seckill_order o
+            JOIN mall_order.local_channel_charge c ON o.order_id=c.order_id AND o.user_id=c.user_id
+            LEFT JOIN mall_order.order_payment_ledger l ON o.order_id=l.order_id AND o.user_id=l.user_id
+            WHERE o.user_id BETWEEN {first} AND {first + count - 1} AND o.order_id=CAST(o.user_id AS CHAR)
+              AND o.pay_amount=1 AND c.captured_amount=1 AND c.refunded_at IS NULL AND o.event_flags=0
+              AND o.coupon_id IS NULL AND {state}
+        """))
+
+    def kafka(self, tool, args, data=None):
+        return lab.execute(['docker', 'exec', '-i', self.name + '-1', f'/opt/kafka/bin/kafka-{tool}.sh',
+                            '--bootstrap-server', self.bootstrap, *args], data=data, timeout=45)
+
+    def feed(self, payload):
+        self.kafka('console-producer', ['--topic', TOPIC, '--property', 'parse.key=true',
+                   '--property', 'key.separator=|', '--producer-property', 'acks=all',
+                   '--producer-property', 'enable.idempotence=true', '--producer-property', 'linger.ms=5'], payload)
+        return time.monotonic()
+
+    def wave(self, first, count, previous, replay=False):
+        if not replay:
+            self.prepare(first, count)
+        sent = REPLAYS if replay else count
+        payload = messages(first, sent)
+        row = dict(sent=sent, expected_posts=0 if replay else count, replay=replay, audited=False)
+        self.data['stages'].append(row)
+        row['assignment'] = lab.assignments(lab.fetch(PORT, 'prometheus'), GROUP)
+        require(row['assignment'] == [4, 4], 'Unexpected merchant partitions')
+        self.phase('duplicate delivery' if replay else 'merchant wave ' + str(count))
+        initial = self.order_counters(PORT)
+        timers = profile.timer_snapshot(lab.fetch(PORT, 'prometheus'))
+        sql = profile.statement_snapshot(self.sql)
+        query = f"""SELECT COUNT(*) FROM mall_order.order_payment_ledger
+                    WHERE user_id BETWEEN {first} AND {first + count - 1} AND state='PAID'"""
+        require(int(self.sql(query)) == (count if replay else 0), 'Invalid opening ledger')
+        points = row['progress_ms'] = [[0, 0]] if not replay else []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            start = time.monotonic()
+            producer = pool.submit(self.feed, payload)
+            while not replay:
+                self.check_apps()
+                if producer.done():
+                    producer.result()
+                posted = int(self.sql(query))
+                ms = round((time.monotonic() - start) * 1000, 3)
+                points.append([ms, posted])
+                require(ms < 90000 and points[-2][1] <= posted <= count, 'Ledger drain stalled')
+                if posted == count:
+                    break
+                time.sleep(0.2)
+            row['producer_exit_ms'] = round((producer.result() - start) * 1000, 3)
+        if not replay:
+            row['middle'] = progress_window(points, count)
+            row['feed_to_visible_tps'] = round(1000 * count / points[-1][0], 3)
+        expected = previous + sent
+        lab.until(lambda: synced(self.kafka('consumer-groups', ['--describe', '--group', GROUP]), expected),
+                  40, 'Merchant offsets did not drain')
+        row['committed_offsets'] = expected
+        lab.until(lambda: self.check(first, count, True) == count, 60, 'Payment or paid-event verification failed')
+        final = self.order_counters(PORT)
+        delta = row['delta'] = {k: v - initial[k] for k, v in final.items()}
+        validate_counts(delta, row['expected_posts'], sent)
+        row['timers'] = profile.timer_delta(timers, profile.timer_snapshot(lab.fetch(PORT, 'prometheus')))
+        row['sql'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        row['audited'] = True
+        self.save()
+        print(json.dumps({k: v for k, v in row.items() if k not in ('timers', 'sql', 'progress_ms')}), flush=True)
+
+    def run(self):
+        lab.check_host()
+        require(not lab.SECOND_STACK, 'Only the isolated first stack is allowed')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.dependencies()
+        self.app_environment = self.application_environment()
+        self.start_service('order', 'order', PORT, [])
+        status = self.kafka('topics', ['--describe', '--topic', TOPIC]).replace(' ', '')
+        require(all(s in status for s in ('PartitionCount:8', 'ReplicationFactor:3', 'min.insync.replicas=2')),
+                'Unexpected capture topic')
+        lab.until(lambda: lab.assignments(lab.fetch(PORT, 'prometheus'), GROUP) == [4, 4],
+                  50, 'Merchant consumers are not ready')
+        total = 0
+        for first, count in WAVES:
+            self.wave(first, count, total)
+            require(self.data['stages'][-1]['delta']['bulk_orders'] > 0, 'Bulk merchant posting not exercised')
+            total += count
+        self.wave(*WAVES[-1], total, replay=True)
+        require(all(self.check(a, n, True) == n for a, n in WAVES), 'Final ledger mismatch')
+        self.data['passed'] = True
+        self.phase('finished')
+
+
+if __name__ == '__main__':
+    with ExitStack() as stack:
+        runner = MerchantDrain(stack)
+        try:
+            runner.run()
+        except Exception:
+            runner.diagnostics()
+            raise

@@ -8,6 +8,7 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
+    [switch]$MerchantDrain,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
     [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', IgnoreCase = $false)][string]$IssuerControl = 'none',
@@ -20,6 +21,11 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
+        $PSBoundParameters.ContainsKey('IssuerTarget') -or $PSBoundParameters.ContainsKey('IssuerProfile') -or
+        $PSBoundParameters.ContainsKey('IssuerBuckets') -or $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
+    throw "Use -MerchantDrain with -BenchmarkOnly and no issuer settings."
 }
 if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
         $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256' -or $IssuerBuckets -ne '2')) {
@@ -206,6 +212,12 @@ try {
         $publishedHead = git rev-parse HEAD
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
+        }
+        if ($MerchantDrain) {
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=merchant-drain
+            if ($LASTEXITCODE) { throw "Merchant drain dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested isolated merchant drain for $publishedHead. No PR opened."
+            return
         }
         gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
