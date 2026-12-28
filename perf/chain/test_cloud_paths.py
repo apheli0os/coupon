@@ -615,6 +615,48 @@ class PathTests(unittest.TestCase):
                 runner.run()
             recover.assert_called_once_with(runner)
 
+    def test_ledger_uses_direct_wallets_on_both_sides_and_requires_real_inserts(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-ledger', False)
+        baseline = self.runner('gateway', 'checkout-wallet', True)
+        payload = 'mall_coupon_issue_wallet_prepared 1\nmall_coupon_issue_wallet_bound_total 600'
+        extra = '\nmall_coupon_issue_ledger_prepared 1\nmall_coupon_issue_ledger_lookups_total 601'
+        extra += '\nmall_coupon_issue_ledger_inserts_total 600'
+        arms = []
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-ledger', second)
+            self.assertEqual(runner.schedule(), baseline.schedule())
+            self.assertTrue(runner.data['prepared_wallet'])
+            self.assertFalse(runner.sales_trial or runner.profiling or runner.data['optimized_pricing'])
+            self.assertEqual(second, runner.data['prepared_ledger'])
+            active = payload + extra if second else payload
+            counts = runner.observed_coupon_counters(active)
+            self.assertEqual(600, counts['wallet_bound'])
+            self.assertEqual(601 if second else None, counts.get('ledger_lookups'))
+            with self.assertRaises(RuntimeError):
+                runner.observed_coupon_counters(payload if second else payload + extra)
+            for role, port in runner.ports.items():
+                expected = baseline.service_options(role, role, port)
+                if role == 'coupon':
+                    expected.append('--mall.coupon.issue.prepared-ledger=' + str(second).lower())
+                self.assertCountEqual(expected, runner.service_options(role, role, port))
+            row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                       paid=600, verified_payments=600, status='completed', buyer_outcomes=dict(paid=600),
+                       expiry_confirmed=True, template_closed=True, audit_passed=True, missed_lag_samples=0,
+                       consumer_seconds=30, consumer_activity=dict(legacy=dict(fetch=20), sql=dict(fetch=45)),
+                       latency_ms={}, requests={}, timers=dict(coupon={}), cores=dict(coupon=0.3),
+                       delta=dict(poll_calls=530, bulk_orders=120, hits_batch_quota_read=0, hits_optimistic_confirm=0,
+                                  **counts, **{'order-confirmed-pay_concurrency': 0}), sql_statements={},
+                       steady=dict(eligible=True, effective_inflight=12, paid_tps=20), including_tail_tps=19)
+            runner.data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+            arms.append(runner.data)
+        result, = paths.compare_profiles(*arms)
+        self.assertIsNone(result['reference']['inserted'])
+        self.assertEqual(600, result['tuned']['inserted'])
+        arms[1]['stages'][0]['delta']['ledger_inserts'] = 599
+        with self.assertRaises(RuntimeError):
+            paths.compare_profiles(*arms)
+
     def test_sales_probe_changes_one_writer_and_checks_usage_on_paid_orders(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-sales', False)

@@ -282,6 +282,23 @@ def wallet_evidence(row, prepared):
     return result
 
 
+def ledger_evidence(row, prepared):
+    result = wallet_evidence(row, True)
+    delta = row['delta']
+    reads, inserts = delta.get('ledger_lookups'), delta.get('ledger_inserts')
+    if prepared:
+        require(reads is not None and inserts is not None and reads >= 0 and inserts >= row['verified_payments'],
+                'Missing issuance evidence')
+    else:
+        require(reads is None and inserts is None, 'Unexpected direct issuance')
+    times = row['timers']['coupon']
+    result.update(lookups=reads, inserted=inserts,
+                  admission_ms=times.get('mall_coupon_issue_stage:admission', {}).get('mean_ms'),
+                  queue_ms=times.get('mall_coupon_issue_stage:admission_queue', {}).get('mean_ms'),
+                  claim_p99=row['latency_ms'].get('claim', {}).get('p99'))
+    return result
+
+
 def sales_counters(payload, enabled):
     require(lab.value(payload, 'mall_seckill_sales_fast_enabled') == int(enabled), 'Unexpected sales writer')
     result = {}
@@ -359,7 +376,8 @@ def compare_profiles(control, candidate):
     capture = prebound or control['experiment'] == 'checkout-capture'
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
-    wallet = sales or control['experiment'] == 'checkout-wallet'
+    ledger = control['experiment'] == 'checkout-ledger'
+    wallet = sales or ledger or control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
             and (wallet or notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
@@ -372,8 +390,11 @@ def compare_profiles(control, candidate):
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
                 and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
         if wallet:
-            require(subject['prepared_wallet'] == (sales or second) and subject['await_delivery'] and subject['coupon_trial']
+            require(subject['prepared_wallet'] == (sales or ledger or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
+        if ledger:
+            require(subject['prepared_ledger'] == second and not subject.get('fast_sales'),
+                    'Inconsistent claim ledger experiment')
         if sales:
             require(subject['fast_sales'] == second, 'Inconsistent sales layout')
         if notify:
@@ -394,7 +415,10 @@ def compare_profiles(control, candidate):
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
-        if sales:
+        if ledger:
+            comparison.append(dict(rate=rate, seconds=seconds, reference=ledger_evidence(a, False),
+                                   tuned=ledger_evidence(b, True)))
+        elif sales:
             comparison.append(dict(rate=rate, seconds=seconds, reference=sales_evidence(a, False),
                                    tuned=sales_evidence(b, True)))
         elif wallet:
@@ -457,9 +481,11 @@ class PathRunner(lab.Runner):
         self.capture_trial = self.prebound or experiment == 'checkout-capture'
         self.notify_trial = experiment == 'checkout-notify'
         self.sales_trial = experiment == 'checkout-sales'
-        self.wallet_trial = self.sales_trial or experiment == 'checkout-wallet'
+        self.ledger_trial = experiment == 'checkout-ledger'
+        self.wallet_trial = self.sales_trial or self.ledger_trial or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
-                                            'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales')
+                                            'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
+                                            'checkout-sales', 'checkout-ledger')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -488,7 +514,9 @@ class PathRunner(lab.Runner):
         self.data['services'] = sorted(self.ports)
         tuned = self.dispatch_trial or (lab.SECOND_STACK and not (self.capture_trial or self.notify_trial or self.wallet_trial))
         if self.wallet_trial:
-            self.data['prepared_wallet'] = self.sales_trial or lab.SECOND_STACK
+            self.data['prepared_wallet'] = self.sales_trial or self.ledger_trial or lab.SECOND_STACK
+        if self.ledger_trial:
+            self.data['prepared_ledger'] = lab.SECOND_STACK
         if self.sales_trial:
             self.data['fast_sales'] = lab.SECOND_STACK
         if self.notify_trial:
@@ -551,6 +579,8 @@ class PathRunner(lab.Runner):
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
         if self.sales_trial and service == 'seckill':
             options.append('--mall.seckill.sales.fast-insert=' + str(self.data['fast_sales']).lower())
+        if self.ledger_trial and service == 'coupon':
+            options.append('--mall.coupon.issue.prepared-ledger=' + str(self.data['prepared_ledger']).lower())
         if self.wallet_trial and service == 'coupon':
             options.append('--mall.coupon.issue.prepared-wallet=' + str(self.data['prepared_wallet']).lower())
         if (self.data['coupon_trial'] or self.prebound) and service == 'coupon':
@@ -635,9 +665,12 @@ class PathRunner(lab.Runner):
     def observed_coupon_counters(self, payload):
         if not self.wallet_trial:
             return {}
-        cloud_claims.ledger_measurements(payload, 'mapper')
+        mode = 'prepared' if self.data.get('prepared_ledger') else 'mapper'
+        counts = cloud_claims.ledger_measurements(payload, mode)
         bound = cloud_claims.verify_wallet_arm(payload, self.data['prepared_wallet'])
-        return {} if bound is None else {'wallet_bound': int(bound)}
+        if bound is not None:
+            counts['wallet_bound'] = int(bound)
+        return counts
 
     def observed_order_counters(self, payload):
         if self.profile_trial:
@@ -735,6 +768,8 @@ class PathRunner(lab.Runner):
             self.phase('payment intake reconciliation')
             for row in self.data['stages']:
                 row['buyer_outcomes'] = buyer_outcomes(self.sql, row)
+                if self.ledger_trial and row['kind'] == 'probe':
+                    ledger_evidence(row, self.data['prepared_ledger'])
                 if self.sales_trial:
                     row['sales_links'] = verify_sales_links(self.sql, row, row['final_counts']['orders'], row['verified_payments'])
                     if row['kind'] == 'probe':
