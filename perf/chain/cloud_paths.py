@@ -301,7 +301,7 @@ def ledger_evidence(row, prepared):
 
 def query_sample(payload):
     view = {'result_503': lab.result_counters(payload)}
-    for key in ('empty', 'recovered', 'unavailable'):
+    for key in ('empty', 'recovered', 'unavailable', 'isolated'):
         count = lab.value(payload, 'mall_gateway_discovery_selection_total', 'client="mall-seckill-query"',
                           f'outcome="{key}"')
         require(count is None or count.is_integer() and count >= 0, 'Invalid query discovery count')
@@ -516,7 +516,8 @@ class PathRunner(lab.Runner):
         single = experiment in ('checkout-ready', 'checkout-window')
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
-        self.fence_trial = experiment == 'checkout-fence'
+        self.query_trial = experiment == 'checkout-query'
+        self.fence_trial = self.query_trial or experiment == 'checkout-fence'
         require(not (self.hotspots or self.fence_trial) or lab.SECOND_STACK, 'Sampling requires one protected stack')
         self.prebound = experiment == 'checkout-charges'
         self.capture_trial = self.prebound or experiment == 'checkout-capture'
@@ -526,7 +527,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.fence_trial or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -618,6 +619,8 @@ class PathRunner(lab.Runner):
             reference = '--mall.order.payment.capture-linger-ms=1'
             require(options.count(reference) == 1, 'Unexpected dispatch settings')
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
+        if self.query_trial and service == 'gateway':
+            options.append('--mall.gateway.seckill.isolate-query-discovery=true')
         if self.sales_trial and service == 'seckill':
             options.append('--mall.seckill.sales.fast-insert=' + str(self.data['fast_sales']).lower())
         if self.ledger_trial and service == 'coupon':
@@ -790,6 +793,11 @@ class PathRunner(lab.Runner):
         row['delivery_overdue_samples'] = sum(sample.get('ready') is False for sample in row['admission_samples'])
         if self.fence_trial:
             row['admission_times'] = admission_times(row)
+        if self.query_trial and kind == 'probe':
+            gateway = lab.fetch(self.ports['gateway'], 'prometheus')
+            require(lab.value(gateway, 'mall_gateway_discovery_isolation', 'client="mall-seckill-query"') == 1,
+                    'Missing read-only discovery isolation')
+            row['query_isolation'] = True
         if self.sales_trial and row['audit_passed']:
             verify_sales_links(self.sql, row, row['planned'], row['paid'])
         if self.direct:

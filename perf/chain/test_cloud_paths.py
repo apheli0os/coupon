@@ -615,6 +615,23 @@ class PathTests(unittest.TestCase):
                 runner.run()
             recover.assert_called_once_with(runner)
 
+    def test_discovery_isolation_changes_only_the_query_policy_and_reports_empty_selection(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-query', False)
+        with self.assertRaises(RuntimeError):
+            self.runner('gateway', 'checkout-query', False)
+        baseline = self.runner('gateway', 'checkout-fence', True)
+        active = self.runner('gateway', 'checkout-query', True)
+        self.assertEqual(active.schedule(), baseline.schedule())
+        self.assertEqual(active.driver_environment(), baseline.driver_environment())
+        for name, port in active.ports.items():
+            options = baseline.service_options(name, name, port)
+            if name == 'gateway':
+                options.append('--mall.gateway.seckill.isolate-query-discovery=true')
+            self.assertEqual(options, active.service_options(name, name, port))
+        self.assertTrue(active.fence_trial and active.query_trial)
+        self.assertFalse(baseline.query_trial)
+
     def test_query_pressure_samples_preserve_missing_discovery_and_distinguish_buyer_rejections(self):
         payload = [f'mall_gateway_result_unavailable_total{{reason="{reason}"}} {i}'
                    for i, reason in enumerate(lab.RESULT_FAILURES)]
@@ -630,6 +647,10 @@ class PathTests(unittest.TestCase):
         payload.append('mall_gateway_discovery_selection_total{client="mall-seckill-query",outcome="empty"} 3')
         current = paths.query_sample('\n'.join(payload))
         self.assertEqual(3, current['empty'])
+        self.assertIsNone(current['isolated'])
+        counted = paths.query_sample('\n'.join(payload + [
+            'mall_gateway_discovery_selection_total{client="mall-seckill-query",outcome="isolated"} 1']))
+        self.assertEqual(1, counted['isolated'])
         with self.assertRaises(RuntimeError):
             paths.query_sample('\n'.join(payload).replace('activity"} 7', 'activity"} -1'))
 
