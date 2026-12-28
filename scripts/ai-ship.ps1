@@ -23,6 +23,7 @@ param(
     [switch]$WiderCouponWait,
     [switch]$WalletBinding,
     [switch]$BoundCharges,
+    [switch]$SalesInsert,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -39,6 +40,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($SalesInsert -and -not $WalletBinding) {
+    throw "The sales comparison requires -CheckoutPaths -ProtectedProfile -WalletBinding."
 }
 if ($BoundCharges -and (-not $CaptureBatches)) {
     throw "Bound payment comparison requires -CheckoutPaths -ProtectedProfile -CaptureBatches."
@@ -280,7 +284,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($BoundCharges) {
+            $pathMode = if ($SalesInsert) {
+                'checkout-sales'
+            } elseif ($BoundCharges) {
                 'checkout-charges'
             } elseif ($WalletBinding) {
                 'checkout-wallet'

@@ -615,6 +615,77 @@ class PathTests(unittest.TestCase):
                 runner.run()
             recover.assert_called_once_with(runner)
 
+    def test_sales_probe_changes_one_writer_and_checks_usage_on_paid_orders(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-sales', False)
+        control, candidate = [self.runner('gateway', 'checkout-sales', arm) for arm in (False, True)]
+        for runner, enabled in ((control, False), (candidate, True)):
+            self.assertEqual(runner.schedule(), paths.path_schedule())
+            self.assertEqual(enabled, runner.data['fast_sales'])
+            self.assertTrue(runner.data['prepared_wallet'])
+            self.assertFalse(runner.data['optimized_pricing'])
+            self.assertFalse(runner.prebound)
+            self.assertIn('--mall.coupon.issue.prepared-wallet=true',
+                          runner.service_options('coupon', 'coupon', runner.ports['coupon']))
+            sales = runner.service_options('seckill', 'seckill', runner.ports['seckill'])
+            self.assertIn('--mall.seckill.sales.fast-insert=' + str(enabled).lower(), sales)
+        row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                   paid=600, verified_payments=600, status='completed', buyer_outcomes=dict(paid=600),
+                   expiry_confirmed=True, template_closed=True, audit_passed=True, missed_lag_samples=0,
+                   consumer_seconds=30, consumer_activity=dict(legacy=dict(fetch=20), sql=dict(fetch=45)),
+                   latency_ms={}, requests={}, sales_links=dict(orders=600, paid=600, released=0),
+                   delta=dict(poll_calls=530, bulk_orders=120, hits_batch_quota_read=0, hits_optimistic_confirm=0,
+                              sales_batches=0, sales_rows=0, sales_rereads=0, blocked_sales_overdue=0, wallet_bound=600,
+                              **{'order-confirmed-pay_concurrency': 0}),
+                   timers=dict(coupon={}), cores=dict(coupon=0.3, seckill=0.2),
+                   sql_statements={'mall_seckill:SELECT:seckill_sold_contribution': dict(count=310)},
+                   steady=dict(eligible=True, effective_inflight=12, paid_tps=20), including_tail_tps=19)
+        for runner in (control, candidate):
+            runner.data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        with self.assertRaisesRegex(RuntimeError, 'fast path coverage'):
+            paths.compare_profiles(control.data, candidate.data)
+        candidate.data['stages'] = [dict(row, delta=dict(row['delta'], sales_rows=600, sales_batches=310),
+                                         sql_statements={})]
+        result, = paths.compare_profiles(control.data, candidate.data)
+        self.assertEqual(310, result['reference']['reads_contribution'])
+        self.assertEqual(0, result['tuned']['reads_contribution'])
+        self.assertEqual(600, result['tuned']['fast'])
+        with self.assertRaises(RuntimeError):
+            paths.compare_profiles(control.data, dict(candidate.data, prepared_wallet=False))
+
+    def test_sales_gauges_and_exact_per_order_postings(self):
+        payload = '\n'.join('mall_seckill_sales_fast_' + key + ' ' + str(n) for key, n in
+                            [('enabled', 1), ('batches_total', 2), ('rows_total', 5), ('rereads_total', 1)])
+        self.assertEqual(5, paths.sales_counters(payload, True)['sales_rows'])
+        for invalid in (payload.replace('enabled 1', 'enabled 0'), payload.replace('rows_total', 'other')):
+            with self.assertRaises(RuntimeError):
+                paths.sales_counters(invalid, True)
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.executescript("""
+            ATTACH DATABASE ':memory:' AS mall_order;
+            ATTACH DATABASE ':memory:' AS mall_seckill;
+            CREATE TABLE mall_order.seckill_order(activity_id,order_id,user_id,quantity,status,stock_restored,event_flags);
+            CREATE TABLE mall_seckill.seckill_sold_contribution(activity_id,order_id,quantity);
+            INSERT INTO mall_order.seckill_order VALUES (7,'A',510000000,1,1,0,0),(7,'B',510000001,1,2,1,0);
+            INSERT INTO mall_seckill.seckill_sold_contribution VALUES (7,'A',1),(7,'B',0);
+        """)
+
+        def sql(query):
+            return ' '.join(map(str, db.execute(query.replace(' AS BINARY)', ' AS BLOB)')).fetchone()))
+
+        row = dict(activity=7, template=9, first=510000000, planned=2)
+        self.assertEqual(dict(orders=2, paid=1, released=1), paths.verify_sales_links(sql, row, 2, 1))
+        for change in ("UPDATE mall_seckill.seckill_sold_contribution SET quantity=1-quantity",
+                       "UPDATE mall_seckill.seckill_sold_contribution SET order_id='a' WHERE order_id='A'",
+                       "UPDATE mall_order.seckill_order SET stock_restored=0 WHERE order_id='B'",
+                       "UPDATE mall_order.seckill_order SET event_flags=1",
+                       "UPDATE mall_order.seckill_order SET user_id=510000002"):
+            db.execute(change)
+            with self.assertRaises(RuntimeError):
+                paths.verify_sales_links(sql, row, 2, 1)
+            db.rollback()
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)

@@ -77,7 +77,7 @@ public final class LegacyActivityList {
         }
         try {
             Files.createDirectories(directory);
-            long budget = Math.min(maxBytes, (Files.getFileStore(directory).getUsableSpace() - reserveBytes) / MAX_TRANSFERS);
+            long budget = Math.min(maxBytes, (directory.toFile().getUsableSpace() - reserveBytes) / MAX_TRANSFERS);
             if (budget <= 0) {
                 throw unavailable();
             }
