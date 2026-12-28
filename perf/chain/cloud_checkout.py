@@ -585,6 +585,8 @@ class Runner:
             output = OUTPUT.with_name('checkout-direct.json')
         elif self.data.get('experiment') == 'checkout-intake' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-shadow.json')
+        elif self.data.get('experiment') == 'checkout-background' and not self.data['second_stack']:
+            output = OUTPUT.with_name('checkout-background.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -854,9 +856,12 @@ class Runner:
                 counts[member + '_postings'] = part['posted']
         return counts
 
+    def observed_order_counters(self, payload):
+        return {}
+
     def order_counters(self, port):
         order = fetch(port, 'prometheus')
-        counts = {}
+        counts = self.observed_order_counters(order)
         for key in ('posted', 'quarantined', 'invalid', 'failed', 'split', 'bulk_orders'):
             val = value(order, 'mall_order_payment_merchant_' + key + '_total')
             require(val is not None, 'Missing merchant counter ' + key)

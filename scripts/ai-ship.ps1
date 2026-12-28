@@ -13,6 +13,7 @@ param(
     [switch]$CouponGrace,
     [switch]$PaymentPriority,
     [switch]$OrderReadiness,
+    [switch]$BackgroundFetch,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -26,6 +27,9 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($BackgroundFetch -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness)) {
+    throw "Background fetch comparison requires -CheckoutPaths alone."
 }
 if ($OrderReadiness -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority)) {
     throw "Order readiness requires -CheckoutPaths alone."
@@ -240,7 +244,17 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($OrderReadiness) { 'checkout-ready' } elseif ($PaymentPriority) { 'checkout-intake' } elseif ($CouponGrace) { 'checkout-grace' } else { 'checkout-paths' }
+            $pathMode = if ($BackgroundFetch) {
+                'checkout-background'
+            } elseif ($OrderReadiness) {
+                'checkout-ready'
+            } elseif ($PaymentPriority) {
+                'checkout-intake'
+            } elseif ($CouponGrace) {
+                'checkout-grace'
+            } else {
+                'checkout-paths'
+            }
             gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$pathMode"
             if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
             Write-Output "Requested hosted $pathMode for $publishedHead. No PR opened."

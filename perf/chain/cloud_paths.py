@@ -10,6 +10,7 @@ import time
 import zipfile
 from contextlib import ExitStack
 
+import cloud_background
 import cloud_checkout as lab
 import cloud_expiry
 from cloud_checkout import require
@@ -172,12 +173,13 @@ def compare_intake(control, candidate):
 
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
-        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-ready'),
+        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-ready', 'checkout-background'),
                 'Unexpected path experiment')
-        crossed = experiment == 'checkout-ready'
-        require(not crossed or lab.SECOND_STACK, 'Order readiness requires the protected stack')
+        self.background = experiment == 'checkout-background'
+        crossed = experiment == 'checkout-ready' or self.background
+        require(experiment != 'checkout-ready' or lab.SECOND_STACK, 'Order readiness requires the protected stack')
         intake = experiment == 'checkout-intake'
-        expected = 'gateway' if intake or lab.SECOND_STACK else 'direct'
+        expected = 'gateway' if intake or self.background or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
         self.direct = route == 'direct'
@@ -191,12 +193,17 @@ class PathRunner(lab.Runner):
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
         self.data['services'] = sorted(self.ports)
+        if self.background:
+            self.data['background_order_flags'] = cloud_background.settings(lab.SECOND_STACK)
+            self.fetch_times = []
 
     def schedule(self):
         return path_schedule()
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if self.background and service == 'order':
+            options.extend(self.data['background_order_flags'])
         if self.data['coupon_trial'] and service == 'coupon':
             options.append('--mall.coupon.issue.delivery-grace-percent=50')
         return options
@@ -212,6 +219,15 @@ class PathRunner(lab.Runner):
         self.data['observed_limits'] = {
             'buy': local_rule(seckill, 'mall_seckill_local', 'qps'),
             'claim': local_rule(coupon, 'mall_coupon_claim_local', 'limit')}
+        if self.background:
+            self.phase('idle consumer baseline')
+            before = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            start = time.monotonic()
+            time.sleep(4)
+            self.check_apps()
+            after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            self.data['idle_consumers'] = cloud_background.idle(before, after, time.monotonic() - start)
+            self.save()
         if self.direct:
             lab.check_loopback(lab.PORTS['gateway'])
 
@@ -258,6 +274,12 @@ class PathRunner(lab.Runner):
     def gateway_counters(self):
         return {} if self.direct else super().gateway_counters()
 
+    def observed_order_counters(self, payload):
+        if not self.background:
+            return {}
+        self.fetch_times.append(time.monotonic())
+        return cloud_background.counters(payload)
+
     def driver_environment(self):
         env = super().driver_environment()
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
@@ -302,7 +324,14 @@ class PathRunner(lab.Runner):
         return repeat
 
     def measure_stage(self, index, kind, rate, seconds):
+        if self.background:
+            self.fetch_times.clear()
         row = super().measure(index, kind, rate, seconds)
+        if self.background:
+            require(len(self.fetch_times) == 2 and self.fetch_times[1] > self.fetch_times[0],
+                    'Incomplete consumer sampling interval')
+            row['consumer_seconds'] = round(self.fetch_times[1] - self.fetch_times[0], 3)
+            row['consumer_activity'] = cloud_background.stage(row)
         require(set(row['mean_service_cores']) == set(self.ports), 'Unexpected measured services')
         require(row['admission_samples'], 'No delivery samples')
         row['delivery_overdue_samples'] = sum(sample.get('ready') is False for sample in row['admission_samples'])
