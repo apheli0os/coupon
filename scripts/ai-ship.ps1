@@ -15,6 +15,7 @@ param(
     [switch]$OrderReadiness,
     [switch]$ExtendedOrderWait,
     [switch]$BackgroundFetch,
+    [switch]$JdbcSession,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -31,6 +32,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($JdbcSession -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness -or $BackgroundFetch)) {
+    throw "The JDBC session comparison requires -CheckoutPaths alone."
 }
 if ($BackgroundFetch -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness)) {
     throw "Background fetch comparison requires -CheckoutPaths alone."
@@ -248,7 +252,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($BackgroundFetch) {
+            $pathMode = if ($JdbcSession) {
+                'checkout-jdbc'
+            } elseif ($BackgroundFetch) {
                 'checkout-background'
             } elseif ($ExtendedOrderWait) {
                 'checkout-window'

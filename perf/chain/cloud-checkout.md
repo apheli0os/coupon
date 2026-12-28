@@ -2,6 +2,8 @@
 
 ## Optional direct checkout comparison
 
+Use `-BenchmarkOnly -CheckoutPaths -JdbcSession` to compare Connector/J session reads. Both fresh single-database stacks run through the gateway with identical workloads, the same coupon rollout, and standard order polling. Only the three service pools toggle `useLocalSessionState`. A separate MySQL integration check verifies the JDBC and server values for autocommit, isolation and read-only mode across borrows of the same connection and checks rollback on close. Compare fixed digest classes for the three session settings, transaction counts and actual payment outcomes. Do not infer a benefit from unidentified statements. No shared proxy, failover or out-of-band session changes are exercised. Production settings remain unchanged.
+
 Use `-BenchmarkOnly -CheckoutPaths -OrderReadiness -ExtendedOrderWait` for the single protected `checkout-window` diagnostic. Within each coupon timing group, the original delayed order poll remains unchanged. Buyers requesting a notification are independently assigned the 65 ms reference or a bounded 200 ms opportunity. Record the actual grants and timeouts as well as the original assignments. At most 128 out of 512 waiting slots can receive the longer timeout. Missing events and occupied slots still lead to an authoritative lookup. A notification itself is not proof of ownership or order creation.
 
 The production default of `mall.seckill.result.extended-wait-percent` is zero. The setting accepts 0 to 100 and is used only with the existing opt-in creation notification path. Returning it to zero restores the normal 65 ms wait. Compare query counts per launched buyer and checkout tail latency alongside completed payments and rejected work.

@@ -146,6 +146,20 @@ class PathTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify_wait_groups(dict(row, **change))
 
+    def test_jdbc_session_changes_only_the_database_driver_flag(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-jdbc', False)
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-jdbc', second)
+            self.assertIn('gateway', runner.ports)
+            self.assertTrue(runner.data['coupon_trial'])
+            self.assertFalse(runner.data['creation_pair'] or runner.data['order_wait_trial'])
+            for name, port in runner.ports.items():
+                active = runner.service_options(name, name, port)
+                driver = [flag for flag in active if 'useLocalSessionState' in flag]
+                self.assertEqual([] if name == 'gateway' else [
+                    '--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + str(second).lower()], driver)
+
     def test_buyer_counts_verify_ownership_and_unpaid_release(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)

@@ -174,13 +174,14 @@ def compare_intake(control, candidate):
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
         single = experiment in ('checkout-ready', 'checkout-window')
-        require(single or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background'),
+        require(single or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = experiment == 'checkout-background'
         crossed = single or self.background
         require(not single or lab.SECOND_STACK, 'Order readiness requires the protected stack')
         intake = experiment == 'checkout-intake'
-        expected = 'gateway' if intake or self.background or lab.SECOND_STACK else 'direct'
+        self.jdbc_trial = experiment == 'checkout-jdbc'
+        expected = 'gateway' if intake or self.background or self.jdbc_trial or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
         self.direct = route == 'direct'
@@ -195,6 +196,8 @@ class PathRunner(lab.Runner):
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
         self.data['services'] = sorted(self.ports)
+        if self.jdbc_trial:
+            self.data['local_session_state'] = lab.SECOND_STACK
         if self.background:
             self.data['background_order_flags'] = cloud_background.settings(lab.SECOND_STACK)
             self.fetch_times = []
@@ -206,6 +209,9 @@ class PathRunner(lab.Runner):
         options = super().service_options(service, name, port)
         if self.data['order_wait_trial'] and service == 'seckill':
             options.append('--mall.seckill.result.extended-wait-percent=50')
+        if self.jdbc_trial and service in ('order', 'coupon', 'seckill'):
+            flag = str(self.data['local_session_state']).lower()
+            options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + flag)
         if self.background and service == 'order':
             options.extend(self.data['background_order_flags'])
         if self.data['coupon_trial'] and service == 'coupon':

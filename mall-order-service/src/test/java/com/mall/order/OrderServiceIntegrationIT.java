@@ -900,6 +900,13 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork() throws Exception {
+        for (boolean local : List.of(false, true)) {
+            JdbcSessionProbe.verify(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword(), local);
+        }
+    }
+
+    @Test
     void orderListMergesShardsAndContinuesAfterLastReturnedOrder() throws Exception {
         jdbcTemplate.execute("CREATE TABLE seckill_order_page_0 LIKE seckill_order");
         jdbcTemplate.execute("CREATE TABLE seckill_order_page_1 LIKE seckill_order");

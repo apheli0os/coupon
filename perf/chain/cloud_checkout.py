@@ -587,6 +587,8 @@ class Runner:
             output = OUTPUT.with_name('checkout-shadow.json')
         elif self.data.get('experiment') == 'checkout-background' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-background.json')
+        elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
+            output = OUTPUT.with_name('checkout-jdbc.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 

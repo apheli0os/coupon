@@ -14,6 +14,7 @@ TABLES = {
     'sku_activity_allocation', 'sku_inventory',
 }
 SCHEMAS = {'mall_coupon', 'mall_order', 'mall_seckill'}
+SESSION_READS = {'session_readonly', 'session_isolation', 'session_autocommit'}
 PAYMENT_PHASES = ('verify', 'revocation_sign', 'quota_filters', 'admission_headers', 'write')
 TIMERS = {
     'mall_gateway_payment_stage': ('phase',),
@@ -186,10 +187,19 @@ def statement_snapshot(sql):
                COALESCE(SUBSTRING_INDEX(SUBSTRING_INDEX(
                    CASE WHEN UPPER(TRIM(DIGEST_TEXT)) LIKE 'SELECT %' AND LOCATE(' FROM ', UPPER(DIGEST_TEXT)) > 0
                         THEN SUBSTRING(DIGEST_TEXT, LOCATE(' FROM ', UPPER(DIGEST_TEXT)) + 6)
+                        WHEN normalized IN ('SELECT@@SESSION.TRANSACTION_READ_ONLY','SELECT@@SESSION.TX_READ_ONLY')
+                        THEN 'session_readonly'
+                        WHEN normalized IN ('SELECT@@SESSION.TRANSACTION_ISOLATION','SELECT@@SESSION.TX_ISOLATION')
+                        THEN 'session_isolation'
+                        WHEN normalized='SELECT@@SESSION.AUTOCOMMIT' THEN 'session_autocommit'
                         ELSE DIGEST_TEXT END,CHAR(96),2),CHAR(96),-1),''),
                SUM(COUNT_STAR), SUM(SUM_TIMER_WAIT), SUM(SUM_ROWS_EXAMINED), SUM(SUM_LOCK_TIME)
-        FROM performance_schema.events_statements_summary_by_digest
-        WHERE SCHEMA_NAME IN ('mall_coupon','mall_order','mall_seckill') AND DIGEST_TEXT IS NOT NULL
+        FROM (
+            SELECT SCHEMA_NAME, DIGEST_TEXT, COUNT_STAR, SUM_TIMER_WAIT, SUM_ROWS_EXAMINED, SUM_LOCK_TIME,
+                   UPPER(REPLACE(REPLACE(TRIM(DIGEST_TEXT),CHAR(96),''),' ','')) AS normalized
+            FROM performance_schema.events_statements_summary_by_digest
+            WHERE SCHEMA_NAME IN ('mall_coupon','mall_order','mall_seckill') AND DIGEST_TEXT IS NOT NULL
+        ) statements_by_schema
         GROUP BY 1,2,3
     """)
     result = {}
@@ -200,7 +210,7 @@ def statement_snapshot(sql):
         target = row[2].lower()
         if row[0] not in SCHEMAS:
             continue
-        if target not in TABLES:
+        if target not in TABLES and not (row[1].upper() == 'SELECT' and target in SESSION_READS):
             target = 'other'
         key = f'{row[0]}:{row[1]}:{target}'
         result[key] = [x + int(y) for x, y in zip(result.get(key, [0] * 4), row[3:])]
