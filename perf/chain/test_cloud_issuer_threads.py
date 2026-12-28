@@ -502,6 +502,26 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         self.assertEqual({}, driver.tcp_stats(header + 'TcpExt: 3 4'))
         self.assertEqual({}, driver.tcp_delta(a, {}))
 
+    def test_only_burst_requests_a_larger_listen_queue_and_checks_the_live_socket(self):
+        socket = 'LISTEN 0 1536 [::ffff:127.0.0.1]:23181 *:*'
+        self.assertEqual(dict(backlog=1536, somaxconn=4096), driver.listener_capacity(socket, 23181, 4096))
+        for bad in ('', socket.replace('1536', '100'), socket.replace('23181', '23180'),
+                    socket.replace('1536', '-1'), socket + chr(10) + socket):
+            with self.assertRaises(RuntimeError):
+                driver.listener_capacity(bad, 23181, 4096)
+        with self.assertRaises(RuntimeError):
+            driver.listener_capacity(socket, 23181, 128)
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40), patch.object(
+                driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+            options = []
+            for target in (4000, 10000):
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, target, 12)
+                options.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+            self.assertFalse(options[0] - options[1])
+            self.assertEqual(options[1] - options[0], {'--server.tomcat.accept-count=1536'})
+
     def test_burst_is_bounded_and_cannot_count_as_sustained(self):
         self.assertNotIn(10000, driver.FAST_TARGETS)
         self.assertLess(10000 * 15, claims.SLOT_STRIDE)

@@ -55,6 +55,15 @@ def stop_client(process):
         lab.stop_app(process)
 
 
+def listener_capacity(lines, port, ceiling):
+    listeners = [line.split() for line in lines.splitlines() if line.split()[:1] == ['LISTEN']]
+    matching = [row for row in listeners if len(row) >= 5 and row[3].endswith(f':{port}')]
+    lab.require(len(matching) == 1 and matching[0][2].isdecimal()
+                and int(matching[0][2]) == claims.WIDE_CLIENT and ceiling >= claims.WIDE_CLIENT,
+                'Unexpected burst listen queue')
+    return dict(backlog=int(matching[0][2]), somaxconn=ceiling)
+
+
 def tcp_stats(source):
     lines = source.splitlines()
     fields = ('ListenOverflows', 'ListenDrops', 'TCPSynRetrans', 'TCPTimeouts')
@@ -700,6 +709,8 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
             options.append('--mall.coupon.issue.revocation-wait-us=' + str(self.data['revocation_wait_us']))
+            if self.data.get('burst_only'):
+                options.append(f'--server.tomcat.accept-count={claims.WIDE_CLIENT}')
             if 'combine_wallets' in self.data:
                 options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
@@ -716,7 +727,12 @@ class ThreadExperiment(claims.ClaimRunner):
         return options
 
     def ready(self):
-        return super().ready() and routing_ready(self.data.get('issuer_span', 0))
+        if not super().ready() or not routing_ready(self.data.get('issuer_span', 0)):
+            return False
+        if self.data.get('burst_only') and 'listener_capacity' not in self.data:
+            self.data['listener_capacity'] = listener_capacity(
+                lab.execute(['ss', '-Hlnt']), lab.PORTS['coupon'], int(Path('/proc/sys/net/core/somaxconn').read_text()))
+        return True
 
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
