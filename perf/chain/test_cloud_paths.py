@@ -146,6 +146,67 @@ class PathTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 lab.verify_wait_groups(dict(row, **change))
 
+    def test_protected_comparison_keeps_all_services_and_the_same_checkout_contract(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-tuned', False)
+        baseline = self.runner('gateway', 'checkout-tuned', False)
+        candidate = self.runner('gateway', 'checkout-tuned', True)
+        self.assertEqual(baseline.schedule(), candidate.schedule())
+        for runner, second in ((baseline, False), (candidate, True)):
+            self.assertEqual({'gateway', 'order', 'coupon', 'seckill'}, set(runner.ports))
+            self.assertEqual('off', runner.data['payment_priority'])
+            self.assertEqual(1, runner.data['partitions'])
+            self.assertEqual(1, runner.data['buckets'])
+            self.assertEqual('redis-kafka-durable', runner.data['mode'])
+            self.assertEqual('gateway', runner.driver_environment()['CHECKOUT_ROUTE'])
+            self.assertEqual('target', runner.gateway_mode)
+            self.assertTrue(runner.data['await_posting'] and runner.data['gateway_observation'])
+            self.assertFalse(runner.data['creation_pair'] or runner.data['order_wait_trial'])
+            self.assertTrue(runner.data['coupon_trial'])
+            self.assertEqual(second, runner.data['local_session_state'])
+            self.assertEqual(second, runner.data['optimized_pricing'])
+            for name, port in runner.ports.items():
+                options = runner.service_options(name, name, port)
+                options.extend(lab.pricing_flags(name, 'target', profile=runner.data))
+                self.assertIn('--spring.kafka.producer.acks=all', options)
+                self.assertIn('--mall.kafka.topic.replicas=3', options)
+                self.assertTrue(all('mall.sentinel.' not in option for option in options))
+                if name == 'order':
+                    self.assertIn('--mall.order.payment.merchant-batch-size=' + ('16' if second else '8'), options)
+                    self.assertIn('--mall.order.outbox-wake-delay-ms=' + ('25' if second else '0'), options)
+                    self.assertIn('--mall.order.coupon.guarded-bind=' + str(second).lower(), options)
+                if name == 'coupon':
+                    self.assertIn('--mall.coupon.lock.combined-prefetch=' + str(second).lower(), options)
+                    self.assertIn('--mall.coupon.issue.optimistic-confirm=' + str(second).lower(), options)
+        with self.assertRaisesRegex(RuntimeError, 'merchant batch limit'):
+            candidate.observed_order_counters('mall_order_payment_merchant_batch_limit 8')
+
+    def test_protected_profile_rejects_mismatched_durability_duplicate_inputs_and_ignores_unmatched_rates(self):
+        a = self.runner('gateway', 'checkout-tuned', False).data
+        b = self.runner('gateway', 'checkout-tuned', True).data
+        row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,
+                   paid=595, status='incomplete', buyer_outcomes=dict(paid=595), consumer_seconds=30,
+                   consumer_activity=dict(legacy=dict(fetch=20), sql=dict(fetch=40)), latency_ms={},
+                   delta=dict(poll_calls=300, bulk_orders=500, hits_batch_quota_read=0,
+                              hits_optimistic_confirm=0, **{'order-confirmed-pay_concurrency': 5}),
+                   sql_statements={'mall_order:SELECT:session_readonly': dict(count=40),
+                                   'mall_order:COMMIT:other': dict(count=12)},
+                   steady=dict(paid_tps=19), including_tail_tps=18)
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={}, stages=[row])
+        b['stages'].append(dict(row, rate=40, planned=1200))
+        result, = paths.compare_profiles(a, b)
+        self.assertFalse(result['tuned']['eligible'])
+        self.assertEqual(2, result['tuned']['fetch_per_second'])
+        self.assertEqual(52, result['reference']['sql'])
+        self.assertEqual(40, result['reference']['sessions'])
+        self.assertEqual(12, result['reference']['commits'])
+        for change in (dict(route='direct'), dict(revision='foreign'), dict(merchant_batch_limit=8),
+                       dict(observed_limits=dict(buy=512)), dict(durability=dict(acks='1')),
+                       dict(stages=[row, row]), dict(stages=[]), dict(stages=[dict(row, first=590000000)])):
+            with self.assertRaises(RuntimeError):
+                paths.compare_profiles(a, dict(b, **change))
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)

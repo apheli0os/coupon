@@ -137,6 +137,53 @@ def payment_summary(row):
                 client_paid=row['paid'], overdue=row['delivery_overdue_samples'])
 
 
+def profile_evidence(row):
+    stats = row['sql_statements']
+    def count(tag):
+        return sum(v['count'] for k, v in stats.items() if tag in k)
+
+    background = row['consumer_activity']
+    idle = sum(background[k]['fetch'] for k in ('legacy', 'sql'))
+    return dict(eligible=lab.eligible(row), paid=row['paid'], buyers=row['buyer_outcomes'],
+                sessions=count(':SELECT:session_'), commits=count(':COMMIT:'),
+                sql=sum(v['count'] for v in stats.values()), fetch_per_second=round(idle / row['consumer_seconds'], 3),
+                merchant_polls=row['delta']['poll_calls'], merchant_bulk=row['delta']['bulk_orders'],
+                quota_reads=row['delta']['hits_batch_quota_read'], fast_confirms=row['delta']['hits_optimistic_confirm'],
+                p99=row['latency_ms'].get('checkout', {}).get('p99'),
+                rejected=row['delta']['order-confirmed-pay_concurrency'],
+                tps=row['steady']['paid_tps'], including_tail=row['including_tail_tps'])
+
+
+def compare_profiles(control, candidate):
+    keys = ('revision', 'experiment', 'workload', 'cpu_set', 'mode', 'durability', 'services',
+            'observed_limits', 'partitions', 'buckets', 'guarded_capture_percent', 'payment_priority',
+            'inflight_limit', 'merge_merchant_poll', 'await_delivery', 'await_posting', 'creation_pair', 'coupon_trial',
+            'first_coupon_read_ms', 'gateway_observation', 'identity_reuse', 'combined_quota')
+    require(control['phase'] == 'checkout path reconciled' and control['experiment'] == 'checkout-tuned'
+            and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
+    for subject, second in ((control, False), (candidate, True)):
+        require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
+                and subject['second_stack'] == subject['local_session_state'] == subject['optimized_pricing'] == second
+                and subject['merchant_batch_limit'] == (16 if second else 8)
+                and subject['outbox_wake_delay_ms'] == (25 if second else 0)
+                and subject['background_order_flags'] == cloud_background.settings(second), 'Unverified checkout profile')
+    left, right = matched_probes(control), matched_probes(candidate)
+    comparison = []
+    for rate, seconds in sorted(left.keys() & right.keys()):
+        a, b = (table[rate, seconds] for table in (left, right))
+        require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
+        comparison.append(dict(rate=rate, seconds=seconds, reference=profile_evidence(a), tuned=profile_evidence(b)))
+    require(comparison, 'No common checkout rate')
+    return comparison
+
+
+def matched_probes(data):
+    rows = [r for r in data['stages'] if r['kind'] == 'probe']
+    indexed = {(r['rate'], r['seconds']): r for r in rows}
+    require(len(indexed) == len(rows) and all(r['scope'] == 'journey' for r in rows), 'Invalid checkout probes')
+    return indexed
+
+
 def compare_intake(control, candidate):
     require(control['passed'] and candidate['passed'] and control['phase'] == 'checkout path reconciled'
             and not control['second_stack'] and candidate['second_stack']
@@ -148,14 +195,7 @@ def compare_intake(control, candidate):
     require(control['experiment'] == 'checkout-intake' and control['route'] == 'gateway'
             and all(control[key] == candidate[key] for key in keys), 'Inconsistent protected comparison inputs')
 
-    def probes(data):
-        rows = [r for r in data['stages'] if r['kind'] == 'probe']
-        indexed = {(r['rate'], r['seconds']): r for r in rows}
-        require(len(indexed) == len(rows) and all(r['scope'] == 'journey' for r in rows),
-                'Invalid priority probes')
-        return indexed
-
-    shadow, enforce = probes(control), probes(candidate)
+    shadow, enforce = matched_probes(control), matched_probes(candidate)
     results = []
     for rate, seconds in sorted(shadow.keys() & enforce.keys()):
         a, b = (table[rate, seconds] for table in (shadow, enforce))
@@ -174,13 +214,14 @@ def compare_intake(control, candidate):
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
         single = experiment in ('checkout-ready', 'checkout-window')
-        require(single or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
+        self.profile_trial = experiment == 'checkout-tuned'
+        require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
-        self.background = experiment == 'checkout-background'
-        crossed = single or self.background
+        self.background = self.profile_trial or experiment == 'checkout-background'
+        crossed = single or experiment == 'checkout-background'
         require(not single or lab.SECOND_STACK, 'Order readiness requires the protected stack')
         intake = experiment == 'checkout-intake'
-        self.jdbc_trial = experiment == 'checkout-jdbc'
+        self.jdbc_trial = self.profile_trial or experiment == 'checkout-jdbc'
         expected = 'gateway' if intake or self.background or self.jdbc_trial or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
@@ -198,6 +239,10 @@ class PathRunner(lab.Runner):
         self.data['services'] = sorted(self.ports)
         if self.jdbc_trial:
             self.data['local_session_state'] = lab.SECOND_STACK
+        if self.profile_trial:
+            self.data.update(optimized_pricing=lab.SECOND_STACK,
+                             outbox_wake_delay_ms=25 if lab.SECOND_STACK else 0,
+                             merchant_batch_limit=16 if lab.SECOND_STACK else 8)
         if self.background:
             self.data['background_order_flags'] = cloud_background.settings(lab.SECOND_STACK)
             self.fetch_times = []
@@ -214,6 +259,10 @@ class PathRunner(lab.Runner):
             options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + flag)
         if self.background and service == 'order':
             options.extend(self.data['background_order_flags'])
+        if self.profile_trial and service == 'order':
+            reference = '--mall.order.payment.merchant-batch-size=8'
+            require(options.count(reference) == 1, 'Unexpected merchant settings')
+            options[options.index(reference)] = '--mall.order.payment.merchant-batch-size=' + str(self.data['merchant_batch_limit'])
         if self.data['coupon_trial'] and service == 'coupon':
             options.append('--mall.coupon.issue.delivery-grace-percent=50')
         return options
@@ -286,6 +335,9 @@ class PathRunner(lab.Runner):
         return {} if self.direct else super().gateway_counters()
 
     def observed_order_counters(self, payload):
+        if self.profile_trial:
+            require(lab.value(payload, 'mall_order_payment_merchant_batch_limit') == self.data['merchant_batch_limit'],
+                    'Wrong merchant batch limit')
         if not self.background:
             return {}
         self.fetch_times.append(time.monotonic())
@@ -359,13 +411,16 @@ class PathRunner(lab.Runner):
             self.phase('order topic isolation check')
             expected = sum(row['final_counts']['orders'] for row in self.data['stages'])
             self.data['end_offsets'] = cloud_background.observe_offsets(self.name, expected)
-        if self.data['experiment'] == 'checkout-intake':
+        if self.data['experiment'] in ('checkout-intake', 'checkout-tuned'):
             self.phase('payment intake reconciliation')
             for row in self.data['stages']:
                 row['buyer_outcomes'] = buyer_outcomes(self.sql, row)
-            if lab.SECOND_STACK:
+            if lab.SECOND_STACK and self.data['experiment'] == 'checkout-intake':
                 control = json.loads(lab.OUTPUT.with_name('checkout-shadow.json').read_text(encoding='utf8'))
                 self.data['priority_comparison'] = compare_intake(control, self.data)
+            elif lab.SECOND_STACK and self.profile_trial:
+                control = json.loads(lab.OUTPUT.with_name('checkout-baseline.json').read_text(encoding='utf8'))
+                self.data['profile_comparison'] = compare_profiles(control, self.data)
         self.phase('checkout path reconciled')
 
 

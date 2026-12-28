@@ -207,13 +207,14 @@ def outbox_wake_delay_ms(mode):
     return 100 if mode in OUTBOX_COALESCE_RUNS else 0
 
 
-def pricing_flags(service, mode):
+def pricing_flags(service, mode, *, profile=None):
     if mode not in OBSERVED_LAYOUTS:
         return []
-    enabled = str(mode in OPTIMIZED_PRICING_RUNS).lower()
+    enabled = str(mode in OPTIMIZED_PRICING_RUNS if profile is None else profile['optimized_pricing']).lower()
+    delay = outbox_wake_delay_ms(mode) if profile is None else profile['outbox_wake_delay_ms']
     if service == 'order':
         return [f'--mall.order.coupon.guarded-bind={enabled}',
-                f'--mall.order.outbox-wake-delay-ms={outbox_wake_delay_ms(mode)}']
+                f'--mall.order.outbox-wake-delay-ms={delay}']
     if service == 'coupon':
         return [f'--mall.coupon.lock.combined-prefetch={enabled}',
                 f'--mall.coupon.issue.optimistic-confirm={enabled}',
@@ -589,6 +590,8 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
+        elif self.data.get('experiment') == 'checkout-tuned' and not self.data['second_stack']:
+            output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
 
@@ -691,7 +694,7 @@ class Runner:
         work.mkdir()
         output = self.stack.enter_context((work / 'service.log').open('wb'))
         options = self.service_options(service, name, port)
-        options.extend(pricing_flags(service, self.data['workload']))
+        options.extend(pricing_flags(service, self.data['workload'], profile=self.data))
         options = efficiency_options(options, service, self.data['workload'])
         if service == 'seckill' and (self.data['creation_pair'] or self.data['delivery_pair']):
             options.append('--mall.seckill.result.await-creation=true')
@@ -1745,6 +1748,16 @@ def publish_summary(data):
             breakdown = ', '.join(f"{k} {v}" for k, v in (unavailable['reasons'] or {}).items() if v)
             lines.append(f"- {row['kind']} {row['input']}/s, {row['planned']} planned. Result lookup HTTP 503, "
                          f"client {unavailable['client']}, gateway {unavailable['gateway']}. {breakdown}")
+    if 'profile_comparison' in data:
+        lines += ['', '### Protected checkout profiles', '',
+                  '| Buyers/s | Seconds | Stack | Qualified | Confirmed | SQL | Session reads | Commits | Idle fetch/s | Payment rejects |',
+                  '|---:|---:|---|---|---:|---:|---:|---:|---:|---:|']
+        for pair in data['profile_comparison']:
+            for name in ('reference', 'tuned'):
+                item = pair[name]
+                lines.append(f"| {pair['rate']} | {pair['seconds']} | {name} | {item['eligible']} | {item['paid']} | "
+                             f"{item['sql']} | {item['sessions']} | {item['commits']} | {item['fetch_per_second']} | {item['rejected']} |")
+        lines.append('SQL counters include background work. Only matched inputs are shown. Failed stages are diagnostic only.')
     if 'priority_comparison' in data:
         lines += ['', '### Payment priority at matched inputs', '',
                   '| Buyers/s | Seconds | Shadow paid | Enforced paid | Change in rejected payments | Rejected intake requests | Both qualified |',

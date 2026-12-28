@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -65,7 +65,7 @@ jobs:
             '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
             inputs.mode == 'wallet-checks' &&
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
-            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc') &&
+            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
@@ -159,6 +159,7 @@ jobs:
     env:
       MODE: ${{ matrix.mode }}
       SUITE: ${{ inputs.mode }}
+      REFERENCE: ${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || inputs.mode == 'checkout-tuned' && 'baseline' || 'direct' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -512,7 +513,7 @@ jobs:
           python3 -B -m unittest discover -s perf/chain -p test_cloud_background.py
           python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py
       - name: Check MySQL session reset before comparing connection settings
-        if: inputs.mode == 'checkout-jdbc' && runner.environment == 'github-hosted'
+        if: (inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned') && runner.environment == 'github-hosted'
         run: |
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true -Dfailsafe.failIfNoSpecifiedTests=false \
             '-Dit.test=OrderServiceIntegrationIT#jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork' verify
@@ -528,13 +529,13 @@ jobs:
         if: matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window'
         env:
           CHECKOUT_SECOND_STACK: 'false'
-        run: python3 -B perf/chain/cloud_paths.py --route ${{ (inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-jdbc') && 'gateway' || 'direct' }}
+        run: python3 -B perf/chain/cloud_paths.py --route ${{ (inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned') && 'gateway' || 'direct' }}
       - name: Store the initial checkout measurements
         if: always() && matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window'
         uses: actions/upload-artifact@v6
         with:
-          name: checkout-${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || 'direct' }}-1-${{ github.run_attempt }}
-          path: target/checkout-${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || 'direct' }}.json
+          name: checkout-${{ env.REFERENCE }}-1-${{ github.run_attempt }}
+          path: target/checkout-${{ env.REFERENCE }}.json
           if-no-files-found: error
           retention-days: 7
       - name: Measure checkout on a fresh protected stack
