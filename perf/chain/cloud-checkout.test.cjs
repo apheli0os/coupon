@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pathPort, countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
@@ -165,6 +165,19 @@ test('a capture alone never completes a pending payment', async () => {
   await pay(mockPayment('PENDING'), '11', '88', () => n++);
   await assert.rejects(pay(mockPayment('PENDING', { payment_lookup: { orderId: '99' } }), '11', '88', () => n++), /ledger/);
   assert.equal(n, 2);
+});
+
+test('only the combined experiment couples order notification to coupon timing', () => {
+  assert.equal(deliveryPlan({}, true, 100), 'off');
+  assert.equal(deliveryPlan({ CHECKOUT_DELIVERY_PAIR: 'true' }, false, 100), 'combined');
+  for (const route of ['direct', 'gateway']) {
+    const env = { CHECKOUT_COUPON_TRIAL: 'true', CHECKOUT_ROUTE: route, CHECKOUT_AWAIT_DELIVERY: 'true' };
+    assert.equal(deliveryPlan(env, true, 100), 'coupon');
+    assert.throws(() => deliveryPlan(env, false, 100));
+    assert.throws(() => deliveryPlan(env, true, 50));
+    assert.throws(() => deliveryPlan({ ...env, CHECKOUT_DELIVERY_PAIR: 'true' }, true, 100));
+    assert.throws(() => deliveryPlan({ ...env, CHECKOUT_AWAIT_DELIVERY: 'false' }, true, 100));
+  }
 });
 
 test('coupon grace arms account separately for read attempts and original buyer completions', () => {

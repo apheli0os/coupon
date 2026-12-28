@@ -10,6 +10,7 @@ param(
     [switch]$BenchmarkOnly,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
+    [switch]$CouponGrace,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -23,6 +24,9 @@ $ErrorActionPreference = "Stop"
 
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
+}
+if ($CouponGrace -and -not $CheckoutPaths) {
+    throw "Coupon receipt timing requires -CheckoutPaths."
 }
 if ($CheckoutPaths -and (-not $BenchmarkOnly -or $MerchantDrain -or $WithTransactionChecks -or
         $PSBoundParameters.ContainsKey('IssuerControl') -or $PSBoundParameters.ContainsKey('IssuerTarget') -or
@@ -228,9 +232,10 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=checkout-paths
+            $pathMode = if ($CouponGrace) { 'checkout-grace' } else { 'checkout-paths' }
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$pathMode"
             if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
-            Write-Output "Requested hosted direct and protected checkout for $publishedHead. No PR opened."
+            Write-Output "Requested hosted $pathMode for $publishedHead. No PR opened."
             return
         }
         if ($MerchantDrain) {

@@ -830,7 +830,7 @@ class Runner:
                 hits = value(coupon, 'mall_checkout_optimization_hits_total', f'path="{path}"')
                 require(hits is not None, 'Missing coupon optimization counter')
                 counts['hits_' + path] = int(hits)
-        if self.data['delivery_pair']:
+        if self.data['delivery_pair'] or self.data.get('coupon_trial'):
             require(value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 50, 'Unexpected delivery grace rollout')
             for result in ('selected', 'extended', 'delivered'):
                 count = value(coupon, 'mall_coupon_issue_receipt_grace_' + result + '_total')
@@ -1223,6 +1223,9 @@ class Runner:
             verify_creation_pair(row)
         if self.data['delivery_pair']:
             verify_delivery_pair(row)
+        elif self.data.get('coupon_trial'):
+            verify_coupon_groups(row)
+            require(row['creation_wait_reads'] == 0, 'Order notification would confound the coupon trial')
         if self.data['page_reads']:
             verify_page_observations(row, self.data['workload'])
         if self.data['workload'] == 'replica':
@@ -1394,7 +1397,7 @@ def capture_percent(mode):
     return 50 if mode == 'split' else 0
 
 
-def verify_delivery_pair(row):
+def verify_coupon_groups(row):
     arms = row['delivery_groups']
     require(set(arms) == {'standard', 'extended'}, 'Missing delivery comparison')
     for field in ('launched', 'paid'):
@@ -1409,6 +1412,12 @@ def verify_delivery_pair(row):
         expected = sum(uid % 100 * 37 % 100 < 50 for uid in range(row['first'], row['first'] + row['planned']))
         require(0 <= delta['grace_delivered'] <= delta['grace_extended'] <= delta['grace_selected']
                 == arms['extended']['paid'] == expected, 'Unverified delivery grace assignments')
+
+
+def verify_delivery_pair(row):
+    verify_coupon_groups(row)
+    if row['paid'] == row['planned']:
+        delta = row['delta']
         observed = sum(delta['creation_' + k] for k in ('direct', 'signalled', 'timeout', 'skipped'))
         require(observed > 0 or row['kind'] != 'probe', 'No fresh order notification requests')
         require(observed <= row['paid'], 'Extra order notification requests')

@@ -13,11 +13,11 @@ class PathTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GITHUB_SHA='b' * 40, RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux'))
         self.enterContext(patch('os.sched_getaffinity', return_value={0, 1, 2, 3}, create=True))
 
-    def runner(self, route):
+    def runner(self, route, experiment='checkout-paths'):
         second = route == 'gateway'
         self.enterContext(patch.object(lab, 'SECOND_STACK', second))
         self.enterContext(patch.object(lab, 'PORTS', lab.listener_ports(second)[0]))
-        instance = paths.PathRunner(self.stack, route)
+        instance = paths.PathRunner(self.stack, route, experiment)
         instance.jwt = 'test'
         return instance
 
@@ -45,6 +45,33 @@ class PathTests(unittest.TestCase):
         self.assertEqual(schedule, direct.schedule())
         self.assertEqual([30, 60], [s for k, r, s in schedule if k == 'probe' and r == 40])
         self.assertLessEqual(max(r * s for _, r, s in schedule), 60000)
+
+    def test_coupon_wait_rollout_preserves_the_order_path(self):
+        for route in ('direct', 'gateway'):
+            control = self.runner(route)
+            candidate = self.runner(route, 'checkout-grace')
+            env = candidate.driver_environment()
+            self.assertEqual('true', env['CHECKOUT_COUPON_TRIAL'])
+            self.assertEqual('false', env['CHECKOUT_CREATION_PAIR'])
+            self.assertEqual('false', env['CHECKOUT_DELIVERY_PAIR'])
+            self.assertEqual(control.schedule(), candidate.schedule())
+            for service, port in control.ports.items():
+                options = control.service_options(service, service, port)
+                if service == 'coupon':
+                    options.append('--mall.coupon.issue.delivery-grace-percent=50')
+                self.assertEqual(options, candidate.service_options(service, service, port))
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'unknown')
+
+    def test_coupon_calls_are_accounted_without_an_order_wait(self):
+        group = dict(launched=1, paid=1, lookups=1, retried=1, coupon_ms=dict(count=1), checkout_ms=dict(count=1))
+        delta = dict(grace_selected=1, grace_extended=1, grace_delivered=1)
+        row = dict(launched=2, planned=2, first=510000001, paid=2, requests=dict(receipt=1), delta=delta,
+                   delivery_groups=dict(standard=group, extended=dict(group, lookups=0, retried=0)))
+        lab.verify_coupon_groups(row)
+        for bad in (dict(delta=dict(delta, grace_selected=0)), dict(requests=dict(receipt=2))):
+            with self.assertRaises(RuntimeError):
+                lab.verify_coupon_groups(dict(row, **bad))
 
     def test_delivery_requires_live_consumers_and_both_service_guards(self):
         runner = self.runner('direct')

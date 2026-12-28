@@ -430,6 +430,14 @@ function creationSummary(trials) {
   }]));
 }
 
+function deliveryPlan(env, large, percent) {
+  const combined = env.CHECKOUT_DELIVERY_PAIR === 'true';
+  if (env.CHECKOUT_COUPON_TRIAL !== 'true') return combined ? 'combined' : 'off';
+  if (combined || !large || percent !== 100 || env.CHECKOUT_AWAIT_DELIVERY !== 'true'
+      || !['direct', 'gateway'].includes(env.CHECKOUT_ROUTE)) throw new Error('invalid_coupon_trial');
+  return 'coupon';
+}
+
 function gracePolicy(buyer) {
   if (!Number.isSafeInteger(buyer) || buyer < 1) throw new Error('invalid_buyer');
   return buyer % 100 * 37 % 100 < 50 ? 'extended' : 'standard';
@@ -483,7 +491,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const unconfirmed = [];
   const creation = process.env.CHECKOUT_CREATION_PAIR === 'true' ? creationTrials() : null;
   if (creation && prepared) throw new Error('invalid_creation_setup');
-  const grace = process.env.CHECKOUT_DELIVERY_PAIR === 'true' ? graceTrials() : null;
+  const delivery = deliveryPlan(process.env, target, percent);
+  const couponTrial = delivery === 'coupon';
+  const grace = delivery === 'off' ? null : graceTrials();
+  if (couponTrial) result.creation_wait_reads = 0;
   if (grace && (prepared || creation)) throw new Error('invalid_delivery_setup');
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
@@ -526,6 +537,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         enrollment.lookups++;
         if (++lookups === 1) enrollment.retried++;
       }
+      if (couponTrial && label === 'result' && args[0].includes('awaitCreation=true')) result.creation_wait_reads++;
       if (arm && label === 'result') {
         arm.reads++;
         if (args[0].endsWith('&awaitCreation=true')) arm.waited++;
@@ -551,7 +563,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, Boolean(grace) || creationMode === 'signal');
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, delivery === 'combined' || creationMode === 'signal');
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -700,4 +712,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

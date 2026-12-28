@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -65,7 +65,7 @@ jobs:
             '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
             inputs.mode == 'wallet-checks' &&
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
-            inputs.mode == 'checkout-paths' &&
+            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||

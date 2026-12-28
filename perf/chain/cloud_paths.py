@@ -70,12 +70,14 @@ def start_observer(runner):
 
 
 class PathRunner(lab.Runner):
-    def __init__(self, stack, route):
+    def __init__(self, stack, route, experiment='checkout-paths'):
+        require(experiment in ('checkout-paths', 'checkout-grace'), 'Unexpected path experiment')
         require(route in ('direct', 'gateway') and lab.SECOND_STACK == (route == 'gateway'), 'Unexpected path layout')
         super().__init__(stack, 1, 'target')
         self.direct = route == 'direct'
         self.data.update(route=route, lag_source='standalone' if self.direct else 'gateway',
-                         experiment='checkout-paths', service_limits='unchanged', second_stack=lab.SECOND_STACK)
+                         experiment=experiment, coupon_trial=experiment == 'checkout-grace',
+                         service_limits='unchanged', second_stack=lab.SECOND_STACK)
         if self.direct:
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
             self.data.update(identity_reuse=False, combined_quota=False, gateway_observation=False)
@@ -83,6 +85,12 @@ class PathRunner(lab.Runner):
 
     def schedule(self):
         return path_schedule()
+
+    def service_options(self, service, name, port):
+        options = super().service_options(service, name, port)
+        if self.data['coupon_trial'] and service == 'coupon':
+            options.append('--mall.coupon.issue.delivery-grace-percent=50')
+        return options
 
     def launch(self):
         if self.direct:
@@ -137,7 +145,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
-        env.update(CHECKOUT_ROUTE=self.data['route'], RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'],
+        env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
+                   CHECKOUT_ROUTE=self.data['route'], RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'],
                    RUNNER_OS=os.environ['RUNNER_OS'])
         return env
 
@@ -165,7 +174,7 @@ def main():
     require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and os.environ.get('MODE') == 'checkout-paths',
             'Requires an explicit hosted path comparison')
     with ExitStack() as stack:
-        runner = PathRunner(stack, args.route)
+        runner = PathRunner(stack, args.route, os.environ['SUITE'])
         try:
             runner.run()
         except Exception as error:
