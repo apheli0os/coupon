@@ -7,7 +7,7 @@ from check_issuer_pair import check_arm, compare
 class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
-        self.data = dict(revision=self.sha, buckets=1, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
+        self.data = dict(revision=self.sha, buckets=1, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
                          issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
@@ -31,6 +31,21 @@ class IssuerPairTest(unittest.TestCase):
             arm['stages'][0][key] = value
             with self.assertRaises(ValueError):
                 check_arm(arm, *args)
+
+    def test_two_buckets_need_evidence_for_both_partitioning_arms(self):
+        self.data.update(buckets=2, issuer_span=4, partitions=8, issue_workers=2, assignment=[4, 4])
+        row = self.data['stages'][0]
+        row['delta'] = dict(issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0)
+        args = self.sha, 2250, 12, '64x256'
+        check_arm(self.data, *args, False, 'blocks', 2)
+        self.data.update(issuer_control='blocks', issuer_span=0, variant='reference-2250', second_stack=True)
+        row['endpoint_port'] = 24181
+        with self.assertRaisesRegex(ValueError, 'routing'):
+            check_arm(self.data, *args, True, 'blocks', 2)
+        row['delta'].update(issuer_routed=0)
+        check_arm(self.data, *args, True, 'blocks', 2)
+        with self.assertRaisesRegex(ValueError, 'assignment'):
+            check_arm(dict(self.data, assignment=[8]), *args, True, 'blocks', 2)
 
     def test_reference_uses_an_independent_listener_and_matching_deployment(self):
         ref = deepcopy(self.data)

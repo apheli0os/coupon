@@ -54,6 +54,8 @@ class IssuerCheckoutTest(unittest.TestCase):
                 options = runner.service_options(service, service, lab.PORTS[service])
                 if service == 'coupon':
                     self.assertIn('--mall.coupon.issue.bucket-count=2', options)
+                    self.assertIn('--mall.coupon.issue.partition-by-bucket=true', options)
+                    self.assertIn('--mall.coupon.issue.partitions-per-bucket=4', options)
                 else:
                     self.assertEqual(lab.flags(service, 1, 1), options)
             with self.assertRaises(RuntimeError):

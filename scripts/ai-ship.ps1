@@ -10,7 +10,7 @@ param(
     [switch]$BenchmarkOnly,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
@@ -24,7 +24,7 @@ if ($AutoMerge -and $NoAutoMerge) {
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
 }
-if ($IssuerControl -eq 'buckets' -and $IssuerBuckets -ne '2') {
+if ($IssuerControl -in @('buckets', 'blocks') -and $IssuerBuckets -ne '2') {
     throw "A bucket comparison requires the two-bucket candidate."
 }
 $promoting = $PromoteBenchmark -gt 0

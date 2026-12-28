@@ -21,6 +21,7 @@ def validate(run, repo, branch, revision):
 
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
+    require(data.get('issuer_span') == (4 if buckets == 2 else 0), 'Incorrect partition routing')
     require(profile in ('64x128', '64x256', '128x256'), 'Unsupported issuer profile')
     batch, threads = (int(v) for v in profile.split('x'))
     require(data.get('direct_batch') == batch and data.get('servlet_limit') == threads, 'Unexpected issuer profile')
@@ -61,6 +62,15 @@ def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
                 and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
         counters = row['delta']
         if buckets == 2:
+            require(data.get('partitions') == 8 and data.get('issue_workers') == 2 and data.get('assignment') == [4, 4]
+                    and counters.get('issuer_routed') == total, 'Unverified routing')
+            for scope, width in [('single', 1), ('mixed', 2)]:
+                count = counters.get('credit_' + scope + '_count')
+                records = counters.get('credit_' + scope + '_sum')
+                require(type(count) is int and type(records) is int and 0 <= count * width <= records
+                        and bool(count) == bool(records), 'Invalid credit batch shape')
+            require(counters['credit_single_sum'] + counters['credit_mixed_sum'] >= total,
+                    'Unverified confirmation batches')
             demand = total // 2
             require(row.get('bucket_counts') == [[i, demand, demand, demand] for i in range(2)]
                     and counters.get('ledger_bucket_reads') == counters.get('hits_batch_quota_read')

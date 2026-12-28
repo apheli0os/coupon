@@ -90,6 +90,15 @@ CommittedFirstSend ==
        /\ \A other \in Keys \ {k} : ~CanUseCreated(k, issuer[k], other, FALSE)
   /\ \A k \in tx : ~CanUseCreated(k, hold[k], k, FALSE)
 
+BlockFor(k) == Buyer(k) % 2
+Route(k, span) == BlockFor(k) * span + ((Buyer(k) \div 2) % span)
+Partition(k, span, metadata) == IF metadata = 2 * span THEN Route(k, span) ELSE "default"
+ASSUME \A k \in Keys, span \in {1, 4}, metadata \in {0, 2, 8} :
+  LET p == Partition(k, span, metadata)
+  IN IF metadata = 2 * span
+     THEN p \in 0..(metadata - 1) /\ p \div span = BlockFor(k)
+     ELSE p = "default"
+
 BucketDispatch(k) ==
   /\ k \in Issued
   /\ Dispatch(issuer[k])

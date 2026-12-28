@@ -27,6 +27,7 @@ class IssuerCheckout(lab.Runner):
         self.data['issuer_sql'] = arm
         if arm == 'issued':
             self.data['buckets'] = buckets
+            self.data['issuer_span'] = 4 if buckets == 2 else 0
             self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
             self.data['issuer_initial_mib'] = 384
         self.data.update(issuer_profile=profile, issuer_wait_ms=wait_ms)
@@ -44,6 +45,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base += issuer.routing_options(self.data.get('issuer_span', 0))
                 base.append('--spring.kafka.producer.compression-type=lz4')
                 base.append('--mall.coupon.issue.batch-wake-size=' + str(issuer.ISSUER_WAKE_SIZE))
                 base += [issuer.ISSUER_CACHE_FLAG, issuer.ISSUER_FETCH_FLAG,
@@ -54,6 +56,9 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.first-send-capacity=128', '--mall.coupon.issue.batch-linger-ms=' + str(self.data['issuer_wait_ms']),
                          '--mall.coupon.issue.batch-size=' + width, '--mall.coupon.issue.fetch-wait-ms=75']
         return base
+
+    def ready(self):
+        return super().ready() and issuer.routing_ready(self.data.get('issuer_span', 0))
 
     def counters(self):
         counts = super().counters()
@@ -69,6 +74,8 @@ class IssuerCheckout(lab.Runner):
         if self.data['issuer_sql'] == 'issued':
             counts.update(issuer.dispatch_counters(coupon, True))
             counts.update(issuer.publisher_counters(coupon))
+            if self.data['buckets'] == 2:
+                counts.update(issuer.credit_counters(coupon, self.data['issuer_span']))
             counts['delivery_reads'] = issuer.delivery_reads(coupon)
             counts.update(issuer.snapshot_counters(coupon, 'reuse'))
             counts.update(issuer.ahead_counters(coupon, 'ahead'))
@@ -83,6 +90,8 @@ class IssuerCheckout(lab.Runner):
         if self.prepared:
             verify_writes(row)
         if self.data.get('issuer_sql') == 'issued' and row['audit_passed']:
+            if self.data['buckets'] == 2:
+                issuer.verify_routing(row['delta'], self.data['issuer_span'], row['paid'])
             issuer.verify_publisher(row['delta'], row['paid'])
             lab.require(row['delta']['delivery_reads'] >= row['paid'], 'Unverified bound claim reads')
             lab.require(row['delta']['snapshot_verified'] == row['paid'] and row['delta']['snapshot_decoded'] == 0,

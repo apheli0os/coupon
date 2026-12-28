@@ -10,10 +10,12 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
-    require(buckets in (1, 2) and (comparison != 'buckets' or buckets == 2)
+    require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
+    span = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
+    require(data['issuer_span'] == span, 'Unexpected partition block width')
     expected = 'none' if control == 'compression' else 'lz4'
     require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
     initial = 128 if control == 'heap' else 384
@@ -36,6 +38,12 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(data['stages'] and data['stages'][0]['kind'] == 'warmup', 'Missing warmup')
     for row in data['stages']:
         n = row['delivered']
+        if data['buckets'] == 2:
+            require(data['partitions'] == 8 and data['issue_workers'] == 2 and data['assignment'] == [4, 4],
+                    'Unexpected assignment')
+            counters = row['delta']
+            require(counters['issuer_routed'] == (n if span else 0) and
+                    counters['credit_single_sum'] + counters['credit_mixed_sum'] >= n, 'Missing routing evidence')
         require(row['audited'] and row['inventory'] == [row['planned'], n, n, n]
                 and list(map(int, row['redis'])) == [row['planned'] - n, n, 0]
                 and n == row['accepted'] + row['unacknowledged']

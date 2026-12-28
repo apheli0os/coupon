@@ -191,6 +191,41 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
 
+    def test_block_control_changes_only_coupon_partition_routing(self):
+        env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 3000, 12)
+                self.assertEqual(subject.data['issuer_span'], 0 if reference else 4)
+                self.assertEqual(subject.data['buckets'], 2)
+                arms.append(subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon']))
+        self.assertEqual(set(arms[0]) - set(arms[1]), {'--mall.coupon.issue.partition-by-bucket=true',
+                                                       '--mall.coupon.issue.partitions-per-bucket=4'})
+        self.assertFalse(set(arms[1]) - set(arms[0]))
+
+    def test_confirmation_attempts_cover_deliveries_and_fallback_cannot_pose_as_routing(self):
+        counts = ('mall_coupon_issue_credit_attempts_count{scope="single"} 2\n'
+                  'mall_coupon_issue_credit_attempts_sum{scope="single"} 9\n'
+                  'mall_coupon_issue_credit_attempts_count{scope="mixed"} 1\n'
+                  'mall_coupon_issue_credit_attempts_sum{scope="mixed"} 3\n')
+        report = (counts + 'mall_coupon_issue_partition_enabled 1\nmall_coupon_issue_partition_span 4\n'
+                  'mall_coupon_issue_partition_routed_total 11\n')
+        with patch.object(driver.lab, 'fetch', return_value=report):
+            self.assertTrue(driver.routing_ready(4))
+            self.assertFalse(driver.routing_ready(2))
+        delta = driver.credit_counters(report, 4)
+        driver.verify_routing(delta, 4, 11)
+        driver.verify_routing(driver.credit_counters(counts, 0), 0, 11)
+        for body, span in ((report, 0), (counts, 4), (report, 1), (report.replace(' 9\n', ' 9.1\n'), 4)):
+            with self.assertRaises(RuntimeError):
+                driver.credit_counters(body, span)
+        for field in ['credit_single_sum', 'credit_mixed_sum', 'issuer_routed', 'credit_mixed_count']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_routing(dict(delta, **{field: 0}), 4, 11)
+
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
             subject = Mock(data={})
@@ -249,7 +284,7 @@ class ThreadComparisonTest(unittest.TestCase):
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, issuer_span=0, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,

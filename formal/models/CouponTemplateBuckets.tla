@@ -9,6 +9,20 @@ BucketAffinity ==
     \A offset \in Buckets, u,v \in Buyers :
         /\ DeliveryPartition(u, offset) \in Buckets
         /\ (DeliveryPartition(u, offset) = DeliveryPartition(v, offset)) = (BucketOf(u) = BucketOf(v))
+PartitionInBlock(u, offset, span) ==
+    DeliveryPartition(u, offset) * span + ((u \div Cardinality(Buckets)) % span)
+PartitionBlocks ==
+    \A span \in {1, 4}, offset \in Buckets :
+        LET sample == 1..(Cardinality(Buckets) * span)
+            image == {PartitionInBlock(u, offset, span) : u \in sample}
+        IN /\ image = 0..(Cardinality(Buckets) * span - 1)
+           /\ \A u \in sample :
+               /\ PartitionInBlock(u, offset, 1) = DeliveryPartition(u, offset)
+               /\ PartitionInBlock(u, offset, span) \div span = DeliveryPartition(u, offset)
+               /\ \A v \in sample : (BucketOf(u) = BucketOf(v)) =
+                    (PartitionInBlock(u, offset, span) \div span = PartitionInBlock(v, offset, span) \div span)
+ASSUME PartitionBlocks
+
 InitialTotal == 3
 MaxTotal == 4
 PerUserLimit == 2

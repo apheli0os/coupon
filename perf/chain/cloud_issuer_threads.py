@@ -122,10 +122,13 @@ def configure_target(runner, target, wait):
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
-    control = os.environ.get('ISSUER_CONTROL', 'wake') if lab.SECOND_STACK else 'none'
-    lab.require(control in ('wake', 'redo', 'heap', 'compression', 'buckets') if lab.SECOND_STACK else control == 'none', 'Unexpected issuer control')
+    comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
+    control = comparison if lab.SECOND_STACK else 'none'
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks')
+                or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
-    lab.require(buckets in (1, 2), 'Invalid issuer bucket count')
+    lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks') or buckets == 2), 'Invalid issuer bucket count')
+    runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
     runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
@@ -142,6 +145,45 @@ def require_target(data, target):
                      and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
         lab.require(len(qualified) == 1 and qualified[0]['scheduled_within_500ms'] * 100 >= 99 * target * duration,
                     'Scheduled wallet objective missed')
+
+
+def routing_options(span):
+    if not span:
+        return []
+    return ['--mall.coupon.issue.partition-by-bucket=true', f'--mall.coupon.issue.partitions-per-bucket={span}']
+
+
+def routing_ready(span):
+    if not span:
+        return True
+    metrics = lab.fetch(lab.PORTS['coupon'], 'prometheus')
+    return lab.value(metrics, 'mall_coupon_issue_partition_enabled') == 1 and lab.value(
+        metrics, 'mall_coupon_issue_partition_span') == span
+
+
+def credit_counters(payload, span):
+    def read(name, *tags):
+        count = lab.value(payload, 'mall_coupon_issue_' + name, *tags)
+        lab.require(count is not None and count.is_integer() and count >= 0, 'Missing coupon routing counter ' + name)
+        return int(count)
+
+    if span:
+        lab.require(read('partition_enabled') == 1 and read('partition_span') == span, 'Coupon routing unavailable')
+    else:
+        lab.require('mall_coupon_issue_partition_enabled' not in payload, 'Unexpected coupon routing')
+    counters = dict(issuer_routed=read('partition_routed_total') if span else 0)
+    for scope in ('single', 'mixed'):
+        for suffix in ('count', 'sum'):
+            counters[f'credit_{scope}_{suffix}'] = read('credit_attempts_' + suffix, f'scope="{scope}"')
+    return counters
+
+
+def verify_routing(delta, span, delivered):
+    lab.require(delta['issuer_routed'] == (delivered if span else 0), 'Inconsistent routed coupon count')
+    for scope, width in [('single', 1), ('mixed', 2)]:
+        groups, records = (delta[f'credit_{scope}_{suffix}'] for suffix in ('count', 'sum'))
+        lab.require(0 <= groups * width <= records and bool(groups) == bool(records), 'Invalid credit batch shape')
+    lab.require(delta['credit_mixed_sum'] + delta['credit_single_sum'] >= delivered, 'Missing coupon credit attempts')
 
 
 def dispatch_counters(payload, enabled):
@@ -506,6 +548,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options += routing_options(self.data['issuer_span'])
             options.append('--spring.kafka.producer.compression-type=' + self.data['issuer_codec'])
             options.append('--mall.coupon.issue.batch-wake-size=' + str(self.data['batch_wake_size']))
             options += [ISSUER_CACHE_FLAG, ISSUER_FETCH_FLAG, '--mall.coupon.issue.reuse-created-dispatch=true', '--mall.coupon.issue.async-first-send=true',
@@ -516,12 +559,17 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.reuse-verified-snapshots=' + str(self.snapshot_mode == 'reuse').lower())
         return options
 
+    def ready(self):
+        return super().ready() and routing_ready(self.data.get('issuer_span', 0))
+
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             counters.update(dispatch_counters(coupon, True))
             counters.update(publisher_counters(coupon))
+            if self.data['buckets'] == 2:
+                counters.update(credit_counters(coupon, self.data['issuer_span']))
             counters['delivery_reads'] = delivery_reads(coupon)
         if self.preflight_mode:
             counters.update(preflight_counters(coupon, self.preflight_mode))
@@ -598,6 +646,8 @@ class ThreadExperiment(claims.ClaimRunner):
                 if not row['failures']:
                     lab.require(0 <= row['delta']['admission_sum'] == row['accepted'] <= self.direct_batch * groups,
                                 'Admission batch counts do not match candidate width')
+                if self.data['buckets'] == 2:
+                    verify_routing(row['delta'], self.data['issuer_span'], row['delivered'])
                 verify_dispatch(row, True)
                 verify_publisher(row['delta'], row['accepted'])
                 lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
