@@ -10,6 +10,7 @@ import com.mall.order.domain.dto.LocalPayment.State;
 import org.apache.ibatis.annotations.Arg;
 import org.apache.ibatis.annotations.ConstructorArgs;
 import org.apache.ibatis.annotations.Insert;
+import org.apache.ibatis.annotations.Lang;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
@@ -52,6 +53,7 @@ public interface LocalPaymentMapper {
               AND c.user_id IN """ + POSTING_USERS + " AND (c.user_id,c.order_id) IN "
             + POSTING_KEYS + "</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Lang(CheckoutBatchLanguageDriver.class)
     List<PostingRow> postingRows(@Param("rows") List<Delivery> rows);
 
     @Insert("""
@@ -62,11 +64,13 @@ public interface LocalPaymentMapper {
             </foreach>
             </script>
             """)
+    @Lang(CheckoutBatchLanguageDriver.class)
     int enterPosted(@Param("rows") List<PostingRow> rows);
 
     @Update("<script>UPDATE local_channel_charge SET next_attempt=NULL WHERE refunded_at IS NULL "
             + "AND next_attempt IS NOT NULL AND user_id IN " + POSTING_USERS
             + " AND (user_id,order_id) IN " + POSTING_KEYS + "</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
     int acknowledgePosted(@Param("rows") List<PostingRow> rows);
 
     String OWNED = " WHERE user_id = #{userId} AND order_id = #{orderId}";

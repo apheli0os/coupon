@@ -93,10 +93,12 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("<script>SELECT order_id, user_id FROM seckill_order "
             + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS
             + "ORDER BY order_id FOR UPDATE SKIP LOCKED</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
     List<SeckillOrder> lockAcknowledgeableEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
     @Update("<script>UPDATE seckill_order SET event_flags = event_flags - #{flag} "
             + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS + "</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
     int acknowledgeEvents(@Param("flag") int flag, @Param("orders") List<SeckillOrder> orders);
 
     /** 优先返回有效订单（status=0/1），若全部取消则返回最新一条取消单 */
@@ -274,6 +276,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
             + "FROM seckill_order FORCE INDEX (PRIMARY) WHERE " + PAYMENT_BATCH_KEYS
             + " ORDER BY order_id FOR UPDATE</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Lang(CheckoutBatchLanguageDriver.class)
     List<LockedConfirmedOrder> lockPaymentBatch(@Param("orders") List<Delivery> orders);
 
     @Select("SELECT order_id FROM seckill_order WHERE order_id = #{orderId} AND user_id = #{userId} FOR UPDATE")
@@ -343,6 +346,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
 
     @Update("<script>UPDATE seckill_order FORCE INDEX (PRIMARY) SET status=3 "
             + "WHERE status=0 AND create_time &gt; " + PAYMENT_CUTOFF + " AND " + PAYMENT_BATCH_KEYS + "</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
     int markCapturedBatch(@Param("orders") List<Delivery> orders);
 
     @Select("SELECT active_flag FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId} "
@@ -356,6 +360,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("<script>SELECT COUNT(*) FROM seckill_order FORCE INDEX (PRIMARY) "
             + "WHERE status=3 AND active_flag=1 AND " + PAYMENT_BATCH_KEYS + "</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Lang(CheckoutBatchLanguageDriver.class)
     int countCapturedActiveFlags(@Param("orders") List<Delivery> orders);
 
     @Select("SELECT status FROM seckill_order WHERE order_id=#{orderId} AND user_id=#{userId}")
@@ -378,6 +383,7 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
                   ELSE pay_time END
             WHERE status=3 AND
             """ + PAYMENT_BATCH_KEYS + "</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
     int postCapturedTogether(@Param("orders") List<LocalPaymentMapper.PostingRow> rows);
 
     @Update("UPDATE seckill_order SET status=2, stock_restored=0, event_flags=event_flags+4 " +
@@ -435,12 +441,14 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("<script>SELECT COUNT(*) FROM seckill_order FORCE INDEX (PRIMARY) "
             + "WHERE status = 0 AND create_time &gt; " + PAYMENT_CUTOFF + " AND " + PAYMENT_BATCH_KEYS + "</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Lang(CheckoutBatchLanguageDriver.class)
     int countPayableBatch(@Param("orders") List<Delivery> orders);
 
     @Select("<script>SELECT COUNT(*) FROM seckill_order FORCE INDEX (PRIMARY) "
             + "WHERE status = 0 AND coupon_id IS NULL AND create_time &gt; " + PAYMENT_CUTOFF
             + " AND " + PAYMENT_BATCH_KEYS + "</script>")
     @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    @Lang(CheckoutBatchLanguageDriver.class)
     int countBindableBatch(@Param("orders") List<Delivery> orders);
 
     @Update("<script>"

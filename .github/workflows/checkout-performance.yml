@@ -578,20 +578,33 @@ jobs:
           path: target/checkout-cloud.json
           if-no-files-found: warn
           retention-days: 7
-      - name: Verify order views after isolated checkout
+      - name: Verify order views and batch settlement after isolated checkout
         if: ${{ !cancelled() && inputs.mode == 'checkout-ready' && runner.environment == 'github-hosted' }}
         run: |
-          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true -Dfailsafe.failIfNoSpecifiedTests=false \
-            '-Dit.test=OrderServiceIntegrationIT#createCancelAndRebuy_shouldKeepPerOrderTokenIsolatedInRealMysqlAndRedis+releaseIsArchivedOnceEvenIfTheWorkerLosesItsFirstAcknowledgement' verify
           python3 -B - <<'PY'
+          import subprocess
+          import sys
           from xml.etree.ElementTree import parse
+          methods = [
+              "createCancelAndRebuy_shouldKeepPerOrderTokenIsolatedInRealMysqlAndRedis",
+              "releaseIsArchivedOnceEvenIfTheWorkerLosesItsFirstAcknowledgement",
+              "orderListMergesShardsAndContinuesAfterLastReturnedOrder",
+              "paymentBatchRejectsCrossedOwnersAndCaseAliasesAndCapturesLockedAmountsOnce",
+              "paymentBatchRollsBackAllChargesAfterInsertFailureAndCanBeRetried",
+              "paymentBatchSeesAChargeCommittedWhileItWaitsForTheOrderLock",
+              "paymentBatchRechecksDatabaseDeadlineAfterTheLastOrderLockWait",
+              "merchantRecoveryAcrossExpiryAndDuplicateDelivery",
+              "merchantPostingRecoversAcrossShards",
+          ]
+          selector = '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(methods)
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-order-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', selector, 'verify'], check=True)
           cases = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml").findall("./testcase")
-          required = {"createCancelAndRebuy_shouldKeepPerOrderTokenIsolatedInRealMysqlAndRedis",
-                      "releaseIsArchivedOnceEvenIfTheWorkerLosesItsFirstAcknowledgement"}
-          if len(cases) != 2 or {c.get("name") for c in cases} != required:
-              raise SystemExit("Expected the order view checks")
+          if len(cases) != len(methods) or {c.get("name").split("(")[0] for c in cases} != set(methods):
+              raise SystemExit("Expected the complete set of order and settlement checks")
           if any(c.find(k) is not None for c in cases for k in ("failure", "error", "skipped")):
-              raise SystemExit("Order view checks were incomplete")
+              raise SystemExit("Order and settlement checks were incomplete")
           PY
       - name: Check receipt ownership and stock restoration model
         if: ${{ !cancelled() && inputs.mode == 'checkout-ready' && runner.environment == 'github-hosted' }}
@@ -600,4 +613,6 @@ jobs:
           curl -fsSL --retry 2 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
           echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $jar" | sha256sum --check
           cd formal/models
-          java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup -metadir "$RUNNER_TEMP/checkout-model" -config SeckillProtocol.cfg SeckillProtocol.tla
+          for model in OrderShardBatchRouting OrderRelayFairScan SeckillProtocol; do
+            java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup -metadir "$RUNNER_TEMP/checkout-$model" -config "$model.cfg" "$model.tla"
+          done
