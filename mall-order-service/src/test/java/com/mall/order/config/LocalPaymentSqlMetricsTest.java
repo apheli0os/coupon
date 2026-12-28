@@ -9,6 +9,9 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.micrometer.prometheus.PrometheusConfig;
 import io.micrometer.prometheus.PrometheusMeterRegistry;
 import io.prometheus.client.exporter.common.TextFormat;
+import org.apache.ibatis.executor.Executor;
+import org.apache.ibatis.executor.parameter.ParameterHandler;
+import org.apache.ibatis.executor.resultset.ResultSetHandler;
 import org.apache.ibatis.executor.statement.StatementHandler;
 import org.apache.ibatis.mapping.BoundSql;
 import org.apache.ibatis.plugin.Invocation;
@@ -47,6 +50,25 @@ class LocalPaymentSqlMetricsTest {
         enabled.run(context -> assertThat(context).hasSingleBean(LocalPaymentSqlMetrics.class));
         enabled.withPropertyValues("spring.profiles.active=sharding")
                 .run(context -> assertThat(context).doesNotHaveBean(LocalPaymentSqlMetrics.class));
+    }
+
+    @Test
+    void observesOnlyStatementHandlersWithRegisteredCounters() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var plugin = new LocalPaymentSqlMetrics(registry);
+            var statement = mock(StatementHandler.class);
+            assertThat(plugin.plugin(statement)).isNotSameAs(statement).isInstanceOf(StatementHandler.class);
+            for (Object handler : List.of(mock(Executor.class), mock(ParameterHandler.class), mock(ResultSetHandler.class))) {
+                assertSame(handler, plugin.plugin(handler));
+            }
+            var unavailable = mock(MeterRegistry.class);
+            when(unavailable.counter(anyString())).thenThrow(new IllegalStateException("unavailable"));
+            when(unavailable.counter(anyString(), eq("path"), anyString())).thenThrow(new IllegalStateException("unavailable"));
+            assertSame(statement, new LocalPaymentSqlMetrics(unavailable).plugin(statement));
+        } finally {
+            registry.close();
+        }
     }
 
     @Test

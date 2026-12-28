@@ -78,6 +78,48 @@ class PathTests(unittest.TestCase):
             self.assertEqual(lab.gateway_flags('target') + ['--mall.gateway.payment-priority.mode=' + mode],
                              lab.gateway_flags(runner.gateway_mode))
 
+    def test_crossed_readiness_requires_protected_route_and_both_signals(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-ready')
+        with self.assertRaises(RuntimeError):
+            self.runner('gateway', 'checkout-ready', False)
+        arm = self.runner('gateway', 'checkout-ready')
+        env = arm.driver_environment()
+        self.assertEqual('true', env['CHECKOUT_CREATION_PAIR'])
+        self.assertEqual('true', env['CHECKOUT_COUPON_TRIAL'])
+        self.assertEqual('false', env['CHECKOUT_DELIVERY_PAIR'])
+        self.assertEqual('gateway', env['CHECKOUT_ROUTE'])
+        self.assertEqual('off', arm.data['payment_priority'])
+
+    def test_readiness_requires_all_four_joint_assignments(self):
+        counts = dict(count=100)
+        cells = {a + '_' + b: dict(launched=100, paid=100, reads=100, waited=100 if b == 'signal' else 0,
+                                   lookups=20, order_ms=counts, ready_ms=counts, checkout_ms=counts,
+                                   coupon_ms=counts, stages_ms=dict(samples=100))
+                 for a in ('standard', 'extended') for b in ('poll', 'signal')}
+        row = dict(first=510000000, planned=400, launched=400, paid=400, kind='probe',
+                   readiness_groups=cells, creation_wait_reads=200,
+                   delivery_groups={k: dict(launched=200, paid=200, lookups=40) for k in ('standard', 'extended')},
+                   creation_groups={k: dict(launched=200, paid=200, reads=200, waited=w)
+                                    for k, w in [('poll', 0), ('signal', 200)]})
+        lab.verify_readiness_groups(row)
+        for change in (dict(creation_wait_reads=1), dict(readiness_groups={}),
+                       dict(readiness_groups=dict(cells, standard_poll=dict(cells['standard_poll'], lookups=21))),
+                       dict(readiness_groups=dict(cells, extended_signal=dict(cells['extended_signal'], ready_ms=None)))):
+            with self.assertRaises(RuntimeError):
+                lab.verify_readiness_groups(dict(row, **change))
+        for key, bump in zip(cells, (1, -1, -1, 1)):
+            cells[key]['launched'] += bump
+            cells[key]['paid'] = 90
+            cells[key]['waited'] = 0
+            cells[key]['stages_ms'] = dict(samples=90)
+        counts['count'] = 90
+        row.update(paid=360, creation_wait_reads=0)
+        for group in (*row['creation_groups'].values(), *row['delivery_groups'].values()):
+            group.update(paid=180, waited=0)
+        with self.assertRaisesRegex(RuntimeError, 'assignment mismatch'):
+            lab.verify_readiness_groups(row)
+
     def test_buyer_counts_verify_ownership_and_unpaid_release(self):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
@@ -200,6 +242,32 @@ class PathTests(unittest.TestCase):
             row = self.canary()
             row['admission_samples'][index] = dict(row['admission_samples'][index], **change)
             self.assertFalse(paths.cold_canary_recovered(row))
+
+    def test_short_single_gets_three_fresh_empty_samples_without_sending_more_traffic(self):
+        runner = self.runner('gateway')
+        row = self.canary()
+        row['admission_samples'][1] = dict(orders=0, sales=1, covered=True, ready=True)
+        previous = row['admission_samples'].copy()
+        self.assertFalse(paths.cold_canary_recovered(row))
+        with patch.object(paths.time, 'sleep'), patch.object(runner, 'check_apps'), patch.object(runner, 'save'), patch.object(
+                runner, 'delivery_sample', return_value=(0, previous[-1])) as sample, patch.object(runner, 'measure_stage') as measure:
+            self.assertTrue(runner.check_cold_drain(row))
+            self.assertEqual(3, sample.call_count)
+            self.assertEqual(3, len(row['post_canary_samples']))
+            self.assertEqual(previous, row['admission_samples'])
+            measure.assert_not_called()
+
+    def test_cold_drain_refuses_missing_or_renewed_lag_and_never_extends_probes(self):
+        runner = self.runner('direct')
+        for lag, bad in ((None, dict(covered=False)), (0, dict(orders=0, sales=1, ready=True, covered=True)),
+                         (1, dict(orders=1, sales=0, ready=False, covered=True))):
+            row = self.canary()
+            row['admission_samples'].pop()
+            with patch.object(paths.time, 'sleep'), patch.object(runner, 'check_apps'), patch.object(runner, 'save'), patch.object(
+                    runner, 'delivery_sample', return_value=(lag, bad)) as sample:
+                self.assertFalse(runner.check_cold_drain(row))
+                self.assertFalse(runner.check_cold_drain(dict(row, kind='probe')))
+                sample.assert_called_once()
 
     def test_recheck_requires_closed_payment_and_cannot_loop(self):
         runner = self.runner('direct')

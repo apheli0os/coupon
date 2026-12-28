@@ -1228,7 +1228,10 @@ class Runner:
             verify_delivery_pair(row)
         elif self.data.get('coupon_trial'):
             verify_coupon_groups(row)
-            require(row['creation_wait_reads'] == 0, 'Order notification would confound the coupon trial')
+            if self.data['creation_pair']:
+                verify_readiness_groups(row)
+            else:
+                require(row['creation_wait_reads'] == 0, 'Order notification would confound the coupon trial')
         if self.data['page_reads']:
             verify_page_observations(row, self.data['workload'])
         if self.data['workload'] == 'replica':
@@ -1424,6 +1427,38 @@ def verify_delivery_pair(row):
         observed = sum(delta['creation_' + k] for k in ('direct', 'signalled', 'timeout', 'skipped'))
         require(observed > 0 or row['kind'] != 'probe', 'No fresh order notification requests')
         require(observed <= row['paid'], 'Extra order notification requests')
+
+
+def verify_readiness_groups(row):
+    cells = row['readiness_groups']
+    coupon_modes = ('standard', 'extended')
+    order_modes = ('poll', 'signal')
+    require(set(cells) == {c + '_' + o for c in coupon_modes for o in order_modes}, 'Missing checkout cohorts')
+    require(row['creation_wait_reads'] == row['creation_groups']['signal']['waited'], 'Untracked order waits')
+    for cell in cells.values():
+        require(0 <= cell['paid'] <= min(cell['launched'], cell['reads'])
+                and 0 <= cell['waited'] <= min(cell['launched'], cell['reads']) and cell['lookups'] >= 0,
+                'Invalid checkout cohort counts')
+        require(all((cell[metric] or {}).get('count', 0) == cell['paid']
+                    for metric in ('order_ms', 'coupon_ms', 'ready_ms', 'checkout_ms'))
+                and (cell['stages_ms'] or {}).get('samples', 0) == cell['paid'], 'Unmatched checkout latencies')
+    for name in coupon_modes:
+        for field in ('launched', 'paid', 'lookups'):
+            require(sum(cells[name + '_' + o][field] for o in order_modes) == row['delivery_groups'][name][field],
+                    'Coupon cohort sum mismatch')
+    for name in order_modes:
+        for field in ('launched', 'paid', 'reads', 'waited'):
+            require(sum(cells[c + '_' + name][field] for c in coupon_modes) == row['creation_groups'][name][field],
+                    'Order cohort sum mismatch')
+    if row['planned'] == row['launched']:
+        expected = collections.Counter()
+        for index in range(row['planned']):
+            coupon = 'extended' if (row['first'] + index) % 100 * 37 % 100 < 50 else 'standard'
+            order = 'signal' if (index // 8 + index) % 2 == 0 else 'poll'
+            expected[coupon + '_' + order] += 1
+        require(all(cell['launched'] == expected[key] for key, cell in cells.items()), 'Checkout assignment mismatch')
+        if row['kind'] == 'probe' and row['paid'] == row['planned']:
+            require(all(cells[c + '_signal']['waited'] > 0 for c in coupon_modes), 'Unexercised order wait')
 
 
 def verify_creation_pair(row):

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
@@ -202,6 +202,24 @@ test('coupon grace arms account separately for read attempts and original buyer 
   assert.equal(graceSummary(sample).extended.lookups + graceSummary(sample).standard.lookups, 80);
   assert.equal(graceSummary(sample).extended.retried + graceSummary(sample).standard.retried, 40);
   assert.throws(() => gracePolicy(-1), /invalid_buyer/);
+});
+
+test('order wait assignment crosses both coupon groups without pooling their timings', () => {
+  const cells = readinessTrials();
+  for (let i = 0; i < 400; i++) {
+    const key = gracePolicy(510000000 + i) + '_' + readPolicy(i);
+    cells[key].launched++;
+  }
+  for (const cell of Object.values(cells)) assert.equal(cell.launched, 100);
+  cells.extended_signal.timings.push({ ready: 9, couponVisible: 5, orderVisible: 9, checkout: 16,
+    quote: 1, apply: 2, pay: 3, postingWait: 0, postingRead: 1, other: 0 });
+  const summary = readinessSummary(cells);
+  assert.equal(summary.extended_signal.ready_ms.p99, 9);
+  assert.equal(summary.extended_signal.coupon_ms.p99, 5);
+  assert.equal(summary.extended_signal.order_ms.p99, 9);
+  assert.equal(summary.extended_signal.checkout_ms.p99, 16);
+  assert.equal(summary.standard_signal.ready_ms, null);
+  assert.equal(summary.extended_poll.checkout_ms, null);
 });
 
 test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {

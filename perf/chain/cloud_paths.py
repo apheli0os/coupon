@@ -6,6 +6,7 @@ import select
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from contextlib import ExitStack
 
@@ -20,18 +21,26 @@ def path_schedule():
         for seconds in ((30,) if rate < 20 else (30, 60))]
 
 
-def cold_canary_recovered(row):
+def cold_canary_can_drain(row):
     if (row['kind'] != 'single' or row['planned'] != 1 or row['paid'] != 1 or row['status'] != 'completed'
             or not row['audit_passed'] or not row['template_closed'] or row['failures'] or row['late']
             or row['dropped'] or row['missed_lag_samples'] or row['delivery_overdue_samples'] != 1):
         return False
     samples = row['admission_samples']
-    if len(samples) < 4 or sum(sample['ready'] is False for sample in samples) != 1:
+    if sum(sample.get('ready') is False for sample in samples) != 1:
         return False
-    if any(sample['orders'] < 0 or sample['sales'] < 0 or sample['orders'] + sample['sales'] > 1
-           or not sample['covered'] for sample in samples):
-        return False
-    return all(sample['ready'] and sample['orders'] == sample['sales'] == 0 for sample in samples[-3:])
+    return all(sample.get('covered') and sample.get('ready') in (True, False)
+               and sample['orders'] >= 0 and sample['sales'] >= 0 and sample['orders'] + sample['sales'] <= 1
+               for sample in samples)
+
+
+def empty_sample(sample):
+    return sample.get('covered') and sample.get('ready') and sample['orders'] == sample['sales'] == 0
+
+
+def cold_canary_recovered(row):
+    samples = row.get('post_canary_samples', row['admission_samples'])
+    return cold_canary_can_drain(row) and len(samples) >= 3 and all(empty_sample(x) for x in samples[-3:])
 
 
 def parse_delivery(line):
@@ -163,7 +172,10 @@ def compare_intake(control, candidate):
 
 class PathRunner(lab.Runner):
     def __init__(self, stack, route, experiment='checkout-paths'):
-        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake'), 'Unexpected path experiment')
+        require(experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-ready'),
+                'Unexpected path experiment')
+        crossed = experiment == 'checkout-ready'
+        require(not crossed or lab.SECOND_STACK, 'Order readiness requires the protected stack')
         intake = experiment == 'checkout-intake'
         expected = 'gateway' if intake or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
@@ -173,7 +185,7 @@ class PathRunner(lab.Runner):
             self.gateway_mode = 'priority-on' if lab.SECOND_STACK else 'priority-control'
             self.data['payment_priority'] = lab.PRIORITY_RUNS[self.gateway_mode]
         self.data.update(route=route, lag_source='standalone' if self.direct else 'gateway',
-                         experiment=experiment, coupon_trial=experiment in ('checkout-grace', 'checkout-intake'),
+                         experiment=experiment, coupon_trial=experiment != 'checkout-paths', creation_pair=crossed,
                          service_limits='unchanged', second_stack=lab.SECOND_STACK)
         if self.direct:
             self.ports = {k: v for k, v in lab.PORTS.items() if k != 'gateway'}
@@ -253,9 +265,26 @@ class PathRunner(lab.Runner):
                    RUNNER_OS=os.environ['RUNNER_OS'])
         return env
 
+    def check_cold_drain(self, row):
+        if not cold_canary_can_drain(row):
+            return False
+        if cold_canary_recovered(row):
+            return True
+        started = time.monotonic()
+        samples = row['post_canary_samples'] = []
+        for _ in range(3):
+            time.sleep(1)
+            self.check_apps()
+            lag, sample = self.delivery_sample(time.monotonic() - started)
+            samples.append(sample)
+            self.save()
+            if lag != 0 or not empty_sample(sample):
+                return False
+        return cold_canary_recovered(row)
+
     def measure(self, index, kind, rate, seconds):
         row = self.measure_stage(index, kind, rate, seconds)
-        if index != 0 or not cold_canary_recovered(row):
+        if index != 0 or not self.check_cold_drain(row):
             return row
         self.data['cold_recheck'] = dict(original_first=row['first'], passed=False)
         self.phase('closing initial recovered canary')
