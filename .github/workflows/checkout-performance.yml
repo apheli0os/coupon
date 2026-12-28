@@ -483,7 +483,8 @@ jobs:
         if: matrix.mode == 'merchant-drain'
         run: |
           python3 -B -m unittest discover -s perf/chain -p test_cloud_merchant_drain.py
-          python3 -B perf/chain/cloud_merchant_drain.py
+          CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_merchant_drain.py
+          CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_merchant_drain.py
       - name: Measure coupon checkout through the gateway
         if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' }}
         env:

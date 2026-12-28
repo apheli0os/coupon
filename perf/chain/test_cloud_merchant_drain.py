@@ -5,6 +5,41 @@ import cloud_merchant_drain as drain
 
 
 class MerchantDrainTest(unittest.TestCase):
+    def test_width_is_the_only_option_and_must_be_unique(self):
+        flag = '--mall.order.payment.merchant-batch-size='
+        settings = ['before', flag+'8', 'after']
+        self.assertEqual(['before', flag+'16', 'after'], drain.merchant_options(settings, 16))
+        self.assertEqual(settings, drain.merchant_options(settings, 8))
+        for options, width in (([], 8), (settings * 2, 16), (settings, 18), ([flag+'16'], 8)):
+            with self.assertRaises(RuntimeError):
+                drain.merchant_options(options, width)
+
+    def test_reference_must_match_head_resources_and_complete_replay(self):
+        config = dict(revision='d'*40, cpu_set='servers', workers=2, partitions=8, scope='staged')
+        rows = [dict(audited=True, sent=n, delta=dict(posted=0)) for n in (512, 16384, 64)]
+        base = dict(config, workload='merchant-drain', phase='finished', passed=True, batch_limit=8, stages=rows)
+        drain.verify_reference(base, config)
+        for change in (dict(passed=False), dict(batch_limit=16), dict(stages=rows[:-1]),
+                       dict(revision='e'*40), dict(workers=4)):
+            with self.assertRaises(RuntimeError):
+                drain.verify_reference(dict(base, **change), config)
+        rows[-1]['delta']['posted'] = 1
+        with self.assertRaises(RuntimeError):
+            drain.verify_reference(base, config)
+
+    def test_batch_records_require_real_transactions_and_a_separate_drain_interval(self):
+        txn = dict(count=1024, total_ms=2048)
+        row = dict(replay=False, expected_posts=16384, producer_exit_ms=600, middle=dict(start=[620, 1700]),
+                   timers=dict(mall_order_payment_merchant_transaction=txn,
+                               **{'mall_order_db_payment_commit:apply:ok': txn}),
+                   sql={'mall_order:INSERT:order_payment_ledger': txn})
+        drain.batch_evidence(row, 16)
+        self.assertEqual((16, 0.125), (row['posts_per_commit'], row['transaction_ms_per_post']))
+        for bad, limit in ((row, 8), (dict(row, middle=None), 16),
+                           (dict(row, producer_exit_ms=900), 16), (dict(row, replay=True), 16)):
+            with self.assertRaises(RuntimeError):
+                drain.batch_evidence(bad, limit)
+
     def test_visible_window_is_sampled_without_producer_startup_or_unearned_tail(self):
         points = [[0, 0], [4000, 0], [4200, 102], [5000, 511], [6200, 910], [6700, 1000]]
         self.assertEqual(dict(start=points[2], end=points[4], tps=404), drain.progress_window(points, 1000))

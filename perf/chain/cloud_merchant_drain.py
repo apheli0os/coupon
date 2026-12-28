@@ -55,15 +55,50 @@ def validate_counts(delta, posted, sent):
             'Merchant counts or duplicate handling failed')
 
 
+def merchant_options(options, batch):
+    flag = '--mall.order.payment.merchant-batch-size='
+    require(batch in (8, 16) and [x for x in options if x.startswith(flag)] == [flag + '8'],
+            'Ambiguous merchant batch configuration')
+    return [flag + str(batch) if x.startswith(flag) else x for x in options]
+
+
+def verify_reference(base, current):
+    require(base.get('workload') == 'merchant-drain' and base.get('phase') == 'finished'
+            and base.get('passed') is True and base.get('batch_limit') == 8 and 'reference' not in base
+            and all(base[k] == current[k] for k in ('revision', 'cpu_set', 'workers', 'partitions', 'scope'))
+            and [r['sent'] for r in base['stages']] == [512, 16384, REPLAYS]
+            and all(r['audited'] for r in base['stages'])
+            and base['stages'][-1]['delta']['posted'] == 0, 'Invalid merchant comparison base')
+
+
+def batch_evidence(row, limit):
+    transaction = row['timers']['mall_order_payment_merchant_transaction']
+    committed = row['timers']['mall_order_db_payment_commit:apply:ok']
+    count = transaction['count']
+    require(count == committed['count'] and count > 0, 'Missing merchant commit observations')
+    if row['replay']:
+        require('mall_order:INSERT:order_payment_ledger' not in row['sql'], 'Duplicate ledger write')
+        return
+    n = row['expected_posts']
+    require(count == row['sql']['mall_order:INSERT:order_payment_ledger']['count']
+            and count <= n <= count * limit, 'Ledger transaction totals disagree')
+    row['posts_per_commit'] = round(n / count, 4)
+    row['transaction_ms_per_post'] = round(transaction['total_ms'] / n, 4)
+    if n == WAVES[-1][1]:
+        require(row['middle'] and row['producer_exit_ms'] <= row['middle']['start'][0],
+                'Missing independent middle drain window')
+
+
 class MerchantDrain(lab.Runner):
     def __init__(self, stack):
         super().__init__(stack, 1, 'payment-paired')
         self.data.update(workload='merchant-drain', posting_pair=False, partitions=8,
-                         scope='synthetic-captured-no-coupon', workers=2, batch_limit=8)
+                         scope='synthetic-captured-no-coupon', workers=2, batch_limit=16 if lab.SECOND_STACK else 8)
         self.bootstrap = self.name + '-1:9094'
 
     def service_options(self, service, name, port):
-        return super().service_options(service, name, port) + [
+        options = super().service_options(service, name, port)
+        return merchant_options(options, self.data['batch_limit']) + [
             '--mall.order.payment.merchant-workers=2', '--mall.kafka.topic.partitions=8']
 
     def prepare(self, first, count):
@@ -151,16 +186,22 @@ class MerchantDrain(lab.Runner):
         validate_counts(delta, row['expected_posts'], sent)
         row['timers'] = profile.timer_delta(timers, profile.timer_snapshot(lab.fetch(PORT, 'prometheus')))
         row['sql'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        batch_evidence(row, self.data['batch_limit'])
         row['audited'] = True
         self.save()
         print(json.dumps({k: v for k, v in row.items() if k not in ('timers', 'sql', 'progress_ms')}), flush=True)
 
     def run(self):
         lab.check_host()
-        require(not lab.SECOND_STACK, 'Only the isolated first stack is allowed')
+        if lab.SECOND_STACK:
+            reference = json.loads(lab.OUTPUT.read_text(encoding='utf8'))
+            verify_reference(reference, self.data)
+            self.data['reference'] = reference
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
+        if lab.SECOND_STACK:
+            require(self.data['reference']['durability'] == self.data['durability'], 'Mismatched persistence')
         self.app_environment = self.application_environment()
         self.start_service('order', 'order', PORT, [])
         status = self.kafka('topics', ['--describe', '--topic', TOPIC]).replace(' ', '')
@@ -168,6 +209,9 @@ class MerchantDrain(lab.Runner):
                 'Unexpected capture topic')
         lab.until(lambda: lab.assignments(lab.fetch(PORT, 'prometheus'), GROUP) == [4, 4],
                   50, 'Merchant consumers are not ready')
+        actual = lab.value(lab.fetch(PORT, 'prometheus'), 'mall_order_payment_merchant_batch_limit')
+        require(actual == self.data['batch_limit'], 'Merchant batch size was not applied')
+        self.data['observed_limit'] = int(actual)
         total = 0
         for first, count in WAVES:
             self.wave(first, count, total)
