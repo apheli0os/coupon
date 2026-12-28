@@ -335,6 +335,55 @@ COMMIT_COUNTERS = b'''SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS U
     ) AS counters WHERE EVENT_NAME='statement/sql/commit';\n'''
 
 
+LOCK_FIELDS = ('bucket_reserve', 'bucket_confirm', 'bucket_rebalance', 'bucket_other',
+               'template', 'issue', 'wallet', 'other')
+LOCK_WAITS = b'''SELECT
+    COUNT(IF(bucket AND LOCATE('SETISSUED=',stmt)>0,1,NULL)),
+    COUNT(IF(bucket AND LOCATE('SETCONFIRMED=',stmt)>0,1,NULL)),
+    COUNT(IF(bucket AND LOCATE('SETQUOTA=',stmt)>0,1,NULL)),
+    COUNT(IF(bucket,1,NULL)),
+    COUNT(IF(object_name='coupon_template',1,NULL)),
+    COUNT(IF(object_name='coupon_claim_issue',1,NULL)),
+    COUNT(IF(object_name='user_coupon',1,NULL)),COUNT(*)
+    FROM (SELECT r.OBJECT_NAME AS object_name, r.OBJECT_NAME='coupon_template_bucket' AS bucket,
+          UPPER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(e.SQL_TEXT,''),CHAR(96),''),
+              ' ',''),CHAR(10),''),CHAR(13),''),CHAR(9),'')) AS stmt
+          FROM performance_schema.data_lock_waits w
+          STRAIGHT_JOIN performance_schema.data_locks r
+            ON r.ENGINE=w.ENGINE AND r.ENGINE_LOCK_ID=w.REQUESTING_ENGINE_LOCK_ID
+          LEFT JOIN performance_schema.events_statements_current e
+            ON e.THREAD_ID=w.REQUESTING_THREAD_ID AND e.END_EVENT_ID IS NULL
+          WHERE r.OBJECT_SCHEMA='mall_coupon' AND r.LOCK_TYPE='RECORD') AS waiting_rows;\n'''
+
+
+def read_locks(client):
+    begin = time.monotonic_ns()
+    lab.require(client.stdin.write(LOCK_WAITS) == len(LOCK_WAITS), 'Lock sample interrupted')
+    reply = receive_cohort(client.stdout, 4).strip().split('\t')
+    lab.require(len(reply) == len(LOCK_FIELDS) and all(v.isascii() and v.isdigit() for v in reply),
+                'Malformed lock sample')
+    values = list(map(int, reply))
+    values[-1] -= sum(values[3:-1])
+    values[3] -= sum(values[:3])
+    lab.require(min(values) >= 0, 'Overlapping lock categories')
+    return dict(zip(LOCK_FIELDS, values)), round((time.monotonic_ns() - begin) / 1000000, 3)
+
+
+def lock_profile(samples, start, end):
+    points = [(stamp, item['locks']) for stamp, item in samples if start <= stamp < end and 'locks' in item]
+    totals = dict.fromkeys(LOCK_FIELDS, 0)
+    busy = []
+    delays = []
+    for stamp, (counts, elapsed) in points:
+        delays.append(elapsed)
+        if sum(counts.values()):
+            busy.append(dict(at_ms=stamp - start, waits={k: v for k, v in counts.items() if v}))
+            for name, count in counts.items():
+                totals[name] += count
+    return dict(samples=len(points), busy=len(busy), edges=totals, observations=busy,
+                observation_ms=claims.quantiles(delays))
+
+
 def read_commits(client):
     lab.require(client.poll() is None, 'MySQL counter connection exited')
     begin = time.monotonic_ns()
@@ -371,6 +420,8 @@ def observe(stop, path, processes=None, client=None):
         if processes:
             values.update(cpu=lab.cpu_ticks(), cores=profile.cpu_snapshot(processes))
         at = time.time_ns() // 1_000_000
+        if client is not None:
+            values['locks'] = read_locks(client)
         if client is not None and at >= sample_at:
             values['commits'] = read_commits(client)
             sample_at = at + 1000
@@ -563,6 +614,7 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             row['host_intervals'] = host_intervals(self.process_samples, start, end, self.servers.split(','))
             row['commit_intervals'] = commit_intervals(self.process_samples, start, end)
+            row['lock_profile'] = lock_profile(self.process_samples, start, end)
             left, right = claims.sample_span(driver, row['seconds'])
             row['profile_range_ms'] = [left - start, right - start]
         row['process_envelope'] = summarize(self.process_samples, start, end)
