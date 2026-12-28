@@ -77,9 +77,22 @@ class ClaimTest(unittest.TestCase):
         self.assertFalse(claims.buckets_match(2, 2, self.entries, good))
         self.assertFalse(claims.buckets_match(2, 3, self.entries, [[0, 2, 2, 2], [1, 1, 0, 0]]))
 
+    def test_bucket_control_checks_its_own_read_path_and_keeps_the_confirmation_proof(self):
+        timers = {'mall_coupon_issue_wait:' + phase: dict(count=2, mean_ms=2)
+                  for phase in ('admission_locked', 'confirmation_locked')}
+        delta = dict(ledger_summaries=0, ledger_bucket_reads=5, hits_batch_quota_read=5, admission_count=5,
+                     admission_sum=50, ledger_confirmations=4, hits_optimistic_confirm=50)
+        claims.verify_lock_work(dict(delta=delta, timers=timers), 'both', 2)
+        for field in ('ledger_bucket_reads', 'hits_batch_quota_read', 'ledger_confirmations', 'hits_optimistic_confirm'):
+            with self.assertRaises(RuntimeError):
+                claims.verify_lock_work(dict(delta={**delta, field: 0}, timers=timers), 'both', 2)
+        with self.assertRaises(RuntimeError):
+            claims.verify_lock_work(dict(delta=delta, timers=timers), 'both', 1)
+
     def test_redis_and_sql_totals_are_both_required(self):
         runner = object.__new__(claims.ClaimRunner)
         runner.lanes = 1
+        runner.data = dict(buckets=1)
         runner.redis = 'isolated'
         sql = ['1 9 105004 105040\n2 8 128905 128999', '2 2 2 2', '']
         with unittest.mock.patch.object(claims.lab, 'execute', side_effect=['0\n2\n0', '0\n2\n1']):

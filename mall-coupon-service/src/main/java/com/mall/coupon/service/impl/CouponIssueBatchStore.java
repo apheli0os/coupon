@@ -3,6 +3,7 @@ package com.mall.coupon.service.impl;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
+import com.mall.coupon.mapper.CouponIssueMapper.Position;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -47,6 +48,7 @@ final class CouponIssueBatchStore {
     private final Counter summaries;
     private final Counter confirmations;
     private final Counter deliveryReads;
+    private final Counter bucketReads;
 
     CouponIssueBatchStore(DataSource source, MeterRegistry registry) {
         this.source = source;
@@ -56,6 +58,7 @@ final class CouponIssueBatchStore {
         summaries = registry.counter("mall.coupon.issue.ledger.summaries");
         confirmations = registry.counter("mall.coupon.issue.ledger.confirmations");
         deliveryReads = registry.counter("mall.coupon.issue.ledger.delivery.reads");
+        bucketReads = registry.counter("mall.coupon.issue.ledger.bucket.reads");
         registry.gauge("mall.coupon.issue.ledger.prepared", this, store -> store.enabled() ? 1 : 0);
     }
 
@@ -152,6 +155,29 @@ final class CouponIssueBatchStore {
         }
         CouponBatchJdbc.requireTransaction(source);
         return "(?" + ",?".repeat(ids.size() - 1) + ")";
+    }
+
+    List<Position> bucketPositions(long template, List<Long> buyers) {
+        String sql = "SELECT user_id, MAX(user_ordinal) AS ordinal_value FROM coupon_claim_issue "
+                + "WHERE template_id=? AND user_id IN " + parameters(buyers) + " GROUP BY user_id";
+        var remaining = new HashSet<>(buyers);
+        var result = jdbc.query(sql, statement -> {
+            CouponBatchJdbc.requireBound(source, statement);
+            statement.setLong(1, template);
+            int index = 2;
+            for (long buyer : buyers) {
+                statement.setLong(index++, buyer);
+            }
+        }, (rs, index) -> {
+            Long user = rs.getObject("user_id", Long.class);
+            Long ordinal = rs.getObject("ordinal_value", Long.class);
+            if (user == null || !remaining.remove(user) || ordinal == null || ordinal < 1) {
+                throw new DataIntegrityViolationException("Invalid bucket user position");
+            }
+            return new Position(user, ordinal);
+        });
+        bucketReads.increment();
+        return result;
     }
 
     List<BatchQuota> quota(long template, List<Long> buyers) {

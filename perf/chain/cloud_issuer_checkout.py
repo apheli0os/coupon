@@ -16,7 +16,8 @@ def verify_writes(row):
 
 
 class IssuerCheckout(lab.Runner):
-    def __init__(self, stack, arm, profile='64x128', wait_ms=12):
+    def __init__(self, stack, arm, profile='64x128', wait_ms=12, buckets=1):
+        lab.require(buckets == 1 or (buckets == 2 and arm == 'issued'), 'Unexpected protected coupon bucket setting')
         lab.require(wait_ms in (0, 12), 'Unsupported issuer wait')
         lab.require(profile in ('64x128', '64x256', '128x256') and (arm == 'issued' or profile == '64x128'),
                     'Unsupported protected profile')
@@ -25,6 +26,7 @@ class IssuerCheckout(lab.Runner):
         super().__init__(stack, 1 if preflight else 8, 'warmed')
         self.data['issuer_sql'] = arm
         if arm == 'issued':
+            self.data['buckets'] = buckets
             self.data['issuer_redo_mib'] = issuer.ISSUER_REDO_MIB
             self.data['issuer_initial_mib'] = 384
         self.data.update(issuer_profile=profile, issuer_wait_ms=wait_ms)
@@ -103,13 +105,14 @@ class IssuerCheckout(lab.Runner):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--issuer-buckets', type=int, choices=(1, 2), default=1)
     parser.add_argument('--wait-ms', type=int, choices=(0, 12), default=12)
     parser.add_argument('--profile', choices=('64x128', '64x256', '128x256'), default='64x128')
     parser.add_argument('--arm', choices=('mapper', 'prepared', 'separate', 'combined', 'issued'), required=True)
     args = parser.parse_args()
     lab.check_host()
     with ExitStack() as stack:
-        runner = IssuerCheckout(stack, args.arm, args.profile, args.wait_ms)
+        runner = IssuerCheckout(stack, args.arm, args.profile, args.wait_ms, args.issuer_buckets)
         try:
             runner.run()
             if args.arm == 'issued':

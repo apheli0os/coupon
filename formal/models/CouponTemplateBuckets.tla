@@ -95,6 +95,22 @@ OneLanePerAdmission ==
             /\ \A other \in Buckets \ {b} : issued'[other] = issued[other]
             /\ \A u \in Buyers \ BucketBuyers(b) : userIssued'[u] = userIssued[u]]_vars
 
+CheckedOrdinal(u, before) == IF before >= userIssued[u] THEN before ELSE userIssued[u]
+LockedBucketRecheck ==
+    \A b \in Buckets : \A u \in BucketBuyers(b) :
+        \A before \in 0..PerUserLimit :
+            LET ordinal == CheckedOrdinal(u, before)
+            IN /\ ordinal >= before /\ ordinal >= userIssued[u]
+               /\ (ordinal < PerUserLimit => userIssued[u] + 1 <= PerUserLimit)
+               /\ (before < userIssued[u] => ordinal = userIssued[u])
+
+OnlyCommittedCreators ==
+    [][\A u \in Buyers : userIssued'[u] # userIssued[u] =>
+        /\ userIssued'[u] = userIssued[u] + 1
+        /\ issued'[BucketOf(u)] > issued[BucketOf(u)]
+        /\ issued'[BucketOf(u)] <= quota[BucketOf(u)]
+        /\ userIssued[u] < PerUserLimit]_vars
+
 BucketIdentity ==
     \A b \in Buckets : issued[b] = userIssued[b + 2] + userIssued[IF b = 0 THEN 4 ELSE 1]
 

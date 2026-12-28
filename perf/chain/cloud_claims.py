@@ -355,13 +355,17 @@ def lock_flags(ledger, plan):
     return dict(batch_quota_read=int(plan != 'reference'), optimistic_confirm=int(plan == 'both'))
 
 
-def verify_lock_work(row, plan):
+def verify_lock_work(row, plan, buckets=1):
     delta = row['delta']
     for phase in ('admission_locked', 'confirmation_locked'):
         reading = row['timers'].get('mall_coupon_issue_wait:' + phase, {})
         lab.require(reading.get('count', 0) > 0 and reading.get('mean_ms', -1) >= 0,
                     'Missing post-lock transaction measurement')
-    if plan != 'reference' and delta['admission_sum'] > delta['admission_count']:
+    if buckets > 1:
+        lab.require(buckets == 2 and plan == 'both' and delta['ledger_summaries'] == 0
+                    and delta['ledger_bucket_reads'] == delta['hits_batch_quota_read'] >= delta['admission_count'] > 0,
+                    'Missing locked bucket positions')
+    elif plan != 'reference' and delta['admission_sum'] > delta['admission_count']:
         lab.require(delta['ledger_summaries'] == delta['hits_batch_quota_read'] > 0, 'Missing locked summary')
     if plan == 'both':
         lab.require(delta['ledger_confirmations'] > 0 and delta['hits_optimistic_confirm'] > 0,
@@ -588,7 +592,7 @@ class ClaimRunner(lab.Runner):
         if self.ledger_arm:
             counts.update(ledger_measurements(coupon, self.ledger_arm))
         if self.lock_plan:
-            for name in ('summaries', 'confirmations'):
+            for name in ('summaries', 'confirmations', 'bucket_reads'):
                 value = lab.value(coupon, 'mall_coupon_issue_ledger_' + name + '_total')
                 lab.require(value is not None and value >= 0, 'Missing ledger counters')
                 counts['ledger_' + name] = value
@@ -665,7 +669,7 @@ class ClaimRunner(lab.Runner):
                              *[prefix + k for k in ('stock', 'claims', 'claim:payloads', 'claim:requests', 'claim:due')]])
         row.update(inventory=inventory, redis=redis.splitlines(), bucket_counts=buckets)
         return (reconcile(first, row, driver, entries) and inventory == [row['planned'], *([len(entries)] * 3)]
-                and buckets_match(self.lanes, row['planned'], entries, buckets)
+                and buckets_match(self.data['buckets'], row['planned'], entries, buckets)
                 and row['redis'] == [str(row['planned'] - len(entries)), str(len(entries)), '0'])
 
     def issue_traffic(self, row, first, rate, seconds):
@@ -738,7 +742,7 @@ class ClaimRunner(lab.Runner):
         row['qualified'] = qualified(row)
         if row['qualified']:
             if self.lock_plan and kind != 'warmup':
-                verify_lock_work(row, self.lock_plan)
+                verify_lock_work(row, self.lock_plan, self.data['buckets'])
             lab.require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
                         'Insufficient issuer consumer evidence')
         self.save()

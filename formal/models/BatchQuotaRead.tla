@@ -70,6 +70,18 @@ ReadAheadRemainsAdvisory ==
         \A b \in Buyers :
            /\ (Matching(b) # {} => Selected(b))
            /\ Bigger(wallet[b], CombinedLast(b)) >= MaxOrdinal(Owned(b))
+BucketRows(users) == {row \in Summary : row.user \in users}
+BucketReadSafety ==
+    locked => \A users \in SUBSET Buyers : \A b \in users :
+        LET rows == BucketRows(users)
+            mine == {row \in rows : row.user = b}
+            ordinal == IF mine = {} THEN 0 ELSE (CHOOSE row \in mine : TRUE).last
+            existing == IF mine = {} THEN {} ELSE Matching(b)
+        IN /\ Cardinality(mine) <= 1
+           /\ ordinal = MaxOrdinal(Owned(b))
+           /\ existing = Matching(b)
+           /\ \A left \in 0..3 :
+                Decision(b, existing, ordinal, left) = Decision(b, Matching(b), MaxOrdinal(Owned(b)), left)
 DeliveryRequest(id) == [claim |-> id, buyer |-> Owner(id), key |-> Request(id)]
 BoundProof(ids) == {DeliveryRequest(id) : id \in ids \cap issued}
 BoundProofMatchesOriginal ==

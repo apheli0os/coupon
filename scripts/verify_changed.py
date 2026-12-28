@@ -97,6 +97,8 @@ def java_plan(root, paths, names):
 
 def plan(root, paths, names):
     yield from java_plan(root, paths, names)
+    if any(re.fullmatch(r'perf/chain/(?:(?:test_)?cloud_\w+|check_issuer_pair)\.py', name) for name in paths):
+        yield Check('python', ('python', '-B', '-m', 'unittest', 'discover', '-s', 'perf/chain', '-p', 'test_cloud*.py'))
     if any(p.startswith('web/') for p in paths):
         yield Check('web-types', ('npm', '--offline', '--prefix', 'web', 'run', 'typecheck'))
         tests = [n for n in names if re.fullmatch(r'web/tests/[a-z0-9-]+\.mjs', n) and (root / n).is_file()]

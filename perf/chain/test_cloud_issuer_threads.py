@@ -110,6 +110,34 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.commit_intervals([(0, dict(commits=(800, 6, 0, 0, 0, 50, 30, 2, 5, 0, 0, 0))), points[2]], 1000, 2500)
 
+    def test_lock_sampler_only_returns_aggregate_waiter_counts(self):
+        client = Mock()
+        client.stdin.write.return_value = len(driver.LOCK_WAITS)
+        with patch.object(driver, 'receive_cohort', return_value='2\t3\t1\t7\t4\t5\t6\t24\n'):
+            counts, elapsed = driver.read_locks(client)
+            self.assertEqual([2, 3, 1, 1, 4, 5, 6, 2], list(counts.values()))
+            self.assertGreaterEqual(elapsed, 0)
+        for line in ('', '1\t2\t3\t4\t5\t6\t7\t22\n', '1\t1\t1\t3\t1\t1\t1\t4\n',
+                     '1\t2\t3\t6\t5\t6\t7\t-1\n', '1\t2\t3\t6\t5\t6\t7\ttext\n'):
+            with patch.object(driver, 'receive_cohort', return_value=line), self.assertRaises(RuntimeError):
+                driver.read_locks(client)
+        self.assertEqual(driver.LOCK_WAITS.split(None, 1)[0], b'SELECT')
+        self.assertEqual(driver.LOCK_WAITS.count(b';'), 1)
+        self.assertNotIn(b'LOCK_DATA', driver.LOCK_WAITS)
+
+    def test_lock_edges_are_samples_not_wait_counts_and_use_half_open_boundaries(self):
+        empty = dict.fromkeys(driver.LOCK_FIELDS, 0)
+        full = dict(empty, bucket_reserve=1, bucket_confirm=2)
+        data = [(999, dict(locks=(full, 3))), (1000, dict(locks=(full, 1))),
+                (1250, dict(locks=(empty, 2))), (1500, dict(locks=(full, 10)))]
+        selected = driver.lock_profile(data, 1000, 1500)
+        self.assertEqual(selected['samples'], 2)
+        self.assertEqual(selected['busy'], 1)
+        self.assertEqual(selected['edges'], full)
+        self.assertEqual(selected['observations'], [dict(at_ms=0, waits=dict(bucket_reserve=1, bucket_confirm=2))])
+        self.assertEqual(selected['observation_ms']['p100'], 2)
+        self.assertEqual(driver.lock_profile(data, 1501, 1600)['observations'], [])
+
     def test_mysql_observer_is_read_only_and_rejects_unexpected_results(self):
         client = Mock()
         client.poll.return_value = None
@@ -148,6 +176,20 @@ class ThreadComparisonTest(unittest.TestCase):
             run.side_effect = [sample, sample, sample.replace('1024', '1025')]
             with self.assertRaises(RuntimeError):
                 driver.observe_segments('issuer', 'lz4')
+
+    def test_bucket_control_changes_coupon_quotas_independently_of_order_routing(self):
+        env = dict(ISSUER_CONTROL='buckets', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 2500, 12)
+                expected = 1 if reference else 2
+                self.assertEqual(subject.data['buckets'], expected)
+                self.assertEqual(subject.lanes, 1)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
+                self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
 
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
@@ -200,13 +242,14 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(24, subject.data['batch_wake_size'])
             self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1')
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,

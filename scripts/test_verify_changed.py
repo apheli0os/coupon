@@ -38,6 +38,13 @@ class ChangeVerificationTest(unittest.TestCase):
     def checks(self, *changes):
         return list(vc.plan(self.root, changes, sorted(self.files)))
 
+    def test_cloud_observation_changes_select_the_offline_driver_suite_once(self):
+        expected = ('python', '-B', '-m', 'unittest', 'discover', '-s', 'perf/chain', '-p', 'test_cloud*.py')
+        for changes in [('perf/chain/cloud_issuer_threads.py', 'perf/chain/test_cloud_issuer_threads.py'),
+                        ('perf/chain/check_issuer_pair.py',), ('perf/chain/cloud_profile.py',)]:
+            self.assertEqual([expected], [check.command for check in self.checks(*changes)])
+        self.assertEqual([], self.checks('perf/chain/cloud_issuer_threads.md'))
+
     def test_selects_affected_tests_and_skips_containers_and_local_coverage(self):
         checks = self.checks(self.main)
         self.assertEqual(1, len(checks))

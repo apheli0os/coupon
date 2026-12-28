@@ -15,6 +15,7 @@ import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponIssueMapper.BatchQuota;
 import com.mall.coupon.mapper.CouponIssueMapper.Position;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketRow;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import io.micrometer.core.instrument.Counter;
@@ -60,6 +61,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -300,6 +302,125 @@ class CouponIssueBatchLedgerTest {
         ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
                 .withProperty("mall.coupon.issue.combined-preflight", "true"), new SimpleMeterRegistry());
         return store;
+    }
+
+    private CouponTemplateBuckets twoBuckets(CouponIssueLedger target) {
+        var buckets = mock(CouponTemplateBuckets.class);
+        when(buckets.enabled()).thenReturn(true);
+        when(buckets.bucketCount()).thenReturn(2);
+        when(buckets.bucketOf(anyLong())).thenAnswer(call -> Math.floorMod(call.<Long>getArgument(0), 2));
+        when(buckets.ensureProvisioned(17L)).thenReturn(true);
+        when(templates.findReadOnly(17L)).thenReturn(template);
+        target.attachTemplateBuckets(buckets);
+        return buckets;
+    }
+
+    @Test
+    void stripedPreflightBindsOrdinalsAfterAcquiringTheBucketAndOnlyPublishesTheCreator() {
+        var store = enablePreflight();
+        var buckets = twoBuckets(ledger);
+        var meter = new SimpleMeterRegistry();
+        try {
+            ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                    .withProperty("mall.coupon.issue.combined-preflight", "true")
+                    .withProperty("mall.coupon.issue.reuse-created-dispatch", "true"), meter);
+            var buyers = List.of(11L, 13L);
+            when(store.freshWallet(17L, buyers)).thenReturn(Optional.of(Map.of(13L, 1L)));
+            when(buckets.reserveQuota(17, 1, 2)).thenReturn(1);
+            when(store.bucketPositions(17L, buyers)).thenReturn(List.of());
+            when(store.insert(anyList())).thenReturn(2);
+            var decisions = ledger.acceptBucketBatch(17L, 1, List.of(first, duplicate, new Request(13, "beta", "t")));
+            var original = decisions.get(0).result();
+            var replay = decisions.get(1).result();
+            assertTrue(original.created());
+            assertFalse(replay.created());
+            assertSame(original.issue(), replay.issue());
+            assertEquals(snapshots.decode(original.issue()), original.takeCreated());
+            assertNull(original.takeCreated());
+            assertNull(replay.takeCreated());
+            assertEquals(2, decisions.get(2).result().issue().userOrdinal());
+            var order = inOrder(store, buckets, templates);
+            order.verify(store).freshWallet(17L, buyers);
+            order.verify(buckets).reserveQuota(17, 1, 2);
+            order.verify(templates).findReadOnly(17L);
+            order.verify(store).bucketPositions(17L, buyers);
+            order.verify(store).insert(anyList());
+            verify(store, never()).find(anyLong(), anyList());
+            verify(wallet, never()).counts(anyLong(), anyList());
+            verify(issues, never()).positions(anyLong(), anyList());
+        } finally {
+            meter.close();
+        }
+    }
+
+    @Test
+    void concurrentBucketReplaySurvivesRollbackAndLockedReread() {
+        var store = enablePreflight();
+        var buckets = twoBuckets(ledger);
+        var row = new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true);
+        when(store.freshWallet(17L, List.of(11L))).thenReturn(Optional.of(Map.of()));
+        when(buckets.reserveQuota(17L, 1, 1)).thenReturn(1);
+        when(buckets.lockBucket(17L, 1)).thenReturn(new BucketRow(17, 1, 1, 1, 1));
+        when(store.bucketPositions(17, List.of(11L))).thenReturn(List.of(new Position(11, 1)));
+        when(store.find(17L, List.of(new RequestKey(11, "alpha")))).thenReturn(List.of(row));
+        var accepted = ledger.acceptBucket(17, 1, first);
+        assertSame(row, accepted.issue());
+        assertFalse(accepted.created());
+        assertNull(accepted.takeCreated());
+        verify(transactions, times(2)).commit(any());
+        verify(buckets).lockBucket(17L, 1);
+        verify(store, times(2)).bucketPositions(17, List.of(11L));
+        verify(store, never()).insert(anyList());
+        verifyNoInteractions(holds);
+    }
+
+    @Test
+    void bucketBorrowNeverReusesTheFirstWalletSnapshot() {
+        var store = enablePreflight();
+        var buckets = twoBuckets(ledger);
+        when(buckets.autoRebalanceEnabled()).thenReturn(true);
+        when(store.freshWallet(17, List.of(11L))).thenReturn(Optional.of(Map.of()));
+        when(buckets.reserveQuota(17, 1, 1)).thenReturn(0, 1);
+        when(buckets.lockBucket(17, 1)).thenReturn(new BucketRow(17, 1, 1, 1, 1));
+        when(buckets.borrowForBucket(17, 1, 1)).thenReturn(1);
+        when(wallet.counts(17L, List.of(11L))).thenReturn(Map.of(11L, 1L));
+        when(store.insert(anyList())).thenReturn(1);
+        var decision = ledger.acceptBucket(17L, 1, first);
+        assertEquals(2, decision.issue().userOrdinal());
+        verify(store).freshWallet(17L, List.of(11L));
+        verify(wallet).counts(17L, List.of(11L));
+        verify(store).insert(anyList());
+    }
+
+    @Test
+    void bucketConfirmationChecksOwnersAndFallsBackOnPartialJdbcCredit() {
+        var store = enablePreflight();
+        var target = new CouponIssueLedger(templates, issues, wallet, holds, snapshots, transactions, ids, metrics, mock(), true);
+        var buckets = twoBuckets(target);
+        target.attachBatchStore(store);
+        var meters = new SimpleMeterRegistry();
+        try {
+            target.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                    .withProperty("mall.coupon.issue.combined-preflight", "true"), meters);
+            var row = new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, false);
+            when(templates.incrReceivedBy(17L, 1)).thenReturn(1);
+            when(buckets.tryConfirmByUsers(17L, List.of(11L))).thenReturn(true);
+            when(store.confirm(17L, List.of(57L))).thenReturn(1, 0);
+            assertEquals(1, target.confirmIssues(17, List.of(row)));
+            var order = inOrder(templates, buckets, store);
+            order.verify(templates).incrReceivedBy(17L, 1);
+            order.verify(buckets).tryConfirmByUsers(17L, List.of(11L));
+            order.verify(store).confirm(17L, List.of(57L));
+            when(templates.lockForConfirmation(17L)).thenReturn(17L);
+            when(issues.confirm(17L, List.of(57L))).thenReturn(0);
+            when(issues.entries(List.of(57L))).thenReturn(List.of(
+                    new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true)));
+            assertEquals(0, target.confirmIssues(17L, List.of(row)));
+            verify(buckets).lockForConfirmation(17L, List.of(11L));
+            verify(transactions, times(3)).commit(any());
+        } finally {
+            meters.close();
+        }
     }
 
     @Test
