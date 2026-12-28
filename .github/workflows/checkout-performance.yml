@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -65,7 +65,7 @@ jobs:
             '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
             inputs.mode == 'wallet-checks' &&
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
-            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node') &&
+            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
@@ -159,7 +159,7 @@ jobs:
     env:
       MODE: ${{ matrix.mode }}
       SUITE: ${{ inputs.mode }}
-      REFERENCE: ${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || (inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node') && 'baseline' || 'direct' }}
+      REFERENCE: ${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || (inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') && 'baseline' || 'direct' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -567,8 +567,31 @@ jobs:
                   c.find(k) is not None for c in cases for k in ("skipped", "failure", "error")):
               raise SystemExit('Gateway failure and recovery checks incomplete')
           PY
+      - name: Verify session resets and compatibility readers under long polls
+        if: inputs.mode == 'checkout-lean' && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          expected = ['jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork',
+                      'compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment']
+          options = [f'-Dmall.order.kafka.{prefix}fetch-{setting}' for prefix in ('', 'durable-')
+                     for setting in ('min-bytes=1', 'max-wait-ms=500')]
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl', 'mall-order-service', '-am',
+                          '-Dskip.ut=true', '-Djacoco.skip=true', '-Dfailsafe.failIfNoSpecifiedTests=false',
+                          *options, '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(expected), 'verify'], check=True)
+          root = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml")
+          cases = root.findall("./testcase")
+          if sorted(c.get('name').split('(')[0] for c in cases) != sorted(expected) or any(
+                  c.find(k) is not None for c in cases for k in ('skipped', 'failure', 'error')):
+              raise SystemExit('Incomplete compatibility consumer and JDBC checks')
+          properties = {p.get('name'): p.get('value') for p in root.findall('./properties/property')}
+          if any(properties.get(key) != value for key, value in (opt[2:].split('=') for opt in options)):
+              raise SystemExit('Missing long poll configuration')
+          PY
       - name: Verify atomic Redis identity on the serving node
-        if: inputs.mode == 'checkout-node' && runner.environment == 'github-hosted'
+        if: (inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') && runner.environment == 'github-hosted'
         run: |
           python3 -B - <<'PY'
           import subprocess
@@ -585,7 +608,7 @@ jobs:
               raise SystemExit('Missing serving node Redis checks')
           PY
       - name: Verify shared fence reads across eight real Kafka partitions
-        if: (inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-node') && runner.environment == 'github-hosted'
+        if: (inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') && runner.environment == 'github-hosted'
         run: |
           python3 -B - <<'PY'
           import subprocess
@@ -629,7 +652,7 @@ jobs:
         if: matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window' && inputs.mode != 'checkout-hotspots' && inputs.mode != 'checkout-fence' && inputs.mode != 'checkout-query'
         env:
           CHECKOUT_SECOND_STACK: 'false'
-        run: python3 -B perf/chain/cloud_paths.py --route ${{ (inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node') && 'gateway' || 'direct' }}
+        run: python3 -B perf/chain/cloud_paths.py --route ${{ (inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') && 'gateway' || 'direct' }}
       - name: Store the initial checkout measurements
         if: always() && matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window' && inputs.mode != 'checkout-hotspots' && inputs.mode != 'checkout-fence' && inputs.mode != 'checkout-query'
         uses: actions/upload-artifact@v6
@@ -712,7 +735,7 @@ jobs:
               raise SystemExit("Order and settlement checks were incomplete")
           PY
       - name: Check receipt ownership, recovery or payment batch models
-        if: ${{ !cancelled() && (inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node') && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && (inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean') && runner.environment == 'github-hosted' }}
         run: |
           jar="$RUNNER_TEMP/checkout-tla2tools.jar"
           curl -fsSL --retry 2 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
@@ -725,7 +748,7 @@ jobs:
             models=(SalesContributionLock SalesGroupProgress OrderCreationSignal)
           elif [[ "$SUITE" == checkout-fence ]]; then
             models=(KafkaFenceReadSharing KafkaFenceRelease PartitionedSeckillOwnership GatewayActivityAdmission)
-          elif [[ "$SUITE" == checkout-node ]]; then
+          elif [[ "$SUITE" == checkout-node || "$SUITE" == checkout-lean ]]; then
             models=(RedisKafkaDurable RedisKafkaDurableBatch GatewayActivityAdmission KafkaFenceReadSharing KafkaFenceRelease PartitionedSeckillOwnership)
           elif [[ "$SUITE" == checkout-query ]]; then
             models=(InstanceSelection ReceiptReadRouting)

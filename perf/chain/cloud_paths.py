@@ -352,6 +352,25 @@ def query_sample(payload):
     return view
 
 
+def check_ready_split(row):
+    report = row.get('parallel_ready')
+    if not row['paid']:
+        require(report is None, 'Unexpected successful buyer timings')
+        return
+    require(isinstance(report, dict) and report.get('count') == row['paid'] == row['journey_ms']['samples'],
+            'Unmatched parallel paths')
+    ordered = [report[key] for key in ('coupon_last', 'order_last', 'tied')]
+    require(all(type(n) is int and n >= 0 for n in ordered) and sum(ordered) == row['paid'], 'Unknown readiness owner')
+    durations = report['mean_ms']
+    require(set(durations) == {'overlap', 'coupon_tail', 'order_tail', 'dispatch'}
+            and all(v >= 0 for v in durations.values())
+            and abs(sum(durations.values()) - row['journey_ms']['mean']['ready']) <= 0.003, 'Overlapping ready time')
+    for key in ('coupon_ms', 'order_ms'):
+        timing = report[key]
+        require(timing['count'] == row['paid'] and 0 <= timing['p50'] <= timing['p95'] <= timing['p99'],
+                'Unmatched readiness distribution')
+
+
 def node_evidence(row, inline):
     samples = row['admission_times']
     info = samples.get('redis_run_id', {})
@@ -465,24 +484,26 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    serving = control['experiment'] == 'checkout-node'
+    lean = control['experiment'] == 'checkout-lean'
+    serving = lean or control['experiment'] == 'checkout-node'
     wallet = sales or ledger or serving or control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
             and (wallet or notify or capture or dispatch or control['experiment'] == 'checkout-tuned')
             and all(control[k] == candidate[k] for k in keys), 'Inconsistent checkout profiles')
     for subject, second in ((control, False), (candidate, True)):
         tuned = dispatch or (control['experiment'] == 'checkout-tuned' and second)
+        low_overhead = tuned or (lean and second)
         require(subject['passed'] and subject['route'] == 'gateway' and subject['gateway_observation']
                 and subject['second_stack'] == second
-                and subject['local_session_state'] == subject['optimized_pricing'] == tuned
+                and subject['local_session_state'] == low_overhead and subject['optimized_pricing'] == tuned
                 and subject['merchant_batch_limit'] == (16 if tuned else 8)
                 and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
-                and subject['background_order_flags'] == cloud_background.settings(tuned), 'Unverified checkout profile')
+                and subject['background_order_flags'] == cloud_background.settings(low_overhead), 'Unverified checkout profile')
         if wallet:
             require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
         if serving:
-            require(subject['check_serving_node'] == second and not subject.get('fast_sales')
+            require(subject['check_serving_node'] == (lean or second) and not subject.get('fast_sales')
                     and not subject.get('prepared_ledger'), 'Inconsistent serving node experiment')
         if ledger:
             require(subject['prepared_ledger'] == second and not subject.get('fast_sales'),
@@ -508,8 +529,11 @@ def compare_profiles(control, candidate):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
         if serving:
+            if lean:
+                check_ready_split(a)
+                check_ready_split(b)
             comparison.append(dict(rate=rate, seconds=seconds,
-                                   reference=profile_evidence(a) | node_evidence(a, False),
+                                   reference=profile_evidence(a) | node_evidence(a, lean),
                                    tuned=profile_evidence(b) | node_evidence(b, True)))
         elif ledger:
             comparison.append(dict(rate=rate, seconds=seconds, reference=ledger_evidence(a, False),
@@ -573,7 +597,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.node_trial = experiment == 'checkout-node'
+        self.lean_trial = experiment == 'checkout-lean'
+        self.node_trial = self.lean_trial or experiment == 'checkout-node'
         self.fence_trial = self.query_trial or experiment == 'checkout-fence'
         self.time_admission = self.fence_trial or self.node_trial
         require(not (self.hotspots or self.fence_trial) or lab.SECOND_STACK, 'Sampling requires one protected stack')
@@ -585,7 +610,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -616,7 +641,7 @@ class PathRunner(lab.Runner):
         if self.wallet_trial:
             self.data['prepared_wallet'] = self.sales_trial or self.ledger_trial or self.node_trial or lab.SECOND_STACK
         if self.node_trial:
-            self.data['check_serving_node'] = lab.SECOND_STACK
+            self.data['check_serving_node'] = self.lean_trial or lab.SECOND_STACK
         if self.ledger_trial:
             self.data['prepared_ledger'] = lab.SECOND_STACK
         if self.sales_trial:
@@ -625,15 +650,16 @@ class PathRunner(lab.Runner):
             self.data['grace_coverage'] = 100 if lab.SECOND_STACK else 50
         if self.capture_trial:
             self.data['guarded_batches'] = lab.SECOND_STACK
+        low_overhead = tuned or (self.lean_trial and lab.SECOND_STACK)
         if self.jdbc_trial:
-            self.data['local_session_state'] = tuned
+            self.data['local_session_state'] = low_overhead
         if self.profile_trial:
             self.data.update(optimized_pricing=tuned, outbox_wake_delay_ms=25 if tuned else 0,
                              merchant_batch_limit=16 if tuned else 8)
         if self.dispatch_trial:
             self.data['capture_linger_ms'] = 48 if lab.SECOND_STACK else 1
         if self.background:
-            self.data['background_order_flags'] = cloud_background.settings(tuned)
+            self.data['background_order_flags'] = cloud_background.settings(low_overhead)
             self.fetch_times = []
 
     def schedule(self):
@@ -803,6 +829,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.lean_trial:
+            env['CHECKOUT_TRACK_READY'] = 'true'
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
                    CHECKOUT_BOUND_CAPTURE=str(self.prebound).lower(),
                    CHECKOUT_GRACE_PERCENT=str(self.data.get('grace_coverage', 50)),
@@ -862,6 +890,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.lean_trial:
+            check_ready_split(row)
         if self.node_trial and row['paid'] > 0:
             row['node_evidence'] = node_evidence(row, self.data['check_serving_node'])
         if self.query_trial and kind == 'probe':

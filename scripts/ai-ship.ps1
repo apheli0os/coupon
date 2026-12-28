@@ -28,6 +28,7 @@ param(
     [switch]$FenceTiming,
     [switch]$QueryRecovery,
     [switch]$ServingNode,
+    [switch]$LeanCheckout,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -44,6 +45,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($LeanCheckout -and -not $ServingNode) {
+    throw "The low overhead checkout comparison requires -ServingNode."
 }
 if ($ServingNode -and (-not $FenceTiming -or $QueryRecovery)) {
     throw "Serving node comparison requires -WalletBinding -FenceTiming without query recovery."
@@ -300,7 +304,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($ServingNode) {
+            $pathMode = if ($LeanCheckout) {
+                'checkout-lean'
+            } elseif ($ServingNode) {
                 'checkout-node'
             } elseif ($QueryRecovery) {
                 'checkout-query'

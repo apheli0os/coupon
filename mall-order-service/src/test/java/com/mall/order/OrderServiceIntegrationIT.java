@@ -286,6 +286,87 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment(
+            @Autowired KafkaListenerEndpointRegistry registry) throws Exception {
+        try (var admin = org.apache.kafka.clients.admin.Admin.create(
+                Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            for (boolean durable : List.of(false, true)) {
+                String topic = durable ? CommonConstant.MQ_TOPIC_DURABLE_ORDER : CommonConstant.MQ_TOPIC_SECKILL;
+                var listener = registry.getListenerContainers().stream()
+                        .filter(item -> item.getContainerProperties().getTopics() != null)
+                        .filter(item -> java.util.Arrays.asList(item.getContainerProperties().getTopics()).contains(topic))
+                        .findFirst().orElseThrow();
+                var props = listener.getContainerProperties().getKafkaConsumerProperties();
+                String prefix = durable ? "mall.order.kafka.durable-fetch-" : "mall.order.kafka.fetch-";
+                assertEquals(System.getProperty(prefix + "min-bytes", durable ? "16384" : "32768"),
+                        props.getProperty("fetch.min.bytes"));
+                assertEquals(System.getProperty(prefix + "max-wait-ms", "20"), props.getProperty("fetch.max.wait.ms"));
+                String group = listener.getGroupId();
+                assertNotNull(group);
+                var shard = new org.apache.kafka.common.TopicPartition(topic, 0);
+                long activity = durable ? 92241L : 92240L;
+                var first = compatibilityOrder(durable, activity, 801L);
+                var second = compatibilityOrder(durable, activity, 802L);
+                var live = compatibilityOrder(durable, activity, 803L);
+                try {
+                    await().atMost(Duration.ofSeconds(30)).until(() -> listener.getAssignedPartitions() != null
+                            && listener.getAssignedPartitions().contains(shard));
+                    long initial = publishCompatibilityOrder(topic, first);
+                    awaitCompatibilityCommit(admin, group, shard, initial, first);
+                    listener.stop();
+                    await().atMost(Duration.ofSeconds(30)).until(() -> admin.describeConsumerGroups(List.of(group))
+                            .all().get(5, TimeUnit.SECONDS).get(group).members().isEmpty());
+                    publishCompatibilityOrder(topic, first);
+                    long queued = publishCompatibilityOrder(topic, second);
+                    assertNull(orderMapper.findOwned(second.getOrderId(), second.getUserId()));
+                    assertEquals(initial, admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                            .get(5, TimeUnit.SECONDS).get(shard).offset());
+                    listener.start();
+                    awaitCompatibilityCommit(admin, group, shard, queued, second);
+                    long latest = publishCompatibilityOrder(topic, live);
+                    awaitCompatibilityCommit(admin, group, shard, latest, live);
+                    assertEquals(3, jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM seckill_order WHERE activity_id=?", Integer.class, activity));
+                    assertNotNull(orderMapper.findOwned(first.getOrderId(), first.getUserId()));
+                } finally {
+                    if (!listener.isRunning()) {
+                        listener.start();
+                    }
+                    jdbcTemplate.update("DELETE FROM seckill_order WHERE activity_id=?", activity);
+                }
+            }
+        }
+    }
+
+    private SeckillOrderMessage compatibilityOrder(boolean durable, long activity, long user) {
+        String id = "compat-" + activity + "-" + user;
+        var message = msg(id, activity, user);
+        if (durable) {
+            message.setDurableAdmission(true);
+            message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+            message.setMerchantId(71L);
+        } else {
+            redisTemplate.opsForValue().set(RedisKey.seckillOrderToken(activity, id), id, Duration.ofMinutes(5));
+        }
+        return message;
+    }
+
+    private long publishCompatibilityOrder(String topic, SeckillOrderMessage message) throws Exception {
+        return kafka.send(topic, 0, message.getOrderId(), message).get(10, TimeUnit.SECONDS).getRecordMetadata().offset() + 1;
+    }
+
+    private void awaitCompatibilityCommit(org.apache.kafka.clients.admin.Admin admin, String group,
+                                          org.apache.kafka.common.TopicPartition shard, long next, SeckillOrderMessage order) {
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            var offset = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                    .get(5, TimeUnit.SECONDS).get(shard);
+            assertNotNull(offset);
+            assertEquals(next, offset.offset());
+            assertNotNull(orderMapper.findOwned(order.getOrderId(), order.getUserId()));
+        });
+    }
+
+    @Test
     void materializesStrictDurableBatchesAndAcceptsKafkaRedelivery() throws Exception {
         var first = durableOrder("durable-it-first", 501);
         var second = durableOrder("durable-it-second", 502);

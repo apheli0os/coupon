@@ -1,6 +1,20 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+test('readiness attributes only the non-overlapping tail to the later confirmed response', () => {
+  const rows = [{ ready: 12, couponVisible: 8, orderVisible: 10 }, { ready: 16, couponVisible: 16, orderVisible: 12 },
+    { ready: 20, couponVisible: 19, orderVisible: 19 }];
+  const result = readinessSplit(rows);
+  assert.deepEqual(result.mean_ms, { overlap: 13, coupon_tail: 1.333, order_tail: 0.667, dispatch: 1 });
+  assert.deepEqual([result.coupon_last, result.order_last, result.tied], [1, 1, 1]);
+  assert.equal(result.coupon_ms.p50, 16);
+  assert.equal(result.order_ms.p50, 12);
+  assert.equal(readinessSplit([]), null);
+  for (const orderVisible of [undefined, NaN, -1, 13]) {
+    assert.throws(() => readinessSplit([{ ...rows[0], orderVisible }]), /invalid_parallel_readiness/);
+  }
+});
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };

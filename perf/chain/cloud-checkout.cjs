@@ -397,6 +397,26 @@ async function prepare(first, count, seconds) {
   return { ...ids, rows, requests, elapsed: round((performance.now() - started) / 1000) };
 }
 
+function readinessSplit(rows) {
+  if (!rows.length) return null;
+  const totals = { overlap: 0, coupon_tail: 0, order_tail: 0, dispatch: 0 };
+  let couponLast = 0, orderLast = 0;
+  for (const { ready, orderVisible: order, couponVisible: coupon } of rows) {
+    if (![ready, order, coupon].every(Number.isFinite) || Math.min(order, coupon) < 0 || ready < Math.max(order, coupon)) {
+      throw new Error('invalid_parallel_readiness');
+    }
+    totals.overlap += Math.min(coupon, order);
+    totals.coupon_tail += Math.max(0, coupon - order);
+    totals.order_tail += Math.max(0, order - coupon);
+    totals.dispatch += ready - Math.max(order, coupon);
+    if (coupon > order) couponLast++;
+    if (order > coupon) orderLast++;
+  }
+  return { count: rows.length, coupon_last: couponLast, order_last: orderLast, tied: rows.length - couponLast - orderLast,
+    mean_ms: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, round(value / rows.length)])),
+    coupon_ms: distribution(rows.map(r => r.couponVisible)), order_ms: distribution(rows.map(r => r.orderVisible)) };
+}
+
 function stageShares(rows) {
   if (rows.length === 0) return null;
   const keys = ['ready', 'quote', 'apply', 'pay', 'postingWait', 'postingRead', 'other', 'checkout'];
@@ -526,6 +546,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (creation && prepared) throw new Error('invalid_creation_setup');
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
+  const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
+  if (traceReady && (!couponTrial || creation || prepared || process.env.CHECKOUT_PAGE_MODE)) {
+    throw new Error('invalid_readiness_scope');
+  }
   const coverage = Number(process.env.CHECKOUT_GRACE_PERCENT ?? 50);
   if (coverage !== 50 && (coverage !== 100 || !couponTrial || creation || process.env.CHECKOUT_ROUTE !== 'gateway')) {
     throw new Error('invalid_grace_coverage');
@@ -600,7 +624,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       finally {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
-        if (arm && label === 'result') t.orderVisible = performance.now() - started;
+        if ((arm || traceReady) && label === 'result') t.orderVisible = performance.now() - started;
         if (enrollment && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
@@ -690,6 +714,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
+  if (traceReady) result.parallel_ready = readinessSplit(successful);
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
   if (creation) result.creation_groups = creationSummary(creation);
@@ -765,4 +790,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

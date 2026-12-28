@@ -697,6 +697,42 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paths.node_evidence(row, False)
 
+    def test_lean_checkout_changes_only_session_queries_and_compatibility_fetches(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-lean', False)
+        control = self.runner('gateway', 'checkout-lean', False)
+        treatment = self.runner('gateway', 'checkout-lean', True)
+        reference = self.runner('gateway', 'checkout-node', True)
+        self.assertEqual(control.schedule(), treatment.schedule())
+        self.assertEqual(control.schedule(), reference.schedule())
+        for arm, enabled in ((control, False), (treatment, True)):
+            self.assertTrue(arm.data['check_serving_node'] and arm.data['prepared_wallet'])
+            self.assertFalse(arm.data['optimized_pricing'] or arm.query_trial or arm.dispatch_trial)
+            self.assertEqual(enabled, arm.data['local_session_state'])
+            self.assertEqual(arm.driver_environment(), dict(reference.driver_environment(), CHECKOUT_TRACK_READY='true'))
+            for name, port in arm.ports.items():
+                expected = reference.service_options(name, name, port)
+                if enabled and name in ('seckill', 'coupon', 'order'):
+                    key = '--spring.datasource.hikari.data-source-properties[useLocalSessionState]='
+                    expected[expected.index(key + 'false')] = key + 'true'
+                if enabled and name == 'order':
+                    for old, new in zip(paths.cloud_background.settings(False), paths.cloud_background.settings(True)):
+                        expected[expected.index(old)] = new
+                self.assertEqual(expected, arm.service_options(name, name, port))
+
+    def test_parallel_readiness_excludes_failures_and_counts_overlapping_time_once(self):
+        paths.check_ready_split(dict(paid=0, parallel_ready=None))
+        order = dict(count=2, p50=100, p95=200, p99=200)
+        split = dict(count=2, order_last=1, coupon_last=1, tied=0, coupon_ms=order, order_ms=order,
+                     mean_ms=dict(overlap=100, coupon_tail=45, order_tail=5, dispatch=1))
+        row = dict(paid=2, journey_ms=dict(samples=2, mean=dict(ready=151)), parallel_ready=split)
+        paths.check_ready_split(row)
+        for invalid in (None, dict(split, count=3), dict(split, order_last=2), dict(split, tied=-1),
+                        dict(split, mean_ms=dict(split['mean_ms'], overlap=101)),
+                        dict(split, coupon_ms=dict(order, p50=250))):
+            with self.assertRaises(RuntimeError):
+                paths.check_ready_split(dict(row, parallel_ready=invalid))
+
     def test_node_comparison_requires_matched_stacks_and_evidence_from_both_arms(self):
         control = self.runner('gateway', 'checkout-node', False).data
         candidate = self.runner('gateway', 'checkout-node', True).data
