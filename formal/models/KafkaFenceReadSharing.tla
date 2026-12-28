@@ -30,9 +30,20 @@ Start ==
     /\ cutoff' = issued /\ captured' = logEnd
     /\ UNCHANGED <<logEnd, issued, requestedAt, syncedThrough, observed, answers, reporting>>
 
-Complete(parts) ==
+Budget == 3
+Metadata == {<<1,2>>, <<2,1>>, <<1>>, <<1,1>>, <<1,3>>, <<2,1,2>>}
+CompleteMap(meta) ==
+    DOMAIN meta = 1..2 /\ {meta[i] : i \in DOMAIN meta} = Partitions
+Samples ==
+    {<<p, <<1,2>>, 0, 1>> : p \in SUBSET Partitions}
+    \cup {<<Partitions, meta, 1, 1>> : meta \in Metadata}
+    \cup {<<Partitions, <<2,1>>, 1, 2>>, <<Partitions, <<1,2>>, 2, 2>>}
+CanPublish(sample) ==
+    /\ sample[1] = Partitions /\ CompleteMap(sample[2])
+    /\ sample[3] + sample[4] < Budget
+Complete(sample) ==
     /\ cutoff > 0 /\ cutoff' = 0
-    /\ IF parts = Partitions THEN
+    /\ IF CanPublish(sample) THEN
            /\ syncedThrough' = cutoff /\ observed' = captured
        ELSE UNCHANGED <<syncedThrough, observed>>
     /\ UNCHANGED <<logEnd, issued, requestedAt, captured, answers, reporting>>
@@ -51,7 +62,7 @@ FinishMeasurement(i) ==
 Next ==
     \/ Issue \/ Start
     \/ \E p \in Partitions : Append(p)
-    \/ \E parts \in SUBSET Partitions : Complete(parts)
+    \/ \E sample \in Samples : Complete(sample)
     \/ \E i \in Tickets : Reply(i)
     \/ \E i \in Tickets : FinishMeasurement(i)
 
@@ -67,7 +78,12 @@ SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>
     /\ syncedThrough' = cutoff
     /\ \A p \in Partitions : observed'[p] = captured[p]]_vars
 IncompletePartitionsCannotPublish ==
-    [][(\E parts \in SUBSET Partitions : parts # Partitions /\ Complete(parts)) =>
+    [][(\E s \in Samples : s[1] # Partitions /\ Complete(s)) =>
+        UNCHANGED <<syncedThrough, observed, answers>>]_vars
+OnlyCompleteMetadata ==
+    \A meta \in Metadata : CompleteMap(meta) = (meta \in {<<1,2>>, <<2,1>>})
+InvalidOrExpiredCannotPublish ==
+    [][(\E s \in Samples : (~CompleteMap(s[2]) \/ s[3] + s[4] >= Budget) /\ Complete(s)) =>
         UNCHANGED <<syncedThrough, observed, answers>>]_vars
 SharedRepliesCoverEveryLane ==
     \A i \in Tickets : answers[i] # Watermarks =>

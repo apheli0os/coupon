@@ -299,6 +299,46 @@ def ledger_evidence(row, prepared):
     return result
 
 
+def query_sample(payload):
+    view = {'result_503': lab.result_counters(payload)}
+    for key in ('empty', 'recovered', 'unavailable'):
+        count = lab.value(payload, 'mall_gateway_discovery_selection_total', 'client="mall-seckill-query"',
+                          f'outcome="{key}"')
+        require(count is None or count.is_integer() and count >= 0, 'Invalid query discovery count')
+        view[key] = None if count is None else int(count)
+    for key in ('limit', 'inflight'):
+        reading = lab.value(payload, 'mall_gateway_adaptive_' + key, 'route="seckill-read"')
+        require(reading is None or reading.is_integer() and reading >= 0, 'Invalid query concurrency')
+        view[key] = None if reading is None else int(reading)
+    for scope in ('activity', 'route'):
+        count = lab.value(payload, 'mall_gateway_adaptive_saturated_total', 'route="seckill-buy"', f'scope="{scope}"')
+        require(count is not None and count.is_integer() and count >= 0, 'Missing purchase rejection count')
+        view['buy_' + scope] = int(count)
+    return view
+
+
+def admission_times(row):
+    counters = row['timers']['seckill']
+    samples = {}
+    for stage in lab.profile.FENCE_PHASES:
+        prefix = lab.profile.FENCE_TIMER + ':purchase:' + stage + ':'
+        readings = {key[len(prefix):]: metric for key, metric in counters.items() if key.startswith(prefix)}
+        if not readings:
+            continue
+        count = sum(metric['count'] for metric in readings.values())
+        total = sum(metric['total_ms'] for metric in readings.values())
+        require(count > 0 and total >= 0, 'Invalid purchase timing')
+        samples[stage] = dict(count=count, mean_ms=round(total / count, 3),
+                              outcomes={key: entry['count'] for key, entry in readings.items()})
+    if row['audit_passed']:
+        for stage in ('fence_pre_lock_wait', 'fence_pre_sync', 'redis_reserve', 'kafka_produce',
+                      'fence_arbitrate_lock_wait', 'fence_arbitrate_sync'):
+            require(samples.get(stage, {}).get('count', 0) >= row['paid'], 'Missing purchase interval ' + stage)
+        require(samples['fence_pre_lock_wait']['outcomes'] == samples['fence_pre_sync']['outcomes'],
+                'Inconsistent pre-reservation fence measurements')
+    return samples
+
+
 def sales_counters(payload, enabled):
     require(lab.value(payload, 'mall_seckill_sales_fast_enabled') == int(enabled), 'Unexpected sales writer')
     result = {}
@@ -476,16 +516,17 @@ class PathRunner(lab.Runner):
         single = experiment in ('checkout-ready', 'checkout-window')
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
-        require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
+        self.fence_trial = experiment == 'checkout-fence'
+        require(not (self.hotspots or self.fence_trial) or lab.SECOND_STACK, 'Sampling requires one protected stack')
         self.prebound = experiment == 'checkout-charges'
         self.capture_trial = self.prebound or experiment == 'checkout-capture'
         self.notify_trial = experiment == 'checkout-notify'
         self.sales_trial = experiment == 'checkout-sales'
         self.ledger_trial = experiment == 'checkout-ledger'
-        self.wallet_trial = self.sales_trial or self.ledger_trial or experiment == 'checkout-wallet'
+        self.wallet_trial = self.sales_trial or self.ledger_trial or self.fence_trial or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -637,6 +678,8 @@ class PathRunner(lab.Runner):
             sample = lab.sample_routes(gauge, elapsed) if elapsed is not None else {}
             if self.hotspots and elapsed is not None:
                 sample['payment'] = payment_sample(gauge)
+            if self.fence_trial and elapsed is not None:
+                sample['queries'] = query_sample(gauge)
             readiness = [lab.value(gauge, 'mall_gateway_delivery_ready', f'group="{group}"')
                          for group in (lab.GROUP, 'seckill-sold-counter-group')]
             require(all(v in (0, 1) for v in readiness), 'Missing protected consumer observation')
@@ -745,6 +788,8 @@ class PathRunner(lab.Runner):
         require(set(row['mean_service_cores']) == set(self.ports), 'Unexpected measured services')
         require(row['admission_samples'], 'No delivery samples')
         row['delivery_overdue_samples'] = sum(sample.get('ready') is False for sample in row['admission_samples'])
+        if self.fence_trial:
+            row['admission_times'] = admission_times(row)
         if self.sales_trial and row['audit_passed']:
             verify_sales_links(self.sql, row, row['planned'], row['paid'])
         if self.direct:
@@ -779,7 +824,7 @@ class PathRunner(lab.Runner):
             if lab.SECOND_STACK and self.data['experiment'] == 'checkout-intake':
                 control = json.loads(lab.OUTPUT.with_name('checkout-shadow.json').read_text(encoding='utf8'))
                 self.data['priority_comparison'] = compare_intake(control, self.data)
-            elif lab.SECOND_STACK and self.profile_trial and not self.hotspots:
+            elif lab.SECOND_STACK and self.profile_trial and not (self.hotspots or self.fence_trial):
                 control = json.loads(lab.OUTPUT.with_name('checkout-baseline.json').read_text(encoding='utf8'))
                 self.data['profile_comparison'] = compare_profiles(control, self.data)
         if self.prebound:

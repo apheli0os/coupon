@@ -16,7 +16,12 @@ TABLES = {
 SCHEMAS = {'mall_coupon', 'mall_order', 'mall_seckill'}
 SESSION_READS = {'session_readonly', 'session_isolation', 'session_autocommit'}
 PAYMENT_PHASES = ('verify', 'revocation_sign', 'quota_filters', 'admission_headers', 'write')
+FENCE_TIMER = 'mall_seckill_kafka_durable_admission_stage'
+FENCE_PHASES = ('redis_run_id', 'fence_pre_lock_wait', 'fence_pre_sync', 'min_seq_seed_rpc',
+                'redis_reserve', 'redis_signed_payload', 'kafka_produce', 'fence_arbitrate_lock_wait',
+                'fence_arbitrate_sync', 'fence_arbitrate_decide', 'redis_mark_acked', 'lookup_redis', 'lookup_order_rpc')
 TIMERS = {
+    FENCE_TIMER: ('flow', 'stage', 'outcome'),
     'mall_gateway_payment_stage': ('phase',),
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),
@@ -77,6 +82,11 @@ def timer_snapshot(payload):
         if not match or match[1] not in TIMERS:
             continue
         labels = dict(re.findall(r'([a-zA-Z_]+)="([^"]*)"', match[3] or ''))
+        if match[1] == FENCE_TIMER and (
+            labels.get('flow') != 'purchase' or labels.get('stage') not in FENCE_PHASES
+            or labels.get('outcome') not in {'ok', 'error', 'shared', 'sync', 'conflict', 'not_found'}
+        ):
+            continue
         if match[1] == 'mall_internal_http' and (
             labels.get('destination') not in ('mall-order-service', 'mall-coupon-service', 'mall-seckill-service')
             or labels.get('operation') not in ('findByActivity', 'findKafkaDurableReceipt', 'kafkaDurableRecordCount',

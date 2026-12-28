@@ -615,6 +615,63 @@ class PathTests(unittest.TestCase):
                 runner.run()
             recover.assert_called_once_with(runner)
 
+    def test_query_pressure_samples_preserve_missing_discovery_and_distinguish_buyer_rejections(self):
+        payload = [f'mall_gateway_result_unavailable_total{{reason="{reason}"}} {i}'
+                   for i, reason in enumerate(lab.RESULT_FAILURES)]
+        payload.extend(['mall_gateway_adaptive_saturated_total{route="seckill-buy",scope="route"} 2',
+                        'mall_gateway_adaptive_saturated_total{route="seckill-buy",scope="activity"} 7',
+                        'mall_gateway_adaptive_limit{route="seckill-read"} 128',
+                        'mall_gateway_adaptive_inflight{route="seckill-read"} 12',
+                        'mall_gateway_discovery_selection_total{client="mall-seckill-service",outcome="empty"} 60'])
+        first = paths.query_sample('\n'.join(payload))
+        self.assertIsNone(first['empty'])
+        self.assertEqual((128, 12, 7, 2), tuple(first[k] for k in ('limit', 'inflight', 'buy_activity', 'buy_route')))
+        self.assertEqual(1, first['result_503']['result_503_breaker_open'])
+        payload.append('mall_gateway_discovery_selection_total{client="mall-seckill-query",outcome="empty"} 3')
+        current = paths.query_sample('\n'.join(payload))
+        self.assertEqual(3, current['empty'])
+        with self.assertRaises(RuntimeError):
+            paths.query_sample('\n'.join(payload).replace('activity"} 7', 'activity"} -1'))
+
+    def test_fence_observation_keeps_a_single_protected_stack_without_changing_wallet_or_polling(self):
+        for route in ('direct', 'gateway'):
+            with self.assertRaises(RuntimeError):
+                self.runner(route, 'checkout-fence', False)
+        reference = self.runner('gateway', 'checkout-wallet', True)
+        runner = self.runner('gateway', 'checkout-fence', True)
+        self.assertEqual(reference.schedule(), runner.schedule())
+        self.assertFalse(runner.profiling or runner.sales_trial or runner.ledger_trial)
+        self.assertTrue(runner.data['prepared_wallet'] and runner.data['coupon_trial'])
+        self.assertEqual(reference.driver_environment(), runner.driver_environment())
+        for name, port in runner.ports.items():
+            self.assertEqual(reference.service_options(name, name, port), runner.service_options(name, name, port))
+
+    def test_admission_timers_match_shared_reads_and_exclude_unknown_tags_or_recovery(self):
+        def snapshot(n):
+            pairs = [('fence_pre_lock_wait', 'shared', 2), ('fence_pre_lock_wait', 'sync', 1),
+                     ('fence_pre_sync', 'shared', 2), ('fence_pre_sync', 'sync', 1),
+                     ('redis_reserve', 'ok', 3), ('kafka_produce', 'ok', 3),
+                     ('fence_arbitrate_lock_wait', 'ok', 3), ('fence_arbitrate_sync', 'ok', 3),
+                     ('unknown', 'ok', 100), ('kafka_produce', 'unbounded', 100)]
+            samples = [f'{lab.profile.FENCE_TIMER}_seconds_{op}{{flow="{flow}",stage="{stage}",outcome="{status}"}} {value}'
+                       for stage, status, size in pairs for flow in ('purchase', 'recovery')
+                       for op, value in (('sum', n * size * 0.01), ('count', n * size))]
+            return lab.profile.timer_snapshot('\n'.join(samples))
+
+        times = lab.profile.timer_delta(snapshot(1), snapshot(2))
+        row = dict(paid=3, audit_passed=True, timers=dict(seckill=times))
+        stages = paths.admission_times(row)
+        self.assertEqual(8, len(times))
+        self.assertEqual(dict(shared=2, sync=1), stages['fence_pre_sync']['outcomes'])
+        self.assertEqual(10.0, stages['kafka_produce']['mean_ms'])
+        times[lab.profile.FENCE_TIMER + ':purchase:fence_pre_sync:sync']['count'] += 1
+        with self.assertRaisesRegex(RuntimeError, 'Inconsistent pre-reservation'):
+            paths.admission_times(row)
+        times.clear()
+        with self.assertRaisesRegex(RuntimeError, 'Missing purchase'):
+            paths.admission_times(row)
+        self.assertEqual({}, paths.admission_times(dict(row, audit_passed=False)))
+
     def test_ledger_uses_direct_wallets_on_both_sides_and_requires_real_inserts(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-ledger', False)

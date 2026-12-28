@@ -25,6 +25,7 @@ param(
     [switch]$BoundCharges,
     [switch]$SalesInsert,
     [switch]$IssueLedger,
+    [switch]$FenceTiming,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -41,6 +42,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($FenceTiming -and (-not $WalletBinding -or $IssueLedger -or $SalesInsert)) {
+    throw "Admission timing requires wallet binding without ledger or sales comparisons."
 }
 if ($IssueLedger -and (-not $WalletBinding -or $SalesInsert)) {
     throw "The ledger comparison requires wallet binding without sales batching."
@@ -288,7 +292,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($IssueLedger) {
+            $pathMode = if ($FenceTiming) {
+                'checkout-fence'
+            } elseif ($IssueLedger) {
                 'checkout-ledger'
             } elseif ($SalesInsert) {
                 'checkout-sales'

@@ -15,7 +15,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
-import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.PartitionInfo;
 import org.apache.kafka.common.TopicPartition;
@@ -28,14 +27,15 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
+import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 
 @Slf4j
@@ -210,7 +210,9 @@ public class KafkaDurableFenceFollower {
     private final Map<ActivityLaneKey, ActivityLog> entriesByActivity = new HashMap<>();
     private final Set<CommittedEntry> confirmedReleasedOrders = ConcurrentHashMap.newKeySet();
     private final Set<CommittedEntry> releaseChecks = ConcurrentHashMap.newKeySet();
-    private final Set<TopicPartition> assigned = new HashSet<>();
+    private final BitSet seenPartitions = new BitSet();
+    private List<TopicPartition> assigned = List.of();
+    private final LongSupplier syncClock;
     private final AtomicLong requested = new AtomicLong();
     private long syncedThrough;
     private volatile boolean closed;
@@ -218,7 +220,7 @@ public class KafkaDurableFenceFollower {
 
     private record LaneTargets(long cutoff, Map<TopicPartition, Long> offsets) { }
     private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
-    private volatile int topicPartitions = KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS;
+    private volatile int topicPartitions;
     private volatile ReadSharing sharing;
     private volatile KafkaDurableMetrics durableMetrics;
 
@@ -236,8 +238,8 @@ public class KafkaDurableFenceFollower {
             @Value("${mall.seckill.kafka-durable.activity-partitions:1}") int activityPartitions,
             @Value("${mall.kafka.topic.partitions:8}") int topicPartitions) {
         KafkaDurablePartitioning.requireValidActivityPartitions(activityPartitions, topicPartitions);
-        this.activityPartitions = activityPartitions;
         this.topicPartitions = topicPartitions;
+        this.activityPartitions = activityPartitions;
     }
 
     @Autowired(required = false)
@@ -278,6 +280,18 @@ public class KafkaDurableFenceFollower {
             boolean ownsConsumer,
             InternalServiceKey internalServiceKey,
             IntFunction<Consumer<String, SeckillOrderMessage>> partitionConsumerFactory) {
+        this(topic, syncTimeout, consumer, ownsConsumer, internalServiceKey, partitionConsumerFactory, System::nanoTime);
+    }
+
+    KafkaDurableFenceFollower(
+            String topic,
+            Duration syncTimeout,
+            Consumer<String, SeckillOrderMessage> consumer,
+            boolean ownsConsumer,
+            InternalServiceKey internalServiceKey,
+            IntFunction<Consumer<String, SeckillOrderMessage>> partitionConsumerFactory,
+            LongSupplier syncClock) {
+        this.syncClock = syncClock;
         this.topic = topic;
         this.syncTimeout = syncTimeout;
         this.consumer = consumer;
@@ -353,6 +367,7 @@ public class KafkaDurableFenceFollower {
         var policy = sharing;
         long ticket = policy != null && policy.enabled() ? requested.incrementAndGet() : 0;
         long waitStart = System.nanoTime();
+        long deadline = deadline();
         long lockWaitNanos = 0L;
         long workNanos = 0L;
         StageOutcome outcome = StageOutcome.ERROR;
@@ -362,9 +377,10 @@ public class KafkaDurableFenceFollower {
                 lockWaitNanos = acquired - waitStart;
                 try {
                     requireOpen();
+                    timeLeft(deadline);
                     if (ticket == 0 || ticket > syncedThrough) {
                         long cutoff = requested.get();
-                        syncPartitions(null, -1L);
+                        syncPartitions(null, -1L, deadline);
                         syncedThrough = cutoff;
                         if (policy != null) {
                             policy.syncs().increment();
@@ -483,6 +499,7 @@ public class KafkaDurableFenceFollower {
 
     private long syncActivityPartitionLanes(long activityId) {
         long started = System.nanoTime();
+        long deadline = deadline();
         var policy = sharing;
         long ticket = policy != null && policy.enabled() ? requested.incrementAndGet() : 0;
         var partitions = KafkaDurablePartitioning.activityPartitions(activityId, activityPartitions, topicPartitions)
@@ -497,12 +514,14 @@ public class KafkaDurableFenceFollower {
                 synchronized (this) {
                     waitNanos += System.nanoTime() - waiting;
                     requireOpen();
+                    timeLeft(deadline);
                     if (lastTargets != null && ticket <= lastTargets.cutoff()
                             && lastTargets.offsets().keySet().containsAll(partitions)) {
                         shared = true;
                     } else {
                         long cutoff = requested.get();
-                        var ends = consumer.endOffsets(partitions, syncTimeout);
+                        var ends = consumer.endOffsets(partitions, remaining(deadline));
+                        timeLeft(deadline);
                         if (ends == null || ends.size() != partitions.size() || !ends.keySet().containsAll(partitions)
                                 || ends.values().stream().anyMatch(value -> value == null || value < 0L)) {
                             throw new IllegalStateException("Incomplete Kafka durable partition snapshot");
@@ -517,14 +536,16 @@ public class KafkaDurableFenceFollower {
                 if (target == 0L) {
                     continue;
                 }
+                timeLeft(deadline);
                 PartitionLane lane = laneForPartition(partition.partition());
                 long waiting = System.nanoTime();
                 synchronized (lane) {
                     waitNanos += System.nanoTime() - waiting;
-                    syncSinglePartitionLane(lane, target);
+                    syncSinglePartitionLane(lane, target, deadline);
                 }
             }
             requireOpen();
+            timeLeft(deadline);
             outcome = shared ? StageOutcome.SHARED : StageOutcome.SYNC;
             if (policy != null) {
                 (shared ? policy.shared() : policy.syncs()).increment();
@@ -557,6 +578,7 @@ public class KafkaDurableFenceFollower {
             }
         }
         AdmissionFlow resolvedFlow = flow == null ? AdmissionFlow.PURCHASE : flow;
+        long deadline = deadline();
         long waitStart = System.nanoTime();
         long lockWaitNanos = 0L;
         long syncNanos = -1L;
@@ -570,7 +592,7 @@ public class KafkaDurableFenceFollower {
                 long acquired = System.nanoTime();
                 lockWaitNanos = acquired - waitStart;
                 try {
-                    syncPartitions(partition, offset + 1L);
+                    syncPartitions(partition, offset + 1L, deadline);
                     syncOutcome = StageOutcome.OK;
                 } catch (RuntimeException unavailable) {
                     log.warn("Kafka durable fence sync failed activityId={} orderId={}",
@@ -595,6 +617,7 @@ public class KafkaDurableFenceFollower {
                                                     boolean requireCoord, long offset,
                                                     Predicate<CommittedEntry> releasedChecker) {
         AdmissionFlow resolvedFlow = flow == null ? AdmissionFlow.PURCHASE : flow;
+        long deadline = deadline();
         PartitionLane lane = laneForPartition(targetPartition);
         long waitStart = System.nanoTime();
         long lockWaitNanos = 0L;
@@ -609,7 +632,7 @@ public class KafkaDurableFenceFollower {
                 long acquired = System.nanoTime();
                 lockWaitNanos = acquired - waitStart;
                 try {
-                    syncSinglePartitionLane(lane, requireCoord ? offset + 1L : -1L);
+                    syncSinglePartitionLane(lane, requireCoord ? offset + 1L : -1L, deadline);
                     syncOutcome = StageOutcome.OK;
                 } catch (RuntimeException unavailable) {
                     log.warn("Kafka durable fence lane sync failed activityId={} orderId={} partition={}",
@@ -770,69 +793,65 @@ public class KafkaDurableFenceFollower {
                 earlier.slot() == candidate.slot() ? "ACTIVE_SLOT_CONFLICT" : "ACTIVE_BUYER_CONFLICT");
     }
 
-    private void syncPartitions(Integer requiredPartition, long requiredNextOffset) {
+    private void syncPartitions(Integer requiredPartition, long requiredNextOffset, long deadline) {
         requireOpen();
-        long deadlineNanos = System.nanoTime() + syncTimeout.toNanos();
-        ensureAssigned();
-        if (assigned.isEmpty()) {
-            throw new IllegalStateException("Kafka durable topic has no assigned partitions: " + topic);
-        }
-        Map<TopicPartition, Long> targets;
+        ensureAssigned(deadline);
         if (requiredPartition != null && requiredNextOffset > 0L) {
-            TopicPartition tp = new TopicPartition(topic, requiredPartition);
-            if (!assigned.contains(tp)) {
-                throw new IllegalStateException("Kafka durable partition not assigned: " + tp);
+            if (requiredPartition < 0 || requiredPartition >= assigned.size()) {
+                throw new IllegalStateException("Kafka durable partition not assigned: " + requiredPartition);
             }
-            targets = Map.of(tp, requiredNextOffset);
-        } else {
-            targets = consumer.endOffsets(assigned, remaining(deadlineNanos));
-            if (targets == null || !targets.keySet().equals(assigned)
-                    || targets.values().stream().anyMatch(value -> value == null || value < 0L)) {
-                throw new IllegalStateException("Incomplete Kafka durable end offsets");
+            consumeThrough(consumer, entriesByActivity, assigned.get(requiredPartition), requiredNextOffset, deadline);
+            return;
+        }
+        var targets = consumer.endOffsets(assigned, remaining(deadline));
+        if (targets == null || targets.size() != assigned.size()) {
+            throw new IllegalStateException("Incomplete Kafka durable end offsets");
+        }
+        for (var tp : assigned) {
+            Long target = targets.get(tp);
+            if (target == null || target < 0L) {
+                throw new IllegalStateException("Missing Kafka durable offset for " + tp);
             }
         }
-        while (!caughtUp(targets)) {
-            Duration left = remaining(deadlineNanos);
-            if (left.isZero() || left.isNegative()) {
-                throw new IllegalStateException("Timed out synchronizing Kafka durable fence for topic " + topic);
-            }
-            Duration pollBudget = left.compareTo(Duration.ofMillis(100)) > 0 ? Duration.ofMillis(100) : left;
-            ConsumerRecords<String, SeckillOrderMessage> records = consumer.poll(pollBudget);
-            for (ConsumerRecord<String, SeckillOrderMessage> record : records) {
-                ingestRecord(entriesByActivity, record);
-            }
+        while (!caughtUp(targets, deadline)) {
+            pollRecords(consumer, entriesByActivity, deadline);
         }
+        timeLeft(deadline);
     }
 
-    private void syncSinglePartitionLane(PartitionLane lane, long requiredNextOffset) {
+    private void syncSinglePartitionLane(PartitionLane lane, long requiredNextOffset, long deadline) {
         requireOpen();
-        long deadlineNanos = System.nanoTime() + syncTimeout.toNanos();
+        timeLeft(deadline);
         TopicPartition tp = new TopicPartition(topic, lane.partition);
         if (!lane.assigned) {
             lane.consumer.assign(List.of(tp));
             lane.consumer.seekToBeginning(List.of(tp));
             lane.assigned = true;
         }
-        long target;
-        if (requiredNextOffset > 0L) {
-            target = requiredNextOffset;
-        } else {
-            Map<TopicPartition, Long> ends = lane.consumer.endOffsets(List.of(tp), remaining(deadlineNanos));
-            if (ends == null || ends.get(tp) == null || ends.get(tp) < 0L) {
+        long target = requiredNextOffset;
+        if (target <= 0L) {
+            var ends = lane.consumer.endOffsets(List.of(tp), remaining(deadline));
+            if (ends == null || ends.size() != 1 || ends.get(tp) == null || ends.get(tp) < 0L) {
                 throw new IllegalStateException("Incomplete Kafka durable lane end offsets for " + tp);
             }
             target = ends.get(tp);
         }
-        while (target > 0L && lane.consumer.position(tp) < target) {
-            Duration left = remaining(deadlineNanos);
-            if (left.isZero() || left.isNegative()) {
-                throw new IllegalStateException("Timed out synchronizing Kafka durable fence lane " + tp);
-            }
-            Duration pollBudget = left.compareTo(Duration.ofMillis(100)) > 0 ? Duration.ofMillis(100) : left;
-            ConsumerRecords<String, SeckillOrderMessage> records = lane.consumer.poll(pollBudget);
-            for (ConsumerRecord<String, SeckillOrderMessage> record : records) {
-                ingestRecord(lane.entries, record);
-            }
+        consumeThrough(lane.consumer, lane.entries, tp, target, deadline);
+    }
+
+    private void consumeThrough(Consumer<String, SeckillOrderMessage> reader, Map<ActivityLaneKey, ActivityLog> logs,
+                                TopicPartition partition, long target, long deadline) {
+        while (target > 0 && reader.position(partition, remaining(deadline)) < target) {
+            pollRecords(reader, logs, deadline);
+        }
+        timeLeft(deadline);
+    }
+
+    private void pollRecords(Consumer<String, SeckillOrderMessage> reader,
+                             Map<ActivityLaneKey, ActivityLog> logs, long deadline) {
+        var budget = Duration.ofNanos(Math.min(timeLeft(deadline), 100_000_000L));
+        for (var record : reader.poll(budget)) {
+            ingestRecord(logs, record);
         }
     }
 
@@ -898,44 +917,58 @@ public class KafkaDurableFenceFollower {
                 && entry.version() == version;
     }
 
-    private void ensureAssigned() {
-        List<PartitionInfo> infos = consumer.partitionsFor(topic, syncTimeout);
-        if (infos == null || infos.isEmpty()) {
-            throw new IllegalStateException("Missing Kafka durable partition metadata");
+    private void ensureAssigned(long deadline) {
+        var infos = consumer.partitionsFor(topic, remaining(deadline));
+        timeLeft(deadline);
+        if (infos == null || infos.isEmpty() || infos.size() < assigned.size()
+                || topicPartitions > 0 && infos.size() != topicPartitions) {
+            throw new IllegalStateException("Incomplete Kafka durable partition metadata");
         }
-        Set<TopicPartition> latest = new HashSet<>(infos.size());
+        seenPartitions.clear();
         for (PartitionInfo info : infos) {
-            latest.add(new TopicPartition(topic, info.partition()));
-        }
-        if (!latest.equals(assigned)) {
-            List<TopicPartition> added = new ArrayList<>();
-            for (TopicPartition tp : latest) {
-                if (!assigned.contains(tp)) {
-                    added.add(tp);
-                }
+            if (info == null || !topic.equals(info.topic()) || info.partition() < 0 || info.partition() >= infos.size()
+                    || seenPartitions.get(info.partition())) {
+                throw new IllegalStateException("Invalid Kafka durable partition metadata");
             }
-            consumer.assign(latest);
-            if (!added.isEmpty()) {
-                consumer.seekToBeginning(added);
-            }
-            assigned.clear();
-            assigned.addAll(latest);
+            seenPartitions.set(info.partition());
         }
+        if (assigned.size() == infos.size()) {
+            return;
+        }
+        var latest = new ArrayList<TopicPartition>(infos.size());
+        latest.addAll(assigned);
+        for (int index = assigned.size(); index < infos.size(); index++) {
+            latest.add(new TopicPartition(topic, index));
+        }
+        consumer.assign(latest);
+        consumer.seekToBeginning(latest.subList(assigned.size(), latest.size()));
+        assigned = List.copyOf(latest);
     }
 
-    private boolean caughtUp(Map<TopicPartition, Long> targets) {
-        for (Map.Entry<TopicPartition, Long> entry : targets.entrySet()) {
-            long target = entry.getValue() == null ? 0L : entry.getValue();
-            if (target > 0L && consumer.position(entry.getKey()) < target) {
+    private boolean caughtUp(Map<TopicPartition, Long> targets, long deadline) {
+        for (var entry : targets.entrySet()) {
+            long target = entry.getValue();
+            if (target > 0 && consumer.position(entry.getKey(), remaining(deadline)) < target) {
                 return false;
             }
         }
         return true;
     }
 
-    private static Duration remaining(long deadlineNanos) {
-        long leftNanos = deadlineNanos - System.nanoTime();
-        return leftNanos <= 0L ? Duration.ZERO : Duration.ofNanos(leftNanos);
+    private long deadline() {
+        return syncClock.getAsLong() + syncTimeout.toNanos();
+    }
+
+    private long timeLeft(long deadline) {
+        long left = deadline - syncClock.getAsLong();
+        if (left <= 0) {
+            throw new IllegalStateException("Timed out synchronizing Kafka durable fence for topic " + topic);
+        }
+        return left;
+    }
+
+    private Duration remaining(long deadline) {
+        return Duration.ofNanos(timeLeft(deadline));
     }
 
     @PreDestroy
