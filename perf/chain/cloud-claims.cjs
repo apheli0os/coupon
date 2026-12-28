@@ -66,7 +66,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const end = start + seconds * 1000;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
-  const connection = () => ({ count: 0, max_write_us: 0, over_100ms: 0 });
+  const connection = () => ({ count: 0, total_write_us: 0, max_write_us: 0, over_100ms: 0 });
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
@@ -76,6 +76,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const write = writes.connections[reused ? 'reused' : 'fresh'];
     const elapsed = time - start - sent;
     write.count++;
+    write.total_write_us += Math.round(elapsed * 1000);
     write.max_write_us = Math.max(write.max_write_us, Math.ceil(elapsed * 1000));
     if (elapsed > 100) write.over_100ms++;
     if (end - due <= 10) {

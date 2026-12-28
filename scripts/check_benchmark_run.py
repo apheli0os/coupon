@@ -63,6 +63,14 @@ def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
         require(row['admission_before']['threads'] == row['admission_after']['threads'] == data['servlet_limit']
                 and row['client_limit'] == 1536, 'Unexpected runtime thread or arrival limit')
         counters = row['delta']
+        require(data.get('revocation_wait_us') == 1000 and counters.get('jwt_checks') == counters.get('auth_checks')
+                == counters.get('auth_keys') == total and 0 < counters.get('auth_calls', 0) < total <= 16 * counters['auth_calls']
+                and counters.get('auth_us', 0) > 0 and counters.get('jwt_us', 0) > 0,
+                'Missing per-buyer authentication evidence')
+        large = counters.get('large_calls', -1)
+        require(0 <= large <= counters['admission_count'] and 65 * large <= counters['large_rows'] <= batch * large
+                and 0 <= total - counters['large_rows'] <= (counters['admission_count'] - large) * 64,
+                'Unverified admission shape')
         if buckets == 2:
             require(data.get('partitions') == 8 and data.get('issue_workers') == 2 and data.get('assignment') == [4, 4]
                     and counters.get('issuer_routed') == total, 'Unverified routing')

@@ -132,7 +132,14 @@ def http_boundary(row, samples):
     lab.require(all(key and 0 <= sent <= end for _, sent, end, key in samples), 'Invalid request timing')
     elapsed = sum(end - sent for _, sent, end, _ in samples)
     recorded = timer['total_ms']
-    return dict(count=count, client_total_ms=round(elapsed, 3), servlet_total_ms=recorded,
+    connections = row.get('writes', {}).get('connections', {})
+    extra = {}
+    if connections:
+        lab.require(set(connections) == {'fresh', 'reused'} and sum(x['count'] for x in connections.values()) == count,
+                    'Unmatched client writes')
+        spent = sum(x['total_write_us'] for x in connections.values()) / 1000
+        extra = dict(write_ms=round(spent / count, 3), remaining_ms=round((elapsed - recorded - spent) / count, 3))
+    return dict(**extra, count=count, client_total_ms=round(elapsed, 3), servlet_total_ms=recorded,
                 client_mean_ms=round(elapsed / count, 3), servlet_mean_ms=round(recorded / count, 3),
                 difference_ms=round((elapsed - recorded) / count, 3))
 
@@ -145,10 +152,11 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
+    runner.data['revocation_wait_us'] = 0 if control == 'revocation' else 1000
     runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
     runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
@@ -185,6 +193,36 @@ def verify_views(delta, enabled, minimum):
         lab.require(delta['fresh_views'] >= minimum, 'Missing combined template and history check')
     else:
         lab.require(delta['fresh_views'] == 0, 'Unexpected combined template and history check')
+
+
+def auth_counters(payload, expected):
+    lab.require(expected in (0, 1000) and lab.value(payload, 'mall_auth_claim_wait_us') == expected,
+                'Unexpected revocation strategy')
+    result = {}
+    for key, metric in [('auth_checks', 'mall_auth_claim_revocation_seconds_count'),
+                        ('jwt_checks', 'mall_auth_claim_verify_seconds_count'),
+                        ('auth_calls', 'mall_auth_claim_lookup_size_count'),
+                        ('auth_keys', 'mall_auth_claim_lookup_size_sum'),
+                        ('large_calls', 'mall_coupon_issue_batch_wide_count'),
+                        ('large_rows', 'mall_coupon_issue_batch_wide_sum')]:
+        value = lab.value(payload, metric)
+        lab.require(value is not None and value >= 0 and value.is_integer(), 'Missing measurement ' + key)
+        result[key] = int(value)
+    for key, step in [('auth_us', 'revocation'), ('jwt_us', 'verify')]:
+        elapsed = lab.value(payload, f'mall_auth_claim_{step}_seconds_sum')
+        lab.require(elapsed is not None and elapsed >= 0, 'Missing timing ' + key)
+        result[key] = round(elapsed * 1000000)
+    return result
+
+
+def verify_auth(delta, expected, wait, width):
+    lab.require(delta['auth_checks'] == delta['jwt_checks'] == delta['auth_keys'] == expected
+                and 0 <= delta['auth_calls'] <= expected <= delta['auth_calls'] * (16 if wait else 1)
+                and min(delta['auth_us'], delta['jwt_us']) >= 0, 'Mismatched verification or revocation population')
+    large = delta['large_calls']
+    lab.require(0 <= large <= delta['admission_count'] and 65 * large <= delta['large_rows'] <= width * large
+                and 0 <= expected - delta['large_rows'] <= (delta['admission_count'] - large) * 64,
+                'Inconsistent admission width distribution')
 
 
 def producer_option(millis):
@@ -599,6 +637,7 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.combined-preflight=' + str(self.preflight_mode == 'combined').lower())
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
+            options.append('--mall.coupon.issue.revocation-wait-us=' + str(self.data['revocation_wait_us']))
             options.append(view_option(self.data['issuer_view']))
             options.append(producer_option(self.data['issuer_producer_ms']))
             options += routing_options(self.data['issuer_span'])
@@ -619,6 +658,7 @@ class ThreadExperiment(claims.ClaimRunner):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            counters.update(auth_counters(coupon, self.data['revocation_wait_us']))
             counters.update(dispatch_counters(coupon, True))
             self.data['issuer_bound_producer_ms'] = verify_producer(coupon, self.data['issuer_producer_ms'])
             counters.update(publisher_counters(coupon))
@@ -697,6 +737,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             if passed:
                 row['http_boundary'] = http_boundary(row, driver['samples'])
+                if not row['failures']:
+                    verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch)
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
                 groups = row['delta']['admission_count']

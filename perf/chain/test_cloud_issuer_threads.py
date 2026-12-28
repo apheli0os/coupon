@@ -273,12 +273,54 @@ class ThreadComparisonTest(unittest.TestCase):
         samples = [(1, 1, 6, 'a'), (2, 3, 13, 'b')]
         self.assertEqual(driver.http_boundary(row, samples), dict(
             count=2, client_total_ms=15, client_mean_ms=7.5, servlet_total_ms=12.5, servlet_mean_ms=6.25, difference_ms=1.25))
+        row['writes'] = dict(connections=dict(fresh=dict(total_write_us=1000, count=1),
+                                               reused=dict(total_write_us=500, count=1)))
+        measured = driver.http_boundary(row, samples)
+        self.assertEqual(measured['write_ms'], 0.75)
+        self.assertEqual(measured['remaining_ms'], 0.5)
         timer['total_ms'] = 16
         self.assertEqual(driver.http_boundary(row, samples)['difference_ms'], -0.5)
         for change in [dict(timers={}), dict(failures={'timeout': 1}), dict(accepted=1)]:
             self.assertIsNone(driver.http_boundary(dict(row, **change), samples))
         timer['count'] = 1
         self.assertIsNone(driver.http_boundary(row, samples))
+
+    def test_revocation_pair_preserves_individual_identity_checks_and_the_admission_width(self):
+        env = dict(ISSUER_CONTROL='revocation', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                self.assertEqual(runner.data['revocation_wait_us'], 0 if reference else 1000)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.revocation-wait-us=1000'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.revocation-wait-us=0'})
+
+    def test_a_group_is_not_a_buyer_and_wide_calls_count_real_keys(self):
+        payload = """mall_auth_claim_wait_us 1000
+mall_auth_claim_revocation_seconds_count 130
+mall_auth_claim_verify_seconds_count 130
+mall_auth_claim_lookup_size_count 50
+mall_auth_claim_lookup_size_sum 130
+mall_coupon_issue_batch_wide_count{threshold="64"} 1
+mall_coupon_issue_batch_wide_sum{threshold="64"} 100
+mall_auth_claim_revocation_seconds_sum 0.22
+mall_auth_claim_verify_seconds_sum 0.02"""
+        delta = driver.auth_counters(payload, 1000)
+        delta.update(admission_count=2)
+        driver.verify_auth(delta, 130, 1000, 128)
+        self.assertEqual(delta['auth_us'], 220000)
+        for k in ['jwt_checks', 'auth_checks', 'auth_calls', 'auth_keys', 'large_calls', 'large_rows']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_auth(dict(delta, **{k: 0}), 130, 1000, 128)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(delta, 130, 0, 128)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(delta, 130, 1000, 64)
+        with self.assertRaises(RuntimeError):
+            driver.auth_counters(payload, 0)
 
     def test_bucket_view_changes_neither_routing_nor_locking_mode(self):
         env = dict(ISSUER_CONTROL='view', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
@@ -359,7 +401,7 @@ class ThreadComparisonTest(unittest.TestCase):
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, issuer_view=False, issuer_span=0, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, revocation_wait_us=1000, issuer_view=False, issuer_span=0, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,

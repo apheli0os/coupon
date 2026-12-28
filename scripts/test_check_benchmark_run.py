@@ -11,7 +11,7 @@ class BenchmarkProofTest(unittest.TestCase):
         self.run = dict(event='workflow_dispatch', head_repository=dict(full_name='team/store'),
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
-        self.data = dict(revision=self.revision, buckets=1, issuer_view=False, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
+        self.data = dict(revision=self.revision, revocation_wait_us=1000, buckets=1, issuer_view=False, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
                              partition_bytes=[10000] * 8, bytes_per_replica=80000, total_bytes=240000),
@@ -26,6 +26,8 @@ class BenchmarkProofTest(unittest.TestCase):
             self.data['stages'].append(dict(kind=kind, seconds=duration, rate=2000, qualified=True, bucket_counts=[],
                                             admission_before=dict(threads=128), admission_after=dict(threads=128),
                                             client_limit=1536, delta=dict(dispatch_created=n, dispatch_decoded=0,
+                                                                         auth_keys=n, jwt_checks=n, auth_checks=n, auth_calls=n//2,
+                                                                         auth_us=n, jwt_us=n, large_calls=0, large_rows=0,
                                                                          admission_sum=n, admission_count=n//40,
                                                                          delivery_reads=n, snapshot_verified=n, snapshot_decoded=0,
                                                                          publisher_queued=n, publisher_started=n,
@@ -44,6 +46,13 @@ class BenchmarkProofTest(unittest.TestCase):
                          ('head_repository', dict(full_name='outside/store'))]:
             with self.assertRaises(ValueError):
                 validate({**self.run, key: bad}, *args)
+
+    def test_rejects_missing_checks_or_unexercised_group_reads(self):
+        for key in ['auth_checks', 'jwt_checks', 'auth_calls', 'auth_keys', 'large_rows', 'large_calls']:
+            invalid = deepcopy(self.data)
+            invalid['stages'][1]['delta'][key] = 1
+            with self.assertRaises(ValueError):
+                verify_sample(invalid, self.revision, 2000)
 
     def test_wait_must_match_the_selected_candidate_and_have_runtime_observations(self):
         enabled = dict(self.data, linger_ms=12, qualified_waits=40)

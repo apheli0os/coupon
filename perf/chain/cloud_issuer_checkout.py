@@ -47,6 +47,7 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.combined-preflight=' + str(self.data['preflight_mode'] == 'combined').lower()]
             if self.data.get('issuer_sql') == 'issued':
                 width, threads = self.data['issuer_profile'].split('x')
+                base.append('--mall.coupon.issue.revocation-wait-us=1000')
                 base.append(issuer.view_option(self.data.get('issuer_view', False)))
                 base.append(issuer.producer_option(issuer.ISSUER_PRODUCER_WAIT))
                 base += issuer.routing_options(self.data.get('issuer_span', 0))

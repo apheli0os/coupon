@@ -7,7 +7,7 @@ from check_issuer_pair import check_arm, compare
 class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
-        self.data = dict(revision=self.sha, buckets=1, issuer_view=False, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
+        self.data = dict(revision=self.sha, revocation_wait_us=1000, buckets=1, issuer_view=False, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,

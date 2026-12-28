@@ -10,7 +10,7 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
     require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
@@ -20,6 +20,8 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(data['issuer_span'] == span, 'Unexpected partition block width')
     require(data.get('issuer_bound_producer_ms') == data.get('issuer_producer_ms') == (5 if control == 'producer' else 20),
             'Incorrect producer delay')
+    require(data.get('revocation_wait_us') == (0 if control == 'revocation' else 1000),
+            'Incorrect revocation setting')
     expected = 'none' if control == 'compression' else 'lz4'
     require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
     initial = 128 if control == 'heap' else 384
@@ -63,7 +65,12 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
                 and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
                 'Unexpected client or server limits')
-        if comparison == 'width' and row.get('qualified'):
+        if comparison == 'revocation' and row.get('qualified'):
+            checks = row['delta']
+            require(checks['auth_keys'] == checks['auth_checks'] == checks['jwt_checks'] == n
+                    and 0 < checks['auth_calls'] <= n <= checks['auth_calls'] * (1 if reference else 16),
+                    'Missing revocation evidence')
+        if comparison in ('width', 'revocation') and row.get('qualified'):
             boundary = row.get('http_boundary') or {}
             require(boundary.get('count') == row['accepted'] > 0, 'Incomplete end-to-end timing evidence')
         timeline = row['timeline']

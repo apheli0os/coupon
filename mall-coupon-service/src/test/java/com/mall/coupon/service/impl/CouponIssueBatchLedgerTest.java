@@ -354,6 +354,23 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void wideAdmissionEvidenceCountsOnlyBatchesThatNeededMoreThanSixtyFourSlots() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var metrics = new CouponIssueMetrics(meters);
+            for (int size : List.of(1, 64, 65, 128)) {
+                metrics.admissionBatch(size);
+            }
+            var wide = meters.get("mall.coupon.issue.batch.wide").tag("threshold", "64").summary();
+            assertEquals(2, wide.count());
+            assertEquals(193, wide.totalAmount());
+            assertEquals(4, meters.get("mall.coupon.issue.batch.size").tag("phase", "admission").summary().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
     void directViewOnlySkipsOrdinalsWhenNoBuyerHasHistoryUnderTheBucketLock() {
         var store = enablePreflight();
         var buckets = twoBuckets(ledger);

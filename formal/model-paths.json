@@ -10,6 +10,9 @@
     ]
   },
   "mall-common/src/main/resources/lua": {
+    "jwt_revocation_batch.lua": [
+      "ClaimRevocationChecks"
+    ],
     "coupon_claim.lua": [
       "CouponClaimRecovery",
       "CouponLifecycle"
@@ -139,7 +142,11 @@
     "config/ServiceReadinessDrain.java": [
       "OrderReadinessDrain"
     ],
+    "interceptor/ClaimRevocationChecks.java": [
+      "ClaimRevocationChecks"
+    ],
     "interceptor/UserContextInterceptor.java": [
+      "ClaimRevocationChecks",
       "PostingReadSignal"
     ],
     "util/IdGenerator.java": [

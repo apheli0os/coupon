@@ -9,13 +9,18 @@ import com.mall.common.exception.BizException;
 import com.mall.common.util.JwtUtil;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.redisson.api.RedissonClient;
+import org.redisson.config.Config;
+import org.redisson.spring.data.connection.RedissonConnectionFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.web.servlet.HandlerMapping;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -124,6 +129,58 @@ class UserContextInterceptorTest {
 
         assertTrue(interceptor.preHandle(request, new MockHttpServletResponse(), new Object()));
         assertNull(UserContext.get());
+    }
+
+    @Test
+    void onlyTheClaimPostUsesTheConfiguredStandaloneRedisCohort() {
+        ObjectProvider<StringRedisTemplate> provider = mock();
+        StringRedisTemplate redis = mock();
+        when(provider.getIfAvailable()).thenReturn(redis);
+        when(provider.getObject()).thenReturn(redis);
+        when(redis.getConnectionFactory()).thenReturn(mock(RedissonConnectionFactory.class));
+        ObjectProvider<RedissonClient> clients = mock();
+        RedissonClient client = mock();
+        when(clients.getIfUnique()).thenReturn(client);
+        Config config = new Config();
+        config.useSingleServer();
+        when(client.getConfig()).thenReturn(config);
+        var interceptor = new UserContextInterceptor(jwtUtil, internalKey, provider);
+        var meters = new SimpleMeterRegistry();
+        try {
+            interceptor.configureClaimChecks(1000, meters, clients);
+            var req = new MockHttpServletRequest("POST", "/api/coupon/claim/1/requests");
+            req.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/api/coupon/claim/{templateId}/requests");
+            var token = jwtUtil.generateToken(19L, "alice");
+            String key = RedisKey.jwtBlacklist(jwtUtil.parseJti(token));
+            req.addHeader(JwtUtil.HEADER, JwtUtil.PREFIX + token);
+            when(redis.hasKey(key)).thenReturn(false).thenReturn(true).thenReturn(null).thenReturn(false);
+            assertTrue(interceptor.preHandle(req, new MockHttpServletResponse(), this));
+            assertEquals(19L, UserContext.get());
+            var response = new MockHttpServletResponse();
+            assertThrows(BizException.class, () -> interceptor.preHandle(req, response, this));
+            assertEquals(401, response.getStatus());
+            assertNull(UserContext.get());
+            assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class,
+                    () -> interceptor.preHandle(req, new MockHttpServletResponse(), this)).getCode());
+            assertNull(UserContext.get());
+            req.setMethod("GET");
+            assertTrue(interceptor.preHandle(req, new MockHttpServletResponse(), this));
+            assertEquals(1000, meters.get("mall.auth.claim.wait.us").gauge().value());
+            assertEquals(3, meters.get("mall.auth.claim.verify").timer().count());
+            assertEquals(3, meters.get("mall.auth.claim.revocation").timer().count());
+        } finally {
+            meters.close();
+        }
+        var fallback = new SimpleMeterRegistry();
+        try {
+            var cluster = new Config();
+            cluster.useClusterServers();
+            when(client.getConfig()).thenReturn(cluster);
+            interceptor.configureClaimChecks(1000, fallback, clients);
+            assertEquals(0, fallback.get("mall.auth.claim.wait.us").gauge().value());
+        } finally {
+            fallback.close();
+        }
     }
 
     @Test

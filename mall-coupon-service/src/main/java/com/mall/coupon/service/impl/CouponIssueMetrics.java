@@ -26,6 +26,7 @@ public final class CouponIssueMetrics {
     private final Map<Anomaly, Counter> clockAnomalies = new EnumMap<>(Anomaly.class);
     private final DistributionSummary admissionBatches;
     private final DistributionSummary deliveryBatches;
+    private final DistributionSummary wideAdmissions;
     private volatile long pending = -1;
     private volatile long oldest = -1;
     private volatile long rawOldest = -1;
@@ -34,6 +35,7 @@ public final class CouponIssueMetrics {
     private volatile long sampledAt;
 
     public CouponIssueMetrics(MeterRegistry registry) {
+        wideAdmissions = registry.summary("mall.coupon.issue.batch.wide", "threshold", "64");
         admissionBatches = registry.summary("mall.coupon.issue.batch.size", "phase", "admission");
         deliveryBatches = registry.summary("mall.coupon.issue.batch.size", "phase", "delivery");
         Gauge.builder("mall.coupon.issue.pending", this, view -> view.pending).register(registry);
@@ -79,6 +81,9 @@ public final class CouponIssueMetrics {
 
     void admissionBatch(int size) {
         admissionBatches.record(size);
+        if (size > 64) {
+            wideAdmissions.record(size);
+        }
     }
 
     void deliveryBatch(int size) {
