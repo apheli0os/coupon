@@ -286,6 +286,16 @@ test('only the wide claim experiment can use the high rates with disjoint cohort
   assert.ok(first + 16 * cohortStride < 809000000);
 });
 
+test('paired connections balance both inventory buckets within each eight arrivals', async () => {
+  const { assignedPool, connectionTrial } = require('./cloud-claims.cjs');
+  for (let start = 0; start < 1536; start += 8) {
+    const counts = [0, 0, 0, 0];
+    for (let n = start; n < start + 8; n++) counts[assignedPool(n) * 2 + n % 2]++;
+    assert.deepEqual(counts, [2, 2, 2, 2]);
+  }
+  await assert.rejects(connectionTrial(), /unexpected_burst_host/);
+});
+
 test('the short burst is separate from the sustained cohorts', async () => {
   const run = async () => ({ writes: {} });
   const publish = async () => {};

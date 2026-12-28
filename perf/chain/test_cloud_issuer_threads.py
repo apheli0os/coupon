@@ -520,7 +520,30 @@ mall_auth_claim_verify_seconds_sum 0.02"""
                 driver.configure_target(runner, target, 12)
                 options.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
             self.assertFalse(options[0] - options[1])
-            self.assertEqual(options[1] - options[0], {'--server.tomcat.accept-count=1536'})
+            extras = options[1] - options[0]
+            self.assertIn('--server.tomcat.accept-count=1536', extras)
+            self.assertIn('--server.tomcat.accesslog.enabled=true', extras)
+            self.assertTrue(all(v.startswith('--server.tomcat.') for v in extras))
+
+    def test_socket_trace_pairs_by_index_and_preserves_clock_residuals(self):
+        logs = driver.timing_map(['- 10 11 200', '1 1004 1008 200', '0 1002 1006 202'], 2)
+        reply = dict(epoch=1000, samples=[[10, 0, 7, '11'], [11, 1, 10, '12']],
+                     trial=dict(connected=768, timings=[[0, 0, 2500], [0, 2, 500]], prepare_ms=15),
+                     issue_times={10: (1004, 1020), 11: (1005, 1700)})
+        result = driver.connection_evidence(reply, logs)['arms']
+        self.assertEqual(1, result['cold']['timely'])
+        self.assertEqual(-0.5, result['opened']['ms']['write_to_parse']['mean'])
+        self.assertEqual(4, result['reused']['ms']['service']['mean'])
+        self.assertEqual(2, result['reused']['ms']['response']['mean'])
+        self.assertEqual(8, result['cold']['ms']['http']['mean'])
+        for bad in (['0 1 2 200'] * 2, ['1 1 2 500'], ['2 1 2 202'], ['1 2 1 200']):
+            with self.assertRaises(RuntimeError):
+                driver.timing_map(bad, 2)
+        with self.assertRaises(RuntimeError):
+            driver.connection_evidence(reply, {0: (1002, 1006)})
+        reply['trial']['timings'][0][1] = 1
+        with self.assertRaises(RuntimeError):
+            driver.connection_evidence(reply, logs)
 
     def test_burst_is_bounded_and_cannot_count_as_sustained(self):
         self.assertNotIn(10000, driver.FAST_TARGETS)

@@ -146,6 +146,9 @@ def reconcile(first, row, driver, entries):
     if any(by_user.get(user) != int(key) for user, key in receipts.items()):
         return False
     start = driver['epoch']
+    if row.get('rate') == BURST_TARGET:
+        driver['issue_times'] = {
+            user: (a, d) for user, _, a, d in entries if first <= user < first + WIDE_CLIENT}
     if row.get('rate'):
         row.update(schedule_evidence(first, row['rate'], entries, start))
     row['registered_pending_peak'] = registration_pressure(entries)

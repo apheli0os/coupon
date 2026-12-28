@@ -30,9 +30,10 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
-function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite) {
+function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite, trial = null) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
+  if (trial && trial.index !== null) headers['X-Bench-Index'] = String(trial.index);
   const payload = body && JSON.stringify(body);
   if (payload) {
     headers['Content-Type'] = 'application/json';
@@ -40,7 +41,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
   }
   return new Promise((resolve, reject) => {
     let responseStarted = false;
-    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent,
+    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent: trial?.agent ?? agent,
       signal: AbortSignal.timeout(3000) }, res => {
       responseStarted = true;
       let text = '';
@@ -58,7 +59,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
-    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true));
+    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true, req.socket));
     req.end(payload);
   });
 }

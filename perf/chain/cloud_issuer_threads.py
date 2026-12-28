@@ -55,6 +55,65 @@ def stop_client(process):
         lab.stop_app(process)
 
 
+def timing_map(lines, size):
+    result = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 4 or fields[0] == '-':
+            continue
+        lab.require(all(word.isdecimal() for word in fields), 'Invalid listener observation')
+        index, begin, end, status = map(int, fields)
+        lab.require(0 <= index < size and index not in result and begin <= end and status in (200, 202),
+                    'Unmatched listener observation')
+        result[index] = begin, end
+    return result
+
+
+def connection_evidence(driver, timings):
+    trial = driver['trial']
+    cohort = driver['samples'][:claims.WIDE_CLIENT]
+    lab.require(trial['connected'] == claims.WIDE_CLIENT // 2 and len(timings) == len(cohort)
+                and len(trial['timings']) == len(cohort), 'Incomplete paired connection cohort')
+    groups = {name: [] for name in ('cold', 'warm', 'opened', 'preconnected', 'reused')}
+    for index, (user, sent, finished, claim) in enumerate(cohort):
+        arm, route, us = trial['timings'][index]
+        begin, end = timings[index]
+        first, last = begin - driver['epoch'], end - driver['epoch']
+        lab.require(arm == ((index >> 1) ^ (index >> 2)) & 1 and route in (arm, 2)
+                    and type(us) is int and us >= 0 and claim and 0 <= sent <= finished,
+                    'Invalid paired connection trace')
+        admit, delivered = driver['issue_times'][user]
+        write = us / 1000
+        sample = dict(write=write, write_to_parse=first - sent - write, service=last - first,
+                      response=finished - last, http=finished - sent, parse_to_register=admit - begin,
+                      register_to_confirm=delivered - admit, confirmation=delivered - driver['epoch'] - sent)
+        groups[('cold', 'warm')[arm]].append(sample)
+        groups[('opened', 'preconnected', 'reused')[route]].append(sample)
+    result = {}
+    for name, samples in groups.items():
+        if not samples:
+            continue
+        values = {}
+        for key in samples[0]:
+            measured = [item[key] for item in samples]
+            values[key] = dict(claims.quantiles(measured), mean=round(sum(measured) / len(measured), 3),
+                               negative=sum(t < 0 for t in measured))
+        result[name] = dict(count=len(samples), timely=sum(s['confirmation'] <= 500 for s in samples), ms=values)
+    return dict(arms=result, connected=trial['connected'], prepare_ms=round(trial['prepare_ms'], 3))
+
+
+def read_connection_log(folder, driver):
+    count = min(claims.WIDE_CLIENT, len(driver['samples']))
+    path = folder / 'burst.log'
+    for _ in range(30):
+        if path.is_file():
+            logs = timing_map(path.read_text(encoding='utf8').splitlines(), count)
+            if len(logs) == count:
+                return connection_evidence(driver, logs)
+        time.sleep(0.1)
+    raise RuntimeError('Missing parsed burst observations')
+
+
 def listener_capacity(lines, port, ceiling):
     listeners = [line.split() for line in lines.splitlines() if line.split()[:1] == ['LISTEN']]
     matching = [row for row in listeners if len(row) >= 5 and row[3].endswith(f':{port}')]
@@ -711,6 +770,11 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.issue.revocation-wait-us=' + str(self.data['revocation_wait_us']))
             if self.data.get('burst_only'):
                 options.append(f'--server.tomcat.accept-count={claims.WIDE_CLIENT}')
+                options.extend(['--server.tomcat.accesslog.enabled=true',
+                                '--server.tomcat.accesslog.directory=' + str(self.directory),
+                                '--server.tomcat.accesslog.rotate=false',
+                                '--server.tomcat.accesslog.prefix=burst', '--server.tomcat.accesslog.suffix=.log',
+                                '--server.tomcat.accesslog.pattern=%{X-Bench-Index}i %{begin:msec}t %{end:msec}t %s'])
             if 'combine_wallets' in self.data:
                 options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
@@ -860,6 +924,8 @@ class ThreadExperiment(claims.ClaimRunner):
         passed = super().audit_claims(row, first, driver, template)
         if self.pacing:
             record_writes(row, driver, self.pacing)
+        if passed and row['rate'] == claims.BURST_TARGET and not row['failures']:
+            row['connections'] = read_connection_log(self.directory, driver)
         if self.data.get('issuer_target'):
             if passed:
                 row['http_boundary'] = http_boundary(row, driver['samples'])

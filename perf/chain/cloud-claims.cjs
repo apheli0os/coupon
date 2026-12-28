@@ -93,10 +93,12 @@ async function drive(first, rate, seconds, template, send, now = () => performan
         Math.floor((end - time) * 1000), reused ? 1 : 0]);
     }
     writes.observed++;
+    const micros = Math.round(elapsed * 1000);
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
     writes.end_margin_us = Math.floor((end - time) * 1000);
     writes.max_delay_us = Math.max(writes.max_delay_us, Math.ceil((time - due) * 1000));
+    return micros;
   }
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const due = start + index * 1000 / rate;
@@ -166,6 +168,53 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
+function assignedPool(index) {
+  return ((index >> 1) ^ (index >> 2)) & 1;
+}
+
+async function connectionTrial() {
+  if (port !== 23181 || process.env.CLAIM_BURST !== 'true' || process.env.CLAIM_DIRECT !== 'true'
+      || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.GITHUB_ACTIONS !== 'true') {
+    throw new Error('unexpected_burst_host');
+  }
+  const http = require('node:http');
+  const net = require('node:net');
+  const { once } = require('node:events');
+  const known = new WeakSet();
+  const idle = [];
+  const pools = [0, 1].map(() => new http.Agent({ keepAlive: true, maxSockets: 1536, maxFreeSockets: 768 }));
+  const dispose = () => {
+    for (const socket of idle) socket.destroy();
+    for (const pool of pools) pool.destroy();
+  };
+  const connect = pools[1].createConnection.bind(pools[1]);
+  pools[1].createConnection = (...args) => idle.shift() ?? connect(...args);
+  const start = performance.now();
+  try {
+    for (let i = 0; i < 24; i++) {
+      await Promise.all(Array.from({ length: 32 }, async () => {
+        const socket = net.createConnection({ host: '127.0.0.1', port });
+        idle.push(socket);
+        known.add(socket);
+        socket.on('error', () => socket.destroy());
+        await once(socket, 'connect', { signal: AbortSignal.timeout(3000) });
+      }));
+    }
+    if (idle.some(s => !s.writable || s.destroyed)) throw new Error('lost_preconnection');
+    const timings = [];
+    const result = { connected: idle.length, prepare_ms: performance.now() - start, timings };
+    return { dispose, result, trial(index) {
+      const assigned = assignedPool(index);
+      return { agent: pools[assigned], index: index < 1536 ? index : null, record(socket, reused, micros) {
+        if (index < 1536) timings[index] = [assigned, reused ? 2 : Number(known.has(socket)), micros];
+      } };
+    } };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
 async function measure(first, rate, seconds) {
   const wide = process.env.CLAIM_CAPACITY_RUN === 'true';
   if (wide && process.env.CHECKOUT_SCALE !== 'true') throw new Error('socket_budget');
@@ -202,9 +251,20 @@ async function measure(first, rate, seconds) {
   const preparing = performance.now();
   const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
   const prepared = performance.now() - preparing;
-  const result = await drive(first, rate, seconds, templates,
-    (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
-    undefined, undefined, undefined, wide, pacing, process.argv[2] === '--session' ? idleSockets : null);
+  const trial = rate === 10000 ? await connectionTrial() : null;
+  const send = (user, path, key, written) => {
+    const arm = trial?.trial(user - first);
+    const record = arm ? (reused, socket) => arm.record(socket, reused, written(reused)) : written;
+    return request(identity(user), path, 'POST', key, null, observe, record, arm);
+  };
+  let result;
+  try {
+    result = await drive(first, rate, seconds, templates, send, undefined, undefined, undefined,
+      wide, pacing, process.argv[2] === '--session' ? idleSockets : null);
+    if (trial) result.trial = trial.result;
+  } finally {
+    trial?.dispose();
+  }
   if (pacing) {
     result.writes.prepared_buyers = rate * seconds;
     result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
@@ -295,4 +355,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
