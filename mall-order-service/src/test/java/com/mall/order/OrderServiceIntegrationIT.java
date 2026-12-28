@@ -1024,6 +1024,9 @@ class OrderServiceIntegrationIT {
         assertEquals(0, BigDecimal.ZERO.compareTo(created1.getDiscountAmount()));
         assertEquals(0, new BigDecimal("5999.00").compareTo(created1.getPayAmount()));
 
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryByOrderId("ORD-IT-1", userId));
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryResult(actId, userId, "ORD-IT-1"));
+        assertNull(orderService.queryByOrderId("ORD-IT-1", userId + 1));
         assertEquals(1, orderMapper.applyCoupon(
                 "ORD-IT-1", userId, 777L, new BigDecimal("200.00"), new BigDecimal("5799.00")));
         assertEquals(0, orderMapper.applyCoupon(
@@ -1059,6 +1062,8 @@ class OrderServiceIntegrationIT {
         assertEquals("ORD-IT-2", orderService.queryResult(actId, userId, "ORD-IT-2").getOrderId());
         assertNull(orderService.queryResult(actId, userId + 1, "ORD-IT-2"));
         assertNull(orderService.queryResult(actId + 1, userId, "ORD-IT-2"));
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryResult(actId, userId, "ORD-IT-1"));
+        assertEquals(1, orderService.queryResult(actId, userId, "ORD-IT-1").getStockRestored());
         assertEquals(2, orderMapper.selectById("ORD-IT-1").getStatus());
     }
 

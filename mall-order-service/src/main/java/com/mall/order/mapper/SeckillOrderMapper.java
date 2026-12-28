@@ -1,6 +1,7 @@
 package com.mall.order.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.mall.common.message.OrderQueryResult;
 import com.mall.order.domain.dto.CheckoutOrderView;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.OrderSweepPage;
@@ -102,6 +103,18 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("SELECT * FROM seckill_order WHERE activity_id = #{activityId} AND user_id = #{userId} " +
             "ORDER BY status ASC, create_time DESC LIMIT 1")
     SeckillOrder findByActivityAndUser(@Param("activityId") Long activityId, @Param("userId") Long userId);
+
+    String OWNED_RESULT = "SELECT order_id AS orderId, user_id AS userId, status, stock_restored AS stockRestored, "
+            + "product_code AS productCode, merchant_id AS merchantId, product_name AS productName, "
+            + "total_amount AS totalAmount, coupon_id AS couponId, discount_amount AS discountAmount, pay_amount AS payAmount "
+            + "FROM seckill_order WHERE user_id = #{userId} AND order_id = #{orderId}";
+
+    @Select(OWNED_RESULT)
+    OrderQueryResult readOwnedResult(@Param("orderId") String orderId, @Param("userId") long userId);
+
+    @Select(OWNED_RESULT + " AND activity_id = #{activityId}")
+    OrderQueryResult readReceiptResult(@Param("activityId") Long activityId, @Param("userId") Long userId,
+                                       @Param("orderId") String orderId);
 
     @Select("SELECT * FROM seckill_order WHERE user_id = #{userId} AND order_id = #{orderId} AND activity_id = #{activityId}")
     SeckillOrder findByReceipt(@Param("activityId") Long activityId, @Param("userId") Long userId,

@@ -270,6 +270,25 @@ class EverydayCheckoutPathOptimizationTest {
     }
 
     @Test
+    void receiptAndOwnedViewsMatchFullRowsAcrossStatesAndKeepPriceFallback() {
+        var service = orderService(mock(LocalPayments.class), mock(CouponFeignClient.class), new MockEnvironment());
+        for (int status = 0; status <= 3; status++) {
+            String id = "read-" + status;
+            insertOpenOrder(id, 7, status == 0 ? null : 501L, status == 0 ? null : PAY);
+            db.update("UPDATE seckill_order SET status=?, stock_restored=? WHERE order_id=?", status, status == 2 ? 1 : 0, id);
+            var expected = service.queryByOrderId(id, null);
+            assertEquals(status == 0 ? TOTAL : PAY, expected.getPayAmount());
+            dialect.reset();
+            assertEquals(expected, service.queryByOrderId(id, 7L));
+            assertEquals(expected, service.queryResult(2001L, 7L, id));
+            assertEquals(2, dialect.count());
+            assertNull(orders.readReceiptResult(2002L, 7L, id));
+            assertNull(orders.readReceiptResult(2001L, 8L, id));
+            assertNull(orders.readOwnedResult(id, 8L));
+        }
+    }
+
+    @Test
     void deferredCaptureComparisonProvesSqlAndCommitReductionsAcrossAllThreeModes() {
         var baselineTx = paymentTx(new MockEnvironment());
         var combinedTx = paymentTx(new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true"));

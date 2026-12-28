@@ -470,6 +470,26 @@ class OrderShardedOptimizationTest {
     }
 
     @Test
+    void narrowOrderReadsKeepTheExactBuyerAndSinglePhysicalShard() {
+        insertOpenOrder("view", 1, 501L, PAY);
+        insertOpenOrder("view", 5, 502L, PAY);
+        clearLogs();
+        var a = orders.readReceiptResult(2001L, 1L, "view");
+        assertEquals(501L, a.getCouponId());
+        assertEquals(PAY, a.getPayAmount());
+        assertEquals(1, RecordingH2Driver.statements(url0).size());
+        assertTrue(RecordingH2Driver.statements(url1).isEmpty());
+        clearLogs();
+        var b = orders.readOwnedResult("view", 5);
+        assertEquals(502L, b.getCouponId());
+        assertEquals(5L, b.getUserId());
+        assertEquals(1, RecordingH2Driver.statements(url1).size());
+        assertTrue(RecordingH2Driver.statements(url0).isEmpty());
+        assertNull(orders.readReceiptResult(2002L, 5L, "view"));
+        assertNull(orders.readOwnedResult("view", 9));
+    }
+
+    @Test
     void fullOutboxPageCanLockAndAcknowledgeAcrossShards() {
         var sent = java.util.stream.IntStream.range(0, 512).mapToObj(i -> {
             var order = new SeckillOrder();
