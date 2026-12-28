@@ -125,7 +125,7 @@ def admission_width(batch, threads):
 
 
 def http_boundary(row, samples):
-    timer = row['timers'].get('http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200')
+    timer = row['timers'].get(claims.CLAIM_HTTP_TIMER)
     count = len(samples)
     if not count or row['failures'] or not timer or timer['count'] != count or row['accepted'] != count:
         return None

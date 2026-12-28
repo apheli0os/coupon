@@ -254,6 +254,18 @@ class ThreadComparisonTest(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             driver.admission_width(batch, threads)
 
+    def test_only_the_first_warmup_can_bind_a_new_timer_to_an_exact_request_count(self):
+        key = claims.CLAIM_HTTP_TIMER
+        end = {key: dict(count=600, sum=3.25)}
+        timer = claims.stage_timers({}, end, True, 600)[key]
+        self.assertEqual(timer, dict(count=600, total_ms=3250, mean_ms=5.417, first_snapshot=True))
+        for before, fresh, n in [({}, False, 600), ({}, True, 599), ({key: {}}, True, 600)]:
+            self.assertNotIn(key, claims.stage_timers(before, end, fresh, n))
+        for invalid in (None, -1, float('nan'), float('inf')):
+            self.assertNotIn(key, claims.stage_timers({}, {key: dict(count=600, sum=invalid)}, True, 600))
+        known = claims.stage_timers({key: dict(count=500, sum=2.5)}, end, True, 100)
+        self.assertEqual(known[key], dict(count=100, total_ms=750, mean_ms=7.5))
+
     def test_http_difference_compares_the_same_receipts_without_clipping_negative_values(self):
         key = 'http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200'
         timer = dict(count=2, total_ms=12.5)
