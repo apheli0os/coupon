@@ -302,6 +302,15 @@ def ledger_evidence(row, prepared):
 ACTIVITY_REASONS = ('local', 'reserve', 'both')
 
 
+def claim_pressure(payload):
+    result = {}
+    for reason in ('sentinel_rejected', 'admission_overflow', 'admission_timeout', 'throttled'):
+        value = lab.value(payload, 'mall_coupon_issue_operations_total', f'outcome="{reason}"')
+        require(value is not None and value.is_integer() and value >= 0, 'Missing coupon admission counter')
+        result['claim_' + reason] = int(value)
+    return result
+
+
 def activity_counters(payload):
     result = {}
     for reason in ACTIVITY_REASONS:
@@ -769,6 +778,8 @@ class PathRunner(lab.Runner):
             return {}
         mode = 'prepared' if self.data.get('prepared_ledger') else 'mapper'
         counts = cloud_claims.ledger_measurements(payload, mode)
+        if self.time_admission:
+            counts.update(claim_pressure(payload))
         bound = cloud_claims.verify_wallet_arm(payload, self.data['prepared_wallet'])
         if bound is not None:
             counts['wallet_bound'] = int(bound)
@@ -868,7 +879,7 @@ class PathRunner(lab.Runner):
         try:
             super().run()
         except RuntimeError:
-            if self.prebound and self.data.get('measurement_valid') is False:
+            if self.data.get('measurement_valid') is False:
                 cloud_expiry.observe_returns(self)
             raise
         cloud_expiry.observe_returns(self)

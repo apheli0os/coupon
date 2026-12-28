@@ -91,6 +91,7 @@ def observe_returns(runner):
     rows = [r for r in runner.data['stages'] if r['final_counts']['orders'] > r['verified_payments']]
     if not rows:
         return
+    qualified = runner.data.get('passed') is True and runner.data.get('measurement_valid') is True
     runner.data['passed'] = False
     runner.phase('unpaid orders past the payment deadline')
     targets = []
@@ -116,7 +117,7 @@ def observe_returns(runner):
                 pending.append((row, expected, locked, due))
         runner.save()
         if not pending:
-            runner.data['passed'] = True
+            runner.data['passed'] = qualified
             runner.phase('unpaid recovery verified')
             return
         require(time.monotonic() < finish, 'Unconfirmed cancellation, stock, coupon or payment after deadline')

@@ -606,6 +606,35 @@ class PathTests(unittest.TestCase):
                 runner.check_bound_receipts(prepared, 510000000, 1)
             db.rollback()
 
+    def test_invalid_measurement_preserves_failure_and_recovers_unpaid_orders_for_both_checkout_arms(self):
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-node', second)
+            runner.data.update(measurement_valid=False, passed=False)
+            with patch.object(lab.Runner, 'run', side_effect=RuntimeError('No verified measurement')), \
+                    patch.object(paths.cloud_expiry, 'observe_returns') as recover:
+                with self.assertRaisesRegex(RuntimeError, 'No verified measurement'):
+                    runner.run()
+                recover.assert_called_once_with(runner)
+                self.assertFalse(runner.data['passed'])
+
+    def test_partial_startup_with_no_closed_cohort_does_not_enter_recovery(self):
+        runner = self.runner('gateway', 'checkout-node', False)
+        with patch.object(lab.Runner, 'run', side_effect=RuntimeError('preflight failed')), \
+                patch.object(paths.cloud_expiry, 'observe_returns') as recover:
+            with self.assertRaisesRegex(RuntimeError, 'preflight failed'):
+                runner.run()
+            recover.assert_not_called()
+
+    def test_claim_pressure_distinguishes_sentinel_queue_timeout_and_overflow(self):
+        payload = '\n'.join(f'mall_coupon_issue_operations_total{{outcome="{reason}",}} {number}'
+                            for reason, number in (('sentinel_rejected', 1), ('admission_overflow', 2),
+                                                   ('admission_timeout', 3), ('throttled', 6)))
+        self.assertEqual(dict(claim_sentinel_rejected=1, claim_admission_overflow=2, claim_admission_timeout=3,
+                              claim_throttled=6), paths.claim_pressure(payload))
+        for invalid in ('', payload.replace(' 3', ' -1'), payload.replace(' 3', ' 1.5')):
+            with self.assertRaises(RuntimeError):
+                paths.claim_pressure(invalid)
+
     def test_failed_first_payment_probe_still_requires_unpaid_recovery_and_fails(self):
         runner = self.runner('gateway', 'checkout-charges', False)
         runner.data['measurement_valid'] = False
