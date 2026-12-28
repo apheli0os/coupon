@@ -134,6 +134,62 @@ class CouponWalletBatchWriterTest {
     }
 
     @Test
+    void oneDatabaseReadsBackBothTemplatesInOneWalletTransaction() throws Exception {
+        configure();
+        var a = template();
+        var b = template();
+        b.setId(12L);
+        var first = CouponIssueSnapshot.create(a, 12, 31, now);
+        var second = CouponIssueSnapshot.create(b, 12, 32, now);
+        when(result.next()).thenReturn(true, true, false);
+        when(result.getLong("id")).thenReturn(31L, 32L);
+        when(result.getLong("user_id")).thenReturn(12L);
+        when(result.getLong("template_id")).thenReturn(11L, 12L);
+        when(result.getObject("target", Integer.class)).thenReturn(first.getTarget());
+        when(result.getString("coupon_name")).thenReturn(first.getCouponName());
+        when(result.getObject("type", Integer.class)).thenReturn(first.getType());
+        when(result.getBigDecimal("discount_value")).thenReturn(first.getDiscountValue());
+        when(result.getObject("expire_time", LocalDateTime.class)).thenReturn(first.getExpireTime());
+        when(result.getObject("create_time", LocalDateTime.class)).thenReturn(now);
+        wallet.materializeTogether("single", List.of(first, second));
+        verify(statement).executeUpdate();
+        verify(select).executeQuery();
+        verify(connection).commit();
+        verify(statement).setLong(3, 11L);
+        verify(statement).setLong(18, 12L);
+    }
+
+    @Test
+    void rejectsAnotherDatabaseAndDuplicateIdsBeforeOpeningTheWalletTransaction() throws Exception {
+        configure();
+        var entry = CouponIssueSnapshot.create(template(), 12, 31, now);
+        assertThrows(DataIntegrityViolationException.class, () -> wallet.materializeTogether("other", List.of(entry)));
+        assertThrows(DataIntegrityViolationException.class, () -> wallet.materializeTogether("single", List.of(entry, entry)));
+        verify(source, never()).getConnection();
+    }
+
+    @Test
+    void aSingleDatabaseWithTwoTablesRollsBackAllOnTheLastOwnerConflict() throws Exception {
+        configure();
+        var grouped = org.mockito.Mockito.spy(new CouponIssueWallet(coupons, transactions, source));
+        java.util.function.LongFunction<?> route = user ->
+                new org.apache.shardingsphere.infra.datanode.DataNode("ds0", "wallet" + user % 2);
+        org.mockito.Mockito.doReturn(route).when(grouped).routes();
+        var a = CouponIssueSnapshot.create(template(), 12, 31, now);
+        var other = template();
+        other.setId(12L);
+        var b = CouponIssueSnapshot.create(other, 13, 32, now);
+        var wrong = CouponIssueSnapshot.wallet(b);
+        wrong.setTemplateId(11L);
+        when(coupons.issuedCoupons(anyList(), anyList())).thenReturn(List.of(CouponIssueSnapshot.wallet(a)))
+                .thenReturn(List.of(wrong));
+        assertThrows(DataIntegrityViolationException.class, () -> grouped.materializeTogether("ds0", List.of(b, a)));
+        verify(coupons, times(2)).batchInsertIgnore(anyList());
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+    }
+
+    @Test
     void successfulUpdateCountDoesNotPermitMissingWalletRows() throws Exception {
         configure();
         when(statement.executeUpdate()).thenReturn(1);

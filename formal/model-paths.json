@@ -517,6 +517,7 @@
       "CouponDeliverySignals"
     ],
     "service/impl/CouponIssueDelivery.java": [
+      "CouponWalletGrouping",
       "CouponDeliverySignals",
       "CouponIssueCommit",
       "CouponIssueScheduling",
@@ -557,6 +558,7 @@
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueWallet.java": [
+      "CouponWalletGrouping",
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueHolds.java": [

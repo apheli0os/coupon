@@ -13,6 +13,7 @@ import com.mall.coupon.service.impl.CouponIssueShardExecutor.Failures;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.shardingsphere.infra.datanode.DataNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -23,11 +24,14 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
@@ -56,6 +60,20 @@ public class CouponIssueDelivery {
     private boolean reuseVerified;
     private Counter reusedSnapshots;
     private Counter decodedSnapshots;
+    private volatile boolean combineWallets;
+    private Counter combinedTransactions;
+    private Counter combinedRows;
+    private Counter combinedFallbacks;
+
+    @Autowired
+    void configureWalletGrouping(@Value("${mall.coupon.issue.combine-wallets:false}") boolean enabled,
+                                 MeterRegistry registry) {
+        combinedTransactions = registry.counter("mall.coupon.issue.wallet.combined.transactions");
+        combinedRows = registry.counter("mall.coupon.issue.wallet.combined.rows");
+        combinedFallbacks = registry.counter("mall.coupon.issue.wallet.combined.fallbacks");
+        combineWallets = enabled && wallet.supportsGrouping();
+        registry.gauge("mall.coupon.issue.wallet.grouping", this, delivery -> delivery.combineWallets ? 1 : 0);
+    }
 
     @Autowired
     void configureSnapshotReuse(@Value("${mall.coupon.issue.reuse-verified-snapshots:false}") boolean enabled,
@@ -132,8 +150,92 @@ public class CouponIssueDelivery {
         }
         if (!batches.isEmpty()) {
             var routes = wallet.routes();
+            if (combineWallets && keyed && batches.size() > 1 && messages.size() <= PREFETCH_BATCH_LIMIT) {
+                batches = writeMixedWallets(batches, routes, failures);
+            }
             batches.forEach((template, batch) -> failures.attempt(() -> consumeTemplate(template, batch, keyed, routes)));
         }
+        failures.propagate();
+    }
+
+    private TreeMap<Long, List<CouponClaimMessage>> writeMixedWallets(
+            TreeMap<Long, List<CouponClaimMessage>> batches, LongFunction<?> routes, Failures failures) {
+        var databases = new LinkedHashMap<String, Map<Long, List<CouponClaimMessage>>>();
+        var identities = new HashSet<Long>();
+        for (var part : batches.entrySet()) {
+            for (var message : part.getValue()) {
+                if (!identities.add(message.getId()) || !(routes.apply(message.getUserId()) instanceof DataNode node)) {
+                    return batches;
+                }
+                databases.computeIfAbsent(node.getDataSourceName(), key -> new TreeMap<>())
+                        .computeIfAbsent(part.getKey(), key -> new ArrayList<>()).add(message);
+            }
+        }
+        var retry = new ConcurrentLinkedQueue<List<CouponClaimMessage>>();
+        failures.attempt(() -> executor.execute(databases.entrySet(), shard -> {
+            if (shard.getValue().size() == 1) {
+                retry.addAll(shard.getValue().values());
+                return;
+            }
+            try {
+                deliverDatabase(shard.getKey(), shard.getValue(), retry);
+            } catch (RuntimeException failure) {
+                if (!(failure instanceof DataIntegrityViolationException)) {
+                    metrics.record("shard_failed", 1);
+                }
+                throw failure;
+            }
+        }));
+        var fallback = new TreeMap<Long, List<CouponClaimMessage>>();
+        for (var part : retry) {
+            fallback.computeIfAbsent(part.get(0).getTemplateId(), key -> new ArrayList<>()).addAll(part);
+        }
+        return fallback;
+    }
+
+    private void deliverDatabase(String database, Map<Long, List<CouponClaimMessage>> groups,
+                                 Collection<List<CouponClaimMessage>> retry) {
+        var all = new ArrayList<CouponClaimMessage>();
+        var byTemplate = new TreeMap<Long, List<CouponIssue>>();
+        var verified = reuseVerified ? new VerifiedSnapshots() : null;
+        try {
+            for (var group : groups.entrySet()) {
+                var rows = registered(group.getKey(), group.getValue(), verified);
+                byTemplate.put(group.getKey(), rows);
+                var pending = rows.stream().filter(row -> !row.delivered()).toList();
+                if (!pending.isEmpty()) {
+                    all.addAll(verified == null ? pending.stream().map(snapshots::decode).toList() : verified.forWallet(pending));
+                }
+            }
+            if (!all.isEmpty()) {
+                all.sort(Comparator.comparing(CouponClaimMessage::getId));
+                long started = System.nanoTime();
+                wallet.materializeTogether(database, all);
+                metrics.duration("wallet", started);
+                recordSnapshotSource(verified == null ? decodedSnapshots : reusedSnapshots, all.size());
+                metrics.deliveryBatch(all.size());
+                if (all.stream().anyMatch(m -> !m.getTemplateId().equals(all.get(0).getTemplateId()))) {
+                    combinedTransactions.increment();
+                    combinedRows.increment(all.size());
+                }
+            }
+        } catch (RuntimeException failure) {
+            isolate(failure);
+            combinedFallbacks.increment();
+            retry.addAll(groups.values());
+            return;
+        }
+        var failures = new Failures();
+        byTemplate.forEach((template, rows) -> failures.attempt(() -> {
+            try {
+                finishDelivery(template, rows, rows.stream().filter(row -> !row.delivered()).toList());
+            } catch (CouponIssueLedger.ConfirmationClockDeferred deferred) {
+                deferClock(template, rows);
+            } catch (RuntimeException failure) {
+                isolate(failure);
+                retry.add(groups.get(template));
+            }
+        }));
         failures.propagate();
     }
 
@@ -209,11 +311,15 @@ public class CouponIssueDelivery {
         try {
             deliver(template, entries, verified);
         } catch (CouponIssueLedger.ConfirmationClockDeferred clockDeferred) {
-            var pending = entries.stream().filter(row -> !row.delivered()).map(CouponIssue::claimId).toList();
-            int scheduled = issues.expediteClockRetry(template, pending);
-            metrics.record("confirmation_clock_rescheduled", scheduled);
-            cleanup(entries.stream().filter(CouponIssue::delivered).toList());
+            deferClock(template, entries);
         }
+    }
+
+    private void deferClock(long template, List<CouponIssue> entries) {
+        var pending = entries.stream().filter(row -> !row.delivered()).map(CouponIssue::claimId).toList();
+        int scheduled = issues.expediteClockRetry(template, pending);
+        metrics.record("confirmation_clock_rescheduled", scheduled);
+        cleanup(entries.stream().filter(CouponIssue::delivered).toList());
     }
 
     private static List<CouponClaimMessage> flatten(Collection<List<CouponClaimMessage>> groups) {
@@ -422,7 +528,6 @@ public class CouponIssueDelivery {
     }
 
     private int deliver(long template, List<CouponIssue> entries, VerifiedSnapshots verified) {
-        int credited = 0;
         var pending = entries.stream().filter(entry -> !entry.delivered()).toList();
         if (!pending.isEmpty()) {
             var messages = verified == null ? pending.stream().map(snapshots::decode).toList() : verified.forWallet(pending);
@@ -431,7 +536,14 @@ public class CouponIssueDelivery {
             long started = System.nanoTime();
             wallet.materialize(messages);
             metrics.duration("wallet", started);
-            started = System.nanoTime();
+        }
+        return finishDelivery(template, entries, pending);
+    }
+
+    private int finishDelivery(long template, List<CouponIssue> entries, List<CouponIssue> pending) {
+        int credited = 0;
+        if (!pending.isEmpty()) {
+            long started = System.nanoTime();
             try {
                 var users = pending.stream().map(CouponIssue::userId).distinct().toList();
                 if (users.size() == 1) {

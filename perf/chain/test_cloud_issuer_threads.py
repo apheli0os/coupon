@@ -322,6 +322,37 @@ class ThreadComparisonTest(unittest.TestCase):
         parts[0][3][0] = '1'
         self.assertFalse(claims.reconcile_templates(row, 100, driver_data, parts))
 
+    def test_two_ten_template_arms_only_change_wallet_grouping(self):
+        arms = []
+        for other in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', other), patch.dict(
+                    driver.os.environ, ISSUER_CONTROL='wallet', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 1600, 12)
+                self.assertEqual(runner.data['template_count'], 10)
+                self.assertIs(runner.data['combine_wallets'], not other)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.combine-wallets=true'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.combine-wallets=false'})
+
+    def test_wallet_reconciliation_requires_real_group_sizes_and_zero_fallbacks(self):
+        body = '''mall_coupon_issue_wallet_grouping 1
+mall_coupon_issue_wallet_combined_transactions_total 2
+mall_coupon_issue_wallet_combined_rows_total 6
+mall_coupon_issue_wallet_combined_fallbacks_total 0'''
+        counts = driver.wallet_group_counters(body, True)
+        counts.update(delivery_count=3, delivery_sum=7)
+        driver.verify_wallet_groups(counts, 7, True)
+        for change in [dict(wallet_group_fallbacks=1), dict(wallet_group_rows=3), dict(wallet_group_rows=8),
+                       dict(wallet_group_transactions=4), dict(delivery_sum=6)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_wallet_groups(dict(counts, **change), 7, True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_wallet_groups(counts, 7, False)
+        with self.assertRaises(RuntimeError):
+            driver.wallet_group_counters(body, False)
+
     def test_template_ids_and_diagnostic_scope_are_bounded(self):
         valid = [str(i) for i in range(1, 11)]
         self.assertEqual(claims.cohort_templates(dict(template='1', templates=valid), 10), list(range(1, 11)))

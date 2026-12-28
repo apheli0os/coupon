@@ -178,7 +178,8 @@ async function measure(first, rate, seconds) {
   if (port !== expectedPort) throw new Error('unexpected_listener');
   const count = Number(process.env.CLAIM_TEMPLATE_COUNT ?? 1);
   if (![1, 10].includes(count) || (count > 1 && (process.argv[2] !== '--session' || pacing !== 'tick'
-      || process.env.CHECKOUT_SECOND_STACK !== 'true' || rate * seconds % (2 * count) !== 0))) {
+      || (process.env.CHECKOUT_SECOND_STACK !== 'true' && process.env.CLAIM_COMBINE_WALLETS !== 'true')
+      || rate * seconds % (2 * count) !== 0))) {
     throw new Error('invalid_template_count');
   }
   const templates = [];

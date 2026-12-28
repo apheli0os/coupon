@@ -176,14 +176,16 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
-    if comparison == 'templates':
+    if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
-        runner.data['template_count'] = 10 if lab.SECOND_STACK else 1
+        runner.data['template_count'] = 10 if lab.SECOND_STACK or comparison == 'wallet' else 1
+        if comparison == 'wallet':
+            runner.data['combine_wallets'] = not lab.SECOND_STACK
     runner.data['revocation_wait_us'] = 0 if control == 'revocation' else 1000
     runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
@@ -199,6 +201,9 @@ def configure_target(runner, target, wait):
 
 def require_target(data, target):
     lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
+    if data.get('combine_wallets'):
+        lab.require(all(r['delta']['wallet_group_transactions'] > 0 for r in data['stages']
+                        if r['rate'] == target and r['qualified']), 'Target never exercised grouped wallets')
     for kind, duration in (('probe', 30), ('repeat', 60)):
         qualified = [r for r in data['stages'] if r['kind'] == kind and r['rate'] == target and r['seconds'] == duration
                      and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
@@ -241,6 +246,25 @@ def auth_counters(payload, expected):
         lab.require(elapsed is not None and elapsed >= 0, 'Missing timing ' + key)
         result[key] = round(elapsed * 1000000)
     return result
+
+
+def wallet_group_counters(payload, enabled):
+    lab.require(lab.value(payload, 'mall_coupon_issue_wallet_grouping') == int(enabled),
+                'Unexpected wallet grouping at runtime')
+    result = {}
+    for tag in ('transactions', 'rows', 'fallbacks'):
+        value = lab.value(payload, 'mall_coupon_issue_wallet_combined_' + tag + '_total')
+        lab.require(value is not None and value >= 0 and value.is_integer(), 'Missing grouping evidence')
+        result['wallet_group_' + tag] = int(value)
+    return result
+
+
+def verify_wallet_groups(delta, n, enabled):
+    groups = delta['wallet_group_transactions']
+    rows = delta['wallet_group_rows']
+    lab.require(0 <= groups <= delta['delivery_count'] and groups * 2 <= rows <= min(n, groups * 256)
+                and delta['wallet_group_fallbacks'] == 0 and (enabled or groups == 0)
+                and delta['delivery_sum'] == n, 'Wallet groups do not reconcile')
 
 
 def verify_auth(delta, expected, wait, width):
@@ -666,6 +690,8 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
             options.append('--mall.coupon.issue.revocation-wait-us=' + str(self.data['revocation_wait_us']))
+            if 'combine_wallets' in self.data:
+                options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
             options.append(producer_option(self.data['issuer_producer_ms']))
             options += routing_options(self.data['issuer_span'])
@@ -687,6 +713,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             counters.update(auth_counters(coupon, self.data['revocation_wait_us']))
+            if 'combine_wallets' in self.data:
+                counters.update(wallet_group_counters(coupon, self.data['combine_wallets']))
             counters.update(dispatch_counters(coupon, True))
             self.data['issuer_bound_producer_ms'] = verify_producer(coupon, self.data['issuer_producer_ms'])
             counters.update(publisher_counters(coupon))
@@ -708,6 +736,8 @@ class ThreadExperiment(claims.ClaimRunner):
             env['CLAIM_PACING'] = self.pacing
         if self.data.get('template_count'):
             env['CLAIM_TEMPLATE_COUNT'] = str(self.data['template_count'])
+        if self.data.get('combine_wallets'):
+            env['CLAIM_COMBINE_WALLETS'] = 'true'
         return env
 
     def issue_session(self, first, rate, seconds):
@@ -807,6 +837,8 @@ class ThreadExperiment(claims.ClaimRunner):
                 row['http_boundary'] = http_boundary(row, driver['samples'])
                 if not row['failures']:
                     verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch)
+                    if 'combine_wallets' in self.data:
+                        verify_wallet_groups(row['delta'], row['delivered'], self.data['combine_wallets'])
             evidence = row['writes']['boundary']
             lab.require(0 <= evidence['shortage'] <= evidence['polls'] <= evidence['rounds'], 'Invalid I/O polling evidence')
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')

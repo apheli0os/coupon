@@ -10,10 +10,12 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates'), 'Unknown paired measurement')
-    if comparison == 'templates':
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet'), 'Unknown paired measurement')
+    if comparison in ('templates', 'wallet'):
         require(target == 1600 and wait == 12 and profile == '64x256' and buckets == 2 and
-                data.get('template_count') == (10 if reference else 1), 'Wrong active template layout')
+                data.get('template_count') == (10 if reference or comparison == 'wallet' else 1), 'Wrong active template layout')
+        if comparison == 'wallet':
+            require(data.get('combine_wallets') is (not reference), 'Wrong wallet grouping arm')
     else:
         require('template_count' not in data, 'Unexpected template diagnostic')
     control = comparison if reference else 'none'
@@ -57,7 +59,10 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(data['stages'] and data['stages'][0]['kind'] == 'warmup', 'Missing warmup')
     for row in data['stages']:
         n = row['delivered']
-        if comparison == 'templates':
+        if comparison in ('templates', 'wallet'):
+            if comparison == 'wallet' and not row['failures']:
+                from cloud_issuer_threads import verify_wallet_groups
+                verify_wallet_groups(row['delta'], n, not reference)
             size = data['template_count']
             slices = row.get('template_slices', [])
             require(len(slices) == size and row['planned'] % (size * 2) == 0, 'Wrong template count or demand')
