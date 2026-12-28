@@ -101,11 +101,55 @@ class PathTests(unittest.TestCase):
         with patch.object(lab, 'fetch') as fetch:
             fetch.return_value = ('mall_gateway_adaptive_kafka_lag 4\n'
                                   'mall_gateway_delivery_ready{group="order-kafka-durable-v1-group"} 1\n'
-                                  'mall_gateway_delivery_ready{group="seckill-sold-counter-group"} 0')
-            self.assertEqual((4, {'ready': False}), runner.delivery_sample())
+                                  'mall_gateway_delivery_ready{group="seckill-sold-counter-group"} 0\n'
+                                  'mall_gateway_delivery_lag{group="seckill-sold-counter-group"} 1\n'
+                                  'mall_gateway_delivery_covered{group="order-kafka-durable-v1-group"} 1\n'
+                                  'mall_gateway_delivery_covered{group="seckill-sold-counter-group"} 1')
+            self.assertEqual((4, dict(ready=False, orders=4, sales=1, covered=True)), runner.delivery_sample())
             fetch.return_value = 'mall_gateway_adaptive_kafka_lag 0'
             with self.assertRaises(RuntimeError):
                 runner.delivery_sample()
+
+    @staticmethod
+    def canary():
+        ready = dict(orders=0, sales=0, covered=True, ready=True)
+        return dict(kind='single', first=510000000, planned=1, paid=1, status='completed', audit_passed=True,
+                    template_closed=True, failures={}, late=0, dropped=0, missed_lag_samples=0,
+                    delivery_overdue_samples=1, admission_samples=[dict(ready, orders=1, ready=False)] + [ready] * 3)
+
+    def test_only_one_fully_drained_cold_sample_can_trigger_recheck(self):
+        row = self.canary()
+        self.assertTrue(paths.cold_canary_recovered(row))
+        for change in (dict(kind='probe'), dict(kind='warmup'), dict(paid=0), dict(missed_lag_samples=1),
+                       dict(audit_passed=False), dict(delivery_overdue_samples=2), dict(failures={'timeout': 1}),
+                       dict(late=1), dict(dropped=1), dict(template_closed=False)):
+            self.assertFalse(paths.cold_canary_recovered(dict(row, **change)))
+        for index, change in [(0, dict(covered=False)), (0, dict(orders=2)), (2, dict(sales=1)), (3, dict(ready=False))]:
+            row = self.canary()
+            row['admission_samples'][index] = dict(row['admission_samples'][index], **change)
+            self.assertFalse(paths.cold_canary_recovered(row))
+
+    def test_recheck_requires_closed_payment_and_cannot_loop(self):
+        runner = self.runner('direct')
+        first = self.canary()
+        first.update(verified_payments=1, recovery=dict(confirmed=1, reads=2, replay=True))
+        second = dict(self.canary(), first=540000000)
+        with patch.object(runner, 'measure_stage', side_effect=[first, second]) as measure, patch.object(
+                runner, 'closed', return_value=True) as closed, patch.object(runner, 'settle') as settle, patch.object(
+                runner, 'save'):
+            self.assertIs(second, runner.measure(0, 'single', 1, 1))
+            closed.assert_called_once_with(first)
+            settle.assert_called_once_with('recovered canary')
+            self.assertTrue(first['expiry_confirmed'])
+            self.assertFalse(runner.data['cold_recheck']['passed'])
+            self.assertEqual(2, measure.call_count)
+            measure.assert_called_with(len(runner.schedule()), 'single', 1, 1)
+        with patch.object(runner, 'measure_stage', return_value=first) as measure, patch.object(
+                runner, 'closed', return_value=True), patch.object(runner, 'save'):
+            first['verified_payments'] = 0
+            with self.assertRaisesRegex(RuntimeError, 'payment replay'):
+                runner.measure(0, 'single', 1, 1)
+            measure.assert_called_once()
 
     def test_limits_must_be_unambiguous(self):
         self.assertEqual({'qps': 0, 'concurrency': 128},

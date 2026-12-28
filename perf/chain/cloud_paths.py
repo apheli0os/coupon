@@ -19,6 +19,20 @@ def path_schedule():
         for seconds in ((30,) if rate < 20 else (30, 60))]
 
 
+def cold_canary_recovered(row):
+    if (row['kind'] != 'single' or row['planned'] != 1 or row['paid'] != 1 or row['status'] != 'completed'
+            or not row['audit_passed'] or not row['template_closed'] or row['failures'] or row['late']
+            or row['dropped'] or row['missed_lag_samples'] or row['delivery_overdue_samples'] != 1):
+        return False
+    samples = row['admission_samples']
+    if len(samples) < 4 or sum(sample['ready'] is False for sample in samples) != 1:
+        return False
+    if any(sample['orders'] < 0 or sample['sales'] < 0 or sample['orders'] + sample['sales'] > 1
+           or not sample['covered'] for sample in samples):
+        return False
+    return all(sample['ready'] and sample['orders'] == sample['sales'] == 0 for sample in samples[-3:])
+
+
 def parse_delivery(line):
     if line == 'unavailable':
         return None
@@ -133,7 +147,13 @@ class PathRunner(lab.Runner):
             readiness = [lab.value(gauge, 'mall_gateway_delivery_ready', f'group="{group}"')
                          for group in (lab.GROUP, 'seckill-sold-counter-group')]
             require(all(v in (0, 1) for v in readiness), 'Missing protected consumer observation')
-            sample['ready'] = all(readiness)
+            sales = lab.value(gauge, 'mall_gateway_delivery_lag', 'group="seckill-sold-counter-group"')
+            covered = [lab.value(gauge, 'mall_gateway_delivery_covered', f'group="{group}"')
+                       for group in (lab.GROUP, 'seckill-sold-counter-group')]
+            require(all(v in (0, 1) for v in covered), 'Missing protected consumer coverage')
+            if lag is None or lag < 0 or sales is None or sales < 0 or not all(covered):
+                return None, dict(at=elapsed, covered=False)
+            sample.update(ready=all(readiness), orders=lag, sales=sales, covered=True)
             return lag, sample
         metrics = self.delivery()
         if not metrics:
@@ -150,8 +170,27 @@ class PathRunner(lab.Runner):
                    RUNNER_OS=os.environ['RUNNER_OS'])
         return env
 
-    def measure(self, *args):
-        row = super().measure(*args)
+    def measure(self, index, kind, rate, seconds):
+        row = self.measure_stage(index, kind, rate, seconds)
+        if index != 0 or not cold_canary_recovered(row):
+            return row
+        self.data['cold_recheck'] = dict(original_first=row['first'], passed=False)
+        self.phase('closing initial recovered canary')
+        lab.until(lambda: self.closed(row), 155, 'Initial canary did not reconcile')
+        row['expiry_confirmed'] = True
+        require(row['verified_payments'] == 1 and row['recovery'] == dict(confirmed=1, reads=2, replay=True),
+                'Missing canary payment replay')
+        self.settle('recovered canary')
+        repeat = self.measure_stage(len(self.schedule()), 'single', 1, 1)
+        require(repeat['first'] != row['first'], 'Canary identity reused')
+        self.data['cold_recheck'].update(repeated_first=repeat['first'],
+                                         passed=repeat['status'] == 'completed' and not repeat['delivery_overdue_samples']
+                                         and not repeat['missed_lag_samples'] and not repeat['late'] and not repeat['dropped'])
+        self.save()
+        return repeat
+
+    def measure_stage(self, index, kind, rate, seconds):
+        row = super().measure(index, kind, rate, seconds)
         require(set(row['mean_service_cores']) == set(self.ports), 'Unexpected measured services')
         require(row['admission_samples'], 'No delivery samples')
         row['delivery_overdue_samples'] = sum(sample.get('ready') is False for sample in row['admission_samples'])
