@@ -349,8 +349,18 @@ function validateCohort(rows, first, count) {
   }
 }
 
+function preparationPace(count, seconds, env) {
+  if (env.CHECKOUT_BOUND_CAPTURE !== 'true') return env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
+  if (seconds !== 20 || ![200, 800, 3200, 4000].includes(count) || env.CHECKOUT_ROUTE !== 'gateway'
+      || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_POSTING_PAIR !== 'false'
+      || env.CHECKOUT_AWAIT_POSTING !== 'true' || env.CHECKOUT_CAPTURE_PERCENT !== '100') {
+    throw new Error('invalid_bound_capture');
+  }
+  return 8;
+}
+
 async function prepare(first, count, seconds) {
-  const prepRate = process.env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
+  const prepRate = preparationPace(count, seconds, process.env);
   const budget = Math.ceil(count / prepRate);
   if (budget + seconds > 540) throw new Error('preparation_deadline');
   const ids = await setup(first, count, seconds + budget + 60);
@@ -755,4 +765,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

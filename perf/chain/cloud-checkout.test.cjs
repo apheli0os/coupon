@@ -167,6 +167,24 @@ test('a capture alone never completes a pending payment', async () => {
   assert.equal(n, 2);
 });
 
+test('payment cohorts are prepared at a bounded rate with enough time before expiry', () => {
+  const { preparationPace } = require('./cloud-checkout.cjs');
+  const env = { CHECKOUT_BOUND_CAPTURE: 'true', CHECKOUT_ROUTE: 'gateway', CHECKOUT_SCALE: 'false',
+    CHECKOUT_POSTING_PAIR: 'false', CHECKOUT_AWAIT_POSTING: 'true', CHECKOUT_CAPTURE_PERCENT: '100' };
+  for (const size of [200, 800, 3200, 4000]) {
+    assert.equal(preparationPace(size, 20, env), 8);
+    assert.ok(size / 8 + 20 <= 540);
+  }
+  for (const bad of [{ CHECKOUT_POSTING_PAIR: 'true' }, { CHECKOUT_ROUTE: 'direct' },
+    { CHECKOUT_SCALE: 'true' }, { CHECKOUT_CAPTURE_PERCENT: '50' }, { CHECKOUT_AWAIT_POSTING: 'false' }]) {
+    assert.throws(() => preparationPace(800, 20, { ...env, ...bad }), /invalid_bound_capture/);
+  }
+  assert.throws(() => preparationPace(4000, 30, env), /invalid_bound_capture/);
+  assert.throws(() => preparationPace(4200, 20, env), /invalid_bound_capture/);
+  assert.equal(preparationPace(800, 20, {}), 5);
+  assert.equal(preparationPace(800, 20, { CHECKOUT_POSTING_PAIR: 'true' }), 8);
+});
+
 test('only the combined experiment couples order notification to coupon timing', () => {
   assert.equal(deliveryPlan({}, true, 100), 'off');
   assert.equal(deliveryPlan({ CHECKOUT_DELIVERY_PAIR: 'true' }, false, 100), 'combined');

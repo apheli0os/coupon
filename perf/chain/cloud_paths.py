@@ -114,16 +114,22 @@ def buyer_outcomes(sql, row):
     distinct, orders, coupons, both, invalid = map(int, records.split())
     counts = row['final_counts']
     paid = row['verified_payments']
+    prebound = row.get('scope') == 'bound-payment'
+    population = row['planned'] if prebound else row['launched']
+    if prebound:
+        require(both == population and paid <= row['launched'] <= population, 'Incomplete bound payment population')
     require(row['expiry_confirmed'] and not invalid and 0 <= paid <= both <= min(coupons, orders)
             and orders == counts['orders'] and coupons == counts['wallet']
-            and orders + coupons - both == distinct <= row['launched'], 'Unreconciled parallel checkout outcomes')
+            and orders + coupons - both == distinct <= population, 'Unreconciled parallel checkout outcomes')
     if orders > paid:
         recovery = row['unpaid_recovery']
         require(recovery['complete'] and recovery['returned'] == orders - paid and not recovery['still_locked']
                 and recovery['unlocked'] == row['settlement_states']['ledger']['locked'],
                 'Unreconciled unpaid checkout')
-    return dict(paid=paid, both_unpaid=both - paid, order_only=orders - both, coupon_only=coupons - both,
-                neither=row['launched'] - distinct, not_launched=row['planned'] - row['launched'])
+    unlaunched = row['planned'] - row['launched']
+    return dict(paid=paid, both_unpaid=both - paid - (unlaunched if prebound else 0),
+                order_only=orders - both, coupon_only=coupons - both,
+                neither=population - distinct, not_launched=unlaunched)
 
 
 def payment_summary(row):
@@ -276,13 +282,38 @@ def wallet_evidence(row, prepared):
     return result
 
 
+def check_bound_payments(subject):
+    probes = [r for r in subject['stages'] if r['kind'] == 'probe']
+    preparations = subject.get('preparation', [])
+    plan = lab.probe_plan('bound-capture')
+    require(subject['workload'] == 'bound-capture' and subject['inflight_limit'] == 512
+            and not subject['posting_pair'] and not subject['coupon_trial']
+            and not subject['creation_pair'] and subject['combined_quota'] and subject['identity_reuse']
+            and subject['await_delivery'] and 0 < len(probes) == len(preparations) <= len(plan),
+            'Invalid prebound probe configuration')
+    for row, pre, (_, rate, seconds) in zip(probes, preparations, plan):
+        count = rate * seconds
+        require(row['rate'] == pre['rate'] == rate and row['seconds'] == seconds
+                and row['scope'] == 'bound-payment'
+                and row['first'] == pre['first'] and row['activity'] == pre['activity'] and row['template'] == pre['template']
+                and row['planned'] == pre['matched'] == pre['prepared'] == pre['requests'].get('apply') == count
+                and pre['pace'] == lab.preparation_rate('bound-capture', count)
+                and not {'pay', 'payment_lookup'}.intersection(pre['requests'])
+                and set(row['requests']) <= {'pay', 'payment_lookup'}
+                and row['requests'].get('pay', 0) == row['launched']
+                and row['final_counts']['orders'] == row['final_counts']['wallet'] == count,
+                'Payment cohort and measured requests disagree')
+    require(all(lab.eligible(row) for row in probes[:-1]), 'Input increased after an ineligible payment probe')
+
+
 def compare_profiles(control, candidate):
     keys = ('revision', 'experiment', 'workload', 'cpu_set', 'mode', 'durability', 'services',
             'observed_limits', 'partitions', 'buckets', 'guarded_capture_percent', 'payment_priority',
             'inflight_limit', 'merge_merchant_poll', 'await_delivery', 'await_posting', 'creation_pair', 'coupon_trial',
             'first_coupon_read_ms', 'gateway_observation', 'identity_reuse', 'combined_quota')
     dispatch = control['experiment'] == 'checkout-dispatch'
-    capture = control['experiment'] == 'checkout-capture'
+    prebound = control['experiment'] == 'checkout-charges'
+    capture = prebound or control['experiment'] == 'checkout-capture'
     notify = control['experiment'] == 'checkout-notify'
     wallet = control['experiment'] == 'checkout-wallet'
     require(control['phase'] == 'checkout path reconciled'
@@ -303,13 +334,16 @@ def compare_profiles(control, candidate):
             require(subject['grace_coverage'] == (100 if second else 50)
                     and subject['coupon_trial'] and subject['await_delivery'] and not subject['creation_pair']
                     and subject['first_coupon_read_ms'] == 400, 'Inconsistent notification settings')
+        if prebound:
+            check_bound_payments(subject)
         if capture:
             require(subject['guarded_batches'] == second and subject['guarded_capture_percent'] == 100
                     and subject['await_posting'] and subject['merge_merchant_poll'], 'Inconsistent capture settings')
         if dispatch:
             require(subject['capture_linger_ms'] == (48 if second else 1) and subject['await_posting']
                     and subject['merge_merchant_poll'], 'Unexpected merchant dispatch settings')
-    left, right = matched_probes(control), matched_probes(candidate)
+    scope = 'bound-payment' if prebound else 'journey'
+    left, right = matched_probes(control, scope), matched_probes(candidate, scope)
     comparison = []
     for rate, seconds in sorted(left.keys() & right.keys()):
         a, b = (table[rate, seconds] for table in (left, right))
@@ -330,10 +364,10 @@ def compare_profiles(control, candidate):
     return comparison
 
 
-def matched_probes(data):
+def matched_probes(data, scope='journey'):
     rows = [r for r in data['stages'] if r['kind'] == 'probe']
     indexed = {(r['rate'], r['seconds']): r for r in rows}
-    require(len(indexed) == len(rows) and all(r['scope'] == 'journey' for r in rows), 'Invalid checkout probes')
+    require(len(indexed) == len(rows) and all(r['scope'] == scope for r in rows), 'Invalid checkout probes')
     return indexed
 
 
@@ -370,11 +404,12 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         require(not self.hotspots or lab.SECOND_STACK, 'Sampling requires one protected stack')
-        self.capture_trial = experiment == 'checkout-capture'
+        self.prebound = experiment == 'checkout-charges'
+        self.capture_trial = self.prebound or experiment == 'checkout-capture'
         self.notify_trial = experiment == 'checkout-notify'
         self.wallet_trial = experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
-                                            'checkout-hotspots', 'checkout-notify', 'checkout-wallet')
+                                            'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -384,7 +419,7 @@ class PathRunner(lab.Runner):
         self.jdbc_trial = self.profile_trial or experiment == 'checkout-jdbc'
         expected = 'gateway' if intake or self.background or self.jdbc_trial or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
-        super().__init__(stack, 1, 'target')
+        super().__init__(stack, 1, 'bound-capture' if self.prebound else 'target')
         self.direct = route == 'direct'
         if self.hotspots:
             self.profiling = True
@@ -393,7 +428,8 @@ class PathRunner(lab.Runner):
             self.gateway_mode = 'priority-on' if lab.SECOND_STACK else 'priority-control'
             self.data['payment_priority'] = lab.PRIORITY_RUNS[self.gateway_mode]
         self.data.update(route=route, lag_source='standalone' if self.direct else 'gateway',
-                         experiment=experiment, coupon_trial=experiment != 'checkout-paths', creation_pair=crossed,
+                         experiment=experiment, coupon_trial=experiment != 'checkout-paths' and not self.prebound,
+                         creation_pair=crossed,
                          order_wait_trial=experiment == 'checkout-window',
                          service_limits='unchanged', second_stack=lab.SECOND_STACK)
         if self.direct:
@@ -419,6 +455,8 @@ class PathRunner(lab.Runner):
             self.fetch_times = []
 
     def schedule(self):
+        if self.prebound:
+            return super().schedule()
         return [step for step in path_schedule() if not self.hotspots or step[1] <= 60]
 
     def capture_profiles(self):
@@ -461,7 +499,7 @@ class PathRunner(lab.Runner):
             options[options.index(reference)] = '--mall.order.payment.capture-linger-ms=' + str(self.data['capture_linger_ms'])
         if self.wallet_trial and service == 'coupon':
             options.append('--mall.coupon.issue.prepared-wallet=' + str(self.data['prepared_wallet']).lower())
-        if self.data['coupon_trial'] and service == 'coupon':
+        if (self.data['coupon_trial'] or self.prebound) and service == 'coupon':
             options.append('--mall.coupon.issue.delivery-grace-percent=' + str(self.data.get('grace_coverage', 50)))
         return options
 
@@ -559,6 +597,7 @@ class PathRunner(lab.Runner):
     def driver_environment(self):
         env = super().driver_environment()
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
+                   CHECKOUT_BOUND_CAPTURE=str(self.prebound).lower(),
                    CHECKOUT_GRACE_PERCENT=str(self.data.get('grace_coverage', 50)),
                    CHECKOUT_ORDER_WAIT_TRIAL=str(self.data['order_wait_trial']).lower(),
                    CHECKOUT_ROUTE=self.data['route'], RUNNER_ENVIRONMENT=os.environ['RUNNER_ENVIRONMENT'],
@@ -619,7 +658,12 @@ class PathRunner(lab.Runner):
         return row
 
     def run(self):
-        super().run()
+        try:
+            super().run()
+        except RuntimeError:
+            if self.prebound and self.data.get('measurement_valid') is False:
+                cloud_expiry.observe_returns(self)
+            raise
         cloud_expiry.observe_returns(self)
         if self.background:
             self.phase('order topic isolation check')
@@ -637,6 +681,8 @@ class PathRunner(lab.Runner):
             elif lab.SECOND_STACK and self.profile_trial and not self.hotspots:
                 control = json.loads(lab.OUTPUT.with_name('checkout-baseline.json').read_text(encoding='utf8'))
                 self.data['profile_comparison'] = compare_profiles(control, self.data)
+        if self.prebound:
+            check_bound_payments(self.data)
         if self.hotspots:
             self.phase('verify bounded method sampling')
             require(self.data.get('recording_complete'), 'Incomplete sampling after checkout reconciliation')

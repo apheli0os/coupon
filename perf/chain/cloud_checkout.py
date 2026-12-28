@@ -52,11 +52,11 @@ PRIORITY_RUNS = {'priority-control': 'shadow', 'priority-on': 'enforce'}
 EFFICIENCY_RUNS = {'efficiency-control': 8, 'efficiency-workers': 2}
 PAIRED_STACKS = (*PRIORITY_RUNS, *EFFICIENCY_RUNS)
 EIGHT_LANE_RUNS = (*PAIRED_STACKS, 'creation-pair')
-OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', *EIGHT_LANE_RUNS)
+OBSERVED_LAYOUTS = (*ALL_LAYOUT_RUNS, 'target', 'bound-capture', *EIGHT_LANE_RUNS)
 OPTIMIZED_PRICING_RUNS = ('layout-optimized', 'layout-both-all')
 OUTBOX_COALESCE_RUNS = ('layout-both-all',)
 PAGE_RUNS = ('page-pair', 'page-inline')
-QUOTA_RUNS = ('gateway-quota', 'target', *STACKED_RUNS, *EIGHT_LANE_RUNS)
+QUOTA_RUNS = ('gateway-quota', 'target', 'bound-capture', *STACKED_RUNS, *EIGHT_LANE_RUNS)
 DELIVERY_RUNS = ('gateway-delivery', 'gateway-combined', *QUOTA_RUNS, *LAYOUT_RUNS, *PAGE_RUNS)
 REUSE_RUNS = ('gateway-reuse', *DELIVERY_RUNS)
 GATEWAY_RUNS = ('gateway-reference', *REUSE_RUNS)
@@ -223,6 +223,9 @@ def pricing_flags(service, mode, *, profile=None):
 
 
 def preparation_rate(mode, count):
+    if mode == 'bound-capture':
+        require(count in (200, 800, 3200, 4000), 'Unexpected bound capture cohort')
+        return 8
     maximum, rate = (3200, 8) if mode == 'payment-paired' else (1600, 5)
     require(0 < count <= maximum and count % rate == 0, 'Preparation cohort out of bounds')
     return rate
@@ -590,7 +593,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -947,7 +950,8 @@ class Runner:
         require(len(prepared['rows']) == count and prepared['requests'].get('apply') == count
                 and not set(prepared['requests']).intersection({'pay', 'payment_lookup'}), 'Incomplete preparation')
         self.data.setdefault('preparation', []).append(
-            dict(index=index, rate=rate, pace=pace, prepared=count, seconds=prepared['elapsed'], requests=prepared['requests']))
+            dict(index=index, rate=rate, pace=pace, prepared=count, seconds=prepared['elapsed'], requests=prepared['requests'],
+                 first=first, activity=prepared['activity'], template=prepared['template']))
         self.settle(f'prepared cohort {index}')
         activity = prepared['activity']
         require(re.fullmatch('[1-9][0-9]{0,18}', activity), 'Invalid activity')
@@ -962,7 +966,32 @@ class Runner:
                 AND o.create_time > NOW() - INTERVAL 12 MINUTE
         """)
         require(list(map(int, check.split())) == [count, count, count, 0], 'Incomplete or stale bound orders')
+        if self.data['workload'] == 'bound-capture':
+            self.check_bound_receipts(prepared, first, count)
+            self.data['preparation'][-1]['matched'] = count
         return prepared
+
+    def check_bound_receipts(self, prepared, first, count):
+        activity, template = prepared['activity'], prepared['template']
+        require(all(re.fullmatch('[1-9][0-9]{0,18}', value) for value in (activity, template)),
+                'Invalid payment preparation identifiers')
+        raw = self.sql(f"""
+            SELECT o.user_id,o.order_id,o.coupon_id,r.kafka_partition,r.kafka_offset,
+                   CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
+            FROM mall_order.seckill_order o
+            JOIN mall_order.seckill_kafka_durable_record r ON r.user_id=o.user_id AND r.order_id=o.order_id
+            JOIN mall_coupon.user_coupon w ON w.user_id=o.user_id AND w.id=o.coupon_id AND w.order_id=o.order_id
+            JOIN mall_coupon.coupon_settlement s ON s.user_id=o.user_id AND s.user_coupon_id=w.id AND s.order_id=o.order_id
+            JOIN mall_coupon.coupon_claim_issue i ON i.claim_id=w.id AND i.user_id=o.user_id AND i.template_id=w.template_id
+            WHERE o.activity_id={activity} AND r.activity_id=o.activity_id AND r.state='CREATED'
+              AND r.request_key=i.request_key AND i.request_key=CONCAT('checkout-',{template},'-',o.user_id)
+              AND w.template_id={template} AND s.template_id={template} AND w.status=3 AND s.status=0
+              AND o.status=0 AND o.stock_bucket=-3 AND o.total_amount=1 AND o.pay_amount=0.90
+              AND o.discount_amount=0.10 AND s.pay_amount=o.pay_amount AND s.discount_amount=o.discount_amount
+              AND i.delivered_at IS NOT NULL AND o.create_time > NOW() - INTERVAL 12 MINUTE
+        """)
+        rows = [tuple(line.split()) for line in raw.splitlines() if line.strip()]
+        require(match_receipts(rows, prepared['rows'], count, first, self.lanes), 'Unmatched prebound receipts')
 
     def capture_profiles(self):
         if not self.profiling or not self.sample_windows:
@@ -1262,7 +1291,11 @@ class Runner:
         if self.data['workload'] == 'replica':
             row['replicas'] = {member: {k: delta[member + '_' + k] for k in ('captures', 'postings')}
                                for member in order_members(self.apps)}
-        if self.data['await_delivery'] and row['paid'] == row['planned']:
+        if self.data['await_delivery'] and payment_only:
+            require(self.data['workload'] == 'bound-capture'
+                    and not any(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')),
+                    'Coupon delivery leaked into payment window')
+        elif self.data['await_delivery'] and row['paid'] == row['planned']:
             require(sum(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')) == row['paid'],
                     'Delivery waits do not match paid buyers')
             require(0 <= delta['signal_early'] <= delta['delivery_notified'], 'Invalid early confirmation coverage')
@@ -1610,10 +1643,12 @@ def qualifying_rates(mode, accepted):
     payments = {row['rate'] for row in accepted if row['scope'] == 'bound-payment'}
     if mode in ('paired', 'split'):
         return journeys & payments
-    return payments if mode in PAYMENT_RUNS else journeys
+    return payments if mode in ('bound-capture', *PAYMENT_RUNS) else journeys
 
 
 def probe_plan(mode):
+    if mode == 'bound-capture':
+        return [('bound', rate, 20) for rate in (10, 40, 160, 200)]
     if mode == 'replica':
         return [('probe', 3, 20)] * 3
     if mode in ('paired', 'split'):
@@ -1804,7 +1839,7 @@ def publish_summary(data):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--lanes', type=int, choices=(1, 8), required=True)
-    parser.add_argument('--mode', choices=WORKLOADS, required=True)
+    parser.add_argument('--mode', choices=[mode for mode in WORKLOADS if mode != 'bound-capture'], required=True)
     args = parser.parse_args()
     require(SECOND_STACK == (args.mode in ('priority-on', 'efficiency-workers')), 'Unexpected checkout port set')
     check_host()

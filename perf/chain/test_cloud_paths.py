@@ -476,6 +476,145 @@ class PathTests(unittest.TestCase):
                 self.assertEqual(598, result['tuned']['paid'])
                 self.assertEqual(599, result['tuned']['buyers']['paid'])
 
+    def test_bound_charges_separate_preparation_from_the_measurement_and_target(self):
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-charges', False)
+        expected = [('bound', n, 20) for n in (10, 40, 160, 200)]
+        for second in (False, True):
+            run = self.runner('gateway', 'checkout-charges', second)
+            self.assertEqual(lab.boot_plan('bound-capture') + expected, run.schedule())
+            self.assertEqual(second, run.data['guarded_batches'])
+            self.assertEqual(512, run.data['inflight_limit'])
+            self.assertFalse(run.data['posting_pair'] or run.data['coupon_trial'] or run.profiling)
+            self.assertEqual(lab.gateway_flags('target'), lab.gateway_flags(run.gateway_mode))
+            env = run.driver_environment()
+            self.assertEqual('true', env['CHECKOUT_BOUND_CAPTURE'])
+            self.assertEqual('false', env['CHECKOUT_SCALE'])
+            self.assertEqual('true', env['CHECKOUT_AWAIT_POSTING'])
+            self.assertEqual('100', env['CHECKOUT_CAPTURE_PERCENT'])
+            self.assertIn('--mall.order.payment.guarded-batches=' + str(second).lower(),
+                          run.service_options('order', 'order', run.ports['order']))
+        for _, rate, seconds in expected:
+            pace = lab.preparation_rate('bound-capture', rate * seconds)
+            self.assertEqual(8, pace)
+            self.assertLessEqual(rate * seconds / pace + seconds, 540)
+        with self.assertRaises(RuntimeError):
+            lab.preparation_rate('bound-capture', 4008)
+        samples = [dict(scope='bound-payment', rate=160, seconds=20), dict(scope='journey', rate=5, seconds=30)]
+        self.assertEqual({160}, lab.qualifying_rates('bound-capture', samples))
+        self.assertEqual({5}, lab.qualifying_rates('target', samples))
+        self.assertIsNone(lab.repeated_input(samples))
+
+    def test_prebound_audit_preserves_cancelled_unlaunched_orders(self):
+        row = dict(activity=20, template=30, first=510000000, scope='bound-payment', planned=6,
+                   launched=5, verified_payments=4, final_counts=dict(orders=6, wallet=6), expiry_confirmed=True,
+                   settlement_states=dict(ledger=dict(locked=2)),
+                   unpaid_recovery=dict(complete=True, returned=2, unlocked=2, still_locked=0))
+        outcomes = paths.buyer_outcomes(lambda _: '6 6 6 6 0', row)
+        self.assertEqual(dict(paid=4, both_unpaid=1, order_only=0, coupon_only=0, neither=0, not_launched=1), outcomes)
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(lambda _: '5 5 5 5 0', dict(row, final_counts=dict(orders=5, wallet=5)))
+        with self.assertRaises(RuntimeError):
+            paths.buyer_outcomes(lambda _: '6 6 6 6 0', dict(row, scope='journey'))
+
+    def test_prepared_timing_rejects_mixed_traffic_and_unmatched_preparation(self):
+        a, b = [self.runner('gateway', 'checkout-charges', second).data for second in (False, True)]
+        row = dict(kind='probe', scope='bound-payment', rate=10, seconds=20, planned=200, launched=200, first=510200000,
+                   status='completed', paid=200, verified_payments=200, expiry_confirmed=True,
+                   audit_passed=True, template_closed=True, missed_lag_samples=0, consumer_seconds=20,
+                   consumer_activity=dict(legacy=dict(fetch=45), sql=dict(fetch=40)),
+                   buyer_outcomes=dict(paid=200), latency_ms=dict(pay=dict(p99=88)),
+                   requests=dict(pay=200, payment_lookup=201), final_counts=dict(orders=200, wallet=200),
+                   steady=dict(eligible=True, effective_inflight=3, paid_tps=10),
+                   delta=dict(poll_calls=181, bulk_orders=38, hits_batch_quota_read=0,
+                              hits_optimistic_confirm=0, guarded_committed=200, capture_batched=0,
+                              capture_singles=200, capture_batches=0, capture_failures=0, capture_fallback=0,
+                              capture_bypass=0, **{'order-confirmed-pay_concurrency': 0}),
+                   timers=dict(order={}), sql_statements={}, including_tail_tps=9)
+        row.update(template='83', activity='91')
+        prep = dict(prepared=200, matched=200, pace=8, rate=10, requests=dict(apply=200),
+                    first=510200000, template='83', activity='91')
+        for data in (a, b):
+            data.update(passed=True, phase='checkout path reconciled', observed_limits={}, durability={},
+                        preparation=[prep], stages=[row])
+        self.assertEqual(200, paths.compare_profiles(a, b)[0]['reference']['singles'])
+        for change in (dict(stages=[dict(row, scope='journey')]), dict(preparation=[]),
+                       dict(preparation=[dict(prep, requests=dict(pay=1, apply=200))]),
+                       dict(preparation=[dict(prep, first=511200000)]), dict(preparation=[dict(prep, activity='82')]),
+                       dict(preparation=[dict(prep, matched=199)]),
+                       dict(stages=[dict(row, requests=dict(pay=200, apply=200))]), dict(posting_pair=True)):
+            with self.assertRaises(RuntimeError):
+                paths.compare_profiles(a, dict(b, **change))
+
+    def test_bound_receipts_check_charge_owner_wallet_and_kafka_identity_without_exposing_rows(self):
+        runner = self.runner('gateway', 'checkout-charges', False)
+        prepared = dict(activity='7', template='9', rows=[[510000000, '91', '42', 7, '12', '1:1:0'],
+                                                           [510000001, '92', '43', 7, '13', '1:2:0']])
+        raw = '510000000 91 42 7 12 1:1:0\n510000001 92 43 7 13 1:2:0'
+        with patch.object(runner, 'sql', return_value=raw) as query:
+            runner.check_bound_receipts(prepared, 510000000, 2)
+            self.assertNotIn('rows', runner.data)
+            for invalid in (raw.replace('91', '92'), raw.replace('42', '99'), raw.replace('13', '12'),
+                            raw.replace('1:1:0', '1:1:1'), raw.splitlines()[0]):
+                query.return_value = invalid
+                with self.assertRaises(RuntimeError):
+                    runner.check_bound_receipts(prepared, 510000000, 2)
+        with self.assertRaises(RuntimeError):
+            runner.check_bound_receipts(dict(prepared, template='bad'), 510000000, 2)
+
+    def test_preparation_requires_locked_owned_wallet_recent_order_and_matching_discount(self):
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.create_function('CONCAT', -1, lambda *args: ''.join(map(str, args)))
+        db.executescript("""
+            ATTACH DATABASE ':memory:' AS mall_coupon;
+            ATTACH DATABASE ':memory:' AS mall_order;
+            CREATE TABLE mall_order.seckill_order(user_id,order_id,coupon_id,activity_id,status,stock_bucket,
+                                                   total_amount,pay_amount,discount_amount,create_time);
+            CREATE TABLE mall_order.seckill_kafka_durable_record(user_id,order_id,activity_id,state,request_key,
+                                                                 kafka_partition,kafka_offset,admission_epoch,
+                                                                 allocation_slot,allocation_version);
+            CREATE TABLE mall_coupon.user_coupon(user_id,id,order_id,template_id,status);
+            CREATE TABLE mall_coupon.coupon_settlement(user_id,user_coupon_id,order_id,template_id,status,
+                                                       pay_amount,discount_amount);
+            CREATE TABLE mall_coupon.coupon_claim_issue(claim_id,user_id,template_id,request_key,delivered_at);
+            INSERT INTO mall_order.seckill_order VALUES (510000000,91,42,7,0,-3,1,0.90,0.10,1);
+            INSERT INTO mall_order.seckill_kafka_durable_record VALUES
+                (510000000,91,7,'CREATED','checkout-9-510000000',7,12,1,1,0);
+            INSERT INTO mall_coupon.user_coupon VALUES (510000000,42,91,9,3);
+            INSERT INTO mall_coupon.coupon_settlement VALUES (510000000,42,91,9,0,0.90,0.10);
+            INSERT INTO mall_coupon.coupon_claim_issue VALUES (42,510000000,9,'checkout-9-510000000',1);
+        """)
+
+        def read(sql):
+            rows = db.execute(sql.replace('NOW() - INTERVAL 12 MINUTE', '0'))
+            return '\n'.join(' '.join(map(str, row)) for row in rows)
+
+        runner = self.runner('gateway', 'checkout-charges', False)
+        runner.sql = read
+        prepared = dict(activity='7', template='9', rows=[[510000000, '91', '42', 7, '12', '1:1:0']])
+        runner.check_bound_receipts(prepared, 510000000, 1)
+        for update in ('mall_coupon.coupon_settlement SET pay_amount=1',
+                       'mall_coupon.coupon_settlement SET status=1',
+                       'mall_coupon.user_coupon SET status=0',
+                       'mall_coupon.user_coupon SET user_id=510000001',
+                       'mall_order.seckill_order SET create_time=0',
+                       "mall_order.seckill_kafka_durable_record SET request_key='other'",
+                       'mall_coupon.coupon_claim_issue SET delivered_at=NULL'):
+            db.execute('UPDATE ' + update)
+            with self.assertRaises(RuntimeError):
+                runner.check_bound_receipts(prepared, 510000000, 1)
+            db.rollback()
+
+    def test_failed_first_payment_probe_still_requires_unpaid_recovery_and_fails(self):
+        runner = self.runner('gateway', 'checkout-charges', False)
+        runner.data['measurement_valid'] = False
+        with patch.object(lab.Runner, 'run', side_effect=RuntimeError('No verified measurement')), \
+                patch.object(paths.cloud_expiry, 'observe_returns') as recover:
+            with self.assertRaisesRegex(RuntimeError, 'No verified measurement'):
+                runner.run()
+            recover.assert_called_once_with(runner)
+
     def test_jdbc_session_changes_only_the_database_driver_flag(self):
         with self.assertRaises(RuntimeError):
             self.runner('direct', 'checkout-jdbc', False)
