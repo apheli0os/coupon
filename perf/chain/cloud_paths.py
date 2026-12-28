@@ -227,6 +227,7 @@ class PathRunner(lab.Runner):
             self.check_apps()
             after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
             self.data['idle_consumers'] = cloud_background.idle(before, after, time.monotonic() - start)
+            self.data['empty_offsets'] = cloud_background.observe_offsets(self.name)
             self.save()
         if self.direct:
             lab.check_loopback(lab.PORTS['gateway'])
@@ -343,6 +344,10 @@ class PathRunner(lab.Runner):
     def run(self):
         super().run()
         cloud_expiry.observe_returns(self)
+        if self.background:
+            self.phase('order topic isolation check')
+            expected = sum(row['final_counts']['orders'] for row in self.data['stages'])
+            self.data['end_offsets'] = cloud_background.observe_offsets(self.name, expected)
         if self.data['experiment'] == 'checkout-intake':
             self.phase('payment intake reconciliation')
             for row in self.data['stages']:

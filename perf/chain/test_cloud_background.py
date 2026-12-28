@@ -50,7 +50,9 @@ class BackgroundTests(unittest.TestCase):
     def test_counts_exact_clients_without_topic_subtotals(self):
         raw = self.payload()
         series = background.counters(raw)
-        self.assertEqual(48, len(series))
+        self.assertEqual(24, len(series))
+        without_totals = '\n'.join(line for line in raw.splitlines() if 'records_consumed_total' not in line)
+        self.assertEqual(series, background.counters(without_totals))
         self.assertEqual(600, sum(series.values()))
         for bad in (raw.replace('} 1', '} 0', 1), raw + '\n' + raw.splitlines()[1],
                     raw.replace('} 25.0', '} NaN', 1), raw.replace('group-0', 'group-90', 1),
@@ -63,21 +65,31 @@ class BackgroundTests(unittest.TestCase):
         after = {key: n + (10 if '_fetch_' in key else 0) for key, n in before.items()}
         idle = background.idle(before, after, 4.5)
         self.assertEqual(80, idle['activity']['current']['fetch'])
-        for bad in (before, dict(after, consumer_current_records_consumed_1=1),
+        for bad in (before, dict(after, consumer_current_fetch_1=-1),
                     dict(after, consumer_sql_fetch_0=24), dict(after, other=1)):
             with self.assertRaises(RuntimeError):
                 background.idle(before, bad, 4.5)
         with self.assertRaises(RuntimeError):
             background.idle(before, after, 1)
 
-    def test_isolation_assignment_and_current_input(self):
-        delta = background.counters(self.payload())
-        delta['consumer_current_records_consumed_3'] = 42
-        row = dict(kind='probe', audit_passed=True, paid=42, delta=delta)
-        result = background.stage(row)
-        self.assertEqual(dict(fetch=200, records_consumed=0), result['legacy'])
-        self.assertEqual(dict(fetch=200, records_consumed=42), result['current'])
-        for key, value in [('consumer_sql_records_consumed_7', 1), ('consumer_current_records_consumed_3', 0),
-                           ('consumer_legacy_fetch_3', -1)]:
+    def test_fresh_broker_offsets_prove_compatibility_topics_remained_empty(self):
+        raw = '\n'.join(f'{name}:{part}:0' for name in background.TOPICS.values() for part in range(8))
+        self.assertEqual([0] * 8, background.offsets(raw, None)['current'])
+        busy = raw.replace(background.TOPICS['current'] + ':1:0', background.TOPICS['current'] + ':1:42')
+        self.assertEqual(42, background.offsets(busy, 42)['current'][1])
+        for bad, expected in ((busy, None), (busy, 43), (raw + '\nseckill-topic:0:0', 0),
+                              (raw.replace('seckill-topic:1:0', 'seckill-topic:1:1'), 0),
+                              (raw.replace('seckill-admission-v2:2:0', 'seckill-admission-v2:2:8'), 0),
+                              (raw.split('\n', 1)[1], 0)):
             with self.assertRaises(RuntimeError):
-                background.stage(dict(row, delta={**delta, key: value}))
+                background.offsets(bad, expected)
+
+    def test_stage_cannot_count_missing_or_reset_fetch_counters(self):
+        delta = background.counters(self.payload())
+        row = dict(kind='probe', delta=delta)
+        self.assertEqual(dict(fetch=200), background.stage(row)['legacy'])
+        with self.assertRaises(RuntimeError):
+            background.stage(dict(row, delta=dict(delta, consumer_legacy_fetch_3=-1)))
+        delta.pop('consumer_current_fetch_4')
+        with self.assertRaises(RuntimeError):
+            background.stage(row)
