@@ -1,7 +1,8 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
 const { request, credential, setup, id, idleSockets, close, port } = require('./cloud-checkout.cjs');
 
-const wideRates = new Set([2000, 2250, 2500, 3000]);
+const cohortStride = 300000;
+const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false) {
@@ -36,9 +37,10 @@ function parkBeforeDeadline(due, now, park) {
   if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
 }
 
-async function yieldAtBoundary(due, precise) {
+async function yieldAtBoundary(due, precise, poll) {
   if (precise) {
-    await new Promise(resolve => process.nextTick(resolve));
+    if (poll) await yieldLoop();
+    else await new Promise(resolve => process.nextTick(resolve));
     parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
   } else {
     await yieldLoop();
@@ -46,7 +48,7 @@ async function yieldAtBoundary(due, precise) {
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null) {
   validate(first, rate, seconds, wide);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
@@ -70,6 +72,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
+    if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0 };
   }
   function observedWrite(due, sent, reused) {
     const time = now();
@@ -94,8 +97,19 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     let tick = now();
     while (tick < due && !stop) {
       const remaining = due - tick;
-      if (end - tick <= 10 && remaining < 3) await yieldOnce(due, pacing === 'tick');
-      else await pause(Math.max(1, Math.floor(remaining)));
+      if (end - tick <= 10 && remaining < 3) {
+        let poll = false;
+        if (pacing === 'tick' && available) {
+          const shortage = available() < rate * seconds - index;
+          poll = shortage || writes.observed < samples.length;
+          writes.boundary.rounds++;
+          if (shortage) writes.boundary.shortage++;
+          if (poll) writes.boundary.polls++;
+        }
+        await yieldOnce(due, pacing === 'tick', poll);
+      } else {
+        await pause(Math.max(1, Math.floor(remaining)));
+      }
       tick = now();
     }
     if (stop) break;
@@ -167,7 +181,7 @@ async function measure(first, rate, seconds) {
   const prepared = performance.now() - preparing;
   const result = await drive(first, rate, seconds, template,
     (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
-    undefined, undefined, undefined, wide, pacing);
+    undefined, undefined, undefined, wide, pacing, process.argv[2] === '--session' ? idleSockets : null);
   if (pacing) {
     result.writes.prepared_buyers = rate * seconds;
     result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
@@ -181,7 +195,7 @@ async function cohorts(lines, run, publish) {
     if (index >= 16 || !/^\d{9} \d{2,4} \d{2}$/.test(line)) throw new Error('invalid_cohort');
     const [first, rate, seconds] = line.split(' ').map(Number);
     validate(first, rate, seconds, true);
-    if (first !== 800000000 + index * 200000) throw new Error('unexpected_cohort_order');
+    if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;
@@ -196,8 +210,33 @@ function sessionEndpoint(second, gateway, coupon) {
     second === 'true' && gateway === '24180' && coupon === 24181;
 }
 
+async function checkRevocations(first, template, sign, send) {
+  if (!id(template)) throw new Error('invalid_template');
+  const buyers = Array.from({ length: 16 }, (_, i) => ({
+    user: first + i, token: sign(first + i), revoked: i % 4 === 1 || i % 4 === 2
+  }));
+  const logout = b => send(b.token, '/api/auth/logout', 'POST');
+  const post = b => send(b.token, '/api/coupon/claim/' + template + '/requests?receiptVersion=2',
+    'POST', 'issue-' + b.user);
+  const denied = async b => {
+    try {
+      await post(b);
+    } catch (error) {
+      if (error.message === 'http_401_401') return;
+      throw new Error('unexpected_revocation_response');
+    }
+    throw new Error('revoked_claim_accepted');
+  };
+  await Promise.all(buyers.filter(b => b.revoked).map(logout));
+  const claims = await Promise.all(buyers.map(b => b.revoked ? denied(b).then(() => null) : post(b).then(receiptId)));
+  const allowed = buyers.filter(b => !b.revoked);
+  await Promise.all(allowed.map(logout));
+  await Promise.all(allowed.map(denied));
+  return { template, claims };
+}
+
 async function main() {
-  if (process.argv[2] !== '--session') {
+  if (!['--session', '--check-revocations'].includes(process.argv[2])) {
     const args = process.argv.slice(2, 5).map(Number);
     process.stdout.write(JSON.stringify(await measure(...args)));
     return;
@@ -208,6 +247,12 @@ async function main() {
       process.env.CLAIM_PACING !== 'tick' ||
       !sessionEndpoint(process.env.CHECKOUT_SECOND_STACK, process.env.CHECKOUT_GATEWAY_PORT, port)) {
     throw new Error('invalid_session');
+  }
+  if (process.argv[2] === '--check-revocations') {
+    const first = 809000000;
+    const { template } = await setup(first, 16, 30, true);
+    process.stdout.write(JSON.stringify(await checkRevocations(first, template, credential, request)));
+    return;
   }
   const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
@@ -226,4 +271,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint };
+module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

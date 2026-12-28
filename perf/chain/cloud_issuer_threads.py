@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import select
 import subprocess
@@ -16,7 +17,7 @@ import cloud_profile as profile
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
-FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000)
 ISSUER_REDO_MIB = 512
 ISSUER_WAKE_SIZE = 8
 ISSUER_PRODUCER_WAIT = 20
@@ -29,7 +30,7 @@ ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmt
 
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
-    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500) if n < target) + (target,)
+    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500, 3000) if n < target) + (target,)
 
 
 def receive_cohort(stream, timeout):
@@ -115,6 +116,29 @@ def observe_segments(name, codec):
     lab.require(sizes[0] == sizes[1] == sizes[2], 'Issuer log replica sizes do not match at drain')
     return dict(codec=codec, partitions=8, replicas=3, partition_bytes=sizes[0],
                 bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
+
+
+REVOCATION_FIRST = 809000000
+
+
+def validate_revocations(reply, issued, totals, counters, wait):
+    claims_by_user = reply['claims']
+    expected = {}
+    lab.require(len(claims_by_user) == 16, 'Missing identity decisions')
+    for offset, value in enumerate(claims_by_user):
+        if offset % 4 in (0, 3):
+            lab.require(isinstance(value, str) and value.isascii() and value.isdigit() and 0 < int(value) < 2**63,
+                        'Missing receipt for active buyer')
+            expected[REVOCATION_FIRST + offset] = int(value)
+        else:
+            lab.require(value is None, 'Revoked buyer received a claim')
+    lab.require(len(set(expected.values())) == len(issued) == 8 and dict(issued) == expected
+                and totals == [16, 8, 8, 8], 'Wrong owner, wallet, quota or replay after logout')
+    lab.require(counters['auth_checks'] == counters['jwt_checks'] == counters['auth_keys'] == 24
+                and 0 < counters['auth_calls'] <= 24 <= counters['auth_calls'] * (16 if wait else 1),
+                'Missing identity probe evidence')
+    return dict(issued=len(issued), denied=8, denied_replays=8, checked=counters['auth_checks'],
+                calls=counters['auth_calls'], reconciled=True)
 
 
 def admission_width(batch, threads):
@@ -693,10 +717,48 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
         return receive_cohort(self.generator.stdout, seconds + 25)
 
+    def check_revocations(self):
+        lab.check_host()
+        wait = self.data['revocation_wait_us']
+        before = auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), wait)
+        raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', '--check-revocations'],
+                          self.driver_environment(), timeout=25)
+        reply = json.loads(raw)
+        template = int(reply['template'])
+        lab.require(0 < template < 2**63, 'Missing identity probe template')
+        self.drain(template, 8)
+        after = auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), wait)
+        rows = self.sql(f"""
+            SELECT i.user_id, i.claim_id FROM mall_coupon.coupon_claim_issue i
+            JOIN mall_coupon.user_coupon w ON w.id=i.claim_id AND w.template_id=i.template_id AND w.user_id=i.user_id
+            WHERE i.template_id={template} AND i.user_ordinal=1 AND i.retry_at IS NULL AND i.delivered_at IS NOT NULL
+              AND i.request_key=CONCAT('issue-',i.user_id) AND w.status=0 AND w.order_id IS NULL
+        """)
+        totals = self.sql(f"""
+            SELECT total, received, (SELECT COUNT(*) FROM mall_coupon.coupon_claim_issue WHERE template_id={template}),
+                   (SELECT COUNT(*) FROM mall_coupon.user_coupon WHERE template_id={template})
+            FROM mall_coupon.coupon_template WHERE id={template}
+        """)
+        buckets = self.sql(f"""
+            SELECT bucket_id,quota,issued,confirmed FROM mall_coupon.coupon_template_bucket
+            WHERE template_id={template} ORDER BY bucket_id
+        """)
+        lab.require([list(map(int, line.split())) for line in buckets.splitlines()] == (
+            [[0, 8, 4, 4], [1, 8, 4, 4]] if self.data['buckets'] == 2 else []), 'Revocation quota mismatch')
+        prefix = 'coupon:{' + str(template) + '}:'
+        projection = lab.execute(['docker', 'exec', self.redis, 'redis-cli', '--raw', 'EVAL',
+                                  "return {redis.call('GET',KEYS[1]) or 'missing',redis.call('HLEN',KEYS[2])}", '2',
+                                  prefix + 'stock', prefix + 'claims'])
+        lab.require(projection.splitlines() == ['8', '8'], 'Revocation projection mismatch')
+        return validate_revocations(reply, [tuple(map(int, row.split())) for row in rows.splitlines()],
+                                    list(map(int, totals.split())), {k: after[k] - v for k, v in before.items()}, wait)
+
     def capture_profiles(self):
         super().capture_profiles()
         if self.data.get('issuer_target'):
             self.data['issuer_logs'] = observe_segments(self.name, self.data['issuer_codec'])
+            self.phase('verify revoked and active claims')
+            self.data['revocation_probe'] = self.check_revocations()
             self.save()
 
     def commit_monitor(self):
@@ -739,6 +801,8 @@ class ThreadExperiment(claims.ClaimRunner):
                 row['http_boundary'] = http_boundary(row, driver['samples'])
                 if not row['failures']:
                     verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch)
+            evidence = row['writes']['boundary']
+            lab.require(0 <= evidence['shortage'] <= evidence['polls'] <= evidence['rounds'], 'Invalid I/O polling evidence')
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
                 groups = row['delta']['admission_count']

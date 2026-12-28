@@ -1,9 +1,45 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint } = require('./cloud-claims.cjs');
+const { drive, receiptId, validate, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride } = require('./cloud-claims.cjs');
 
 const accepted = user => ({ claimId: String(user), userCouponId: String(user), state: 'PENDING' });
 const first = 800000000;
+
+test('mixed claim checks and retries after logout use the very same credentials and request keys', async () => {
+  const revoked = new Set();
+  const calls = [];
+  const tokens = new Map();
+  const sign = i => {
+    assert.ok(!tokens.has(i));
+    tokens.set(i, { id: i });
+    return tokens.get(i);
+  };
+  const send = async (token, path, method, key) => {
+    assert.equal(tokens.get(token.id), token);
+    assert.equal(method, 'POST');
+    if (path === '/api/auth/logout') {
+      revoked.add(token);
+      return;
+    }
+    assert.equal(key, 'issue-' + token.id);
+    assert.equal(path, '/api/coupon/claim/88/requests?receiptVersion=2');
+    calls.push(token.id);
+    if (revoked.has(token)) throw new Error('http_401_401');
+    return accepted(token.id);
+  };
+  const sample = await checkRevocations(first, '88', sign, send);
+  assert.equal(calls.length, 24);
+  assert.equal(revoked.size, 16);
+  assert.deepEqual(sample.claims, Array.from({ length: 16 }, (_, i) => [0, 3].includes(i % 4) ? String(first + i) : null));
+  for (const status of ['timeout', 'http_500_500', 'http_429_429']) {
+    await assert.rejects(checkRevocations(first, '88', i => i, async (token, path) => {
+      if (path.endsWith('logout')) return;
+      if (token % 4 === 1 || token % 4 === 2) throw new Error(status);
+      return accepted(token);
+    }), /unexpected_revocation_response/);
+  }
+  await assert.rejects(checkRevocations(first, '88', i => i, async token => accepted(token)), /revoked_claim_accepted/);
+});
 
 test('a continuous session only uses the fixed local port for its own stack', () => {
   assert.ok(sessionEndpoint('false', '23180', 23181));
@@ -20,16 +56,16 @@ test('the persistent direct driver drains each cohort and never reuses a buyer r
     trace.push([start, rate, seconds]);
     return { writes: {} };
   };
-  await cohorts(['800000000 10 60', '800200000 100 30'], run, async result => {
+  await cohorts(['800000000 10 60', '800300000 100 30'], run, async result => {
     trace.push(result.writes.cohort);
     assert.equal(result.writes.idle_before, 0);
   });
-  assert.deepEqual(trace, [[800000000, 10, 60], 0, [800200000, 100, 30], 1]);
+  assert.deepEqual(trace, [[800000000, 10, 60], 0, [800300000, 100, 30], 1]);
   for (const lines of [['800000000 10 60', '800000000 100 30'], ['800000000 9000 60'],
-    ['800000000 100 30 extra'], ['800200000 100 30'], ['-1 100 30']]) {
+    ['800000000 100 30 extra'], ['800300000 100 30'], ['-1 100 30']]) {
     await assert.rejects(cohorts(lines, run, async () => {}), /cohort/);
   }
-  const many = Array.from({ length: 17 }, (_, index) => String(first + index * 200000) + ' 10 60');
+  const many = Array.from({ length: 17 }, (_, index) => String(first + index * cohortStride) + ' 10 60');
   await assert.rejects(cohorts(many, run, async () => {}), /cohort/);
 });
 
@@ -62,7 +98,7 @@ test('identity setup signs each buyer once without submitting any requests', () 
   for (const invalid of [first, first - 1, first + 150, first + 2.5]) {
     assert.throws(() => take(invalid), /unexpected_buyer/);
   }
-  assert.throws(() => prepareBuyers(first, 4000, 30, () => 'unused'), /invalid_cohort/);
+  assert.throws(() => prepareBuyers(first, 4001, 30, () => 'unused'), /invalid_cohort/);
 });
 
 test('independent arrivals use one key per buyer and no polling or payment', async () => {
@@ -196,6 +232,32 @@ test('tight tail scheduling records the final socket handoff and preserves absol
   }
 });
 
+test('new connections at the end of a window get a poll turn without moving the deadlines', async () => {
+  for (const idle of [0, 30]) {
+    let clock = 0;
+    const waiting = [];
+    const requested = [];
+    const result = await drive(first, 1000, 15, '123', async (user, path, key, written) => {
+      if (clock >= 14990 && clock < 14999 && idle === 0) waiting.push(written);
+      else written(true);
+      return accepted(user);
+    }, () => clock, async ms => { clock += ms; }, async (due, precise, poll) => {
+      assert.ok(precise && due > clock);
+      if (poll) waiting.splice(0).forEach(notify => notify(false));
+      requested.push(poll);
+      clock = due;
+    }, true, 'tick', () => idle);
+    assert.equal(result.stop, '');
+    assert.ok(requested.length > 0);
+    assert.equal(requested.every(v => v === (idle === 0)), true);
+    assert.equal(result.writes.boundary.polls, idle ? 0 : requested.length);
+    assert.equal(result.writes.observed, 15000);
+    assert.equal(result.writes.past_end, 0);
+    assert.equal(result.writes.early, 0);
+    assert.equal(result.samples.at(-1)[1], 14999);
+  }
+});
+
 test('an on-time call with a late socket write never qualifies', async () => {
   let clock = 0;
   const result = await drive(first, 10, 15, '123', async (buyer, path, key, flush) => {
@@ -214,12 +276,14 @@ test('an on-time call with a late socket write never qualifies', async () => {
 });
 
 test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {
-  for (const rate of [2000, 2250, 2500, 3000]) {
+  for (const rate of [2000, 2250, 2500, 3000, 4000]) {
     assert.throws(() => validate(first, rate, 60));
     assert.doesNotThrow(() => validate(first, rate, 60, true));
-    assert.ok(rate * 60 < 200000);
+    assert.ok(rate * 60 < cohortStride);
   }
   assert.throws(() => validate(first, 3001, 30, true));
+  assert.throws(() => validate(first, 4001, 30, true));
+  assert.ok(first + 16 * cohortStride < 809000000);
 });
 
 test('the wider client refuses a 1537th outstanding claim and drains the rest', async () => {

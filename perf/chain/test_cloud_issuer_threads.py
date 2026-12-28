@@ -44,7 +44,7 @@ class ThreadComparisonTest(unittest.TestCase):
         runner.generator = Mock()
         runner.generator.poll.return_value = 1
         with self.assertRaises(RuntimeError):
-            runner.issue_session(800200000, 100, 30)
+            runner.issue_session(800300000, 100, 30)
         runner.generator.stdin.write.assert_not_called()
 
 
@@ -285,6 +285,26 @@ class ThreadComparisonTest(unittest.TestCase):
         timer['count'] = 1
         self.assertIsNone(driver.http_boundary(row, samples))
 
+    def test_revoked_callers_cannot_replay_a_prior_receipt_or_steal_another_buyers_wallet(self):
+        reply = dict(claims=[str(i + 1) if i % 4 in (0, 3) else None for i in range(16)])
+        rows = [(driver.REVOCATION_FIRST + i, int(value)) for i, value in enumerate(reply['claims']) if value]
+        totals = [16, 8, 8, 8]
+        counters = dict(auth_checks=24, auth_keys=24, jwt_checks=24, auth_calls=12)
+        proof = driver.validate_revocations(reply, rows, totals, counters, 1000)
+        self.assertEqual(proof, dict(issued=8, denied=8, denied_replays=8, checked=24, calls=12, reconciled=True))
+        for key in counters:
+            with self.assertRaises(RuntimeError):
+                driver.validate_revocations(reply, rows, totals, dict(counters, **{key: 0}), 1000)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 0)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, [16, 8, 9, 8], counters, 1000)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, [(rows[0][0] + 1, rows[0][1]), *rows[1:]], totals, counters, 1000)
+        reply['claims'][1] = '22'
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 1000)
+
     def test_revocation_pair_preserves_individual_identity_checks_and_the_admission_width(self):
         env = dict(ISSUER_CONTROL='revocation', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
         arms = []
@@ -419,7 +439,11 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         self.assertEqual({}, driver.tcp_delta(a, {}))
 
     def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
+        self.assertEqual(driver.fast_rates(4000)[-2:], (3000, 4000))
+        self.assertLess(max(driver.FAST_TARGETS) * 60, claims.SLOT_STRIDE)
+        self.assertLess(800000000 + 16 * claims.SLOT_STRIDE, driver.REVOCATION_FIRST)
         for target in driver.FAST_TARGETS:
+            self.assertLessEqual(len(driver.fast_rates(target)) + 4, 16)
             calls = []
             steps = driver.fast_rates(target)
             self.assertEqual(list(steps), sorted(set(steps)))

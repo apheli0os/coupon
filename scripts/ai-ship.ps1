@@ -13,7 +13,7 @@ param(
     [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
-    [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
+    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000')][string]$IssuerTarget = '2000'
 )
 
 $ErrorActionPreference = "Stop"

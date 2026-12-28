@@ -15,6 +15,10 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
     view = buckets == 2 and comparison != 'buckets' and control != 'view'
+    proof = data.get('revocation_probe', {})
+    require(proof.get('issued') == proof.get('denied') == proof.get('denied_replays') == 8
+            and proof.get('checked') == 24 and proof.get('reconciled') is True and 2 <= proof.get('calls', 0) <= 24,
+            'Unverified live revocation behavior')
     require(data.get('issuer_view') is view, 'Unexpected template view selection')
     span = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
     require(data['issuer_span'] == span, 'Unexpected partition block width')

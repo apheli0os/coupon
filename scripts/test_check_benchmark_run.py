@@ -11,7 +11,9 @@ class BenchmarkProofTest(unittest.TestCase):
         self.run = dict(event='workflow_dispatch', head_repository=dict(full_name='team/store'),
                         head_branch='ai/bench-foo', path='.github/workflows/checkout-performance.yml',
                         head_sha=self.revision, status='completed', conclusion='success')
-        self.data = dict(revision=self.revision, revocation_wait_us=1000, buckets=1, issuer_view=False, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
+        self.data = dict(revision=self.revision, revocation_wait_us=1000,
+                         revocation_probe=dict(issued=8, denied=8, denied_replays=8, checked=24, calls=12, reconciled=True),
+                         buckets=1, issuer_view=False, issuer_span=0, ahead_mode='ahead', workload='claims', phase='finished', passed=True, variant='fast-2000',
                          snapshot_mode='reuse', confirmed_rate=2000, issuer_target=2000, qualified_waits=0, linger_ms=0, limit_arm='direct', inflight_limit=1536, servlet_limit=128, direct_batch=64,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
                              partition_bytes=[10000] * 8, bytes_per_replica=80000, total_bytes=240000),
@@ -108,7 +110,7 @@ class BenchmarkProofTest(unittest.TestCase):
         for key, bad in [('stages', self.data['stages'][:1]), ('passed', False), ('issuer_target', 1600),
                          ('issuer_codec', 'none'), ('issuer_logs', dict(self.data['issuer_logs'], total_bytes=80000)),
                          ('issuer_heap', {}), ('issuer_initial_mib', 128),
-                         ('issuer_bound_producer_ms', 5), ('issuer_control', 'redo'), ('issuer_redo_bytes', 100 * 1024**2),
+                         ('revocation_probe', {}), ('issuer_bound_producer_ms', 5), ('issuer_control', 'redo'), ('issuer_redo_bytes', 100 * 1024**2),
                          ('batch_wake_size', 24), ('second_stack', True),
                          ('issue_fetch_min_bytes', 16384), ('fetch_ms', 125),
                          ('requested_sql_cache_limit', 2048), ('confirmed_rate', 1600), ('durability', dict(self.data['durability'], replicas=1))]:
