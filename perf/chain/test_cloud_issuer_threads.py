@@ -245,6 +245,29 @@ class ThreadComparisonTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 driver.verify_producer(value, 20)
 
+    def test_width_comparison_holds_threads_fixed_and_only_narrows_the_reference(self):
+        with patch.dict(driver.os.environ, ISSUER_CONTROL='width'):
+            for second in (False, True):
+                with patch.object(driver.lab, 'SECOND_STACK', second):
+                    self.assertEqual(driver.admission_width(128, 256), 64 if second else 128)
+                    for batch, threads in ((64, 256), (128, 128)):
+                        with self.assertRaises(RuntimeError):
+                            driver.admission_width(batch, threads)
+
+    def test_http_difference_compares_the_same_receipts_without_clipping_negative_values(self):
+        key = 'http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200'
+        timer = dict(count=2, total_ms=12.5)
+        row = dict(timers={key: timer}, failures={}, accepted=2)
+        samples = [(1, 1, 6, 'a'), (2, 3, 13, 'b')]
+        self.assertEqual(driver.http_boundary(row, samples), dict(
+            count=2, client_total_ms=15, client_mean_ms=7.5, servlet_total_ms=12.5, servlet_mean_ms=6.25, difference_ms=1.25))
+        timer['total_ms'] = 16
+        self.assertEqual(driver.http_boundary(row, samples)['difference_ms'], -0.5)
+        for change in [dict(timers={}), dict(failures={'timeout': 1}), dict(accepted=1)]:
+            self.assertIsNone(driver.http_boundary(dict(row, **change), samples))
+        timer['count'] = 1
+        self.assertIsNone(driver.http_boundary(row, samples))
+
     def test_bucket_view_changes_neither_routing_nor_locking_mode(self):
         env = dict(ISSUER_CONTROL='view', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
         arms = []

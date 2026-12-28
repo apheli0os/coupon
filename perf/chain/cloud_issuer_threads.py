@@ -117,6 +117,26 @@ def observe_segments(name, codec):
                 bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
 
 
+def admission_width(batch, threads):
+    if os.environ.get('ISSUER_CONTROL') != 'width':
+        return batch
+    lab.require((batch, threads) == (128, 256), 'The width comparison needs a 128x256 candidate')
+    return 64 if lab.SECOND_STACK else 128
+
+
+def http_boundary(row, samples):
+    timer = row['timers'].get('http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200')
+    count = len(samples)
+    if not count or row['failures'] or not timer or timer['count'] != count or row['accepted'] != count:
+        return None
+    lab.require(all(key and 0 <= sent <= end for _, sent, end, key in samples), 'Invalid request timing')
+    elapsed = sum(end - sent for _, sent, end, _ in samples)
+    recorded = timer['total_ms']
+    return dict(count=count, client_total_ms=round(elapsed, 3), servlet_total_ms=recorded,
+                client_mean_ms=round(elapsed / count, 3), servlet_mean_ms=round(recorded / count, 3),
+                difference_ms=round((elapsed - recorded) / count, 3))
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = fast_rates(target)
@@ -125,7 +145,7 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
@@ -675,6 +695,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if self.pacing:
             record_writes(row, driver, self.pacing)
         if self.data.get('issuer_target'):
+            if passed:
+                row['http_boundary'] = http_boundary(row, driver['samples'])
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
                 groups = row['delta']['admission_count']
@@ -732,7 +754,7 @@ def main():
     lab.check_host()
     with ExitStack() as stack:
         pacing = 'tick' if args.fast_target else args.pacing
-        batch = (args.fast_batch or 64) if args.fast_target else None
+        batch = admission_width(args.fast_batch or 64, args.threads) if args.fast_target else None
         runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing, batch)
         if args.fast_target:
             configure_target(runner, args.fast_target, args.fast_wait_ms)

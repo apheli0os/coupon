@@ -47,6 +47,21 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'assignment'):
             check_arm(dict(self.data, assignment=[8]), *args, True, 'blocks', 2)
 
+    def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
+        self.data.update(direct_batch=128)
+        sample = self.data['stages'][0]
+        sample.update(qualified=True, http_boundary=dict(count=10))
+        args = self.sha, 2250, 12, '128x256'
+        check_arm(self.data, *args, False, 'width')
+        sample['http_boundary']['count'] = 9
+        with self.assertRaisesRegex(ValueError, 'timing'):
+            check_arm(self.data, *args, False, 'width')
+        sample.update(http_boundary=dict(count=10), endpoint_port=24181)
+        self.data.update(second_stack=True, issuer_control='width', variant='reference-2250')
+        with self.assertRaises(ValueError):
+            check_arm(self.data, *args, True, 'width')
+        check_arm(dict(self.data, direct_batch=64), *args, True, 'width')
+
     def test_reference_uses_an_independent_listener_and_matching_deployment(self):
         ref = deepcopy(self.data)
         ref.update(issuer_control='wake', second_stack=True, variant='reference-2250', batch_wake_size=24)

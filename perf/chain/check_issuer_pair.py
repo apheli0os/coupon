@@ -10,7 +10,7 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
     require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
@@ -30,6 +30,10 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             and data['issuer_redo_bytes'] == redo * 1024**2, 'Unexpected measured redo capacity')
     require(profile in ('64x128', '64x256', '128x256'), 'Unexpected issuer profile')
     width, threads = map(int, profile.split('x'))
+    if comparison == 'width':
+        require((width, threads) == (128, 256), 'Incorrect width comparison')
+        if reference:
+            width = 64
     prefix = 'reference' if reference else 'fast'
     require(data['revision'] == sha and data['variant'] == f'{prefix}-{target}'
             and data['second_stack'] is reference and data['phase'] == 'finished'
@@ -59,6 +63,9 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
                 and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
                 'Unexpected client or server limits')
+        if comparison == 'width' and row.get('qualified'):
+            boundary = row.get('http_boundary') or {}
+            require(boundary.get('count') == row['accepted'] > 0, 'Incomplete end-to-end timing evidence')
         timeline = row['timeline']
         require(sum(t['sent'] for t in timeline) == row['launched']
                 and sum(t['late'] for t in timeline) == n - row['within_500ms']
@@ -72,7 +79,10 @@ def compare(candidate, reference):
                   'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'pacing',
                   'fetch_ms', 'issue_fetch_min_bytes', 'requested_sql_cache_limit', 'preflight_mode',
                   'snapshot_mode', 'lock_plan', 'ahead_mode', 'assignment', 'application_compilation_flags'):
-        require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
+        if field == 'direct_batch' and reference.get('issuer_control') == 'width':
+            require((candidate[field], reference[field]) == (128, 64), 'Incorrect measured admission widths')
+        else:
+            require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
 
 
 def main(phase):
