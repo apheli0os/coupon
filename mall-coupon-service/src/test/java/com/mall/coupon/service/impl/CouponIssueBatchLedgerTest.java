@@ -354,6 +354,84 @@ class CouponIssueBatchLedgerTest {
     }
 
     @Test
+    void wideAdmissionEvidenceCountsOnlyBatchesThatNeededMoreThanSixtyFourSlots() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var metrics = new CouponIssueMetrics(meters);
+            for (int size : List.of(1, 64, 65, 128)) {
+                metrics.admissionBatch(size);
+            }
+            var wide = meters.get("mall.coupon.issue.batch.wide").tag("threshold", "64").summary();
+            assertEquals(2, wide.count());
+            assertEquals(193, wide.totalAmount());
+            assertEquals(4, meters.get("mall.coupon.issue.batch.size").tag("phase", "admission").summary().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void directViewOnlySkipsOrdinalsWhenNoBuyerHasHistoryUnderTheBucketLock() {
+        var store = enablePreflight();
+        var buckets = twoBuckets(ledger);
+        var buyers = List.of(11L, 13L);
+        var meters = new SimpleMeterRegistry();
+        try {
+            configureBucketView(meters);
+            when(store.freshWallet(17L, buyers)).thenReturn(Optional.of(Map.of(13L, 1L)));
+            when(buckets.reserveQuota(17L, 1, 2)).thenReturn(1);
+            when(store.bucketView(17L, buyers)).thenReturn(new CouponIssueBatchStore.BucketView(template, false));
+            when(store.insert(anyList())).thenReturn(2);
+            var outcomes = ledger.acceptBucketBatch(17, 1, List.of(first, duplicate, new Request(13, "beta", "t")));
+            assertTrue(outcomes.get(0).result().created());
+            assertFalse(outcomes.get(1).result().created());
+            assertEquals(2L, outcomes.get(2).result().issue().userOrdinal());
+            var sequence = inOrder(buckets, store);
+            sequence.verify(buckets).reserveQuota(17L, 1, 2);
+            sequence.verify(store).bucketView(17L, buyers);
+            sequence.verify(store).insert(anyList());
+            verify(templates, never()).findReadOnly(anyLong());
+            verify(store, never()).bucketPositions(anyLong(), anyList());
+        } finally {
+            meters.close();
+        }
+    }
+
+    private void configureBucketView(SimpleMeterRegistry meters) {
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.combined-preflight", "true")
+                .withProperty("mall.coupon.issue.combined-bucket-view", "true"), meters);
+    }
+
+    @Test
+    void bucketViewDetectsAConcurrentCommitAndIsNotReusedAfterRollback() {
+        var store = enablePreflight();
+        var buckets = twoBuckets(ledger);
+        var row = new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true);
+        var meters = new SimpleMeterRegistry();
+        try {
+            configureBucketView(meters);
+            when(store.freshWallet(17L, List.of(11L))).thenReturn(Optional.of(Map.of()));
+            when(buckets.reserveQuota(17L, 1, 1)).thenReturn(1);
+            when(buckets.lockBucket(17L, 1)).thenReturn(new BucketRow(17, 1, 1, 1, 1));
+            when(store.bucketView(17L, List.of(11L))).thenReturn(new CouponIssueBatchStore.BucketView(template, true));
+            when(store.bucketPositions(17L, List.of(11L))).thenReturn(List.of(new Position(11, 1)));
+            when(store.find(17L, List.of(new RequestKey(11, "alpha")))).thenReturn(List.of(row));
+            var accepted = ledger.acceptBucket(17, 1, first);
+            assertSame(row, accepted.issue());
+            assertFalse(accepted.created());
+            verify(transactions, times(2)).commit(any());
+            verify(store).bucketView(17L, List.of(11L));
+            verify(templates).findReadOnly(17L);
+            verify(store, times(2)).bucketPositions(17L, List.of(11L));
+            verify(store, never()).insert(anyList());
+            verifyNoInteractions(holds);
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
     void concurrentBucketReplaySurvivesRollbackAndLockedReread() {
         var store = enablePreflight();
         var buckets = twoBuckets(ledger);

@@ -7,15 +7,22 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.JwtUtil;
+import com.mall.common.util.LuaScriptExecutor;
+import io.micrometer.core.instrument.MeterRegistry;
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.redisson.api.RedissonClient;
+import org.redisson.spring.data.connection.RedissonConnectionFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.server.PathContainer;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 import org.springframework.web.servlet.AsyncHandlerInterceptor;
+import org.springframework.web.servlet.HandlerMapping;
 import org.springframework.web.util.UriUtils;
 
 import java.nio.charset.StandardCharsets;
@@ -28,6 +35,20 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
     private final String internalKey;
     private final ObjectProvider<StringRedisTemplate> redisProvider;
     private final GatewayAuthVerifier gatewayAuth;
+    private ClaimRevocationChecks claimChecks;
+
+    @Autowired(required = false)
+    void configureClaimChecks(@Value("${mall.coupon.issue.revocation-wait-us:-1}") long waitMicros,
+                              MeterRegistry registry, ObjectProvider<RedissonClient> clients) {
+        if (waitMicros < 0) {
+            return;
+        }
+        StringRedisTemplate redis = redisProvider.getObject();
+        var client = clients.getIfUnique();
+        boolean standalone = client != null && client.getConfig().isSingleConfig()
+                && redis.getConnectionFactory() instanceof RedissonConnectionFactory;
+        claimChecks = new ClaimRevocationChecks(redis, new LuaScriptExecutor(redis), registry, standalone ? waitMicros : 0);
+    }
 
     public UserContextInterceptor(JwtUtil jwtUtil, InternalServiceKey internalKey, ObjectProvider<StringRedisTemplate> redisProvider) {
         this.jwtUtil = jwtUtil;
@@ -68,11 +89,18 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
             UserContext.set(identity.userId(), identity.role(), identity.merchantBinding());
             return true;
         }
+        var checks = claimChecks != null && "POST".equals(request.getMethod())
+                && "/api/coupon/claim/{templateId}/requests".equals(request.getAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE))
+                ? claimChecks : null;
+        long started = checks == null ? 0 : System.nanoTime();
         Claims claims = jwtUtil.parseClaims(request.getHeader(JwtUtil.HEADER));
+        if (checks != null) {
+            checks.verified(started);
+        }
         if (claims != null) {
             Long userId = parseUserId(claims.get("userId"));
             if (userId != null) {
-                verifyNotBlacklisted(claims);
+                verifyNotBlacklisted(claims, checks);
                 Object roleClaim = claims.get("role");
                 String roleText = roleClaim == null ? "" : roleClaim.toString();
                 String role = roleText.isBlank() ? CommonConstant.ROLE_USER : roleText;
@@ -93,9 +121,12 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         }
     }
 
-    private void verifyNotBlacklisted(Claims claims) {
+    private void verifyNotBlacklisted(Claims claims, ClaimRevocationChecks checks) {
         StringRedisTemplate redis = redisProvider == null ? null : redisProvider.getIfAvailable();
         if (redis == null) {
+            if (checks != null) {
+                throw new BizException(ResultCode.SYSTEM_ERROR, "鉴权服务暂不可用，请稍后重试");
+            }
             return;
         }
         if (!StringUtils.hasText(claims.getId())) {
@@ -103,11 +134,21 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         }
         Boolean blacklisted;
         try {
-            blacklisted = redis.hasKey(RedisKey.jwtBlacklist(claims.getId()));
+            String key = RedisKey.jwtBlacklist(claims.getId());
+            if (checks == null) {
+                blacklisted = redis.hasKey(key);
+            } else {
+                blacklisted = checks.revoked(redis, key);
+            }
         } catch (Exception e) {
             throw new BizException(ResultCode.SYSTEM_ERROR, "鉴权服务暂不可用，请稍后重试");
         }
-        if (Boolean.TRUE.equals(blacklisted)) {
+        if (blacklisted == null) {
+            throw new BizException(ResultCode.SYSTEM_ERROR, "鉴权服务暂不可用，请稍后重试");
+        }
+        boolean expired = checks != null && claims.getExpiration() != null
+                && claims.getExpiration().getTime() <= System.currentTimeMillis();
+        if (blacklisted || expired) {
             throw new BizException(ResultCode.UNAUTHORIZED, "登录已失效，请重新登录");
         }
     }

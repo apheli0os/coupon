@@ -83,6 +83,37 @@ class CouponIssueBatchStoreTest {
     }
 
     @Test
+    void bucketViewBindsBothTemplatePredicatesAndNeverTreatsMissingRowsAsValidTemplates() throws Exception {
+        mysql();
+        var buyers = List.of(17L, 19L);
+        assertThrows(IllegalStateException.class, () -> store.bucketView(41L, buyers));
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        var view = transactions.commit(() -> store.bucketView(41L, buyers));
+        assertEquals(new CouponIssueBatchStore.BucketView(null, false), view);
+        verify(statement).setLong(1, 41L);
+        verify(statement).setLong(2, 17L);
+        verify(statement).setLong(3, 19L);
+        verify(statement).setLong(4, 41L);
+        assertEquals(0, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+    }
+
+    @Test
+    void bucketViewCannotTurnAnUnknownHistoryMarkerIntoZeroPriorIssues() throws Exception {
+        mysql();
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        when(rows.getInt("buyer_history")).thenReturn(0, -1, 2);
+        when(rows.wasNull()).thenReturn(true, false);
+        for (int i = 0; i < 3; i++) {
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                    () -> transactions.commit(() -> store.bucketView(41L, List.of(17L))));
+        }
+        assertEquals(0, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+    }
+
+    @Test
     void bucketPositionsUseTheOwningTransactionAndRetainAllMaximumOrdinals() throws Exception {
         mysql();
         var buyers = List.of(17L, 19L);

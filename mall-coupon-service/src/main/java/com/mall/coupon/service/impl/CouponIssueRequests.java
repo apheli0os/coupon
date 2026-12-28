@@ -12,8 +12,10 @@ import com.mall.common.exception.BizException;
 import com.mall.common.exception.CouponClaimThrottledException;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.kafka.clients.producer.ProducerConfig;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
@@ -44,6 +46,20 @@ public class CouponIssueRequests {
     @Autowired(required = false)
     void configurePartitioning(CouponIssuePartitioning partitioning) {
         this.partitioning = partitioning;
+    }
+
+    @Autowired(required = false)
+    void observeProducer(MeterRegistry registry) {
+        registry.gauge("mall.coupon.issue.producer.linger.ms", this, CouponIssueRequests::producerLinger);
+    }
+
+    private double producerLinger() {
+        try {
+            Object configured = kafka.getProducerFactory().getConfigurationProperties().get(ProducerConfig.LINGER_MS_CONFIG);
+            return configured == null ? Double.NaN : Long.parseLong(configured.toString());
+        } catch (RuntimeException unavailable) {
+            return Double.NaN;
+        }
     }
 
     public CouponClaimReceipt lookup(long template, String key) {

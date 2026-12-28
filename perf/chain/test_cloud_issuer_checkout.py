@@ -22,6 +22,7 @@ class IssuerCheckoutTest(unittest.TestCase):
                 self.assertIn('--mall.coupon.issue.prepared-delivery-read=true', flags)
                 self.assertIn('--mall.coupon.issue.fetch-min-bytes=32768', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
+                self.assertIn('--spring.kafka.producer.properties[linger.ms]=20', flags)
                 self.assertIn('--mall.coupon.issue.batch-wake-size=8', flags)
                 self.assertIn('--mall.coupon.issue.reuse-created-dispatch=true', flags)
                 self.assertIn('--mall.coupon.issue.batch-linger-ms=12', flags)
@@ -54,6 +55,9 @@ class IssuerCheckoutTest(unittest.TestCase):
                 options = runner.service_options(service, service, lab.PORTS[service])
                 if service == 'coupon':
                     self.assertIn('--mall.coupon.issue.bucket-count=2', options)
+                    self.assertIn('--mall.coupon.issue.partition-by-bucket=true', options)
+                    self.assertIn('--mall.coupon.issue.partitions-per-bucket=4', options)
+                    self.assertIn('--mall.coupon.issue.combined-bucket-view=true', options)
                 else:
                     self.assertEqual(lab.flags(service, 1, 1), options)
             with self.assertRaises(RuntimeError):

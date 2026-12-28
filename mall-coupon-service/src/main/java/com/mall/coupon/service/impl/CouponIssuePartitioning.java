@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.kafka.common.PartitionInfo;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
@@ -25,10 +26,22 @@ final class CouponIssuePartitioning {
     private final CouponTemplateBuckets buckets;
     private final KafkaTemplate<String, Object> kafka;
     private final Counter routed;
+    private final int partitionsPerBucket;
     private Executor workers;
     private volatile boolean ready;
 
     CouponIssuePartitioning(CouponTemplateBuckets buckets, KafkaTemplate<String, Object> kafka, MeterRegistry registry) {
+        this(buckets, kafka, registry, 1);
+    }
+
+    @Autowired
+    CouponIssuePartitioning(CouponTemplateBuckets buckets, KafkaTemplate<String, Object> kafka, MeterRegistry registry,
+                            @Value("${mall.coupon.issue.partitions-per-bucket:1}") int partitionsPerBucket) {
+        if (partitionsPerBucket <= 0 || (long) buckets.bucketCount() * partitionsPerBucket > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Invalid coupon partition span");
+        }
+        this.partitionsPerBucket = partitionsPerBucket;
+        registry.gauge("mall.coupon.issue.partition.span", this, instance -> instance.partitionsPerBucket);
         this.buckets = buckets;
         this.kafka = kafka;
         routed = registry.counter("mall.coupon.issue.partition.routed");
@@ -58,9 +71,10 @@ final class CouponIssuePartitioning {
             return;
         }
         try {
-            ready = matches(kafka.partitionsFor(CommonConstant.MQ_TOPIC_COUPON_ISSUE), buckets.bucketCount());
+            int expected = buckets.bucketCount() * partitionsPerBucket;
+            ready = matches(kafka.partitionsFor(CommonConstant.MQ_TOPIC_COUPON_ISSUE), expected);
             if (!ready) {
-                log.warn("Coupon topic differs from bucket count, keeping default partitioning");
+                log.warn("Coupon topic differs from the configured partition layout, keeping default partitioning");
             }
         } catch (RuntimeException unavailable) {
             log.warn("Coupon partition metadata unavailable, keeping default partitioning");
@@ -88,6 +102,8 @@ final class CouponIssuePartitioning {
         int width = buckets.bucketCount();
         int offset = Math.floorMod(issue.templateId(), width);
         routed.increment();
-        return (offset + buckets.bucketOf(issue.userId())) % width;
+        int group = (offset + buckets.bucketOf(issue.userId())) % width;
+        int index = Math.floorMod(Math.floorDiv(issue.userId(), width), partitionsPerBucket);
+        return group * partitionsPerBucket + index;
     }
 }

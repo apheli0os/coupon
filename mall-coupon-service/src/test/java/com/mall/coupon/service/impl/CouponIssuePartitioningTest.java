@@ -16,6 +16,7 @@ import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -65,6 +66,40 @@ class CouponIssuePartitioningTest {
         assertNull(router.partition(issue(41, 1, null)));
         assertEquals(24, meters.get("mall.coupon.issue.partition.routed").counter().count());
         assertEquals(1, meters.get("mall.coupon.issue.partition.enabled").gauge().value());
+    }
+
+    @Test
+    void groupsAdjacentPartitionsByQuotaAndSpreadsBuyersWithoutChangingTheirBucket() {
+        var buckets = new CouponTemplateBuckets(mock(), mock(), mock(), mock(), 2);
+        var router = new CouponIssuePartitioning(buckets, kafka, meters, 4);
+        when(kafka.partitionsFor(TOPIC)).thenReturn(IntStream.range(0, 8).mapToObj(CouponIssuePartitioningTest::info).toList());
+        router.checkTopic();
+        for (long template : List.of(40L, 41L, Long.MAX_VALUE)) {
+            var used = new HashSet<Integer>();
+            for (int buyer = 1; buyer <= 8; buyer++) {
+                int selected = router.partition(issue(template, buyer, "a"));
+                used.add(selected);
+                assertEquals((Math.floorMod(template, 2) + buckets.bucketOf(buyer)) % 2, selected / 4);
+                assertEquals(selected, router.partition(issue(template, buyer, "b")).intValue());
+                assertEquals(selected, router.partition(issue(template, buyer + 8, "c")).intValue());
+            }
+            assertEquals(8, used.size());
+        }
+        assertNull(router.partition(issue(41L, 1L, "!legacy")));
+        assertEquals(4.0, meters.get("mall.coupon.issue.partition.span").gauge().value());
+        assertEquals(72, meters.get("mall.coupon.issue.partition.routed").counter().count());
+    }
+
+    @Test
+    void incompatibleSpanIsNotSilentlyRoutedToTheWrongPartitionBlock() {
+        var buckets = new CouponTemplateBuckets(mock(), mock(), mock(), mock(), 2);
+        assertThrows(IllegalArgumentException.class, () -> new CouponIssuePartitioning(buckets, kafka, meters, 0));
+        assertThrows(IllegalArgumentException.class, () -> new CouponIssuePartitioning(buckets, kafka, meters, Integer.MAX_VALUE));
+        var router = new CouponIssuePartitioning(buckets, kafka, meters, 4);
+        when(kafka.partitionsFor(TOPIC)).thenReturn(List.of(info(0), info(1)));
+        router.checkTopic();
+        assertNull(router.partition(issue(41L, 1L, "a")));
+        assertEquals(0.0, meters.get("mall.coupon.issue.partition.enabled").gauge().value());
     }
 
     @Test

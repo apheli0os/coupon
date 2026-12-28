@@ -6,6 +6,10 @@ vars == <<ledger, owner, tracked, permit, phase, value, released>>
 Init ==
     /\ ledger = "pending" /\ owner \in BOOLEAN /\ tracked \in BOOLEAN
     /\ permit = FALSE /\ phase = "new" /\ value = "unset" /\ released = FALSE
+RejectCredential ==
+    /\ phase = "new" /\ phase' = "rejected"
+    /\ released' = TRUE
+    /\ UNCHANGED <<ledger, owner, tracked, permit, value>>
 Attach(local, spare) ==
     /\ phase = "new"
     /\ permit' = (owner /\ local /\ tracked /\ spare)
@@ -31,9 +35,10 @@ Query ==
     /\ phase = "query" /\ phase' = "done" /\ permit' = FALSE
     /\ value' = IF owner THEN ledger ELSE "forbidden"
     /\ UNCHANGED <<ledger, owner, tracked, released>>
-Next == (\E a,b \in BOOLEAN : Attach(a,b)) \/ Post(TRUE) \/ Post(FALSE) \/ Cancel \/ Expire \/ Timeout \/ Query
+Next == RejectCredential \/ (\E a,b \in BOOLEAN : Attach(a,b)) \/ Post(TRUE) \/ Post(FALSE) \/ Cancel \/ Expire \/ Timeout \/ Query
 Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout) /\ WF_vars(Query)
 RequestThreadReleased == phase # "new" => released
+RejectedBeforeAttach == phase = "rejected" => ~permit /\ released /\ value = "unset"
 ReadPermission == permit => owner /\ phase \in {"waiting", "query"}
 FirstConfirmation(eligible, match) ==
     IF owner /\ phase = "done" /\ value = "paid" /\ eligible /\ match

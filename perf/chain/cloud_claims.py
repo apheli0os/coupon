@@ -23,6 +23,21 @@ WIDE_CLIENT = 1536
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
 
+CLAIM_HTTP_TIMER = 'http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200'
+
+
+def stage_timers(before, after, first_warmup, launched):
+    delta = profile.timer_delta(before, after)
+    timer = after.get(CLAIM_HTTP_TIMER)
+    if first_warmup and CLAIM_HTTP_TIMER not in before and launched > 0 and timer and timer.get('count') == launched:
+        seconds = timer.get('sum')
+        if seconds is not None and math.isfinite(seconds) and seconds >= 0:
+            total = seconds * 1000
+            delta[CLAIM_HTTP_TIMER] = dict(count=launched, total_ms=round(total, 3),
+                                          mean_ms=round(total / launched, 3), first_snapshot=True)
+    return delta
+
+
 def quantiles(values):
     if not values:
         return {}
@@ -722,7 +737,8 @@ class ClaimRunner(lab.Runner):
         if not self.direct_batch:
             verify_permits(row['delta'], self.data['gateway_wait_ms'])
             row['last_saturation'] = last_saturation(gateway, row['delta']['gateway_rejected'] + row['delta']['permit_entered'])
-        row['timers'] = profile.timer_delta(timers, finish)
+        first_warmup = index == 0 and kind == 'warmup' and self.data.get('issuer_target') is not None
+        row['timers'] = stage_timers(timers, finish, first_warmup, row['launched'])
         row['sql'] = profile.statement_delta(statements, end)
         row['audited'] = self.audit_claims(row, first, driver, template)
         if row['audited']:

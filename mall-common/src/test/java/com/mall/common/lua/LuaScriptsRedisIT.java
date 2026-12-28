@@ -70,6 +70,17 @@ class LuaScriptsRedisIT {
         luaExecutor = new LuaScriptExecutor(redisTemplate);
     }
 
+    @Test
+    void revocationChecksPreserveRequestOrderAndObserveSubsequentRevocation() {
+        String a = RedisKey.jwtBlacklist("batch-a");
+        String b = RedisKey.jwtBlacklist("batch-b");
+        redisTemplate.opsForValue().set(b, "1", Duration.ofMinutes(1));
+        var keys = List.of(a, b, a);
+        assertEquals(List.of("0", "1", "0"), luaExecutor.executeStrings("lua/jwt_revocation_batch.lua", keys));
+        redisTemplate.opsForValue().set(a, "1", Duration.ofMinutes(1));
+        assertEquals(List.of("1", "1", "1"), luaExecutor.executeStrings("lua/jwt_revocation_batch.lua", keys));
+    }
+
     @AfterAll
     static void stopRedis() throws Exception {
         if (connectionFactory != null) {

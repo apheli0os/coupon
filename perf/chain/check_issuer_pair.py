@@ -10,10 +10,18 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation'), 'Unknown paired measurement')
     control = comparison if reference else 'none'
-    require(buckets in (1, 2) and (comparison != 'buckets' or buckets == 2)
+    require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
+    view = buckets == 2 and comparison != 'buckets' and control != 'view'
+    require(data.get('issuer_view') is view, 'Unexpected template view selection')
+    span = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
+    require(data['issuer_span'] == span, 'Unexpected partition block width')
+    require(data.get('issuer_bound_producer_ms') == data.get('issuer_producer_ms') == (5 if control == 'producer' else 20),
+            'Incorrect producer delay')
+    require(data.get('revocation_wait_us') == (0 if control == 'revocation' else 1000),
+            'Incorrect revocation setting')
     expected = 'none' if control == 'compression' else 'lz4'
     require(data['issuer_codec'] == expected and data['issuer_logs']['codec'] == expected, 'Unexpected issuer codec')
     initial = 128 if control == 'heap' else 384
@@ -24,6 +32,10 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             and data['issuer_redo_bytes'] == redo * 1024**2, 'Unexpected measured redo capacity')
     require(profile in ('64x128', '64x256', '128x256'), 'Unexpected issuer profile')
     width, threads = map(int, profile.split('x'))
+    if comparison == 'width':
+        require((width, threads) == (128, 256), 'Incorrect width comparison')
+        if reference:
+            width = 64
     prefix = 'reference' if reference else 'fast'
     require(data['revision'] == sha and data['variant'] == f'{prefix}-{target}'
             and data['second_stack'] is reference and data['phase'] == 'finished'
@@ -36,6 +48,15 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(data['stages'] and data['stages'][0]['kind'] == 'warmup', 'Missing warmup')
     for row in data['stages']:
         n = row['delivered']
+        if data['buckets'] == 2:
+            require(data['partitions'] == 8 and data['issue_workers'] == 2 and data['assignment'] == [4, 4],
+                    'Unexpected assignment')
+            counters = row['delta']
+            if row.get('qualified'):
+                require(counters['fresh_views'] >= counters['admission_count'] > 0 if view else counters['fresh_views'] == 0,
+                        'Missing template view evidence')
+            require(counters['issuer_routed'] == (n if span else 0) and
+                    counters['credit_single_sum'] + counters['credit_mixed_sum'] >= n, 'Missing routing evidence')
         require(row['audited'] and row['inventory'] == [row['planned'], n, n, n]
                 and list(map(int, row['redis'])) == [row['planned'] - n, n, 0]
                 and n == row['accepted'] + row['unacknowledged']
@@ -44,6 +65,14 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
                 and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
                 'Unexpected client or server limits')
+        if comparison == 'revocation' and row.get('qualified'):
+            checks = row['delta']
+            require(checks['auth_keys'] == checks['auth_checks'] == checks['jwt_checks'] == n
+                    and 0 < checks['auth_calls'] <= n <= checks['auth_calls'] * (1 if reference else 16),
+                    'Missing revocation evidence')
+        if comparison in ('width', 'revocation') and row.get('qualified'):
+            boundary = row.get('http_boundary') or {}
+            require(boundary.get('count') == row['accepted'] > 0, 'Incomplete end-to-end timing evidence')
         timeline = row['timeline']
         require(sum(t['sent'] for t in timeline) == row['launched']
                 and sum(t['late'] for t in timeline) == n - row['within_500ms']
@@ -57,7 +86,10 @@ def compare(candidate, reference):
                   'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'pacing',
                   'fetch_ms', 'issue_fetch_min_bytes', 'requested_sql_cache_limit', 'preflight_mode',
                   'snapshot_mode', 'lock_plan', 'ahead_mode', 'assignment', 'application_compilation_flags'):
-        require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
+        if field == 'direct_batch' and reference.get('issuer_control') == 'width':
+            require((candidate[field], reference[field]) == (128, 64), 'Incorrect measured admission widths')
+        else:
+            require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
 
 
 def main(phase):

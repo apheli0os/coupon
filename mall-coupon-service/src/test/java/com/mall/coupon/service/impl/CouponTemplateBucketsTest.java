@@ -63,6 +63,30 @@ import static org.mockito.Mockito.when;
 
 class CouponTemplateBucketsTest {
 
+    @Test
+    void observesTheShapeOfCreditAttemptsEvenIfTheDatabaseRequestsAFallback() {
+        var mapper = mock(CouponTemplateBucketMapper.class);
+        var buckets = new CouponTemplateBuckets(mapper, mock(), mock(), mock(), 2);
+        var meters = new io.micrometer.core.instrument.simple.SimpleMeterRegistry();
+        try {
+            buckets.observeConfirmations(meters);
+            when(mapper.confirmIssued(7, 1, 2)).thenReturn(1);
+            when(mapper.confirmIssuedBatch(7, List.of(new CouponTemplateBucketMapper.BucketDelta(0, 1),
+                    new CouponTemplateBucketMapper.BucketDelta(1, 2)))).thenReturn(1);
+            assertTrue(buckets.tryConfirmByUsers(7L, List.of(3L, 5L)));
+            assertFalse(buckets.tryConfirmByUsers(7L, List.of(3L, 4L, 5L)));
+            assertTrue(buckets.tryConfirmByUsers(7L, List.of()));
+            var single = meters.get("mall.coupon.issue.credit.attempts").tag("scope", "single").summary();
+            var mixed = meters.get("mall.coupon.issue.credit.attempts").tag("scope", "mixed").summary();
+            assertEquals(1L, single.count());
+            assertEquals(2.0, single.totalAmount());
+            assertEquals(1L, mixed.count());
+            assertEquals(3.0, mixed.totalAmount());
+        } finally {
+            meters.close();
+        }
+    }
+
     @Intercepts(@Signature(type = StatementHandler.class, method = "prepare", args = {Connection.class, Integer.class}))
     private static final class SqlCounter implements Interceptor {
         private final AtomicInteger templateLocks = new AtomicInteger();

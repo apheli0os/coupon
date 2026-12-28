@@ -216,6 +216,11 @@ public final class CouponIssueHttpFixture {
             var batch = List.of(new Request(13013, "q", "first"), new Request(13013, "Q", "case"),
                     new Request(13014, "q", "other"), new Request(13013, "q", "repeat"));
             var answers = ledger.acceptBatch(template, batch);
+            if (preflight) {
+                var tx = context.getBean(CouponIssueTransactions.class);
+                assertTrue(tx.commit(() -> store.bucketView(template, List.of(13015L, 13013L))).history());
+                assertFalse(tx.commit(() -> store.bucketView(template, List.of(13015L))).history());
+            }
             assertEquals(preflight ? 3 : 0,
                     registry.get("mall.coupon.issue.preflight.requests").tag("outcome", "fresh").counter().count());
             if (preflight) {
@@ -308,6 +313,10 @@ public final class CouponIssueHttpFixture {
             assertEquals(2, wallets.countByTemplate(template));
             var preflight = new CouponIssueBatchStore(source, registry);
             assertTrue(preflight.sharesWallet(wallet));
+            var transactions = context.getBean(CouponIssueTransactions.class);
+            var view = transactions.commit(() -> preflight.bucketView(template, List.of(13013L, 13014L, 13015L)));
+            assertEquals(current, view.template());
+            assertFalse(view.history());
             assertEquals(Map.of(13013L, 1L, 13014L, 1L),
                     preflight.freshWallet(template, List.of(13013L, 13014L, 13015L)).orElseThrow());
             CouponIssueSnapshot.verify(first, wallets.selectById(first.getId()));

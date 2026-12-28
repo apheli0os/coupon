@@ -3,6 +3,15 @@ EXTENDS Naturals
 
 CONSTANT Slots
 ASSUME Slots >= 1
+Wide(size) == IF size > 64 THEN size ELSE 0
+BatchCoverage ==
+  \A cap \in {64, 128} : \A first, second \in 1..cap :
+    LET large == Wide(first) + Wide(second)
+        count == (IF Wide(first) > 0 THEN 1 ELSE 0) + (IF Wide(second) > 0 THEN 1 ELSE 0)
+    IN /\ large >= count * 65 /\ large <= count * cap
+       /\ first + second - large <= (2 - count) * 64
+       /\ (cap = 64 => count = 0)
+ASSUME BatchCoverage
 Services == {"seckill", "couponClaim"}
 Modes == {"default", "capacity", "explicitQps", "both", "nacosTemplate"}
 Concurrent(m) == m # "explicitQps"

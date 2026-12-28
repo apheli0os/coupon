@@ -191,6 +191,158 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
 
+    def test_block_control_changes_only_coupon_partition_routing(self):
+        env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 3000, 12)
+                self.assertEqual(subject.data['issuer_span'], 0 if reference else 4)
+                self.assertEqual(subject.data['buckets'], 2)
+                arms.append(subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon']))
+        self.assertEqual(set(arms[0]) - set(arms[1]), {'--mall.coupon.issue.partition-by-bucket=true',
+                                                       '--mall.coupon.issue.partitions-per-bucket=4'})
+        self.assertFalse(set(arms[1]) - set(arms[0]))
+
+    def test_confirmation_attempts_cover_deliveries_and_fallback_cannot_pose_as_routing(self):
+        counts = ('mall_coupon_issue_credit_attempts_count{scope="single"} 2\n'
+                  'mall_coupon_issue_credit_attempts_sum{scope="single"} 9\n'
+                  'mall_coupon_issue_credit_attempts_count{scope="mixed"} 1\n'
+                  'mall_coupon_issue_credit_attempts_sum{scope="mixed"} 3\n')
+        report = (counts + 'mall_coupon_issue_partition_enabled 1\nmall_coupon_issue_partition_span 4\n'
+                  'mall_coupon_issue_partition_routed_total 11\n')
+        with patch.object(driver.lab, 'fetch', return_value=report):
+            self.assertTrue(driver.routing_ready(4))
+            self.assertFalse(driver.routing_ready(2))
+        delta = driver.credit_counters(report, 4)
+        driver.verify_routing(delta, 4, 11)
+        driver.verify_routing(driver.credit_counters(counts, 0), 0, 11)
+        for body, span in ((report, 0), (counts, 4), (report, 1), (report.replace(' 9\n', ' 9.1\n'), 4)):
+            with self.assertRaises(RuntimeError):
+                driver.credit_counters(body, span)
+        for field in ['credit_single_sum', 'credit_mixed_sum', 'issuer_routed', 'credit_mixed_count']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_routing(dict(delta, **{field: 0}), 4, 11)
+
+    def test_producer_control_only_changes_first_send_buffering_and_proves_factory_setting(self):
+        env = dict(ISSUER_CONTROL='producer', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                delay = runner.data['issuer_producer_ms']
+                self.assertEqual(delay, 5 if reference else 20)
+                self.assertEqual(runner.data['linger_ms'], 12)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+                self.assertEqual(driver.verify_producer(f'mall_coupon_issue_producer_linger_ms {delay}', delay), delay)
+        self.assertEqual(arms[0] - arms[1], {'--spring.kafka.producer.properties[linger.ms]=20'})
+        self.assertEqual(arms[1] - arms[0], {'--spring.kafka.producer.properties[linger.ms]=5'})
+        for value in ['', 'mall_coupon_issue_producer_linger_ms NaN', 'mall_coupon_issue_producer_linger_ms 5']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_producer(value, 20)
+
+    def test_width_comparison_holds_threads_fixed_and_only_narrows_the_reference(self):
+        with patch.dict(driver.os.environ, ISSUER_CONTROL='width'):
+            for second in (False, True):
+                with patch.object(driver.lab, 'SECOND_STACK', second):
+                    self.assertEqual(driver.admission_width(128, 256), 64 if second else 128)
+                    for batch, threads in ((64, 256), (128, 128)):
+                        with self.assertRaises(RuntimeError):
+                            driver.admission_width(batch, threads)
+
+    def test_only_the_first_warmup_can_bind_a_new_timer_to_an_exact_request_count(self):
+        key = claims.CLAIM_HTTP_TIMER
+        end = {key: dict(count=600, sum=3.25)}
+        timer = claims.stage_timers({}, end, True, 600)[key]
+        self.assertEqual(timer, dict(count=600, total_ms=3250, mean_ms=5.417, first_snapshot=True))
+        for before, fresh, n in [({}, False, 600), ({}, True, 599), ({key: {}}, True, 600)]:
+            self.assertNotIn(key, claims.stage_timers(before, end, fresh, n))
+        for invalid in (None, -1, float('nan'), float('inf')):
+            self.assertNotIn(key, claims.stage_timers({}, {key: dict(count=600, sum=invalid)}, True, 600))
+        known = claims.stage_timers({key: dict(count=500, sum=2.5)}, end, True, 100)
+        self.assertEqual(known[key], dict(count=100, total_ms=750, mean_ms=7.5))
+
+    def test_http_difference_compares_the_same_receipts_without_clipping_negative_values(self):
+        key = 'http_server_requests:POST:/api/coupon/claim/{templateId}/requests:200'
+        timer = dict(count=2, total_ms=12.5)
+        row = dict(timers={key: timer}, failures={}, accepted=2)
+        samples = [(1, 1, 6, 'a'), (2, 3, 13, 'b')]
+        self.assertEqual(driver.http_boundary(row, samples), dict(
+            count=2, client_total_ms=15, client_mean_ms=7.5, servlet_total_ms=12.5, servlet_mean_ms=6.25, difference_ms=1.25))
+        row['writes'] = dict(connections=dict(fresh=dict(total_write_us=1000, count=1),
+                                               reused=dict(total_write_us=500, count=1)))
+        measured = driver.http_boundary(row, samples)
+        self.assertEqual(measured['write_ms'], 0.75)
+        self.assertEqual(measured['remaining_ms'], 0.5)
+        timer['total_ms'] = 16
+        self.assertEqual(driver.http_boundary(row, samples)['difference_ms'], -0.5)
+        for change in [dict(timers={}), dict(failures={'timeout': 1}), dict(accepted=1)]:
+            self.assertIsNone(driver.http_boundary(dict(row, **change), samples))
+        timer['count'] = 1
+        self.assertIsNone(driver.http_boundary(row, samples))
+
+    def test_revocation_pair_preserves_individual_identity_checks_and_the_admission_width(self):
+        env = dict(ISSUER_CONTROL='revocation', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                self.assertEqual(runner.data['revocation_wait_us'], 0 if reference else 1000)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.revocation-wait-us=1000'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.revocation-wait-us=0'})
+
+    def test_a_group_is_not_a_buyer_and_wide_calls_count_real_keys(self):
+        payload = """mall_auth_claim_wait_us 1000
+mall_auth_claim_revocation_seconds_count 130
+mall_auth_claim_verify_seconds_count 130
+mall_auth_claim_lookup_size_count 50
+mall_auth_claim_lookup_size_sum 130
+mall_coupon_issue_batch_wide_count{threshold="64"} 1
+mall_coupon_issue_batch_wide_sum{threshold="64"} 100
+mall_auth_claim_revocation_seconds_sum 0.22
+mall_auth_claim_verify_seconds_sum 0.02"""
+        delta = driver.auth_counters(payload, 1000)
+        delta.update(admission_count=2)
+        driver.verify_auth(delta, 130, 1000, 128)
+        self.assertEqual(delta['auth_us'], 220000)
+        for k in ['jwt_checks', 'auth_checks', 'auth_calls', 'auth_keys', 'large_calls', 'large_rows']:
+            with self.assertRaises(RuntimeError):
+                driver.verify_auth(dict(delta, **{k: 0}), 130, 1000, 128)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(delta, 130, 0, 128)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(delta, 130, 1000, 64)
+        with self.assertRaises(RuntimeError):
+            driver.auth_counters(payload, 0)
+
+    def test_bucket_view_changes_neither_routing_nor_locking_mode(self):
+        env = dict(ISSUER_CONTROL='view', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
+        arms = []
+        for reference in [False, True]:
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 3000, 12)
+                self.assertEqual(runner.data['issuer_view'], not reference)
+                self.assertEqual(runner.data['issuer_span'], 4)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.combined-bucket-view=true'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.combined-bucket-view=false'})
+        count = driver.fresh_views('mall_coupon_issue_ledger_bucket_fresh_total 10')
+        driver.verify_views(dict(fresh_views=count), True, 10)
+        for enabled, total in [(True, 9), (False, 1)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_views(dict(fresh_views=total), enabled, 10)
+        with self.assertRaises(RuntimeError):
+            driver.fresh_views('')
+
     def test_compression_control_only_changes_producer_encoding(self):
         with patch.object(driver.lab, 'SECOND_STACK', True), patch.dict(driver.os.environ, ISSUER_CONTROL='compression'):
             subject = Mock(data={})
@@ -242,18 +394,18 @@ class ThreadComparisonTest(unittest.TestCase):
             self.assertEqual(24, subject.data['batch_wake_size'])
             self.assertEqual(driver.fast_rates(2250), subject.direct_rates)
 
-    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1')
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='1', ISSUER_CONTROL='none')
     def test_fast_wait_changes_only_the_bounded_admission_budget(self):
         for wait in (0, 12):
             runner = Mock(data=dict(fetch_ms=75, direct_batch=64))
             driver.configure_target(runner, 2000, wait)
             self.assertEqual(runner.ahead_mode, 'ahead')
             self.assertEqual(runner.snapshot_mode, 'reuse')
-            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, variant='fast-2000',
+            self.assertEqual(runner.data, dict(fetch_ms=75, direct_batch=64, buckets=1, revocation_wait_us=1000, issuer_view=False, issuer_span=0, variant='fast-2000',
                                                issuer_target=2000, linger_ms=wait, ahead_mode='ahead',
                                                snapshot_mode='reuse', requested_sql_cache_limit=8192,
                                                issue_fetch_min_bytes=32768, batch_wake_size=8,
-                                               issuer_codec='lz4', issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
+                                               issuer_codec='lz4', issuer_producer_ms=20, issuer_initial_mib=384, issuer_redo_mib=512, issuer_control='none'))
             self.assertEqual(runner.direct_rates, driver.fast_rates(2000))
         with self.assertRaises(RuntimeError):
             driver.configure_target(Mock(), 2000, 100)

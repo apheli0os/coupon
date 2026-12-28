@@ -6,6 +6,8 @@ import com.mall.coupon.mapper.CouponTemplateBucketMapper;
 import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketDelta;
 import com.mall.coupon.mapper.CouponTemplateBucketMapper.BucketRow;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import io.micrometer.core.instrument.DistributionSummary;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -24,6 +26,8 @@ public final class CouponTemplateBuckets {
     private final CouponIssueTransactions transactions;
     private final int bucketCount;
     private final boolean autoRebalance;
+    private DistributionSummary singleBucket;
+    private DistributionSummary mixedBuckets;
     private final Set<Long> provisioned = ConcurrentHashMap.newKeySet();
 
     public CouponTemplateBuckets(
@@ -255,19 +259,39 @@ public final class CouponTemplateBuckets {
         }
     }
 
+    @Autowired(required = false)
+    void observeConfirmations(MeterRegistry meters) {
+        singleBucket = meters.summary("mall.coupon.issue.credit.attempts", "scope", "single");
+        mixedBuckets = meters.summary("mall.coupon.issue.credit.attempts", "scope", "mixed");
+    }
+
+    private void recordAttempt(int width, int size) {
+        var summary = width == 1 ? singleBucket : mixedBuckets;
+        if (summary != null) {
+            try {
+                summary.record(size);
+            } catch (RuntimeException ignored) {
+                return;
+            }
+        }
+    }
+
     public boolean tryConfirmByUsers(long templateId, Collection<Long> userIds) {
         if (!enabled() || userIds == null || userIds.isEmpty()) {
             return true;
         }
         var perBucket = new TreeMap<Integer, Integer>();
+        int records = 0;
         for (Long userId : userIds) {
             if (userId != null) {
                 perBucket.merge(bucketOf(userId), 1, Integer::sum);
+                records++;
             }
         }
         if (perBucket.isEmpty()) {
             return true;
         }
+        recordAttempt(perBucket.size(), records);
         int updated;
         int expected;
         if (perBucket.size() == 1) {

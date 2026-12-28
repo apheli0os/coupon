@@ -185,6 +185,8 @@ test('tight tail scheduling records the final socket handoff and preserves absol
     assert.equal(result.writes.connections.fresh.count, 15000);
     assert.equal(result.writes.connections.reused.count, 15000);
     assert.equal(result.writes.connections.fresh.max_write_us, 0);
+    assert.equal(result.writes.connections.fresh.total_write_us, 0);
+    assert.equal(result.writes.connections.reused.total_write_us, 0);
     assert.equal(result.writes.early, 0);
     assert.equal(result.writes.past_end, 0);
     assert.equal(result.writes.end_margin_us, 500);
