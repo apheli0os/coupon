@@ -8,6 +8,7 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
+    [ValidateSet('component-pay')][string]$Component,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,
@@ -136,6 +137,11 @@ if ($CheckoutPaths -and (-not $BenchmarkOnly -or $MerchantDrain -or $WithTransac
 }
 if ($WithTransactionChecks -and (-not $BenchmarkOnly -or $MerchantDrain -or $IssuerControl -ne 'wallet')) {
     throw "The protected wallet and admission companion requires a wallet-only comparison on a benchmark branch."
+}
+if ($Component -and (-not $BenchmarkOnly -or ($PSBoundParameters.Keys | Where-Object {
+    $_ -notin @('Branch','Message','BenchmarkOnly','Component','NoAutoMerge')
+}))) {
+    throw "Use -Component with -BenchmarkOnly and no other experiment settings."
 }
 if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
         $PSBoundParameters.ContainsKey('IssuerTarget') -or $PSBoundParameters.ContainsKey('IssuerProfile') -or
@@ -390,6 +396,12 @@ try {
             gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$pathMode"
             if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
             Write-Output "Requested hosted $pathMode for $publishedHead. No PR opened."
+            return
+        }
+        if ($Component) {
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$Component"
+            if ($LASTEXITCODE) { throw "Component dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested hosted $Component for $publishedHead. No PR opened."
             return
         }
         if ($MerchantDrain) {
