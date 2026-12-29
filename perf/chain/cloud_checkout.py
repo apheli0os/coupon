@@ -211,12 +211,13 @@ def pricing_flags(service, mode, *, profile=None):
     if mode not in OBSERVED_LAYOUTS:
         return []
     enabled = str(mode in OPTIMIZED_PRICING_RUNS if profile is None else profile['optimized_pricing']).lower()
+    bind = str(profile['combined_binding']).lower() if profile and 'combined_binding' in profile else enabled
     delay = outbox_wake_delay_ms(mode) if profile is None else profile['outbox_wake_delay_ms']
     if service == 'order':
-        return [f'--mall.order.coupon.guarded-bind={enabled}',
+        return [f'--mall.order.coupon.guarded-bind={bind}',
                 f'--mall.order.outbox-wake-delay-ms={delay}']
     if service == 'coupon':
-        return [f'--mall.coupon.lock.combined-prefetch={enabled}',
+        return [f'--mall.coupon.lock.combined-prefetch={bind}',
                 f'--mall.coupon.issue.optimistic-confirm={enabled}',
                 f'--mall.coupon.issue.batch-quota-read={enabled}']
     return []
@@ -593,7 +594,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -849,7 +850,9 @@ class Runner:
         if self.data['workload'] in OBSERVED_LAYOUTS:
             for gauge in ('mall_coupon_lock_combined_prefetch', 'mall_coupon_issue_optimistic_confirm',
                           'mall_coupon_issue_batch_quota_read'):
-                require(value(coupon, gauge) == int(self.data['optimized_pricing']), 'Unexpected pricing or issuance setting')
+                optimized = self.data['optimized_pricing']
+                expected = self.data.get('combined_binding', optimized) if gauge == 'mall_coupon_lock_combined_prefetch' else optimized
+                require(value(coupon, gauge) == int(expected), 'Unexpected pricing or issuance setting')
             for path in ('optimistic_confirm', 'batch_quota_read'):
                 hits = value(coupon, 'mall_checkout_optimization_hits_total', f'path="{path}"')
                 require(hits is not None, 'Missing coupon optimization counter')
@@ -893,7 +896,8 @@ class Runner:
         if self.data['delivery_pair']:
             require(order_assignment(order) == self.data['order_assignment'], 'Order partition assignments changed')
         if self.data['workload'] in OBSERVED_LAYOUTS:
-            require(value(order, 'mall_order_coupon_bind_guarded') == int(self.data['optimized_pricing']),
+            guarded = self.data.get('combined_binding', self.data['optimized_pricing'])
+            require(value(order, 'mall_order_coupon_bind_guarded') == int(guarded),
                     'Unexpected guarded coupon setting')
             require(value(order, 'mall_order_outbox_wake_delay_ms') == self.data['outbox_wake_delay_ms'],
                     'Unexpected outbox wake delay setting')

@@ -2,7 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -719,6 +719,62 @@ class PathTests(unittest.TestCase):
                     for old, new in zip(paths.cloud_background.settings(False), paths.cloud_background.settings(True)):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
+
+    def test_binding_comparison_keeps_wallet_and_payment_paths_constant(self):
+        original = self.runner('gateway', 'checkout-budget', True)
+        for second in (False, True):
+            subject = self.runner('gateway', 'checkout-bind', second)
+            self.assertIs(second, subject.data['combined_binding'])
+            self.assertEqual(subject.schedule(), original.schedule())
+            self.assertEqual(subject.driver_environment(), original.driver_environment())
+            self.assertFalse(subject.data['optimized_pricing'])
+            for name, port in subject.ports.items():
+                self.assertEqual(original.service_options(name, name, port), subject.service_options(name, name, port))
+                expected = lab.pricing_flags(name, original.data['workload'], profile=original.data)
+                if second and name in ('order', 'coupon'):
+                    flag = '--mall.order.coupon.guarded-bind=' if name == 'order' else '--mall.coupon.lock.combined-prefetch='
+                    expected[expected.index(flag + 'false')] = flag + 'true'
+                self.assertEqual(expected, lab.pricing_flags(name, subject.data['workload'], profile=subject.data))
+
+    def test_binding_digest_counts_affected_rows_and_excludes_other_mutations(self):
+        with closing(sqlite3.connect(':memory:')) as db:
+            db.execute("ATTACH DATABASE ':memory:' AS performance_schema")
+            db.execute("CREATE TABLE performance_schema.events_statements_summary_by_digest "
+                       "(SCHEMA_NAME TEXT, DIGEST_TEXT TEXT, SUM_ROWS_AFFECTED INTEGER)")
+            db.create_function('IF', 3, lambda test, yes, no: yes if test else no)
+            db.create_function('LOCATE', 2, lambda text, sql: sql.find(text) + 1)
+            def query(statement):
+                return '\n'.join(f'{key}\t{value}' for key, value in db.execute(statement))
+            self.assertEqual(dict(bind_plain=0, bind_guarded=0), paths.binding_updates(query))
+            raw = 'UPDATE ' + chr(96) + 'seckill_order' + chr(96) + ' SET coupon_id = ?, discount_amount = ?, pay_amount = ? WHERE user_id = ?'
+            protected = raw + ' AND NOT EXISTS ( SELECT ? FROM local_channel_charge WHERE order_id = ? )'
+            db.executemany('INSERT INTO performance_schema.events_statements_summary_by_digest VALUES (?,?,?)', [
+                ('mall_order', raw, 2), ('mall_order', protected, 3), ('mall_order', protected, 0),
+                ('mall_order', raw.replace('coupon_id = ?', 'coupon_id = CASE order_id END'), 7),
+                ('mall_coupon', raw, 9), ('mall_order', 'UPDATE seckill_order SET status = ?', 11)])
+            self.assertEqual(dict(bind_plain=2, bind_guarded=3), paths.binding_updates(query))
+        for invalid in ('other 3', 'plain -1', 'guarded 1\nguarded 1'):
+            with self.assertRaises(RuntimeError):
+                paths.binding_updates(lambda _: invalid)
+
+    def test_binding_evidence_requires_real_prefetch_hits_and_price_updates(self):
+        arms = [('combined_prefetch', 'hit'), ('combined_prefetch', 'miss'),
+                ('lookup_existing', 'miss'), ('load_coupon', 'hit')]
+        for second in (False, True):
+            payload = '\n'.join(f'mall_coupon_lock_stage_calls_total{{result="{r}",stage="{s}"}} {value}'
+                                for (s, r), value in zip(arms, [3, 0, 0, 0] if second else [0, 0, 3, 3]))
+            delta = paths.binding_lookups(payload)
+            delta.update(bind_plain=0 if second else 3, bind_guarded=3 if second else 0,
+                         hits_batch_quota_read=0, hits_optimistic_confirm=0)
+            row = dict(planned=3, paid=3, audit_passed=True, delta=delta)
+            paths.check_binding_reads(row, second)
+            for bad in (dict(delta, bind_plain=0, bind_guarded=0), dict(delta, combined_prefetch_miss=1),
+                        dict(delta, hits_optimistic_confirm=1), dict(delta, combined_prefetch_hit=0,
+                                                                     lookup_existing_miss=0, load_coupon_hit=0)):
+                with self.assertRaises(RuntimeError):
+                    paths.check_binding_reads(dict(row, delta=bad), second)
+            with self.assertRaises(RuntimeError):
+                paths.binding_lookups(payload.replace(' 3', ' -1'))
 
     def test_deadline_comparison_changes_only_the_budget_for_the_same_buyers(self):
         reference = self.runner('gateway', 'checkout-lean', True)

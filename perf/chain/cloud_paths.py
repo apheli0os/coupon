@@ -371,6 +371,62 @@ def check_ready_split(row):
                 'Unmatched readiness distribution')
 
 
+def binding_updates(sql):
+    result = dict(bind_plain=0, bind_guarded=0)
+    raw = sql("""
+        SELECT IF(LOCATE('LOCAL_CHANNEL_CHARGE', normalized) > 0, 'guarded', 'plain'),
+               SUM(SUM_ROWS_AFFECTED)
+        FROM (
+          SELECT UPPER(REPLACE(REPLACE(TRIM(DIGEST_TEXT),CHAR(96),''),' ','')) AS normalized, SUM_ROWS_AFFECTED
+          FROM performance_schema.events_statements_summary_by_digest
+          WHERE SCHEMA_NAME='mall_order' AND DIGEST_TEXT IS NOT NULL
+        ) binds
+        WHERE LOCATE('UPDATESECKILL_ORDERSETCOUPON_ID=', normalized)=1
+          AND LOCATE('DISCOUNT_AMOUNT=', normalized)>0 AND LOCATE('PAY_AMOUNT=', normalized)>0
+          AND LOCATE('CASE', normalized)=0
+        GROUP BY 1
+    """)
+    seen = set()
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        mode, count = line.split()
+        require(mode in ('plain', 'guarded') and mode not in seen and count.isdigit(), 'Invalid binding digest')
+        seen.add(mode)
+        result['bind_' + mode] = int(count)
+    return result
+
+
+def binding_lookups(payload):
+    result = {}
+    for stage, outcome in (('combined_prefetch', 'hit'), ('combined_prefetch', 'miss'),
+                           ('lookup_existing', 'miss'), ('load_coupon', 'hit')):
+        value = lab.value(payload, 'mall_coupon_lock_stage_calls_total', f'stage="{stage}"', f'result="{outcome}"')
+        require(value is not None and value.is_integer() and value >= 0, 'Missing coupon binding stage')
+        result[stage + '_' + outcome] = int(value)
+    return result
+
+
+def check_binding_reads(row, combined):
+    delta = row['delta']
+    active, disabled = ('bind_guarded', 'bind_plain') if combined else ('bind_plain', 'bind_guarded')
+    require(delta[disabled] == 0 and delta[active] >= row['paid'], 'Unexpected order binding path')
+    require(delta['hits_batch_quota_read'] == delta['hits_optimistic_confirm'] == 0,
+            'Unexpected issuance changes')
+    require(min(delta[name] for name in ('combined_prefetch_hit', 'combined_prefetch_miss',
+                                         'lookup_existing_miss', 'load_coupon_hit')) >= 0, 'Reset binding counters')
+    if combined:
+        require(delta['combined_prefetch_hit'] >= row['paid'], 'Combined coupon read not exercised')
+    else:
+        require(delta['combined_prefetch_hit'] == delta['combined_prefetch_miss'] == 0
+                and min(delta['lookup_existing_miss'], delta['load_coupon_hit']) >= row['paid'],
+                'Missing separate coupon reads')
+    if row['audit_passed']:
+        require(delta[active] == row['planned'] and delta['combined_prefetch_miss'] == 0, 'Unexpected binding count')
+        if combined:
+            require(delta['lookup_existing_miss'] == delta['load_coupon_hit'] == 0, 'Unexpected prefetch fallback')
+
+
 def node_evidence(row, inline):
     samples = row['admission_times']
     info = samples.get('redis_run_id', {})
@@ -484,7 +540,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    budget = control['experiment'] == 'checkout-budget'
+    binding = control['experiment'] == 'checkout-bind'
+    budget = binding or control['experiment'] == 'checkout-budget'
     lean = budget or control['experiment'] == 'checkout-lean'
     serving = lean or control['experiment'] == 'checkout-node'
     wallet = sales or ledger or serving or control['experiment'] == 'checkout-wallet'
@@ -503,8 +560,10 @@ def compare_profiles(control, candidate):
         if wallet:
             require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
+        if binding:
+            require(subject['combined_binding'] is second, 'Unexpected binding comparison configuration')
         if budget:
-            require(subject['grace_deadline_ms'] == (350 if second else 250)
+            require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
                     and subject.get('grace_coverage', 50) == 50, 'Unverified grace deadline comparison')
         if serving:
             require(subject['check_serving_node'] == (lean or second) and not subject.get('fast_sales')
@@ -533,6 +592,9 @@ def compare_profiles(control, candidate):
         a, b = (table[rate, seconds] for table in (left, right))
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
         if serving:
+            if binding:
+                check_binding_reads(a, False)
+                check_binding_reads(b, True)
             if lean:
                 check_ready_split(a)
                 check_ready_split(b)
@@ -601,7 +663,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.budget_trial = experiment == 'checkout-budget'
+        self.binding_trial = experiment == 'checkout-bind'
+        self.budget_trial = self.binding_trial or experiment == 'checkout-budget'
         self.lean_trial = self.budget_trial or experiment == 'checkout-lean'
         self.node_trial = self.lean_trial or experiment == 'checkout-node'
         self.fence_trial = self.query_trial or experiment == 'checkout-fence'
@@ -615,7 +678,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -655,8 +718,10 @@ class PathRunner(lab.Runner):
             self.data['grace_coverage'] = 100 if lab.SECOND_STACK else 50
         if self.capture_trial:
             self.data['guarded_batches'] = lab.SECOND_STACK
+        if self.binding_trial:
+            self.data['combined_binding'] = lab.SECOND_STACK
         if self.budget_trial:
-            self.data['grace_deadline_ms'] = 350 if lab.SECOND_STACK else 250
+            self.data['grace_deadline_ms'] = 350 if self.binding_trial or lab.SECOND_STACK else 250
         low_overhead = self.budget_trial or tuned or (self.lean_trial and lab.SECOND_STACK)
         if self.jdbc_trial:
             self.data['local_session_state'] = low_overhead
@@ -806,6 +871,8 @@ class PathRunner(lab.Runner):
 
     def counters(self):
         counts = super().counters()
+        if self.binding_trial:
+            counts.update(binding_updates(self.sql))
         if self.sales_trial:
             counts.update(sales_counters(lab.fetch(self.ports['seckill'], 'prometheus'), self.data['fast_sales']))
         return counts
@@ -815,6 +882,8 @@ class PathRunner(lab.Runner):
             return {}
         mode = 'prepared' if self.data.get('prepared_ledger') else 'mapper'
         counts = cloud_claims.ledger_measurements(payload, mode)
+        if self.binding_trial:
+            counts.update(binding_lookups(payload))
         if self.budget_trial:
             require(lab.value(payload, 'mall_coupon_issue_receipt_grace_deadline_ms') == self.data['grace_deadline_ms'],
                     'Unexpected coupon wait budget')
@@ -903,6 +972,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.binding_trial:
+            check_binding_reads(row, self.data['combined_binding'])
         if self.lean_trial:
             check_ready_split(row)
         if self.node_trial and row['paid'] > 0:
