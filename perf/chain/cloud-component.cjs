@@ -15,8 +15,7 @@ function hosted(env) {
     (env.CHECKOUT_SECOND_STACK === 'true' ? 24183 : 23183);
 }
 
-async function capture(user) {
-  const order = String(user);
+async function capture(user, order = String(user)) {
   const result = await driver.request(driver.credential(user), '/api/orders/' + order + '/pay-confirmed?receiptVersion=2',
     'POST', null, { expectedPayAmount: '1.00', expectedCouponId: 'NONE' });
   return classify(result, order);
@@ -26,19 +25,29 @@ async function measure(first, rate, seconds) {
   if (!hosted(process.env) || !Number.isInteger(first) || first < 871000000 || first > 872000000 ||
       ![1, 20, 80, 160, 320, 640, 1000, 2000, 4000].includes(rate) || ![1, 5, 20, 30, 60].includes(seconds)
       || rate * seconds > 80000) throw new Error('invalid_cohort');
+  const result = await timed(first, rate, seconds, async (user, sent) => {
+    sent();
+    return capture(user);
+  });
+  result.captured = result.completed;
+  result.capture_ms = result.latency_ms;
+  return result;
+}
+
+async function timed(first, rate, seconds, operation) {
   const active = new Set();
   const durations = [];
   const delays = [];
-  const r = { first, rate, seconds, planned: rate * seconds, launched: 0, peak: 0, captured: 0,
+  const r = { first, rate, seconds, planned: rate * seconds, launched: 0, peak: 0, completed: 0,
     pending: 0, late: 0, dropped: 0, failures: {} };
   const t = createTimeline(seconds);
   async function issue(user) {
     const start = performance.now();
     try {
-      const status = await capture(user);
+      const status = await operation(user, () => t.recordHttp());
       if (status === 'PENDING') r.pending++;
       durations.push(performance.now() - start);
-      r.captured++;
+      r.completed++;
       t.recordOutcome('paid');
     } catch (error) {
       const code = /^(?:http_\d+_(?:-?\d+|invalid)|timeout|invalid_capture)$/.test(error.message) ? error.message : 'other';
@@ -58,7 +67,6 @@ async function measure(first, rate, seconds) {
       break;
     }
     t.recordArrival();
-    t.recordHttp();
     const task = issue(first + i).finally(() => active.delete(task));
     active.add(task);
     r.launched++;
@@ -68,7 +76,7 @@ async function measure(first, rate, seconds) {
   t.markCutoff();
   await Promise.all(active);
   r.per_second = t.finish();
-  r.capture_ms = durations.length ? driver.distribution(durations) : null;
+  r.latency_ms = durations.length ? driver.distribution(durations) : null;
   r.launch_delay_ms = driver.distribution(delays);
   return r;
 }
@@ -83,4 +91,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { classify, hosted };
+module.exports = { classify, hosted, timed, capture };

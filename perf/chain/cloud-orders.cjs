@@ -1,0 +1,67 @@
+const fs = require('node:fs');
+const { setTimeout: sleep } = require('node:timers/promises');
+const { timed, capture } = require('./cloud-component.cjs');
+const driver = require('./cloud-checkout.cjs');
+
+function validate(first, rate, seconds, mode) {
+  if (!['create', 'plain'].includes(mode) || !Number.isInteger(first) || first < 560000000 || first >= 590000000 ||
+    ![1, 5, 20, 40, 80, 160, 320, 640].includes(rate) || ![1, 20, 30, 60].includes(seconds) ||
+    rate * seconds > 19200) throw new Error('invalid_orders');
+}
+
+async function orders(first, rate, seconds, mode) {
+  validate(first, rate, seconds, mode);
+  const { activity } = await driver.setup(first, rate * seconds, seconds, false, true);
+  const calls = {};
+  const receipts = [];
+  const times = {};
+  const result = await timed(first, rate, seconds, async (user, sent) => {
+    const token = driver.credential(user);
+    const send = async (label, ...args) => {
+      calls[label] = (calls[label] || 0) + 1;
+      sent();
+      const start = performance.now();
+      const value = await driver.request(token, ...args);
+      (times[label] ??= []).push(performance.now() - start);
+      return value;
+    };
+    const start = performance.now();
+    const row = await driver.buy(send, activity, user, 'plain-' + activity + '-' + user, true);
+    (times.visible ??= []).push(performance.now() - start);
+    receipts.push([user, row.orderId, row.partition, String(row.offset), row.allocationToken]);
+    if (mode === 'create') return 'CREATED';
+    calls.pay = (calls.pay || 0) + 1;
+    sent();
+    const before = performance.now();
+    const status = await capture(user, row.orderId);
+    (times.pay ??= []).push(performance.now() - before);
+    return status;
+  });
+  result.durations = Object.fromEntries(Object.entries(times).map(([k, values]) => [k, driver.distribution(values)]));
+  return { ...result, mode, activity, calls, receipts };
+}
+
+async function settle(receipts) {
+  if (!Array.isArray(receipts) || receipts.length > 19200) throw new Error('invalid_count');
+  for (let i = 0; i < receipts.length; i += 16) {
+    await Promise.all(receipts.slice(i, i + 16).map(([buyer, order]) => {
+      if (!Number.isInteger(buyer) || buyer < 560000000 || buyer >= 590100000 || !driver.id(order)) {
+        throw new Error('invalid_id');
+      }
+      return capture(buyer, order);
+    }));
+    await sleep(100);
+  }
+  return receipts.length;
+}
+
+if (require.main === module) {
+  if (process.env.MODE !== 'component-orders' || process.env.CHECKOUT_ROUTE !== 'direct' ||
+    driver.pathPort('/api/seckill/activities', process.env, 0) !== 23182) throw new Error('isolated_only');
+  const [mode, first, rate, seconds] = process.argv.slice(2);
+  const result = mode === 'settle' ? settle(JSON.parse(fs.readFileSync(0, 'utf8'))) :
+    orders(Number(first), Number(rate), Number(seconds), mode);
+  result.then(r => process.stdout.write(JSON.stringify(r))).finally(() => driver.close());
+}
+
+module.exports = { validate, settle };

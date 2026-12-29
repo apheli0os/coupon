@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -49,7 +49,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (inputs.mode == 'component-pay' || inputs.mode == 'component-green' || inputs.mode == 'merchant-drain') && inputs.mode || inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (startsWith(inputs.mode, 'component-') || inputs.mode == 'merchant-drain') && inputs.mode || inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -67,6 +67,8 @@ jobs:
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
+            (inputs.mode == 'component-create' || inputs.mode == 'component-plain') &&
+            '[{"mode":"component-orders","lanes":1}]' ||
             inputs.mode == 'component-green' &&
             '[{"mode":"component-green","lanes":1}]' ||
             inputs.mode == 'component-pay' &&
@@ -453,6 +455,15 @@ jobs:
           path: target/claims-reference-*.json
           if-no-files-found: error
           retention-days: 7
+      - name: Measure real order creation or checkout without a coupon
+        if: matrix.mode == 'component-orders' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          node --test perf/chain/cloud-component.test.cjs perf/chain/cloud-orders.test.cjs perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_orders.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service,mall-seckill-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_orders.py
       - name: Measure direct payment on the order application alone
         if: matrix.mode == 'component-pay' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
         env:
@@ -464,7 +475,7 @@ jobs:
           python3 -B perf/chain/cloud_component.py
           CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_component.py
       - name: Verify driver and build four applications
-        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'component-pay' }}
+        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'component-pay' && matrix.mode != 'component-orders' }}
         run: |
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
@@ -694,7 +705,7 @@ jobs:
           CHECKOUT_SECOND_STACK: 'true'
         run: python3 -B perf/chain/cloud_paths.py --route gateway
       - name: Measure coupon checkout through the gateway
-        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' && matrix.mode != 'component-pay' && matrix.mode != 'component-green' && matrix.mode != 'checkout-paths' }}
+        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' && !startsWith(matrix.mode, 'component-') && matrix.mode != 'checkout-paths' }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}

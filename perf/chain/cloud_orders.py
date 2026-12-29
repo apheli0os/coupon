@@ -1,0 +1,189 @@
+import json
+import os
+import re
+import time
+from contextlib import ExitStack
+
+import cloud_checkout as lab
+import cloud_claims
+import cloud_paths
+import cloud_profile as profile
+from cloud_checkout import require
+
+
+def matches(actual, receipts, first, count):
+    rows = {tuple(map(str, rec)) for rec in receipts}
+    return (len(actual) == len(rows) == len(receipts) == count and set(actual) == rows
+            and {a[0] for a in rows} == {str(uid) for uid in range(first, first + count)}
+            and len({a[1] for a in rows}) == len({a[2:4] for a in rows}) == len({a[4] for a in rows}) == count)
+
+
+def schedule():
+    return [(1, 1), (5, 20), (40, 20), (80, 20), (160, 20), (320, 20), (640, 20)]
+
+
+class Orders(lab.Runner):
+    def __init__(self, stack, scope):
+        super().__init__(stack, 1, 'target')
+        require(scope in ('plain', 'create'), 'Unknown order scope')
+        self.ports = {k: lab.PORTS[k] for k in ('order', 'seckill')}
+        self.data.update(workload='component-orders', scope=scope, services=sorted(self.ports), gateway=False,
+                         completion='CAPTURED' if scope == 'plain' else 'order_visible', gateway_observation=False,
+                         await_delivery=False, identity_reuse=False, combined_quota=False)
+        self.receipts = {}
+
+    def service_options(self, service, name, port):
+        options = super().service_options(service, name, port)
+        if service == 'seckill':
+            options += ['--spring.cloud.sentinel.enabled=false', '--spring.cloud.sentinel.filter.enabled=false',
+                        '--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100',
+                        f'--mall.sentinel.seckill-max-concurrent={cloud_claims.UNREACHABLE_LIMIT}']
+        return options + ['--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true']
+
+    def ready(self):
+        self.check_apps()
+        sales = lab.fetch(self.ports['seckill'], 'prometheus')
+        order = lab.fetch(self.ports['order'], 'prometheus')
+        return (lab.value(sales, 'mall_seckill_admission_backlog_healthy') == 1
+                and lab.value(sales, 'mall_seckill_kafka_durable_protection_healthy') == 1
+                and sum(lab.order_assignment(order)) == 8
+                and sum(lab.assignments(sales, 'seckill-sold-counter-group')) >= 8)
+
+    def command(self, *args, payload=None, timeout=90):
+        env = self.driver_environment() | dict(CHECKOUT_SCALE='true', CHECKOUT_ROUTE='direct', MODE='component-orders',
+                                               RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux')
+        cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-orders.cjs', *map(str, args)]
+        return json.loads(lab.execute(cmd, env, payload, timeout=timeout))
+
+    def verify(self, row, paid):
+        act, first, count = row['activity'], row['first'], row['launched']
+        state = """o.status=1 AND c.captured_amount=1 AND c.refunded_at IS NULL AND c.next_attempt IS NULL
+            AND l.state='PAID' AND l.captured_amount=1 AND l.refunded_at IS NULL AND l.refunded_amount=0
+            AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at""" if paid else """
+            o.status=0 AND o.pay_time IS NULL AND c.order_id IS NULL AND l.order_id IS NULL"""
+        facts = self.sql(f"""
+            SELECT o.user_id,o.order_id,r.kafka_partition,r.kafka_offset,
+                   CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
+            FROM mall_order.seckill_order o
+            JOIN mall_order.seckill_kafka_durable_record r ON r.order_id=o.order_id AND r.user_id=o.user_id
+            JOIN mall_seckill.seckill_sold_contribution s ON s.activity_id=o.activity_id AND s.order_id=o.order_id
+            LEFT JOIN mall_order.local_channel_charge c ON c.order_id=o.order_id AND c.user_id=o.user_id
+            LEFT JOIN mall_order.order_payment_ledger l ON l.order_id=o.order_id AND l.user_id=o.user_id
+            WHERE o.activity_id={act} AND r.activity_id=o.activity_id AND r.state='CREATED'
+              AND r.request_key=CONCAT('plain-',o.activity_id,'-',o.user_id)
+              AND s.quantity=1 AND o.stock_bucket=-3 AND o.event_flags=0
+              AND o.coupon_id IS NULL AND o.pay_amount=1 AND o.total_amount=1 AND o.discount_amount=0 AND {state}
+        """)
+        actual = [tuple(v.split('\t')) for v in facts.splitlines()]
+        if not matches(actual, self.receipts[act], first, count):
+            return False
+        cohort = f'user_id BETWEEN {first} AND {first+row["planned"]-1}'
+        totals = self.sql(f"""
+            SELECT total_stock, sold_count,
+            (SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id={act}),
+            (SELECT COUNT(*) FROM mall_order.seckill_kafka_durable_record WHERE activity_id={act}),
+            (SELECT COUNT(*) FROM mall_order.seckill_kafka_durable_quarantine),
+            (SELECT COUNT(*) FROM mall_order.local_channel_charge WHERE {cohort}),
+            (SELECT COUNT(*) FROM mall_order.order_payment_ledger WHERE {cohort}),
+            (SELECT COUNT(*) FROM mall_coupon.coupon_settlement WHERE {cohort})
+            FROM mall_seckill.seckill_activity WHERE id={act}
+        """)
+        row['counts'] = list(map(int, totals.split()))
+        charged = count if paid else 0
+        return row['counts'] == [row['planned'], count, count, count, 0, charged, charged, 0]
+
+    def closing(self, row):
+        act, first = row['activity'], row['first']
+        facts = self.sql(f"""
+            SELECT a.status,a.sold_count,i.total_stock,i.available,q.quantity,q.closed
+            FROM mall_seckill.seckill_activity a JOIN mall_seckill.sku_activity_allocation q ON q.activity_id=a.id
+            JOIN mall_seckill.sku_inventory i ON i.product_code=q.product_code
+            WHERE a.id={act} AND a.product_code=q.product_code AND i.product_code='BENCH-{first}'
+        """)
+        row['closing_inventory'] = list(map(int, facts.split()))
+        n, sold = row['planned'], row['launched']
+        return row['closing_inventory'] == [2, sold, n, n-sold, n, 1]
+
+    def measure_order(self, index, rate, seconds):
+        first = 560000000 + index * 100000
+        mode = self.data['scope']
+        self.phase(f'{mode} {rate}/s over {seconds}s')
+        lab.until(self.ready, 30, 'Consumers not ready')
+        initial = self.order_counters(self.ports['order'])
+        sql = profile.statement_snapshot(self.sql)
+        cpu = lab.cpu_ticks()
+        row = self.command(mode, first, rate, seconds, timeout=seconds+90)
+        require((row['first'], row['rate'], row['seconds'], row['planned'], row['mode']) ==
+                (first, rate, seconds, rate*seconds, mode) and re.fullmatch('[1-9][0-9]{0,18}', row['activity']),
+                'Invalid order cohort')
+        act = row['activity']
+        self.receipts[act] = row.pop('receipts')
+        row['cpu_busy_pct'] = lab.busy_pct(cpu, lab.cpu_ticks())
+        row['statements'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        row['audit_passed'] = False
+        self.data['stages'].append(row)
+        self.save()
+        require(row['completed'] == row['launched'] == len(self.receipts[act]) and not row['failures'],
+                'Incomplete orders require review')
+        lab.until(lambda: self.verify(row, mode == 'plain'), 40, 'Order or payment records differ')
+        if mode == 'create':
+            finished = self.command('settle', payload=json.dumps(self.receipts[act]), timeout=300)
+            require(finished == row['completed'], 'Settlement cohort mismatch')
+            lab.until(lambda: self.verify(row, True), 45, 'Deferred payment audit failed')
+            row['off_clock_payments'] = finished
+        end = self.order_counters(self.ports['order'])
+        delta = row['delta'] = {k: end[k]-initial[k] for k in initial}
+        require(delta['posted'] == row['completed'] and not any(delta[k] for k in ('invalid','quarantined','failed','split')),
+                'Merchant anomalies')
+        totals = row['per_second']['totals']
+        require(sum(row['calls'].values()) == totals['total_calls'] and totals['total_paid'] == row['completed']
+                and totals['final_inflight'] == 0, 'Request counts differ')
+        row['audit_passed'] = True
+        row['status'] = 'completed' if row['completed'] == row['planned'] else 'incomplete'
+        steady = json.loads(lab.execute(['node', 'perf/chain/cloud-component.cjs', 'evaluate'], data=json.dumps(row)))
+        row['window'] = dict(eligible=steady['eligible'], reasons=steady['reasons'], http_qps=steady['http_qps'],
+                             completion_tps=steady['paid_tps'], net_backlog=steady['net_backlog'],
+                             effective_inflight=steady['effective_inflight'])
+        self.save()
+        return row['status'] == 'completed' and (seconds < 16 or steady['eligible'])
+
+    def run(self):
+        lab.check_host()
+        require(not lab.SECOND_STACK and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                and os.environ.get('MODE') == 'component-orders' and os.environ['SUITE'] in
+                ('component-create', 'component-plain'), 'Explicit isolated order test required')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.dependencies()
+        self.launch()
+        for k in ('coupon', 'gateway'):
+            lab.check_loopback(lab.PORTS[k])
+        limits = cloud_paths.local_rule(lab.fetch(self.ports['seckill'], 'prometheus'), 'mall_seckill_local', 'qps')
+        require(limits == dict(concurrency=cloud_claims.UNREACHABLE_LIMIT, qps=0), 'Reachable Sentinel rule')
+        self.data['observed_limits'] = limits
+        self.data['assignments'] = lab.assignments(lab.fetch(self.ports['seckill'], 'prometheus'),
+                                                   'seckill-sold-counter-group')
+        for i, (rate, seconds) in enumerate(schedule()):
+            if not self.measure_order(i, rate, seconds):
+                self.data['stop_rate'] = rate
+                break
+        self.phase('reconcile closed inventory')
+        for row in self.data['stages']:
+            lab.until(lambda: self.closing(row), 155, 'Activity did not return exact inventory')
+            require(self.verify(row, True), 'Payment record changed at closure')
+            row['closed'] = True
+            self.save()
+        self.data['highest_observed_input'] = max((r['rate'] for r in self.data['stages'] if r['window']['eligible']), default=0)
+        self.data['passed'] = self.data['highest_observed_input'] > 0
+        self.phase('finished')
+        require(self.data['passed'], 'No complete order window')
+
+
+if __name__ == '__main__':
+    with ExitStack() as stack:
+        runner = Orders(stack, os.environ['SUITE'].split('-')[-1])
+        try:
+            runner.run()
+        except Exception:
+            runner.diagnostics()
+            raise
