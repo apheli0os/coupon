@@ -168,3 +168,11 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 [开发库测试说明](../perf/devdb/README.md) 提供无券、已有券、并行和混合流量。新场景的价格确认协议、请求构成和准备条件与原串行基线不同。优先在相同并行负载下只切换 `--expedite`，比较买家首次看见可用券的时间、支付完成率、全流程 P99、普通券积压及每笔支付成本。没有真正触发优先交付时，不能将观测差异归因于加速。
 
 [可选用券模型](../formal/models/OptionalCouponCheckout.tla) 覆盖领券与建单独立、迟到结果和价格确认。[加速模型](../formal/models/CouponExpedite.tla) 覆盖并发预算与租约。[支付模型](../formal/models/LocalChannelPayment.tla) 覆盖渠道与商户账本。
+
+## 扣款待投递恢复
+
+订单服务按 `mall.local-payments.retry-ms` 定时扫描已到期的渠道记录，默认每轮结束后等待 5 秒。每页最多 50 笔。`mall.local-payments.recovery-pages` 可取 1 至 4，默认 1。设为 4 时，同一次调度最多处理 200 笔，空闲时仍只查一页。
+
+查满一页并且该页处理没有异常时，任务可以继续取下一页。若有记录仍在队首，同一轮按买家和订单去重，处理本页其余记录后停止追加。单条异常保留原先的退避与告警。去重集合仅在当次调度有效，跨实例与跨轮次仍靠原有渠道记录、条件更新和商户入账幂等保障。
+
+先运行 `component-recovery` 对比追平时间，再查看持续扣款下的待入账数量、投递延后、重复消费和账本一致性。页面数增加可能使下游瞬时负载上升。恢复为 1 并滚动重启即可回退，无需改表、清理待办或重置消费位点。

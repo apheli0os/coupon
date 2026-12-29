@@ -61,7 +61,10 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   }
   const paths = ids.map(value => '/api/coupon/claim/' + value + '/requests?receiptVersion=2');
   const pending = new Set();
-  const samples = [];
+  const sends = new Float64Array(rate * seconds);
+  const completions = new Float64Array(rate * seconds);
+  const receipts = new Array(rate * seconds);
+  let launched = 0;
   const failures = {};
   const transport = {};
   let peak = 0;
@@ -109,7 +112,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
         let poll = false;
         if (pacing === 'tick' && available) {
           const shortage = available() < rate * seconds - index;
-          poll = shortage || writes.observed < samples.length;
+          poll = shortage || writes.observed < launched;
           writes.boundary.rounds++;
           if (shortage) writes.boundary.shortage++;
           if (poll) writes.boundary.polls++;
@@ -130,8 +133,8 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       break;
     }
     const user = first + index;
-    const sample = [user, sent];
-    samples.push(sample);
+    sends[index] = sent;
+    launched++;
     const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
@@ -146,21 +149,25 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       }
       if (firstError === null) {
         const observed = now() - start;
-        const recent = samples.slice(-512);
+        const recent = sends.subarray(Math.max(0, launched - 512), launched);
         firstError = { reason, observed_ms: Math.round(observed), client_pending: pending.size,
-          sent_10ms: recent.filter(s => s[1] > observed - 10).length,
-          sent_100ms: recent.filter(s => s[1] > observed - 100).length };
+          sent_10ms: recent.filter(s => s > observed - 10).length,
+          sent_100ms: recent.filter(s => s > observed - 100).length };
       }
       stop = 'request_failed';
       return null;
-    }).then(claim => sample.push(now() - start, claim)).finally(() => pending.delete(job));
+    }).then(claim => {
+      completions[index] = now() - start;
+      receipts[index] = claim;
+    }).finally(() => pending.delete(job));
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const busy = (cpu.user + cpu.system) / Math.max(1, (now() - start) * 1000);
-  if (pacing && !stop && (writes.observed !== samples.length || writes.early)) throw new Error('incomplete_write_timing');
+  const samples = Array.from({ length: launched }, (_, i) => [first + i, sends[i], completions[i], receipts[i]]);
+  if (pacing && !stop && (writes.observed !== launched || writes.early)) throw new Error('incomplete_write_timing');
   if (pacing && !stop && writes.past_end) {
     stop = 'scheduler';
     stopAt = { reason: 'late_write', remaining: 0, past_end: writes.past_end };

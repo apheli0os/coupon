@@ -8,6 +8,12 @@ Init ==
     /\ state \in {"open", "closed"}
     /\ wallet \in {"available", "used"}
     /\ price = 1 /\ source = "none" /\ shown = 0 /\ bound = 0 /\ paid = 0 /\ phase = "quote"
+ResultContext(status, present, released) ==
+    IF status = "open" /\ present /\ ~released THEN evidence ELSE "absent"
+ResultScope ==
+    \A status \in {"open", "paid", "closed", "debited"}, present \in BOOLEAN, released \in BOOLEAN :
+        /\ (status # "open" \/ ~present \/ released) => ResultContext(status, present, released) = "absent"
+        /\ (status = "open" /\ present /\ ~released) => ResultContext(status, present, released) = evidence
 Quote ==
     /\ phase = "quote"
     /\ source' = IF evidence = "verified" /\ session = "owner" THEN "snapshot" ELSE "lookup"

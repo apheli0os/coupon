@@ -358,3 +358,18 @@ test('direct traffic is restricted to the coupon loopback port on the hosted cap
   assert.equal(selected({ CLAIM_DIRECT: 'false' }), 23180);
   assert.equal(selected({ CLAIM_CAPACITY_RUN: 'false' }), 23180);
 });
+
+test('arrival samples preserve buyer keys and response times across reversed completion', async () => {
+  let clock = 0;
+  let respond;
+  const send = user => {
+    if (user === first) return new Promise(resolve => { respond = resolve; });
+    if (user === first + 3) respond(accepted(first));
+    return Promise.resolve(accepted(user));
+  };
+  const row = await drive(first, 10, 15, '123', send, () => clock, async d => { clock += d; });
+  assert.equal(row.samples.length, 150);
+  assert.ok(row.samples[0][2] > row.samples[1][2]);
+  assert.ok(row.samples.every(([user, timestamp, end, coupon], i) =>
+    user === first + i && end >= timestamp && coupon === accepted(user).claimId));
+});

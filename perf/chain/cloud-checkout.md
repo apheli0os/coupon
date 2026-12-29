@@ -361,3 +361,23 @@ The protected checkout reports recovered early signals, duplicate or saturated w
 The claims-snapshots experiment compares a second JSON decode before the wallet write with reuse of the exact ledger payload that passed verification against the Kafka record. The candidate sets mall.coupon.issue.reuse-verified-snapshots to true. No value from the incoming message is substituted for the database snapshot. The proof belongs to the local group or immutable prefetch result only. A retry after splitting a failed group verifies a fresh read. Recovery, legacy traffic and expedited delivery decode the ledger independently.
 
 Both orders use the 256-thread direct issuer with locked quota reads and conditional confirmation. An extra 2,500/s probe fits between 2,000 and 3,000 with the same 1,536-buyer ceiling and delivery rules. Verify the actual snapshot source counters and distinguish decoded recovery attempts from successful wallet credits. Compare allocation and CPU samples at matched rates. Revert to the original decode path by disabling the option. Existing messages, inventory and schemas need no migration.
+
+## Isolated direct measurements
+
+Use the Checkout performance workflow on a reviewed revision with a standard hosted Linux runner. Select a component mode manually. Each workload owns its loopback applications, MySQL, Redis and three Kafka brokers. Component modes have separate concurrency groups. Dispatching the same mode twice on a branch cancels the previous run. Compare two settings on the same runner in sequence and report run order. A configuration in an isolated job applies only to that job.
+
+| Mode | Measurement | How to read it |
+| --- | --- | --- |
+| `component-issuer` | Coupon API, wallet and issuance confirmation | Inspect both `flow_complete` and `half_second`. A stopped client, a growing backlog or incomplete accounting blocks capacity claims. Strict promotion still requires the original issuer gate. |
+| `component-green` | Parallel claim and purchase with 0, 1, 10, 30 and 100 percent immediate-use intent | Each buyer waits for their own order and may expedite an existing pending claim once. Check `complete_comparison`, `priority_exercised` and delivered, replayed and credited counters. A previously delivered receipt needs no new wallet write. Compare ordinary and immediate buyer latency within a stage. |
+| `component-create` | Time to see the original durable order | Payment and inventory reconciliation follow the measurement window. A read-only recovery cannot turn a timeout into an on-time completion. |
+| `component-plain` | Purchase through confirmed payment without a coupon | Uses the order and sale applications. The client confirms the original price and selects NONE. |
+| `component-existing` | Purchase through confirmed payment with a preissued coupon | Coupon preparation precedes the timed checkout. Check settlement, charge and merchant totals after activity closure. |
+| `component-stages` | Separate quote, bind and capture windows for the same orders | Preparation rates are independent. Compare each time window with its own input. The settlement samples track asynchronous progress. |
+| `component-pay` | Direct capture on seeded full-price orders, first individually and then in guarded batches | The order application also runs the merchant consumer. Compare `highest_capture_input` with `highest_clean_input`, inspect ledger samples and recovery duration, and review partial cohorts. |
+| `component-recovery` | Due charge redelivery, then duplicate replay | Compare one and four pages on the same five-second schedule. Check the broker interruption test separately. |
+| `merchant-drain` | Merchant consumption from preloaded channel charges | This measures drain speed. Compare with live debt under sustained captures before selecting a batch size. |
+
+The frontend milestone is receipt of CAPTURED for the expected order. A PENDING merchant result still needs reconciliation. The green checkout also follows merchant confirmation for comparison, so its client occupancy includes that extra wait. The order-only driver uses the common timeline's completion counter for visible orders. Its public window field is `completion_tps`. Never report those completions as payments.
+
+When a client stops, inspect planned and launched counts, per-stage errors, late scheduling and peak concurrency. Check closed inventory and final bookkeeping for every cohort. A completed diagnostic job can contain a failed load tier. A peak from a short tier does not certify sustained capacity. Retain the exact revision, stage duration, observed limits and durability settings with the result.
