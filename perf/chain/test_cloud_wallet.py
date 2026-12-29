@@ -25,13 +25,17 @@ class WalletTest(unittest.TestCase):
         times = dict.fromkeys(('ready', 'quote', 'bind', 'pay', 'buyer'), dict(count=2))
         split = dict(snapshot=dict(times=times, forwarded=2, expedited=1), lookup=dict(times=times, forwarded=0, expedited=0))
         delta = dict(quote_used=1, quote_fallback=3, quote_issued=4, remote_order_reads=3,
-                     green_disabled=0, green_quarantined=0, green_failed=0)
+                     green_disabled=0, green_quarantined=0, green_failed=0, green_order_validations=0)
         calls = dict(claim=4, buy=4, quote=4, apply=4, pay=4, expedite=1, result=4)
         checkout = dict(per_second=dict(totals=dict(total_calls=25)))
         row = dict(planned=4, calls=calls, path_delta=delta, split=split, interrupted=False, reports=dict(checkout=checkout))
         wallet.check_instant(row)
         self.assertTrue(row['measured_reuse'])
+        wallet.check_instant(row | dict(path_delta=delta | dict(remote_order_reads=4, green_order_validations=1)))
         for fields in [dict(path_delta=delta | dict(remote_order_reads=1)),
+                       dict(path_delta=delta | dict(remote_order_reads=4)),
+                       dict(path_delta=delta | dict(remote_order_reads=3, green_order_validations=1)),
+                       dict(path_delta=delta | dict(remote_order_reads=5, green_order_validations=2)),
                        dict(calls=calls | dict(result=3, payment_lookup=1)),
                        dict(path_delta=delta | dict(quote_used=3, quote_fallback=1, remote_order_reads=1))]:
             with self.assertRaises(RuntimeError):

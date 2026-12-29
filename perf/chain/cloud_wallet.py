@@ -64,9 +64,11 @@ def check_instant(row):
     for arm, size in ((snap, (n+1)//2), (lookup, n//2)):
         for key in ('ready', 'quote', 'bind', 'pay', 'buyer'):
             require((arm['times'][key] or {}).get('count', 0) == size, 'Price arm timing mismatch')
+    priority = counts['green_order_validations']
+    require(0 <= priority <= calls.get('expedite', 0), 'Unverified order validation')
     require((n+1)//2 >= snap['forwarded'] >= counts['quote_used'] and counts['quote_issued'] >= snap['forwarded']
             and counts['quote_used'] + counts['quote_fallback'] == n
-            and counts['remote_order_reads'] == counts['quote_fallback'], 'Quote attribution mismatch')
+            and counts['remote_order_reads'] == counts['quote_fallback'] + priority, 'Quote attribution mismatch')
     require(not counts['green_disabled'] and not counts['green_quarantined'] and not counts['green_failed'],
             'Expedited delivery unavailable')
     row['measured_reuse'] = counts['quote_used'] > 0 and n > 1
@@ -97,6 +99,10 @@ class Wallet(cloud_green.GreenCheckout):
         counts = self.observed_coupon_counters(coupon)
         counts.update(cloud_paths.quote_counters(coupon, True, ('used', 'fallback')))
         counts.update(cloud_paths.quote_counters(sale, True, ('issued',)))
+        validations = lab.value(coupon, 'mall_coupon_issue_expedite_duration_seconds_count', 'phase="order_validation"')
+        require(validations is not None and validations.is_integer() and validations >= 0,
+                'Missing priority order validations')
+        counts['green_order_validations'] = int(validations)
         key = 'mall_internal_http:mall-order-service:getOrder:200'
         counts['remote_order_reads'] = int(profile.timer_snapshot(coupon).get(key, {}).get('count', 0))
         return counts
