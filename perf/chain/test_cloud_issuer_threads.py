@@ -222,6 +222,17 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertIn('--mall.coupon.issue.collect-first=' + str(not reference).lower(), flags)
                 self.assertNotIn('issuer_local_session', subject.data)
 
+    def test_combined_profile_keeps_the_same_wait_in_both_arms(self):
+        env = dict(ISSUER_CONTROL='first-session', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 1600, 12)
+                self.assertTrue(subject.data['issuer_collect_first'])
+                self.assertIs(subject.data['issuer_local_session'], not reference)
+                self.assertEqual(subject.data['linger_ms'], 12)
+
     def test_block_control_changes_only_coupon_partition_routing(self):
         env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
         arms = []

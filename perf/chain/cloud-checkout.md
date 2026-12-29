@@ -381,3 +381,15 @@ Use the Checkout performance workflow on a reviewed revision with a standard hos
 The frontend milestone is receipt of CAPTURED for the expected order. A PENDING merchant result still needs reconciliation. The green checkout also follows merchant confirmation for comparison, so its client occupancy includes that extra wait. The order-only driver uses the common timeline's completion counter for visible orders. Its public window field is `completion_tps`. Never report those completions as payments.
 
 When a client stops, inspect planned and launched counts, per-stage errors, late scheduling and peak concurrency. Check closed inventory and final bookkeeping for every cohort. A completed diagnostic job can contain a failed load tier. A peak from a short tier does not certify sustained capacity. Retain the exact revision, stage duration, observed limits and durability settings with the result.
+
+## Isolated issuer session and first request comparisons
+
+Use `claims-fast` with `issuer_buckets=2`, `issuer_wait_ms=12`, `issuer_profile=64x256` and `issuer_target=1600`. Each control starts a fresh reference stack after the candidate on the same host.
+
+| issuer_control | Candidate | Reference |
+| --- | --- | --- |
+| session | Local Connector/J session state | Server session reads |
+| first | Wait from the first synchronous request on a striped lane | Wait only when another request is present |
+| first-session | First request wait and local session state | First request wait and server session reads |
+
+The service default for `mall.coupon.issue.collect-first` is false. The opt-in shares the original enqueue deadline and wake threshold. Sparse traffic can pay the entire remaining wait without gaining another request. Keep session state local only in the controlled pool without out-of-band session mutations. Check the runtime gauge, commit and session digests, matched inventory, both delivery clocks, window backlog and drain. Report failed cohorts even if later rows qualify. Neither option changes production configuration.

@@ -265,7 +265,7 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
@@ -273,10 +273,10 @@ def configure_target(runner, target, wait):
         lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
         runner.data['burst_only'] = True
-    if comparison == 'first':
+    if comparison in ('first', 'first-session'):
         lab.require(buckets == 2 and wait == 12, 'First request measurement needs striped lanes and bounded waiting')
-        runner.data['issuer_collect_first'] = not lab.SECOND_STACK
-    if comparison == 'session':
+        runner.data['issuer_collect_first'] = comparison == 'first-session' or not lab.SECOND_STACK
+    if comparison in ('session', 'first-session'):
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2

@@ -84,6 +84,21 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'first request'):
             check_arm(self.data, *args, 'wake', 2)
 
+    def test_combined_reference_must_keep_first_wait_and_issue_session_queries(self):
+        args = self.sha, 2250, 12, '64x256', True, 'first-session', 2
+        self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2,
+                         assignment=[4, 4], issuer_collect_first=True, observed_collect_first=True,
+                         issuer_local_session=False, issuer_control='first-session', second_stack=True,
+                         variant='reference-2250')
+        self.data['stages'][0].update(endpoint_port=24181, delta=dict(
+            issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0),
+            sql={'mall_coupon:COMMIT:other': dict(count=3), 'mall_coupon:SELECT:session_readonly': dict(count=3)})
+        check_arm(self.data, *args)
+        for change in (dict(issuer_collect_first=False), dict(observed_collect_first=False),
+                       dict(issuer_local_session=True)):
+            with self.assertRaises(ValueError):
+                check_arm(self.data | change, *args)
+
     def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
         self.data.update(direct_batch=128)
         sample = self.data['stages'][0]

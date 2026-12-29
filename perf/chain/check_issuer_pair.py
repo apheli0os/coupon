@@ -10,7 +10,7 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session'), 'Unknown paired measurement')
     if comparison in ('templates', 'wallet'):
         require(target == 1600 and wait == 12 and profile == '64x256' and buckets == 2 and
                 data.get('template_count') == (10 if reference or comparison == 'wallet' else 1), 'Wrong active template layout')
@@ -18,13 +18,14 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             require(data.get('combine_wallets') is (not reference), 'Wrong wallet grouping arm')
     else:
         require('template_count' not in data, 'Unexpected template diagnostic')
-    if comparison == 'first':
-        require(buckets == 2 and wait == 12 and data.get('issuer_collect_first') is (not reference)
-                and data.get('observed_collect_first') is (not reference), 'Wrong first request policy')
+    if comparison in ('first', 'first-session'):
+        expected_first = comparison == 'first-session' or not reference
+        require(buckets == 2 and wait == 12 and data.get('issuer_collect_first') is expected_first
+                and data.get('observed_collect_first') is expected_first, 'Wrong first request policy')
     else:
         require('issuer_collect_first' not in data and 'observed_collect_first' not in data,
                 'Unexpected first request policy')
-    if comparison == 'session':
+    if comparison in ('session', 'first-session'):
         require(data.get('issuer_local_session') is (not reference), 'Wrong JDBC session arm')
     else:
         require('issuer_local_session' not in data, 'Unexpected JDBC session override')
@@ -108,7 +109,7 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
                 and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
                 'Unexpected client or server limits')
-        if comparison == 'session' and n:
+        if comparison in ('session', 'first-session') and n:
             sql = row.get('sql', {})
             commits = sql.get('mall_coupon:COMMIT:other', {}).get('count', 0)
             reads = sql.get('mall_coupon:SELECT:session_readonly', {}).get('count', 0)
