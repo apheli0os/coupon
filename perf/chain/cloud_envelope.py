@@ -1,0 +1,114 @@
+import json
+import os
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import cloud_checkout as lab
+import cloud_claims as claims
+import cloud_issuer_threads as threads
+from cloud_checkout import require
+
+
+RATES = (100, 400, 1000, 1600, 2000, 2500, 3000, 4000)
+
+
+def classify(row):
+    complete = (row['audited'] and not row['failures'] and not row['stop']
+                and row['planned'] == row['launched'] == row['accepted'] == row['delivered']
+                and row['peak'] < row['client_limit'] and row['delay_ms'] <= 100)
+    row['half_second'] = bool(complete and claims.burst_qualified(row))
+    row['flow_complete'] = False
+    if not complete:
+        return False
+    n = row['seconds']
+    middle = [item for item in row['timeline'] if 5 <= item['second'] < n-1]
+    require([item['second'] for item in middle] == list(range(5, n-1)), 'Incomplete confirmation timeline')
+    admitted = sum(item['sent'] for item in middle)
+    confirmed = sum(item['credited'] for item in middle)
+    require(sum(x['sent'] for x in row['timeline']) == row['launched']
+            and sum(x['credited'] for x in row['timeline']) == row['delivered']
+            and confirmed == row['window_deliveries'], 'Inconsistent completion timeline')
+    row['middle_sent'] = admitted
+    streak = longest = 0
+    for item in middle:
+        streak = streak+1 if item['sent'] > item['credited'] else 0
+        longest = max(streak, longest)
+    net = admitted-confirmed
+    row['net_increase'] = net
+    row['growth_streak'] = longest
+    row['flow_complete'] = not (net > 0 and (longest >= 3 or net > admitted * 0.05)) and row['tail_ms'] <= 1000
+    return row['flow_complete']
+
+
+class Envelope(threads.ThreadExperiment):
+    def save(self):
+        lab.OUTPUT.parent.mkdir(exist_ok=True, parents=True)
+        lab.OUTPUT.write_text(json.dumps(self.data, allow_nan=False), encoding='utf8')
+
+    def probe(self, rate, seconds):
+        kind = 'probe' if seconds == 30 else 'repeat'
+        self.measure_direct(kind, rate, seconds)
+        row = self.data['stages'][-1]
+        result = classify(row)
+        if result:
+            claims.verify_lock_work(row, self.lock_plan, self.data['buckets'])
+            require(row['delta']['fetch_batches'] > 0 and row['delta']['fetch_records'] >= row['delivered'],
+                    'Missing verified consumer path')
+        self.save()
+        return result
+
+    def run(self):
+        lab.check_host()
+        require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                and os.environ.get('MODE') == os.environ.get('SUITE') == 'component-issuer' and not lab.SECOND_STACK,
+                'Direct hosted issuer only')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.dependencies()
+        self.launch()
+        self.stage('warmup', 10, 60)
+        warm = self.data['stages'][0]
+        require(warm['audited'] and not warm['stop'] and warm['planned'] == warm['delivered'], 'Warmup failed')
+        self.data.update(flow_repeated=None, sla_repeated=None, flow_peak=None, sla_peak=None)
+        self.data['steady_rechecks'] = 0
+        for rate in RATES:
+            qualified = self.probe(rate, 30)
+            last = self.data['stages'][-1]
+            if (not qualified and last['half_second'] and 0 < last['net_increase'] <= last['middle_sent'] * 0.05
+                    and last['tail_ms'] <= 1000 and self.data['steady_rechecks'] < 2):
+                self.data['steady_rechecks'] += 1
+                time.sleep(6)
+                qualified = self.probe(rate, 30)
+            if not qualified:
+                self.data['boundary'] = rate
+                break
+            self.data['flow_peak'] = rate
+            meets = self.data['stages'][-1]['half_second']
+            if meets:
+                self.data['sla_peak'] = rate
+            if rate in (2000, 3000, 4000):
+                if not self.probe(rate, 60):
+                    self.data['boundary'] = rate
+                    break
+                self.data['flow_repeated'] = rate
+                if meets and self.data['stages'][-1]['half_second']:
+                    self.data['sla_repeated'] = rate
+        self.capture_profiles()
+        self.data['passed'] = bool(self.data['flow_peak'])
+        self.phase('finished')
+        require(self.data['passed'], 'No complete flow window')
+
+
+if __name__ == '__main__':
+    with ExitStack() as stack:
+        runner = Envelope(stack, 256, pacing='tick', fast_batch=64)
+        threads.configure_target(runner, 4000, 12)
+        runner.data.update(variant='issuer-envelope', scope='capacity-diagnostic')
+        try:
+            runner.run()
+        except Exception:
+            runner.data['passed'] = False
+            runner.diagnostics()
+            runner.save()
+            raise
