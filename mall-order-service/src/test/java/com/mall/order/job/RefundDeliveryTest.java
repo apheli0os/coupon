@@ -15,8 +15,10 @@ import org.springframework.kafka.support.SendResult;
 
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
@@ -145,6 +147,53 @@ class RefundDeliveryTest {
 
     private static double result(SimpleMeterRegistry meters, String result) {
         return meters.get("mall.order.refund.relay").tag("result", result).counter().count();
+    }
+
+    private static List<Delivery> page(int first) {
+        return IntStream.range(first, first + 50).mapToObj(i -> new Delivery(i, "p" + i)).toList();
+    }
+
+    @Test
+    void recoveryBoundsTheTickAndStopsAfterAPartialPage() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var payments = mock(LocalPayments.class);
+        var registry = new SimpleMeterRegistry();
+        assertThrows(IllegalArgumentException.class, () -> new LocalPaymentDeliveryJob(mapper, payments, registry, 0));
+        assertThrows(IllegalArgumentException.class, () -> new LocalPaymentDeliveryJob(mapper, payments, registry, 5));
+        when(mapper.due()).thenReturn(page(1)).thenReturn(page(51)).thenReturn(List.of(new Delivery(101, "p101")));
+        var job = new LocalPaymentDeliveryJob(mapper, payments, registry, 2);
+        job.retryDue();
+        verify(mapper, times(2)).due();
+        verify(payments).deliver(100, "p100");
+        verify(payments, never()).deliver(101, "p101");
+        job.retryDue();
+        verify(mapper, times(3)).due();
+        verify(payments).deliver(101, "p101");
+    }
+
+    @Test
+    void overlappingPagesDoNotRepeatDispatchOrStarveOtherItems() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var payments = mock(LocalPayments.class);
+        when(mapper.due()).thenReturn(page(1)).thenReturn(page(50));
+        when(payments.republishIfPending(any())).thenReturn(true);
+        new LocalPaymentDeliveryJob(mapper, payments, new SimpleMeterRegistry(), 4).retryDue();
+        verify(mapper, times(2)).due();
+        verify(payments, times(99)).republishIfPending(any());
+        verify(payments).republishIfPending(new Delivery(50, "p50"));
+        verify(payments).republishIfPending(new Delivery(99, "p99"));
+    }
+
+    @Test
+    void fullPageFailureDoesNotBlockTheTailOrStartAnotherPage() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var payments = mock(LocalPayments.class);
+        when(mapper.due()).thenReturn(page(1));
+        when(payments.deliver(1, "p1")).thenThrow(new IllegalStateException());
+        new LocalPaymentDeliveryJob(mapper, payments, new SimpleMeterRegistry(), 4).retryDue();
+        verify(mapper).due();
+        verify(mapper).backoff(1, "p1");
+        verify(payments).deliver(50, "p50");
     }
 
     @Test

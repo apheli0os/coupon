@@ -327,6 +327,25 @@ public final class CouponIssueHttpFixture {
             assertEquals(2, wallets.countByTemplate(template));
             CouponIssueSnapshot.verify(second, wallets.selectById(second.getId()));
             assertEquals(7, registry.get("mall.coupon.issue.wallet.bound").counter().count());
+            data.setName("Second wallet template");
+            long other = templates.create(data);
+            try {
+                templates.publish(other);
+                var another = totals.selectById(other);
+                var mismatched = CouponIssueSnapshot.create(another, 13014, second.getId(), now);
+                assertThrows(DataIntegrityViolationException.class,
+                        () -> wallet.materializeTogether("single", List.of(third, mismatched)));
+                assertNull(wallets.selectById(third.getId()));
+                var independent = CouponIssueSnapshot.create(another, 13015, ids.nextId(), now);
+                wallet.materializeTogether("single", List.of(third, independent));
+                wallet.materializeTogether("single", List.of(independent, third));
+                CouponIssueSnapshot.verify(third, wallets.selectById(third.getId()));
+                CouponIssueSnapshot.verify(independent, wallets.selectById(independent.getId()));
+                assertEquals(3, wallets.countByTemplate(template));
+                assertEquals(1, wallets.countByTemplate(other));
+            } finally {
+                cleanup(other);
+            }
         } finally {
             registry.close();
             cleanup(template);

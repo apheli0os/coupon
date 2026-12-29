@@ -216,6 +216,20 @@ ReplayProcessing(oid) ==
 
 PersistedReceipts == {<<o, buyers[o]>> : o \in {oid \in OrderIds : orders[oid] # "none"}}
 
+ReceiptOrderView(user, order) ==
+  IF <<order, user>> \in PersistedReceipts
+  THEN <<order, user, orders[order], restored[order]>>
+  ELSE <<>>
+
+ReceiptViewMatchesOwner ==
+  \A k \in RequestKeys :
+    LET o == requestReceipts[k] IN
+      IF o = 0 THEN TRUE ELSE
+        /\ ReceiptOrderView(k[1], o) =
+             IF orders[o] = "none" THEN <<>> ELSE <<o, k[1], orders[o], restored[o]>>
+        /\ \A other \in Users \ {k[1]} : ReceiptOrderView(other, o) = <<>>
+        /\ restored[o] => orders[o] = "cancelled"
+
 BatchCompleteReservations(batch) ==
   /\ batch # {}
   /\ \A o \in batch : tokens[o] = "proc" /\ <<o, buyers[o]>> \in PersistedReceipts

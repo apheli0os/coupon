@@ -41,6 +41,14 @@ class UnpaidRecoveryTest(unittest.TestCase):
         self.assertEqual((2, 3, 1), (result['returned'], result['available'], result['unlocked']))
         self.assertNotIn('520000001', str(result))
 
+    def test_recovery_never_promotes_an_unqualified_run_or_downgrades_a_valid_run(self):
+        for qualified in (False, True):
+            self.runner.data.update(passed=qualified, measurement_valid=qualified)
+            self.runner.sql.side_effect = ['0', '520000001 21 12', '2 3', '520000001 21 12']
+            expiry.observe_returns(self.runner)
+            self.assertTrue(self.row['unpaid_recovery']['complete'])
+            self.assertIs(self.runner.data['passed'], qualified)
+
     def test_rejects_changed_payments_and_partial_returns(self):
         self.runner.sql.side_effect = ['2 3', '520000001 21 12']
         self.runner.verified_payments.return_value = [('one',), ('other',)]

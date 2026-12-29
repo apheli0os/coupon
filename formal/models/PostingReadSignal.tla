@@ -38,7 +38,11 @@ Query ==
 Next == RejectCredential \/ (\E a,b \in BOOLEAN : Attach(a,b)) \/ Post(TRUE) \/ Post(FALSE) \/ Cancel \/ Expire \/ Timeout \/ Query
 Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout) /\ WF_vars(Query)
 RequestThreadReleased == phase # "new" => released
-RejectedBeforeAttach == phase = "rejected" => ~permit /\ released /\ value = "unset"
+RejectedBeforeAttach ==
+    phase = "rejected" =>
+        /\ ~permit /\ released /\ value = "unset"
+        /\ ~ENABLED Query
+        /\ \A local, spare \in BOOLEAN : ~ENABLED Attach(local, spare)
 ReadPermission == permit => owner /\ phase \in {"waiting", "query"}
 FirstConfirmation(eligible, match) ==
     IF owner /\ phase = "done" /\ value = "paid" /\ eligible /\ match

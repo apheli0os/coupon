@@ -131,6 +131,11 @@ WrittenSubset(group) == (group \cap pending) \ wallet
 WalletReadback(group, rows, conflict) ==
   IF ~conflict /\ group \cap pending \subseteq (wallet \cup rows) THEN wallet \cup rows ELSE wallet
 
+WalletShard(group, db) == {i \in group : i % 2 = db}
+ShardReadback(group, db, matches) ==
+  LET part == WalletShard(group, db)
+  IN WalletReadback(part, WrittenSubset(part), ~matches)
+
 CommitFetchedGroup(group) ==
   /\ group \subseteq inFlight
   /\ Cardinality(group) > 1
@@ -150,6 +155,11 @@ WalletReadbackSafety ==
           WalletReadback(FetchWindow(group, TRUE, FALSE), rows, FALSE)
        /\ WalletReadback(group, rows, FALSE) = wallet \cup (group \cap pending)
        /\ WalletReadback(group, rows, TRUE) = wallet
+       /\ ShardReadback(group, 0, TRUE) \cup ShardReadback(group, 1, TRUE) =
+          WalletReadback(group, rows, FALSE)
+       /\ \A db \in 0..1 :
+            /\ ShardReadback(group, db, FALSE) = wallet
+            /\ ShardReadback(group, db, TRUE) \ wallet = WalletShard(rows, db)
        /\ \A partial \in SUBSET rows :
             partial # rows => WalletReadback(group, partial, FALSE) = wallet
 
@@ -157,10 +167,12 @@ ForgetAttempt(i) ==
   /\ i \in inFlight /\ inFlight' = inFlight \ {i}
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, evicted, credited, received, done>>
 
-EvictIndex(i) ==
-  /\ i \in wallet /\ i \notin evicted
-  /\ evicted' = evicted \cup {i}
+EvictWalletGroup(rows) ==
+  /\ rows \subseteq wallet /\ rows \ evicted # {}
+  /\ evicted' = evicted \cup rows
   /\ UNCHANGED <<stock, hold, tx, issuer, pending, wallet, credited, received, done, inFlight>>
+
+EvictIndex(i) == EvictWalletGroup({i})
 
 ConfirmGroup(rows) ==
   /\ rows \subseteq evicted /\ rows \cap pending # {}
@@ -223,6 +235,7 @@ RejectBeforeReservation(reason) ==
   /\ UNCHANGED vars
 
 Next ==
+  \/ \E rows \in SUBSET (wallet \ evicted) : Cardinality(rows) > 1 /\ EvictWalletGroup(rows)
   \/ \E k \in Keys, i \in Ids : Reserve(k,i)
   \/ BatchReservePrecheckFail
   \/ \E reason \in RejectionReasons : RejectBeforeReservation(reason)
@@ -285,4 +298,20 @@ BatchPreservesOwnership ==
      /\ (wallet' \ wallet) \subseteq (inFlight \cap pending)
      /\ UNCHANGED <<received, credited, issuer>>]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
+
+SnapshotClock(year, nanos) ==
+  IF year \in 1..9999 /\ nanos = 0 THEN <<year % 10000, 0>> ELSE <<year, nanos>>
+ASSUME \A year \in {0, 1, 9999, 10000}, nanos \in {0, 1, 456000000} :
+    SnapshotClock(year, nanos) = <<year, nanos>>
+
+SnapshotAuthorization(key, decoded, buyer) ==
+  IF key \in Issued /\ decoded = issuer[key] /\ buyer = Buyer(key)
+  THEN DeliveryAuthorization({decoded}, TRUE)
+  ELSE {}
+SnapshotIdentity ==
+  \A key \in Keys, decoded \in Ids \cup {0}, buyer \in Buyers :
+    LET approved == SnapshotAuthorization(key, decoded, buyer)
+    IN /\ (decoded # issuer[key] \/ buyer # Buyer(key) \/ decoded = 0) => approved = {}
+       /\ approved \subseteq pending
+       /\ approved # {} => Receipt(key, buyer).id = decoded
 ====

@@ -39,6 +39,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -200,6 +201,45 @@ class CouponServiceImplTest {
         assertEquals(8L, result.getUnavailableCoupons().get(0).getMerchantId());
         order.setUserId(42L);
         assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
+    }
+
+    @Test
+    void focusedQuoteUsesOnlyVerifiedOrderTermsAndRechecksTheWalletEveryTime() {
+        var key = java.util.HexFormat.of().formatHex(io.jsonwebtoken.Jwts.SIG.HS256.key().build().getEncoded());
+        var context = new com.mall.common.pricing.OrderQuoteContext(key,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        couponService.setQuoteContext(context);
+        var row = new com.mall.common.message.OrderQueryResult();
+        row.setOrderId("owned");
+        row.setUserId(1001L);
+        row.setMerchantId(17L);
+        row.setStatus(0);
+        row.setTotalAmount(BigDecimal.TEN);
+        row.setProductCode("sku");
+        var coupon = fixedCoupon(25L, BigDecimal.ONE, BigDecimal.ZERO, LocalDateTime.now().plusHours(1));
+        coupon.setMerchantId(17L);
+        when(userCouponMapper.selectByIdAndUser(25L, 1001L)).thenReturn(coupon);
+        var input = new CouponQuoteRequestDTO();
+        input.setOrderId("owned");
+        input.setOrderAmount(new BigDecimal("910.00"));
+        input.setProductCode("wrong");
+        input.setUserCouponId("25");
+        input.setQuoteContext(context.issue(row, 1001L, "owned"));
+        assertNotNull(input.getQuoteContext());
+        var item = couponService.quoteCoupons(input).getAvailableCoupons().get(0);
+        assertEquals(new BigDecimal("9.00"), item.getPayAmount());
+        coupon.setStatus(CouponEnums.COUPON_USED);
+        assertTrue(couponService.quoteCoupons(input).getAvailableCoupons().isEmpty());
+        org.mockito.Mockito.verifyNoInteractions(orderFeignClient);
+        input.setOrderId("other");
+        when(orderFeignClient.getOrder("other", 1001L)).thenReturn(R.ok(null));
+        assertThrows(BizException.class, () -> couponService.quoteCoupons(input));
+        verify(orderFeignClient).getOrder("other", 1001L);
+        input.setOrderId("owned");
+        input.setQuoteContext("malformed");
+        when(orderFeignClient.getOrder("owned", 1001L)).thenReturn(R.ok(row));
+        assertTrue(couponService.quoteCoupons(input).getAvailableCoupons().isEmpty());
+        verify(orderFeignClient).getOrder("owned", 1001L);
     }
 
     @Test

@@ -283,7 +283,30 @@ public final class CouponTemplateBucketsMysqlFixture {
             assertEquals(10, buckets.sumConfirmed(templateId));
             assertEquals(10, templates.findReadOnly(templateId).getReceived());
             totalConfirmed += 10;
-            for (int offset = 10; offset < list.size(); offset += 16) {
+            var other = new CouponIssueLedger(templates, issues, wallet, holds, new CouponIssueSnapshot(json),
+                    tx, ids, metrics, mock(CouponClaimReservations.class), false);
+            other.attachTemplateBuckets(buckets);
+            var race = new CyclicBarrier(2);
+            var confirmations = Executors.newFixedThreadPool(2);
+            try {
+                var optimistic = confirmations.submit(() -> {
+                    race.await(10, TimeUnit.SECONDS);
+                    return ledger.confirmIssues(templateId, list.subList(10, 20));
+                });
+                var locked = confirmations.submit(() -> {
+                    race.await(10, TimeUnit.SECONDS);
+                    return other.confirmIssues(templateId, list.subList(15, 25));
+                });
+                assertEquals(15, optimistic.get(20, TimeUnit.SECONDS) + locked.get(20, TimeUnit.SECONDS));
+                assertEquals(0, ledger.confirmIssues(templateId, list.subList(10, 25)));
+                assertEquals(25, buckets.sumConfirmed(templateId));
+                assertEquals(25, templates.findReadOnly(templateId).getReceived());
+                totalConfirmed += 15;
+            } finally {
+                confirmations.shutdownNow();
+                assertTrue(confirmations.awaitTermination(10, TimeUnit.SECONDS));
+            }
+            for (int offset = 25; offset < list.size(); offset += 16) {
                 var chunk = list.subList(offset, Math.min(list.size(), offset + 16));
                 totalConfirmed += ledger.confirmIssues(templateId, chunk);
             }

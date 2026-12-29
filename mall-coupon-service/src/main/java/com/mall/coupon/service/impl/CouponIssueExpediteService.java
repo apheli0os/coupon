@@ -62,6 +62,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     private final CouponIssueDelivery delivery;
     private final OrderFeignClient orderFeignClient;
     private final boolean enabled;
+    private volatile boolean preferPendingOnFullQueue;
     private final long timeoutNanos;
     private final long deliveryWaitNanos;
     private final Semaphore entryPermits;
@@ -118,7 +119,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
                 new ThreadPoolExecutor.AbortPolicy());
         for (var outcome : List.of("delivered", "already_delivered", "coalesced", "leased",
                 "quarantined", "clock_deferred", "rejected", "timeout", "wait_deferred", "failed", "disabled",
-                "receipt_hit", "receipt_fallback")) {
+                "receipt_hit", "receipt_fallback", "queue_pending")) {
             var counter = CouponIssueMetrics.expediteCounter(registry, outcome);
             if (counter != null) {
                 counters.put(outcome, counter);
@@ -149,6 +150,11 @@ public final class CouponIssueExpediteService implements AutoCloseable {
             int entryMaxConcurrency) {
         this(issues, snapshots, delivery, orderFeignClient, registry,
                 enabled, maxConcurrency, queueCapacity, timeoutMillis, entryMaxConcurrency, timeoutMillis);
+    }
+
+    @Value("${mall.coupon.issue.expedite.prefer-pending-on-full-queue:false}")
+    void setPreferPendingOnFullQueue(boolean prefer) {
+        preferPendingOnFullQueue = prefer;
     }
 
     public CouponClaimReceipt expedite(Long templateId, String key, String orderId) {
@@ -253,6 +259,13 @@ public final class CouponIssueExpediteService implements AutoCloseable {
             CouponIssue issue = state.issue();
             CouponClaimMessage snapshot = snapshots.decode(issue);
             validateSnapshot(snapshot, state, LocalDateTime.now());
+            if (preferPendingOnFullQueue && entryKey.preferReceipt() && !state.quarantined()
+                    && !state.clockDeferred() && !state.recoveryLeased()
+                    && pool.getQueue().remainingCapacity() == 0 && !inFlight.containsKey(state.claimId())) {
+                record("queue_pending");
+                result = CouponClaimReceipt.of(state.claimId(), false);
+                return result;
+            }
             OrderQueryResult order;
             long orderValidationStarted = System.nanoTime();
             try {

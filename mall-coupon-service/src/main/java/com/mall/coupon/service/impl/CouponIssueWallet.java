@@ -4,15 +4,19 @@ import com.mall.common.message.CouponClaimMessage;
 import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.mapper.UserCouponMapper;
 import lombok.RequiredArgsConstructor;
+import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataSource;
 import org.apache.shardingsphere.infra.datanode.DataNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
 
 import javax.sql.DataSource;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.LongFunction;
 
 @Component
@@ -68,17 +72,46 @@ public class CouponIssueWallet {
     }
 
     void materialize(List<CouponClaimMessage> batch) {
-        transactions.commit(() -> {
-            var rows = batch.stream().map(CouponIssueSnapshot::wallet).toList();
-            Map<Long, UserCoupon> persisted;
-            if (writer != null && writer.enabled()) {
-                persisted = index(writer.insertAndRead(rows));
-            } else {
-                coupons.batchInsertIgnore(rows);
-                persisted = existing(batch);
+        transactions.commit(() -> insertVerified(batch));
+    }
+
+    boolean supportsGrouping() {
+        return CouponBatchJdbc.supported(dataSource) || dataSource instanceof ShardingSphereDataSource;
+    }
+
+    void materializeTogether(String database, List<CouponClaimMessage> batch) {
+        if (!supportsGrouping()) {
+            throw new IllegalStateException("Unknown wallet data source");
+        }
+        var route = routes();
+        var tables = new TreeMap<String, List<CouponClaimMessage>>();
+        var ids = new HashSet<Long>();
+        for (var message : batch) {
+            if (message.getId() == null || message.getUserId() == null || !ids.add(message.getId())
+                    || !(route.apply(message.getUserId()) instanceof DataNode node)
+                    || !node.getDataSourceName().equals(database)) {
+                throw new DataIntegrityViolationException("Wallet batch has an ambiguous identity or database");
             }
-            batch.forEach(message -> CouponIssueSnapshot.verify(message, persisted.get(message.getId())));
-            return batch.size();
-        });
+            tables.computeIfAbsent(node.getTableName(), key -> new ArrayList<>()).add(message);
+        }
+        if (!tables.isEmpty()) {
+            transactions.commit(() -> {
+                tables.values().forEach(this::insertVerified);
+                return batch.size();
+            });
+        }
+    }
+
+    private int insertVerified(List<CouponClaimMessage> batch) {
+        var rows = batch.stream().map(CouponIssueSnapshot::wallet).toList();
+        Map<Long, UserCoupon> persisted;
+        if (writer != null && writer.enabled()) {
+            persisted = index(writer.insertAndRead(rows));
+        } else {
+            coupons.batchInsertIgnore(rows);
+            persisted = existing(batch);
+        }
+        batch.forEach(message -> CouponIssueSnapshot.verify(message, persisted.get(message.getId())));
+        return batch.size();
     }
 }

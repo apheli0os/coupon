@@ -8,6 +8,27 @@ const directClaim = process.env.CLAIM_DIRECT === 'true' && process.env.GITHUB_AC
   process.env.RUNNER_ENVIRONMENT === 'github-hosted' && process.env.CLAIM_CAPACITY_RUN === 'true';
 const port = directClaim ? gatewayPort + 1 : gatewayPort;
 const target = process.env.CHECKOUT_SCALE === 'true';
+
+const destinations = new Map([['coupon', 23181], ['seckill', 23182], ['orders', 23183]]);
+
+function pathPort(path, env, fallback) {
+  if (env.CHECKOUT_ROUTE !== 'direct') {
+    if (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway') throw new Error('checkout_route');
+    return fallback;
+  }
+  const pairedOrder = env.MODE === 'component-pay' && env.CHECKOUT_SECOND_STACK === 'true'
+    && env.CHECKOUT_GATEWAY_PORT === '24180' && /^\/api\/orders\/\d+\/pay-confirmed\?receiptVersion=2$/.test(path);
+  if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux'
+      || env.CHECKOUT_SCALE !== 'true' || env.CLAIM_DIRECT === 'true'
+      || (!pairedOrder && (env.CHECKOUT_SECOND_STACK !== 'false' || env.CHECKOUT_GATEWAY_PORT !== '23180'))) {
+    throw new Error('direct_scope');
+  }
+  const route = path.split('?', 1)[0];
+  if (!/^\/api\/[a-z0-9/-]+$/.test(route) || route.includes('//')) throw new Error('direct_path');
+  const destination = destinations.get(route.split('/')[2]);
+  if (!destination) throw new Error('direct_path');
+  return pairedOrder ? 24183 : destination;
+}
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });
 const id = v => typeof v === 'string' && /^[1-9]\d{0,18}$/.test(v);
@@ -30,9 +51,21 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
-function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite) {
+function failedResponse(status, code, headers) {
+  const failure = new Error('http_' + status + '_' + code);
+  failure.paymentPressure = status === 429 && code === 429 && headers['x-mall-admission-reason'] === 'payment_pressure';
+  return failure;
+}
+
+function recordIntakeDecision(counts, claim, buy) {
+  const outcome = claim ? (buy ? 'both' : 'claim_only') : (buy ? 'buy_only' : 'neither');
+  counts[outcome]++;
+}
+
+function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite, trial = null) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
+  if (trial && trial.index !== null) headers['X-Bench-Index'] = String(trial.index);
   const payload = body && JSON.stringify(body);
   if (payload) {
     headers['Content-Type'] = 'application/json';
@@ -40,7 +73,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
   }
   return new Promise((resolve, reject) => {
     let responseStarted = false;
-    const req = http.request({ hostname: '127.0.0.1', port, path, method, headers, agent,
+    const req = http.request({ hostname: '127.0.0.1', port: pathPort(path, process.env, port), path, method, headers, agent: trial?.agent ?? agent,
       signal: AbortSignal.timeout(3000) }, res => {
       responseStarted = true;
       let text = '';
@@ -52,18 +85,18 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
         try { json = JSON.parse(text); } catch { json = {}; }
         const code = Number.isInteger(json?.code) ? json.code : 'invalid';
         if (res.statusCode === 503 && json?.admission === 'NOT_FORWARDED') return reject(new Error('not_forwarded'));
-        if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(new Error('http_' + res.statusCode + '_' + code));
+        if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(failedResponse(res.statusCode, code, res.headers));
         if (observeHeaders) observeHeaders(res.headers);
         resolve(json.data);
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
-    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true));
+    if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true, req.socket));
     req.end(payload);
   });
 }
 
-async function setup(first, total, seconds, templateOnly = false) {
+async function setup(first, total, seconds, templateOnly = false, activityOnly = false) {
   const token = credential(first - 1, 'ADMIN');
   const time = delta => new Date(Date.now() + (28800 + delta) * 1000).toISOString().slice(0, 19).replace('T', ' ');
   const publish = async (path, body) => {
@@ -75,7 +108,7 @@ async function setup(first, total, seconds, templateOnly = false) {
       .catch(e => { throw new Error('publish_' + resource + '_' + e.message); });
     return value;
   };
-  const template = await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
+  const template = activityOnly ? null : await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
     total, target: 0, perUserLimit: 1, startTime: time(-1200), endTime: time(7200) });
   if (templateOnly) return { template };
   const activity = await publish('/api/seckill/activities', { name: 'Checkout ' + first, productCode: 'BENCH-' + first,
@@ -85,15 +118,101 @@ async function setup(first, total, seconds, templateOnly = false) {
 
 const receiptWaits = [800, 1600, 3200, 6000, 9000];
 
-function claimDelay(index, user, early) {
-  const base = receiptWaits[index];
-  const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0;
-  return base + shift + Math.floor(jitter(user * 31 + 7, index) * Math.min(250, base / 10));
+function emptyOrderResponse(value) {
+  if (value == null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const [field, item] of Object.entries(value)) {
+    if (['orderId', 'receiptOrderId', 'releaseReason', 'orderStatus', 'stockRestored', 'statusDesc', 'totalAmount'].includes(field)) {
+      if (item != null) return false;
+    } else if (field === 'seckillPrice') {
+      if (item != null && typeof item !== 'string' && !Number.isFinite(item)) return false;
+    } else if (!['message', 'productName'].includes(field) || (item != null && typeof item !== 'string')) {
+      return false;
+    }
+  }
+  return true;
 }
 
-async function claim(send, template, user, key) {
+function retryTrace(quick) {
+  return { quick, coupon: [], order: [], couponHttp: 0, orderHttp: 0, receiptReads: 0, resultReads: 0,
+    couponEarlier: false, orderEarlier: false };
+}
+
+function trackPause(trace, name, ms, pause) {
+  if (!trace) return pause(ms);
+  const start = performance.now();
+  return pause(ms).then(() => trace[name].push([start, performance.now(), ms]));
+}
+
+function retryTimes(t) {
+  const trace = t.trace;
+  const duration = list => list.reduce((n, [a, b]) => n + b - a, 0);
+  const coupon = duration(trace.coupon);
+  const order = duration(trace.order);
+  let both = 0;
+  for (const [a, b] of trace.coupon) {
+    for (const [c, d] of trace.order) both += Math.max(0, Math.min(b, d) - Math.max(a, c));
+  }
+  const couponLast = t.couponVisible > t.orderVisible;
+  const timer = couponLast ? coupon : order;
+  const http = couponLast ? trace.couponHttp : trace.orderHttp;
+  const other = t.ready - http - timer;
+  if (!Number.isFinite(other) || other < -0.001 || both > Math.min(coupon, order) + 0.001) throw new Error('retry_overlap');
+  return { timer, http, other: Math.max(0, other), both, coupon, order,
+    requested: [...trace.coupon, ...trace.order].reduce((total, part) => total + part[2], 0),
+    ready: t.ready, checkout: t.checkout };
+}
+
+function retrySummary(rows, quick) {
+  const sorted = rows.slice().sort((a, b) => b.checkout - a.checkout);
+  const measured = sorted.map(retryTimes);
+  const mean = group => group.length ? Object.fromEntries(Object.keys(group[0])
+    .map(k => [k, round(group.reduce((n, r) => n + r[k], 0) / group.length)])) : null;
+  const slow = measured.slice(0, Math.ceil(measured.length / 100));
+  const sum = key => rows.reduce((n, row) => n + Number(row.trace[key]), 0);
+  return { quick, count: rows.length, slow_count: slow.length, mean: mean(measured), slow: mean(slow),
+    receipt_reads: sum('receiptReads'), result_reads: sum('resultReads'),
+    repeated_receipts: rows.filter(t => t.trace.receiptReads >= 2).length,
+    repeated_results: rows.filter(t => t.trace.resultReads >= 2).length,
+    earlier_receipts: sum('couponEarlier'), earlier_results: sum('orderEarlier') };
+}
+
+function claimDelay(index, user, early, quick = false) {
+  const base = receiptWaits[index];
+  const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0;
+  const move = quick && early ? (index === 1 ? -1200 : index === 2 ? 1200 : 0) : 0;
+  return base + shift + move + Math.floor(jitter(user * 31 + 7, index) * Math.min(250, base / 10));
+}
+
+function greenSelection(user, first, percent) {
+  if (![0, 1, 10, 30, 100].includes(percent)) throw new Error('green_percent');
+  return ((user - first) * 37 + 17) % 100 < percent;
+}
+
+async function greenStep(send, path, order, key, untilOrder, delay, pause) {
+  const controller = new AbortController();
+  let ready;
+  try {
+    ready = await Promise.race([untilOrder, pause(delay, undefined, { signal: controller.signal }).then(() => null)]);
+  } finally {
+    controller.abort();
+  }
+  if (!ready) return null;
+  order.used = true;
+  try {
+    return await send('expedite', path + '/expedite?orderId=' + ready + '&preferReceipt=true', 'POST', key);
+  } catch (error) {
+    if (error.message !== 'expedite_http_200_429' && !/^expedite_http_429_/.test(error.message)) throw error;
+    order.throttled = true;
+    return null;
+  }
+}
+
+async function claim(send, template, user, key, trace = null, pause = sleep, green = null) {
   const path = '/api/coupon/claim/' + template;
-  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' ? '&awaitDelivery=true' : '';
+  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' && green?.wait !== false ? '&awaitDelivery=true' : '';
   let receipt = await send('claim', path + '/requests?receiptVersion=2' + wait, 'POST', key);
   const coupon = receipt?.claimId;
   const early = process.env.CHECKOUT_EARLY_RECEIPT === 'true';
@@ -101,19 +220,35 @@ async function claim(send, template, user, key) {
     if (!id(coupon) || receipt?.claimId !== coupon || receipt.userCouponId !== coupon) throw new Error('claim_identity');
     if (receipt.state === 'DELIVERED') return coupon;
     if (receipt.state !== 'PENDING' || i === receiptWaits.length) throw new Error('delivery_incomplete');
-    await sleep(claimDelay(i, user, early));
+    if (i === 1 && trace?.quick && early && wait) trace.couponEarlier = true;
+    const delay = claimDelay(i, user, early, trace?.couponEarlier);
+    if (green && !green.used) {
+      const started = performance.now();
+      const expedited = await greenStep(send, path, green, key, green.ready, delay, pause);
+      if (expedited) {
+        if (expedited.claimId !== coupon || expedited.userCouponId !== coupon ||
+            !['PENDING', 'DELIVERED'].includes(expedited.state)) throw new Error('expedite_identity');
+        if (expedited.state === 'DELIVERED') return coupon;
+      }
+      const remaining = delay - (performance.now() - started);
+      if (remaining > 0) await pause(remaining);
+    } else {
+      await trackPause(trace, 'coupon', delay, pause);
+    }
+    if (trace) trace.receiptReads++;
     receipt = await send('receipt', path + '/receipt?receiptVersion=2', 'GET', key);
   }
 }
 
-async function buy(send, activity, user, key, waitForCreation = false, pause = sleep) {
+async function buy(send, activity, user, key, waitForCreation = false, pause = sleep, trace = null) {
   const path = '/api/seckill/' + activity;
   let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
   const order = receipt?.orderId;
-  const wait = waitForCreation && receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
+  const accepted = receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
+  const wait = waitForCreation && accepted;
   const seed = user * 31 + 19;
   for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
-    await pause(200 * (i + 1));
+    await trackPause(trace, 'order', 200 * (i + 1), pause);
     receipt = await send('admission', path + '/receipt?receiptVersion=2', 'GET', key);
   }
   if (!id(order) || receipt?.orderId !== order || receipt.protocolVersion !== 'redis-kafka-durable-v1'
@@ -121,22 +256,34 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
       || receipt.partition >= 8 || !/^\d+$/.test(String(receipt.offset)) || !/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(receipt.allocationToken)) {
     throw new Error('order_receipt');
   }
-  if (!wait) await pause(200 + Math.floor(150 * jitter(seed, 0)));
+  if (!wait) await trackPause(trace, 'order', 200 + Math.floor(150 * jitter(seed, 0)), pause);
   for (let i = 0; i < 14; i++) {
+    if (trace) trace.resultReads++;
     const query = wait && i === 0 ? '&awaitCreation=true' : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
     if (value?.orderId === order) return receipt;
-    if (i < 13) await pause(Math.min(5000, 1000 * 2 ** i) + Math.floor(500 * jitter(seed, i + 1)));
+    if (i === 0 && trace?.quick && accepted && emptyOrderResponse(value)) trace.orderEarlier = true;
+    const move = trace?.orderEarlier ? (i === 0 ? -600 : i === 1 ? 600 : 0) : 0;
+    if (i < 13) await trackPause(trace, 'order', Math.min(5000, 1000 * 2 ** i) + move + Math.floor(500 * jitter(seed, i + 1)), pause);
   }
   throw new Error('order_incomplete');
 }
 
-async function bind(send, order, coupon) {
+function quoteRequest(order, coupon, focused, observed) {
+  const payload = focused ? { orderId: order, userCouponId: coupon } : { orderId: order };
+  if (focused && observed?.orderId === order && typeof observed.quoteContext === 'string'
+      && observed.quoteContext.length > 0 && observed.quoteContext.length <= 2048) {
+    payload.quoteContext = observed.quoteContext;
+  }
+  return payload;
+}
+
+async function bind(send, order, coupon, observed) {
   const path = '/api/orders/' + order;
   const focused = process.env.CHECKOUT_FOCUSED_QUOTE === 'true';
-  const payload = focused ? { orderId: order, userCouponId: coupon } : { orderId: order };
+  const payload = quoteRequest(order, coupon, focused, observed);
   const quote = await send('quote', '/api/coupon/quote', 'POST', null, payload);
   if (focused && (quote?.availableCoupons?.length !== 1 || quote?.unavailableCoupons?.length !== 0)) {
     throw new Error('focused_quote');
@@ -310,8 +457,13 @@ function distribution(values) {
   return { count: values.length, p50: at(0.5), p95: at(0.95), p99: at(0.99) };
 }
 
-async function enroll(send, ids, user, key, waitForCreation = false) {
-  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key, waitForCreation)]);
+async function enroll(send, ids, user, key, waitForCreation = false, trace = null, green = null) {
+  let ready;
+  if (green) green.ready = new Promise(resolve => { ready = resolve; });
+  const coupon = claim(send, ids.template, user, key, trace, sleep, green);
+  const order = buy(send, ids.activity, user, key, waitForCreation, sleep, trace);
+  if (green) order.then(value => ready(value.orderId), () => ready(null));
+  const pair = await Promise.allSettled([coupon, order]);
   for (const item of pair) if (item.status === 'rejected') throw item.reason;
   const { orderId, partition, offset, allocationToken } = pair[1].value;
   return [user, orderId, pair[0].value, partition, String(offset), allocationToken];
@@ -329,8 +481,18 @@ function validateCohort(rows, first, count) {
   }
 }
 
+function preparationPace(count, seconds, env) {
+  if (env.CHECKOUT_BOUND_CAPTURE !== 'true') return env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
+  if (seconds !== 20 || ![200, 800, 3200, 4000].includes(count) || env.CHECKOUT_ROUTE !== 'gateway'
+      || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_POSTING_PAIR !== 'false'
+      || env.CHECKOUT_AWAIT_POSTING !== 'true' || env.CHECKOUT_CAPTURE_PERCENT !== '100') {
+    throw new Error('invalid_bound_capture');
+  }
+  return 8;
+}
+
 async function prepare(first, count, seconds) {
-  const prepRate = process.env.CHECKOUT_POSTING_PAIR === 'true' ? 8 : 5;
+  const prepRate = preparationPace(count, seconds, process.env);
   const budget = Math.ceil(count / prepRate);
   if (budget + seconds > 540) throw new Error('preparation_deadline');
   const ids = await setup(first, count, seconds + budget + 60);
@@ -367,6 +529,26 @@ async function prepare(first, count, seconds) {
   return { ...ids, rows, requests, elapsed: round((performance.now() - started) / 1000) };
 }
 
+function readinessSplit(rows) {
+  if (!rows.length) return null;
+  const totals = { overlap: 0, coupon_tail: 0, order_tail: 0, dispatch: 0 };
+  let couponLast = 0, orderLast = 0;
+  for (const { ready, orderVisible: order, couponVisible: coupon } of rows) {
+    if (![ready, order, coupon].every(Number.isFinite) || Math.min(order, coupon) < 0 || ready < Math.max(order, coupon)) {
+      throw new Error('invalid_parallel_readiness');
+    }
+    totals.overlap += Math.min(coupon, order);
+    totals.coupon_tail += Math.max(0, coupon - order);
+    totals.order_tail += Math.max(0, order - coupon);
+    totals.dispatch += ready - Math.max(order, coupon);
+    if (coupon > order) couponLast++;
+    if (order > coupon) orderLast++;
+  }
+  return { count: rows.length, coupon_last: couponLast, order_last: orderLast, tied: rows.length - couponLast - orderLast,
+    mean_ms: Object.fromEntries(Object.entries(totals).map(([key, value]) => [key, round(value / rows.length)])),
+    coupon_ms: distribution(rows.map(r => r.couponVisible)), order_ms: distribution(rows.map(r => r.orderVisible)) };
+}
+
 function stageShares(rows) {
   if (rows.length === 0) return null;
   const keys = ['ready', 'quote', 'apply', 'pay', 'postingWait', 'postingRead', 'other', 'checkout'];
@@ -396,6 +578,28 @@ function readPolicy(index) {
   return (Math.floor(index / 8) + index) % 2 === 0 ? 'signal' : 'poll';
 }
 
+function waitPolicy(user) {
+  if (!Number.isSafeInteger(user) || user < 1) throw new Error('invalid_order_buyer');
+  return user % 1000 * 137 % 1000 < 500 ? 'long' : 'short';
+}
+
+function readinessTrials(orders = ['poll', 'signal']) {
+  return Object.fromEntries(['standard', 'extended'].flatMap(coupon =>
+    orders.map(order => [coupon + '_' + order,
+      { launched: 0, reads: 0, waited: 0, lookups: 0, timings: [] }])));
+}
+
+function readinessSummary(cells) {
+  const summary = creationSummary(cells);
+  for (const [key, cell] of Object.entries(cells)) {
+    const timings = cell.timings;
+    summary[key].lookups = cell.lookups;
+    summary[key].coupon_ms = timings.length ? distribution(timings.map(t => t.couponVisible)) : null;
+    summary[key].ready_ms = timings.length ? distribution(timings.map(t => t.ready)) : null;
+  }
+  return summary;
+}
+
 function creationTrials() {
   const arm = () => ({ launched: 0, reads: 0, waited: 0, timings: [] });
   return { poll: arm(), signal: arm() };
@@ -410,9 +614,18 @@ function creationSummary(trials) {
   }]));
 }
 
-function gracePolicy(buyer) {
+function deliveryPlan(env, large, percent) {
+  const combined = env.CHECKOUT_DELIVERY_PAIR === 'true';
+  if (env.CHECKOUT_COUPON_TRIAL !== 'true') return combined ? 'combined' : 'off';
+  if (combined || !large || percent !== 100 || env.CHECKOUT_AWAIT_DELIVERY !== 'true'
+      || !['direct', 'gateway'].includes(env.CHECKOUT_ROUTE)) throw new Error('invalid_coupon_trial');
+  return 'coupon';
+}
+
+function gracePolicy(buyer, coverage = 50) {
   if (!Number.isSafeInteger(buyer) || buyer < 1) throw new Error('invalid_buyer');
-  return buyer % 100 * 37 % 100 < 50 ? 'extended' : 'standard';
+  if (coverage !== 50 && coverage !== 100) throw new Error('invalid_grace_coverage');
+  return buyer % 100 * 37 % 100 < coverage ? 'extended' : 'standard';
 }
 
 function graceTrials() {
@@ -463,8 +676,32 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const unconfirmed = [];
   const creation = process.env.CHECKOUT_CREATION_PAIR === 'true' ? creationTrials() : null;
   if (creation && prepared) throw new Error('invalid_creation_setup');
-  const grace = process.env.CHECKOUT_DELIVERY_PAIR === 'true' ? graceTrials() : null;
-  if (grace && (prepared || creation)) throw new Error('invalid_delivery_setup');
+  const delivery = deliveryPlan(process.env, target, percent);
+  const couponTrial = delivery === 'coupon';
+  const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
+  const pacing = process.env.CHECKOUT_RETRY_PACING;
+  const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
+  if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true') {
+    if (pacing !== 'control' || firstSignal || !traceReady) throw new Error('invalid_priority_trial');
+    result.intake_decisions = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
+  }
+  if (firstSignal && (!pacing || creation || !traceReady)) throw new Error('invalid_initial_signal');
+  if (pacing && (!traceReady || !['control', 'earlier'].includes(pacing) || process.env.CHECKOUT_EARLY_RECEIPT !== 'true')) {
+    throw new Error('invalid_retry_pacing');
+  }
+  if (traceReady && (!couponTrial || creation || prepared || process.env.CHECKOUT_PAGE_MODE)) {
+    throw new Error('invalid_readiness_scope');
+  }
+  const coverage = Number(process.env.CHECKOUT_GRACE_PERCENT ?? 50);
+  if (coverage !== 50 && (coverage !== 100 || !couponTrial || creation || process.env.CHECKOUT_ROUTE !== 'gateway')) {
+    throw new Error('invalid_grace_coverage');
+  }
+  const grace = delivery === 'off' ? null : graceTrials();
+  if (couponTrial) result.creation_wait_reads = 0;
+  const cells = couponTrial && creation && process.env.CHECKOUT_ROUTE === 'gateway' ? readinessTrials() : null;
+  if (grace && (prepared || (creation && !cells))) throw new Error('invalid_delivery_setup');
+  const waits = process.env.CHECKOUT_ORDER_WAIT_TRIAL === 'true' ? readinessTrials(['short', 'long']) : null;
+  if (waits && !cells) throw new Error('invalid_wait_setup');
   const pageMode = process.env.CHECKOUT_PAGE_MODE;
   const pageRuns = pageMode === 'page-pair' || pageMode === 'page-inline';
   const pageSamples = { separate: [], combined: [] };
@@ -476,16 +713,30 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const captureBins = Array(seconds).fill(0);
   result.scope = prepared ? 'bound-payment' : 'journey';
   result.inflight_limit = inflightLimit;
+  const green = process.env.CHECKOUT_GREEN_PERCENT === undefined ? null : {
+    percent: Number(process.env.CHECKOUT_GREEN_PERCENT), selected: 0, used: 0, throttled: 0,
+  };
+  if (green && (process.env.CHECKOUT_ROUTE !== 'direct' || prepared ||
+      pathPort('/api/coupon/claim/1/expedite', process.env, port) !== 23181)) throw new Error('green_scope');
+  const greenNotify = green && process.env.CHECKOUT_GREEN_NOTIFY === 'true';
   const timeline = createTimeline(seconds);
   const epochStart = Date.now();
   async function journey(user) {
     const started = performance.now();
-    const enrollment = grace?.[gracePolicy(user)];
+    const couponMode = grace ? gracePolicy(user, coverage) : null;
+    const selected = green && greenSelection(user, first, green.percent) ? {} : null;
+    const greenArm = selected ? 'immediate' : 'ordinary';
+    if (selected) green.selected++;
+    const enrollment = grace?.[couponMode];
     if (enrollment) enrollment.launched++;
     let lookups = 0;
     const creationMode = creation ? readPolicy(user - first) : null;
     const arm = creation?.[creationMode];
     if (arm) arm.launched++;
+    const cell = cells?.[couponMode + '_' + creationMode];
+    const windowArm = waits && creationMode === 'signal' ? waits[couponMode + '_' + waitPolicy(user)] : null;
+    const observed = windowArm ? [cell, windowArm] : cell ? [cell] : [];
+    for (const cohort of observed) cohort.launched++;
     const policy = trials ? readPolicy(user - first) : null;
     const trial = trials?.[policy];
     if (trial) trial.launched++;
@@ -497,28 +748,45 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
     const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
-    let paymentAttempt;
+    if (pacing) t.trace = retryTrace(pacing === 'earlier');
+    let paymentAttempt, observedOrder;
+    let claimShed = false, buyShed = false;
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
       const before = performance.now();
       if (enrollment && label === 'receipt') {
         enrollment.lookups++;
+        for (const cohort of observed) cohort.lookups++;
         if (++lookups === 1) enrollment.retried++;
       }
+      if (couponTrial && label === 'result' && args[0].includes('awaitCreation=true')) result.creation_wait_reads++;
       if (arm && label === 'result') {
         arm.reads++;
-        if (args[0].endsWith('&awaitCreation=true')) arm.waited++;
+        for (const cohort of observed) cohort.reads++;
+        if (args[0].endsWith('&awaitCreation=true')) {
+          arm.waited++;
+          for (const cohort of observed) cohort.waited++;
+        }
       }
-      try { return await request(token, ...args); }
-      catch (e) {
+      try {
+        const value = await request(token, ...args);
+        if (label === 'result' && process.env.CHECKOUT_QUOTE_CONTEXT === 'true' && value?.orderId) {
+          observedOrder = { orderId: value.orderId, quoteContext: value.quoteContext };
+        }
+        return value;
+      } catch (e) {
+        if (e.paymentPressure && label === 'claim') claimShed = true;
+        if (e.paymentPressure && label === 'buy') buyShed = true;
         countResultFailure(result, label, e.message);
         throw new Error(label + '_' + e.message);
       }
       finally {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
-        if (arm && label === 'result') t.orderVisible = performance.now() - started;
+        if (t.trace && (label === 'buy' || label === 'admission' || label === 'result')) t.trace.orderHttp += elapsed;
+        if (t.trace && (label === 'claim' || label === 'receipt')) t.trace.couponHttp += elapsed;
+        if ((arm || traceReady) && label === 'result') t.orderVisible = performance.now() - started;
         if (enrollment && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
@@ -531,7 +799,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, Boolean(grace) || creationMode === 'signal');
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -541,13 +809,19 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (page) await openPage(send, orderId, user);
         t.ready = performance.now() - started;
         (samples.ready ??= []).push(t.ready);
-        await bind(send, orderId, coupon);
+        if (green) (samples[greenArm + '_ready'] ??= []).push(t.ready);
+        await bind(send, orderId, coupon, observedOrder);
+        observedOrder = undefined;
         if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
       paymentAttempt = [user, orderId, coupon];
       await payBound(send, orderId, coupon, () => {
         captureTime = performance.now();
+        if (green) {
+          (samples.buyer_capture ??= []).push(captureTime - started);
+          (samples[greenArm + '_capture'] ??= []).push(captureTime - started);
+        }
         result.captured++;
         group.captured++;
         if (trial) trial.captured++;
@@ -564,6 +838,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       successful.push(t);
       if (trial) trial.timings.push(t);
       if (arm) arm.timings.push(t);
+      for (const cohort of observed) cohort.timings.push(t);
       if (enrollment) enrollment.timings.push(t);
       if (page) pageSamples[combined ? 'combined' : 'separate'].push({ embedded: page.embedded, posting });
       receipts.push(row);
@@ -574,6 +849,9 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     } catch (e) {
       increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
     } finally {
+      if (selected?.used) green.used++;
+      if (selected?.throttled) green.throttled++;
+      if (result.intake_decisions) recordIntakeDecision(result.intake_decisions, claimShed, buyShed);
       if (paymentAttempt && !paid) unconfirmed.push(paymentAttempt);
       timeline.recordOutcome(paid ? 'paid' : 'failure');
     }
@@ -607,14 +885,19 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
+  if (traceReady) result.parallel_ready = readinessSplit(successful);
+  if (pacing) result.retry_times = retrySummary(successful, pacing === 'earlier');
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
   if (creation) result.creation_groups = creationSummary(creation);
+  if (cells) result.readiness_groups = readinessSummary(cells);
+  if (waits) result.order_wait_groups = readinessSummary(waits);
   if (grace) result.delivery_groups = graceSummary(grace);
   if (pageRuns) result.page_groups = Object.fromEntries(Object.entries(pageSamples).map(([key, rows]) => [
     key, { launched: pageAttempts[key], paid: rows.length, embedded: rows.filter(x => x.embedded).length,
       posting_ms: rows.length ? distribution(rows.map(x => x.posting)) : null },
   ]));
+  if (green) result.green = green;
   result.capture_bins = captureBins;
   result.launch_delay_ms = distribution(launchLag);
   result.receipts = receipts;
@@ -680,4 +963,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { port, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

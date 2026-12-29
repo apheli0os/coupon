@@ -13,6 +13,7 @@ import com.mall.common.context.UserContext;
 import com.mall.common.exception.AdmissionBackpressureException;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.common.pricing.OrderQuoteContext;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.trace.TraceIdSupport;
 import com.mall.common.metrics.BusinessMetrics;
@@ -71,6 +72,12 @@ public class SeckillServiceImpl implements SeckillService {
     private final AdmissionBacklog backlog;
     private final Supplier<KafkaDurableAdmissionService> kafkaDurableAdmission;
     private final AtomicBoolean metricFailureLogged = new AtomicBoolean();
+    private volatile OrderQuoteContext quoteContext;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setQuoteContext(OrderQuoteContext context) {
+        this.quoteContext = context;
+    }
 
     public SeckillServiceImpl(
             SeckillActivityService activityService,
@@ -611,6 +618,10 @@ public class SeckillServiceImpl implements SeckillService {
         vo.setStockRestored(order.getStockRestored());
         vo.setStatusDesc(order.getStatusDesc());
         vo.setTotalAmount(order.getTotalAmount());
+        var context = quoteContext;
+        if (context != null) {
+            vo.setQuoteContext(context.issue(order, userId, orderId));
+        }
         vo.setMessage(Integer.valueOf(2).equals(order.getStatus()) ? "订单已取消" : "订单已生成");
         return vo;
     }

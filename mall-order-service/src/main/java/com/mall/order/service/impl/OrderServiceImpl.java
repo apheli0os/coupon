@@ -519,9 +519,9 @@ public class OrderServiceImpl implements OrderService {
         if (orderId == null) {
             return toQueryResult(findByActivityAndUser(activityId, userId));
         }
-        SeckillOrder order = orderMapper.findByReceipt(activityId, userId, orderId);
+        OrderQueryResult order = orderMapper.readReceiptResult(activityId, userId, orderId);
         if (order != null) {
-            return toQueryResult(order);
+            return completeOwnedResult(order, orderId, userId);
         }
         ReleaseReason reason = receipts.find(userId, activityId, orderId);
         if (reason == null) {
@@ -535,7 +535,18 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public OrderQueryResult queryByOrderId(String orderId, Long userId) {
-        return toQueryResult(userId == null ? orderMapper.selectById(orderId) : orderMapper.findOwned(orderId, userId));
+        if (userId == null) {
+            return toQueryResult(orderMapper.selectById(orderId));
+        }
+        return completeOwnedResult(orderMapper.readOwnedResult(orderId, userId), orderId, userId);
+    }
+
+    private OrderQueryResult completeOwnedResult(OrderQueryResult result, String orderId, Long userId) {
+        if (result == null || userId == null || !userId.equals(result.getUserId())
+                || orderId == null || !orderId.equals(result.getOrderId())) {
+            return null;
+        }
+        return completeQueryResult(result);
     }
 
     @Override
@@ -1081,14 +1092,21 @@ public class OrderServiceImpl implements OrderService {
         result.setUserId(order.getUserId());
         result.setStatus(order.getStatus());
         result.setStockRestored(order.getStockRestored());
-        result.setStatusDesc(statusDesc(order.getStatus()));
         result.setProductCode(order.getProductCode());
         result.setMerchantId(order.getMerchantId());
         result.setProductName(order.getProductName());
         result.setTotalAmount(order.getTotalAmount());
         result.setCouponId(order.getCouponId());
         result.setDiscountAmount(order.getDiscountAmount());
-        result.setPayAmount(order.getPayAmount() == null ? order.getTotalAmount() : order.getPayAmount());
+        result.setPayAmount(order.getPayAmount());
+        return completeQueryResult(result);
+    }
+
+    private OrderQueryResult completeQueryResult(OrderQueryResult result) {
+        result.setStatusDesc(statusDesc(result.getStatus()));
+        if (result.getPayAmount() == null) {
+            result.setPayAmount(result.getTotalAmount());
+        }
         return result;
     }
 

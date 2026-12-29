@@ -1,0 +1,90 @@
+import unittest
+from unittest.mock import MagicMock, patch
+
+import cloud_orders as orders
+
+
+class DirectOrderTest(unittest.TestCase):
+    def test_hosted_preflight_reaches_isolated_dependencies_before_running(self):
+        runner = object.__new__(orders.Orders)
+        runner.dependencies = MagicMock(side_effect=RuntimeError('dependency marker'))
+        values = dict(GITHUB_EVENT_NAME='workflow_dispatch', MODE='component-orders', SUITE='component-create')
+        with patch.dict(orders.os.environ, values), patch.object(orders.lab, 'check_host'), \
+                patch.object(orders.lab, 'SECOND_STACK', False), patch.object(orders.lab, 'check_loopback'), \
+                patch.object(orders.Path, 'read_text', return_value='32768 60999'):
+            with self.assertRaisesRegex(RuntimeError, 'dependency marker'):
+                runner.run()
+
+    def test_exact_kafka_identity_and_unique_slots(self):
+        receipts = [[1, '21', 2, '4', '1:1:1'], [2, '22', 2, '5', '1:2:1']]
+        rows = [tuple(map(str, r)) for r in receipts]
+        self.assertTrue(orders.matches(rows, receipts[::-1], 1, 2))
+        self.assertFalse(orders.matches(rows, receipts, 2, 2))
+        self.assertFalse(orders.matches(rows[:1], receipts, 1, 2))
+        for pos in [0, 1, 3, 4]:
+            duplicate = [rows[0], tuple(rows[0][i] if i == pos else v for i, v in enumerate(rows[1]))]
+            self.assertFalse(orders.matches(duplicate, duplicate, 1, 2))
+
+    def test_exact_sku_closure_across_different_table_collations(self):
+        runner = object.__new__(orders.Orders)
+        runner.sql = MagicMock(return_value='2 7 10 3 10 1')
+        row = dict(activity='11', first=560000000, launched=7, planned=10)
+        self.assertTrue(runner.closing(row))
+        self.assertEqual(runner.sql.call_args.args[0].count("BINARY "), 3)
+        runner.sql.return_value = '2 7 10 2 10 1'
+        self.assertFalse(runner.closing(row))
+        with self.assertRaises(RuntimeError):
+            runner.closing(dict(row, activity='bad'))
+
+    def test_port_reuse_wait_rechecks_every_binding_and_propagates_unrelated_errors(self):
+        busy = OSError(orders.errno.EADDRINUSE, 'occupied')
+        with patch.object(orders.lab, 'check_loopback', side_effect=[None, busy, None, None]) as bind, patch.object(
+                orders.lab.time, 'sleep') as pause:
+            orders.wait_for_reuse([23182, 23183], (32768, 60999))
+            self.assertEqual([args.args[0] for args in bind.call_args_list], [23182, 23183, 23182, 23183])
+            pause.assert_called_once_with(1)
+        with patch.object(orders.lab, 'check_loopback', side_effect=PermissionError()), patch.object(
+                orders.lab.time, 'sleep') as pause:
+            with self.assertRaisesRegex(RuntimeError, 'unavailable'):
+                orders.wait_for_reuse([23182], (32768, 60999))
+            with self.assertRaisesRegex(RuntimeError, 'overlaps'):
+                orders.wait_for_reuse([23182], (23180, 60999))
+            pause.assert_not_called()
+
+    def test_serial_comparison_reverses_order_without_changing_regular_experiments(self):
+        self.assertEqual(orders.fetch_arms('component-poll'), ('default', 'long'))
+        self.assertEqual(orders.fetch_arms('component-poll-reverse'), ('long', 'default'))
+        self.assertEqual(orders.fetch_arms('component-plain'), (None,))
+        self.assertEqual(orders.fetch_arms('component-create'), (None,))
+        with self.assertRaises(RuntimeError):
+            orders.fetch_arms('component-unknown')
+        self.assertEqual(orders.fetch_schedule()[2:4], [(10, 20), (20, 20)])
+        self.assertLessEqual(max(r*s for r, s in orders.fetch_schedule()), 19200)
+
+    def test_visibility_reconciles_initial_requests_and_repeated_reads(self):
+        raw = '\n'.join(f'mall_seckill_creation_read_total{{outcome="{k}"}} {v}'
+                        for k, v in zip(('direct', 'signalled', 'timeout', 'skipped'), (3, 5, 7, 1)))
+        raw += '\nmall_seckill_creation_read_extended_percent 100'
+        for key in ('selected', 'granted', 'timeout'):
+            raw += f'\nmall_seckill_creation_read_extended_{key}_total 1'
+        after = orders.visibility_counters(raw)
+        start = dict.fromkeys(after, 1)
+        row = dict(launched=12, awaited_orders=12, calls=dict(result=16))
+        self.assertEqual(orders.visibility_delta(start, after, row),
+                         dict(direct=2, signalled=4, timeout=6, skipped=0, without_wait=0, repeat_reads=4))
+        pending = row | dict(launched=13, calls=dict(result=16, admission=1))
+        self.assertEqual(orders.visibility_delta(start, after, pending)['without_wait'], 1)
+        with self.assertRaises(RuntimeError):
+            orders.visibility_delta(start, after, row | dict(launched=13))
+        with self.assertRaises(RuntimeError):
+            orders.visibility_delta(start, after, row | dict(calls=dict(result=11)))
+        with self.assertRaises(RuntimeError):
+            orders.visibility_counters(raw.splitlines()[0])
+
+    def test_missing_result_before_initial_order_lookup_keeps_the_failure_visible(self):
+        before = dict(direct=0, signalled=0, timeout=0, skipped=0)
+        with self.assertRaisesRegex(RuntimeError, 'Missing or duplicate'):
+            orders.visibility_delta(before, before, dict(launched=1, awaited_orders=0, calls=dict(buy=1)))
+
+    def test_schedule_has_bounded_independent_cohorts(self):
+        self.assertLessEqual(max(rate*seconds for rate, seconds in orders.schedule()), 19200)

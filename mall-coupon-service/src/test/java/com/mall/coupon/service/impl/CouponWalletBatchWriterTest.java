@@ -109,13 +109,13 @@ class CouponWalletBatchWriterTest {
         verify(statement).setLong(1, 31L);
         verify(statement).setObject(4, null);
         verify(statement).setString(5, first.getCouponName());
-        verify(statement).setObject(13, now.plusDays(7));
+        verify(statement).setString(13, "2026-01-08 10:00:00");
         verify(statement).setLong(16, 32L);
         verify(statement).setLong(17, 13L);
         verify(statement).setObject(19, 44L);
         verify(statement).setBigDecimal(24, second.getThreshold());
         verify(statement).setString(26, "sku-2");
-        verify(statement).setObject(30, now);
+        verify(statement).setString(30, "2026-01-01 10:00:00");
         verify(connection).commit();
         verify(coupons, never()).batchInsertIgnore(anyList());
         assertEquals(2, registry.get("mall.coupon.issue.wallet.bound").counter().count());
@@ -131,6 +131,62 @@ class CouponWalletBatchWriterTest {
         verify(statement, never()).executeUpdate();
         verify(coupons, never()).batchInsertIgnore(anyList());
         assertEquals(0, registry.get("mall.coupon.issue.wallet.bound").counter().count());
+    }
+
+    @Test
+    void oneDatabaseReadsBackBothTemplatesInOneWalletTransaction() throws Exception {
+        configure();
+        var a = template();
+        var b = template();
+        b.setId(12L);
+        var first = CouponIssueSnapshot.create(a, 12, 31, now);
+        var second = CouponIssueSnapshot.create(b, 12, 32, now);
+        when(result.next()).thenReturn(true, true, false);
+        when(result.getLong("id")).thenReturn(31L, 32L);
+        when(result.getLong("user_id")).thenReturn(12L);
+        when(result.getLong("template_id")).thenReturn(11L, 12L);
+        when(result.getObject("target", Integer.class)).thenReturn(first.getTarget());
+        when(result.getString("coupon_name")).thenReturn(first.getCouponName());
+        when(result.getObject("type", Integer.class)).thenReturn(first.getType());
+        when(result.getBigDecimal("discount_value")).thenReturn(first.getDiscountValue());
+        when(result.getObject("expire_time", LocalDateTime.class)).thenReturn(first.getExpireTime());
+        when(result.getObject("create_time", LocalDateTime.class)).thenReturn(now);
+        wallet.materializeTogether("single", List.of(first, second));
+        verify(statement).executeUpdate();
+        verify(select).executeQuery();
+        verify(connection).commit();
+        verify(statement).setLong(3, 11L);
+        verify(statement).setLong(18, 12L);
+    }
+
+    @Test
+    void rejectsAnotherDatabaseAndDuplicateIdsBeforeOpeningTheWalletTransaction() throws Exception {
+        configure();
+        var entry = CouponIssueSnapshot.create(template(), 12, 31, now);
+        assertThrows(DataIntegrityViolationException.class, () -> wallet.materializeTogether("other", List.of(entry)));
+        assertThrows(DataIntegrityViolationException.class, () -> wallet.materializeTogether("single", List.of(entry, entry)));
+        verify(source, never()).getConnection();
+    }
+
+    @Test
+    void aSingleDatabaseWithTwoTablesRollsBackAllOnTheLastOwnerConflict() throws Exception {
+        configure();
+        var grouped = org.mockito.Mockito.spy(new CouponIssueWallet(coupons, transactions, source));
+        java.util.function.LongFunction<?> route = user ->
+                new org.apache.shardingsphere.infra.datanode.DataNode("ds0", "wallet" + user % 2);
+        org.mockito.Mockito.doReturn(route).when(grouped).routes();
+        var a = CouponIssueSnapshot.create(template(), 12, 31, now);
+        var other = template();
+        other.setId(12L);
+        var b = CouponIssueSnapshot.create(other, 13, 32, now);
+        var wrong = CouponIssueSnapshot.wallet(b);
+        wrong.setTemplateId(11L);
+        when(coupons.issuedCoupons(anyList(), anyList())).thenReturn(List.of(CouponIssueSnapshot.wallet(a)))
+                .thenReturn(List.of(wrong));
+        assertThrows(DataIntegrityViolationException.class, () -> grouped.materializeTogether("ds0", List.of(b, a)));
+        verify(coupons, times(2)).batchInsertIgnore(anyList());
+        verify(connection).rollback();
+        verify(connection, never()).commit();
     }
 
     @Test
@@ -158,5 +214,19 @@ class CouponWalletBatchWriterTest {
         verify(coupons).batchInsertIgnore(List.of(row));
         verify(connection, never()).prepareStatement(anyString());
         verify(connection).commit();
+    }
+
+    @Test
+    void subSecondTimestampsKeepObjectBindingAndDistinctWholeSecondsAreFormatted() throws Exception {
+        configure();
+        var subSecond = LocalDateTime.of(2026, 1, 1, 10, 0, 1, 500_000_000);
+        var row = CouponIssueSnapshot.wallet(CouponIssueSnapshot.create(template(), 12, 31, subSecond));
+        row.setExpireTime(subSecond.plusDays(1));
+        row.setCreateTime(subSecond);
+        row.setUpdateTime(null);
+        CouponWalletBatchWriter.bind(statement, List.of(row));
+        verify(statement).setObject(13, subSecond.plusDays(1));
+        verify(statement).setObject(14, subSecond);
+        verify(statement).setObject(15, null);
     }
 }

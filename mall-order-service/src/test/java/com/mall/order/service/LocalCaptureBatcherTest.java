@@ -604,16 +604,35 @@ class LocalCaptureBatcherTest {
         verify(tx).capture(2, "o2", null);
     }
 
+    @Test
+    void guardedBatchesRequireOneDatabaseAndAnUnmixedRollout() {
+        var env = new MockEnvironment().withProperty("mall.order.payment.guarded-batches", "true");
+        assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
+        env.setProperty("mall.order.payment.capture-batches", "true");
+        env.setProperty("mall.order.payment.guarded-capture-percent", "99");
+        assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
+        env.setProperty("mall.order.payment.guarded-capture-percent", "100");
+        var registry = new SimpleMeterRegistry();
+        new LocalCaptureBatcher(tx, env, registry);
+        assertEquals(1.0, registry.get("mall.order.payment.capture.guarded.batches.enabled").gauge().value());
+        env.setActiveProfiles("sharding");
+        assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"success", "fallback", "unknown"})
-    void deferredQueueIsolatesProtocolsAndPreservesExactPostingAction(String outcome) throws Exception {
+    @org.junit.jupiter.params.provider.CsvSource({"success,false", "fallback,false", "unknown,false",
+            "success,true", "fallback,true", "unknown,true"})
+    void deferredQueueIsolatesProtocolsAndPreservesExactPostingAction(String outcome, boolean guarded) throws Exception {
+        if (guarded) {
+            batcher = new LocalCaptureBatcher(tx, true, false, metrics, 5000, 1, 100, true);
+        }
         var first = blockFirst();
         var full = new ConfirmedPayment(new BigDecimal("19.99"), null);
         var reduced = new ConfirmedPayment(new BigDecimal("12.30"), 205L);
         var requests = List.of(
                 new ConfirmedCapture(new Delivery(2, "o2"), full),
                 new ConfirmedCapture(new Delivery(3, "o3"), reduced));
-        when(tx.captureForDeliveryBatch(requests)).thenAnswer(invocation -> {
+        when(guarded ? tx.tryConfirmedCaptureBatch(requests) : tx.captureForDeliveryBatch(requests)).thenAnswer(invocation -> {
             if (outcome.equals("unknown")) {
                 throw new IllegalStateException("unknown deferred commit");
             }
@@ -644,7 +663,9 @@ class LocalCaptureBatcherTest {
         }
         confirmed.get(2, SECONDS);
         assertEquals(PostingAction.ALREADY_PENDING, fifth.get(2, SECONDS));
-        verify(tx).captureForDeliveryBatch(requests);
+        verify(tx, times(guarded ? 1 : 0)).tryConfirmedCaptureBatch(requests);
+        verify(tx, times(guarded ? 0 : 1)).captureForDeliveryBatch(requests);
+        assertEquals(guarded && outcome.equals("success") ? 2 : 0, count("guarded.committed"));
         verify(tx, never()).captureConfirmedBatch(anyList());
         verify(tx, never()).captureBatch(anyList());
         var singles = times(outcome.equals("fallback") ? 1 : 0);

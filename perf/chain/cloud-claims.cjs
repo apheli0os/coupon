@@ -1,12 +1,15 @@
 const { setTimeout: wait, setImmediate: yieldLoop } = require('node:timers/promises');
 const { request, credential, setup, id, idleSockets, close, port } = require('./cloud-checkout.cjs');
 
-const wideRates = new Set([2000, 2250, 2500, 3000]);
+const cohortStride = 300000;
+const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false) {
+  const allowed = rate === 10000 ? wide && seconds === 15
+    : (rates.has(rate) || (wide && wideRates.has(rate))) && [15, 30, 60].includes(seconds);
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
-      !(rates.has(rate) || (wide && wideRates.has(rate))) || ![15, 30, 60].includes(seconds)) throw new Error('invalid_cohort');
+      !allowed) throw new Error('invalid_cohort');
 }
 
 function prepareBuyers(first, rate, seconds, sign = credential) {
@@ -36,9 +39,10 @@ function parkBeforeDeadline(due, now, park) {
   if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
 }
 
-async function yieldAtBoundary(due, precise) {
+async function yieldAtBoundary(due, precise, poll) {
   if (precise) {
-    await new Promise(resolve => process.nextTick(resolve));
+    if (poll) await yieldLoop();
+    else await new Promise(resolve => process.nextTick(resolve));
     parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
   } else {
     await yieldLoop();
@@ -46,14 +50,21 @@ async function yieldAtBoundary(due, precise) {
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null) {
   validate(first, rate, seconds, wide);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
-  if (!id(template)) throw new Error('invalid_template');
-  const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
+  const ids = Array.isArray(template) ? template : [template];
+  if (![1, 10].includes(ids.length) || !ids.every(id) || new Set(ids).size !== ids.length ||
+      (ids.length > 1 && (!wide || pacing !== 'tick' || rate * seconds % (2 * ids.length) !== 0))) {
+    throw new Error('invalid_template');
+  }
+  const paths = ids.map(value => '/api/coupon/claim/' + value + '/requests?receiptVersion=2');
   const pending = new Set();
-  const samples = [];
+  const sends = new Float64Array(rate * seconds);
+  const completions = new Float64Array(rate * seconds);
+  const receipts = new Array(rate * seconds);
+  let launched = 0;
   const failures = {};
   const transport = {};
   let peak = 0;
@@ -70,6 +81,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
+    if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
   }
   function observedWrite(due, sent, reused) {
     const time = now();
@@ -84,18 +96,39 @@ async function drive(first, rate, seconds, template, send, now = () => performan
         Math.floor((end - time) * 1000), reused ? 1 : 0]);
     }
     writes.observed++;
+    const micros = Math.round(elapsed * 1000);
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
     writes.end_margin_us = Math.floor((end - time) * 1000);
     writes.max_delay_us = Math.max(writes.max_delay_us, Math.ceil((time - due) * 1000));
+    return micros;
   }
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const due = start + index * 1000 / rate;
     let tick = now();
     while (tick < due && !stop) {
       const remaining = due - tick;
-      if (end - tick <= 10 && remaining < 3) await yieldOnce(due, pacing === 'tick');
-      else await pause(Math.max(1, Math.floor(remaining)));
+      if (end - tick <= 10 && remaining < 3) {
+        let poll = false;
+        if (pacing === 'tick' && available) {
+          const left = rate * seconds - index;
+          let shortage = available() < left;
+          if (!shortage && writes.observed < launched) {
+            writes.boundary.flushTurns++;
+            await new Promise(resolve => process.nextTick(resolve));
+            if (stop) break;
+            if (writes.observed === launched) writes.boundary.flushed++;
+            shortage = available() < left;
+          }
+          poll = shortage || writes.observed < launched;
+          writes.boundary.rounds++;
+          if (shortage) writes.boundary.shortage++;
+          if (poll) writes.boundary.polls++;
+        }
+        await yieldOnce(due, pacing === 'tick', poll);
+      } else {
+        await pause(Math.max(1, Math.floor(remaining)));
+      }
       tick = now();
     }
     if (stop) break;
@@ -108,9 +141,10 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       break;
     }
     const user = first + index;
-    const sample = [user, sent];
-    samples.push(sample);
+    sends[index] = sent;
+    launched++;
     const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
+    const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
         ? error.message : 'other';
@@ -123,26 +157,150 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       }
       if (firstError === null) {
         const observed = now() - start;
-        const recent = samples.slice(-512);
+        const recent = sends.subarray(Math.max(0, launched - 512), launched);
         firstError = { reason, observed_ms: Math.round(observed), client_pending: pending.size,
-          sent_10ms: recent.filter(s => s[1] > observed - 10).length,
-          sent_100ms: recent.filter(s => s[1] > observed - 100).length };
+          sent_10ms: recent.filter(s => s > observed - 10).length,
+          sent_100ms: recent.filter(s => s > observed - 100).length };
       }
       stop = 'request_failed';
       return null;
-    }).then(claim => sample.push(now() - start, claim)).finally(() => pending.delete(job));
+    }).then(claim => {
+      completions[index] = now() - start;
+      receipts[index] = claim;
+    }).finally(() => pending.delete(job));
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const busy = (cpu.user + cpu.system) / Math.max(1, (now() - start) * 1000);
-  if (pacing && !stop && (writes.observed !== samples.length || writes.early)) throw new Error('incomplete_write_timing');
+  const samples = Array.from({ length: launched }, (_, i) => [first + i, sends[i], completions[i], receipts[i]]);
+  if (pacing && !stop && (writes.observed !== launched || writes.early)) throw new Error('incomplete_write_timing');
   if (pacing && !stop && writes.past_end) {
     stop = 'scheduler';
     stopAt = { reason: 'late_write', remaining: 0, past_end: writes.past_end };
   }
   return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+}
+
+function assignedPool(index) {
+  return ((index >> 1) ^ (index >> 2)) & 1;
+}
+
+async function connectionTrial() {
+  if (port !== 23181 || process.env.CLAIM_BURST !== 'true' || process.env.CLAIM_DIRECT !== 'true'
+      || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.GITHUB_ACTIONS !== 'true') {
+    throw new Error('unexpected_burst_host');
+  }
+  const http = require('node:http');
+  const net = require('node:net');
+  const { once } = require('node:events');
+  const known = new WeakSet();
+  const idle = [];
+  const pools = [0, 1].map(() => new http.Agent({ keepAlive: true, maxSockets: 1536, maxFreeSockets: 768 }));
+  const dispose = () => {
+    for (const socket of idle) socket.destroy();
+    for (const pool of pools) pool.destroy();
+  };
+  const connect = pools[1].createConnection.bind(pools[1]);
+  pools[1].createConnection = (...args) => idle.shift() ?? connect(...args);
+  const start = performance.now();
+  try {
+    for (let i = 0; i < 24; i++) {
+      await Promise.all(Array.from({ length: 32 }, async () => {
+        const socket = net.createConnection({ host: '127.0.0.1', port });
+        idle.push(socket);
+        known.add(socket);
+        socket.on('error', () => socket.destroy());
+        await once(socket, 'connect', { signal: AbortSignal.timeout(3000) });
+      }));
+    }
+    if (idle.some(s => !s.writable || s.destroyed)) throw new Error('lost_preconnection');
+    const timings = [];
+    const result = { connected: idle.length, prepare_ms: performance.now() - start, timings };
+    return { dispose, result, trial(index) {
+      const assigned = assignedPool(index);
+      return { agent: pools[assigned], index: index < 1536 ? index : null, record(socket, reused, micros) {
+        if (index < 1536) timings[index] = [assigned, reused ? 2 : Number(known.has(socket)), micros];
+      } };
+    } };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
+function reserveForStage(first, rate, seconds, env) {
+  if (env.CLAIM_PRELOAD_PAIR === 'true' && env.CLAIM_PRELOAD_LADDER === 'true') throw new Error('conflicting_pools');
+  if (env.CLAIM_PRELOAD_PAIR === 'true') return preloadCount(first, rate, seconds);
+  if (env.CLAIM_PRELOAD_LADDER !== 'true') return null;
+  const index = (first - 800000000) / cohortStride;
+  if (!Number.isInteger(index) || index < 0 || index >= 16 || ![30, 60].includes(seconds)
+    || ![10, 100, 400, 1000, 1600, 2000, 2500, 3000, 4000].includes(rate)) throw new Error('invalid_pool_ladder');
+  return rate >= 1000 ? 256 : null;
+}
+
+function preloadCount(first, rate, seconds) {
+  const index = (first - 800000000) / cohortStride;
+  if (!Number.isInteger(index) || index < 0 || index > 5) throw new Error('unexpected_pool_cohort');
+  if (index === 0 && rate === 10 && seconds === 60) return null;
+  if (index === 1 && rate === 400 && seconds === 30) return null;
+  if (index < 2 || rate !== 1600 || seconds !== 30) throw new Error('unexpected_pool_profile');
+  return [0, 256, 256, 0][index - 2];
+}
+
+async function preloadedPool(count) {
+  if (port !== 23181 || process.env.CLAIM_DIRECT !== 'true' || process.env.GITHUB_ACTIONS !== 'true' ||
+      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
+      ![0, 256].includes(count)) throw new Error('unexpected_pool_host');
+  const http = require('node:http');
+  const net = require('node:net');
+  const { once } = require('node:events');
+  const pool = new http.Agent({ keepAlive: true, maxSockets: 1536, maxFreeSockets: 1024 });
+  const connect = pool.createConnection.bind(pool);
+  const reserve = [];
+  const known = new WeakSet();
+  const statistics = { requested: count, used: 0, unused: 0, expired: 0, cold: 0, reused: 0 };
+  const dispose = () => {
+    for (const socket of reserve) socket.destroy();
+    pool.destroy();
+  };
+  pool.createConnection = (...args) => {
+    while (reserve.length) {
+      const socket = reserve.pop();
+      if (socket.writable && !socket.destroyed) return socket;
+      statistics.expired++;
+      socket.destroy();
+    }
+    return connect(...args);
+  };
+  const before = performance.now();
+  try {
+    for (let i = 0; i < count; i += 16) {
+      await Promise.all(Array.from({ length: 16 }, async () => {
+        const socket = net.createConnection({ host: '127.0.0.1', port });
+        reserve.push(socket);
+        known.add(socket);
+        socket.on('error', () => socket.destroy());
+        await once(socket, 'connect', { signal: AbortSignal.timeout(3000) });
+      }));
+    }
+    statistics.setup_ms = performance.now() - before;
+    const free = () => Object.values(pool.freeSockets).reduce((n, sockets) =>
+      n + sockets.filter(socket => !socket.destroyed && socket.writable).length, 0);
+    return {
+      dispose, free,
+      snapshot: () => ({ ...statistics, unused: reserve.length, free: free() }),
+      trial: () => ({ agent: pool, index: null, record(socket, reused) {
+        if (reused) statistics.reused++;
+        else if (known.has(socket)) statistics.used++;
+        else statistics.cold++;
+      } }),
+    };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
 }
 
 async function measure(first, rate, seconds) {
@@ -157,7 +315,23 @@ async function measure(first, rate, seconds) {
   }
   const expectedPort = Number(process.env.CHECKOUT_GATEWAY_PORT) + (process.env.CLAIM_DIRECT === 'true' ? 1 : 0);
   if (port !== expectedPort) throw new Error('unexpected_listener');
-  const { template } = await setup(first, rate * seconds, seconds, true);
+  const count = Number(process.env.CLAIM_TEMPLATE_COUNT ?? 1);
+  if (![1, 10].includes(count) || (count > 1 && (process.argv[2] !== '--session' || pacing !== 'tick'
+      || (process.env.CHECKOUT_SECOND_STACK !== 'true' && process.env.CLAIM_COMBINE_WALLETS !== 'true')
+      || rate * seconds % (2 * count) !== 0))) {
+    throw new Error('invalid_template_count');
+  }
+  if (rate === 10000 && (process.argv[2] !== '--session' || pacing !== 'tick' || count !== 1
+      || process.env.CLAIM_BURST !== 'true' || process.env.CHECKOUT_SECOND_STACK !== 'false')) {
+    throw new Error('invalid_burst');
+  }
+  const templates = [];
+  const setupStart = performance.now();
+  for (let i = 0; i < count; i++) {
+    templates.push((await setup(first - i, rate * seconds / count, seconds, true)).template);
+  }
+  const setupMs = performance.now() - setupStart;
+  const template = templates[0];
   let quotaHeaders = 0;
   const observe = headers => {
     if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
@@ -165,28 +339,42 @@ async function measure(first, rate, seconds) {
   const preparing = performance.now();
   const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
   const prepared = performance.now() - preparing;
-  const result = await drive(first, rate, seconds, template,
-    (user, path, key, written) => request(identity(user), path, 'POST', key, null, observe, written),
-    undefined, undefined, undefined, wide, pacing);
+  const reserve = reserveForStage(first, rate, seconds, process.env);
+  const trial = rate === 10000 ? await connectionTrial() : reserve === null ? null : await preloadedPool(reserve);
+  const send = (user, path, key, written) => {
+    const arm = trial?.trial(user - first);
+    const record = arm ? (reused, socket) => arm.record(socket, reused, written(reused)) : written;
+    return request(identity(user), path, 'POST', key, null, observe, record, arm);
+  };
+  let result;
+  try {
+    result = await drive(first, rate, seconds, templates, send, undefined, undefined, undefined,
+      wide, pacing, trial?.free ?? (process.argv[2] === '--session' ? idleSockets : null));
+    if (trial?.snapshot) result.writes.pool = trial.snapshot();
+    if (trial?.result) result.trial = trial.result;
+  } finally {
+    trial?.dispose();
+  }
   if (pacing) {
     result.writes.prepared_buyers = rate * seconds;
     result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
   }
-  return { template, port, quota_headers: quotaHeaders, ...result };
+  return { template, templates, setup_ms: Math.round(setupMs * 1000) / 1000, port, quota_headers: quotaHeaders, ...result };
 }
 
 async function cohorts(lines, run, publish) {
   let index = 0;
   for await (const line of lines) {
-    if (index >= 16 || !/^\d{9} \d{2,4} \d{2}$/.test(line)) throw new Error('invalid_cohort');
+    if (index >= 16 || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) throw new Error('invalid_cohort');
     const [first, rate, seconds] = line.split(' ').map(Number);
     validate(first, rate, seconds, true);
-    if (first !== 800000000 + index * 200000) throw new Error('unexpected_cohort_order');
+    if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
+    if (rate === 10000 && index !== 6) throw new Error('unexpected_burst_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;
-    result.writes.idle_before = idle;
-    result.writes.idle_after = idleSockets();
+    result.writes.idle_before = result.writes.pool ? 0 : idle;
+    result.writes.idle_after = result.writes.pool?.free ?? idleSockets();
     await publish(result);
   }
 }
@@ -196,8 +384,33 @@ function sessionEndpoint(second, gateway, coupon) {
     second === 'true' && gateway === '24180' && coupon === 24181;
 }
 
+async function checkRevocations(first, template, sign, send) {
+  if (!id(template)) throw new Error('invalid_template');
+  const buyers = Array.from({ length: 16 }, (_, i) => ({
+    user: first + i, token: sign(first + i), revoked: i % 4 === 1 || i % 4 === 2
+  }));
+  const logout = b => send(b.token, '/api/auth/logout', 'POST');
+  const post = b => send(b.token, '/api/coupon/claim/' + template + '/requests?receiptVersion=2',
+    'POST', 'issue-' + b.user);
+  const denied = async b => {
+    try {
+      await post(b);
+    } catch (error) {
+      if (error.message === 'http_401_401') return;
+      throw new Error('unexpected_revocation_response');
+    }
+    throw new Error('revoked_claim_accepted');
+  };
+  await Promise.all(buyers.filter(b => b.revoked).map(logout));
+  const claims = await Promise.all(buyers.map(b => b.revoked ? denied(b).then(() => null) : post(b).then(receiptId)));
+  const allowed = buyers.filter(b => !b.revoked);
+  await Promise.all(allowed.map(logout));
+  await Promise.all(allowed.map(denied));
+  return { template, claims };
+}
+
 async function main() {
-  if (process.argv[2] !== '--session') {
+  if (!['--session', '--check-revocations'].includes(process.argv[2])) {
     const args = process.argv.slice(2, 5).map(Number);
     process.stdout.write(JSON.stringify(await measure(...args)));
     return;
@@ -208,6 +421,12 @@ async function main() {
       process.env.CLAIM_PACING !== 'tick' ||
       !sessionEndpoint(process.env.CHECKOUT_SECOND_STACK, process.env.CHECKOUT_GATEWAY_PORT, port)) {
     throw new Error('invalid_session');
+  }
+  if (process.argv[2] === '--check-revocations') {
+    const first = 809000000;
+    const { template } = await setup(first, 16, 30, true);
+    process.stdout.write(JSON.stringify(await checkRevocations(first, template, credential, request)));
+    return;
   }
   const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
   try {
@@ -226,4 +445,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint };
+module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

@@ -1,6 +1,140 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { countResultFailure, gracePolicy, graceTrials, graceSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+test('only consecutive verified pending claims advance the second read, never a post', async () => {
+  const env = { ...process.env };
+  try {
+    process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+    process.env.CHECKOUT_EARLY_RECEIPT = 'true';
+    for (const quick of [false, true]) {
+      const trace = retryTrace(quick);
+      const steps = [], delays = [];
+      await claim(async (label, path, method, key) => {
+        steps.push([label, method, key]);
+        return { claimId: '12', userCouponId: '12', state: steps.length === 4 ? 'DELIVERED' : 'PENDING' };
+      }, '44', 7, 'once', trace, async n => delays.push(n));
+      assert.deepEqual(steps, [['claim', 'POST', 'once'], ...Array(3).fill(['receipt', 'GET', 'once'])]);
+      assert.equal(trace.receiptReads, 3);
+      assert.equal(trace.couponEarlier, quick);
+      assert.deepEqual(delays, [0, 1, 2].map(i => claimDelay(i, 7, true, quick)));
+    }
+    const trace = retryTrace(true);
+    await assert.rejects(claim(async label => {
+      const id = label === 'claim' ? '12' : '13';
+      return { claimId: id, userCouponId: id, state: 'PENDING' };
+    }, '44', 7, 'once', trace, async () => {}), /claim_identity/);
+    assert.equal(trace.couponEarlier, false);
+    for (let buyer = 1; buyer <= 256; buyer++) {
+      const delays = quick => Array.from({ length: 5 }, (_, i) => claimDelay(i, buyer, true, quick));
+      const old = delays(false);
+      assert.deepEqual(delays(true).map((v, i) => v - old[i]), [0, -1200, 1200, 0, 0]);
+    }
+  } finally {
+    for (const k of ['CHECKOUT_AWAIT_DELIVERY', 'CHECKOUT_EARLY_RECEIPT']) {
+      if (env[k] == null) delete process.env[k];
+      else process.env[k] = env[k];
+    }
+  }
+});
+
+test('fresh signal reads only accelerate the first retry of the exact accepted order', async () => {
+  const accepted = { orderId: '345', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 1, offset: 11, allocationToken: '1:1:1' };
+  const trace = retryTrace(true);
+  const seen = [], delays = [];
+  const result = await buy(async (op, url) => {
+    if (op === 'buy') return accepted;
+    seen.push(url);
+    return seen.length === 1 ? { message: 'not yet' } : { orderId: '345' };
+  }, '5', 120, 'entry', true, async ms => delays.push(ms), trace);
+  assert.equal(result, accepted);
+  assert.equal(trace.resultReads, 2);
+  assert.equal(trace.orderEarlier, true);
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] >= 400 && delays[0] < 900);
+  assert.deepEqual(seen, ['/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+    '/api/seckill/result?activityId=5&orderId=345']);
+  assert.equal(trace.order.length, 1);
+});
+
+test('the first empty fresh order read can move 600 ms, with full repayment if still pending', async () => {
+  const accepted = { orderId: '123', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 3, offset: 1, allocationToken: '1:4:1' };
+  const probe = async (quick, first, recover = false) => {
+    let get = 0;
+    const trace = retryTrace(quick);
+    const delays = [];
+    await buy(async label => {
+      if (label === 'buy') return recover ? { ...accepted, state: 'PENDING_CONFIRMATION' } : accepted;
+      if (label === 'admission') return accepted;
+      return ++get === 3 ? { orderId: '123' } : first;
+    }, '22', 31, 'one', false, async n => delays.push(n), trace);
+    assert.equal(trace.resultReads, 3);
+    return delays;
+  };
+  const previous = await probe(false, null);
+  const earlier = await probe(true, { message: 'pending' });
+  assert.deepEqual(earlier.map((n, i) => n - previous[i]), [0, -600, 600]);
+  for (const invalid of [{ unknown: true }, { orderStatus: 0 }, { receiptOrderId: '123' }, [], false]) {
+    assert.equal(emptyOrderResponse(invalid), false);
+    assert.deepEqual(await probe(true, invalid), previous);
+  }
+  assert.deepEqual(await probe(true, null, true), await probe(false, null, true));
+});
+
+test('readiness separates concurrent sleeps from even the slowest paid path without adding percentiles', () => {
+  const trace = { ...retryTrace(true), coupon: [[1, 5, 4], [8, 10, 2]], order: [[2, 7, 5]], couponHttp: 5,
+    orderHttp: 4, receiptReads: 2, resultReads: 1, couponEarlier: true };
+  const rows = [{ trace, ready: 12, orderVisible: 9, couponVisible: 11, checkout: 60 },
+    { trace: { ...retryTrace(true), orderHttp: 6, resultReads: 1 }, ready: 7, orderVisible: 6, couponVisible: 3, checkout: 8 }];
+  const sample = retrySummary(rows, true);
+  assert.deepEqual(sample.slow, { timer: 6, http: 5, other: 1, both: 3, coupon: 6, order: 5, requested: 11, ready: 12, checkout: 60 });
+  assert.equal(sample.mean.timer, 3);
+  assert.equal(sample.earlier_receipts, 1);
+  assert.equal(sample.receipt_reads, 2);
+  assert.equal(retrySummary([], false).slow, null);
+  assert.throws(() => retrySummary([{ ...rows[0], ready: 8 }], true), /retry_overlap/);
+});
+
+test('two parallel intake refusals belong to one buyer while other 429s stay separate', () => {
+  const counts = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
+  const marker = { 'x-mall-admission-reason': 'payment_pressure' };
+  const priority = failedResponse(429, 429, marker);
+  assert.equal(priority.message, 'http_429_429');
+  assert.equal(priority.paymentPressure, true);
+  assert.equal(failedResponse(429, 429, {}).paymentPressure, false);
+  assert.equal(failedResponse(503, 503, marker).paymentPressure, false);
+  assert.equal(failedResponse(200, 429, marker).paymentPressure, false);
+  for (const [claim, buy] of [[true, true], [true, false], [false, true], [false, false]]) {
+    recordIntakeDecision(counts, claim, buy);
+  }
+  assert.deepEqual(counts, { both: 1, claim_only: 1, buy_only: 1, neither: 1 });
+});
+
+test('quote context stays with the selected coupon on the same order', () => {
+  const observed = { orderId: 'a', quoteContext: 'sample', totalAmount: 21 };
+  const request = { orderId: 'a', userCouponId: '9' };
+  assert.deepEqual(quoteRequest('a', '9', true, observed), { ...request, quoteContext: 'sample' });
+  assert.deepEqual(quoteRequest('a', '9', true), request);
+  assert.deepEqual(quoteRequest('a', '9', true, { ...observed, orderId: 'b' }), request);
+  assert.deepEqual(quoteRequest('a', '9', true, { ...observed, quoteContext: 'x'.repeat(2049) }), request);
+  assert.deepEqual(quoteRequest('a', '9', false, observed), { orderId: 'a' });
+});
+
+test('readiness attributes only the non-overlapping tail to the later confirmed response', () => {
+  const rows = [{ ready: 12, couponVisible: 8, orderVisible: 10 }, { ready: 16, couponVisible: 16, orderVisible: 12 },
+    { ready: 20, couponVisible: 19, orderVisible: 19 }];
+  const result = readinessSplit(rows);
+  assert.deepEqual(result.mean_ms, { overlap: 13, coupon_tail: 1.333, order_tail: 0.667, dispatch: 1 });
+  assert.deepEqual([result.coupon_last, result.order_last, result.tied], [1, 1, 1]);
+  assert.equal(result.coupon_ms.p50, 16);
+  assert.equal(result.order_ms.p50, 12);
+  assert.equal(readinessSplit([]), null);
+  for (const orderVisible of [undefined, NaN, -1, 13]) {
+    assert.throws(() => readinessSplit([{ ...rows[0], orderVisible }]), /invalid_parallel_readiness/);
+  }
+});
 
 test('result failures are independent of the first failed step for a buyer', () => {
   const result = { client_result_503: 0, failures: { claim_timeout: 1 } };
@@ -9,6 +143,26 @@ test('result failures are independent of the first failed step for a buyer', () 
     countResultFailure(result, 'claim', code);
   }
   assert.deepEqual(result, { client_result_503: 3, failures: { claim_timeout: 1 } });
+});
+
+test('direct checkout is limited to three hosted loopback services', () => {
+  const env = { CHECKOUT_ROUTE: 'direct', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    RUNNER_OS: 'Linux', CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180' };
+  for (const [path, destination] of [['/api/coupon/quote', 23181], ['/api/coupon/templates/7/terminate', 23181],
+    ['/api/seckill/9/buy?receiptVersion=2', 23182], ['/api/orders/9/pay-confirmed', 23183],
+    ['/api/orders/9/payment?awaitPosting=true', 23183]]) {
+    assert.equal(pathPort(path, env, 23180), destination);
+    assert.equal(pathPort(path, { CHECKOUT_ROUTE: 'gateway' }, 24180), 24180);
+    assert.equal(pathPort(path, {}, 23181), 23181);
+  }
+  for (const key of Object.keys(env)) {
+    if (key !== 'CHECKOUT_ROUTE') assert.throws(() => pathPort('/api/orders', { ...env, [key]: '' }, 23180));
+  }
+  for (const path of ['https://example.org', '/api/coupon/../orders', '/api/ordersX', '/api//orders', '/actuator']) {
+    assert.throws(() => pathPort(path, env, 23180), /direct_path/);
+  }
+  assert.throws(() => pathPort('/api/orders', { ...env, CLAIM_DIRECT: 'true' }, 23180));
+  assert.throws(() => pathPort('/api/orders', { CHECKOUT_ROUTE: 'other' }, 23180));
 });
 
 function mockPayment(merchantStatus, change = {}) {
@@ -147,6 +301,53 @@ test('a capture alone never completes a pending payment', async () => {
   assert.equal(n, 2);
 });
 
+test('payment cohorts are prepared at a bounded rate with enough time before expiry', () => {
+  const { preparationPace } = require('./cloud-checkout.cjs');
+  const env = { CHECKOUT_BOUND_CAPTURE: 'true', CHECKOUT_ROUTE: 'gateway', CHECKOUT_SCALE: 'false',
+    CHECKOUT_POSTING_PAIR: 'false', CHECKOUT_AWAIT_POSTING: 'true', CHECKOUT_CAPTURE_PERCENT: '100' };
+  for (const size of [200, 800, 3200, 4000]) {
+    assert.equal(preparationPace(size, 20, env), 8);
+    assert.ok(size / 8 + 20 <= 540);
+  }
+  for (const bad of [{ CHECKOUT_POSTING_PAIR: 'true' }, { CHECKOUT_ROUTE: 'direct' },
+    { CHECKOUT_SCALE: 'true' }, { CHECKOUT_CAPTURE_PERCENT: '50' }, { CHECKOUT_AWAIT_POSTING: 'false' }]) {
+    assert.throws(() => preparationPace(800, 20, { ...env, ...bad }), /invalid_bound_capture/);
+  }
+  assert.throws(() => preparationPace(4000, 30, env), /invalid_bound_capture/);
+  assert.throws(() => preparationPace(4200, 20, env), /invalid_bound_capture/);
+  assert.equal(preparationPace(800, 20, {}), 5);
+  assert.equal(preparationPace(800, 20, { CHECKOUT_POSTING_PAIR: 'true' }), 8);
+});
+
+test('only the combined experiment couples order notification to coupon timing', () => {
+  assert.equal(deliveryPlan({}, true, 100), 'off');
+  assert.equal(deliveryPlan({ CHECKOUT_DELIVERY_PAIR: 'true' }, false, 100), 'combined');
+  for (const route of ['direct', 'gateway']) {
+    const env = { CHECKOUT_COUPON_TRIAL: 'true', CHECKOUT_ROUTE: route, CHECKOUT_AWAIT_DELIVERY: 'true' };
+    assert.equal(deliveryPlan(env, true, 100), 'coupon');
+    assert.throws(() => deliveryPlan(env, false, 100));
+    assert.throws(() => deliveryPlan(env, true, 50));
+    assert.throws(() => deliveryPlan({ ...env, CHECKOUT_DELIVERY_PAIR: 'true' }, true, 100));
+    assert.throws(() => deliveryPlan({ ...env, CHECKOUT_AWAIT_DELIVERY: 'false' }, true, 100));
+  }
+});
+
+test('full notification coverage leaves the standard arm empty and preserves attempt counts', () => {
+  const trials = graceTrials();
+  for (let buyer = 510000000; buyer < 510000400; buyer++) {
+    assert.equal(gracePolicy(buyer, 50), gracePolicy(buyer));
+    const arm = trials[gracePolicy(buyer, 100)];
+    arm.launched++;
+    arm.lookups += buyer % 3;
+  }
+  const summary = graceSummary(trials);
+  assert.equal(summary.standard.launched, 0);
+  assert.equal(summary.standard.checkout_ms, null);
+  assert.equal(summary.extended.launched, 400);
+  assert.equal(summary.extended.lookups, 399);
+  for (const value of [0, 1, 99, 101, NaN]) assert.throws(() => gracePolicy(10, value), /invalid_grace_coverage/);
+});
+
 test('coupon grace arms account separately for read attempts and original buyer completions', () => {
   const sample = graceTrials();
   const perLane = Array(8).fill(0);
@@ -169,6 +370,34 @@ test('coupon grace arms account separately for read attempts and original buyer 
   assert.equal(graceSummary(sample).extended.lookups + graceSummary(sample).standard.lookups, 80);
   assert.equal(graceSummary(sample).extended.retried + graceSummary(sample).standard.retried, 40);
   assert.throws(() => gracePolicy(-1), /invalid_buyer/);
+});
+
+test('order wait assignment crosses both coupon groups without pooling their timings', () => {
+  const cells = readinessTrials();
+  for (let i = 0; i < 400; i++) {
+    const key = gracePolicy(510000000 + i) + '_' + readPolicy(i);
+    cells[key].launched++;
+  }
+  for (const cell of Object.values(cells)) assert.equal(cell.launched, 100);
+  cells.extended_signal.timings.push({ ready: 9, couponVisible: 5, orderVisible: 9, checkout: 16,
+    quote: 1, apply: 2, pay: 3, postingWait: 0, postingRead: 1, other: 0 });
+  const summary = readinessSummary(cells);
+  assert.equal(summary.extended_signal.ready_ms.p99, 9);
+  assert.equal(summary.extended_signal.coupon_ms.p99, 5);
+  assert.equal(summary.extended_signal.order_ms.p99, 9);
+  assert.equal(summary.extended_signal.checkout_ms.p99, 16);
+  assert.equal(summary.standard_signal.ready_ms, null);
+  assert.equal(summary.extended_poll.checkout_ms, null);
+});
+
+test('extended order waits split only the notification arm across both coupon policies', () => {
+  const cells = readinessTrials(['short', 'long']);
+  for (let i = 0; i < 1200; i++) {
+    if (readPolicy(i) === 'signal') cells[gracePolicy(510000000 + i) + '_' + waitPolicy(510000000 + i)].launched++;
+  }
+  assert.equal(Object.values(cells).reduce((n, c) => n + c.launched, 0), 600);
+  for (const c of Object.values(cells)) assert.ok(c.launched >= 148 && c.launched <= 152);
+  assert.throws(() => waitPolicy(0));
 });
 
 test('fresh Kafka receipt uses a single awaited read without weakening order validation or retry guards', async () => {
@@ -375,4 +604,48 @@ test('tail decomposition uses the same orders instead of adding separate percent
   assert.equal(result.slowest_one_percent_mean.pay, 10);
   assert.equal(result.slowest_one_percent_mean.checkout, 810);
   assert.equal(stageShares([]), null);
+});
+
+test('green intent remains balanced over complete hundreds', () => {
+  const { greenSelection } = require('./cloud-checkout.cjs');
+  for (const n of [0, 1, 10, 30, 100]) {
+    assert.equal(Array.from({ length: 200 }, (_, i) => greenSelection(i + 17, 17, n)).filter(Boolean).length, n * 2);
+  }
+  assert.throws(() => greenSelection(1, 1, 90));
+});
+
+test('pending green request uses the previously confirmed order and exact claim key once', async () => {
+  const { claim } = require('./cloud-checkout.cjs');
+  const pending = { claimId: '11', userCouponId: '11', state: 'PENDING' };
+  for (const outcome of ['DELIVERED', 'PENDING', 'LIMITED', 'BUSY', 'WRONG']) {
+    const labels = [];
+    const green = { ready: Promise.resolve('55') };
+    const send = async (label, path, method, key) => {
+      assert.equal(key, 'original');
+      labels.push(label);
+      if (label === 'claim') return pending;
+      if (label === 'receipt') return { ...pending, state: 'DELIVERED' };
+      assert.equal(path, '/api/coupon/claim/7/expedite?orderId=55&preferReceipt=true');
+      assert.equal(method, 'POST');
+      if (outcome === 'LIMITED') throw new Error('expedite_http_429_429');
+      if (outcome === 'BUSY') throw new Error('expedite_http_200_429');
+      if (outcome === 'WRONG') return { ...pending, claimId: '13' };
+      return { ...pending, state: outcome };
+    };
+    const response = claim(send, '7', 1, 'original', null, async () => {}, green);
+    if (outcome === 'WRONG') await assert.rejects(response, /expedite_identity/);
+    else assert.equal(await response, '11');
+    assert.equal(labels.join(','), ['LIMITED', 'BUSY', 'PENDING'].includes(outcome) ? 'claim,expedite,receipt' : 'claim,expedite');
+  }
+});
+
+test('already delivered and unavailable orders never accelerate', async () => {
+  const { claim } = require('./cloud-checkout.cjs');
+  for (const state of ['DELIVERED', 'PENDING']) {
+    const send = async label => {
+      assert.notEqual(label, 'expedite');
+      return { claimId: '11', userCouponId: '11', state: label === 'claim' ? state : 'DELIVERED' };
+    };
+    assert.equal(await claim(send, '7', 1, 'original', null, async () => {}, { ready: Promise.resolve(null) }), '11');
+  }
 });

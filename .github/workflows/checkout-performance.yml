@@ -7,6 +7,7 @@ on:
       - 'sql/init.sql'
       - 'perf/chain/cloud*'
       - 'perf/chain/CheckoutProfile.java'
+      - 'perf/chain/CheckoutLagProbe.java'
       - 'perf/chain/steady-state*'
       - 'monitoring/grafana/dashboards/mall-order-chain.json'
       - 'scripts/check_dashboard.py'
@@ -15,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, pages, read-paths, acceptance, priority, creation, completion, efficiency]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -25,7 +26,7 @@ on:
         required: false
       issuer_control:
         type: choice
-        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation']
+        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'async']
         default: 'none'
         required: false
       issuer_buckets:
@@ -40,7 +41,7 @@ on:
         required: false
       issuer_target:
         type: choice
-        options: ['1600', '2000', '2250', '2500', '3000']
+        options: ['1600', '2000', '2250', '2500', '3000', '4000', '10000']
         default: '2000'
         required: false
 
@@ -48,7 +49,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: checkout-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (startsWith(inputs.mode, 'component-') || inputs.mode == 'merchant-drain') && inputs.mode || inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -62,6 +63,28 @@ jobs:
           ${{ fromJSON(
             contains(github.event.pull_request.body, '[checkout-issuer-verified]') &&
             '[{"mode":"issuer-journey","lanes":1,"order":"issued"},{"mode":"replica","lanes":8},{"mode":"smoke","lanes":1}]' ||
+            inputs.mode == 'wallet-checks' &&
+            '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
+            (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') &&
+            '[{"mode":"checkout-paths","lanes":1}]' ||
+            (inputs.mode == 'component-issuer' || inputs.mode == 'component-pools' || inputs.mode == 'component-preload') &&
+            '[{"mode":"component-issuer","lanes":1}]' ||
+            inputs.mode == 'component-redemption' &&
+            '[{"mode":"component-redemption","lanes":1}]' ||
+            inputs.mode == 'component-recovery' &&
+            '[{"mode":"component-recovery","lanes":1}]' ||
+            (inputs.mode == 'component-stages' || inputs.mode == 'component-existing' || inputs.mode == 'component-instant' || inputs.mode == 'component-delivery') &&
+            '[{"mode":"component-wallet","lanes":1}]' ||
+            (inputs.mode == 'component-create' || inputs.mode == 'component-plain' || inputs.mode == 'component-poll' || inputs.mode == 'component-poll-reverse') &&
+            '[{"mode":"component-orders","lanes":1}]' ||
+            inputs.mode == 'component-green' &&
+            '[{"mode":"component-green","lanes":1}]' ||
+            inputs.mode == 'component-pay' &&
+            '[{"mode":"component-pay","lanes":1}]' ||
+            inputs.mode == 'merchant-drain' &&
+            '[{"mode":"merchant-drain","lanes":1}]' ||
+            inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' &&
+            '[{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             inputs.mode == 'claims-fast' &&
             '[{"mode":"claims-fast","lanes":1}]' ||
             (inputs.mode == 'claims-continuity' || contains(github.event.pull_request.body, '[checkout-claims-continuity]')) &&
@@ -146,9 +169,11 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
+    timeout-minutes: ${{ inputs.mode == 'checkout-charges' && 85 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
+      SUITE: ${{ inputs.mode }}
+      REFERENCE: ${{ inputs.mode == 'checkout-intake' && 'shadow' || inputs.mode == 'checkout-background' && 'background' || inputs.mode == 'checkout-jdbc' && 'jdbc' || (inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && 'baseline' || 'direct' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -180,9 +205,20 @@ jobs:
           DIRECT_FIRST: ${{ matrix.first }}
           DIRECT_LAST: ${{ matrix.last }}
         run: |
+          if [ "$SUITE" = wallet-checks ]; then
+            test "$ISSUER_CONTROL:$ISSUER_TARGET:$ISSUER_WAIT_MS:$ISSUER_PROFILE:$ISSUER_BUCKETS" = wallet:1600:12:64x256:2
+          fi
           modules=mall-gateway,mall-coupon-service
-          if [ "$MODE" = claims-fast ]; then modules=mall-coupon-service; fi
+          if [ "$MODE" = claims-fast ] || [ "$MODE" = claims-async-burst ]; then modules=mall-coupon-service; fi
           python3 -B scripts/ci_maven.py -B -ntp -pl "$modules" -am -Dskip.ut=true -Djacoco.skip=true package
+          if [ "$MODE" = claims-async-burst ]; then
+            if [ "$SUITE" != wallet-checks ]; then
+              test "$ISSUER_CONTROL:$ISSUER_TARGET:$ISSUER_WAIT_MS:$ISSUER_PROFILE:$ISSUER_BUCKETS" = async:10000:12:64x256:2
+            fi
+            python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
+            CHECKOUT_SECOND_STACK=false ISSUER_CONTROL=none ISSUER_BUCKETS=2 python3 -B perf/chain/cloud_issuer_threads.py --threads 256 --fast-batch 64 --fast-target 10000 --fast-wait-ms 12 --async-burst
+            exit 0
+          fi
           if [ "$MODE" = claims-fast ]; then
             python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
             case "$ISSUER_PROFILE" in
@@ -394,7 +430,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure reference on a fresh stack on the same runner
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
         env:
           CHECKOUT_SECOND_STACK: 'true'
           ISSUER_TARGET: ${{ inputs.issuer_target }}
@@ -411,7 +447,7 @@ jobs:
           python3 -B perf/chain/check_issuer_pair.py before
           python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_PROFILE#*x}" --fast-batch "${ISSUER_PROFILE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
       - name: Check and publish reference evidence
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
         env:
           ISSUER_TARGET: ${{ inputs.issuer_target }}
           ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
@@ -420,15 +456,61 @@ jobs:
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: python3 -B perf/chain/check_issuer_pair.py after
       - name: Store separate reference
-        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation') }}
+        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
         uses: actions/upload-artifact@v6
         with:
           name: checkout-reference-${{ inputs.issuer_target }}-${{ github.run_attempt }}
           path: target/claims-reference-*.json
           if-no-files-found: error
           retention-days: 7
+      - name: Measure real order creation or checkout without a coupon
+        if: matrix.mode == 'component-orders' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          node --test perf/chain/cloud-component.test.cjs perf/chain/cloud-orders.test.cjs perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_orders.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service,mall-seckill-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_orders.py
+      - name: Distinguish issuer flow capacity from delivery latency
+        if: matrix.mode == 'component-issuer' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+          ISSUER_CONTROL: none
+          ISSUER_BUCKETS: '2'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_envelope.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_threads.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_envelope.py
+      - name: Verify redemption and duplicate events on the coupon application alone
+        if: matrix.mode == 'component-redemption' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_redemption.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_merchant_drain.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_redemption.py
+      - name: Exercise due payment replay on isolated order applications
+        if: matrix.mode == 'component-recovery' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_recovery.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true package
+          CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_recovery.py
+          CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_recovery.py
+      - name: Measure direct payment on the order application alone
+        if: matrix.mode == 'component-pay' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          node --test perf/chain/cloud-component.test.cjs perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_component.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true package
+          python3 -B perf/chain/cloud_component.py
+          CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_component.py
       - name: Verify driver and build four applications
-        if: ${{ !startsWith(matrix.mode, 'claims') }}
+        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'component-pay' && matrix.mode != 'component-orders' && matrix.mode != 'component-recovery' && matrix.mode != 'component-issuer' && matrix.mode != 'component-redemption' }}
         run: |
           node --test perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_checkout.py
@@ -437,9 +519,10 @@ jobs:
         if: matrix.mode == 'issuer-journey'
         env:
           EXECUTION_ORDER: ${{ matrix.order }}
-          ISSUER_BUCKETS: ${{ contains(github.event.pull_request.body, '[issuer-buckets-2]') && '2' || '1' }}
+          ISSUER_WALLET_STACK: ${{ matrix.wallet && 'true' || 'false' }}
+          ISSUER_BUCKETS: ${{ matrix.wallet && '2' || contains(github.event.pull_request.body, '[issuer-buckets-2]') && '2' || '1' }}
           ISSUER_WAIT_MS: ${{ contains(github.event.pull_request.body, '[issuer-wait-0]') && '0' || '12' }}
-          ISSUER_PROFILE: ${{ contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
+          ISSUER_PROFILE: ${{ matrix.wallet && '64x256' || contains(github.event.pull_request.body, '[issuer-128x256]') && '128x256' || contains(github.event.pull_request.body, '[issuer-64x256]') && '64x256' || '64x128' }}
         run: |
           python3 -B -m unittest discover -s perf/chain -p test_cloud_issuer_checkout.py
           python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py
@@ -477,17 +560,208 @@ jobs:
           path: target/checkout-control.json
           if-no-files-found: error
           retention-days: 7
+      - name: Verify and drain captured payments through the merchant group
+        if: matrix.mode == 'merchant-drain'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_merchant_drain.py
+          CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_merchant_drain.py
+          CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_merchant_drain.py
+      - name: Verify a preissued wallet and reconcile quote binding capture and redemption
+        if: matrix.mode == 'component-wallet' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          node --test perf/chain/cloud-wallet.test.cjs perf/chain/cloud-component.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet.py
+          python3 -B perf/chain/cloud_wallet.py
+      - name: Exercise pending coupon delivery on the direct checkout path
+        if: matrix.mode == 'component-green' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_green.py
+          python3 -B perf/chain/cloud_green.py
+      - name: Verify matched checkout drivers
+        if: matrix.mode == 'checkout-paths'
+        run: |
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_paths.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_background.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_expiry.py
+      - name: Check MySQL session reset before comparing connection settings
+        if: (inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots') && runner.environment == 'github-hosted'
+        run: |
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true -Dfailsafe.failIfNoSpecifiedTests=false \
+            '-Dit.test=OrderServiceIntegrationIT#jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork' verify
+          python3 -B - <<'PY'
+          from xml.etree.ElementTree import parse
+          cases = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml").findall("./testcase")
+          if len(cases) != 1 or cases[0].get('name') != 'jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork':
+              raise SystemExit("Expected the pool reuse check")
+          if any(cases[0].find(k) is not None for k in ("failure", "error", "skipped")):
+              raise SystemExit("Incomplete pool reuse check")
+          PY
+      - name: Check guarded charge rollback and deadlines in isolated MySQL
+        if: inputs.mode == 'checkout-capture' && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          methods = [
+              "guardedBatchRollsBackPartialSelectionDuplicateChargeAndDeliveryFailureBeforeRetry",
+              "guardedBatchRechecksDeadlineAfterWaitingForAnotherOrder",
+              "overlappingGuardedBatchesOnlyChargeTheSharedOrderOnce",
+              "twoBatchesSharingAnOrderCanChargeItOnlyOnceAndRetryTheUnwrittenPair",
+              "merchantRecoveryAcrossExpiryAndDuplicateDelivery",
+          ]
+          selector = '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(methods)
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-order-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', selector, 'verify'], check=True)
+          tests = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml").findall("./testcase")
+          if len(tests) != len(methods) or {t.get('name').split('(')[0] for t in tests} != set(methods):
+              raise SystemExit('Incomplete payment integration coverage')
+          if any(t.find(k) is not None for t in tests for k in ('skipped', 'failure', 'error')):
+              raise SystemExit('Capture or recovery verification failed')
+          PY
+      - name: Verify order query discovery recovery and backend circuit isolation
+        if: inputs.mode == 'checkout-query' && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          methods = {"unavailableResultIsAttributedToTheActualReadBreaker",
+                     "queryRecoversAfterDiscoveryAndStillOpensForRealBackendFailures",
+                     "gatewayContext_shouldLoadSecurityFilterAndRateLimiterResolver"}
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-gateway', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dit.test=GatewayContextIT', 'verify'], check=True)
+          cases = parse("mall-gateway/target/failsafe-reports/TEST-com.mall.gateway.GatewayContextIT.xml").findall("./testcase")
+          if not methods.issubset({c.get("name").split("(")[0] for c in cases}) or any(
+                  c.find(k) is not None for c in cases for k in ("skipped", "failure", "error")):
+              raise SystemExit('Gateway failure and recovery checks incomplete')
+          PY
+      - name: Verify session resets and compatibility readers under long polls
+        if: (inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import os
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          expected = ['jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork',
+                      'compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment']
+          if os.environ['SUITE'] in ('checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal', 'checkout-protect', 'checkout-relay'):
+              expected.extend(['guardedCouponUpdateObservesConcurrentChargeAndRefusesAWrongOwnerAndExpiredOrder',
+                               'payConfirmedAndApplyCouponSerializeOnOrderLockAgainstPriceChangeChargeAndDeadline'])
+          if os.environ['SUITE'] == 'checkout-relay':
+              expected.append('mixedOutboxAcknowledgmentsRejectAliasesSkipBusyRowsAndPreserveUnsentEvents')
+          options = [f'-Dmall.order.kafka.{prefix}fetch-{setting}' for prefix in ('', 'durable-')
+                     for setting in ('min-bytes=1', 'max-wait-ms=500')]
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl', 'mall-order-service', '-am',
+                          '-Dskip.ut=true', '-Djacoco.skip=true', '-Dfailsafe.failIfNoSpecifiedTests=false',
+                          *options, '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(expected), 'verify'], check=True)
+          root = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml")
+          cases = root.findall("./testcase")
+          if sorted(c.get('name').split('(')[0] for c in cases) != sorted(expected) or any(
+                  c.find(k) is not None for c in cases for k in ('skipped', 'failure', 'error')):
+              raise SystemExit('Incomplete compatibility consumer and JDBC checks')
+          properties = {p.get('name'): p.get('value') for p in root.findall('./properties/property')}
+          if any(properties.get(key) != value for key, value in (opt[2:].split('=') for opt in options)):
+              raise SystemExit('Missing long poll configuration')
+          PY
+      - name: Verify atomic Redis identity on the serving node
+        if: (inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          method = 'servingNodeReservationReadsTheLiveIdentityAndStopsBeforeMutationOnMismatch'
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-common', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dit.test=LuaScriptsRedisIT#' + method, 'verify'], check=True)
+          cases = parse("mall-common/target/failsafe-reports/TEST-com.mall.common.lua.LuaScriptsRedisIT.xml").findall("./testcase")
+          if len(cases) != 2 or any(not case.get('name', '').startswith(method)
+                                    or any(case.find(k) is not None for k in ('skipped', 'failure', 'error'))
+                                    for case in cases):
+              raise SystemExit('Missing serving node Redis checks')
+          PY
+      - name: Verify shared fence reads across eight real Kafka partitions
+        if: (inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          method = 'partitionedSeckillFenceFollowerArbitratesEightRealKafkaPartitionsAndRejectsMisrouted'
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-seckill-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', '-Dit.test=SeckillSoldIntegrationIT#' + method, 'verify'], check=True)
+          cases = parse("mall-seckill-service/target/failsafe-reports/TEST-com.mall.seckill.SeckillSoldIntegrationIT.xml").findall("./testcase")
+          if len(cases) != 1 or cases[0].get('name') != method or any(
+                  cases[0].find(k) is not None for k in ('skipped', 'failure', 'error')):
+              raise SystemExit('Missing eight-partition fence verification')
+          PY
+      - name: Verify sales replay and cancellation on real MySQL
+        if: inputs.mode == 'checkout-sales' && runner.environment == 'github-hosted'
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          methods = [
+              "speculativeSalesRollBackOnReplayAndRespectCancellationTombstones",
+              "conflictingSalesRollBackBeforeRetryAndNeverResurrectAnAlias",
+              "concurrentCreationReplayAndReleaseLeaveOneContributionPerOrder",
+              "soldConsumer_shouldHandleOutOfOrderCancelAndSoldInRealRedisAndMysql",
+              "retryAfterDatabaseFailureMustApplySale",
+              "distinctActivityLocksAllowConcurrentFirstContributionsInOneIndexGap",
+          ]
+          selector = '-Dit.test=SeckillSoldIntegrationIT#' + '+'.join(methods)
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-seckill-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', selector, 'verify'], check=True)
+          cases = parse("mall-seckill-service/target/failsafe-reports/TEST-com.mall.seckill.SeckillSoldIntegrationIT.xml").findall("./testcase")
+          if len(cases) != len(methods) or {t.get("name").split("(")[0] for t in cases} != set(methods):
+              raise SystemExit("Incomplete sales verification")
+          if any(t.find(k) is not None for t in cases for k in ("skipped", "error", "failure")):
+              raise SystemExit("Sales replay or cancellation check failed")
+          PY
+      - name: Measure the initial checkout path
+        if: matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window' && inputs.mode != 'checkout-hotspots' && inputs.mode != 'checkout-fence' && inputs.mode != 'checkout-query'
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+        run: python3 -B perf/chain/cloud_paths.py --route ${{ (inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && 'gateway' || 'direct' }}
+      - name: Store the initial checkout measurements
+        if: always() && matrix.mode == 'checkout-paths' && inputs.mode != 'checkout-ready' && inputs.mode != 'checkout-window' && inputs.mode != 'checkout-hotspots' && inputs.mode != 'checkout-fence' && inputs.mode != 'checkout-query'
+        uses: actions/upload-artifact@v6
+        with:
+          name: checkout-${{ env.REFERENCE }}-1-${{ github.run_attempt }}
+          path: target/checkout-${{ env.REFERENCE }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Measure checkout on a fresh protected stack
+        if: matrix.mode == 'checkout-paths'
+        env:
+          CHECKOUT_SECOND_STACK: 'true'
+        run: python3 -B perf/chain/cloud_paths.py --route gateway
       - name: Measure coupon checkout through the gateway
-        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' }}
+        if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && matrix.mode != 'merchant-drain' && !startsWith(matrix.mode, 'component-') && matrix.mode != 'checkout-paths' }}
         env:
           CHECKOUT_SECOND_STACK: ${{ (matrix.mode == 'priority-on' || matrix.mode == 'efficiency-workers') && 'true' || 'false' }}
         run: python3 -B perf/chain/cloud_checkout.py --mode "$MODE" --lanes ${{ matrix.lanes }}
       - name: Verify posting across an isolated broker interruption
-        if: ${{ !cancelled() && matrix.mode == 'replica' && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && (matrix.mode == 'replica' || inputs.mode == 'checkout-dispatch' || matrix.mode == 'component-recovery') && runner.environment == 'github-hosted' }}
         env:
           MALL_ISOLATED_PAYMENT_COMPARISON: 'true'
         run: |
-          mvn -B -ntp -pl mall-order-service -am -Dskip.ut=true -Dfailsafe.failIfNoSpecifiedTests=false \
+          settings=()
+          if [[ "$SUITE" == checkout-dispatch ]]; then
+            settings+=("-Dmall.order.payment.capture-linger-ms=48")
+          fi
+          mvn -B -ntp -pl mall-order-service -am -Dskip.ut=true -Dfailsafe.failIfNoSpecifiedTests=false "${settings[@]}" \
             '-Dit.test=OrderServiceIntegrationIT#merchantBrokerInterruptionKeepsPaymentDurable' verify
           python3 -B - <<'PY'
           from pathlib import Path
@@ -513,3 +787,72 @@ jobs:
           path: target/checkout-cloud.json
           if-no-files-found: warn
           retention-days: 7
+      - name: Verify order views and batch settlement after isolated checkout
+        if: ${{ !cancelled() && inputs.mode == 'checkout-ready' && runner.environment == 'github-hosted' }}
+        run: |
+          python3 -B - <<'PY'
+          import subprocess
+          import sys
+          from xml.etree.ElementTree import parse
+          methods = [
+              "createCancelAndRebuy_shouldKeepPerOrderTokenIsolatedInRealMysqlAndRedis",
+              "releaseIsArchivedOnceEvenIfTheWorkerLosesItsFirstAcknowledgement",
+              "orderListMergesShardsAndContinuesAfterLastReturnedOrder",
+              "paymentBatchRejectsCrossedOwnersAndCaseAliasesAndCapturesLockedAmountsOnce",
+              "paymentBatchRollsBackAllChargesAfterInsertFailureAndCanBeRetried",
+              "paymentBatchSeesAChargeCommittedWhileItWaitsForTheOrderLock",
+              "paymentBatchRechecksDatabaseDeadlineAfterTheLastOrderLockWait",
+              "merchantRecoveryAcrossExpiryAndDuplicateDelivery",
+              "merchantPostingRecoversAcrossShards",
+          ]
+          selector = '-Dit.test=OrderServiceIntegrationIT#' + '+'.join(methods)
+          subprocess.run([sys.executable, '-B', 'scripts/ci_maven.py', '-B', '-ntp', '-pl',
+                          'mall-order-service', '-am', '-Dskip.ut=true', '-Djacoco.skip=true',
+                          '-Dfailsafe.failIfNoSpecifiedTests=false', selector, 'verify'], check=True)
+          cases = parse("mall-order-service/target/failsafe-reports/TEST-com.mall.order.OrderServiceIntegrationIT.xml").findall("./testcase")
+          if len(cases) != len(methods) or {c.get("name").split("(")[0] for c in cases} != set(methods):
+              raise SystemExit("Expected the complete set of order and settlement checks")
+          if any(c.find(k) is not None for c in cases for k in ("failure", "error", "skipped")):
+              raise SystemExit("Order and settlement checks were incomplete")
+          PY
+      - name: Check receipt ownership, recovery or payment batch models
+        if: ${{ !cancelled() && (matrix.mode == 'component-recovery' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted' }}
+        run: |
+          jar="$RUNNER_TEMP/checkout-tla2tools.jar"
+          curl -fsSL --retry 2 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
+          echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $jar" | sha256sum --check
+          cd formal/models
+          models=(OrderShardBatchRouting OrderRelayFairScan SeckillProtocol)
+          if [[ "$SUITE" == component-recovery ]]; then
+            models=(PaymentRecoveryScan LocalChannelPayment)
+          elif [[ "$SUITE" == checkout-capture ]]; then
+            models=(PaymentCaptureBatch OrderPaymentDeadline OrderShardBatchRouting)
+          elif [[ "$SUITE" == checkout-sales ]]; then
+            models=(SalesContributionLock SalesGroupProgress OrderCreationSignal)
+          elif [[ "$SUITE" == checkout-fence ]]; then
+            models=(KafkaFenceReadSharing KafkaFenceRelease PartitionedSeckillOwnership GatewayActivityAdmission)
+          elif [[ "$SUITE" == checkout-budget || "$SUITE" == checkout-bind || "$SUITE" == checkout-quote || "$SUITE" == checkout-recheck || "$SUITE" == checkout-signal || "$SUITE" == checkout-protect || "$SUITE" == checkout-relay ]]; then
+            models=(CouponDeliverySignals RedisKafkaDurable RedisKafkaDurableBatch GatewayActivityAdmission KafkaFenceReadSharing KafkaFenceRelease PartitionedSeckillOwnership)
+          elif [[ "$SUITE" == checkout-node || "$SUITE" == checkout-lean ]]; then
+            models=(RedisKafkaDurable RedisKafkaDurableBatch GatewayActivityAdmission KafkaFenceReadSharing KafkaFenceRelease PartitionedSeckillOwnership)
+          elif [[ "$SUITE" == checkout-query ]]; then
+            models=(InstanceSelection ReceiptReadRouting)
+          fi
+          if [[ "$SUITE" == checkout-quote || "$SUITE" == checkout-recheck || "$SUITE" == checkout-signal || "$SUITE" == checkout-protect || "$SUITE" == checkout-relay ]]; then
+            models+=(OrderCreationSignal OrderQuoteContext)
+          fi
+          if [[ "$SUITE" == checkout-bind || "$SUITE" == checkout-quote || "$SUITE" == checkout-recheck || "$SUITE" == checkout-signal || "$SUITE" == checkout-protect || "$SUITE" == checkout-relay ]]; then
+            models+=(CouponBindingGuard CouponLifecycle OrderPaymentDeadline)
+          fi
+          if [[ "$SUITE" == checkout-recheck || "$SUITE" == checkout-signal || "$SUITE" == checkout-protect || "$SUITE" == checkout-relay ]]; then
+            models+=(CouponClaimClient SeckillReceiptClient)
+          fi
+          if [[ "$SUITE" == checkout-protect ]]; then
+            models+=(AdaptiveFeedback AdaptiveAdmission PaymentPriority)
+          fi
+          if [[ "$SUITE" == checkout-relay ]]; then
+            models+=(OrderEventMasks OrderRelayFairScan SeckillProtocol)
+          fi
+          for model in "${models[@]}"; do
+            java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto -cleanup -metadir "$RUNNER_TEMP/checkout-$model" -config "$model.cfg" "$model.tla"
+          done

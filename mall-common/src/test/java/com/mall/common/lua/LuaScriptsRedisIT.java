@@ -147,6 +147,38 @@ class LuaScriptsRedisIT {
         assertEquals(KafkaDurableReservationStore.ReservationState.RELEASED, store.findReservation(73L, last.getOrderId()).state());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 8})
+    void servingNodeReservationReadsTheLiveIdentityAndStopsBeforeMutationOnMismatch(int lanes) {
+        var store = new KafkaDurableReservationStore(luaExecutor, redisTemplate, new ObjectMapper().findAndRegisterModules());
+        String server = store.currentServerRunId();
+        var ttl = Duration.ofMinutes(5);
+        var message = new SeckillOrderMessage();
+        message.setActivityId(75L);
+        message.setOrderId("verified");
+        message.setUserId(77L);
+        message.setRequestKey("first");
+        store.publish(75L, 16, 1L, ttl, true, server, lanes);
+        var first = store.reserveOnServingNode(message, "first", ttl, 0, lanes);
+        assertEquals(KafkaDurableReservationStore.ReserveOutcome.RESERVED, first.outcome());
+        assertEquals(1L, first.seq());
+        var same = store.reserveOnServingNode(message, "first", ttl, 1, lanes);
+        assertEquals(KafkaDurableReservationStore.ReserveOutcome.REPLAY, same.outcome());
+        assertEquals(first.orderId(), same.orderId());
+        assertEquals(first.slot(), same.slot());
+        redisTemplate.opsForHash().put(RedisKey.seckillKafkaDurableMeta(75L), "runId", "stale");
+        message.setUserId(78L);
+        message.setOrderId("blocked");
+        message.setRequestKey("next");
+        assertEquals(KafkaDurableReservationStore.ReserveOutcome.FENCE_MISMATCH,
+                store.reserveOnServingNode(message, "next", ttl, 1, lanes).outcome());
+        assertEquals("K:PAUSED:1", redisTemplate.opsForValue().get(RedisKey.seckillStatus(75L)));
+        assertEquals("1", redisTemplate.opsForValue().get(RedisKey.seckillKafkaDurableSeq(75L)));
+        assertNull(store.findReservation(75L, "blocked"));
+        assertFalse(redisTemplate.hasKey(RedisKey.seckillKafkaDurableRequest(75L, 78L, "next")));
+        assertEquals(first.orderId(), store.findReservation(75L, "verified").orderId());
+    }
+
     @Test
     void incompatibleLaneConfigurationCannotReserveOrReclaimIntoAnotherQueue() {
         var store = new KafkaDurableReservationStore(luaExecutor, redisTemplate, new ObjectMapper().findAndRegisterModules());

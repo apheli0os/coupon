@@ -139,6 +139,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "pricing/OrderQuoteContext.java": [
+      "OrderQuoteContext"
+    ],
     "config/ServiceReadinessDrain.java": [
       "OrderReadinessDrain"
     ],
@@ -437,7 +440,11 @@
     "service/impl/CouponExpirationRoutes.java": [
       "CouponLifecycle"
     ],
+    "domain/dto/CouponQuoteRequestDTO.java": [
+      "OrderQuoteContext"
+    ],
     "service/impl/CouponServiceImpl.java": [
+      "OrderQuoteContext",
       "CouponLifecycle",
       "CouponClaimRecovery",
       "SettlementSweep",
@@ -483,6 +490,7 @@
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueLedger.java": [
+      "CouponWalletGrouping",
       "CouponIssueCommit",
       "CouponIssueScheduling",
       "CouponConfirmationClock",
@@ -517,6 +525,7 @@
       "CouponDeliverySignals"
     ],
     "service/impl/CouponIssueDelivery.java": [
+      "CouponWalletGrouping",
       "CouponDeliverySignals",
       "CouponIssueCommit",
       "CouponIssueScheduling",
@@ -557,6 +566,7 @@
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueWallet.java": [
+      "CouponWalletGrouping",
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueHolds.java": [
@@ -769,6 +779,7 @@
       "PaymentRecoveryScan"
     ],
     "order/job/OrderEventRelay.java": [
+      "OrderEventMasks",
       "OrderRelayFairScan",
       "SeckillProtocol",
       "OrderPaymentDeadline"
@@ -808,7 +819,13 @@
     "order/domain/dto/OrderSweepPage.java": [
       "OrderSweepProgress"
     ],
+    "order/mapper/CheckoutBatchLanguageDriver.java": [
+      "OrderEventMasks",
+      "OrderRelayFairScan",
+      "PaymentCaptureBatch"
+    ],
     "order/mapper/SeckillOrderMapper.java": [
+      "OrderEventMasks",
       "SeckillProtocol",
       "SeckillAdmission",
       "OrderPaymentDeadline",
@@ -1080,7 +1097,11 @@
       "PartitionedSeckillOwnership",
       "DurableLaneLifecycle"
     ],
+    "domain/vo/SeckillResultVO.java": [
+      "OrderQuoteContext"
+    ],
     "service/impl/SeckillServiceImpl.java": [
+      "OrderQuoteContext",
       "OrderCreationSignal",
       "SeckillProtocol",
       "SeckillAdmission",
@@ -1160,6 +1181,7 @@
       "OrderDetailRead"
     ],
     "api/index.ts": [
+      "OrderQuoteContext",
       "OrderCreationSignal",
       "CouponClaimClient",
       "OrderDetailRead",

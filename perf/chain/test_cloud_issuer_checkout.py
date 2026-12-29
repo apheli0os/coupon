@@ -6,6 +6,20 @@ import cloud_issuer_checkout as journey
 
 
 class IssuerCheckoutTest(unittest.TestCase):
+    def test_issued_profile_drains_before_ramping_with_every_original_stage_intact(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.data = dict(workload='warmed', issuer_sql='issued')
+        runner.prepared = False
+        original = lab.boot_plan('warmed') + lab.probe_plan('warmed')
+        plan = runner.schedule()
+        self.assertEqual(plan[1:3], [('primer', 1, 20), ('primer', 3, 20)])
+        self.assertEqual([plan[0], *plan[3:]], original)
+        with patch.object(lab.Runner, 'measure', return_value=dict(audit_passed=False)), patch.object(runner, 'settle') as settle:
+            runner.measure(1, *plan[1])
+            settle.assert_called_once_with('after-cold-probe')
+        runner.data['issuer_sql'] = 'mapper'
+        self.assertEqual(runner.schedule(), original)
+
     def test_post_benchmark_application_settings_preserve_gateway_and_payment_protection(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 1
@@ -45,6 +59,20 @@ class IssuerCheckoutTest(unittest.TestCase):
             delta.update(snapshot_verified=7, snapshot_decoded=0, dispatch_created=6)
             with self.assertRaises(RuntimeError):
                 runner.measure(1, 'probe', 10, 30)
+
+    def test_wallet_companion_changes_only_grouping_and_refuses_unprotected_profiles(self):
+        env = dict(ISSUER_WALLET_STACK='true', GITHUB_SHA='a' * 40)
+        with patch.dict(journey.os.environ, env), patch.object(journey.lab, 'SECOND_STACK', False), patch.object(
+                journey.os, 'sched_getaffinity', create=True, return_value=set(range(4))), journey.ExitStack() as stack:
+            candidate = journey.IssuerCheckout(stack, 'issued', '64x256', 12, 2)
+            with self.assertRaises(RuntimeError):
+                journey.IssuerCheckout(stack, 'issued', '64x128', 12, 2)
+            with patch.dict(journey.os.environ, ISSUER_WALLET_STACK='false'):
+                baseline = journey.IssuerCheckout(stack, 'issued', '64x256', 12, 2)
+            for service, port in journey.lab.PORTS.items():
+                expected = {'--mall.coupon.issue.combine-wallets=true'} if service == 'coupon' else set()
+                old = set(baseline.service_options(service, service, port))
+                self.assertEqual(old | expected, set(candidate.service_options(service, service, port)))
 
     def test_protected_two_buckets_do_not_change_seckill_lanes(self):
         with patch.dict(lab.os.environ, GITHUB_SHA='a'*40), patch.object(

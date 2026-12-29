@@ -71,6 +71,14 @@ public class LocalPaymentSqlMetrics implements Interceptor {
     }
 
     @Override
+    public Object plugin(Object target) {
+        if (reads.isEmpty() || !(target instanceof StatementHandler)) {
+            return target;
+        }
+        return Interceptor.super.plugin(target);
+    }
+
+    @Override
     public Object intercept(Invocation invocation) throws Throwable {
         try {
             StatementHandler handler = (StatementHandler) invocation.getTarget();

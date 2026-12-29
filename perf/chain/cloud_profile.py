@@ -14,19 +14,27 @@ TABLES = {
     'sku_activity_allocation', 'sku_inventory',
 }
 SCHEMAS = {'mall_coupon', 'mall_order', 'mall_seckill'}
+SESSION_READS = {'session_readonly', 'session_isolation', 'session_autocommit'}
 PAYMENT_PHASES = ('verify', 'revocation_sign', 'quota_filters', 'admission_headers', 'write')
+FENCE_TIMER = 'mall_seckill_kafka_durable_admission_stage'
+FENCE_PHASES = ('redis_run_id', 'fence_pre_lock_wait', 'fence_pre_sync', 'min_seq_seed_rpc',
+                'redis_reserve', 'redis_signed_payload', 'kafka_produce', 'fence_arbitrate_lock_wait',
+                'fence_arbitrate_sync', 'fence_arbitrate_decide', 'redis_mark_acked', 'lookup_redis', 'lookup_order_rpc')
 TIMERS = {
+    FENCE_TIMER: ('flow', 'stage', 'outcome'),
     'mall_gateway_payment_stage': ('phase',),
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),
     'mall_order_db_connection_commit': ('category', 'outcome'),
     'mall_order_payment_capture_single_duration': ('strategy',),
+    'mall_order_payment_capture_queue': (),
     'mall_order_db_payment_commit': ('phase', 'outcome'),
     'mall_order_payment_dispatch_duration': ('phase',),
     'mall_order_payment_merchant_transaction': (),
     'mall_order_payment_merchant_created_to_listener': (),
     'mall_order_payment_merchant_listener_to_transaction': (),
     'mall_coupon_issue_stage': ('phase',),
+    'mall_coupon_issue_expedite_duration': ('phase',),
     'mall_coupon_lock_latency': ('path',),
     'mall_coupon_lock_stage': ('stage',),
     'mall_internal_http': ('destination', 'operation', 'status'),
@@ -75,6 +83,11 @@ def timer_snapshot(payload):
         if not match or match[1] not in TIMERS:
             continue
         labels = dict(re.findall(r'([a-zA-Z_]+)="([^"]*)"', match[3] or ''))
+        if match[1] == FENCE_TIMER and (
+            labels.get('flow') != 'purchase' or labels.get('stage') not in FENCE_PHASES
+            or labels.get('outcome') not in {'ok', 'error', 'shared', 'sync', 'conflict', 'not_found'}
+        ):
+            continue
         if match[1] == 'mall_internal_http' and (
             labels.get('destination') not in ('mall-order-service', 'mall-coupon-service', 'mall-seckill-service')
             or labels.get('operation') not in ('findByActivity', 'findKafkaDurableReceipt', 'kafkaDurableRecordCount',
@@ -186,10 +199,19 @@ def statement_snapshot(sql):
                COALESCE(SUBSTRING_INDEX(SUBSTRING_INDEX(
                    CASE WHEN UPPER(TRIM(DIGEST_TEXT)) LIKE 'SELECT %' AND LOCATE(' FROM ', UPPER(DIGEST_TEXT)) > 0
                         THEN SUBSTRING(DIGEST_TEXT, LOCATE(' FROM ', UPPER(DIGEST_TEXT)) + 6)
+                        WHEN normalized IN ('SELECT@@SESSION.TRANSACTION_READ_ONLY','SELECT@@SESSION.TX_READ_ONLY')
+                        THEN 'session_readonly'
+                        WHEN normalized IN ('SELECT@@SESSION.TRANSACTION_ISOLATION','SELECT@@SESSION.TX_ISOLATION')
+                        THEN 'session_isolation'
+                        WHEN normalized='SELECT@@SESSION.AUTOCOMMIT' THEN 'session_autocommit'
                         ELSE DIGEST_TEXT END,CHAR(96),2),CHAR(96),-1),''),
                SUM(COUNT_STAR), SUM(SUM_TIMER_WAIT), SUM(SUM_ROWS_EXAMINED), SUM(SUM_LOCK_TIME)
-        FROM performance_schema.events_statements_summary_by_digest
-        WHERE SCHEMA_NAME IN ('mall_coupon','mall_order','mall_seckill') AND DIGEST_TEXT IS NOT NULL
+        FROM (
+            SELECT SCHEMA_NAME, DIGEST_TEXT, COUNT_STAR, SUM_TIMER_WAIT, SUM_ROWS_EXAMINED, SUM_LOCK_TIME,
+                   UPPER(REPLACE(REPLACE(TRIM(DIGEST_TEXT),CHAR(96),''),' ','')) AS normalized
+            FROM performance_schema.events_statements_summary_by_digest
+            WHERE SCHEMA_NAME IN ('mall_coupon','mall_order','mall_seckill') AND DIGEST_TEXT IS NOT NULL
+        ) statements_by_schema
         GROUP BY 1,2,3
     """)
     result = {}
@@ -200,7 +222,7 @@ def statement_snapshot(sql):
         target = row[2].lower()
         if row[0] not in SCHEMAS:
             continue
-        if target not in TABLES:
+        if target not in TABLES and not (row[1].upper() == 'SELECT' and target in SESSION_READS):
             target = 'other'
         key = f'{row[0]}:{row[1]}:{target}'
         result[key] = [x + int(y) for x, y in zip(result.get(key, [0] * 4), row[3:])]

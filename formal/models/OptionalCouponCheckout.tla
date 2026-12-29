@@ -39,16 +39,18 @@ Expedite ==
     /\ fast' = "active"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
+QueueResult(prefer, enabled) == IF prefer /\ enabled THEN "queuePending" ELSE "throttled"
+
 ExpediteThrottled ==
     /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
     /\ fast = "idle" /\ charge = 0
-    /\ fast' = "throttled"
+    /\ \E prefer, enabled \in BOOLEAN : fast' = QueueResult(prefer, enabled)
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 QueryReceipt ==
     /\ order = "open" /\ choice = "coupon" /\ charge = 0
     /\ claim \in {"pending", "delivered"}
-    /\ fast = "throttled"
+    /\ fast \in {"throttled", "queuePending"}
     /\ fast' = "idle"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
@@ -111,7 +113,7 @@ BindingRequiresWallet == bound => (wallet /\ claim \in {"existing", "delivered"}
 NoCouponDependency == order = "new" => ENABLED Buy
 PlainCheckoutAvailable == (order = "open" /\ ~bound /\ charge = 0) => ENABLED ChoosePlain
 ThrottledCanQuery ==
-    (fast = "throttled" /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
+    (fast \in {"throttled", "queuePending"} /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
         => ENABLED QueryReceipt
 NoSilentBinding == [][(Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ FinishFast \/ QueryReceipt) => UNCHANGED <<bound, choice, shown, charge>>]_vars
 NoLatePriceChange == [][charge > 0 => UNCHANGED <<bound, charge, shown>>]_vars

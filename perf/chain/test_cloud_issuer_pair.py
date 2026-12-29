@@ -7,7 +7,9 @@ from check_issuer_pair import check_arm, compare
 class IssuerPairTest(unittest.TestCase):
     def setUp(self):
         self.sha = 'a' * 40
-        self.data = dict(revision=self.sha, revocation_wait_us=1000, buckets=1, issuer_view=False, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
+        self.data = dict(revision=self.sha, revocation_wait_us=1000,
+                         revocation_probe=dict(issued=8, denied=8, denied_replays=8, checked=24, calls=12, reconciled=True),
+                         buckets=1, issuer_view=False, issuer_span=0, issuer_target=2250, linger_ms=12, direct_batch=64, servlet_limit=256,
                          issuer_producer_ms=20, issuer_bound_producer_ms=20, issuer_codec='lz4', issuer_logs=dict(codec='lz4'),
                          issuer_initial_mib=384, issuer_heap=dict(InitialHeapSize=384 * 1024**2, MaxHeapSize=384 * 1024**2),
                          issuer_control='none', issuer_redo_mib=512, issuer_redo_bytes=512 * 1024**2,
@@ -47,6 +49,56 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'assignment'):
             check_arm(dict(self.data, assignment=[8]), *args, True, 'blocks', 2)
 
+    def test_session_pair_requires_transaction_and_session_evidence(self):
+        args = self.sha, 2250, 12, '64x256'
+        row = self.data['stages'][0]
+        self.data.update(issuer_local_session=True)
+        with self.assertRaisesRegex(ValueError, 'override'):
+            check_arm(self.data, *args, False)
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, False, 'session')
+        row['sql'] = {'mall_coupon:COMMIT:other': dict(count=3)}
+        check_arm(self.data, *args, False, 'session')
+        row['sql']['mall_coupon:SELECT:session_readonly'] = dict(count=3)
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, False, 'session')
+        row.update(endpoint_port=24181)
+        self.data.update(issuer_control='session', second_stack=True, variant='reference-2250')
+        with self.assertRaisesRegex(ValueError, 'session arm'):
+            check_arm(self.data, *args, True, 'session')
+        self.data.update(issuer_local_session=False)
+        check_arm(self.data, *args, True, 'session')
+        row['sql'].pop('mall_coupon:SELECT:session_readonly')
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, True, 'session')
+
+    def test_first_request_comparison_checks_the_runtime_gauge(self):
+        args = self.sha, 2250, 12, '64x256', False
+        self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2,
+                         assignment=[4, 4], issuer_collect_first=True)
+        self.data['stages'][0].update(delta=dict(issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0))
+        for value in (False, None):
+            with self.assertRaisesRegex(ValueError, 'first request'):
+                check_arm(dict(self.data, observed_collect_first=value), *args, 'first', 2)
+        check_arm(dict(self.data, observed_collect_first=True), *args, 'first', 2)
+        with self.assertRaisesRegex(ValueError, 'first request'):
+            check_arm(self.data, *args, 'wake', 2)
+
+    def test_combined_reference_must_keep_first_wait_and_issue_session_queries(self):
+        args = self.sha, 2250, 12, '64x256', True, 'first-session', 2
+        self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2,
+                         assignment=[4, 4], issuer_collect_first=True, observed_collect_first=True,
+                         issuer_local_session=False, issuer_control='first-session', second_stack=True,
+                         variant='reference-2250')
+        self.data['stages'][0].update(endpoint_port=24181, delta=dict(
+            issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0),
+            sql={'mall_coupon:COMMIT:other': dict(count=3), 'mall_coupon:SELECT:session_readonly': dict(count=3)})
+        check_arm(self.data, *args)
+        for change in (dict(issuer_collect_first=False), dict(observed_collect_first=False),
+                       dict(issuer_local_session=True)):
+            with self.assertRaises(ValueError):
+                check_arm(self.data | change, *args)
+
     def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
         self.data.update(direct_batch=128)
         sample = self.data['stages'][0]
@@ -61,6 +113,28 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_arm(self.data, *args, True, 'width')
         check_arm(dict(self.data, direct_batch=64), *args, True, 'width')
+
+    def test_template_pair_validates_each_template_before_the_global_counts(self):
+        report = deepcopy(self.data)
+        report.update(issuer_target=1600, issuer_control='templates', variant='reference-1600',
+                      second_stack=True, template_count=10, buckets=2, issuer_view=True, issuer_span=4,
+                      partitions=8, issue_workers=2, assignment=[4, 4])
+        segment = dict(inventory=[2, 2, 2, 2], redis=['0', '2', '0'], bucket_counts=[[0, 1, 1, 1], [1, 1, 1, 1]])
+        row = report['stages'][0]
+        row.update(endpoint_port=24181, accepted=20, delivered=20, launched=20, planned=20, within_500ms=20,
+                   inventory=[20, 20, 20, 20], redis=['0', '20', '0'],
+                   delta=dict(issuer_routed=20, credit_single_sum=20, credit_mixed_sum=0,
+                              fresh_views=5, admission_count=5), qualified=True,
+                   timeline=[dict(sent=20, registered=20, credited=20, late=0, pending_end=0)],
+                   template_slices=[dict(deepcopy(segment), index=i) for i in range(10)])
+        args = (self.sha, 1600, 12, '64x256', True, 'templates', 2)
+        check_arm(report, *args)
+        row['template_slices'][1]['bucket_counts'][0][3] = 0
+        with self.assertRaisesRegex(ValueError, 'quota'):
+            check_arm(report, *args)
+        row['template_slices'].pop()
+        with self.assertRaisesRegex(ValueError, 'template count'):
+            check_arm(report, *args)
 
     def test_reference_uses_an_independent_listener_and_matching_deployment(self):
         ref = deepcopy(self.data)

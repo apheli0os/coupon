@@ -19,5 +19,15 @@ public class SeckillResultVO {
     private String productName;
     private BigDecimal seckillPrice;
     private BigDecimal totalAmount;
+    @lombok.ToString.Exclude
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String quoteContext;
     private String message;
+
+    public String getQuoteContext() {
+        if (orderId == null || orderId.isBlank() || !Integer.valueOf(0).equals(orderStatus) || releaseReason != null) {
+            return null;
+        }
+        return quoteContext;
+    }
 }

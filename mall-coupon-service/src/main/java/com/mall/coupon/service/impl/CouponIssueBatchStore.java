@@ -10,7 +10,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -18,6 +17,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import javax.sql.DataSource;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -29,10 +29,10 @@ import java.util.Optional;
 final class CouponIssueBatchStore {
     record BucketView(CouponTemplate template, boolean history) { }
 
-    private static final BeanPropertyRowMapper<CouponTemplate> TEMPLATE =
-            new BeanPropertyRowMapper<>(CouponTemplate.class, true);
-    private static final String BUCKET_VIEW = "SELECT t.*, EXISTS (SELECT 1 FROM coupon_claim_issue "
-            + "WHERE template_id=? AND user_id IN ";
+    private static final String BUCKET_VIEW = "SELECT t.id,t.merchant_id,t.name,t.type,t.discount_value,"
+            + "t.max_discount_amount,t.threshold,t.target,t.product_code,t.total,t.received,t.per_user_limit,"
+            + "t.valid_days,t.start_time,t.end_time,t.status,t.create_time,t.update_time,"
+            + "EXISTS (SELECT 1 FROM coupon_claim_issue WHERE template_id=? AND user_id IN ";
     private static final String SELECT = "SELECT " + CouponIssueMapper.FIELDS + " FROM coupon_claim_issue WHERE ";
     private static final String READ = SELECT + "template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
@@ -49,6 +49,34 @@ final class CouponIssueBatchStore {
     private static final String INSERT = "INSERT INTO coupon_claim_issue (claim_id,template_id,user_id,merchant_id,"
             + "request_key,user_ordinal,payload,trace_id,retry_at) VALUES ";
     private static final String ROW = "(?,?,?,?,?,?,?,?,TIMESTAMPADD(SECOND,5,CURRENT_TIMESTAMP(3)))";
+    private static final String BUCKET_POSITIONS = "SELECT user_id, MAX(user_ordinal) AS ordinal_value "
+            + "FROM coupon_claim_issue WHERE template_id=? AND user_id IN ";
+    private static final int SQL_CACHE_LIMIT = 256;
+    private static final String[] FRESH_WALLET_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] FIND_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] DELIVERY_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] BUCKET_VIEW_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] BUCKET_POSITIONS_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] QUOTA_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] CONFIRM_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] INSERT_SQL = new String[SQL_CACHE_LIMIT + 1];
+
+    private static String placeholders(int size) {
+        return "(?" + ",?".repeat(size - 1) + ")";
+    }
+
+    private static String cachedSql(String[] cache, int size, java.util.function.IntFunction<String> builder) {
+        if (size <= SQL_CACHE_LIMIT) {
+            String existing = cache[size];
+            if (existing != null) {
+                return existing;
+            }
+            String built = builder.apply(size);
+            cache[size] = built;
+            return built;
+        }
+        return builder.apply(size);
+    }
     private final DataSource source;
     private final JdbcTemplate jdbc;
     private final Counter lookups;
@@ -84,8 +112,10 @@ final class CouponIssueBatchStore {
         if (!enabled() || buyers.isEmpty() || TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Combined check requires an independent MySQL read");
         }
-        String parameters = "(?" + ",?".repeat(buyers.size() - 1) + ")";
-        String sql = WALLET + parameters + HISTORY + parameters + ")";
+        String sql = cachedSql(FRESH_WALLET_SQL, buyers.size(), n -> {
+            String p = placeholders(n);
+            return WALLET + p + HISTORY + p + ")";
+        });
         return jdbc.query(sql, statement -> {
             int index = 1;
             for (int part = 0; part < 2; part++) {
@@ -121,7 +151,8 @@ final class CouponIssueBatchStore {
         if (transactional) {
             CouponBatchJdbc.requireTransaction(source);
         }
-        String sql = READ + KEY + (" OR " + KEY).repeat(requests.size() - 1) + ")";
+        String sql = cachedSql(FIND_SQL, requests.size(),
+                n -> READ + KEY + (" OR " + KEY).repeat(n - 1) + ")");
         var matches = jdbc.query(sql, statement -> {
             if (transactional) {
                 CouponBatchJdbc.requireBound(source, statement);
@@ -148,7 +179,7 @@ final class CouponIssueBatchStore {
         if (!enabled() || ids.isEmpty() || TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("Expected a standalone MySQL delivery lookup");
         }
-        String sql = SELECT + "claim_id IN (?" + ",?".repeat(ids.size() - 1) + ")";
+        String sql = cachedSql(DELIVERY_SQL, ids.size(), n -> SELECT + "claim_id IN " + placeholders(n));
         var found = jdbc.query(sql, statement -> {
             int index = 1;
             for (long id : ids) {
@@ -159,16 +190,17 @@ final class CouponIssueBatchStore {
         return found;
     }
 
-    private String parameters(List<Long> ids) {
+    private int requireTransactionalIds(List<Long> ids) {
         if (!enabled() || ids.isEmpty()) {
             throw new IllegalArgumentException("Expected nonempty MySQL identifiers");
         }
         CouponBatchJdbc.requireTransaction(source);
-        return "(?" + ",?".repeat(ids.size() - 1) + ")";
+        return ids.size();
     }
 
     BucketView bucketView(long template, List<Long> buyers) {
-        String sql = BUCKET_VIEW + parameters(buyers) + ") AS buyer_history FROM coupon_template t WHERE t.id=?";
+        String sql = cachedSql(BUCKET_VIEW_SQL, requireTransactionalIds(buyers),
+                n -> BUCKET_VIEW + placeholders(n) + ") AS buyer_history FROM coupon_template t WHERE t.id=?");
         return jdbc.query(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             statement.setLong(1, template);
@@ -185,7 +217,7 @@ final class CouponIssueBatchStore {
             if (rows.wasNull() || history < 0 || history > 1) {
                 throw new DataIntegrityViolationException("Missing bucket history marker");
             }
-            var current = TEMPLATE.mapRow(rows, 0);
+            var current = readTemplate(rows);
             if (!Long.valueOf(template).equals(current.getId()) || rows.next()) {
                 throw new DataIntegrityViolationException("Unexpected bucket template");
             }
@@ -197,9 +229,32 @@ final class CouponIssueBatchStore {
         });
     }
 
+    private static CouponTemplate readTemplate(ResultSet rows) throws SQLException {
+        var current = new CouponTemplate();
+        current.setId(rows.getObject(1, Long.class));
+        current.setMerchantId(rows.getObject(2, Long.class));
+        current.setName(rows.getString(3));
+        current.setType(rows.getObject(4, Integer.class));
+        current.setDiscountValue(rows.getBigDecimal(5));
+        current.setMaxDiscountAmount(rows.getBigDecimal(6));
+        current.setThreshold(rows.getBigDecimal(7));
+        current.setTarget(rows.getObject(8, Integer.class));
+        current.setProductCode(rows.getString(9));
+        current.setTotal(rows.getObject(10, Integer.class));
+        current.setReceived(rows.getObject(11, Integer.class));
+        current.setPerUserLimit(rows.getObject(12, Integer.class));
+        current.setValidDays(rows.getObject(13, Integer.class));
+        current.setStartTime(rows.getObject(14, LocalDateTime.class));
+        current.setEndTime(rows.getObject(15, LocalDateTime.class));
+        current.setStatus(rows.getObject(16, Integer.class));
+        current.setCreateTime(rows.getObject(17, LocalDateTime.class));
+        current.setUpdateTime(rows.getObject(18, LocalDateTime.class));
+        return current;
+    }
+
     List<Position> bucketPositions(long template, List<Long> buyers) {
-        String sql = "SELECT user_id, MAX(user_ordinal) AS ordinal_value FROM coupon_claim_issue "
-                + "WHERE template_id=? AND user_id IN " + parameters(buyers) + " GROUP BY user_id";
+        String sql = cachedSql(BUCKET_POSITIONS_SQL, requireTransactionalIds(buyers),
+                n -> BUCKET_POSITIONS + placeholders(n) + " GROUP BY user_id");
         var remaining = new HashSet<>(buyers);
         var result = jdbc.query(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
@@ -221,7 +276,8 @@ final class CouponIssueBatchStore {
     }
 
     List<BatchQuota> quota(long template, List<Long> buyers) {
-        String sql = QUOTA + parameters(buyers) + " GROUP BY user_id";
+        String sql = cachedSql(QUOTA_SQL, requireTransactionalIds(buyers),
+                n -> QUOTA + placeholders(n) + " GROUP BY user_id");
         var rows = jdbc.query(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             statement.setLong(1, template);
@@ -237,7 +293,7 @@ final class CouponIssueBatchStore {
     }
 
     int confirm(long template, List<Long> ids) {
-        String sql = CONFIRM + parameters(ids);
+        String sql = cachedSql(CONFIRM_SQL, requireTransactionalIds(ids), n -> CONFIRM + placeholders(n));
         int matched = jdbc.update(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             statement.setLong(1, template);
@@ -255,7 +311,7 @@ final class CouponIssueBatchStore {
             throw new IllegalArgumentException("Expected a nonempty MySQL coupon batch");
         }
         CouponBatchJdbc.requireTransaction(source);
-        String sql = INSERT + ROW + ("," + ROW).repeat(rows.size() - 1);
+        String sql = cachedSql(INSERT_SQL, rows.size(), n -> INSERT + ROW + ("," + ROW).repeat(n - 1));
         int affected = jdbc.update(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             int index = 1;

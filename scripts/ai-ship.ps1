@@ -8,12 +8,42 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
+    [ValidateSet('component-pay','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption')][string]$Component,
+    [switch]$MerchantDrain,
+    [switch]$CheckoutPaths,
+    [switch]$CouponGrace,
+    [switch]$PaymentPriority,
+    [switch]$OrderReadiness,
+    [switch]$ExtendedOrderWait,
+    [switch]$BackgroundFetch,
+    [switch]$JdbcSession,
+    [switch]$ProtectedProfile,
+    [switch]$DispatchLinger,
+    [switch]$CheckoutHotspots,
+    [switch]$CaptureBatches,
+    [switch]$WiderCouponWait,
+    [switch]$WalletBinding,
+    [switch]$BoundCharges,
+    [switch]$SalesInsert,
+    [switch]$IssueLedger,
+    [switch]$FenceTiming,
+    [switch]$QueryRecovery,
+    [switch]$ServingNode,
+    [switch]$LeanCheckout,
+    [switch]$DeliveryBudget,
+    [switch]$BindingReads,
+    [switch]$QuoteContext,
+    [switch]$RetryPacing,
+    [switch]$FirstSignal,
+    [switch]$ProtectPayments,
+    [switch]$CombinedEvents,
+    [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
-    [ValidateSet('1600', '2000', '2250', '2500', '3000')][string]$IssuerTarget = '2000'
+    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '10000')][string]$IssuerTarget = '2000'
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,14 +51,124 @@ $ErrorActionPreference = "Stop"
 if ($AutoMerge -and $NoAutoMerge) {
     throw "Choose only one merge policy."
 }
+if ($ExtendedOrderWait -and -not $OrderReadiness) {
+    throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($CombinedEvents -and (-not $RetryPacing -or $FirstSignal -or $ProtectPayments)) {
+    throw "The event comparison requires -RetryPacing without -FirstSignal or -ProtectPayments."
+}
+if ($ProtectPayments -and (-not $RetryPacing -or $FirstSignal)) {
+    throw "The payment priority trial requires -RetryPacing without -FirstSignal."
+}
+if ($FirstSignal -and -not $RetryPacing) {
+    throw "The first-read comparison requires -RetryPacing."
+}
+if ($RetryPacing -and -not $QuoteContext) {
+    throw "The retry comparison requires -QuoteContext."
+}
+if ($QuoteContext -and -not $BindingReads) {
+    throw "The quote comparison requires -BindingReads."
+}
+if ($BindingReads -and -not $DeliveryBudget) {
+    throw "The binding comparison requires -DeliveryBudget."
+}
+if ($DeliveryBudget -and -not $LeanCheckout) {
+    throw "The notification deadline comparison requires -LeanCheckout."
+}
+if ($LeanCheckout -and -not $ServingNode) {
+    throw "The low overhead checkout comparison requires -ServingNode."
+}
+if ($ServingNode -and (-not $FenceTiming -or $QueryRecovery)) {
+    throw "Serving node comparison requires -WalletBinding -FenceTiming without query recovery."
+}
+if ($QueryRecovery -and -not $FenceTiming) {
+    throw "Query discovery recovery requires -WalletBinding -FenceTiming."
+}
+if ($FenceTiming -and (-not $WalletBinding -or $IssueLedger -or $SalesInsert)) {
+    throw "Admission timing requires wallet binding without ledger or sales comparisons."
+}
+if ($IssueLedger -and (-not $WalletBinding -or $SalesInsert)) {
+    throw "The ledger comparison requires wallet binding without sales batching."
+}
+if ($SalesInsert -and -not $WalletBinding) {
+    throw "The sales comparison requires -CheckoutPaths -ProtectedProfile -WalletBinding."
+}
+if ($BoundCharges -and (-not $CaptureBatches)) {
+    throw "Bound payment comparison requires -CheckoutPaths -ProtectedProfile -CaptureBatches."
+}
+if ($WalletBinding -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots -or $CaptureBatches -or $WiderCouponWait)) {
+    throw "Wallet binding requires the protected profile without other comparisons."
+}
+if ($WiderCouponWait -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots -or $CaptureBatches)) {
+    throw "Coupon notification coverage requires the protected profile without other comparisons."
+}
+if ($CaptureBatches -and (-not $ProtectedProfile -or $DispatchLinger -or $CheckoutHotspots)) {
+    throw "Capture batching requires the protected profile without other comparisons."
+}
+if ($CheckoutHotspots -and (-not $ProtectedProfile -or $DispatchLinger)) {
+    throw "Sampling requires the protected profile without a dispatch comparison."
+}
+if ($DispatchLinger -and -not $ProtectedProfile) {
+    throw "The dispatch comparison requires -CheckoutPaths -ProtectedProfile."
+}
+if ($ProtectedProfile -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness -or $BackgroundFetch -or $JdbcSession)) {
+    throw "The protected profile requires -CheckoutPaths alone."
+}
+if ($JdbcSession -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness -or $BackgroundFetch)) {
+    throw "The JDBC session comparison requires -CheckoutPaths alone."
+}
+if ($BackgroundFetch -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority -or $OrderReadiness)) {
+    throw "Background fetch comparison requires -CheckoutPaths alone."
+}
+if ($OrderReadiness -and (-not $CheckoutPaths -or $CouponGrace -or $PaymentPriority)) {
+    throw "Order readiness requires -CheckoutPaths alone."
+}
+if ($PaymentPriority -and (-not $CheckoutPaths -or $CouponGrace)) {
+    throw "Payment priority requires -CheckoutPaths alone. Both stacks include the same coupon rollout."
+}
+if ($CouponGrace -and -not $CheckoutPaths) {
+    throw "Coupon receipt timing requires -CheckoutPaths."
+}
+if ($CheckoutPaths -and (-not $BenchmarkOnly -or $MerchantDrain -or $WithTransactionChecks -or
+        $PSBoundParameters.ContainsKey('IssuerControl') -or $PSBoundParameters.ContainsKey('IssuerTarget') -or
+        $PSBoundParameters.ContainsKey('IssuerProfile') -or $PSBoundParameters.ContainsKey('IssuerBuckets') -or
+        $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
+    throw "Use -CheckoutPaths with -BenchmarkOnly and no other experiment settings."
+}
+if ($WithTransactionChecks -and (-not $BenchmarkOnly -or $MerchantDrain -or $IssuerControl -ne 'wallet')) {
+    throw "The protected wallet and admission companion requires a wallet-only comparison on a benchmark branch."
+}
+if ($Component -and (-not $BenchmarkOnly -or ($PSBoundParameters.Keys | Where-Object {
+    $_ -notin @('Branch','Message','BenchmarkOnly','Component','NoAutoMerge')
+}))) {
+    throw "Use -Component with -BenchmarkOnly and no other experiment settings."
+}
+if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
+        $PSBoundParameters.ContainsKey('IssuerTarget') -or $PSBoundParameters.ContainsKey('IssuerProfile') -or
+        $PSBoundParameters.ContainsKey('IssuerBuckets') -or $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
+    throw "Use -MerchantDrain with -BenchmarkOnly and no issuer settings."
+}
+if ($IssuerControl -eq 'async' -and $IssuerTarget -ne '10000') {
+    throw "Async diagnostics require the bounded direct burst."
+}
+if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -notin @('none', 'async') -or
+        $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256' -or $IssuerBuckets -ne '2')) {
+    throw "The short burst is diagnostic only. Use two buckets, 64x256 and 12 ms without a reference."
+}
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
+}
+if ($IssuerControl -in @('first', 'first-session') -and ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12')) {
+    throw "A first request comparison requires two buckets and a 12 ms wait."
 }
 if ($IssuerControl -in @('buckets', 'blocks', 'view') -and $IssuerBuckets -ne '2') {
     throw "A bucket comparison requires the two-bucket candidate."
 }
 if ($IssuerControl -eq 'width' -and $IssuerProfile -ne '128x256') {
     throw "A width comparison requires a 128x256 candidate."
+}
+if ($IssuerControl -in @('templates', 'wallet') -and ($IssuerBuckets -ne '2' -or $IssuerProfile -ne '64x256' -or $IssuerTarget -ne '1600')) {
+    throw "Template diagnostics require two buckets, 64x256 and the bounded 1600 target."
 }
 $promoting = $PromoteBenchmark -gt 0
 $experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'
@@ -200,9 +340,83 @@ try {
         if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
             throw "Unexpected experiment head."
         }
-        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=claims-fast -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
+        if ($CheckoutPaths) {
+            $pathMode = if ($CombinedEvents) {
+                'checkout-relay'
+            } elseif ($ProtectPayments) {
+                'checkout-protect'
+            } elseif ($FirstSignal) {
+                'checkout-signal'
+            } elseif ($RetryPacing) {
+                'checkout-recheck'
+            } elseif ($QuoteContext) {
+                'checkout-quote'
+            } elseif ($BindingReads) {
+                'checkout-bind'
+            } elseif ($DeliveryBudget) {
+                'checkout-budget'
+            } elseif ($LeanCheckout) {
+                'checkout-lean'
+            } elseif ($ServingNode) {
+                'checkout-node'
+            } elseif ($QueryRecovery) {
+                'checkout-query'
+            } elseif ($FenceTiming) {
+                'checkout-fence'
+            } elseif ($IssueLedger) {
+                'checkout-ledger'
+            } elseif ($SalesInsert) {
+                'checkout-sales'
+            } elseif ($BoundCharges) {
+                'checkout-charges'
+            } elseif ($WalletBinding) {
+                'checkout-wallet'
+            } elseif ($WiderCouponWait) {
+                'checkout-notify'
+            } elseif ($CaptureBatches) {
+                'checkout-capture'
+            } elseif ($CheckoutHotspots) {
+                'checkout-hotspots'
+            } elseif ($DispatchLinger) {
+                'checkout-dispatch'
+            } elseif ($ProtectedProfile) {
+                'checkout-tuned'
+            } elseif ($JdbcSession) {
+                'checkout-jdbc'
+            } elseif ($BackgroundFetch) {
+                'checkout-background'
+            } elseif ($ExtendedOrderWait) {
+                'checkout-window'
+            } elseif ($OrderReadiness) {
+                'checkout-ready'
+            } elseif ($PaymentPriority) {
+                'checkout-intake'
+            } elseif ($CouponGrace) {
+                'checkout-grace'
+            } else {
+                'checkout-paths'
+            }
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$pathMode"
+            if ($LASTEXITCODE) { throw "Path comparison dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested hosted $pathMode for $publishedHead. No PR opened."
+            return
+        }
+        if ($Component) {
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$Component"
+            if ($LASTEXITCODE) { throw "Component dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested hosted $Component for $publishedHead. No PR opened."
+            return
+        }
+        if ($MerchantDrain) {
+            gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f mode=merchant-drain
+            if ($LASTEXITCODE) { throw "Merchant drain dispatch failed. Inspect existing runs before retrying." }
+            Write-Output "Requested isolated merchant drain for $publishedHead. No PR opened."
+            return
+        }
+        $mode = if ($WithTransactionChecks) { 'wallet-checks' } else { 'claims-fast' }
+        gh workflow run checkout-performance.yml --repo $repo --ref $Branch -f "mode=$mode" -f "issuer_target=$IssuerTarget" -f "issuer_wait_ms=$IssuerWaitMs" -f "issuer_profile=$IssuerProfile" -f "issuer_control=$IssuerControl" -f "issuer_buckets=$IssuerBuckets"
         if ($LASTEXITCODE) { throw "Dispatch failed. Inspect the branch and its runs before retrying." }
-        Write-Output "Requested direct issuance only for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
+        Write-Output "Requested $mode for $publishedHead at $IssuerTarget/s with $IssuerWaitMs ms admission wait and $IssuerProfile batch and workers. No PR opened."
         return
     }
 

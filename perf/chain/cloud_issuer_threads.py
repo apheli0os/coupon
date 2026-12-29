@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import select
 import subprocess
@@ -16,7 +17,7 @@ import cloud_profile as profile
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
-FAST_TARGETS = (1600, 2000, 2250, 2500, 3000)
+FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000)
 ISSUER_REDO_MIB = 512
 ISSUER_WAKE_SIZE = 8
 ISSUER_PRODUCER_WAIT = 20
@@ -29,7 +30,7 @@ ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmt
 
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
-    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500) if n < target) + (target,)
+    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500, 3000) if n < target) + (target,)
 
 
 def receive_cohort(stream, timeout):
@@ -52,6 +53,86 @@ def stop_client(process):
         process.wait(timeout=4)
     except (OSError, subprocess.TimeoutExpired):
         lab.stop_app(process)
+
+
+def timing_map(lines, size):
+    result = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 4 or fields[0] == '-':
+            continue
+        lab.require(all(word.isdecimal() for word in fields), 'Invalid listener observation')
+        index, begin, end, status = map(int, fields)
+        lab.require(0 <= index < size and index not in result and begin <= end and status in (200, 202),
+                    'Unmatched listener observation')
+        result[index] = begin, end
+    return result
+
+
+def connection_evidence(driver, timings):
+    trial = driver['trial']
+    cohort = driver['samples'][:claims.WIDE_CLIENT]
+    lab.require(trial['connected'] == claims.WIDE_CLIENT // 2 and len(timings) == len(cohort)
+                and len(trial['timings']) == len(cohort), 'Incomplete paired connection cohort')
+    groups = {name: [] for name in ('cold', 'warm', 'opened', 'preconnected', 'reused')}
+    for index, (user, sent, finished, claim) in enumerate(cohort):
+        arm, route, us = trial['timings'][index]
+        begin, end = timings[index]
+        first, last = begin - driver['epoch'], end - driver['epoch']
+        lab.require(arm == ((index >> 1) ^ (index >> 2)) & 1 and route in (arm, 2)
+                    and type(us) is int and us >= 0 and claim and 0 <= sent <= finished,
+                    'Invalid paired connection trace')
+        admit, delivered = driver['issue_times'][user]
+        write = us / 1000
+        sample = dict(launch_to_parse=first - sent, write=write, write_to_parse=first - sent - write, service=last - first,
+                      response=finished - last, http=finished - sent, parse_to_register=admit - begin,
+                      register_to_confirm=delivered - admit, confirmation=delivered - driver['epoch'] - sent)
+        groups[('cold', 'warm')[arm]].append(sample)
+        groups[('opened', 'preconnected', 'reused')[route]].append(sample)
+    result = {}
+    for name, samples in groups.items():
+        if not samples:
+            continue
+        values = {}
+        for key in samples[0]:
+            measured = [item[key] for item in samples]
+            values[key] = dict(claims.quantiles(measured), mean=round(sum(measured) / len(measured), 3),
+                               negative=sum(t < 0 for t in measured))
+        result[name] = dict(count=len(samples), timely=sum(s['confirmation'] <= 500 for s in samples), ms=values)
+    return dict(arms=result, connected=trial['connected'], prepare_ms=round(trial['prepare_ms'], 3))
+
+
+def read_connection_log(folder, driver):
+    count = min(claims.WIDE_CLIENT, len(driver['samples']))
+    path = folder / 'burst.log'
+    consumed = 0
+    observed = 0
+    logs = {}
+    for _ in range(80):
+        if path.is_file() and path.stat().st_size > observed:
+            with path.open('rb') as source:
+                source.seek(consumed)
+                chunk = source.read(16 * 1024 * 1024)
+                observed = source.tell()
+            completed = chunk.rfind(b'\n') + 1
+            if completed:
+                delta = timing_map(chunk[:completed].decode('utf8').splitlines(), count)
+                lab.require(logs.keys().isdisjoint(delta), 'Duplicate burst timing across flushes')
+                logs.update(delta)
+                consumed += completed
+                if len(logs) == count:
+                    return connection_evidence(driver, logs)
+        time.sleep(0.25)
+    raise RuntimeError(f'Parsed burst observations {len(logs)}/{count} after {consumed} bytes')
+
+
+def listener_capacity(lines, port, ceiling):
+    listeners = [line.split() for line in lines.splitlines() if line.split()[:1] == ['LISTEN']]
+    matching = [row for row in listeners if len(row) >= 5 and row[3].endswith(f':{port}')]
+    lab.require(len(matching) == 1 and matching[0][2].isdecimal()
+                and int(matching[0][2]) == claims.WIDE_CLIENT and ceiling >= claims.WIDE_CLIENT,
+                'Unexpected burst listen queue')
+    return dict(backlog=int(matching[0][2]), somaxconn=ceiling)
 
 
 def tcp_stats(source):
@@ -117,6 +198,30 @@ def observe_segments(name, codec):
                 bytes_per_replica=sum(sizes[0]), total_bytes=sum(map(sum, sizes)))
 
 
+REVOCATION_FIRST = 809000000
+
+
+def validate_revocations(reply, issued, totals, counters, wait, asynchronous=False):
+    claims_by_user = reply['claims']
+    expected = {}
+    lab.require(len(claims_by_user) == 16, 'Missing identity decisions')
+    for offset, value in enumerate(claims_by_user):
+        if offset % 4 in (0, 3):
+            lab.require(isinstance(value, str) and value.isascii() and value.isdigit() and 0 < int(value) < 2**63,
+                        'Missing receipt for active buyer')
+            expected[REVOCATION_FIRST + offset] = int(value)
+        else:
+            lab.require(value is None, 'Revoked buyer received a claim')
+    lab.require(len(set(expected.values())) == len(issued) == 8 and dict(issued) == expected
+                and totals == [16, 8, 8, 8], 'Wrong owner, wallet, quota or replay after logout')
+    checks = 24 + (len(issued) if asynchronous else 0)
+    lab.require(counters['auth_checks'] == counters['jwt_checks'] == counters['auth_keys'] == checks
+                and 0 < counters['auth_calls'] <= checks <= counters['auth_calls'] * (16 if wait else 1),
+                'Missing identity probe evidence')
+    return dict(issued=len(issued), denied=8, denied_replays=8, checked=counters['auth_checks'],
+                calls=counters['auth_calls'], reconciled=True)
+
+
 def admission_width(batch, threads):
     if os.environ.get('ISSUER_CONTROL') != 'width':
         return batch
@@ -144,18 +249,41 @@ def http_boundary(row, samples):
                 difference_ms=round((elapsed - recorded) / count, 3))
 
 
+def enable_async_burst(runner):
+    lab.require(runner.data.get('burst_only') and runner.data.get('issuer_target') == claims.BURST_TARGET
+                and runner.data.get('issuer_control') == 'none' and not lab.SECOND_STACK,
+                'Asynchronous admission requires a dedicated burst')
+    runner.data['admission_arm'] = 'async'
+    runner.admission_arm = 'async'
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
-    runner.direct_rates = fast_rates(target)
+    runner.direct_rates = () if target == claims.BURST_TARGET else fast_rates(target)
     runner.ahead_mode = 'ahead'
     runner.snapshot_mode = 'reuse'
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
+    if target == claims.BURST_TARGET:
+        lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
+                    and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
+        runner.data['burst_only'] = True
+    if comparison in ('first', 'first-session'):
+        lab.require(buckets == 2 and wait == 12, 'First request measurement needs striped lanes and bounded waiting')
+        runner.data['issuer_collect_first'] = comparison == 'first-session' or not lab.SECOND_STACK
+    if comparison in ('session', 'first-session'):
+        runner.data['issuer_local_session'] = not lab.SECOND_STACK
+    if comparison in ('templates', 'wallet'):
+        lab.require(target == 1600 and wait == 12 and buckets == 2
+                    and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
+        runner.data['template_count'] = 10 if lab.SECOND_STACK or comparison == 'wallet' else 1
+        if comparison == 'wallet':
+            runner.data['combine_wallets'] = not lab.SECOND_STACK
     runner.data['revocation_wait_us'] = 0 if control == 'revocation' else 1000
     runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
@@ -170,7 +298,16 @@ def configure_target(runner, target, wait):
 
 
 def require_target(data, target):
+    if target == claims.BURST_TARGET:
+        rows = data['stages'][1:]
+        lab.require(data.get('burst_only') and data.get('passed') and data['confirmed_rate'] is None
+                    and [(r['kind'], r['rate'], r['seconds']) for r in rows] == list(claims.BURST_PLAN)
+                    and all(claims.burst_qualified(r) for r in rows), 'Short burst not confirmed')
+        return
     lab.require(data.get('confirmed_rate') == target and data.get('passed'), 'Target not sustained')
+    if data.get('combine_wallets'):
+        lab.require(all(r['delta']['wallet_group_transactions'] > 0 for r in data['stages']
+                        if r['rate'] == target and r['qualified']), 'Target never exercised grouped wallets')
     for kind, duration in (('probe', 30), ('repeat', 60)):
         qualified = [r for r in data['stages'] if r['kind'] == kind and r['rate'] == target and r['seconds'] == duration
                      and r['qualified'] and r['audited'] and not r['stop'] and not r['failures']]
@@ -215,9 +352,32 @@ def auth_counters(payload, expected):
     return result
 
 
-def verify_auth(delta, expected, wait, width):
-    lab.require(delta['auth_checks'] == delta['jwt_checks'] == delta['auth_keys'] == expected
-                and 0 <= delta['auth_calls'] <= expected <= delta['auth_calls'] * (16 if wait else 1)
+def wallet_group_counters(payload, enabled):
+    lab.require(lab.value(payload, 'mall_coupon_issue_wallet_grouping') == int(enabled),
+                'Unexpected wallet grouping at runtime')
+    result = {}
+    for tag in ('transactions', 'rows', 'fallbacks', 'lookups', 'evictions'):
+        value = lab.value(payload, 'mall_coupon_issue_wallet_combined_' + tag + '_total')
+        lab.require(value is not None and value >= 0 and value.is_integer(), 'Missing grouping evidence')
+        result['wallet_group_' + tag] = int(value)
+    return result
+
+
+def verify_wallet_groups(delta, n, enabled):
+    groups = delta['wallet_group_transactions']
+    rows = delta['wallet_group_rows']
+    lab.require(0 <= groups <= delta['delivery_count'] and groups * 2 <= rows <= min(n, groups * 256)
+                and delta['wallet_group_fallbacks'] == 0 and (enabled or groups == 0)
+                and groups <= delta['wallet_group_lookups'] == delta['wallet_group_evictions'] <= rows - groups
+                and delta['delivery_sum'] == n, 'Wallet groups do not reconcile')
+
+
+def verify_auth(delta, expected, wait, width, asynchronous=False):
+    if asynchronous:
+        lab.require(delta['worker_submissions'] == expected, 'Missing async admission submissions')
+    checks = expected * (2 if asynchronous else 1)
+    lab.require(delta['auth_checks'] == delta['jwt_checks'] == delta['auth_keys'] == checks
+                and 0 <= delta['auth_calls'] <= checks <= delta['auth_calls'] * (16 if wait else 1)
                 and min(delta['auth_us'], delta['jwt_us']) >= 0, 'Mismatched verification or revocation population')
     large = delta['large_calls']
     lab.require(0 <= large <= delta['admission_count'] and 65 * large <= delta['large_rows'] <= width * large
@@ -638,6 +798,20 @@ class ThreadExperiment(claims.ClaimRunner):
             options.append('--mall.coupon.reconcile-bound-pages=true')
         if self.data.get('issuer_target') and service == 'coupon':
             options.append('--mall.coupon.issue.revocation-wait-us=' + str(self.data['revocation_wait_us']))
+            if self.data.get('burst_only'):
+                options.append(f'--server.tomcat.accept-count={claims.WIDE_CLIENT}')
+                options.extend(['--server.tomcat.accesslog.enabled=true',
+                                '--server.tomcat.accesslog.directory=' + str(self.directory),
+                                '--server.tomcat.accesslog.rotate=false',
+                                '--server.tomcat.accesslog.prefix=burst', '--server.tomcat.accesslog.suffix=.log',
+                                '--server.tomcat.accesslog.pattern=%{X-Bench-Index}i %{begin:msec}t %{end:msec}t %s'])
+            if 'issuer_collect_first' in self.data:
+                options.append('--mall.coupon.issue.collect-first=' + str(self.data['issuer_collect_first']).lower())
+            if 'issuer_local_session' in self.data:
+                local = str(self.data['issuer_local_session']).lower()
+                options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
+            if 'combine_wallets' in self.data:
+                options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
             options.append(producer_option(self.data['issuer_producer_ms']))
             options += routing_options(self.data['issuer_span'])
@@ -652,13 +826,24 @@ class ThreadExperiment(claims.ClaimRunner):
         return options
 
     def ready(self):
-        return super().ready() and routing_ready(self.data.get('issuer_span', 0))
+        if not super().ready() or not routing_ready(self.data.get('issuer_span', 0)):
+            return False
+        if self.data.get('burst_only') and 'listener_capacity' not in self.data:
+            self.data['listener_capacity'] = listener_capacity(
+                lab.execute(['ss', '-Hlnt']), lab.PORTS['coupon'], int(Path('/proc/sys/net/core/somaxconn').read_text()))
+        return True
 
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            if 'issuer_collect_first' in self.data:
+                actual = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
+                lab.require(actual == int(self.data['issuer_collect_first']), 'Unexpected first request policy')
+                self.data['observed_collect_first'] = bool(actual)
             counters.update(auth_counters(coupon, self.data['revocation_wait_us']))
+            if 'combine_wallets' in self.data:
+                counters.update(wallet_group_counters(coupon, self.data['combine_wallets']))
             counters.update(dispatch_counters(coupon, True))
             self.data['issuer_bound_producer_ms'] = verify_producer(coupon, self.data['issuer_producer_ms'])
             counters.update(publisher_counters(coupon))
@@ -678,6 +863,12 @@ class ThreadExperiment(claims.ClaimRunner):
         env = super().driver_environment()
         if self.pacing:
             env['CLAIM_PACING'] = self.pacing
+        if self.data.get('burst_only'):
+            env['CLAIM_BURST'] = 'true'
+        if self.data.get('template_count'):
+            env['CLAIM_TEMPLATE_COUNT'] = str(self.data['template_count'])
+        if self.data.get('combine_wallets'):
+            env['CLAIM_COMBINE_WALLETS'] = 'true'
         return env
 
     def issue_session(self, first, rate, seconds):
@@ -693,10 +884,49 @@ class ThreadExperiment(claims.ClaimRunner):
         lab.require(self.generator.stdin.write(frame) == len(frame), 'Incomplete cohort command')
         return receive_cohort(self.generator.stdout, seconds + 25)
 
+    def check_revocations(self):
+        lab.check_host()
+        wait = self.data['revocation_wait_us']
+        before = auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), wait)
+        raw = lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-claims.cjs', '--check-revocations'],
+                          self.driver_environment(), timeout=25)
+        reply = json.loads(raw)
+        template = int(reply['template'])
+        lab.require(0 < template < 2**63, 'Missing identity probe template')
+        self.drain(template, 8)
+        after = auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), wait)
+        rows = self.sql(f"""
+            SELECT i.user_id, i.claim_id FROM mall_coupon.coupon_claim_issue i
+            JOIN mall_coupon.user_coupon w ON w.id=i.claim_id AND w.template_id=i.template_id AND w.user_id=i.user_id
+            WHERE i.template_id={template} AND i.user_ordinal=1 AND i.retry_at IS NULL AND i.delivered_at IS NOT NULL
+              AND i.request_key=CONCAT('issue-',i.user_id) AND w.status=0 AND w.order_id IS NULL
+        """)
+        totals = self.sql(f"""
+            SELECT total, received, (SELECT COUNT(*) FROM mall_coupon.coupon_claim_issue WHERE template_id={template}),
+                   (SELECT COUNT(*) FROM mall_coupon.user_coupon WHERE template_id={template})
+            FROM mall_coupon.coupon_template WHERE id={template}
+        """)
+        buckets = self.sql(f"""
+            SELECT bucket_id,quota,issued,confirmed FROM mall_coupon.coupon_template_bucket
+            WHERE template_id={template} ORDER BY bucket_id
+        """)
+        lab.require([list(map(int, line.split())) for line in buckets.splitlines()] == (
+            [[0, 8, 4, 4], [1, 8, 4, 4]] if self.data['buckets'] == 2 else []), 'Revocation quota mismatch')
+        prefix = 'coupon:{' + str(template) + '}:'
+        projection = lab.execute(['docker', 'exec', self.redis, 'redis-cli', '--raw', 'EVAL',
+                                  "return {redis.call('GET',KEYS[1]) or 'missing',redis.call('HLEN',KEYS[2])}", '2',
+                                  prefix + 'stock', prefix + 'claims'])
+        lab.require(projection.splitlines() == ['8', '8'], 'Revocation projection mismatch')
+        return validate_revocations(reply, [tuple(map(int, row.split())) for row in rows.splitlines()],
+                                    list(map(int, totals.split())), {k: after[k] - v for k, v in before.items()}, wait,
+                                    self.admission_arm == 'async')
+
     def capture_profiles(self):
         super().capture_profiles()
         if self.data.get('issuer_target'):
             self.data['issuer_logs'] = observe_segments(self.name, self.data['issuer_codec'])
+            self.phase('verify revoked and active claims')
+            self.data['revocation_probe'] = self.check_revocations()
             self.save()
 
     def commit_monitor(self):
@@ -734,11 +964,18 @@ class ThreadExperiment(claims.ClaimRunner):
         passed = super().audit_claims(row, first, driver, template)
         if self.pacing:
             record_writes(row, driver, self.pacing)
+        if passed and row['rate'] == claims.BURST_TARGET and not row['failures']:
+            row['connections'] = read_connection_log(self.directory, driver)
         if self.data.get('issuer_target'):
             if passed:
                 row['http_boundary'] = http_boundary(row, driver['samples'])
                 if not row['failures']:
-                    verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch)
+                    verify_auth(row['delta'], row['accepted'], self.data['revocation_wait_us'], self.direct_batch,
+                                self.admission_arm == 'async')
+                    if 'combine_wallets' in self.data:
+                        verify_wallet_groups(row['delta'], row['delivered'], self.data['combine_wallets'])
+            evidence = row['writes']['boundary']
+            lab.require(0 <= evidence['shortage'] <= evidence['polls'] <= evidence['rounds'], 'Invalid I/O polling evidence')
             lab.require(row['writes']['cohort'] == len(self.data['stages']) - 1, 'Unexpected issuer cohort')
             if passed and not row.get('stop'):
                 groups = row['delta']['admission_count']
@@ -783,10 +1020,13 @@ def main():
     mode.add_argument('--preflight', choices=('separate', 'combined'))
     mode.add_argument('--overlap', choices=('inline', 'ahead'))
     mode.add_argument('--pacing', choices=('loop', 'tick'))
-    mode.add_argument('--fast-target', type=int, choices=FAST_TARGETS)
+    mode.add_argument('--fast-target', type=int, choices=(*FAST_TARGETS, claims.BURST_TARGET))
     parser.add_argument('--fast-batch', type=int, choices=(64, 128))
     parser.add_argument('--fast-wait-ms', type=int, choices=(0, 12), default=0)
+    parser.add_argument('--async-burst', action='store_true')
     args = parser.parse_args()
+    if args.async_burst and args.fast_target != claims.BURST_TARGET:
+        parser.error('Async burst not selected')
     if args.threads == 128 and not args.fast_target:
         parser.error('The narrow issuer profile requires a separate fast target')
     if args.fast_batch and not args.fast_target:
@@ -800,6 +1040,8 @@ def main():
         runner = ThreadExperiment(stack, args.threads, args.snapshot, args.preflight, args.overlap, pacing, batch)
         if args.fast_target:
             configure_target(runner, args.fast_target, args.fast_wait_ms)
+            if args.async_burst:
+                enable_async_burst(runner)
         try:
             runner.run()
             if args.fast_target:

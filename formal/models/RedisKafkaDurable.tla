@@ -401,6 +401,13 @@ FailureCannotPublishCommit ==
     [][UncommittedFailure => UNCHANGED <<consumeCursor, dbState, dbOid, dbSlot, dbVer,
                                         dbActiveSlot, dbUsedSlotVer, redisState>>]_vars
 
+ReservationOnServingNode ==
+    [][nextOid' > nextOid =>
+        /\ redisRunId = metaRunId
+        /\ redisRunId' = redisRunId
+        /\ seq' = seq + 1
+        /\ activityPhase = "ACTIVE"]_vars
+
 ReservationRespectsObservedFloor ==
     [][seq' > seq => seq >= KafkaMaxSeq]_vars
 

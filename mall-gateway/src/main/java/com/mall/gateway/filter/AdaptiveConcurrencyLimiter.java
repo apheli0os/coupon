@@ -35,6 +35,12 @@ final class AdaptiveConcurrencyLimiter {
         }
     }
 
+    @FunctionalInterface
+    interface RejectionObserver {
+        void rejected(int held, int localLimit, int routeAllowance);
+    }
+
+    private final RejectionObserver rejectionObserver;
     private final Policy policy;
     private final LongSupplier clock;
     private final long targetNanos;
@@ -56,6 +62,11 @@ final class AdaptiveConcurrencyLimiter {
     private volatile Saturation lastSaturation;
 
     AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock) {
+        this(policy, clock, null);
+    }
+
+    AdaptiveConcurrencyLimiter(Policy policy, LongSupplier clock, RejectionObserver rejectionObserver) {
+        this.rejectionObserver = rejectionObserver;
         this.policy = policy;
         this.clock = clock;
         this.admissionState = new AtomicLong(packAdmissionState(policy.initial(), 0));
@@ -95,6 +106,13 @@ final class AdaptiveConcurrencyLimiter {
             limit = currentLimit(current);
             if (inFlight >= policy.maximum() || inFlight >= hardCeiling
                     || !shadow && (inFlight >= limit || inFlight >= ceiling)) {
+                if (rejectionObserver != null) {
+                    try {
+                        rejectionObserver.rejected(inFlight, shadow ? policy.maximum() : limit,
+                                shadow ? hardCeiling : Math.min(ceiling, hardCeiling));
+                    } catch (RuntimeException ignored) {
+                    }
+                }
                 if (observeSaturation) {
                     Window seen = window.get();
                     double average = seen.success() == 0 ? 0 : seen.duration() / seen.success() / 1_000_000.0;

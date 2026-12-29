@@ -102,9 +102,21 @@ public interface SeckillActivityMapper extends BaseMapper<SeckillActivity> {
     @Insert("""
             <script>INSERT INTO seckill_sold_contribution (activity_id, order_id, quantity) VALUES
             <foreach collection="rows" item="row" separator=",">(#{activityId}, #{row.orderId}, #{row.quantity})</foreach>
-            ON DUPLICATE KEY UPDATE quantity = VALUES(quantity)</script>
+            </script>
             """)
-    void saveContributions(@Param("activityId") long activityId, @Param("rows") List<SoldContribution> rows);
+    int insertContributions(@Param("activityId") long activityId, @Param("rows") List<SoldContribution> rows);
+
+    @Update("""
+            <script>UPDATE seckill_sold_contribution SET quantity=0
+            WHERE activity_id=#{activityId} AND quantity &gt; 0 AND order_id IN
+            <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    int cancelContributions(@Param("activityId") long activityId, @Param("ids") List<String> ids);
+
+    @Update("UPDATE seckill_activity SET sold_count=sold_count+#{delta} "
+            + "WHERE id=#{activityId} AND sold_count<=total_stock-#{delta}")
+    int tryAddSales(@Param("activityId") long activityId, @Param("delta") int delta);
 
     @Update("UPDATE seckill_activity SET sold_count = sold_count + #{delta} WHERE id = #{activityId}")
     int addContributions(@Param("activityId") long activityId, @Param("delta") int delta);

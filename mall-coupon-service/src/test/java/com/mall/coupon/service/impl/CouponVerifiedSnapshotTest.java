@@ -76,8 +76,12 @@ class CouponVerifiedSnapshotTest {
     }
 
     private CouponClaimMessage message(long id, boolean delivered) {
+        return message(41, id, delivered);
+    }
+
+    private CouponClaimMessage message(long templateId, long id, boolean delivered) {
         var template = new CouponTemplate();
-        template.setId(41L);
+        template.setId(templateId);
         template.setType(1);
         template.setDiscountValue(new BigDecimal("1.20"));
         template.setName("test");
@@ -85,7 +89,7 @@ class CouponVerifiedSnapshotTest {
         var now = LocalDateTime.of(2026, 1, 1, 10, 30);
         template.setEndTime(now.plusDays(3));
         var message = CouponIssueSnapshot.create(template, id + 10, id, now, "sql-source");
-        database.put(id, new CouponIssue(id, 41, id + 10, null, "k" + id, 1, snapshots.encode(message),
+        database.put(id, new CouponIssue(id, templateId, id + 10, null, "k" + id, 1, snapshots.encode(message),
                 "sql-source", 0, delivered));
         message.setOriginTraceId("transport");
         return message;
@@ -93,6 +97,45 @@ class CouponVerifiedSnapshotTest {
 
     private double total(String source) {
         return registry.get("mall.coupon.issue.wallet.snapshot").tag("source", source).counter().count();
+    }
+
+    @Test
+    void mixedProofRequiresOneStoreAndAllIdentitiesBeforePublishingAnySnapshot() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.prepared-delivery-read", "true"),
+                registry);
+        var one = message(41, 1, false);
+        var two = message(42, 2, true);
+        var groups = new java.util.TreeMap<Long, List<CouponClaimMessage>>();
+        groups.put(41L, List.of(one));
+        groups.put(42L, List.of(two));
+        var proof = new VerifiedSnapshots();
+        assertTrue(ledger.registeredTogether(groups, proof).isEmpty());
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertTrue(ledger.registeredTogether(groups, proof).isEmpty());
+        } finally {
+            TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        verify(store, never()).deliveryEntries(anyList());
+        var first = database.get(1L);
+        var second = database.get(2L);
+        var ids = List.of(1L, 2L);
+        when(store.deliveryEntries(ids)).thenReturn(List.of(second, first));
+        assertEquals(List.of(first, second), ledger.registeredTogether(groups, proof).orElseThrow());
+        verify(store).deliveryEntries(ids);
+        assertNotSame(one, proof.forWallet(List.of(first)).get(0));
+        assertThrows(DataIntegrityViolationException.class, () -> proof.forWallet(List.of(second)));
+        two.setDiscountValue(new BigDecimal("9.99"));
+        var rejected = new VerifiedSnapshots();
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registeredTogether(groups, rejected));
+        assertThrows(DataIntegrityViolationException.class, () -> rejected.forWallet(List.of(first)));
+        two.setId(1L);
+        assertThrows(DataIntegrityViolationException.class, () -> ledger.registeredTogether(groups, rejected));
+        verify(store, times(2)).deliveryEntries(ids);
     }
 
     @Test
@@ -217,5 +260,96 @@ class CouponVerifiedSnapshotTest {
         assertNotSame(original, another);
         assertThrows(DataIntegrityViolationException.class, () -> rows.forWallet(List.of(another)));
         assertEquals(1, rows.forWallet(List.of(original)).size());
+    }
+
+    @Test
+    void fastDecodeHandlesIsoSpaceArrayAndStringLongPayloadsAndRejectsCorruption() {
+        var springMapper = new ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var module = new com.fasterxml.jackson.databind.module.SimpleModule();
+        module.addSerializer(Long.class, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        module.addSerializer(Long.TYPE, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        springMapper.registerModule(module);
+        var fastSnapshots = new CouponIssueSnapshot(springMapper);
+        var template = new CouponTemplate();
+        template.setId(41L);
+        template.setMerchantId(99L);
+        template.setType(2);
+        template.setDiscountValue(new BigDecimal("12.50"));
+        template.setMaxDiscountAmount(new BigDecimal("50.00"));
+        template.setThreshold(new BigDecimal("100.00"));
+        template.setName("春促\"优惠券\"");
+        template.setProductCode("SKU-1");
+        template.setValidDays(3);
+        var now = LocalDateTime.of(2026, 12, 29, 13, 33, 12);
+        template.setEndTime(now.plusDays(10));
+        var created = CouponIssueSnapshot.create(template, 1001L, 9000000000000000123L, now, "trace-fast");
+        String encoded = fastSnapshots.encode(created);
+        var row = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, encoded, "trace-fast", 0, false);
+        var decoded = fastSnapshots.decode(row);
+        assertEquals(created, decoded);
+
+        String spaceDate = encoded.replace("T13:", " 13:");
+        var spaceRow = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, spaceDate, "trace-fast", 0, false);
+        assertEquals(created, fastSnapshots.decode(spaceRow));
+
+        var wrongOwner = new CouponIssue(9000000000000000123L, 41L, 1002L, 99L, "k1", 1L, encoded, "trace-fast", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> fastSnapshots.decode(wrongOwner));
+
+        var malformed = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, "{broken", "trace-fast", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> fastSnapshots.decode(malformed));
+    }
+
+    @Test
+    void historicalArrayDatesRespectConfiguredPrecisionAndIdentity() throws Exception {
+        for (boolean nanos : List.of(true, false)) {
+            var mapper = new ObjectMapper().findAndRegisterModules()
+                    .configure(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATE_TIMESTAMPS_AS_NANOSECONDS, nanos)
+                    .configure(com.fasterxml.jackson.databind.DeserializationFeature.READ_DATE_TIMESTAMPS_AS_NANOSECONDS, nanos);
+            var message = new CouponClaimMessage();
+            message.setId(10L);
+            message.setTemplateId(41L);
+            message.setUserId(18L);
+            message.setMerchantId(99L);
+            message.setCreateTime(LocalDateTime.of(2026, 12, 29, 11, 22, 33, 456_000_000));
+            String payload = mapper.writeValueAsString(message);
+            var row = new CouponIssue(10L, 41L, 18L, 99L, "k1", 1L, payload, "trace", 0, false);
+            assertEquals(message, new CouponIssueSnapshot(mapper).decode(row));
+        }
+    }
+
+    @Test
+    void duplicateNullOwnerCannotRetainAnEarlierValue() {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        String payload = "{\"id\":10,\"templateId\":41,\"merchantId\":99,\"userId\":18,\"userId\":null}";
+        var row = new CouponIssue(10L, 41L, 18L, 99L, "k1", 1L, payload, "trace", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> new CouponIssueSnapshot(mapper).decode(row));
+    }
+
+    @Test
+    void fastEncodeMatchesObjectMapperAcrossEscapesNullsAndSubSecondFallback() throws Exception {
+        var springMapper = new ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var module = new com.fasterxml.jackson.databind.module.SimpleModule();
+        module.addSerializer(Long.class, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        module.addSerializer(Long.TYPE, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        springMapper.registerModule(module);
+        var fastSnapshots = new CouponIssueSnapshot(springMapper);
+        var template = new CouponTemplate();
+        template.setId(41L);
+        template.setType(1);
+        template.setDiscountValue(new BigDecimal("5.00"));
+        template.setName("a\"b\\c\nd\te\u0007");
+        template.setValidDays(2);
+        var now = LocalDateTime.of(2026, 12, 29, 13, 33, 12);
+        template.setEndTime(now.plusDays(5));
+        var created = CouponIssueSnapshot.create(template, 1001L, 9000000000000000123L, now, "trace-esc");
+        String fastJson = fastSnapshots.encode(created);
+        assertEquals(springMapper.readTree(springMapper.writeValueAsString(created)), springMapper.readTree(fastJson));
+        assertEquals(created, springMapper.readValue(fastJson, CouponClaimMessage.class));
+
+        created.setCreateTime(now.withNano(123_000_000));
+        String fallbackJson = fastSnapshots.encode(created);
+        assertEquals(springMapper.readTree(springMapper.writeValueAsString(created)), springMapper.readTree(fallbackJson));
     }
 }

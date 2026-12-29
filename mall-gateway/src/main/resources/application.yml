@@ -370,6 +370,11 @@ resilience4j:
         failureRateThreshold: 50
         waitDurationInOpenState: 10s
         permittedNumberOfCallsInHalfOpenState: 5
+    instances:
+      seckillReadCb:
+        baseConfig: default
+        ignoreExceptions:
+          - com.mall.gateway.config.SeckillQueryLoadBalancer$NoReadyInstance
   timelimiter:
     configs:
       default:

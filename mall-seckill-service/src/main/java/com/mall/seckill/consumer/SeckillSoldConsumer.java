@@ -8,13 +8,18 @@ import com.mall.seckill.mapper.SeckillActivityMapper;
 import com.mall.seckill.mapper.SoldContribution;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.OrderCreationSignals;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -35,6 +40,19 @@ public class SeckillSoldConsumer {
     private final AdmissionInventory inventory;
     private final TransactionOperations transactions;
     private OrderCreationSignals signals;
+    private boolean fastInsert;
+    private Counter fastBatches;
+    private Counter fastRows;
+    private Counter rereads;
+
+    @Autowired(required = false)
+    void configureSales(@Value("${mall.seckill.sales.fast-insert:false}") boolean enabled, MeterRegistry registry) {
+        fastInsert = enabled;
+        fastBatches = registry.counter("mall.seckill.sales.fast.batches");
+        fastRows = registry.counter("mall.seckill.sales.fast.rows");
+        rereads = registry.counter("mall.seckill.sales.fast.rereads");
+        registry.gauge("mall.seckill.sales.fast.enabled", this, consumer -> consumer.fastInsert ? 1 : 0);
+    }
 
     @Autowired(required = false)
     void attachSignals(OrderCreationSignals signals) {
@@ -86,10 +104,12 @@ public class SeckillSoldConsumer {
                 }
             }
         }
+        boolean tryFresh = fastInsert && !cancelled && messages.stream().allMatch(message -> message != null
+                && Integer.valueOf(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET).equals(message.getStockBucket()));
         RuntimeException firstFailure = null;
         for (var entry : groups.entrySet()) {
             try {
-                applyGroup(entry.getKey(), entry.getValue(), cancelled);
+                applyGroup(entry.getKey(), entry.getValue(), cancelled, tryFresh);
             } catch (MissingActivityException | DataIntegrityViolationException failure) {
                 if (firstFailure == null) {
                     firstFailure = failure;
@@ -101,11 +121,14 @@ public class SeckillSoldConsumer {
         }
     }
 
-    private void applyGroup(long id, ActivityBatch batch, boolean cancelled) {
+    private void applyGroup(long id, ActivityBatch batch, boolean cancelled, boolean tryFresh) {
         if (id == 0) {
             batch.releases().values().forEach(owner -> transactions.executeWithoutResult(tx ->
                     inventory.release(0, owner.userId(), owner.orderId())));
             acknowledge(id, batch);
+            return;
+        }
+        if (tryFresh && tryInsertSales(id, batch.updates())) {
             return;
         }
         transactions.executeWithoutResult(tx -> {
@@ -133,27 +156,99 @@ public class SeckillSoldConsumer {
         }
     }
 
+    private boolean tryInsertSales(long activityId, Map<String, Integer> updates) {
+        if (TransactionSynchronizationManager.isActualTransactionActive()
+                || TransactionSynchronizationManager.isSynchronizationActive()) {
+            return false;
+        }
+        var rows = new ArrayList<SoldContribution>(updates.size());
+        long quantity = 0;
+        for (var entry : updates.entrySet()) {
+            if (entry.getValue() <= 0) {
+                return false;
+            }
+            quantity += entry.getValue();
+            rows.add(new SoldContribution(entry.getKey(), entry.getValue()));
+        }
+        if (quantity > Integer.MAX_VALUE) {
+            return false;
+        }
+        int delta = (int) quantity;
+        boolean applied = Boolean.TRUE.equals(transactions.execute(tx -> {
+            if (!tx.isNewTransaction()) {
+                return false;
+            }
+            int affected = activities.tryAddSales(activityId, delta);
+            if (affected == 0) {
+                return false;
+            }
+            if (affected != 1) {
+                throw new DataIntegrityViolationException("Ambiguous activity during sales update");
+            }
+            try {
+                insertAll(activityId, rows);
+            } catch (DuplicateKeyException replay) {
+                tx.setRollbackOnly();
+                return false;
+            }
+            return true;
+        }));
+        try {
+            if (applied) {
+                fastBatches.increment();
+                fastRows.increment(rows.size());
+            } else {
+                rereads.increment();
+            }
+        } catch (RuntimeException ignored) {
+            return applied;
+        }
+        return applied;
+    }
+
+    private void insertAll(long activityId, List<SoldContribution> rows) {
+        if (activities.insertContributions(activityId, rows) != rows.size()) {
+            throw new DataIntegrityViolationException("Incomplete sales contribution insert");
+        }
+    }
+
     private void persist(long activityId, Map<String, Integer> updates, boolean cancelled) {
         if (activities.lockActivity(activityId) == null) {
             throw new MissingActivityException(activityId);
         }
         Map<String, Integer> previous = new HashMap<>();
-        activities.contributions(activityId, List.copyOf(updates.keySet()))
-                .forEach(row -> previous.put(row.orderId(), row.quantity()));
-        List<SoldContribution> changes = new ArrayList<>();
-        int delta = 0;
-        for (var update : updates.entrySet()) {
-            Integer old = previous.get(update.getKey());
-            if (old == null || cancelled && old != 0) {
-                changes.add(new SoldContribution(update.getKey(), update.getValue()));
-                delta += update.getValue() - (old == null ? 0 : old);
+        for (var row : activities.contributions(activityId, List.copyOf(updates.keySet()))) {
+            if (!updates.containsKey(row.orderId()) || previous.putIfAbsent(row.orderId(), row.quantity()) != null) {
+                throw new DataIntegrityViolationException("Ambiguous order identity in sales contributions");
             }
         }
-        if (!changes.isEmpty()) {
-            activities.saveContributions(activityId, changes);
-            if (delta != 0) {
-                activities.addContributions(activityId, delta);
+        var inserts = new ArrayList<SoldContribution>();
+        var removals = new ArrayList<String>();
+        long delta = 0;
+        for (var update : updates.entrySet()) {
+            Integer old = previous.get(update.getKey());
+            if (old == null) {
+                if (!cancelled && update.getValue() <= 0) {
+                    throw new DataIntegrityViolationException("Invalid sales quantity");
+                }
+                inserts.add(new SoldContribution(update.getKey(), update.getValue()));
+                delta += update.getValue();
+            } else if (cancelled && old != 0) {
+                removals.add(update.getKey());
+                delta -= old;
             }
+        }
+        if (delta > Integer.MAX_VALUE || delta < Integer.MIN_VALUE) {
+            throw new DataIntegrityViolationException("Sales change exceeds counter range");
+        }
+        if (!inserts.isEmpty()) {
+            insertAll(activityId, inserts);
+        }
+        if (!removals.isEmpty() && activities.cancelContributions(activityId, removals) != removals.size()) {
+            throw new DataIntegrityViolationException("Incomplete sales cancellation");
+        }
+        if (delta != 0 && activities.addContributions(activityId, (int) delta) != 1) {
+            throw new DataIntegrityViolationException("Missing activity during sales update");
         }
     }
 

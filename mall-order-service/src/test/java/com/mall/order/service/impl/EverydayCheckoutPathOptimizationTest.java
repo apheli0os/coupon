@@ -270,6 +270,25 @@ class EverydayCheckoutPathOptimizationTest {
     }
 
     @Test
+    void receiptAndOwnedViewsMatchFullRowsAcrossStatesAndKeepPriceFallback() {
+        var service = orderService(mock(LocalPayments.class), mock(CouponFeignClient.class), new MockEnvironment());
+        for (int status = 0; status <= 3; status++) {
+            String id = "read-" + status;
+            insertOpenOrder(id, 7, status == 0 ? null : 501L, status == 0 ? null : PAY);
+            db.update("UPDATE seckill_order SET status=?, stock_restored=? WHERE order_id=?", status, status == 2 ? 1 : 0, id);
+            var expected = service.queryByOrderId(id, null);
+            assertEquals(status == 0 ? TOTAL : PAY, expected.getPayAmount());
+            dialect.reset();
+            assertEquals(expected, service.queryByOrderId(id, 7L));
+            assertEquals(expected, service.queryResult(2001L, 7L, id));
+            assertEquals(2, dialect.count());
+            assertNull(orders.readReceiptResult(2002L, 7L, id));
+            assertNull(orders.readReceiptResult(2001L, 8L, id));
+            assertNull(orders.readOwnedResult(id, 8L));
+        }
+    }
+
+    @Test
     void deferredCaptureComparisonProvesSqlAndCommitReductionsAcrossAllThreeModes() {
         var baselineTx = paymentTx(new MockEnvironment());
         var combinedTx = paymentTx(new MockEnvironment().withProperty("mall.order.payment.combined-capture", "true"));
@@ -395,6 +414,90 @@ class EverydayCheckoutPathOptimizationTest {
         assertThrows(IllegalStateException.class, () -> tx.captureForDeliveryBatch(batch));
         assertEquals(0, count("local_channel_charge WHERE order_id LIKE 'guard-%'"));
         assertEquals(2, count("seckill_order WHERE order_id LIKE 'guard-%' AND status=0"));
+    }
+
+    @Test
+    void guardedBatchCapturesSixteenWithTwoStatementsAndDoesNotRepeatCommittedOrders() {
+        var tx = paymentTx(new MockEnvironment());
+        var batch = new java.util.ArrayList<ConfirmedCapture>();
+        for (int i = 0; i < 16; i++) {
+            String id = "settle-" + i;
+            Long coupon = i % 2 == 0 ? null : 500L + i;
+            long buyer = 7200L + i;
+            var amount = coupon == null ? TOTAL : PAY;
+            insertOpenOrder(id, buyer, coupon, amount);
+            batch.add(new ConfirmedCapture(new Delivery(buyer, id), new ConfirmedPayment(amount, coupon)));
+        }
+        db.update("UPDATE seckill_order SET pay_amount=NULL WHERE order_id='settle-0'");
+        dialect.reset();
+        txManager.reset();
+        assertTrue(tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(2, dialect.count());
+        assertEquals(1, txManager.commits());
+        assertFalse(tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(16, count("seckill_order WHERE status=3 AND active_flag=1"));
+        assertEquals(16, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(0, count("order_payment_ledger"));
+        for (var item : batch) {
+            var buyer = item.delivery();
+            assertEquals(item.confirmation().payAmount(), payments.charge(buyer.userId(), buyer.orderId()).capturedAmount());
+        }
+    }
+
+    @Test
+    void guardedBatchRollsBackBeforeFallbackForPriceOwnerDeadlineOrPendingChargeConflicts() {
+        var tx = paymentTx(new MockEnvironment());
+        insertOpenOrder("cohort-1", 7001, null, TOTAL);
+        insertOpenOrder("cohort-2", 7002, 502L, PAY);
+        var first = new ConfirmedCapture(new Delivery(7001L, "cohort-1"), new ConfirmedPayment(TOTAL, null));
+        var bound = new Delivery(7002L, "cohort-2");
+        var expected = new ConfirmedPayment(PAY, 502L);
+        var second = new ConfirmedCapture(bound, expected);
+        txManager.reset();
+        for (var other : List.of(first, new ConfirmedCapture(bound, new ConfirmedPayment(PAY, null)),
+                new ConfirmedCapture(bound, new ConfirmedPayment(PAY, 503L)),
+                new ConfirmedCapture(bound, new ConfirmedPayment(TOTAL, 502L)),
+                new ConfirmedCapture(bound, new ConfirmedPayment(PAY.setScale(3), 502L)),
+                new ConfirmedCapture(new Delivery(7001L, "cohort-2"), expected),
+                new ConfirmedCapture(new Delivery(7002L, "COHORT-2"), expected))) {
+            assertFalse(tx.tryConfirmedCaptureBatch(List.of(first, other)));
+            assertEquals(2, count("seckill_order WHERE status=0"));
+            assertEquals(0, count("local_channel_charge"));
+        }
+        db.update("UPDATE seckill_order SET create_time=DATEADD('HOUR',-1,NOW()) WHERE order_id='cohort-2'");
+        assertFalse(tx.tryConfirmedCaptureBatch(List.of(first, second)));
+        assertEquals(2, count("seckill_order WHERE status=0"));
+        db.update("UPDATE seckill_order SET create_time=NOW() WHERE order_id='cohort-2'");
+        db.update("INSERT INTO local_channel_charge(user_id,order_id,captured_amount) VALUES (7002,'cohort-2',?)", PAY);
+        assertFalse(tx.tryConfirmedCaptureBatch(List.of(first, second)));
+        assertEquals(2, count("seckill_order WHERE status=0"));
+        assertEquals(1, count("local_channel_charge"));
+        assertNull(payments.charge(7001L, "cohort-1"));
+    }
+
+    @Test
+    void guardedBatchRejectsMissingActiveEvidenceAndNeverRetriesAnUnknownCommit() {
+        var tx = paymentTx(new MockEnvironment());
+        var price = new ConfirmedPayment(PAY, 501L);
+        var batch = List.of(new ConfirmedCapture(new Delivery(7301L, "unknown-1"), price),
+                new ConfirmedCapture(new Delivery(7302L, "unknown-2"), price));
+        for (var row : batch) {
+            insertOpenOrder(row.delivery().orderId(), row.delivery().userId(), 501L, PAY);
+        }
+        db.execute("ALTER TABLE seckill_order DROP COLUMN active_flag");
+        db.execute("ALTER TABLE seckill_order ADD active_flag INT DEFAULT 1");
+        db.update("UPDATE seckill_order SET active_flag=NULL WHERE user_id=7301");
+        assertFalse(tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(0, count("local_channel_charge"));
+        assertEquals(2, count("seckill_order WHERE status=0"));
+        db.update("UPDATE seckill_order SET active_flag=1 WHERE user_id=7301");
+        txManager.loseNextAcknowledgement = true;
+        assertThrows(org.springframework.transaction.TransactionSystemException.class,
+                () -> tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(2, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(2, count("seckill_order WHERE status=3"));
+        assertFalse(tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(2, count("local_channel_charge"));
     }
 
     @Test

@@ -9,6 +9,7 @@ import com.mall.coupon.job.CouponIssueRecoveryJob;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.shardingsphere.infra.datanode.DataNode;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -943,6 +944,146 @@ class CouponIssueDeliveryTest {
         verify(holds).finish(healthyRow);
         assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "delivered").counter().count());
         assertEquals(1, registry.get("mall.coupon.issue.operations").tag("outcome", "confirmation_clock_rescheduled").counter().count());
+    }
+
+    private CouponClaimMessage keyed(long template, long user, long id) {
+        var message = messageForUser(id, user);
+        message.setTemplateId(template);
+        var row = rowFor(message);
+        when(ledger.registered(template, List.of(message))).thenReturn(List.of(row));
+        when(snapshots.decode(row)).thenReturn(message);
+        return message;
+    }
+
+    private void mixedWallets() {
+        when(wallets.supportsGrouping()).thenReturn(true);
+        routeBy(user -> new DataNode(user < 100 ? "d0" : "d1", "wallet_" + (user % 2)));
+        service.configureWalletGrouping(true, registry);
+    }
+
+    @Test
+    void distinctTemplatesShareEvictionAndTheWalletCommitButKeepIndependentConfirmations() {
+        mixedWallets();
+        var a = keyed(3, 10, 9);
+        var b = keyed(4, 10, 2);
+        when(ledger.confirm(3, List.of(9L))).thenReturn(1);
+        when(ledger.confirm(4, List.of(2L))).thenReturn(1);
+        service.consume(List.of(a, b), true);
+        var order = org.mockito.Mockito.inOrder(wallets, cache, ledger);
+        order.verify(wallets).materializeTogether("d0", List.of(b, a));
+        order.verify(cache).evictIssuedWallet(10L);
+        verify(cache, times(1)).evictIssuedWallet(10L);
+        order.verify(ledger).confirm(3, List.of(9L));
+        order.verify(ledger).confirm(4, List.of(2L));
+        verify(wallets, never()).materialize(anyList());
+        verify(holds).finish(rowFor(a));
+        verify(holds).finish(rowFor(b));
+        assertEquals(1, registry.get("mall.coupon.issue.wallet.combined.transactions").counter().count());
+        assertEquals(2, registry.get("mall.coupon.issue.wallet.combined.rows").counter().count());
+    }
+
+    @Test
+    void failedMixedEvictionRequiresEachTemplateToInvalidateBeforeItCanConfirm() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        doThrow(new IllegalStateException("batch lost")).when(cache).evictIssuedWallets(List.of(10L, 11L));
+        doThrow(new IllegalStateException("identity still stale")).when(cache).evictIssuedWallet(10L);
+        assertThrows(IllegalStateException.class, () -> service.consume(List.of(a, b), true));
+        var order = org.mockito.Mockito.inOrder(wallets, cache, ledger);
+        order.verify(wallets).materializeTogether("d0", List.of(a, b));
+        order.verify(cache).evictIssuedWallets(List.of(10L, 11L));
+        order.verify(cache).evictIssuedWallet(10L);
+        order.verify(cache).evictIssuedWallet(11L);
+        order.verify(ledger).confirm(4, List.of(9L));
+        verify(ledger, never()).confirm(eq(3L), anyList());
+        verify(holds, never()).finish(rowFor(a));
+        assertEquals(0, registry.get("mall.coupon.issue.wallet.combined.evictions").counter().count());
+    }
+
+    @Test
+    void noConfirmationOnLostWalletCommitReplyAndReplayCompletesBothTemplates() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        doThrow(new DataAccessResourceFailureException("lost reply")).doNothing()
+                .when(wallets).materializeTogether("d0", List.of(a, b));
+        assertThrows(DataAccessResourceFailureException.class, () -> service.consume(List.of(a, b), true));
+        verify(ledger, never()).confirm(org.mockito.ArgumentMatchers.anyLong(), anyList());
+        verify(holds, never()).finish(any());
+        service.consume(List.of(a, b), true);
+        verify(ledger).confirm(3, List.of(2L));
+        verify(ledger).confirm(4, List.of(9L));
+        verify(wallets, times(2)).materializeTogether("d0", List.of(a, b));
+    }
+
+    @Test
+    void localConflictRetriesPerTemplateOutsideTheFailedTransaction() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        doThrow(new DataIntegrityViolationException("rollback")).when(wallets).materializeTogether("d0", List.of(a, b));
+        service.consume(List.of(a, b), true);
+        verify(wallets).materialize(List.of(a));
+        verify(wallets).materialize(List.of(b));
+        assertEquals(1, registry.get("mall.coupon.issue.wallet.combined.fallbacks").counter().count());
+    }
+
+    @Test
+    void committedWalletCanConfirmOtherTemplatesWhenTheFirstConfirmationFails() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        when(ledger.confirm(3, List.of(2L))).thenThrow(new DataAccessResourceFailureException("database"));
+        assertThrows(DataAccessResourceFailureException.class, () -> service.consume(List.of(a, b), true));
+        verify(ledger).confirm(4, List.of(9L));
+        verify(holds).finish(rowFor(b));
+        verify(holds, never()).finish(rowFor(a));
+        verify(wallets, never()).materialize(anyList());
+    }
+
+    @Test
+    void mixedTemplatesRemainPartitionedByPhysicalDatabase() {
+        mixedWallets();
+        var a = keyed(3, 10, 1);
+        var b = keyed(4, 10, 2);
+        var c = keyed(5, 110, 3);
+        var d = keyed(6, 111, 4);
+        doThrow(new DataAccessResourceFailureException("one database")).when(wallets)
+                .materializeTogether("d0", List.of(a, b));
+        assertThrows(DataAccessResourceFailureException.class, () -> service.consume(List.of(d, b, c, a), true));
+        verify(wallets).materializeTogether("d1", List.of(c, d));
+        verify(ledger).confirm(5, List.of(3L));
+        verify(ledger).confirm(6, List.of(4L));
+        verify(ledger, never()).confirm(eq(3L), anyList());
+    }
+
+    @Test
+    void deliveredRowsDoNotReenterTheWalletWhenOnlyAnotherTemplateIsPending() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 9);
+        var done = rowWithKey(3, 2, 10, "k2", true);
+        when(ledger.registered(3, List.of(a))).thenReturn(List.of(done));
+        service.consume(List.of(a, b), true);
+        verify(wallets).materializeTogether("d0", List.of(b));
+        verify(ledger, never()).confirm(eq(3L), anyList());
+        verify(holds).finish(done);
+        verify(ledger).confirm(4, List.of(9L));
+    }
+
+    @Test
+    void duplicateIdentitiesAndUnknownRoutesKeepTheEstablishedIsolationPath() {
+        mixedWallets();
+        var a = keyed(3, 10, 2);
+        var b = keyed(4, 11, 2);
+        service.consume(List.of(a, b), true);
+        routeBy(Long::valueOf);
+        var c = keyed(7, 12, 4);
+        service.consume(List.of(a, c), true);
+        verify(wallets, never()).materializeTogether(any(), anyList());
+        verify(wallets, times(2)).materialize(List.of(a));
+        verify(wallets).materialize(List.of(c));
     }
 
     private List<CouponClaimMessage> messages(long startId, int count) {

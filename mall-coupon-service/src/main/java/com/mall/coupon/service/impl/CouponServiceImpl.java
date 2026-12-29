@@ -13,6 +13,7 @@ import com.mall.common.message.OrderQueryResult;
 import com.mall.common.pricing.CouponPricing;
 import com.mall.common.pricing.CouponPricingResult;
 import com.mall.common.pricing.CouponPricingRule;
+import com.mall.common.pricing.OrderQuoteContext;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.domain.dto.CouponQuoteRequestDTO;
 import com.mall.coupon.domain.dto.CouponQuoteResponseDTO;
@@ -48,6 +49,12 @@ public class CouponServiceImpl implements CouponService {
     private final OrderFeignClient orderFeignClient;
     private final UserCouponCacheService userCouponCacheService;
     private final DataSource dataSource;
+    private volatile OrderQuoteContext quoteContext;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setQuoteContext(OrderQuoteContext context) {
+        this.quoteContext = context;
+    }
 
     @Override
     @SentinelResource(value = "couponClaim", blockHandler = "claimBlockHandler")
@@ -186,6 +193,13 @@ public class CouponServiceImpl implements CouponService {
             return new QuoteOrder(dto.getOrderAmount(), dto.getProductCode(), null);
         }
         String id = dto.getOrderId().trim();
+        var context = quoteContext;
+        if (context != null && dto.getUserCouponId() != null) {
+            var price = context.price(dto.getQuoteContext(), userId, id);
+            if (price != null) {
+                return new QuoteOrder(price.amount(), price.product(), price.merchant());
+            }
+        }
         R<OrderQueryResult> reply = orderFeignClient.getOrder(id, userId);
         if (reply == null || !reply.isSuccess()) {
             throw new BizException(ResultCode.SYSTEM_ERROR, "暂时无法核实订单");

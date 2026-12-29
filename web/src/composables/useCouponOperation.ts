@@ -21,18 +21,20 @@ interface View {
   queued?: () => Promise<void>
   polls: number
   earlyReceiptKey?: string
+  recheckKey?: string
 }
 
 const waits = [800, 1600, 3200, 6000, 9000]
 const backgroundReads = new Set<() => Promise<void>>()
 
-export function couponPollDelay(attempt: number, randomValue = Math.random(), early = false): number {
+export function couponPollDelay(attempt: number, randomValue = Math.random(), early = false, recheck = false): number {
   const index = Math.max(0, Math.min(waits.length - 1, Math.floor(attempt)))
   const base = waits[index]
   const clamped = Number.isFinite(randomValue) ? Math.min(0.999999, Math.max(0, randomValue)) : 0
   const maxJitter = Math.min(250, Math.floor(base * 0.1))
   const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0
-  return base + shift + Math.floor(maxJitter * clamped)
+  const move = early && recheck ? (index === 1 ? -1200 : index === 2 ? 1200 : 0) : 0
+  return base + shift + move + Math.floor(maxJitter * clamped)
 }
 let reading = 0
 const storageProblem = '无法安全读取或保存本次操作，请检查浏览器存储并核对原记录后刷新。'
@@ -59,6 +61,7 @@ export function useCouponOperation(
   kind: CouponKind, scope: () => Scope, settled: (receipt: CouponReceipt) => void,
   earlyRead = import.meta.env.VITE_COUPON_EARLY_RECEIPT === 'true',
   awaitDelivery = import.meta.env.VITE_COUPON_AWAIT_DELIVERY === 'true',
+  quickRecheck = import.meta.env.VITE_COUPON_QUICK_RECHECK === 'true',
 ) {
   const intent = shallowRef<CouponIntent>()
   const phase = computed(() => couponPhase(intent.value))
@@ -95,6 +98,7 @@ export function useCouponOperation(
     if (previous?.key !== next?.key && active) {
       active.polls = 0
       active.earlyReceiptKey = undefined
+      active.recheckKey = undefined
     }
     intent.value = next
     if (!describesSameIntent(previous, next)) note.value = ''
@@ -165,7 +169,8 @@ export function useCouponOperation(
       return
     }
     const early = !!view.earlyReceiptKey && view.earlyReceiptKey === intent.value?.key
-    const delay = couponPollDelay(view.polls++, Math.random(), early)
+    const recheck = early && view.recheckKey === intent.value?.key
+    const delay = couponPollDelay(view.polls++, Math.random(), early, recheck)
     view.timer = setTimeout(() => {
       view.timer = undefined
       enqueueRead(view)
@@ -200,6 +205,7 @@ export function useCouponOperation(
     if (!automatic) {
       view.polls = 0
       view.earlyReceiptKey = undefined
+      view.recheckKey = undefined
     }
     busy.value = true
     note.value = ''
@@ -220,6 +226,16 @@ export function useCouponOperation(
         if (earlyRead && kind === 'claim' && !query && target.round === 1 && receipt.state === 'PENDING'
             && current(view) && intent.value?.key === key && intent.value.round === 1 && phase.value === 'PENDING') {
           view.earlyReceiptKey = key
+        }
+        if (quickRecheck && awaitDelivery && automatic && query && kind === 'claim' && view.polls === 1
+            && current(view) && view.earlyReceiptKey === key && target.round === 1
+            && receipt.state === 'PENDING' && target.receipt?.state === 'PENDING'
+            && 'claimId' in receipt && 'claimId' in target.receipt
+            && receipt.claimId === target.receipt.claimId && receipt.userCouponId === target.receipt.userCouponId
+            && intent.value?.receipt && 'claimId' in intent.value.receipt
+            && receipt.claimId === intent.value.receipt.claimId && receipt.userCouponId === intent.value.receipt.userCouponId
+            && describesSameIntent(target, intent.value)) {
+          view.recheckKey = key
         }
       }
     } catch (error) {

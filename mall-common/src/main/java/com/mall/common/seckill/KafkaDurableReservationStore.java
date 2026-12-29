@@ -191,6 +191,26 @@ public class KafkaDurableReservationStore {
             String expectedRunId,
             long minExpectedSeq,
             int lanes) {
+        return executeReservation(message, requestKey, receiptTtl, expectedRunId, minExpectedSeq, lanes, "reserve");
+    }
+
+    public ReserveResult reserveOnServingNode(
+            SeckillOrderMessage message,
+            String requestKey,
+            Duration receiptTtl,
+            long minExpectedSeq,
+            int lanes) {
+        return executeReservation(message, requestKey, receiptTtl, "server", minExpectedSeq, lanes, "reserve_current");
+    }
+
+    private ReserveResult executeReservation(
+            SeckillOrderMessage message,
+            String requestKey,
+            Duration receiptTtl,
+            String expectedRunId,
+            long minExpectedSeq,
+            int lanes,
+            String action) {
         Objects.requireNonNull(message, "message is required");
         Objects.requireNonNull(requestKey, "requestKey is required");
         Objects.requireNonNull(expectedRunId, "expectedRunId is required");
@@ -214,7 +234,7 @@ public class KafkaDurableReservationStore {
         keys.add(RedisKey.seckillKafkaDurableReservation(activityId, orderId));
         keys.add(RedisKey.seckillKafkaDurableDue(activityId));
         List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
-                "reserve", RedisKey.SECKILL_STOCK_BUCKETS, RedisKey.bucketOf(userId),
+                action, RedisKey.SECKILL_STOCK_BUCKETS, RedisKey.bucketOf(userId),
                 userId, orderId, requestKey, DEFAULT_PENDING_MILLIS,
                 Math.max(1_000L, receiptTtl.toMillis()), payload, expectedRunId, Math.max(0L, minExpectedSeq), lanes);
         if (res.isEmpty()) {
@@ -222,6 +242,7 @@ public class KafkaDurableReservationStore {
         }
         String code = res.get(0);
         return switch (code) {
+            case "IDENTITY_UNAVAILABLE" -> throw new IllegalStateException("Unavailable Redis server identity");
             case "RESERVED" -> {
                 redis.opsForSet().add(RedisKey.seckillKafkaDurableCatalog(), Long.toString(activityId));
                 yield new ReserveResult(ReserveOutcome.RESERVED, res.get(1), ReservationState.RESERVED_PENDING,

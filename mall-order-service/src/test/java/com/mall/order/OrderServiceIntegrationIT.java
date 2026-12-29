@@ -286,6 +286,87 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void compatibilityReadersResumeCommittedOffsetsAndProcessBacklogsAfterReassignment(
+            @Autowired KafkaListenerEndpointRegistry registry) throws Exception {
+        try (var admin = org.apache.kafka.clients.admin.Admin.create(
+                Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            for (boolean durable : List.of(false, true)) {
+                String topic = durable ? CommonConstant.MQ_TOPIC_DURABLE_ORDER : CommonConstant.MQ_TOPIC_SECKILL;
+                var listener = registry.getListenerContainers().stream()
+                        .filter(item -> item.getContainerProperties().getTopics() != null)
+                        .filter(item -> java.util.Arrays.asList(item.getContainerProperties().getTopics()).contains(topic))
+                        .findFirst().orElseThrow();
+                var props = listener.getContainerProperties().getKafkaConsumerProperties();
+                String prefix = durable ? "mall.order.kafka.durable-fetch-" : "mall.order.kafka.fetch-";
+                assertEquals(System.getProperty(prefix + "min-bytes", durable ? "16384" : "32768"),
+                        props.getProperty("fetch.min.bytes"));
+                assertEquals(System.getProperty(prefix + "max-wait-ms", "20"), props.getProperty("fetch.max.wait.ms"));
+                String group = listener.getGroupId();
+                assertNotNull(group);
+                var shard = new org.apache.kafka.common.TopicPartition(topic, 0);
+                long activity = durable ? 92241L : 92240L;
+                var first = compatibilityOrder(durable, activity, 801L);
+                var second = compatibilityOrder(durable, activity, 802L);
+                var live = compatibilityOrder(durable, activity, 803L);
+                try {
+                    await().atMost(Duration.ofSeconds(30)).until(() -> listener.getAssignedPartitions() != null
+                            && listener.getAssignedPartitions().contains(shard));
+                    long initial = publishCompatibilityOrder(topic, first);
+                    awaitCompatibilityCommit(admin, group, shard, initial, first);
+                    listener.stop();
+                    await().atMost(Duration.ofSeconds(30)).until(() -> admin.describeConsumerGroups(List.of(group))
+                            .all().get(5, TimeUnit.SECONDS).get(group).members().isEmpty());
+                    publishCompatibilityOrder(topic, first);
+                    long queued = publishCompatibilityOrder(topic, second);
+                    assertNull(orderMapper.findOwned(second.getOrderId(), second.getUserId()));
+                    assertEquals(initial, admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                            .get(5, TimeUnit.SECONDS).get(shard).offset());
+                    listener.start();
+                    awaitCompatibilityCommit(admin, group, shard, queued, second);
+                    long latest = publishCompatibilityOrder(topic, live);
+                    awaitCompatibilityCommit(admin, group, shard, latest, live);
+                    assertEquals(3, jdbcTemplate.queryForObject(
+                            "SELECT COUNT(*) FROM seckill_order WHERE activity_id=?", Integer.class, activity));
+                    assertNotNull(orderMapper.findOwned(first.getOrderId(), first.getUserId()));
+                } finally {
+                    if (!listener.isRunning()) {
+                        listener.start();
+                    }
+                    jdbcTemplate.update("DELETE FROM seckill_order WHERE activity_id=?", activity);
+                }
+            }
+        }
+    }
+
+    private SeckillOrderMessage compatibilityOrder(boolean durable, long activity, long user) {
+        String id = "compat-" + activity + "-" + user;
+        var message = msg(id, activity, user);
+        if (durable) {
+            message.setDurableAdmission(true);
+            message.setStockBucket(SeckillOrderMessage.DURABLE_STOCK_BUCKET);
+            message.setMerchantId(71L);
+        } else {
+            redisTemplate.opsForValue().set(RedisKey.seckillOrderToken(activity, id), id, Duration.ofMinutes(5));
+        }
+        return message;
+    }
+
+    private long publishCompatibilityOrder(String topic, SeckillOrderMessage message) throws Exception {
+        return kafka.send(topic, 0, message.getOrderId(), message).get(10, TimeUnit.SECONDS).getRecordMetadata().offset() + 1;
+    }
+
+    private void awaitCompatibilityCommit(org.apache.kafka.clients.admin.Admin admin, String group,
+                                          org.apache.kafka.common.TopicPartition shard, long next, SeckillOrderMessage order) {
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+            var offset = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                    .get(5, TimeUnit.SECONDS).get(shard);
+            assertNotNull(offset);
+            assertEquals(next, offset.offset());
+            assertNotNull(orderMapper.findOwned(order.getOrderId(), order.getUserId()));
+        });
+    }
+
+    @Test
     void materializesStrictDurableBatchesAndAcceptsKafkaRedelivery() throws Exception {
         var first = durableOrder("durable-it-first", 501);
         var second = durableOrder("durable-it-second", 502);
@@ -469,6 +550,135 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void guardedBatchRollsBackPartialSelectionDuplicateChargeAndDeliveryFailureBeforeRetry() {
+        var first = new Delivery(910081L, "guarded-r-a");
+        var second = new Delivery(910082L, "guarded-r-b");
+        var total = new BigDecimal("17.00");
+        var discounted = new BigDecimal("15.50");
+        var one = new LocalPaymentTransactions.ConfirmedCapture(first, new ConfirmedPayment(total, null));
+        var two = new LocalPaymentTransactions.ConfirmedCapture(second, new ConfirmedPayment(discounted, 705L));
+        var batch = List.of(two, one);
+        try {
+            insertBatchPaymentOrder(first, 94381L, total, null);
+            insertBatchPaymentOrder(second, 94382L, total, discounted);
+            jdbcTemplate.update("UPDATE seckill_order SET coupon_id=705, discount_amount=1.50 WHERE order_id=?", second.orderId());
+            var stale = new LocalPaymentTransactions.ConfirmedCapture(second, new ConfirmedPayment(discounted, 706L));
+            var alias = new LocalPaymentTransactions.ConfirmedCapture(
+                    new Delivery(second.userId(), "GUARDED-R-B"), two.confirmation());
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(one, stale)));
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(one, alias)));
+            assertEquals(0, orderMapper.paymentStatus(first.orderId(), first.userId()));
+            assertEquals(0, orderMapper.paymentStatus(second.orderId(), second.userId()));
+            assertEquals(1, paymentMapper.capture(second.userId(), second.orderId(), discounted));
+            assertFalse(channel.tryConfirmedCaptureBatch(batch));
+            assertNull(paymentMapper.charge(first.userId(), first.orderId()));
+            assertEquals(0, orderMapper.paymentStatus(first.orderId(), first.userId()));
+            assertEquals(0, orderMapper.paymentStatus(second.orderId(), second.userId()));
+            assertEquals(1, jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id=?",
+                    second.userId(), second.orderId()));
+            jdbcTemplate.execute("""
+                    CREATE TRIGGER reject_guarded_batch_charge BEFORE INSERT ON local_channel_charge
+                    FOR EACH ROW BEGIN
+                        IF NEW.user_id = 910082 AND NEW.order_id = 'guarded-r-b' THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reject guarded second charge';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(DataAccessException.class, () -> channel.tryConfirmedCaptureBatch(batch));
+                for (var row : List.of(first, second)) {
+                    assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+                    assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                }
+            } finally {
+                jdbcTemplate.execute("DROP TRIGGER reject_guarded_batch_charge");
+            }
+            assertTrue(channel.tryConfirmedCaptureBatch(batch));
+            assertFalse(channel.tryConfirmedCaptureBatch(batch));
+            assertEquals(total, paymentMapper.charge(first.userId(), first.orderId()).capturedAmount());
+            assertEquals(discounted, paymentMapper.charge(second.userId(), second.orderId()).capturedAmount());
+            assertEquals(2, channel.postCapturedBatch(List.of(first, second)));
+            assertEquals(0, channel.postCapturedBatch(List.of(first, second)));
+            for (var row : List.of(first, second)) {
+                assertEquals(1, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                assertNotNull(paymentMapper.ledger(row.userId(), row.orderId()));
+            }
+        } finally {
+            for (var row : List.of(first, second)) {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            }
+            deleteBatchPaymentOrders(first, second);
+        }
+    }
+
+    @Test
+    void overlappingGuardedBatchesOnlyChargeTheSharedOrderOnce() throws Exception {
+        var left = new Delivery(910085L, "overlap-a");
+        var right = new Delivery(910086L, "overlap-b");
+        var shared = new Delivery(910087L, "overlap-z");
+        var price = new ConfirmedPayment(new BigDecimal("17.00"), null);
+        var first = new LocalPaymentTransactions.ConfirmedCapture(left, price);
+        var second = new LocalPaymentTransactions.ConfirmedCapture(right, price);
+        var last = new LocalPaymentTransactions.ConfirmedCapture(shared, price);
+        var workers = Executors.newFixedThreadPool(2);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        try {
+            for (var buyer : List.of(left, right, shared)) {
+                insertBatchPaymentOrder(buyer, 94387L, price.payAmount(), null);
+            }
+            var a = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.tryConfirmedCaptureBatch(List.of(last, first));
+            });
+            var b = workers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.tryConfirmedCaptureBatch(List.of(second, last));
+            });
+            boolean firstWon = a.get(10, TimeUnit.SECONDS);
+            assertTrue(firstWon != b.get(10, TimeUnit.SECONDS));
+            var missed = firstWon ? right : left;
+            for (var buyer : List.of(shared, firstWon ? left : right)) {
+                assertEquals(3, orderMapper.paymentStatus(buyer.orderId(), buyer.userId()));
+                assertEquals(price.payAmount(), paymentMapper.charge(buyer.userId(), buyer.orderId()).capturedAmount());
+            }
+            assertEquals(0, orderMapper.paymentStatus(missed.orderId(), missed.userId()));
+            assertNull(paymentMapper.charge(missed.userId(), missed.orderId()));
+            assertTrue(channel.tryConfirmedCapture(missed.userId(), missed.orderId(), price));
+            assertFalse(channel.tryConfirmedCaptureBatch(List.of(first, second)));
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(left, right, shared);
+        }
+    }
+
+    @Test
+    void guardedBatchRechecksDeadlineAfterWaitingForAnotherOrder() throws Exception {
+        var first = new Delivery(910083L, "guarded-w-a");
+        var second = new Delivery(910084L, "guarded-w-b");
+        var amount = new BigDecimal("17.00");
+        var price = new ConfirmedPayment(amount, null);
+        var batch = List.of(new LocalPaymentTransactions.ConfirmedCapture(second, price),
+                new LocalPaymentTransactions.ConfirmedCapture(first, price));
+        try {
+            insertBatchPaymentOrder(first, 94383L, amount, null);
+            insertBatchPaymentOrder(second, 94384L, amount, null);
+            jdbcTemplate.update("UPDATE seckill_order SET create_time=NOW() - INTERVAL 892 SECOND WHERE order_id=?", first.orderId());
+            assertFalse(captureBatchWhileSecondOrderIsLocked(first, second, () -> {
+                assertTrue(beforePaymentDeadline(first));
+                await().pollInterval(Duration.ofMillis(100)).atMost(Duration.ofSeconds(10))
+                        .until(() -> !beforePaymentDeadline(first));
+            }, () -> channel.tryConfirmedCaptureBatch(batch)));
+            for (var row : List.of(first, second)) {
+                assertEquals(0, orderMapper.paymentStatus(row.orderId(), row.userId()));
+                assertNull(paymentMapper.charge(row.userId(), row.orderId()));
+            }
+        } finally {
+            deleteBatchPaymentOrders(first, second);
+        }
+    }
+
+    @Test
     void paymentBatchRollsBackAllChargesAfterInsertFailureAndCanBeRetried() {
         var first = new Delivery(910034L, "d3-fault-a");
         var second = new Delivery(910035L, "d3-fault-b");
@@ -581,13 +791,18 @@ class OrderServiceIntegrationIT {
     }
 
     private boolean captureBatchWhileSecondOrderIsLocked(Delivery first, Delivery second, Runnable onLockWait) throws Exception {
+        return captureBatchWhileSecondOrderIsLocked(first, second, onLockWait, () -> channel.captureBatch(List.of(second, first)));
+    }
+
+    private boolean captureBatchWhileSecondOrderIsLocked(Delivery first, Delivery second, Runnable onLockWait,
+                                                         java.util.concurrent.Callable<Boolean> operation) throws Exception {
         var probe = new TransactionTemplate(transactions.getTransactionManager());
         probe.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         var worker = Executors.newSingleThreadExecutor();
         try {
             var batch = transactions.execute(tx -> {
                 assertNotNull(orderMapper.lockOrderForPayment(second.orderId(), second.userId()));
-                var pending = worker.submit(() -> channel.captureBatch(List.of(second, first)));
+                var pending = worker.submit(operation);
                 await().pollInSameThread().pollInterval(Duration.ofMillis(25)).atMost(Duration.ofSeconds(4))
                         .until(() -> orderLockHeld(first, probe));
                 onLockWait.run();
@@ -900,6 +1115,13 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void jdbcSessionStateSurvivesPoolReuseAndRollsBackUncommittedWork() throws Exception {
+        for (boolean local : List.of(false, true)) {
+            JdbcSessionProbe.verify(MYSQL.getJdbcUrl(), MYSQL.getUsername(), MYSQL.getPassword(), local);
+        }
+    }
+
+    @Test
     void orderListMergesShardsAndContinuesAfterLastReturnedOrder() throws Exception {
         jdbcTemplate.execute("CREATE TABLE seckill_order_page_0 LIKE seckill_order");
         jdbcTemplate.execute("CREATE TABLE seckill_order_page_1 LIKE seckill_order");
@@ -1024,6 +1246,9 @@ class OrderServiceIntegrationIT {
         assertEquals(0, BigDecimal.ZERO.compareTo(created1.getDiscountAmount()));
         assertEquals(0, new BigDecimal("5999.00").compareTo(created1.getPayAmount()));
 
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryByOrderId("ORD-IT-1", userId));
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryResult(actId, userId, "ORD-IT-1"));
+        assertNull(orderService.queryByOrderId("ORD-IT-1", userId + 1));
         assertEquals(1, orderMapper.applyCoupon(
                 "ORD-IT-1", userId, 777L, new BigDecimal("200.00"), new BigDecimal("5799.00")));
         assertEquals(0, orderMapper.applyCoupon(
@@ -1059,6 +1284,8 @@ class OrderServiceIntegrationIT {
         assertEquals("ORD-IT-2", orderService.queryResult(actId, userId, "ORD-IT-2").getOrderId());
         assertNull(orderService.queryResult(actId, userId + 1, "ORD-IT-2"));
         assertNull(orderService.queryResult(actId + 1, userId, "ORD-IT-2"));
+        assertEquals(orderService.queryByOrderId("ORD-IT-1", null), orderService.queryResult(actId, userId, "ORD-IT-1"));
+        assertEquals(1, orderService.queryResult(actId, userId, "ORD-IT-1").getStockRestored());
         assertEquals(2, orderMapper.selectById("ORD-IT-1").getStatus());
     }
 
@@ -1526,6 +1753,53 @@ class OrderServiceIntegrationIT {
             assertNull(paymentMapper.ledger(row.userId(), row.orderId()));
         } finally {
             deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
+    void mixedOutboxAcknowledgmentsRejectAliasesSkipBusyRowsAndPreserveUnsentEvents() throws Exception {
+        var first = new Delivery(945101L, "ack-A");
+        var second = new Delivery(945102L, "ack-B");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            transactions.executeWithoutResult(tx -> {
+                tx.setRollbackOnly();
+                insertBatchPaymentOrder(first, 94511, BigDecimal.TEN, BigDecimal.TEN);
+                insertBatchPaymentOrder(second, 94512, BigDecimal.TEN, BigDecimal.TEN);
+                jdbcTemplate.update("UPDATE seckill_order SET event_flags=3 WHERE order_id=?", first.orderId());
+                jdbcTemplate.update("UPDATE seckill_order SET event_flags=5 WHERE order_id=?", second.orderId());
+                var targets = List.of(new SeckillOrderMapper.EventAck(first.orderId(), first.userId(), 1),
+                        new SeckillOrderMapper.EventAck(second.orderId(), second.userId(), 5));
+                var other = List.of(new SeckillOrderMapper.EventAck("ack-a", first.userId(), 2),
+                        new SeckillOrderMapper.EventAck(second.orderId(), first.userId(), 5));
+                assertTrue(orderMapper.lockPendingEventOwners(other).isEmpty());
+                assertEquals(0, orderMapper.acknowledgeEventMasks(other));
+                var rows = orderMapper.lockPendingEventOwners(targets);
+                assertEquals(2, rows.size());
+                assertEquals(3, rows.get(0).getEventFlags());
+                assertEquals(5, rows.get(1).getEventFlags());
+                var future = pool.submit(() -> transactions.execute(inner -> orderMapper.lockPendingEventOwners(targets)));
+                try {
+                    assertTrue(future.get(5, TimeUnit.SECONDS).isEmpty());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+                    throw new IllegalStateException(failure);
+                }
+                assertEquals(2, orderMapper.acknowledgeEventMasks(targets));
+                assertEquals(2, orderMapper.findOwned(first.orderId(), first.userId()).getEventFlags());
+                assertEquals(0, orderMapper.findOwned(second.orderId(), second.userId()).getEventFlags());
+                var stillPending = orderMapper.lockPendingEventOwners(targets);
+                assertEquals(1, stillPending.size());
+                assertEquals(first.orderId(), stillPending.get(0).getOrderId());
+                assertEquals(2, stillPending.get(0).getEventFlags());
+            });
+            assertNull(orderMapper.findOwned(first.orderId(), first.userId()));
+            assertNull(orderMapper.findOwned(second.orderId(), second.userId()));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 

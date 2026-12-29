@@ -43,9 +43,18 @@ Init ==
 BucketBuyers(b) == {u \in Buyers : BucketOf(u) = b}
 Remaining(b) == quota[b] - issued[b]
 
+CollectPeers(leader, waiting) == {leader} \cup (waiting \cap BucketBuyers(BucketOf(leader)))
+FirstRequestIsolation ==
+    \A leader \in Buyers, waiting \in SUBSET Buyers :
+        LET batch == CollectPeers(leader, waiting)
+        IN /\ leader \in batch
+           /\ batch \subseteq BucketBuyers(BucketOf(leader))
+           /\ (batch = {leader} <=> (waiting \ {leader}) \cap BucketBuyers(BucketOf(leader)) = {})
+ASSUME FirstRequestIsolation
+
 AdmitBatch(b, group) ==
     /\ group \subseteq BucketBuyers(b)
-    /\ group # {}
+    /\ \E leader \in group : group = CollectPeers(leader, group \ {leader})
     /\ LET k == Cardinality(group)
            rem == Remaining(b)
            n == IF rem >= k THEN k ELSE rem IN
@@ -69,6 +78,33 @@ BorrowOnEmpty(targetB, donorB) ==
             take == IF locked < want THEN locked ELSE want IN
             quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
     /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
+
+Attempt(requested, due, creditedCount, capacity) ==
+    LET matched == requested \cap due
+        count == Cardinality(requested)
+        bucketWrite == matched = requested
+        commit == bucketWrite /\ creditedCount + count <= capacity
+    IN [templateDelta |-> IF commit THEN count ELSE 0,
+        bucketWrite |-> bucketWrite,
+        bucketDelta |-> IF commit THEN count ELSE 0,
+        remaining |-> IF commit THEN due \ matched ELSE due]
+
+OptimisticConfirmOrder ==
+    \A due \in SUBSET Buyers, requested \in SUBSET Buyers, free \in 0..MaxTotal :
+        LET step == Attempt(requested, due, 0, free)
+        IN /\ (~(requested \subseteq due) => ~step.bucketWrite)
+           /\ ((~step.bucketWrite \/ free < Cardinality(requested))
+                => step.remaining = due /\ step.bucketDelta = 0 /\ step.templateDelta = 0)
+           /\ step.templateDelta = Cardinality(due \ step.remaining)
+           /\ step.bucketDelta = step.templateDelta
+           /\ (requested \subseteq due /\ free >= Cardinality(requested) => step.remaining = due \ requested)
+ASSUME OptimisticConfirmOrder
+
+BucketCountSum ==
+    \A group \in SUBSET Buyers :
+        Cardinality({u \in group : BucketOf(u) = 0}) + Cardinality({u \in group : BucketOf(u) = 1})
+            = Cardinality(group)
+ASSUME BucketCountSum
 
 ConfirmBatch(counts) ==
     /\ counts \in [Buckets -> 0..MaxTotal]

@@ -119,6 +119,20 @@ class LegacyActivityListTest {
     }
 
     @Test
+    void reservedSpaceCannotBeSpentOnAFullExportOrOpenASqlSession() throws Exception {
+        var service = new LegacyActivityList(sessions, json, directory.resolve("spool").toString(),
+                DataSize.ofBytes(65536), DataSize.ofBytes(Long.MAX_VALUE));
+        var body = new ByteArrayOutputStream();
+        var error = assertThrows(BizException.class, () -> service.transfer(body, size -> {
+            throw new AssertionError("Unexpected snapshot");
+        }));
+        assertEquals(ResultCode.SECKILL_SYSTEM_BUSY.getCode(), error.getCode());
+        assertEquals(0, body.size());
+        org.mockito.Mockito.verifyNoInteractions(sessions);
+        assertClean();
+    }
+
+    @Test
     void byteBudgetOrSqlFailureSendsNoPartialArrayAndRemovesTheFile() throws Exception {
         var values = Collections.nCopies(200, new SeckillActivity());
         var cursor = rows(values);

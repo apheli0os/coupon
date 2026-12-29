@@ -24,6 +24,23 @@ public final class CheckoutProfile {
         return (name + "." + frame.getMethod().getName()).replaceAll("[^a-zA-Z0-9.$_<>]", "_");
     }
 
+    private static String area(String caller) {
+        if (caller == null) return "platform";
+        if (caller.startsWith("com.mall.")) return "application";
+        if (caller.startsWith("org.apache.kafka.") || caller.startsWith("org.springframework.kafka.")) return "kafka";
+        if (caller.startsWith("org.apache.ibatis.") || caller.startsWith("com.baomidou.")) return "mybatis";
+        if (caller.startsWith("com.mysql.") || caller.startsWith("org.springframework.jdbc.")) return "jdbc";
+        if (caller.startsWith("io.lettuce.") || caller.startsWith("org.redisson.")
+                || caller.startsWith("org.springframework.data.redis.")) return "redis";
+        if (caller.startsWith("io.netty.") || caller.startsWith("reactor.")) return "reactive";
+        if (caller.startsWith("org.apache.catalina.") || caller.startsWith("org.apache.coyote.")
+                || caller.startsWith("org.apache.tomcat.")) return "tomcat";
+        if (caller.startsWith("com.fasterxml.")) return "jackson";
+        if (caller.startsWith("io.micrometer.")) return "metrics";
+        if (caller.startsWith("org.springframework.")) return "spring";
+        return "other";
+    }
+
     private void count(String category, String label, long weight) {
         samples.computeIfAbsent(category, ignored -> new HashMap<>()).merge(label, weight, Long::sum);
     }
@@ -79,6 +96,7 @@ public final class CheckoutProfile {
             }
         }
         count(measurement + "_total", "all", weight);
+        count(measurement + "_area", area(first), weight);
         count(measurement + "_jdbc", queryInfo ? "query_info" : inspector ? "other_inspector" : "remaining", weight);
         count(measurement + "_leaf", leaf, weight);
         count(measurement + "_caller", first == null ? "platform" : first, weight);

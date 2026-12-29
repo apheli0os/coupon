@@ -29,6 +29,7 @@ Idempotency-Key: claim-42-01
 | `mall.coupon.issue.expedite.entry-max-concurrency` | 8 | 限制每实例进入查询和远程校验的并发数 |
 | `mall.coupon.issue.expedite.max-concurrency` | 2 | 优先交付工作线程数 |
 | `mall.coupon.issue.expedite.queue-capacity` | 8 | 等待执行的加速任务上限 |
+| `mall.coupon.issue.expedite.prefer-pending-on-full-queue` | false | 仅在买家选择优先读取回执、确认归属及快照、队列已满且没有同券任务可复用时，直接返回原券号的 PENDING。该分支不查订单、不取租约、不发券；实际加速仍需校验订单。观察 queue_pending 计数，必要时关闭开关恢复原路径。 |
 | `mall.coupon.issue.expedite.timeout-ms` | 1500 | 等待同一请求的处理结果时使用的超时上限 |
 | `mall.coupon.issue.expedite.delivery-wait-ms` | 120 | 已验证归属并派发或复用交付任务后，同步等待只用本次请求的剩余预算，最多取两个超时设置中的较小值 |
 
@@ -168,3 +169,11 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 [开发库测试说明](../perf/devdb/README.md) 提供无券、已有券、并行和混合流量。新场景的价格确认协议、请求构成和准备条件与原串行基线不同。优先在相同并行负载下只切换 `--expedite`，比较买家首次看见可用券的时间、支付完成率、全流程 P99、普通券积压及每笔支付成本。没有真正触发优先交付时，不能将观测差异归因于加速。
 
 [可选用券模型](../formal/models/OptionalCouponCheckout.tla) 覆盖领券与建单独立、迟到结果和价格确认。[加速模型](../formal/models/CouponExpedite.tla) 覆盖并发预算与租约。[支付模型](../formal/models/LocalChannelPayment.tla) 覆盖渠道与商户账本。
+
+## 扣款待投递恢复
+
+订单服务按 `mall.local-payments.retry-ms` 定时扫描已到期的渠道记录，默认每轮结束后等待 5 秒。每页最多 50 笔。`mall.local-payments.recovery-pages` 可取 1 至 4，默认 1。设为 4 时，同一次调度最多处理 200 笔，空闲时仍只查一页。
+
+查满一页并且该页处理没有异常时，任务可以继续取下一页。若有记录仍在队首，同一轮按买家和订单去重，处理本页其余记录后停止追加。单条异常保留原先的退避与告警。去重集合仅在当次调度有效，跨实例与跨轮次仍靠原有渠道记录、条件更新和商户入账幂等保障。
+
+先运行 `component-recovery` 对比追平时间，再查看持续扣款下的待入账数量、投递延后、重复消费和账本一致性。页面数增加可能使下游瞬时负载上升。恢复为 1 并滚动重启即可回退，无需改表、清理待办或重置消费位点。

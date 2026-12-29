@@ -4,6 +4,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
 import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.Getter;
@@ -29,6 +30,7 @@ import java.time.Duration;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.LongSupplier;
 import java.util.function.ToDoubleFunction;
 import java.util.regex.Pattern;
@@ -119,6 +121,7 @@ public class LatencyAdmissionGatewayFilterFactory
             saturationGauge(limiter, "completed_peak", AdaptiveConcurrencyLimiter.Saturation::completedPeak);
         }
         if (activities != null) {
+            activities.bindRejections(metrics, config.metricTag);
             Gauge.builder("mall.gateway.adaptive.activities", activities, ActivityLimiters::tracked)
                     .tag("route", config.metricTag).register(metrics);
         }
@@ -163,6 +166,7 @@ public class LatencyAdmissionGatewayFilterFactory
                 var state = enforcement.get(PAYMENT);
                 if (!shadow && priority.enforcing() && state != null && state.get() == 1) {
                     shed.increment();
+                    exchange.getResponse().getHeaders().set("X-Mall-Admission-Reason", "payment_pressure");
                     return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
                             "seckill-buy".equals(config.metricTag));
                 }
@@ -331,6 +335,12 @@ public class LatencyAdmissionGatewayFilterFactory
     static final class ActivityLimiters {
         private record Permit(AdaptiveConcurrencyLimiter limiter, boolean observed) { }
 
+        private record Rejection(int held, int localLimit, int routeAllowance) { }
+
+        private final LongAdder local = new LongAdder();
+        private final LongAdder reserve = new LongAdder();
+        private final LongAdder both = new LongAdder();
+        private volatile Rejection lastRejection;
         private final AdaptiveConcurrencyLimiter.Policy policy;
         private final LongSupplier clock;
         private final ConcurrentHashMap<Long, AdaptiveConcurrencyLimiter> active = new ConcurrentHashMap<>();
@@ -346,6 +356,42 @@ public class LatencyAdmissionGatewayFilterFactory
         ActivityLimiters(AdaptiveConcurrencyLimiter.Policy policy, LongSupplier clock) {
             this.policy = policy;
             this.clock = clock;
+        }
+
+        private void bindRejections(MeterRegistry registry, String tag) {
+            bindCause(registry, tag, "local", local);
+            bindCause(registry, tag, "reserve", reserve);
+            bindCause(registry, tag, "both", both);
+            bindField(registry, tag, "held", Rejection::held);
+            bindField(registry, tag, "local", Rejection::localLimit);
+            bindField(registry, tag, "allowance", Rejection::routeAllowance);
+        }
+
+        private static void bindCause(MeterRegistry registry, String tag, String reason, LongAdder count) {
+            FunctionCounter.builder("mall.gateway.adaptive.activity.rejected", count, LongAdder::sum)
+                    .tag("route", tag).tag("reason", reason).register(registry);
+        }
+
+        private void bindField(MeterRegistry registry, String tag, String name, ToDoubleFunction<Rejection> value) {
+            Gauge.builder("mall.gateway.adaptive.activity.last", this, source -> {
+                var event = source.lastRejection;
+                return event == null ? Double.NaN : value.applyAsDouble(event);
+            }).tag("route", tag).tag("field", name).register(registry);
+        }
+
+        private void recordRejection(int held, int localLimit, int routeAllowance) {
+            if (held >= localLimit && held >= routeAllowance) {
+                both.increment();
+            } else if (held >= localLimit) {
+                local.increment();
+            } else {
+                reserve.increment();
+            }
+            var previous = lastRejection;
+            if (previous == null || previous.held() != held || previous.localLimit() != localLimit
+                    || previous.routeAllowance() != routeAllowance) {
+                lastRejection = new Rejection(held, localLimit, routeAllowance);
+            }
         }
 
         AdaptiveConcurrencyLimiter tryAcquire(long id) {
@@ -380,7 +426,7 @@ public class LatencyAdmissionGatewayFilterFactory
         private AdaptiveConcurrencyLimiter activate(long id) {
             var limiter = idle.asMap().remove(id);
             if (limiter == null) {
-                return new AdaptiveConcurrencyLimiter(policy, clock);
+                return new AdaptiveConcurrencyLimiter(policy, clock, this::recordRejection);
             }
             limiter.reactivate();
             return limiter;

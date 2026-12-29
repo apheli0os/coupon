@@ -131,6 +131,7 @@ class SeckillSoldIntegrationIT {
         registry.add("mall.internal.key", () -> internalKey);
         registry.add("spring.flyway.enabled", () -> "true");
         registry.add("mall.seckill.admission.mode", () -> "sql-durable");
+        registry.add("mall.seckill.sales.fast-insert", () -> "true");
         registry.add("spring.cloud.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.discovery.enabled", () -> "false");
         registry.add("spring.cloud.nacos.config.enabled", () -> "false");
@@ -752,6 +753,143 @@ class SeckillSoldIntegrationIT {
         assertEquals(0, activityMapper.selectById(2001L).getSoldCount());
     }
 
+    private SeckillOrderMessage kafkaSale(long id, String key, int quantity) {
+        var message = msg(id, key);
+        message.setQuantity(quantity);
+        message.setStockBucket(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        return message;
+    }
+
+    private void assertSales(long activity, int sold, int contributions) {
+        assertEquals(sold, activityMapper.selectById(activity).getSoldCount());
+        assertEquals(sold, jdbc.queryForObject("SELECT COALESCE(SUM(quantity),0) FROM seckill_sold_contribution "
+                + "WHERE activity_id=?", Integer.class, activity));
+        assertEquals(contributions, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_sold_contribution "
+                + "WHERE activity_id=?", Integer.class, activity));
+    }
+
+    private void insertSaleActivity(long activity) {
+        jdbc.update("""
+                INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,
+                    total_stock,start_time,end_time,create_time,update_time)
+                VALUES (?,'sale','sale-it','fixture',1,2,100,NOW(),NOW()+INTERVAL 1 HOUR,NOW(),NOW())
+                """, activity);
+    }
+
+    private void removeSaleActivity(long activity) {
+        jdbc.update("DELETE FROM seckill_sold_contribution WHERE activity_id=?", activity);
+        jdbc.update("DELETE FROM seckill_activity WHERE id=?", activity);
+    }
+
+    @Test
+    void speculativeSalesRollBackOnReplayAndRespectCancellationTombstones(
+            @Autowired io.micrometer.core.instrument.MeterRegistry meters) {
+        long id = Long.MAX_VALUE - 9;
+        var fast = meters.get("mall.seckill.sales.fast.rows").counter();
+        var rereads = meters.get("mall.seckill.sales.fast.rereads").counter();
+        var a = kafkaSale(id, "sale-1", 3);
+        var b = kafkaSale(id, "sale-2", 2);
+        var c = kafkaSale(id, "sale-3", 4);
+        var d = kafkaSale(id, "sale-4", 1);
+        var e = kafkaSale(id, "sale-5", 2);
+        double previous = fast.count();
+        double beforeRetry = rereads.count();
+        insertSaleActivity(id);
+        try {
+            soldConsumer.onSoldBatch(List.of(a, a, b));
+            assertSales(id, 5, 2);
+            assertEquals(previous + 2, fast.count());
+            soldConsumer.onCancelBatch(List.of(kafkaSale(id, "sale-1", 9), c));
+            assertSales(id, 2, 3);
+            soldConsumer.onSoldBatch(List.of(d, a, b, c));
+            assertSales(id, 3, 4);
+            assertEquals(beforeRetry + 1, rereads.count());
+            soldConsumer.onSoldBatch(List.of(d, b, a));
+            assertSales(id, 3, 4);
+            soldConsumer.onCancelBatch(List.of(e, b, d));
+            soldConsumer.onSoldBatch(List.of(e));
+            assertSales(id, 0, 5);
+        } finally {
+            removeSaleActivity(id);
+        }
+    }
+
+    @Test
+    void conflictingSalesRollBackBeforeRetryAndNeverResurrectAnAlias() {
+        long id = Long.MAX_VALUE - 10;
+        var a = kafkaSale(id, "guard-sale-A", 2);
+        var b = kafkaSale(id, "guard-sale-B", 3);
+        insertSaleActivity(id);
+        try {
+            jdbc.execute("""
+                    CREATE TRIGGER reject_sale_key BEFORE INSERT ON seckill_sold_contribution
+                    FOR EACH ROW BEGIN
+                        IF NEW.order_id = 'guard-sale-B' THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reject second contribution';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(org.springframework.dao.DataAccessException.class, () -> soldConsumer.onSoldBatch(List.of(a, b)));
+                assertSales(id, 0, 0);
+            } finally {
+                jdbc.execute("DROP TRIGGER reject_sale_key");
+            }
+            soldConsumer.onSoldBatch(List.of(a, b));
+            assertSales(id, 5, 2);
+            soldConsumer.onCancelBatch(List.of(a));
+            var alias = kafkaSale(id, "guard-sale-a", 2);
+            if (!activityMapper.contributions(id, List.of(alias.getOrderId())).isEmpty()) {
+                assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                        () -> soldConsumer.onSoldBatch(List.of(alias)));
+                assertSales(id, 3, 2);
+            } else {
+                soldConsumer.onSoldBatch(List.of(alias));
+                assertSales(id, 5, 3);
+            }
+        } finally {
+            removeSaleActivity(id);
+        }
+    }
+
+    @Test
+    void concurrentCreationReplayAndReleaseLeaveOneContributionPerOrder() throws Exception {
+        long id = Long.MAX_VALUE - 11;
+        var first = kafkaSale(id, "race-1", 2);
+        var shared = kafkaSale(id, "race-2", 3);
+        var last = kafkaSale(id, "race-3", 4);
+        var gate = new CyclicBarrier(3);
+        var pool = Executors.newFixedThreadPool(3);
+        insertSaleActivity(id);
+        try {
+            var a = pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                soldConsumer.onSoldBatch(List.of(first, shared));
+                return true;
+            });
+            var b = pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                soldConsumer.onSoldBatch(List.of(last, shared));
+                return true;
+            });
+            var c = pool.submit(() -> {
+                gate.await(5, TimeUnit.SECONDS);
+                soldConsumer.onCancelBatch(List.of(shared));
+                return true;
+            });
+            for (var future : List.of(a, b, c)) {
+                assertTrue(future.get(15, TimeUnit.SECONDS));
+            }
+            assertSales(id, 6, 3);
+            soldConsumer.onSoldBatch(List.of(shared, first, last));
+            assertSales(id, 6, 3);
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+            removeSaleActivity(id);
+        }
+    }
+
     @Test
     void retryAfterDatabaseFailureMustApplySale() {
         int before = activityMapper.selectById(2001L).getSoldCount();
@@ -815,7 +953,7 @@ class SeckillSoldIntegrationIT {
             } catch (java.util.concurrent.BrokenBarrierException | java.util.concurrent.TimeoutException failure) {
                 throw new IllegalStateException(failure);
             }
-            activityMapper.saveContributions(activityId, List.of(new SoldContribution("gap-sale", 1)));
+            assertEquals(1, activityMapper.insertContributions(activityId, List.of(new SoldContribution("gap-sale", 1))));
             assertEquals(1, activityMapper.addContributions(activityId, 1));
         });
     }

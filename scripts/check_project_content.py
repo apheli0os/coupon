@@ -96,10 +96,31 @@ def objects(ref):
         raise ValueError('Git object reader failed')
 
 
-def check(files, scope):
+class HistoryScan:
+    def __init__(self, byte_limit=32 * 1024 * 1024, file_limit=4096):
+        self.byte_limit = byte_limit
+        self.file_limit = file_limit
+        self.used = 0
+        self.results = {}
+
+    def inspect(self, name, data):
+        previous = self.results.get(name)
+        if previous is not None and previous[0] == data:
+            return previous[1]
+        problem = reason(name, data)
+        if previous is not None:
+            self.used -= len(previous[0])
+            del self.results[name]
+        if len(self.results) < self.file_limit and self.used + len(data) <= self.byte_limit:
+            self.results[name] = data, problem
+            self.used += len(data)
+        return problem
+
+
+def check(files, scope, inspect=reason):
     count = 0
     for index, (name, data) in enumerate(files, 1):
-        problem = reason(name, data)
+        problem = inspect(name, data)
         if problem:
             count += 1
             hint = f'item {index}' if not sys.stderr.isatty() else ascii(name)
@@ -122,9 +143,10 @@ def main():
         base = git('rev-parse', '--verify', 'refs/remotes/origin/main^{commit}').strip().decode('ascii')
         revisions = git('rev-list', f'{base}..HEAD').splitlines()
         count = 0
+        history = HistoryScan()
         for revision in revisions:
             sha = revision.decode('ascii')
-            count += check(objects(sha), sha[:12])
+            count += check(objects(sha), sha[:12], history.inspect)
             count += check([('message', git('log', '-1', '--format=%B', sha))], sha[:12])
     elif options.staged:
         count = check(objects(':'), 'index')

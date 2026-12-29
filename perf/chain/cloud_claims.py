@@ -18,7 +18,7 @@ DIRECT_RATES = (100, 200, 400, 600, 800, 1000, 1200, 1600, 2000, 3000)
 UNREACHABLE_LIMIT = 2**31 - 1
 SLOT_LEVELS = (128, 256, 512, 1024)
 SLOT_RATES = (10, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1600, 2000, 3000)
-SLOT_STRIDE = 200000
+SLOT_STRIDE = 300000
 WIDE_CLIENT = 1536
 READ_PATHS = {1: 'batch_quota_read', 8: 'optimistic_confirm'}
 
@@ -146,6 +146,9 @@ def reconcile(first, row, driver, entries):
     if any(by_user.get(user) != int(key) for user, key in receipts.items()):
         return False
     start = driver['epoch']
+    if row.get('rate') == BURST_TARGET:
+        driver['issue_times'] = {
+            user: (a, d) for user, _, a, d in entries if first <= user < first + WIDE_CLIENT}
     if row.get('rate'):
         row.update(schedule_evidence(first, row['rate'], entries, start))
     row['registered_pending_peak'] = registration_pressure(entries)
@@ -182,6 +185,38 @@ def reconcile(first, row, driver, entries):
     return True
 
 
+def cohort_templates(driver, count):
+    ids = driver.get('templates', [driver['template']])
+    lab.require(count in (1, 10) and isinstance(ids, list) and len(ids) == count and ids[0] == driver['template']
+                and all(isinstance(v, str) and re.fullmatch(r'[1-9]\d{0,18}', v) and int(v) < 2**63 for v in ids)
+                and len(set(ids)) == count, 'Invalid coupon template layout')
+    return [int(v) for v in ids]
+
+
+def reconcile_templates(row, first, driver, parts):
+    size = len(parts)
+    lab.require(size in (1, 10) and row['planned'] % (2 * size) == 0, 'Unbalanced template layout')
+    demand = row['planned'] // size
+    entries = []
+    slices = []
+    totals = [[i, 0, 0, 0] for i in range(2)]
+    for index, (rows, inventory, buckets, redis) in enumerate(parts):
+        n = len(rows)
+        if not (inventory == [demand, n, n, n] and redis == [str(demand - n), str(n), '0']
+                and buckets_match(2, demand, rows, buckets)
+                and all(((user - first) // 2) % size == index for user, *_ in rows)):
+            return False
+        for i, bucket in enumerate(buckets):
+            for col in (1, 2, 3):
+                totals[i][col] += bucket[col]
+        entries.extend(rows)
+        slices.append(dict(index=index, inventory=inventory, bucket_counts=buckets, redis=redis))
+    n = len(entries)
+    row.update(template_slices=slices, inventory=[row['planned'], n, n, n], bucket_counts=totals,
+               redis=[str(row['planned'] - n), str(n), '0'], template_setup_ms=driver['setup_ms'])
+    return buckets_match(2, row['planned'], entries, totals) and reconcile(first, row, driver, entries)
+
+
 def buckets_match(width, total, entries, buckets):
     if width == 1:
         return not buckets
@@ -191,6 +226,22 @@ def buckets_match(width, total, entries, buckets):
     return (len(buckets) == width and sum(r[1] for r in buckets) == total
             and all(k == index and quota >= issued and issued == credited == demand[k]
                     for index, (k, quota, issued, credited) in enumerate(buckets)))
+
+
+BURST_TARGET = 10000
+BURST_PLAN = tuple(('probe', rate, 30) for rate in (100, 200, 400, 600, 1000)) + (('burst', BURST_TARGET, 15),)
+
+
+def burst_qualified(row):
+    return (qualified(row) and row['planned'] == row['rate'] * row['seconds']
+            and row['scheduled_within_500ms'] * 100 >= 99 * row['planned'])
+
+
+def run_burst(stage, rows):
+    for kind, rate, seconds in BURST_PLAN:
+        if not stage(kind, rate, seconds) or not burst_qualified(rows[-1]):
+            return False
+    return True
 
 
 def qualified(row):
@@ -602,7 +653,10 @@ class ClaimRunner(lab.Runner):
         if self.admission_arm:
             counts['worker_submissions'] = verify_admission_arm(coupon, self.admission_arm == 'async')
         if self.wallet_arm:
-            verify_admission_arm(coupon, False)
+            if self.data.get('burst_only') and self.admission_arm == 'async':
+                lab.require(self.data['issuer_target'] == BURST_TARGET, 'Unexpected asynchronous wallet admission')
+            else:
+                verify_admission_arm(coupon, False)
             counts['wallet_bound'] = verify_wallet_arm(coupon, self.wallet_arm == 'prepared')
         if self.ledger_arm:
             counts.update(ledger_measurements(coupon, self.ledger_arm))
@@ -647,17 +701,20 @@ class ClaimRunner(lab.Runner):
                 lab.value(gw, 'mall_gateway_adaptive_limit', 'route="coupon-claim"'), gw)
 
     def drain(self, template, expected):
+        ids = template if isinstance(template, list) else [template]
+        lab.require(len(ids) in (1, 10) and all(type(t) is int and 0 < t < 2**63 for t in ids), 'Unsafe template identifier')
+        selection = ','.join(map(str, ids))
         def complete():
             self.check_apps()
             numbers = self.sql(f"""
                 SELECT COUNT(*), COUNT(delivered_at) FROM mall_coupon.coupon_claim_issue
-                WHERE template_id={template}
+                WHERE template_id IN ({selection})
             """)
             issued, done = map(int, numbers.split())
             return issued >= expected and done == issued
         lab.until(complete, 42, 'Unsettled issuance')
 
-    def audit_claims(self, row, first, driver, template):
+    def template_evidence(self, template):
         details = self.sql(f"""
             SELECT i.user_id,i.claim_id,CAST(UNIX_TIMESTAMP(i.accepted_at)*1000 AS SIGNED),
                    CAST(UNIX_TIMESTAMP(i.delivered_at)*1000 AS SIGNED)
@@ -682,7 +739,15 @@ class ClaimRunner(lab.Runner):
                              "return {redis.call('GET',KEYS[1]) or 'missing',redis.call('HLEN',KEYS[2]),"
                              "redis.call('EXISTS',KEYS[3],KEYS[4],KEYS[5])}", '5',
                              *[prefix + k for k in ('stock', 'claims', 'claim:payloads', 'claim:requests', 'claim:due')]])
-        row.update(inventory=inventory, redis=redis.splitlines(), bucket_counts=buckets)
+        return entries, inventory, buckets, redis.splitlines()
+
+    def audit_claims(self, row, first, driver, template):
+        count = self.data.get('template_count')
+        if count:
+            ids = cohort_templates(driver, count)
+            return reconcile_templates(row, first, driver, [self.template_evidence(t) for t in ids])
+        entries, inventory, buckets, redis = self.template_evidence(template)
+        row.update(inventory=inventory, redis=redis, bucket_counts=buckets)
         return (reconcile(first, row, driver, entries) and inventory == [row['planned'], *([len(entries)] * 3)]
                 and buckets_match(self.data['buckets'], row['planned'], entries, buckets)
                 and row['redis'] == [str(row['planned'] - len(entries)), str(len(entries)), '0'])
@@ -726,7 +791,8 @@ class ClaimRunner(lab.Runner):
         template = int(driver['template'])
         if row['stop']:
             time.sleep(3)
-        self.drain(template, sum(1 for r in driver['samples'] if r[3]))
+        ids = cohort_templates(driver, self.data.get('template_count', 1))
+        self.drain(ids if len(ids) > 1 else template, sum(1 for r in driver['samples'] if r[3]))
         after, finish, end, last, gateway = self.metrics()
         if self.slots:
             row['admission_after'] = self.admission
@@ -786,7 +852,11 @@ class ClaimRunner(lab.Runner):
         warm = self.data['stages'][0]
         lab.require(not warm['stop'] and warm['delivered'] == warm['planned'], 'Warmup failed')
         rates = RATES if self.data['limit_arm'] == 'standard' else LIMIT_RATES
-        if self.direct_batch:
+        burst = self.data.get('burst_only', False)
+        if burst:
+            self.data['confirmed_rate'] = None
+            self.data['burst_passed'] = run_burst(self.stage, self.data['stages'])
+        elif self.direct_batch:
             self.data['confirmed_rate'] = direct_capacity(self.measure_direct, rates=self.direct_rates,
                                                           fallback='issuer_target' not in self.data)
         else:
@@ -796,7 +866,8 @@ class ClaimRunner(lab.Runner):
         waits = sum(r['delta']['admission_linger'] for r in self.data['stages']
                     if r['qualified'] and r['kind'] != 'warmup')
         self.data['qualified_waits'] = waits
-        self.data['passed'] = self.data['confirmed_rate'] is not None and bool(waits) == bool(self.data['linger_ms'])
+        met = self.data['burst_passed'] if burst else self.data['confirmed_rate'] is not None
+        self.data['passed'] = met and bool(waits) == bool(self.data['linger_ms'])
         for key, enabled in self.flags.items():
             if bool(self.data['verified_hits'][key]) != bool(enabled):
                 self.data['passed'] = False
@@ -804,7 +875,7 @@ class ClaimRunner(lab.Runner):
             self.phase('aggregate issuer samples')
             self.capture_profiles()
         self.phase('finished')
-        lab.require(self.data['confirmed_rate'] is not None, 'No repeated issuance rate met the delivery objective')
+        lab.require(met, 'Burst objective missed' if burst else 'No repeated issuance rate met the delivery objective')
         lab.require(self.data['passed'], 'Selected issuer path was not exercised as configured')
 
 
@@ -849,7 +920,8 @@ def publish_summary(data):
              "", "| Stage | Buyers/s | Sent / planned | Receipts / wallet | Accepted/s | Confirmed/s | P99 ms | Result |",
              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
     for r in data['stages']:
-        label = 'warmup' if r['kind'] == 'warmup' else ('pass' if r['qualified'] else 'failed')
+        ok = burst_qualified(r) if data.get('burst_only') and r['kind'] != 'warmup' else r['qualified']
+        label = 'warmup' if r['kind'] == 'warmup' else ('pass' if ok else 'failed')
         if not r['audited']:
             label = 'incomplete'
         elif r['stop']:

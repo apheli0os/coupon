@@ -51,6 +51,127 @@ class KafkaDurableFenceFollowerTest {
         return msg;
     }
 
+    private static PartitionInfo metadata(String topic, int partition) {
+        var broker = new Node(1, "local", 9092);
+        return new PartitionInfo(topic, partition, broker, new Node[]{broker}, new Node[]{broker});
+    }
+
+    @Test
+    void everyReadVerifiesFullMetadataWithoutDiscardingAssignedOffsets() {
+        var calls = new AtomicInteger();
+        var assignments = new AtomicInteger();
+        var first = new TopicPartition(TOPIC, 0);
+        var second = new TopicPartition(TOPIC, 1);
+        var consumer = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public void assign(Collection<TopicPartition> partitions) {
+                assignments.incrementAndGet();
+                super.assign(partitions);
+            }
+
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                calls.incrementAndGet();
+                return Map.of(first, 0L, second, 0L);
+            }
+        };
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(1), consumer, false);
+        follower.configurePartitioning(1, 2);
+        var zero = metadata(TOPIC, 0);
+        var one = metadata(TOPIC, 1);
+        consumer.updatePartitions(TOPIC, List.of(zero));
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(1));
+        consumer.updatePartitions(TOPIC, List.of(zero, one));
+        assertEquals(0L, follower.syncAndGetMaxSeq(1));
+        consumer.updatePartitions(TOPIC, List.of(one, zero));
+        assertEquals(0L, follower.syncAndGetMaxSeq(1));
+        for (var malformed : List.of(List.of(one), List.of(zero, zero), List.of(zero, metadata(TOPIC, 2)),
+                List.of(zero, metadata("another", 1)), List.of(zero, one, metadata(TOPIC, 2)))) {
+            consumer.updatePartitions(TOPIC, malformed);
+            assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(1));
+            assertEquals(ArbitrationOutcome.UNKNOWN,
+                    follower.arbitrate(1, "o", 2, "r", 1, 1, 1, 0, 0, null).outcome());
+        }
+        assertEquals(1, assignments.get());
+        assertEquals(2, calls.get());
+        consumer.updatePartitions(TOPIC, List.of(zero, one));
+        assertEquals(0L, follower.syncAndGetMaxSeq(1));
+        assertEquals(3, calls.get());
+        assertEquals(1, assignments.get());
+    }
+
+    @Test
+    void metadataOffsetsAndPositionShareOneBudgetAndAnOverrunCannotPublish() {
+        var time = new AtomicLong();
+        var partition = new TopicPartition(TOPIC, 0);
+        var probes = new AtomicInteger();
+        var consumer = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public List<PartitionInfo> partitionsFor(String topic, Duration timeout) {
+                assertEquals(100L, timeout.toNanos());
+                time.addAndGet(17L);
+                return List.of(metadata(topic, 0));
+            }
+
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                assertEquals(83L, timeout.toNanos());
+                time.addAndGet(30L);
+                return Map.of(partition, 1L);
+            }
+
+            @Override
+            public long position(TopicPartition tp) {
+                throw new AssertionError("Unexpected default timeout");
+            }
+
+            @Override
+            public long position(TopicPartition tp, Duration timeout) {
+                assertEquals(partition, tp);
+                assertEquals(53L, timeout.toNanos());
+                time.addAndGet(probes.incrementAndGet() == 1 ? 54L : 6L);
+                return 1;
+            }
+        };
+        var meters = new SimpleMeterRegistry();
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofNanos(100), consumer, false, null, null, time::get);
+        follower.configureReadSharing(true, meters);
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(42));
+        assertEquals(0.0, meters.get("mall.seckill.kafka_durable.fence_syncs").counter().count());
+        assertEquals(0L, follower.syncAndGetMaxSeq(42));
+        assertEquals(2, probes.get());
+        assertEquals(1.0, meters.get("mall.seckill.kafka_durable.fence_syncs").counter().count());
+    }
+
+    @Test
+    void laneBudgetCannotRestartAtEachReaderOrAuthorizeAnExpiredArbitration() {
+        var time = new AtomicLong();
+        var seen = new java.util.ArrayList<Long>();
+        var primary = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofNanos(100), primary, false, null,
+                partition -> new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+                    @Override
+                    public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                        time.addAndGet(10);
+                        return Map.of(partitions.iterator().next(), 1L);
+                    }
+
+                    @Override
+                    public long position(TopicPartition tp, Duration timeout) {
+                        seen.add(timeout.toNanos());
+                        time.addAndGet(seen.size() == 1 ? 40 : 101);
+                        return 1;
+                    }
+                }, time::get);
+        follower.configurePartitioning(2, 2);
+        assertThrows(IllegalStateException.class, () -> follower.syncAndGetMaxSeq(42));
+        assertEquals(List.of(90L, 40L), seen);
+        int p = com.mall.common.seckill.KafkaDurablePartitioning.orderPartition(42, 2, 2, 2);
+        assertEquals(ArbitrationOutcome.UNKNOWN,
+                follower.arbitrate(42, "o", 2, "r", 1, 1, 1, p, 0L, null).outcome());
+        assertEquals(List.of(90L, 40L, 100L), seen);
+    }
+
     @Test
     void eightLanesShareOnlyFreshCompleteSnapshotsAndStillConsumeThroughEachTarget() throws Exception {
         var registry = new SimpleMeterRegistry();

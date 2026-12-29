@@ -22,6 +22,19 @@ Init ==
     /\ writes = [k \in Orders |-> 0]
     /\ uncertain = {}
 
+PlanSlots(size) == 1..size
+Binding(group) ==
+    [slot \in PlanSlots(Cardinality(group)) |->
+        CHOOSE i \in group : Cardinality({j \in group : j <= i}) = slot]
+BoundOrders(group) == {OrderOf(Binding(group)[i]) : i \in DOMAIN Binding(group)}
+BindingsFollowCurrentBatch ==
+    \A s \in Shards :
+        /\ BoundOrders(batch[s]) = {OrderOf(i) : i \in batch[s]}
+        /\ \A k \in BoundOrders(batch[s]) : ShardOf(k) = s
+        /\ \A t \in Shards \ {s} :
+             DOMAIN Binding(batch[s]) = DOMAIN Binding(batch[t]) =>
+                 BoundOrders(batch[s]) \cap BoundOrders(batch[t]) = {}
+
 SetPhase(group, st) == [i \in Tickets |-> IF i \in group THEN st ELSE phase[i]]
 
 Promote(s) ==
@@ -55,7 +68,7 @@ CommitShard(s, kind, outcome) ==
     /\ kind \in {"charge", "bind"}
     /\ outcome \in {"ack", "fallback", "lostAck"}
     /\ LET group == batch[s]
-           keys == {OrderOf(i) : i \in group}
+           keys == BoundOrders(group)
            eligible == IF kind = "charge"
                        THEN keys \cap charged = {}
                        ELSE keys \cap (charged \cup bound) = {} IN

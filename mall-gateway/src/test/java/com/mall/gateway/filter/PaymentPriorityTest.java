@@ -100,8 +100,12 @@ class PaymentPriorityTest {
                 assertTrue(response.getBodyAsString().block().contains("NOT_FORWARDED"));
                 assertEquals("1", response.getHeaders().getFirst("Retry-After"));
             }
-            assertEquals(block ? HttpStatus.TOO_MANY_REQUESTS : null,
-                    send(claim, "/api/coupon/claim/1/requests").getResponse().getStatusCode());
+            var coupon = send(claim, "/api/coupon/claim/1/requests").getResponse();
+            assertEquals(block ? HttpStatus.TOO_MANY_REQUESTS : null, coupon.getStatusCode());
+            assertEquals(block ? "payment_pressure" : null, response.getHeaders().getFirst("X-Mall-Admission-Reason"));
+            assertEquals(block ? "payment_pressure" : null, coupon.getHeaders().getFirst("X-Mall-Admission-Reason"));
+            assertNull(send(payment, "/api/orders/2/pay-confirmed").getResponse().getHeaders().getFirst("X-Mall-Admission-Reason"));
+            assertNull(send(read, "/api/seckill/result").getResponse().getHeaders().getFirst("X-Mall-Admission-Reason"));
             String counter = block ? "mall.gateway.adaptive.rejected" : "mall.gateway.adaptive.would.reject";
             assertEquals(1.0, registry.get(counter).tag("route", "coupon-claim")
                     .tag(block ? "reason" : "scope", "payment_pressure").counter().count());

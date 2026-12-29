@@ -203,6 +203,10 @@ RefundEventHasPayment == refundSent => RefundReportable
 RefundEventHasBinding == refundSent => lookup = "resolved" /\ OriginalBindingValid
 RefundEventArrives == (RefundReportable /\ OriginalBindingValid) ~> refundSent
 NoFalseAck == refundSaved => refundSent /\ RefundReportable
+RetryHasOriginalCharge ==
+    nextAttempt = "due" =>
+        /\ asyncV2 /\ captureSource = "user" /\ amount = 1
+        /\ captured = 1 /\ channel # "empty" /\ orderCoupon = channelCoupon
 DebitedHasChargeAndTask ==
     order = "debited" => (asyncV2 /\ channel # "empty" /\ nextAttempt = "due")
 SyncNeverDebited ==

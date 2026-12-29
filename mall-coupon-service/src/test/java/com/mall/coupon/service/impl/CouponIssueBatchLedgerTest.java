@@ -485,15 +485,16 @@ class CouponIssueBatchLedgerTest {
             when(buckets.tryConfirmByUsers(17L, List.of(11L))).thenReturn(true);
             when(store.confirm(17L, List.of(57L))).thenReturn(1, 0);
             assertEquals(1, target.confirmIssues(17, List.of(row)));
-            var order = inOrder(templates, buckets, store);
+            var order = inOrder(templates, store, buckets);
             order.verify(templates).incrReceivedBy(17L, 1);
-            order.verify(buckets).tryConfirmByUsers(17L, List.of(11L));
             order.verify(store).confirm(17L, List.of(57L));
+            order.verify(buckets).tryConfirmByUsers(17L, List.of(11L));
             when(templates.lockForConfirmation(17L)).thenReturn(17L);
             when(issues.confirm(17L, List.of(57L))).thenReturn(0);
             when(issues.entries(List.of(57L))).thenReturn(List.of(
                     new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true)));
             assertEquals(0, target.confirmIssues(17L, List.of(row)));
+            verify(buckets, times(1)).tryConfirmByUsers(17L, List.of(11L));
             verify(buckets).lockForConfirmation(17L, List.of(11L));
             verify(transactions, times(3)).commit(any());
         } finally {

@@ -13,6 +13,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -82,6 +83,65 @@ class OrderCreationSignalsTest {
             recovered.cancel(false);
         } finally {
             metrics.close();
+        }
+    }
+
+    @Test
+    void longerWaitIsBoundedAndAlwaysChecksTheOriginalOrder() throws Exception {
+        var meters = new SimpleMeterRegistry();
+        try {
+            assertThrows(IllegalArgumentException.class, () -> new OrderCreationSignals(Runnable::run, meters, -1));
+            assertThrows(IllegalArgumentException.class, () -> new OrderCreationSignals(Runnable::run, meters, 101));
+            assertEquals(500, java.util.stream.LongStream.range(1, 1001)
+                    .filter(buyer -> OrderCreationSignals.extendedBuyer(buyer, 50)).count());
+            assertFalse(OrderCreationSignals.extendedBuyer(0, 100));
+            assertFalse(OrderCreationSignals.extendedBuyer(7, 0));
+            var signals = new OrderCreationSignals(Runnable::run, meters, 4, 5000, 100);
+            var reads = new AtomicInteger();
+            var first = signals.read(1, 1, "a", reads::incrementAndGet).toCompletableFuture();
+            var second = signals.read(1, 2, "b", reads::incrementAndGet).toCompletableFuture();
+            assertEquals(1, meters.get("mall.seckill.creation.read.extended.granted").counter().count());
+            assertEquals(1, meters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            signals.afterCreation(List.of(created(1, 2, "a")));
+            assertFalse(first.isDone());
+            first.cancel(false);
+            assertEquals(0, meters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            var third = signals.read(1, 3, "c", reads::incrementAndGet).toCompletableFuture();
+            signals.afterCreation(List.of(created(1, 3, "c")));
+            assertEquals(1, third.get(2, TimeUnit.SECONDS));
+            second.cancel(false);
+            assertEquals(0, meters.get("mall.seckill.creation.read.waiting").gauge().value());
+            assertEquals(0, meters.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            assertEquals(2, meters.get("mall.seckill.creation.read.extended.granted").counter().count());
+            assertEquals(3, meters.get("mall.seckill.creation.read.extended.selected").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void lostNotificationOrExecutorRejectionReleasesBothPermits() throws Exception {
+        var meters = new SimpleMeterRegistry();
+        var rejecting = new SimpleMeterRegistry();
+        try {
+            var signals = new OrderCreationSignals(Runnable::run, meters, 100);
+            assertEquals(65, signals.notificationBudget(false));
+            assertEquals(200, signals.notificationBudget(true));
+            var result = signals.read(7, 21, "unseen", () -> 42).toCompletableFuture();
+            assertEquals(42, result.get(3, TimeUnit.SECONDS));
+            assertEquals(1, meters.get("mall.seckill.creation.read.extended.timeout").counter().count());
+            await().atMost(2, TimeUnit.SECONDS).untilAsserted(() ->
+                    assertEquals(0, meters.get("mall.seckill.creation.read.extended.waiting").gauge().value()));
+            var rejected = new OrderCreationSignals(task -> { throw new RejectedExecutionException(); },
+                    rejecting, 4, 5000, 100);
+            var future = rejected.read(7, 21, "lost", () -> 1).toCompletableFuture();
+            rejected.afterCreation(List.of(created(7, 21, "lost")));
+            assertThrows(CompletionException.class, future::join);
+            assertEquals(0, rejecting.get("mall.seckill.creation.read.extended.waiting").gauge().value());
+            assertEquals(0, rejecting.get("mall.seckill.creation.read.waiting").gauge().value());
+        } finally {
+            rejecting.close();
+            meters.close();
         }
     }
 

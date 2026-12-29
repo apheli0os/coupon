@@ -87,7 +87,8 @@ class CloudCheckoutTest(unittest.TestCase):
             self.assertFalse(drain_ready(mode, '0,1,2', dict(busy, cpu1=float('nan')), 0, True))
         for mode in ('target', 'creation-pair', 'smoke'):
             self.assertEqual([('single', 1, 1), ('warmup', 5, 20)], boot_plan(mode))
-        self.assertEqual([('single', 1, 1), ('warmup', 3, 20)], boot_plan('replica'))
+        self.assertEqual([('single', 1, 1), ('primer', 1, 20), ('warmup', 3, 20)], boot_plan('replica'))
+        self.assertEqual([('probe', 3, 20)] * 3, probe_plan('replica'))
 
     def test_worker_experiment_only_changes_listener_count_and_checks_all_eight_partitions(self):
         for mode, workers in EFFICIENCY_RUNS.items():
@@ -660,6 +661,15 @@ class CloudCheckoutTest(unittest.TestCase):
         b = {1: ('http', [1000001, 2000002]), 3: ('http', [5, 7])}
         self.assertEqual(dict(http=dict(runtime_ms=1, runnable_ms=2)), profile.schedule_delta(a, b))
         self.assertEqual({'db': 0.5}, profile.core_delta((1, {'db': 1, 'old': 1}), (5, {'db': 3, 'old': None})))
+
+    def test_session_reads_are_aggregated_by_known_class_only(self):
+        rows = [f'mall_order\tSELECT\t{key}\t7\t7000000\t7\t0' for key in profile.SESSION_READS]
+        rows += ['mall_order\tSELECT\tunexpected_session_setting\t1\t3000\t1\t0']
+        observed = profile.statement_snapshot(lambda _: '\n'.join(rows))
+        for key in profile.SESSION_READS:
+            self.assertEqual(7, observed['mall_order:SELECT:' + key][0])
+        self.assertEqual(1, observed['mall_order:SELECT:other'][0])
+        self.assertNotIn('unexpected_session_setting', str(observed))
 
     def test_sql_timing_contains_no_statement_literals(self):
         rows = 'mall_coupon\tUPDATE\tcoupon_template\t4\t4000000000\t8\t1000000000\n'

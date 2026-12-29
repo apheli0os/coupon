@@ -11,6 +11,13 @@ resources == <<writes, permits, reads, activityLimits, backlog, active>>
 vars == <<resources, routeLimit, shadow>>
 RouteCeiling == IF shadow THEN WriteLimit ELSE routeLimit
 ActivityCeiling(a) == IF shadow THEN ActivityLimit ELSE activityLimits[a]
+RejectionCauses(a) ==
+  {reason \in {"local","reserve","both"} :
+    LET local == permits[a] >= ActivityCeiling(a)
+        reserved == permits[a] + 1 >= RouteCeiling
+    IN CASE reason = "both" -> local /\ reserved
+         [] reason = "local" -> local /\ ~reserved
+         [] OTHER -> ~local /\ reserved}
 WriteSlots == Activities \X (1..ActivityLimit)
 TotalWrites == Cardinality({slot \in WriteSlots : slot[2] <= writes[slot[1]]})
 
@@ -86,6 +93,9 @@ TypeOK ==
   /\ TotalWrites <= WriteLimit
 ActivePermits == \A a \in Activities : permits[a] > 0 => a \in active
 ReadIsolation == reads < ReadLimit => ENABLED Read
+ExactRejectionAttribution ==
+  \A a \in Activities :
+    ~backlog => Cardinality(RejectionCauses(a)) = (IF ENABLED AcquireActivity(a) THEN 0 ELSE 1)
 ActivityIsolation ==
   \A a, b \in Activities :
     (a # b /\ ~backlog /\ permits[a] >= activityLimits[a] /\ permits[b] = 0 /\ TotalWrites = writes[a])

@@ -729,7 +729,7 @@ class CouponIssueExpediteServiceTest {
                 .flatMap(m -> m.getId().getTags().stream())
                 .filter(tag -> List.of("claimId", "userId", "orderId", "templateId", "requestKey").contains(tag.getKey()))
                 .count());
-        assertEquals(13L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
+        assertEquals(14L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
         assertEquals(2L, registry.find(CouponIssueExpediteService.REJECTIONS_METRIC).counters().size());
         assertEquals(4L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
         MeterRegistry isolated = new SimpleMeterRegistry();
@@ -805,11 +805,25 @@ class CouponIssueExpediteServiceTest {
             assertEquals(2, service.inFlightCount());
 
             assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
-                    service.expedite(TEMPLATE_ID, thirdKey, thirdOrderId));
-            assertEquals(1.0, counter("rejected"));
+                    service.expediteIfPending(TEMPLATE_ID, thirdKey, thirdOrderId));
+            assertEquals(0.0, counter("queue_pending"));
             assertEquals(1.0, rejectionCounter("worker_queue"));
+            service.setPreferPendingOnFullQueue(true);
+            when(issues.expediteState(TEMPLATE_ID, BUYER_ID, "wrong")).thenReturn(thirdState);
+            assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                    assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, "wrong", thirdOrderId)).getCode());
+            assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
+                    service.expediteIfPending(TEMPLATE_ID, thirdKey, thirdOrderId));
+            assertEquals(1.0, counter("queue_pending"));
+            verify(orderFeignClient, times(1)).getOrder(thirdOrderId, BUYER_ID);
+            assertEquals(2, service.inFlightCount());
+            assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
+                    service.expedite(TEMPLATE_ID, thirdKey, thirdOrderId));
+            assertEquals(2.0, counter("rejected"));
+            assertEquals(2.0, rejectionCounter("worker_queue"));
             assertEquals(0.0, rejectionCounter("entry_permit"));
-            assertEquals(3L, timerCount("order_validation"));
+            assertEquals(4L, timerCount("order_validation"));
+            verify(orderFeignClient, times(2)).getOrder(thirdOrderId, BUYER_ID);
             verify(issues, never()).leaseForExpedite(TEMPLATE_ID, BUYER_ID, thirdKey, thirdClaimId, 0);
             verify(delivery, never()).expediteLeased(thirdState.issue());
 
@@ -818,6 +832,12 @@ class CouponIssueExpediteServiceTest {
             assertEquals(CouponClaimReceipt.of(secondClaimId, true), second.get(5, TimeUnit.SECONDS));
             assertEquals(2L, timerCount("worker_queue"));
             awaitTimerCount("worker", 2L);
+            when(orderFeignClient.getOrder(thirdOrderId, BUYER_ID)).thenReturn(R.ok(order(
+                    thirdOrderId, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+            assertEquals(ResultCode.NOT_FOUND.getCode(),
+                    assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, thirdKey, thirdOrderId)).getCode());
+            assertEquals(1.0, counter("queue_pending"));
+            verify(issues, never()).leaseForExpedite(TEMPLATE_ID, BUYER_ID, thirdKey, thirdClaimId, 0);
             assertEquals(0, service.inFlightCount());
             assertEquals(0, service.entryInFlightCount());
         } finally {

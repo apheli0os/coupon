@@ -64,6 +64,7 @@ class UserContextInterceptorTest {
         for (String uri : List.of(
                 "/api/coupon/internal/settlement/unlock",
                 "/api/coupon/internal;bypass=1/settlement/unlock",
+                "/api/coupon/\u0130nternal/settlement/unlock",
                 "/api/orders/%69nternal/ORD-1/apply-coupon")) {
             MockHttpServletRequest request = new MockHttpServletRequest("POST", uri);
             request.addHeader(CommonConstant.INTERNAL_AUTH_HEADER, "wrong-key");

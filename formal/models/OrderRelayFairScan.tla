@@ -24,7 +24,15 @@ FairPage == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize
 Page == IF CompleteWindow THEN pending ELSE FairPage
 BuyerOrder == <<<<1, 1>>, <<5, 2>>, <<5, 1>>, <<1, 2>>>>
 Sent == Page \cap available
-SentKeys == {BuyerOrder[i] : i \in Sent}
+PlanSlots(size) == 1..size
+Position(rows, i) == Cardinality({j \in rows : j <= i})
+BindOwners(rows) ==
+    [slot \in PlanSlots(Cardinality(rows)) |->
+        BuyerOrder[CHOOSE i \in rows : Position(rows, i) = slot]]
+SentKeys == {BindOwners(Sent)[slot] : slot \in DOMAIN BindOwners(Sent)}
+PlanBindsOnlySentRows ==
+    /\ SentKeys = {BuyerOrder[i] : i \in Sent}
+    /\ Cardinality(SentKeys) = Cardinality(Sent)
 Ackable == {i \in pending : BuyerOrder[i] \in SentKeys} \ locked
 FullPage == Cardinality(Page) = PageSize
 Advance == IF ~FullPage
@@ -81,6 +89,10 @@ SweepOwnsScope == scanning /\ rounds < MaxRounds => scope # "idle"
 BoundedRounds == rounds \in 0..MaxRounds
 BlockedCursor == blocked => after # 0 /\ through # 0
 WindowPreservesProgress == Page = FairPage
+MixedOwnerScope ==
+    [][acknowledged' # acknowledged =>
+        /\ acknowledged' \ acknowledged \subseteq Sent
+        /\ \A row \in acknowledged' \ acknowledged : BuyerOrder[row] \in SentKeys /\ row \notin locked]_vars
 ExactOwnerAcknowledgment == Ackable \subseteq Sent
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
 SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}

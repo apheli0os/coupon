@@ -44,7 +44,7 @@ class ThreadComparisonTest(unittest.TestCase):
         runner.generator = Mock()
         runner.generator.poll.return_value = 1
         with self.assertRaises(RuntimeError):
-            runner.issue_session(800200000, 100, 30)
+            runner.issue_session(800300000, 100, 30)
         runner.generator.stdin.write.assert_not_called()
 
 
@@ -64,6 +64,7 @@ class ThreadComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             driver.verify_dispatch(dict(delta=dict(counters, accepted=119)), True)
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_statement_cache_limit_applies_only_to_the_coupon_candidate(self):
         subject = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
         subject.lanes = 1
@@ -191,6 +192,47 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
 
+    def test_session_control_changes_only_the_coupon_pool(self):
+        env = dict(ISSUER_CONTROL='session', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        prefix = '--spring.datasource.hikari.data-source-properties[useLocalSessionState]='
+        arms = []
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 1600, 12)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertEqual([f for f in flags if f.startswith(prefix)], [prefix + str(not reference).lower()])
+                self.assertFalse(any(f.startswith(prefix) for f in subject.service_options('order', 'order', 18083)))
+                arms.append([f for f in flags if not f.startswith(prefix)])
+        self.assertEqual(*arms)
+
+    def test_first_request_control_requires_striped_lanes_and_a_deadline(self):
+        env = dict(ISSUER_CONTROL='first', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                with self.assertRaises(RuntimeError):
+                    driver.configure_target(subject, 1600, 0)
+                with patch.dict(driver.os.environ, ISSUER_BUCKETS='1'), self.assertRaises(RuntimeError):
+                    driver.configure_target(subject, 1600, 12)
+                driver.configure_target(subject, 1600, 12)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertIn('--mall.coupon.issue.collect-first=' + str(not reference).lower(), flags)
+                self.assertNotIn('issuer_local_session', subject.data)
+
+    def test_combined_profile_keeps_the_same_wait_in_both_arms(self):
+        env = dict(ISSUER_CONTROL='first-session', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 1600, 12)
+                self.assertTrue(subject.data['issuer_collect_first'])
+                self.assertIs(subject.data['issuer_local_session'], not reference)
+                self.assertEqual(subject.data['linger_ms'], 12)
+
     def test_block_control_changes_only_coupon_partition_routing(self):
         env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
         arms = []
@@ -285,6 +327,97 @@ class ThreadComparisonTest(unittest.TestCase):
         timer['count'] = 1
         self.assertIsNone(driver.http_boundary(row, samples))
 
+    def test_revoked_callers_cannot_replay_a_prior_receipt_or_steal_another_buyers_wallet(self):
+        reply = dict(claims=[str(i + 1) if i % 4 in (0, 3) else None for i in range(16)])
+        rows = [(driver.REVOCATION_FIRST + i, int(value)) for i, value in enumerate(reply['claims']) if value]
+        totals = [16, 8, 8, 8]
+        counters = dict(auth_checks=24, auth_keys=24, jwt_checks=24, auth_calls=12)
+        proof = driver.validate_revocations(reply, rows, totals, counters, 1000)
+        self.assertEqual(proof, dict(issued=8, denied=8, denied_replays=8, checked=24, calls=12, reconciled=True))
+        redispatched = dict(counters, auth_checks=32, jwt_checks=32, auth_keys=32)
+        self.assertEqual(driver.validate_revocations(reply, rows, totals, redispatched, 1000, True)['checked'], 32)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 1000, True)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, redispatched, 1000)
+        for key in counters:
+            with self.assertRaises(RuntimeError):
+                driver.validate_revocations(reply, rows, totals, dict(counters, **{key: 0}), 1000)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 0)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, [16, 8, 9, 8], counters, 1000)
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, [(rows[0][0] + 1, rows[0][1]), *rows[1:]], totals, counters, 1000)
+        reply['claims'][1] = '22'
+        with self.assertRaises(RuntimeError):
+            driver.validate_revocations(reply, rows, totals, counters, 1000)
+
+    def test_template_split_does_not_mix_identity_or_hide_local_errors_behind_a_correct_total(self):
+        parts = []
+        samples = []
+        for i in range(10):
+            rows = [[100 + 2*i + j, 500 + 2*i + j, 1001, 1002] for j in (0, 1)]
+            samples.extend([user, 0, 3, str(claim)] for user, claim, *_ in rows)
+            parts.append((rows, [2, 2, 2, 2], [[0, 1, 1, 1], [1, 1, 1, 1]], ['0', '2', '0']))
+        row = dict(planned=20, seconds=30)
+        driver_data = dict(epoch=1000, stop='', failures={}, samples=samples, setup_ms=2)
+        self.assertTrue(claims.reconcile_templates(row, 100, driver_data, parts))
+        self.assertEqual(row['inventory'], [20, 20, 20, 20])
+        self.assertEqual(row['bucket_counts'], [[0, 10, 10, 10], [1, 10, 10, 10]])
+        self.assertFalse(claims.reconcile_templates(row, 100, driver_data, parts[::-1]))
+        parts[0][3][0] = '1'
+        self.assertFalse(claims.reconcile_templates(row, 100, driver_data, parts))
+
+    def test_two_ten_template_arms_only_change_wallet_grouping(self):
+        arms = []
+        for other in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', other), patch.dict(
+                    driver.os.environ, ISSUER_CONTROL='wallet', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 1600, 12)
+                self.assertEqual(runner.data['template_count'], 10)
+                self.assertIs(runner.data['combine_wallets'], not other)
+                arms.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+        self.assertEqual(arms[0] - arms[1], {'--mall.coupon.issue.combine-wallets=true'})
+        self.assertEqual(arms[1] - arms[0], {'--mall.coupon.issue.combine-wallets=false'})
+
+    def test_wallet_reconciliation_requires_real_group_sizes_and_zero_fallbacks(self):
+        body = '''mall_coupon_issue_wallet_grouping 1
+mall_coupon_issue_wallet_combined_transactions_total 2
+mall_coupon_issue_wallet_combined_rows_total 6
+mall_coupon_issue_wallet_combined_lookups_total 3
+mall_coupon_issue_wallet_combined_evictions_total 3
+mall_coupon_issue_wallet_combined_fallbacks_total 0'''
+        counts = driver.wallet_group_counters(body, True)
+        counts.update(delivery_count=3, delivery_sum=7)
+        driver.verify_wallet_groups(counts, 7, True)
+        for change in [dict(wallet_group_fallbacks=1), dict(wallet_group_rows=3), dict(wallet_group_rows=8),
+                       dict(wallet_group_transactions=4), dict(delivery_sum=6), dict(wallet_group_lookups=6),
+                       dict(wallet_group_evictions=0)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_wallet_groups(dict(counts, **change), 7, True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_wallet_groups(counts, 7, False)
+        with self.assertRaises(RuntimeError):
+            driver.wallet_group_counters(body, False)
+
+    def test_template_ids_and_diagnostic_scope_are_bounded(self):
+        valid = [str(i) for i in range(1, 11)]
+        self.assertEqual(claims.cohort_templates(dict(template='1', templates=valid), 10), list(range(1, 11)))
+        for bad in (valid[:2], valid[::-1], ['1']*10, [*valid[:-1], '1 OR 1=1'], [*valid[:-1], '0']):
+            with self.assertRaises(RuntimeError):
+                claims.cohort_templates(dict(template='1', templates=bad), 10)
+        for other in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', other), patch.dict(
+                    driver.os.environ, ISSUER_CONTROL='templates', ISSUER_BUCKETS='2'):
+                runner = Mock(data={}, direct_batch=64, servlet_limit=256)
+                driver.configure_target(runner, 1600, 12)
+                self.assertEqual(runner.data['template_count'], 10 if other else 1)
+                with self.assertRaises(RuntimeError):
+                    driver.configure_target(runner, 4000, 12)
+
     def test_revocation_pair_preserves_individual_identity_checks_and_the_admission_width(self):
         env = dict(ISSUER_CONTROL='revocation', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40)
         arms = []
@@ -370,6 +503,7 @@ mall_auth_claim_verify_seconds_sum 0.02"""
             with self.assertRaises(RuntimeError):
                 driver.lab.issuer_heap_limits(bad, 128)
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_redo_control_holds_the_request_parameters_constant(self):
         self.assertEqual(driver.lab.issuer_redo_options(dict(workload='smoke')), [])
         for invalid in (0, 256, '100', 100.0):
@@ -418,8 +552,143 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         self.assertEqual({}, driver.tcp_stats(header + 'TcpExt: 3 4'))
         self.assertEqual({}, driver.tcp_delta(a, {}))
 
+    def test_only_burst_requests_a_larger_listen_queue_and_checks_the_live_socket(self):
+        socket = 'LISTEN 0 1536 [::ffff:127.0.0.1]:23181 *:*'
+        self.assertEqual(dict(backlog=1536, somaxconn=4096), driver.listener_capacity(socket, 23181, 4096))
+        for bad in ('', socket.replace('1536', '100'), socket.replace('23181', '23180'),
+                    socket.replace('1536', '-1'), socket + chr(10) + socket):
+            with self.assertRaises(RuntimeError):
+                driver.listener_capacity(bad, 23181, 4096)
+        with self.assertRaises(RuntimeError):
+            driver.listener_capacity(socket, 23181, 128)
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2', GITHUB_SHA='c' * 40), patch.object(
+                driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+            options = []
+            for target in (4000, 10000):
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, target, 12)
+                options.append(set(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])))
+            self.assertFalse(options[0] - options[1])
+            extras = options[1] - options[0]
+            self.assertIn('--server.tomcat.accept-count=1536', extras)
+            self.assertIn('--server.tomcat.accesslog.enabled=true', extras)
+            self.assertTrue(all(v.startswith('--server.tomcat.') for v in extras))
+
+    def test_buffered_access_log_preserves_partial_lines_and_detects_missing_requests(self):
+        from io import BytesIO
+        folder = Mock()
+        path = Mock()
+        folder.__truediv__ = Mock(return_value=path)
+        path.is_file.return_value = True
+        raw = [b'- 3 7 200\n1 10 18 200\n0 8 1']
+        def stat():
+            return Mock(st_size=len(raw[0]))
+        path.stat.side_effect = stat
+        path.open.side_effect = lambda *_: BytesIO(raw[0])
+        reply = dict(samples=[1, 2])
+        with patch.object(driver.time, 'sleep') as pause, patch.object(driver, 'connection_evidence') as evidence:
+            def flush(_):
+                if pause.call_count == 50:
+                    raw[0] += b'5 200\n'
+            pause.side_effect = flush
+            driver.read_connection_log(folder, reply)
+            evidence.assert_called_once_with(reply, {0: (8, 15), 1: (10, 18)})
+            self.assertEqual(2, path.open.call_count)
+            raw[0] = b'1 10 18 200\n'
+            with self.assertRaisesRegex(RuntimeError, '1/2'):
+                driver.read_connection_log(folder, reply)
+
+    def test_socket_trace_pairs_by_index_and_preserves_clock_residuals(self):
+        logs = driver.timing_map(['- 10 11 200', '1 1004 1008 200', '0 1002 1006 202'], 2)
+        reply = dict(epoch=1000, samples=[[10, 0, 7, '11'], [11, 1, 10, '12']],
+                     trial=dict(connected=768, timings=[[0, 0, 2500], [0, 2, 500]], prepare_ms=15),
+                     issue_times={10: (1004, 1020), 11: (1005, 1700)})
+        result = driver.connection_evidence(reply, logs)['arms']
+        self.assertEqual(1, result['cold']['timely'])
+        self.assertEqual(-0.5, result['opened']['ms']['write_to_parse']['mean'])
+        self.assertEqual(4, result['reused']['ms']['service']['mean'])
+        self.assertEqual(2, result['reused']['ms']['response']['mean'])
+        self.assertEqual(8, result['cold']['ms']['http']['mean'])
+        for bad in (['0 1 2 200'] * 2, ['1 1 2 500'], ['2 1 2 202'], ['1 2 1 200']):
+            with self.assertRaises(RuntimeError):
+                driver.timing_map(bad, 2)
+        with self.assertRaises(RuntimeError):
+            driver.connection_evidence(reply, {0: (1002, 1006)})
+        reply['trial']['timings'][0][1] = 1
+        with self.assertRaises(RuntimeError):
+            driver.connection_evidence(reply, logs)
+
+    def test_async_authentication_counts_dispatches_but_admission_counts_buyers(self):
+        evidence = dict(auth_checks=1200, jwt_checks=1200, auth_keys=1200, auth_calls=1198, auth_us=1000, jwt_us=500,
+                        worker_submissions=600, admission_count=10, large_calls=0, large_rows=0)
+        driver.verify_auth(evidence, 600, 1000, 64, True)
+        for change in (dict(auth_checks=600), dict(jwt_checks=1199), dict(auth_keys=1201), dict(auth_calls=74),
+                       dict(worker_submissions=599), dict(admission_count=9)):
+            with self.assertRaises(RuntimeError):
+                driver.verify_auth(dict(evidence, **change), 600, 1000, 64, True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_auth(evidence, 600, 1000, 64)
+
+    def test_async_burst_is_explicit_and_keeps_real_worker_checks(self):
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2'):
+            base = Mock(data={}, direct_batch=64, servlet_limit=256)
+            driver.configure_target(base, 4000, 12)
+            with self.assertRaises(RuntimeError):
+                driver.enable_async_burst(base)
+            driver.configure_target(base, 10000, 12)
+            driver.enable_async_burst(base)
+            self.assertEqual('async', base.admission_arm)
+            self.assertEqual('async', base.data['admission_arm'])
+            with self.assertRaises(RuntimeError):
+                claims.verify_admission_arm('', True)
+
+    def test_burst_is_bounded_and_cannot_count_as_sustained(self):
+        self.assertNotIn(10000, driver.FAST_TARGETS)
+        self.assertLess(10000 * 15, claims.SLOT_STRIDE)
+        with patch.object(driver.lab, 'SECOND_STACK', False), patch.dict(
+                driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='2'):
+            runner = Mock(data={}, direct_batch=64, servlet_limit=256)
+            driver.configure_target(runner, 10000, 12)
+            self.assertTrue(runner.data['burst_only'])
+            self.assertFalse(runner.direct_rates)
+            with self.assertRaises(RuntimeError):
+                driver.configure_target(runner, 10000, 0)
+        rows = [dict(kind='warmup')]
+        def stage(kind, rate, seconds):
+            n = rate * seconds
+            rows.append(dict(kind=kind, rate=rate, seconds=seconds, planned=n, audited=True,
+                             stop='', failures={}, launched=n, accepted=n, delivered=n,
+                             within_500ms=n, scheduled_within_500ms=n))
+            return True
+        self.assertTrue(claims.run_burst(stage, rows))
+        self.assertEqual([(r['kind'], r['rate'], r['seconds']) for r in rows[1:]],
+                         [('probe', rate, 30) for rate in (100, 200, 400, 600, 1000)] + [('burst', 10000, 15)])
+        sample = dict(stages=rows, passed=True, confirmed_rate=None, burst_only=True)
+        driver.require_target(sample, 10000)
+        with self.assertRaises(RuntimeError):
+            driver.require_target(sample, 4000)
+        for changed in (dict(audited=False), dict(scheduled_within_500ms=148499),
+                        dict(stop='scheduler'), dict(launched=149999)):
+            with self.assertRaises(RuntimeError):
+                driver.require_target(dict(sample, stages=[*rows[:-1], dict(rows[-1], **changed)]), 10000)
+        def late(kind, rate, seconds):
+            stage(kind, rate, seconds)
+            rows[-1]['scheduled_within_500ms'] = 0
+            return True
+        self.assertFalse(claims.run_burst(late, rows))
+        self.assertEqual(len(rows), 8)
+        calls = []
+        self.assertFalse(claims.run_burst(lambda *args: calls.append(args) or False, []))
+        self.assertEqual(calls, [('probe', 100, 30)])
+
     def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
+        self.assertEqual(driver.fast_rates(4000)[-2:], (3000, 4000))
+        self.assertLess(max(driver.FAST_TARGETS) * 60, claims.SLOT_STRIDE)
+        self.assertLess(800000000 + 16 * claims.SLOT_STRIDE, driver.REVOCATION_FIRST)
         for target in driver.FAST_TARGETS:
+            self.assertLessEqual(len(driver.fast_rates(target)) + 4, 16)
             calls = []
             steps = driver.fast_rates(target)
             self.assertEqual(list(steps), sorted(set(steps)))
@@ -471,6 +740,7 @@ mall_auth_claim_verify_seconds_sum 0.02"""
         with self.assertRaises(RuntimeError):
             driver.ThreadExperiment(None, 256, pacing='tick', ahead='ahead')
 
+    @patch.dict(driver.os.environ, ISSUER_CONTROL='none', ISSUER_BUCKETS='1')
     def test_promotable_profiles_preserve_the_same_arrivals_and_deadline(self):
         with patch.dict(driver.os.environ, GITHUB_SHA='a'*40), patch.object(
                 driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))):

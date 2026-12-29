@@ -9,9 +9,12 @@ import com.mall.seckill.mapper.AdmissionMapper;
 import com.mall.seckill.service.AdmissionInventory;
 import com.mall.seckill.service.OrderCreationSignals;
 import com.mall.seckill.mapper.SoldContribution;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.SimpleTransactionStatus;
@@ -23,6 +26,9 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -37,6 +43,160 @@ class SeckillSoldConsumerTest {
     private final AdmissionInventory inventory = mock();
     private final PlatformTransactionManager manager = mock();
     private final SeckillSoldConsumer consumer = new SeckillSoldConsumer(mapper, admissions, inventory, new TransactionTemplate(manager));
+
+    @BeforeEach
+    void expectFullWrites() {
+        when(mapper.insertContributions(anyLong(), anyList())).thenAnswer(call -> call.<List<?>>getArgument(1).size());
+        when(mapper.cancelContributions(anyLong(), anyList())).thenAnswer(call -> call.<List<?>>getArgument(1).size());
+        when(mapper.addContributions(anyLong(), anyInt())).thenReturn(1);
+    }
+
+    private SeckillOrderMessage durableSale(String order) {
+        var event = message(order);
+        event.setStockBucket(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        return event;
+    }
+
+    @Test
+    void freshSalesTakeTheActivityLockBeforeInsertingAndNotifyOnlyAfterCommit() {
+        var metrics = new SimpleMeterRegistry();
+        var signals = mock(OrderCreationSignals.class);
+        consumer.configureSales(true, metrics);
+        consumer.attachSignals(signals);
+        var tx = new SimpleTransactionStatus();
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenReturn(tx);
+        when(mapper.tryAddSales(1, 6)).thenReturn(1);
+        var batch = List.of(durableSale("A"), durableSale("B"), durableSale("A"));
+        consumer.onSoldBatch(batch);
+        var sequence = org.mockito.Mockito.inOrder(mapper, manager, signals);
+        sequence.verify(mapper).tryAddSales(1, 6);
+        sequence.verify(mapper).insertContributions(1, List.of(new SoldContribution("A", 3), new SoldContribution("B", 3)));
+        sequence.verify(manager).commit(tx);
+        sequence.verify(signals).afterCreation(batch);
+        verify(mapper, never()).lockActivity(anyLong());
+        verify(mapper, never()).contributions(anyLong(), anyList());
+        verifyNoInteractions(admissions);
+        assertEquals(2.0, metrics.get("mall.seckill.sales.fast.rows").counter().count());
+    }
+
+    @Test
+    void replayRollsBackTheWholeIncrementBeforeRecheckingTheRemainingOrders() {
+        var metrics = new SimpleMeterRegistry();
+        consumer.configureSales(true, metrics);
+        var first = new SimpleTransactionStatus();
+        var second = new SimpleTransactionStatus();
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenReturn(first, second);
+        when(mapper.tryAddSales(1, 9)).thenReturn(1);
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        var rows = List.of(new SoldContribution("A", 3), new SoldContribution("B", 3), new SoldContribution("C", 3));
+        when(mapper.insertContributions(1, rows)).thenThrow(new DuplicateKeyException("replayed"));
+        when(mapper.contributions(1, List.of("A", "B", "C"))).thenReturn(
+                List.of(new SoldContribution("A", 0), new SoldContribution("B", 3)));
+        consumer.onSoldBatch(List.of(durableSale("A"), durableSale("B"), durableSale("C")));
+        var sequence = org.mockito.Mockito.inOrder(mapper, manager);
+        sequence.verify(mapper).tryAddSales(1, 9);
+        sequence.verify(mapper).insertContributions(1, rows);
+        sequence.verify(manager).commit(first);
+        org.junit.jupiter.api.Assertions.assertTrue(first.isRollbackOnly());
+        sequence.verify(mapper).lockActivity(1);
+        sequence.verify(mapper).contributions(1, List.of("A", "B", "C"));
+        sequence.verify(mapper).insertContributions(1, List.of(new SoldContribution("C", 3)));
+        sequence.verify(mapper).addContributions(1, 3);
+        sequence.verify(manager).commit(second);
+        assertEquals(1.0, metrics.get("mall.seckill.sales.fast.rereads").counter().count());
+        assertEquals(0.0, metrics.get("mall.seckill.sales.fast.rows").counter().count());
+    }
+
+    @Test
+    void unavailableOrPartialInsertDoesNotTriggerFallbackOrSignal() {
+        var signals = mock(OrderCreationSignals.class);
+        consumer.attachSignals(signals);
+        consumer.configureSales(true, new SimpleMeterRegistry());
+        var tx = new SimpleTransactionStatus();
+        var retry = new SimpleTransactionStatus();
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenReturn(tx, retry);
+        when(mapper.tryAddSales(1, 3)).thenReturn(1);
+        when(mapper.insertContributions(1, List.of(new SoldContribution("A", 3))))
+                .thenReturn(0).thenThrow(new DataAccessResourceFailureException("storage"));
+        var batch = List.of(durableSale("A"));
+        assertThrows(DataIntegrityViolationException.class, () -> consumer.onSoldBatch(batch));
+        assertThrows(DataAccessResourceFailureException.class, () -> consumer.onSoldBatch(batch));
+        verify(manager).rollback(tx);
+        verify(manager).rollback(retry);
+        verify(mapper, never()).lockActivity(anyLong());
+        verifyNoInteractions(signals);
+    }
+
+    @Test
+    void ambiguousCommitMustReachKafkaWithoutInlineReplay() {
+        var signals = mock(OrderCreationSignals.class);
+        consumer.attachSignals(signals);
+        consumer.configureSales(true, new SimpleMeterRegistry());
+        var tx = new SimpleTransactionStatus();
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenReturn(tx);
+        when(mapper.tryAddSales(1, 3)).thenReturn(1);
+        org.mockito.Mockito.doThrow(new DuplicateKeyException("commit outcome unknown")).when(manager).commit(tx);
+        assertThrows(DuplicateKeyException.class, () -> consumer.onSoldBatch(List.of(durableSale("A"))));
+        verify(mapper, never()).lockActivity(anyLong());
+        verifyNoInteractions(signals);
+    }
+
+    @Test
+    void fullActivityReplaysAgainstExistingRecordsAndCancellationUsesStoredQuantity() {
+        consumer.configureSales(true, new SimpleMeterRegistry());
+        when(manager.getTransaction(org.mockito.ArgumentMatchers.any())).thenAnswer(call -> new SimpleTransactionStatus());
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("A"))).thenReturn(List.of(new SoldContribution("A", 2)));
+        consumer.onSoldBatch(List.of(durableSale("A")));
+        consumer.onCancelBatch(List.of(durableSale("A")));
+        verify(mapper).tryAddSales(1, 3);
+        verify(mapper).cancelContributions(1, List.of("A"));
+        verify(mapper).addContributions(1, -2);
+        verify(mapper, never()).insertContributions(anyLong(), anyList());
+    }
+
+    @Test
+    void ambiguousOrderIdentityAndOverflowNeverUpdateSales() {
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("a"))).thenReturn(List.of(new SoldContribution("A", 0)));
+        assertThrows(DataIntegrityViolationException.class, () -> consumer.onSoldBatch(List.of(message("a"))));
+        var high = message("A");
+        high.setQuantity(Integer.MAX_VALUE);
+        assertThrows(DataIntegrityViolationException.class, () -> consumer.onSoldBatch(List.of(high, message("B"))));
+        var invalid = message("bad");
+        invalid.setQuantity(0);
+        assertThrows(DataIntegrityViolationException.class, () -> consumer.onSoldBatch(List.of(invalid)));
+        verify(mapper, never()).insertContributions(anyLong(), anyList());
+        verify(mapper, never()).addContributions(anyLong(), anyInt());
+    }
+
+    @Test
+    void mixedProtocolsAndCallerTransactionsNeverUseSpeculativeSalesWrites() {
+        consumer.configureSales(true, new SimpleMeterRegistry());
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        consumer.onSoldBatch(List.of(message("legacy"), durableSale("durable")));
+        verify(admissions).delivered(1, List.of("legacy"));
+        org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            consumer.onSoldBatch(List.of(durableSale("joined")));
+        } finally {
+            org.springframework.transaction.support.TransactionSynchronizationManager.setActualTransactionActive(false);
+        }
+        verify(mapper, times(2)).lockActivity(1);
+        verify(mapper, never()).tryAddSales(anyLong(), anyInt());
+    }
+
+    @Test
+    void partialCancellationCannotReleaseInventoryOrAcknowledgeReceipts() {
+        var event = message("cancel");
+        event.setUserId(56L);
+        when(mapper.lockActivity(1)).thenReturn(1L);
+        when(mapper.contributions(1, List.of("cancel"))).thenReturn(List.of(new SoldContribution("cancel", 3)));
+        when(mapper.cancelContributions(1, List.of("cancel"))).thenReturn(0);
+        assertThrows(DataIntegrityViolationException.class, () -> consumer.onCancelBatch(List.of(event)));
+        verifyNoInteractions(inventory, admissions);
+        verify(mapper, never()).addContributions(anyLong(), anyInt());
+    }
 
     @Test
     void creationSignalFollowsACommittedBatchAndNeverComesFromCancellationOrRollback() {
@@ -153,7 +313,7 @@ class SeckillSoldConsumerTest {
         when(mapper.lockActivity(1)).thenReturn(1L);
         when(mapper.contributions(1, List.of("A", "B"))).thenReturn(List.of(new SoldContribution("B", 0)));
         consumer.onSoldBatch(List.of(message("A"), message("A"), message("B")));
-        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 3)));
+        verify(mapper).insertContributions(1, List.of(new SoldContribution("A", 3)));
         verify(mapper).addContributions(1, 3);
     }
 
@@ -163,7 +323,8 @@ class SeckillSoldConsumerTest {
         when(mapper.contributions(1, List.of("A", "B", "C")))
                 .thenReturn(List.of(new SoldContribution("A", 5), new SoldContribution("C", 0)));
         consumer.onCancelBatch(List.of(message("A"), message("B"), message("C")));
-        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 0), new SoldContribution("B", 0)));
+        verify(mapper).insertContributions(1, List.of(new SoldContribution("B", 0)));
+        verify(mapper).cancelContributions(1, List.of("A"));
         verify(mapper).addContributions(1, -5);
         verify(mapper, never()).addContributions(1, -3);
     }
@@ -185,8 +346,8 @@ class SeckillSoldConsumerTest {
         order.setStockBucket(0);
         consumer.onSoldBatch(List.of(order));
         consumer.onCancelBatch(List.of(order));
-        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 3)));
-        verify(mapper).saveContributions(1, List.of(new SoldContribution("A", 0)));
+        verify(mapper).insertContributions(1, List.of(new SoldContribution("A", 3)));
+        verify(mapper).insertContributions(1, List.of(new SoldContribution("A", 0)));
         verifyNoInteractions(admissions);
     }
 

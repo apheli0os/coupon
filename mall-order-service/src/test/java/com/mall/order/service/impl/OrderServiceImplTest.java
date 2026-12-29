@@ -1075,8 +1075,13 @@ class OrderServiceImplTest {
         assertEquals(new BigDecimal("200.00"), res.getDiscountAmount());
         assertEquals(new BigDecimal("5799.00"), res.getPayAmount());
         assertNull(orderService.queryByOrderId("ORD-Q", 1002L));
-        when(orderMapper.findOwned("ORD-Q", 1001L)).thenReturn(order);
+        when(orderMapper.readOwnedResult("ORD-Q", 1001L)).thenReturn(res);
         assertEquals(701L, orderService.queryByOrderId("ORD-Q", 1001L).getCouponId());
+        when(orderMapper.readOwnedResult("ORD-Q", 1002L)).thenReturn(res);
+        assertNull(orderService.queryByOrderId("ORD-Q", 1002L));
+        when(orderMapper.readReceiptResult(2001L, 1001L, "other")).thenReturn(res);
+        assertNull(orderService.queryResult(2001L, 1001L, "other"));
+        verify(orderMapper, never()).findOwned("ORD-Q", 1001L);
     }
 
     private CouponLockResult discountLockResult(long couponId, BigDecimal discount, BigDecimal pay) {

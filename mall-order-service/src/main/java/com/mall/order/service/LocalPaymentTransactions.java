@@ -32,6 +32,7 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -246,6 +247,49 @@ public class LocalPaymentTransactions {
             candidates.add(request.delivery());
         }
         return captureCandidates(candidates, confirmations);
+    }
+
+    public boolean tryConfirmedCaptureBatch(List<ConfirmedCapture> requests) {
+        if (!singleDatabase || !TransactionSynchronizationManager.isActualTransactionActive()
+                || requests == null || requests.size() < 2 || requests.size() > 16) {
+            return false;
+        }
+        var ordersSeen = new HashSet<String>();
+        var rows = new ArrayList<LocalPaymentMapper.ConfirmedRow>(requests.size());
+        for (var request : requests) {
+            if (request == null || request.delivery() == null || request.confirmation() == null) {
+                return false;
+            }
+            var candidate = request.delivery();
+            var expected = request.confirmation();
+            String id = candidate.orderId();
+            if (candidate.userId() <= 0L || id == null || id.length() > 64
+                    || id.chars().anyMatch(character -> character > 0x7f) || !ordersSeen.add(id)) {
+                return false;
+            }
+            try {
+                validateConfirmation(id, expected.payAmount(), expected.couponId());
+            } catch (BizException invalid) {
+                return false;
+            }
+            rows.add(new LocalPaymentMapper.ConfirmedRow(candidate.userId(), id, expected.payAmount(), expected.couponId()));
+        }
+        if (payments.markConfirmedBatch(rows) != rows.size()) {
+            return rollbackCaptureBatch();
+        }
+        try {
+            if (payments.captureMarkedBatch(rows) != rows.size()) {
+                return rollbackCaptureBatch();
+            }
+        } catch (DuplicateKeyException duplicate) {
+            return rollbackCaptureBatch();
+        }
+        return true;
+    }
+
+    private static boolean rollbackCaptureBatch() {
+        TransactionAspectSupport.currentTransactionStatus().setRollbackOnly();
+        return false;
     }
 
     public boolean captureForDeliveryBatch(List<ConfirmedCapture> requests) {

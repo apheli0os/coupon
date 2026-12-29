@@ -21,6 +21,13 @@ def validate(run, repo, branch, revision):
 
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
+    require(not {'issuer_collect_first', 'issuer_local_session', 'observed_collect_first'}.intersection(data),
+            'Experimental collection or session settings cannot promote a default profile')
+    require('template_count' not in data, 'Template diagnostics are not promotion evidence')
+    proof = data.get('revocation_probe', {})
+    require(proof.get('issued') == proof.get('denied') == proof.get('denied_replays') == 8
+            and proof.get('checked') == 24 and proof.get('reconciled') is True and 2 <= proof.get('calls', 0) <= 24,
+            'Unverified live revocation behavior')
     require(data.get('issuer_view') is (buckets == 2), 'Incorrect template view')
     require(data.get('issuer_span') == (4 if buckets == 2 else 0), 'Incorrect partition routing')
     require(data.get('issuer_producer_ms') == data.get('issuer_bound_producer_ms') == 20, 'Unverified producer delay')
@@ -114,7 +121,7 @@ def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
 
 def check(repo, branch, revision, run_id, target, wait, profile='64x128', buckets='1'):
     require(re.fullmatch('ai/bench-[a-z0-9][a-z0-9-]*', branch) and re.fullmatch('[0-9a-f]{40}', revision)
-            and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000), 'Invalid promotion parameters')
+            and run_id > 0 and target in (1600, 2000, 2250, 2500, 3000, 4000), 'Invalid promotion parameters')
 
     def fetch(path):
         return subprocess.check_output(['gh', 'api', f'repos/{repo}/{path}'])
