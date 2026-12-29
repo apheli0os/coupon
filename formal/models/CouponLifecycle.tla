@@ -178,6 +178,9 @@ AbortCouponLock ==
   /\ lockUpdateSent' = FALSE
   /\ UNCHANGED <<lifecycleVars, dbDeadlineReached, expirationCutoff, expirationCandidate>>
 
+QuoteCannotAuthorizeBinding == [][~orderBound /\ orderBound' =>
+  lockPending /\ orderStatus = "unpaid" /\ ~lockPending']_vars
+
 BindOrderSuccess ==
   /\ lockPending
   /\ orderStatus = "unpaid"

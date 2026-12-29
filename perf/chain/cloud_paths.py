@@ -3,6 +3,7 @@ import json
 import os
 import re
 import select
+import secrets
 import shutil
 import subprocess
 import sys
@@ -371,6 +372,34 @@ def check_ready_split(row):
                 'Unmatched readiness distribution')
 
 
+def quote_counters(payload, enabled, outcomes):
+    counters = {}
+    for outcome in outcomes:
+        value = lab.value(payload, 'mall_checkout_quote_context_total', f'outcome="{outcome}"')
+        require((enabled and value is not None and value.is_integer() and value >= 0)
+                or (not enabled and value is None), 'Unexpected quote context metrics')
+        counters['quote_' + outcome] = int(value or 0)
+    return counters
+
+
+def check_quote_path(row, enabled):
+    d = row['delta']
+    issued, used, fallback = (d['quote_' + k] for k in ('issued', 'used', 'fallback'))
+    calls = row['requests'].get('quote', 0)
+    rpc = row['timers']['coupon'].get('mall_internal_http:mall-order-service:getOrder:200', {}).get('count', 0)
+    require(min(issued, used, fallback) >= 0 and used + fallback <= calls, 'Unattributed quote requests')
+    if enabled:
+        require(used <= issued, 'Unverified price context')
+        if row['audit_passed']:
+            require(used > 0 and used + fallback == calls == row['paid'] and rpc == fallback,
+                    'Missing verified quote savings')
+    else:
+        require(issued == used == fallback == 0, 'Unexpected context in control')
+        if row['audit_passed']:
+            require(rpc == calls == row['paid'], 'Missing authoritative quote lookup')
+    return dict(issued=issued, used=used, fallback=fallback, rpc=rpc, requests=calls)
+
+
 def binding_updates(sql):
     result = dict(bind_plain=0, bind_guarded=0)
     raw = sql("""
@@ -540,7 +569,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    binding = control['experiment'] == 'checkout-bind'
+    quoting = control['experiment'] == 'checkout-quote'
+    binding = quoting or control['experiment'] == 'checkout-bind'
     budget = binding or control['experiment'] == 'checkout-budget'
     lean = budget or control['experiment'] == 'checkout-lean'
     serving = lean or control['experiment'] == 'checkout-node'
@@ -561,7 +591,9 @@ def compare_profiles(control, candidate):
             require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
         if binding:
-            require(subject['combined_binding'] is second, 'Unexpected binding comparison configuration')
+            require(subject['combined_binding'] is (quoting or second), 'Unexpected binding comparison configuration')
+        if quoting:
+            require(subject['quote_context'] is second and subject['focused_quote'], 'Inconsistent quote context')
         if budget:
             require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
                     and subject.get('grace_coverage', 50) == 50, 'Unverified grace deadline comparison')
@@ -593,8 +625,11 @@ def compare_profiles(control, candidate):
         require(a['planned'] == b['planned'] == rate * seconds and a['first'] == b['first'], 'Inconsistent profile buyers')
         if serving:
             if binding:
-                check_binding_reads(a, False)
+                check_binding_reads(a, quoting)
                 check_binding_reads(b, True)
+            if quoting:
+                check_quote_path(a, False)
+                check_quote_path(b, True)
             if lean:
                 check_ready_split(a)
                 check_ready_split(b)
@@ -663,7 +698,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.binding_trial = experiment == 'checkout-bind'
+        self.quote_trial = experiment == 'checkout-quote'
+        self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
         self.budget_trial = self.binding_trial or experiment == 'checkout-budget'
         self.lean_trial = self.budget_trial or experiment == 'checkout-lean'
         self.node_trial = self.lean_trial or experiment == 'checkout-node'
@@ -678,7 +714,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -719,7 +755,11 @@ class PathRunner(lab.Runner):
         if self.capture_trial:
             self.data['guarded_batches'] = lab.SECOND_STACK
         if self.binding_trial:
-            self.data['combined_binding'] = lab.SECOND_STACK
+            self.data['combined_binding'] = self.quote_trial or lab.SECOND_STACK
+        if self.quote_trial:
+            self.data['quote_context'] = lab.SECOND_STACK
+            if lab.SECOND_STACK:
+                self.context_key = secrets.token_hex(32)
         if self.budget_trial:
             self.data['grace_deadline_ms'] = 350 if self.binding_trial or lab.SECOND_STACK else 250
         low_overhead = self.budget_trial or tuned or (self.lean_trial and lab.SECOND_STACK)
@@ -755,8 +795,16 @@ class PathRunner(lab.Runner):
             self.data.update(recording_complete=False, recording_error=type(error).__name__)
         self.save()
 
+    def service_environment(self, service):
+        env = super().service_environment(service)
+        if self.quote_trial and self.data['quote_context'] and service in ('coupon', 'seckill'):
+            return dict(env, MALL_QUOTE_CONTEXT_KEY=self.context_key)
+        return env
+
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if self.quote_trial and service in ('coupon', 'seckill'):
+            options.append('--mall.checkout.quote-context.enabled=' + str(self.data['quote_context']).lower())
         if self.data['order_wait_trial'] and service == 'seckill':
             options.append('--mall.seckill.result.extended-wait-percent=50')
         if self.jdbc_trial and service in ('order', 'coupon', 'seckill'):
@@ -871,6 +919,9 @@ class PathRunner(lab.Runner):
 
     def counters(self):
         counts = super().counters()
+        if self.quote_trial:
+            data = lab.fetch(self.ports['seckill'], 'prometheus')
+            counts.update(quote_counters(data, self.data['quote_context'], ('issued',)))
         if self.binding_trial:
             counts.update(binding_updates(self.sql))
         if self.sales_trial:
@@ -882,6 +933,8 @@ class PathRunner(lab.Runner):
             return {}
         mode = 'prepared' if self.data.get('prepared_ledger') else 'mapper'
         counts = cloud_claims.ledger_measurements(payload, mode)
+        if self.quote_trial:
+            counts.update(quote_counters(payload, self.data['quote_context'], ('used', 'fallback')))
         if self.binding_trial:
             counts.update(binding_lookups(payload))
         if self.budget_trial:
@@ -911,6 +964,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.quote_trial:
+            env['CHECKOUT_QUOTE_CONTEXT'] = str(self.data['quote_context']).lower()
         if self.lean_trial:
             env['CHECKOUT_TRACK_READY'] = 'true'
         env.update(CHECKOUT_COUPON_TRIAL=str(self.data['coupon_trial']).lower(),
@@ -972,6 +1027,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.quote_trial:
+            row['quote_path'] = check_quote_path(row, self.data['quote_context'])
         if self.binding_trial:
             check_binding_reads(row, self.data['combined_binding'])
         if self.lean_trial:

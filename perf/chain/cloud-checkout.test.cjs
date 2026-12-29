@@ -1,6 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+test('quote context stays with the selected coupon on the same order', () => {
+  const observed = { orderId: 'a', quoteContext: 'sample', totalAmount: 21 };
+  const request = { orderId: 'a', userCouponId: '9' };
+  assert.deepEqual(quoteRequest('a', '9', true, observed), { ...request, quoteContext: 'sample' });
+  assert.deepEqual(quoteRequest('a', '9', true), request);
+  assert.deepEqual(quoteRequest('a', '9', true, { ...observed, orderId: 'b' }), request);
+  assert.deepEqual(quoteRequest('a', '9', true, { ...observed, quoteContext: 'x'.repeat(2049) }), request);
+  assert.deepEqual(quoteRequest('a', '9', false, observed), { orderId: 'a' });
+});
 
 test('readiness attributes only the non-overlapping tail to the later confirmed response', () => {
   const rows = [{ ready: 12, couponVisible: 8, orderVisible: 10 }, { ready: 16, couponVisible: 16, orderVisible: 12 },

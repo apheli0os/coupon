@@ -19,5 +19,8 @@ public class SeckillResultVO {
     private String productName;
     private BigDecimal seckillPrice;
     private BigDecimal totalAmount;
+    @lombok.ToString.Exclude
+    @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+    private String quoteContext;
     private String message;
 }

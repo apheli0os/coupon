@@ -42,6 +42,7 @@ import java.sql.SQLTimeoutException;
 import java.time.LocalDateTime;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -331,6 +332,31 @@ class SeckillServiceImplTest {
         verify(admissions).accept(any(), eq("key"));
         verifyNoMoreInteractions(admissions);
         verifyNoInteractions(reservations, metrics);
+    }
+
+    @Test
+    void onlyAnExactCommittedOrderMayReturnAPriceContext() {
+        var key = java.util.HexFormat.of().formatHex(io.jsonwebtoken.Jwts.SIG.HS256.key().build().getEncoded());
+        var context = new com.mall.common.pricing.OrderQuoteContext(key,
+                new io.micrometer.core.instrument.simple.SimpleMeterRegistry());
+        seckillService.setQuoteContext(context);
+        var order = new OrderQueryResult();
+        order.setOrderId("current");
+        order.setUserId(1001L);
+        order.setTotalAmount(java.math.BigDecimal.TEN);
+        order.setProductCode("sku");
+        order.setStatus(0);
+        when(orderFeignClient.findByActivity(2001L, 1001L, "current")).thenReturn(R.ok(order));
+        var result = seckillService.result(2001L, "current");
+        assertEquals(java.math.BigDecimal.TEN, context.price(result.getQuoteContext(), 1001L, "current").amount());
+        assertFalse(result.toString().contains(result.getQuoteContext()));
+        order.setStatus(2);
+        assertNull(seckillService.result(2001L, "current").getQuoteContext());
+        order.setStatus(0);
+        order.setUserId(null);
+        assertNull(seckillService.result(2001L, "current").getQuoteContext());
+        order.setUserId(1002L);
+        assertThrows(BizException.class, () -> seckillService.result(2001L, "current"));
     }
 
     @Test

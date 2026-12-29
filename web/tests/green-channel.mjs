@@ -146,6 +146,42 @@ function setupHarness(t, respond, initialUser = buyer) {
   return { saved, calls, storage, browser, auth, scope, switchUser, saveClaim, readClaim }
 }
 
+test('selected quote consumes the exact price context once without exposing it to storage or other sessions', async t => {
+  const orderId = 'ORD-Q'
+  const h = setupHarness(t, call => call.path === '/api/seckill/result'
+    ? jsonResponse({ orderId, orderStatus: 0, quoteContext: 'sample-price' })
+    : jsonResponse({ availableCoupons: [], unavailableCoupons: [] }))
+  const session = { ...h.auth }
+  const observed = await api.seckillResult('11', orderId, undefined, session)
+  assert.equal('quoteContext' in observed, false)
+  await api.quoteCoupons({ orderId: 'other', userCouponId }, undefined, session)
+  await api.quoteCoupons({ orderId }, undefined, session)
+  await api.quoteCoupons({ orderId, userCouponId }, undefined, session)
+  await api.quoteCoupons({ orderId, userCouponId }, undefined, session)
+  assert.deepEqual(h.calls.slice(1).map(call => JSON.parse(call.bodyText).quoteContext),
+    [undefined, undefined, 'sample-price', undefined])
+  await api.seckillResult('11', orderId, undefined, session)
+  h.switchUser('1002')
+  await api.quoteCoupons({ orderId, userCouponId }, undefined, { ...h.auth })
+  assert.equal(JSON.parse(h.calls.at(-1).bodyText).quoteContext, undefined)
+  assert.ok([...h.saved.values()].every(value => !value.includes('sample-price')))
+})
+
+test('expired order context falls back to a normal quote without a second order request', async t => {
+  const orderId = 'ORD-EXPIRE'
+  const h = setupHarness(t, call => call.path === '/api/seckill/result'
+    ? jsonResponse({ orderId, orderStatus: 0, quoteContext: 'short-price' })
+    : jsonResponse({ availableCoupons: [], unavailableCoupons: [] }))
+  const session = { ...h.auth }
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  await api.seckillResult('11', orderId, undefined, session)
+  now += 3000
+  await api.quoteCoupons({ orderId, userCouponId }, undefined, session)
+  assert.equal(h.calls.length, 2)
+  assert.equal(JSON.parse(h.calls.at(-1).bodyText).quoteContext, undefined)
+})
+
 const makeOrder = (overrides = {}) => ({
   orderId: 'ORD-2026-AB12',
   userId: buyer,

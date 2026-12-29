@@ -1,4 +1,4 @@
-import { request, requestEnvelope, RequestFailure, getToken, type PurchaseSession } from './request'
+import { request, requestEnvelope, RequestFailure, getToken, matchesPurchaseSession, type PurchaseSession } from './request'
 import type { OrderSession } from '@/composables/useOrderSession'
 import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
@@ -120,9 +120,43 @@ export const pageMyCoupons = (params: UserCouponPageQuery, signal: AbortSignal, 
 export const listMyCoupons = (status?: number) => request<UserCoupon[]>({
   url: '/api/coupon/my', method: 'get', params: status === undefined ? {} : { status },
 })
+type RecentPrice = { orderId: string; userId: string; token: string; context: string; deadline: number }
+let recentPrice: RecentPrice | undefined
+let forgetPrice: ReturnType<typeof setTimeout> | undefined
+
+function clearPrice() {
+  if (forgetPrice !== undefined) clearTimeout(forgetPrice)
+  forgetPrice = undefined
+  recentPrice = undefined
+}
+
+function rememberPrice(result: SeckillResult & { quoteContext?: unknown }, orderId?: string,
+  session?: PurchaseSession): SeckillResult {
+  if (!result || typeof result !== 'object') return result
+  if (orderId && orderId === recentPrice?.orderId) clearPrice()
+  const { quoteContext, ...view } = result
+  if (session && orderId && view.orderId === orderId && view.orderStatus === 0 && !view.releaseReason
+    && typeof quoteContext === 'string' && quoteContext.length > 0 && quoteContext.length <= 2048
+    && matchesPurchaseSession(session)) {
+    clearPrice()
+    recentPrice = { orderId, userId: session.userId, token: session.token, context: quoteContext, deadline: Date.now() + 3000 }
+    forgetPrice = setTimeout(clearPrice, 3000)
+  }
+  return view
+}
+
+function quotePayload(data: { orderId?: string; userCouponId?: string }, session?: PurchaseSession) {
+  const saved = recentPrice
+  if (!saved || !session || !data.userCouponId || saved.orderId !== data.orderId) return data
+  clearPrice()
+  if (saved.deadline <= Date.now() || saved.userId !== session.userId || saved.token !== session.token
+    || !matchesPurchaseSession(session)) return data
+  return { ...data, quoteContext: saved.context }
+}
+
 export const quoteCoupons = (data: { orderId?: string; orderAmount?: number; productCode?: string; userCouponId?: string },
   signal?: AbortSignal, purchaseSession?: PurchaseSession) =>
-  request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data, signal, purchaseSession })
+  request<CouponQuoteResponse>({ url: '/api/coupon/quote', method: 'post', data: quotePayload(data, purchaseSession), signal, purchaseSession })
 export const useCoupon = (data: { userCouponId: string; orderId: string; orderAmount?: number }) =>
   request<void>({ url: '/api/coupon/use', method: 'post', data })
 
@@ -179,7 +213,7 @@ export const seckillResult = (
   url: '/api/seckill/result', method: 'get',
   params: awaitCreation && orderId ? { activityId, orderId, awaitCreation: true } : { activityId, orderId },
   signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
-})
+}).then(result => rememberPrice(result, orderId, purchaseSession))
 export async function seckillReceipt(activityId: string, requestId: string, signal?: AbortSignal, purchaseSession?: PurchaseSession) {
   const response = await requestEnvelope<unknown>({
     url: `/api/seckill/${activityId}/receipt`, method: 'get', params: { receiptVersion: 2 }, headers: { 'Idempotency-Key': requestId },

@@ -594,7 +594,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -689,6 +689,9 @@ class Runner:
                    else flags(service, self.lanes, self.data['buckets']))
         return options
 
+    def service_environment(self, service):
+        return self.app_environment
+
     def start_service(self, service, name, port, recording):
         self.phase('starting ' + name)
         module = 'mall-gateway' if service == 'gateway' else f'mall-{service}-service'
@@ -715,7 +718,7 @@ class Runner:
         cmd = ['taskset', '-c', self.servers, 'java', *self.compilation, *recording, *issuer_heap_args(self.data, service), '-Xss512k', '-XX:MaxDirectMemorySize=128m', '-XX:ActiveProcessorCount=2',
                '-Duser.timezone=Asia/Shanghai', '-Dfile.encoding=UTF-8', '-Duser.home=' + str(work),
                '-Dcsp.sentinel.log.dir=' + str(work), '-jar', str(jar), *options]
-        app = subprocess.Popen(cmd, cwd=work, env=self.app_environment, stdout=output, stderr=subprocess.STDOUT)
+        app = subprocess.Popen(cmd, cwd=work, env=self.service_environment(service), stdout=output, stderr=subprocess.STDOUT)
         self.apps[name] = app
         self.pids[name] = app.pid
         self.stack.callback(stop_app, app)

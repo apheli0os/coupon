@@ -153,10 +153,19 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
   throw new Error('order_incomplete');
 }
 
-async function bind(send, order, coupon) {
+function quoteRequest(order, coupon, focused, observed) {
+  const payload = focused ? { orderId: order, userCouponId: coupon } : { orderId: order };
+  if (focused && observed?.orderId === order && typeof observed.quoteContext === 'string'
+      && observed.quoteContext.length > 0 && observed.quoteContext.length <= 2048) {
+    payload.quoteContext = observed.quoteContext;
+  }
+  return payload;
+}
+
+async function bind(send, order, coupon, observed) {
   const path = '/api/orders/' + order;
   const focused = process.env.CHECKOUT_FOCUSED_QUOTE === 'true';
-  const payload = focused ? { orderId: order, userCouponId: coupon } : { orderId: order };
+  const payload = quoteRequest(order, coupon, focused, observed);
   const quote = await send('quote', '/api/coupon/quote', 'POST', null, payload);
   if (focused && (quote?.availableCoupons?.length !== 1 || quote?.unavailableCoupons?.length !== 0)) {
     throw new Error('focused_quote');
@@ -597,7 +606,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
     const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
-    let paymentAttempt;
+    let paymentAttempt, observedOrder;
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
@@ -616,8 +625,13 @@ async function drive(first, rate, seconds, ids, prepared = null) {
           for (const cohort of observed) cohort.waited++;
         }
       }
-      try { return await request(token, ...args); }
-      catch (e) {
+      try {
+        const value = await request(token, ...args);
+        if (label === 'result' && process.env.CHECKOUT_QUOTE_CONTEXT === 'true' && value?.orderId) {
+          observedOrder = { orderId: value.orderId, quoteContext: value.quoteContext };
+        }
+        return value;
+      } catch (e) {
         countResultFailure(result, label, e.message);
         throw new Error(label + '_' + e.message);
       }
@@ -647,7 +661,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         if (page) await openPage(send, orderId, user);
         t.ready = performance.now() - started;
         (samples.ready ??= []).push(t.ready);
-        await bind(send, orderId, coupon);
+        await bind(send, orderId, coupon, observedOrder);
+        observedOrder = undefined;
         if (page) await pageList(send, 'bind_list', orderId, user, [0]);
       }
       let captureTime;
@@ -790,4 +805,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

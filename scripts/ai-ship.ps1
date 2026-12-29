@@ -31,6 +31,7 @@ param(
     [switch]$LeanCheckout,
     [switch]$DeliveryBudget,
     [switch]$BindingReads,
+    [switch]$QuoteContext,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -47,6 +48,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($QuoteContext -and -not $BindingReads) {
+    throw "The quote comparison requires -BindingReads."
 }
 if ($BindingReads -and -not $DeliveryBudget) {
     throw "The binding comparison requires -DeliveryBudget."
@@ -312,7 +316,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($BindingReads) {
+            $pathMode = if ($QuoteContext) {
+                'checkout-quote'
+            } elseif ($BindingReads) {
                 'checkout-bind'
             } elseif ($DeliveryBudget) {
                 'checkout-budget'

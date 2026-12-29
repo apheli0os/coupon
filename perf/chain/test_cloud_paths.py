@@ -720,6 +720,43 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_quote_context_secret_is_scoped_and_the_order_value_never_comes_from_the_driver(self):
+        for enabled in (False, True):
+            arm = self.runner('gateway', 'checkout-quote', enabled)
+            arm.app_environment = {'PATH': os.environ['PATH']}
+            self.assertEqual(enabled, arm.data['quote_context'])
+            self.assertTrue(arm.data['combined_binding'])
+            self.assertNotIn('MALL_QUOTE_CONTEXT_KEY', arm.driver_environment())
+            self.assertEqual(str(enabled).lower(), arm.driver_environment()['CHECKOUT_QUOTE_CONTEXT'])
+            for name in ('coupon', 'seckill', 'gateway', 'order'):
+                options = arm.service_options(name, name, arm.ports[name])
+                self.assertEqual(name in ('coupon', 'seckill'),
+                                 '--mall.checkout.quote-context.enabled=' + str(enabled).lower() in options)
+                self.assertEqual(enabled and name in ('coupon', 'seckill'),
+                                 'MALL_QUOTE_CONTEXT_KEY' in arm.service_environment(name))
+                if enabled:
+                    self.assertNotIn(arm.context_key, str(options) + str(arm.data) + str(arm.driver_environment()))
+            if enabled:
+                self.assertEqual(arm.service_environment('coupon'), arm.service_environment('seckill'))
+
+    def test_quote_validation_rejects_missing_or_contradictory_evidence(self):
+        field = 'mall_internal_http:mall-order-service:getOrder:200'
+        metric = 'mall_checkout_quote_context_total{outcome="issued"} 3'
+        self.assertEqual({'quote_issued': 3}, paths.quote_counters(metric, True, ('issued',)))
+        with self.assertRaises(RuntimeError):
+            paths.quote_counters(metric, False, ('issued',))
+        row = dict(audit_passed=True, paid=3, requests=dict(quote=3), timers={'coupon': {field: dict(count=3)}},
+                   delta=dict(quote_issued=0, quote_used=0, quote_fallback=0))
+        self.assertEqual(3, paths.check_quote_path(row, False)['rpc'])
+        row['delta'].update(quote_issued=3, quote_used=2, quote_fallback=1)
+        with self.assertRaises(RuntimeError):
+            paths.check_quote_path(row, True)
+        row['timers']['coupon'][field]['count'] = 1
+        self.assertEqual(2, paths.check_quote_path(row, True)['used'])
+        row['delta']['quote_issued'] = 1
+        with self.assertRaises(RuntimeError):
+            paths.check_quote_path(row, True)
+
     def test_binding_comparison_keeps_wallet_and_payment_paths_constant(self):
         original = self.runner('gateway', 'checkout-budget', True)
         for second in (False, True):

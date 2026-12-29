@@ -49,5 +49,7 @@ Authoritative == answer = Empty \/ (answer = captured /\ current = captured[2] /
 NoFalseWake == notified => committed
 NeverReadReleased == [][(Read /\ released) => answer' = Empty]_vars
 WrongEventIgnored == [][(\E k \in Keys \ {captured} : Wake(k)) => UNCHANGED <<phase, answer, notified>>]_vars
+PriceContextRequiresOwnedRead == [][answer = Empty /\ answer' # Empty =>
+    committed /\ ~released /\ current = captured[2] /\ answer' = captured]_vars
 EventualRelease == <>(phase = "done")
 ====

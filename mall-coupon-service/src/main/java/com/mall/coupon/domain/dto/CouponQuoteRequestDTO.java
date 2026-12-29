@@ -16,6 +16,8 @@ public class CouponQuoteRequestDTO {
     private String productCode;
     private String orderId;
     private String userCouponId;
+    @lombok.ToString.Exclude
+    private String quoteContext;
 
     public Long selectedCouponId() {
         if (userCouponId == null) {
