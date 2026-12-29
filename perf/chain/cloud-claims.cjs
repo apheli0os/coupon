@@ -81,7 +81,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
-    if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0 };
+    if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
   }
   function observedWrite(due, sent, reused) {
     const time = now();
@@ -111,7 +111,15 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       if (end - tick <= 10 && remaining < 3) {
         let poll = false;
         if (pacing === 'tick' && available) {
-          const shortage = available() < rate * seconds - index;
+          const left = rate * seconds - index;
+          let shortage = available() < left;
+          if (!shortage && writes.observed < launched) {
+            writes.boundary.flushTurns++;
+            await new Promise(resolve => process.nextTick(resolve));
+            if (stop) break;
+            if (writes.observed === launched) writes.boundary.flushed++;
+            shortage = available() < left;
+          }
           poll = shortage || writes.observed < launched;
           writes.boundary.rounds++;
           if (shortage) writes.boundary.shortage++;

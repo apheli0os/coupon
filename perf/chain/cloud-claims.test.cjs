@@ -258,6 +258,31 @@ test('new connections at the end of a window get a poll turn without moving the 
   }
 });
 
+test('queued socket handoffs get a turn before polling unrelated responses', async () => {
+  for (const stalled of [false, true]) {
+    let clock = 0;
+    const waiting = [];
+    const row = await drive(first, 1000, 15, '123', async (user, path, key, written) => {
+      if (clock < 14990 || clock >= 14999) written(true);
+      else if (stalled) waiting.push(written);
+      else process.nextTick(written, true);
+      return accepted(user);
+    }, () => clock, async ms => { clock += ms; }, async (due, precise, poll) => {
+      assert.equal(precise, true);
+      if (poll) waiting.splice(0).forEach(done => done(true));
+      clock = due;
+    }, true, 'tick', () => 32);
+    const b = row.writes.boundary;
+    assert.ok(b.flushTurns > 0);
+    assert.equal(b.flushed, stalled ? 0 : b.flushTurns);
+    assert.equal(b.polls, stalled ? b.flushTurns : 0);
+    assert.equal(row.writes.observed, 15000);
+    assert.equal(row.writes.early + row.writes.past_end, 0);
+    assert.equal(row.samples.at(-1)[1], 14999);
+    assert.equal(row.stop, '');
+  }
+});
+
 test('an on-time call with a late socket write never qualifies', async () => {
   let clock = 0;
   const result = await drive(first, 10, 15, '123', async (buyer, path, key, flush) => {
