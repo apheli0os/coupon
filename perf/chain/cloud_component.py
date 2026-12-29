@@ -41,7 +41,7 @@ def posting_pressure(samples, count):
     step = len(samples) // 4
     start, end = sum(gaps[:step]) / step, sum(gaps[-step:]) / step
     slope = (end - start) / (samples[-1][0] - samples[0][0])
-    over = end - start > max(1, count * 0.05) or (end > start and all(
+    over = peak > max(1, count * 0.05) or (end > start and all(
         b > a for a, b in zip(gaps[-4:-1], gaps[-3:])))
     return dict(peak=peak, measured=True, start_mean=start, end_mean=end, overloaded=over,
                 net_growth_per_sample_span=round(slope, 3))
@@ -57,8 +57,13 @@ class DirectPayment(merchant.MerchantDrain):
                         '--mall.order.payment.capture-workers=1']
 
     def order_counters(self, port):
-        return super().order_counters(port) | capture_counters(lab.fetch(port, 'prometheus'), self.data['batched'])
-
+        payload = lab.fetch(port, 'prometheus')
+        counters = super().order_counters(port) | capture_counters(payload, self.data['batched'])
+        for outcome in ('acknowledged', 'deferred', 'failed'):
+            value = lab.value(payload, 'mall_order_payment_dispatch_total', f'result="{outcome}"')
+            require(value is not None and value >= 0 and value.is_integer(), 'Missing dispatch evidence')
+            counters['dispatch_' + outcome] = int(value)
+        return counters
 
     def seed(self, first, count):
         for start in range(first, first + count, 500):
@@ -118,14 +123,35 @@ class DirectPayment(merchant.MerchantDrain):
         self.data['stages'].append(row)
         self.save()
         end = time.monotonic()
-        def settled():
+        row['debt'] = posting_pressure(samples, count)
+        row['recovery'] = []
+        while True:
+            self.check_apps()
             totals = self.totals(first, count)
-            return totals[1] == totals[2] and totals[1] >= row['captured'] and self.check(first, count, True) == totals[1]
-        lab.until(settled, 60, 'Merchant ledger failed to catch up')
-        row['settle_observed_ms'] = round((time.monotonic() - end) * 1000, 2)
+            matched = self.check(first, count, True)
+            elapsed = time.monotonic() - end
+            if totals[1] == totals[2] == matched and matched >= row['captured']:
+                break
+            if not row['recovery'] or elapsed >= row['recovery'][-1]['seconds'] + 4:
+                pending = self.sql(f"""
+                    SELECT COUNT(*),COALESCE(SUM(next_attempt <= NOW(6)),0),
+                    COALESCE(MAX(TIMESTAMPDIFF(MICROSECOND,captured_at,NOW(6)) DIV 1000),0)
+                    FROM mall_order.local_channel_charge WHERE user_id BETWEEN {first} AND {first+count-1}
+                    AND next_attempt IS NOT NULL
+                """)
+                waiting, due, oldest = map(int, pending.split())
+                values = self.order_counters(port)
+                dispatch = {k: values[k]-initial[k] for k in initial if k.startswith('dispatch_') or
+                            k in ('poll_records', 'posted', 'failed', 'quarantined')}
+                row['recovery'].append(dict(seconds=round(elapsed, 3), counts=totals, matched=matched,
+                                            waiting=waiting, due=due, oldest_ms=oldest, progress=dispatch))
+                self.save()
+            require(elapsed < 180, 'Unresolved payment during extended observation')
+            time.sleep(0.5 if elapsed < 5 else 1)
+        row['settle_observed_ms'] = round(elapsed * 1000, 2)
+        row['settled_on_time'] = elapsed <= 60
         totals = self.totals(first, count)
         row['posted'] = totals[2]
-        row['debt'] = posting_pressure(samples, count)
         row['unknown_confirmed'] = verify_totals(row, totals, self.check(first, count, True))
         lab.until(lambda: self.order_counters(port)['posted'] - initial['posted'] >= totals[2],
                   8, 'Missing posting observations')
@@ -139,7 +165,7 @@ class DirectPayment(merchant.MerchantDrain):
                     and delta['capture_failures'] == 0 and 2 * delta['capture_batches'] <= delta['capture_batched']
                     <= 16 * delta['capture_batches'], 'Unattributed charge')
         row['audit_passed'] = True
-        row['status'] = 'completed' if row['captured'] == count else 'incomplete'
+        row['status'] = 'completed' if row['captured'] == count and row['settled_on_time'] else 'incomplete'
         row['steady'] = json.loads(lab.execute(['node', DRIVER, 'evaluate'], data=json.dumps(row)))
         if first == 871000000 and row['status'] == 'completed':
             replay = json.loads(lab.execute(cmd, env=env))
@@ -190,8 +216,9 @@ class DirectPayment(merchant.MerchantDrain):
         self.data['highest_capture_input'] = max((r['rate'] for r in rows if r['steady']['eligible']), default=0)
         self.data['highest_clean_input'] = max((r['rate'] for r in rows if r['steady']['eligible']
                                                 and r['debt']['overloaded'] is False), default=0)
-        self.data['passed'] = True
+        self.data['passed'] = all(row['settled_on_time'] for row in rows)
         self.phase('finished')
+        require(self.data['passed'], 'Payment settled outside the original 60 second budget')
 
 
 if __name__ == '__main__':

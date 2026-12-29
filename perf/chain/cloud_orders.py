@@ -3,6 +3,7 @@ import os
 import re
 import time
 from contextlib import ExitStack
+from pathlib import Path
 
 import cloud_checkout as lab
 import cloud_claims

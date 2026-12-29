@@ -1,9 +1,20 @@
 import unittest
+from unittest.mock import MagicMock, patch
 
 import cloud_orders as orders
 
 
 class DirectOrderTest(unittest.TestCase):
+    def test_hosted_preflight_reaches_isolated_dependencies_before_running(self):
+        runner = object.__new__(orders.Orders)
+        runner.dependencies = MagicMock(side_effect=RuntimeError('dependency marker'))
+        values = dict(GITHUB_EVENT_NAME='workflow_dispatch', MODE='component-orders', SUITE='component-create')
+        with patch.dict(orders.os.environ, values), patch.object(orders.lab, 'check_host'), \
+                patch.object(orders.lab, 'SECOND_STACK', False), patch.object(orders.lab, 'check_loopback'), \
+                patch.object(orders.Path, 'read_text', return_value='32768 60999'):
+            with self.assertRaisesRegex(RuntimeError, 'dependency marker'):
+                runner.run()
+
     def test_exact_kafka_identity_and_unique_slots(self):
         receipts = [[1, '21', 2, '4', '1:1:1'], [2, '22', 2, '5', '1:2:1']]
         rows = [tuple(map(str, r)) for r in receipts]
