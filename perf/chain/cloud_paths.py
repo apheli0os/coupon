@@ -133,6 +133,33 @@ def buyer_outcomes(sql, row):
                 neither=population - distinct, not_launched=unlaunched)
 
 
+def intake_impact(row, enforced):
+    decisions = row['intake_decisions']
+    require(set(decisions) == {'both', 'claim_only', 'buy_only', 'neither'}
+            and all(type(v) is int and v >= 0 for v in decisions.values())
+            and sum(decisions.values()) == row['launched'], 'Unmatched buyer intake responses')
+    delta = row['delta']
+    claim = delta['coupon-claim_priority_shed']
+    buy = delta['seckill-buy_priority_shed']
+    observed = [delta[route + '_priority_observed'] for route in ('coupon-claim', 'seckill-buy')]
+    require(all(type(n) is int and 0 <= n <= row['launched'] for n in [claim, buy, *observed])
+            and (not any(observed) if enforced else not (claim or buy)), 'Payment priority mode does not match counters')
+    both = decisions['both']
+    visible = both + decisions['claim_only'] + decisions['buy_only']
+    buyers = row['buyer_outcomes']
+    require(both + decisions['claim_only'] <= claim <= buyers['order_only'] + buyers['neither']
+            and both + decisions['buy_only'] <= buy <= buyers['coupon_only'] + buyers['neither']
+            and both <= buyers['neither'], 'Deferred request reached a business write')
+    lower = max(visible, buy, claim, buy + claim - buyers['neither'])
+    upper = min(row['launched'] - buyers['paid'], buy + claim - both)
+    require(0 <= lower <= upper, 'Payment priority cannot explain the observed buyers')
+    return dict(shadow_requests=sum(observed), deferred_requests=claim + buy, paired_responses=both,
+                lower_buyers=lower, upper_buyers=upper, unobserved=claim + buy - visible - both,
+                payment_rejected=delta['order-confirmed-pay_concurrency'], paid=buyers['paid'],
+                outstanding=row['final_counts']['orders'] - buyers['paid'],
+                split_buyers=buyers['coupon_only'] + buyers['order_only'])
+
+
 def payment_summary(row):
     delta = row['delta']
     observed = sum(delta[route + '_priority_observed'] for route in ('coupon-claim', 'seckill-buy'))
@@ -632,8 +659,13 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
+    protect = control['experiment'] == 'checkout-protect'
+    if protect:
+        keys = tuple(k for k in keys if k != 'payment_priority')
+        require(control['payment_priority'] == 'shadow' and candidate['payment_priority'] == 'enforce',
+                'Payment priority must compare observation with enforcement')
     signal = control['experiment'] == 'checkout-signal'
-    pacing = signal or control['experiment'] == 'checkout-recheck'
+    pacing = signal or protect or control['experiment'] == 'checkout-recheck'
     quoting = pacing or control['experiment'] == 'checkout-quote'
     binding = quoting or control['experiment'] == 'checkout-bind'
     budget = binding or control['experiment'] == 'checkout-budget'
@@ -662,7 +694,7 @@ def compare_profiles(control, candidate):
         if signal:
             require(subject['first_signal'] is second, 'Incorrect signal assignment')
         if pacing:
-            require(subject['retry_pacing'] == ('earlier' if signal or second else 'control')
+            require(subject['retry_pacing'] == ('earlier' if signal or (second and not protect) else 'control')
                     and subject['first_coupon_read_ms'] == 400, 'Unexpected retry plan')
         if budget:
             require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
@@ -705,7 +737,10 @@ def compare_profiles(control, candidate):
                 verify_first_signal(b, True)
             if pacing:
                 verify_retry_times(a, signal)
-                verify_retry_times(b, True)
+                verify_retry_times(b, not protect)
+            if protect:
+                require(a['intake_impact'] == intake_impact(a, False) and b['intake_impact'] == intake_impact(b, True),
+                        'Inconsistent payment priority evidence')
             if lean:
                 check_ready_split(a)
                 check_ready_split(b)
@@ -749,7 +784,7 @@ def compare_intake(control, candidate):
     keys = ('revision', 'experiment', 'route', 'workload', 'mode', 'partitions', 'buckets', 'services', 'cpu_set',
             'durability', 'observed_limits', 'coupon_trial', 'creation_pair', 'guarded_capture_percent',
             'merge_merchant_poll', 'await_posting', 'await_delivery', 'combined_quota', 'identity_reuse')
-    require(control['experiment'] == 'checkout-intake' and control['route'] == 'gateway'
+    require(control['experiment'] in ('checkout-intake', 'checkout-protect') and control['route'] == 'gateway'
             and all(control[key] == candidate[key] for key in keys), 'Inconsistent protected comparison inputs')
 
     shadow, enforce = matched_probes(control), matched_probes(candidate)
@@ -775,7 +810,8 @@ class PathRunner(lab.Runner):
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
         self.signal_trial = experiment == 'checkout-signal'
-        self.pacing_trial = self.signal_trial or experiment == 'checkout-recheck'
+        self.protection_trial = experiment == 'checkout-protect'
+        self.pacing_trial = self.signal_trial or self.protection_trial or experiment == 'checkout-recheck'
         self.quote_trial = self.pacing_trial or experiment == 'checkout-quote'
         self.previous_quote_lookup = None
         self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
@@ -793,13 +829,13 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal', 'checkout-protect')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
         crossed = single or experiment == 'checkout-background'
         require(not single or lab.SECOND_STACK, 'Order readiness requires the protected stack')
-        intake = experiment == 'checkout-intake'
+        intake = self.protection_trial or experiment == 'checkout-intake'
         self.jdbc_trial = self.profile_trial or experiment == 'checkout-jdbc'
         expected = 'gateway' if intake or self.background or self.jdbc_trial or lab.SECOND_STACK else 'direct'
         require(route == expected, 'Unexpected path layout')
@@ -838,7 +874,8 @@ class PathRunner(lab.Runner):
         if self.signal_trial:
             self.data['first_signal'] = lab.SECOND_STACK
         if self.pacing_trial:
-            self.data['retry_pacing'] = 'earlier' if self.signal_trial or lab.SECOND_STACK else 'control'
+            earlier = self.signal_trial or (lab.SECOND_STACK and not self.protection_trial)
+            self.data['retry_pacing'] = 'earlier' if earlier else 'control'
         if self.quote_trial:
             self.data['quote_context'] = self.pacing_trial or lab.SECOND_STACK
             if self.data['quote_context']:
@@ -1067,6 +1104,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.protection_trial:
+            env['CHECKOUT_PRIORITY_TRIAL'] = 'true'
         if self.signal_trial:
             env['CHECKOUT_FIRST_SIGNAL'] = str(self.data['first_signal']).lower()
         if self.pacing_trial:
@@ -1174,6 +1213,8 @@ class PathRunner(lab.Runner):
             self.phase('payment intake reconciliation')
             for row in self.data['stages']:
                 row['buyer_outcomes'] = buyer_outcomes(self.sql, row)
+                if self.protection_trial:
+                    row['intake_impact'] = intake_impact(row, lab.SECOND_STACK)
                 if self.ledger_trial and row['kind'] == 'probe':
                     ledger_evidence(row, self.data['prepared_ledger'])
                 if self.sales_trial:
@@ -1188,6 +1229,8 @@ class PathRunner(lab.Runner):
             elif lab.SECOND_STACK and self.profile_trial and not (self.hotspots or self.fence_trial):
                 control = json.loads(lab.OUTPUT.with_name('checkout-baseline.json').read_text(encoding='utf8'))
                 self.data['profile_comparison'] = compare_profiles(control, self.data)
+                if self.protection_trial:
+                    self.data['priority_comparison'] = compare_intake(control, self.data)
         if self.prebound:
             check_bound_payments(self.data)
         if self.hotspots:

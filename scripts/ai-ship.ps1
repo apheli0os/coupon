@@ -34,6 +34,7 @@ param(
     [switch]$QuoteContext,
     [switch]$RetryPacing,
     [switch]$FirstSignal,
+    [switch]$ProtectPayments,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -50,6 +51,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($ProtectPayments -and (-not $RetryPacing -or $FirstSignal)) {
+    throw "The payment priority trial requires -RetryPacing without -FirstSignal."
 }
 if ($FirstSignal -and -not $RetryPacing) {
     throw "The first-read comparison requires -RetryPacing."
@@ -324,7 +328,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($FirstSignal) {
+            $pathMode = if ($ProtectPayments) {
+                'checkout-protect'
+            } elseif ($FirstSignal) {
                 'checkout-signal'
             } elseif ($RetryPacing) {
                 'checkout-recheck'

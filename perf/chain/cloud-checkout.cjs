@@ -49,6 +49,17 @@ function transportError(req, reason, responseStarted) {
   return error;
 }
 
+function failedResponse(status, code, headers) {
+  const failure = new Error('http_' + status + '_' + code);
+  failure.paymentPressure = status === 429 && code === 429 && headers['x-mall-admission-reason'] === 'payment_pressure';
+  return failure;
+}
+
+function recordIntakeDecision(counts, claim, buy) {
+  const outcome = claim ? (buy ? 'both' : 'claim_only') : (buy ? 'buy_only' : 'neither');
+  counts[outcome]++;
+}
+
 function request(token, path, method = 'GET', key, body, observeHeaders, observeWrite, trial = null) {
   const headers = { Authorization: 'Bearer ' + token };
   if (key) headers['Idempotency-Key'] = key;
@@ -72,7 +83,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
         try { json = JSON.parse(text); } catch { json = {}; }
         const code = Number.isInteger(json?.code) ? json.code : 'invalid';
         if (res.statusCode === 503 && json?.admission === 'NOT_FORWARDED') return reject(new Error('not_forwarded'));
-        if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(new Error('http_' + res.statusCode + '_' + code));
+        if (code !== 0 || ![200, 202].includes(res.statusCode)) return reject(failedResponse(res.statusCode, code, res.headers));
         if (observeHeaders) observeHeaders(res.headers);
         resolve(json.data);
       });
@@ -627,6 +638,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
   const pacing = process.env.CHECKOUT_RETRY_PACING;
   const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
+  if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true') {
+    if (pacing !== 'control' || firstSignal || !traceReady) throw new Error('invalid_priority_trial');
+    result.intake_decisions = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
+  }
   if (firstSignal && (!pacing || creation || !traceReady)) throw new Error('invalid_initial_signal');
   if (pacing && (!traceReady || !['control', 'earlier'].includes(pacing) || process.env.CHECKOUT_EARLY_RECEIPT !== 'true')) {
     throw new Error('invalid_retry_pacing');
@@ -683,6 +698,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
     if (pacing) t.trace = retryTrace(pacing === 'earlier');
     let paymentAttempt, observedOrder;
+    let claimShed = false, buyShed = false;
     const send = async (label, ...args) => {
       increment(result.requests, label);
       timeline.recordHttp();
@@ -708,6 +724,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         }
         return value;
       } catch (e) {
+        if (e.paymentPressure && label === 'claim') claimShed = true;
+        if (e.paymentPressure && label === 'buy') buyShed = true;
         countResultFailure(result, label, e.message);
         throw new Error(label + '_' + e.message);
       }
@@ -774,6 +792,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     } catch (e) {
       increment(result.failures, /^[a-z0-9_]{1,68}$/.test(e.message) ? e.message : 'unexpected');
     } finally {
+      if (result.intake_decisions) recordIntakeDecision(result.intake_decisions, claimShed, buyShed);
       if (paymentAttempt && !paid) unconfirmed.push(paymentAttempt);
       timeline.recordOutcome(paid ? 'paid' : 'failure');
     }
@@ -884,4 +903,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

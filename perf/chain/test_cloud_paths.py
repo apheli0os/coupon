@@ -720,6 +720,50 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_payment_priority_keeps_the_same_protected_checkout_in_both_stacks(self):
+        left = self.runner('gateway', 'checkout-protect', False)
+        right = self.runner('gateway', 'checkout-protect', True)
+        with self.assertRaises(RuntimeError):
+            self.runner('direct', 'checkout-protect', False)
+        self.assertEqual(left.schedule(), right.schedule())
+        self.assertEqual(left.driver_environment(), right.driver_environment())
+        self.assertEqual('control', left.driver_environment()['CHECKOUT_RETRY_PACING'])
+        self.assertEqual('true', left.driver_environment()['CHECKOUT_PRIORITY_TRIAL'])
+        for name, port in left.ports.items():
+            self.assertEqual(left.service_options(name, name, port), right.service_options(name, name, port))
+        for runner, mode in ((left, 'shadow'), (right, 'enforce')):
+            self.assertEqual(mode, runner.data['payment_priority'])
+            self.assertTrue(runner.data['combined_binding'] and runner.data['quote_context'])
+            self.assertFalse(runner.signal_trial)
+            self.assertEqual(lab.gateway_flags('target') + ['--mall.gateway.payment-priority.mode=' + mode],
+                             lab.gateway_flags(runner.gateway_mode))
+
+    def test_payment_impact_never_counts_a_buyer_twice_or_equates_a_timeout_with_a_success(self):
+        delta = {'coupon-claim_priority_shed': 3, 'seckill-buy_priority_shed': 4, 'order-confirmed-pay_concurrency': 1,
+                 'coupon-claim_priority_observed': 0, 'seckill-buy_priority_observed': 0}
+        outcomes = dict(order_only=1, coupon_only=2, neither=2, paid=4, both_unpaid=1, not_launched=0)
+        responses = dict(both=2, claim_only=1, buy_only=2, neither=5)
+        row = dict(intake_decisions=responses, launched=10, buyer_outcomes=outcomes, delta=delta,
+                   final_counts=dict(orders=6))
+        result = paths.intake_impact(row, True)
+        self.assertEqual((5, 5, 7, 3, 2), tuple(result[k] for k in
+                         ('lower_buyers', 'upper_buyers', 'deferred_requests', 'split_buyers', 'outstanding')))
+        missing = dict(row, intake_decisions=dict(both=1, claim_only=1, buy_only=2, neither=6))
+        result = paths.intake_impact(missing, True)
+        self.assertEqual((5, 6, 2), (result['lower_buyers'], result['upper_buyers'], result['unobserved']))
+        for bad in (dict(row, intake_decisions=dict(responses, both=1)), dict(row, buyer_outcomes=dict(outcomes, neither=1)),
+                    dict(row, delta=dict(delta, **{'seckill-buy_priority_shed': 1}))):
+            with self.assertRaises(RuntimeError):
+                paths.intake_impact(bad, True)
+        with self.assertRaises(RuntimeError):
+            paths.intake_impact(row, False)
+        shadow = dict(row, delta={'coupon-claim_priority_shed': 0, 'seckill-buy_priority_shed': 0,
+                                   'order-confirmed-pay_concurrency': 1, 'coupon-claim_priority_observed': 1,
+                                   'seckill-buy_priority_observed': 2},
+                      intake_decisions=dict(both=0, claim_only=0, buy_only=0, neither=10))
+        self.assertEqual(3, paths.intake_impact(shadow, False)['shadow_requests'])
+        self.assertEqual(0, paths.intake_impact(shadow, False)['upper_buyers'])
+
     def test_first_signal_uses_the_same_server_and_only_changes_the_initial_lookup(self):
         reference = self.runner('gateway', 'checkout-signal', False)
         candidate = self.runner('gateway', 'checkout-signal', True)

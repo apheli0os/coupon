@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 test('only consecutive verified pending claims advance the second read, never a post', async () => {
   const env = { ...process.env };
@@ -95,6 +95,21 @@ test('readiness separates concurrent sleeps from even the slowest paid path with
   assert.equal(sample.receipt_reads, 2);
   assert.equal(retrySummary([], false).slow, null);
   assert.throws(() => retrySummary([{ ...rows[0], ready: 8 }], true), /retry_overlap/);
+});
+
+test('two parallel intake refusals belong to one buyer while other 429s stay separate', () => {
+  const counts = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
+  const marker = { 'x-mall-admission-reason': 'payment_pressure' };
+  const priority = failedResponse(429, 429, marker);
+  assert.equal(priority.message, 'http_429_429');
+  assert.equal(priority.paymentPressure, true);
+  assert.equal(failedResponse(429, 429, {}).paymentPressure, false);
+  assert.equal(failedResponse(503, 503, marker).paymentPressure, false);
+  assert.equal(failedResponse(200, 429, marker).paymentPressure, false);
+  for (const [claim, buy] of [[true, true], [true, false], [false, true], [false, false]]) {
+    recordIntakeDecision(counts, claim, buy);
+  }
+  assert.deepEqual(counts, { both: 1, claim_only: 1, buy_only: 1, neither: 1 });
 });
 
 test('quote context stays with the selected coupon on the same order', () => {

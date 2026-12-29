@@ -5,6 +5,12 @@ VARIABLES limit, age, cohort, shadow, inflight, action
 
 NewWork == {"claim", "buy"}
 Existing == {"pay", "read"}
+Deferred(r) ==
+    CASE r = "claim" -> "defer-claim"
+      [] r = "buy" -> "defer-buy"
+      [] r = "pay" -> "defer-pay"
+      [] OTHER -> "defer-read"
+Denied == {Deferred(r) : r \in NewWork}
 Routes == NewWork \cup Existing
 vars == <<limit, age, cohort, shadow, inflight, action>>
 Capacity(r) == IF r = "pay" THEN limit ELSE 1
@@ -44,7 +50,7 @@ Admit(r) ==
 
 Reject(r) ==
     /\ r \in NewWork /\ Rejectable
-    /\ cohort' = "defer" /\ action' = "defer"
+    /\ cohort' = "defer" /\ action' = Deferred(r)
     /\ UNCHANGED <<limit, age, shadow, inflight>>
 
 Finish(r) ==
@@ -69,7 +75,10 @@ PaymentAndReadIsolation ==
 NoStaleDenials ==
     (shadow \/ ~Fresh) => \A r \in NewWork : inflight[r] = 0 => ENABLED Admit(r)
 IntakeOnly ==
-    [][action' = "defer" => (Rejectable /\ UNCHANGED inflight)]_vars
+    [][action' \in Denied => (Rejectable /\ UNCHANGED inflight)]_vars
+Attribution ==
+    [][\A r \in Routes : action' = Deferred(r) =>
+        r \in NewWork /\ ~shadow /\ Fresh /\ cohort' = "defer" /\ UNCHANGED inflight]_vars
 NoRevocation ==
     [][action' # "complete" => \A r \in Routes : inflight'[r] >= inflight[r]]_vars
 PreserveDecision ==

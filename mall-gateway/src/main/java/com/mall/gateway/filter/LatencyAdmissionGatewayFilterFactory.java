@@ -166,6 +166,7 @@ public class LatencyAdmissionGatewayFilterFactory
                 var state = enforcement.get(PAYMENT);
                 if (!shadow && priority.enforcing() && state != null && state.get() == 1) {
                     shed.increment();
+                    exchange.getResponse().getHeaders().set("X-Mall-Admission-Reason", "payment_pressure");
                     return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
                             "seckill-buy".equals(config.metricTag));
                 }
