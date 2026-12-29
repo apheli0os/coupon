@@ -93,10 +93,10 @@ function fixture(t, respond) {
     lifetimes.push(lifetime)
     return { ...lifetime.run(create), dispose: () => lifetime.stop() }
   }
-  function operation(kind = 'claim', id = template, earlyRead, awaitDelivery) {
+  function operation(kind = 'claim', id = template, earlyRead, awaitDelivery, quickRecheck) {
     const terminal = []
     const view = mounted(() => useCouponOperation(kind, () => ({ ...owner.value, templateId: id }),
-      value => terminal.push(value), earlyRead, awaitDelivery))
+      value => terminal.push(value), earlyRead, awaitDelivery, quickRecheck))
     return { ...view, terminal }
   }
   function wallet() {
@@ -601,6 +601,76 @@ for (const early of [false, true]) {
     assert.deepEqual(x.calls.map(c => [c.method, c.key]), [['POST', key], ['GET', key], ['GET', key]])
   })
 }
+
+test('only a second matching pending receipt advances a bounded automatic read', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(Math, 'random', () => 0)
+  const x = fixture(t, (_call, n) => response(n < 4 ? pending : delivered))
+  const view = x.operation('claim', template, true, true, true)
+  await view.submit()
+  const key = x.stored('claim').key
+  for (const [index, delay] of [400, 800, 4400].entries()) {
+    t.mock.timers.tick(delay - 1)
+    await settle()
+    assert.equal(x.calls.length, index + 1)
+    t.mock.timers.tick(1)
+    await settle()
+    assert.equal(x.calls.length, index + 2)
+  }
+  assert.deepEqual(view.terminal, [delivered])
+  assert.deepEqual(x.calls.map(c => [c.method, c.key]), [['POST', key], ['GET', key], ['GET', key], ['GET', key]])
+})
+
+for (const reason of ['throttled', 'unknown', 'lost']) {
+  test('first ' + reason + ' lookup never earns an earlier retry', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    t.mock.method(Math, 'random', () => 0)
+    const x = fixture(t, (_call, n) => {
+      if (n === 1) return response(pending)
+      if (n > 2) return response(delivered)
+      if (reason === 'lost') throw new TypeError('unavailable')
+      return reason === 'unknown' ? response(null) : response(null, 429, 429)
+    })
+    const view = x.operation('claim', template, true, true, true)
+    await view.submit()
+    t.mock.timers.tick(400)
+    await settle()
+    t.mock.timers.tick(1999)
+    await settle()
+    assert.equal(x.calls.length, 2)
+    t.mock.timers.tick(1)
+    await settle()
+    assert.deepEqual(view.terminal, [delivered])
+    assert.deepEqual(x.calls.map(c => c.method), ['POST', 'GET', 'GET'])
+  })
+}
+
+test('a conflicting first lookup cannot trigger a faster read', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(Math, 'random', () => 0)
+  const x = fixture(t, (_call, n) => response(n === 1 ? pending : { ...pending, claimId: '9', userCouponId: '9' }))
+  const view = x.operation('claim', template, true, true, true)
+  await view.submit()
+  t.mock.timers.tick(400)
+  await settle()
+  t.mock.timers.tick(30000)
+  await settle()
+  assert.equal(x.calls.length, 2)
+  assert.equal(x.stored('claim').conflict, true)
+  assert.deepEqual(view.terminal, [])
+})
+
+test('redistributing an early retry preserves jitter and total delay for each five-read sequence', async () => {
+  const { couponPollDelay } = await server.ssrLoadModule('/src/composables/useCouponOperation.ts')
+  for (const random of [0, 0.37, 0.999, Number.NaN]) {
+    const plan = (early, quick) => Array.from({ length: 5 }, (_, i) => couponPollDelay(i, random, early, quick))
+    const standard = plan(true, false)
+    const quick = plan(true, true)
+    assert.deepEqual(plan(false, true), plan(false, false))
+    assert.deepEqual(quick.map((ms, i) => ms - standard[i]), [0, -1200, 1200, 0, 0])
+    assert.equal(quick.reduce((a, b) => a + b), standard.reduce((a, b) => a + b))
+  }
+})
 
 test('early reads never accelerate an unknown acknowledgement or its recovery', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })

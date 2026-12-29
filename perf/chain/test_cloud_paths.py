@@ -720,6 +720,37 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_retry_pacing_only_changes_the_buyer_delay_policy(self):
+        reference = self.runner('gateway', 'checkout-quote', True)
+        for second in (False, True):
+            runner = self.runner('gateway', 'checkout-recheck', second)
+            self.assertTrue(runner.data['quote_context'] and runner.data['combined_binding'])
+            self.assertEqual(reference.schedule(), runner.schedule())
+            self.assertEqual(dict(reference.driver_environment(), CHECKOUT_RETRY_PACING='earlier' if second else 'control'),
+                             runner.driver_environment())
+            for name, port in runner.ports.items():
+                self.assertEqual(reference.service_options(name, name, port), runner.service_options(name, name, port))
+
+    def test_failed_buyers_do_not_count_as_timing_samples_and_successful_arms_reconcile(self):
+        ready = dict(ready=13, checkout=25)
+        timing = dict(**ready, timer=8, http=4, other=1, both=3, coupon=6, order=8, requested=14)
+        split = dict(quick=True, count=3, slow_count=1, mean=timing, slow=timing, receipt_reads=2, result_reads=4,
+                     repeated_receipts=1, repeated_results=1, earlier_receipts=1, earlier_results=1)
+        row = dict(paid=3, audit_passed=True, requests=dict(receipt=2, result=4),
+                   journey_ms=dict(mean=ready, slowest_one_percent_mean=ready), retry_times=split)
+        paths.verify_retry_times(row, True)
+        for bad in (dict(split, quick=False), dict(split, count=4), dict(split, earlier_receipts=2),
+                    dict(split, slow_count=2), dict(split, result_reads=3), dict(split, mean=dict(timing, timer=9)),
+                    dict(split, slow=dict(timing, both=7)), dict(split, slow=dict(timing, checkout=100))):
+            with self.assertRaises(RuntimeError):
+                paths.verify_retry_times(dict(row, retry_times=bad), True)
+        partial = dict(row, requests=dict(receipt=4, result=6))
+        with self.assertRaises(RuntimeError):
+            paths.verify_retry_times(partial, True)
+        paths.verify_retry_times(dict(partial, audit_passed=False), True)
+        with self.assertRaises(RuntimeError):
+            paths.verify_retry_times(dict(row, retry_times=dict(split, quick=False)), False)
+
     def test_quote_context_secret_is_scoped_and_the_order_value_never_comes_from_the_driver(self):
         for enabled in (False, True):
             arm = self.runner('gateway', 'checkout-quote', enabled)

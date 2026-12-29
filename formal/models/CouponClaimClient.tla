@@ -3,8 +3,8 @@ EXTENDS Naturals, Sequences
 
 CONSTANT MaxPolls
 Tabs == {1, 2}
-VARIABLES kind, sameSession, saved, viewed, posts, accepted, completed, delayed, polls, earlyKey, expedited
-vars == <<kind, sameSession, saved, viewed, posts, accepted, completed, delayed, polls, earlyKey, expedited>>
+VARIABLES kind, sameSession, saved, viewed, posts, accepted, completed, delayed, polls, earlyKey, recheckKey, expedited
+vars == <<kind, sameSession, saved, viewed, posts, accepted, completed, delayed, polls, earlyKey, recheckKey, expedited>>
 Done == IF kind = "claim" THEN "DELIVERED" ELSE "APPLIED"
 Amounts == IF kind = "claim" THEN {0} ELSE {1, 2}
 Intent(key, amount, round, state) == [key |-> key, amount |-> amount, round |-> round, state |-> state]
@@ -15,7 +15,7 @@ ServerState == IF saved.key \in completed THEN Done
                ELSE IF saved.key \in accepted THEN "PENDING" ELSE "UNKNOWN"
 
 Init ==
-    /\ earlyKey = 0
+    /\ earlyKey = 0 /\ recheckKey = 0
     /\ kind \in {"claim", "increase"} /\ sameSession = TRUE
     /\ saved = Empty /\ viewed = [tab \in Tabs |-> Empty] /\ posts = <<>>
     /\ accepted = {} /\ completed = {} /\ delayed = Empty /\ polls = 0 /\ expedited = {}
@@ -24,7 +24,7 @@ SaveAndPost(tab, next) ==
     /\ sameSession /\ viewed[tab] = saved
     /\ saved' = next /\ viewed' = [viewed EXCEPT ![tab] = next]
     /\ posts' = Append(posts, <<next.key, next.amount>>)
-    /\ polls' = 0 /\ earlyKey' = 0
+    /\ polls' = 0 /\ earlyKey' = 0 /\ recheckKey' = 0
     /\ UNCHANGED <<kind, sameSession, accepted, completed, delayed, expedited>>
 
 NewAction(tab, amount) ==
@@ -39,12 +39,12 @@ ManualRetry(tab, amount) ==
 ServerAccept ==
     /\ Unresolved /\ saved.key \notin accepted
     /\ accepted' = accepted \cup {saved.key}
-    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, completed, delayed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, completed, delayed, polls, earlyKey, recheckKey, expedited>>
 
 ServerComplete ==
     /\ saved.key \in accepted \ completed
     /\ completed' = completed \cup {saved.key}
-    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, delayed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, delayed, polls, earlyKey, recheckKey, expedited>>
 
 Observe(tab, next) ==
     /\ sameSession
@@ -54,6 +54,8 @@ Observe(tab, next) ==
 Poll(tab) ==
     /\ kind = "claim" /\ Unresolved /\ polls < MaxPolls
     /\ Observe(tab, [saved EXCEPT !.state = ServerState])
+    /\ IF polls = 0 /\ earlyKey = saved.key /\ saved.state = "PENDING" /\ ServerState = "PENDING"
+       THEN recheckKey' \in {0, earlyKey} ELSE UNCHANGED recheckKey
     /\ polls' = polls + 1 /\ UNCHANGED <<delayed, earlyKey, expedited>>
 
 Expedite(tab) ==
@@ -61,18 +63,18 @@ Expedite(tab) ==
     /\ viewed[tab] = saved
     /\ Observe(tab, [saved EXCEPT !.state = ServerState])
     /\ expedited' = IF saved.key \in completed THEN expedited ELSE expedited \cup {saved.key}
-    /\ UNCHANGED <<delayed, polls, earlyKey>>
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey>>
 
 FirstDeliveryReply ==
     /\ kind = "claim" /\ sameSession /\ saved.round = 1 /\ saved.state = "UNKNOWN"
     /\ saved.key \in accepted /\ polls = 0 /\ delayed = Empty
     /\ delayed' = [saved EXCEPT !.state = "PENDING"]
-    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, completed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, completed, polls, earlyKey, recheckKey, expedited>>
 
 CaptureReply ==
     /\ sameSession /\ Unresolved /\ delayed = Empty /\ saved.key \in accepted
     /\ delayed' = [saved EXCEPT !.state = ServerState]
-    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, completed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, completed, polls, earlyKey, recheckKey, expedited>>
 
 Receive(tab) ==
     /\ delayed # Empty
@@ -81,29 +83,29 @@ Receive(tab) ==
        THEN earlyKey' \in {0, saved.key} ELSE UNCHANGED earlyKey
     /\ Observe(tab, IF saved.key = delayed.key /\ Unresolved
                     THEN [saved EXCEPT !.state = delayed.state] ELSE saved)
-    /\ delayed' = Empty /\ UNCHANGED <<polls, expedited>>
+    /\ delayed' = Empty /\ UNCHANGED <<polls, recheckKey, expedited>>
 
 Reject(tab) ==
     /\ Unresolved /\ (saved.key \notin accepted \/ saved.round = 2)
     /\ Observe(tab, IF saved.round = 1 THEN [saved EXCEPT !.state = "REFUSED"] ELSE saved)
-    /\ UNCHANGED <<delayed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
 
 Throttled(tab) ==
     /\ kind = "claim" /\ Unresolved
     /\ Observe(tab, saved)
-    /\ UNCHANGED <<delayed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
 
 Conflict(tab) ==
     /\ Unresolved /\ Observe(tab, [saved EXCEPT !.state = "CONFLICT"])
-    /\ UNCHANGED <<delayed, polls, earlyKey, expedited>>
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
 
 ReplaceSession ==
-    /\ sameSession' = ~sameSession /\ delayed' = Empty /\ earlyKey' = 0
+    /\ sameSession' = ~sameSession /\ delayed' = Empty /\ earlyKey' = 0 /\ recheckKey' = 0
     /\ UNCHANGED <<kind, saved, viewed, posts, accepted, completed, polls, expedited>>
 
 Reload(tab) ==
     /\ sameSession /\ viewed' = [viewed EXCEPT ![tab] = saved]
-    /\ polls' = 0 /\ delayed' = Empty /\ earlyKey' = 0
+    /\ polls' = 0 /\ delayed' = Empty /\ earlyKey' = 0 /\ recheckKey' = 0
     /\ UNCHANGED <<kind, sameSession, saved, posts, accepted, completed, expedited>>
 
 Next ==
@@ -123,8 +125,17 @@ EarlyOnlyAfterAcceptance ==
 EarlyReadIsNotAnotherPost ==
     [][(earlyKey # 0 /\ polls' > polls) => UNCHANGED <<posts, accepted, completed>>]_vars
 FirstDelay == IF earlyKey = 0 THEN 800 ELSE 400
-SecondDelay == IF earlyKey = 0 THEN 1600 ELSE 2000
-PreservedRetryBudget == FirstDelay + SecondDelay = 2400 /\ (FirstDelay = 400 => earlyKey # 0)
+SecondDelay == IF earlyKey = 0 THEN 1600 ELSE IF recheckKey = 0 THEN 2000 ELSE 800
+ThirdDelay == IF recheckKey = 0 THEN 3200 ELSE 4400
+PreservedRetryBudget ==
+    /\ FirstDelay + SecondDelay + ThirdDelay = 5600
+    /\ (FirstDelay = 400 => earlyKey # 0)
+    /\ (recheckKey = 0 => FirstDelay + SecondDelay = 2400)
+    /\ (recheckKey # 0 => polls > 0 /\ recheckKey = earlyKey /\ recheckKey = saved.key /\ sameSession)
+AdvanceRequiresConfirmedPending ==
+    [][recheckKey' # 0 /\ recheckKey = 0 =>
+        /\ polls = 0 /\ polls' = 1 /\ ServerState = "PENDING" /\ saved.state = "PENDING"
+        /\ saved'.state = "PENDING" /\ earlyKey = saved.key /\ UNCHANGED posts]_vars
 ReadRecovery == sameSession /\ kind = "claim" /\ Unresolved /\ polls < MaxPolls => ENABLED Poll(1)
 StaleTabCannotSubmit ==
     \A tab \in Tabs, amount \in Amounts :

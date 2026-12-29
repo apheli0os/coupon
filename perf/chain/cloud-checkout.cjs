@@ -105,13 +105,75 @@ async function setup(first, total, seconds, templateOnly = false) {
 
 const receiptWaits = [800, 1600, 3200, 6000, 9000];
 
-function claimDelay(index, user, early) {
-  const base = receiptWaits[index];
-  const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0;
-  return base + shift + Math.floor(jitter(user * 31 + 7, index) * Math.min(250, base / 10));
+function emptyOrderResponse(value) {
+  if (value == null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const [field, item] of Object.entries(value)) {
+    if (['orderId', 'receiptOrderId', 'releaseReason', 'orderStatus', 'stockRestored', 'statusDesc', 'totalAmount'].includes(field)) {
+      if (item != null) return false;
+    } else if (field === 'seckillPrice') {
+      if (item != null && typeof item !== 'string' && !Number.isFinite(item)) return false;
+    } else if (!['message', 'productName'].includes(field) || (item != null && typeof item !== 'string')) {
+      return false;
+    }
+  }
+  return true;
 }
 
-async function claim(send, template, user, key) {
+function retryTrace(quick) {
+  return { quick, coupon: [], order: [], couponHttp: 0, orderHttp: 0, receiptReads: 0, resultReads: 0,
+    couponEarlier: false, orderEarlier: false };
+}
+
+function trackPause(trace, name, ms, pause) {
+  if (!trace) return pause(ms);
+  const start = performance.now();
+  return pause(ms).then(() => trace[name].push([start, performance.now(), ms]));
+}
+
+function retryTimes(t) {
+  const trace = t.trace;
+  const duration = list => list.reduce((n, [a, b]) => n + b - a, 0);
+  const coupon = duration(trace.coupon);
+  const order = duration(trace.order);
+  let both = 0;
+  for (const [a, b] of trace.coupon) {
+    for (const [c, d] of trace.order) both += Math.max(0, Math.min(b, d) - Math.max(a, c));
+  }
+  const couponLast = t.couponVisible > t.orderVisible;
+  const timer = couponLast ? coupon : order;
+  const http = couponLast ? trace.couponHttp : trace.orderHttp;
+  const other = t.ready - http - timer;
+  if (!Number.isFinite(other) || other < -0.001 || both > Math.min(coupon, order) + 0.001) throw new Error('retry_overlap');
+  return { timer, http, other: Math.max(0, other), both, coupon, order,
+    requested: [...trace.coupon, ...trace.order].reduce((total, part) => total + part[2], 0),
+    ready: t.ready, checkout: t.checkout };
+}
+
+function retrySummary(rows, quick) {
+  const sorted = rows.slice().sort((a, b) => b.checkout - a.checkout);
+  const measured = sorted.map(retryTimes);
+  const mean = group => group.length ? Object.fromEntries(Object.keys(group[0])
+    .map(k => [k, round(group.reduce((n, r) => n + r[k], 0) / group.length)])) : null;
+  const slow = measured.slice(0, Math.ceil(measured.length / 100));
+  const sum = key => rows.reduce((n, row) => n + Number(row.trace[key]), 0);
+  return { quick, count: rows.length, slow_count: slow.length, mean: mean(measured), slow: mean(slow),
+    receipt_reads: sum('receiptReads'), result_reads: sum('resultReads'),
+    repeated_receipts: rows.filter(t => t.trace.receiptReads >= 2).length,
+    repeated_results: rows.filter(t => t.trace.resultReads >= 2).length,
+    earlier_receipts: sum('couponEarlier'), earlier_results: sum('orderEarlier') };
+}
+
+function claimDelay(index, user, early, quick = false) {
+  const base = receiptWaits[index];
+  const shift = early && index < 2 ? (index === 0 ? -400 : 400) : 0;
+  const move = quick && early ? (index === 1 ? -1200 : index === 2 ? 1200 : 0) : 0;
+  return base + shift + move + Math.floor(jitter(user * 31 + 7, index) * Math.min(250, base / 10));
+}
+
+async function claim(send, template, user, key, trace = null, pause = sleep) {
   const path = '/api/coupon/claim/' + template;
   const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' ? '&awaitDelivery=true' : '';
   let receipt = await send('claim', path + '/requests?receiptVersion=2' + wait, 'POST', key);
@@ -121,19 +183,22 @@ async function claim(send, template, user, key) {
     if (!id(coupon) || receipt?.claimId !== coupon || receipt.userCouponId !== coupon) throw new Error('claim_identity');
     if (receipt.state === 'DELIVERED') return coupon;
     if (receipt.state !== 'PENDING' || i === receiptWaits.length) throw new Error('delivery_incomplete');
-    await sleep(claimDelay(i, user, early));
+    if (i === 1 && trace?.quick && early && wait) trace.couponEarlier = true;
+    await trackPause(trace, 'coupon', claimDelay(i, user, early, trace?.couponEarlier), pause);
+    if (trace) trace.receiptReads++;
     receipt = await send('receipt', path + '/receipt?receiptVersion=2', 'GET', key);
   }
 }
 
-async function buy(send, activity, user, key, waitForCreation = false, pause = sleep) {
+async function buy(send, activity, user, key, waitForCreation = false, pause = sleep, trace = null) {
   const path = '/api/seckill/' + activity;
   let receipt = await send('buy', path + '/buy?receiptVersion=2', 'POST', key);
   const order = receipt?.orderId;
-  const wait = waitForCreation && receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
+  const accepted = receipt?.state === 'KAFKA_DURABLE_ACCEPTED';
+  const wait = waitForCreation && accepted;
   const seed = user * 31 + 19;
   for (let i = 0; i < 5 && receipt?.state === 'PENDING_CONFIRMATION'; i++) {
-    await pause(200 * (i + 1));
+    await trackPause(trace, 'order', 200 * (i + 1), pause);
     receipt = await send('admission', path + '/receipt?receiptVersion=2', 'GET', key);
   }
   if (!id(order) || receipt?.orderId !== order || receipt.protocolVersion !== 'redis-kafka-durable-v1'
@@ -141,14 +206,17 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
       || receipt.partition >= 8 || !/^\d+$/.test(String(receipt.offset)) || !/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(receipt.allocationToken)) {
     throw new Error('order_receipt');
   }
-  if (!wait) await pause(200 + Math.floor(150 * jitter(seed, 0)));
+  if (!wait) await trackPause(trace, 'order', 200 + Math.floor(150 * jitter(seed, 0)), pause);
   for (let i = 0; i < 14; i++) {
+    if (trace) trace.resultReads++;
     const query = wait && i === 0 ? '&awaitCreation=true' : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');
     if (value?.orderId === order) return receipt;
-    if (i < 13) await pause(Math.min(5000, 1000 * 2 ** i) + Math.floor(500 * jitter(seed, i + 1)));
+    if (i === 0 && trace?.quick && accepted && emptyOrderResponse(value)) trace.orderEarlier = true;
+    const move = trace?.orderEarlier ? (i === 0 ? -600 : i === 1 ? 600 : 0) : 0;
+    if (i < 13) await trackPause(trace, 'order', Math.min(5000, 1000 * 2 ** i) + move + Math.floor(500 * jitter(seed, i + 1)), pause);
   }
   throw new Error('order_incomplete');
 }
@@ -339,8 +407,9 @@ function distribution(values) {
   return { count: values.length, p50: at(0.5), p95: at(0.95), p99: at(0.99) };
 }
 
-async function enroll(send, ids, user, key, waitForCreation = false) {
-  const pair = await Promise.allSettled([claim(send, ids.template, user, key), buy(send, ids.activity, user, key, waitForCreation)]);
+async function enroll(send, ids, user, key, waitForCreation = false, trace = null) {
+  const pair = await Promise.allSettled([claim(send, ids.template, user, key, trace),
+    buy(send, ids.activity, user, key, waitForCreation, sleep, trace)]);
   for (const item of pair) if (item.status === 'rejected') throw item.reason;
   const { orderId, partition, offset, allocationToken } = pair[1].value;
   return [user, orderId, pair[0].value, partition, String(offset), allocationToken];
@@ -556,6 +625,10 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
+  const pacing = process.env.CHECKOUT_RETRY_PACING;
+  if (pacing && (!traceReady || !['control', 'earlier'].includes(pacing) || process.env.CHECKOUT_EARLY_RECEIPT !== 'true')) {
+    throw new Error('invalid_retry_pacing');
+  }
   if (traceReady && (!couponTrial || creation || prepared || process.env.CHECKOUT_PAGE_MODE)) {
     throw new Error('invalid_readiness_scope');
   }
@@ -606,6 +679,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     if (pageRuns) pageAttempts[combined ? 'combined' : 'separate']++;
     const page = pageRuns ? { buyer: user, combined, embedded: false, pause: sleep, sleepMs: 0 } : null;
     const t = { ready: 0, quote: 0, apply: 0, pay: 0, postingRead: 0 };
+    if (pacing) t.trace = retryTrace(pacing === 'earlier');
     let paymentAttempt, observedOrder;
     const send = async (label, ...args) => {
       increment(result.requests, label);
@@ -638,6 +712,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       finally {
         const elapsed = performance.now() - before;
         (samples[label] ??= []).push(elapsed);
+        if (t.trace && (label === 'buy' || label === 'admission' || label === 'result')) t.trace.orderHttp += elapsed;
+        if (t.trace && (label === 'claim' || label === 'receipt')) t.trace.couponHttp += elapsed;
         if ((arm || traceReady) && label === 'result') t.orderVisible = performance.now() - started;
         if (enrollment && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
@@ -651,7 +727,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, delivery === 'combined' || creationMode === 'signal');
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, delivery === 'combined' || creationMode === 'signal', t.trace);
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -730,6 +806,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
   if (traceReady) result.parallel_ready = readinessSplit(successful);
+  if (pacing) result.retry_times = retrySummary(successful, pacing === 'earlier');
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
   if (creation) result.creation_groups = creationSummary(creation);
@@ -805,4 +882,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };

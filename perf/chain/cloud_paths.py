@@ -382,6 +382,38 @@ def quote_counters(payload, enabled, outcomes):
     return counters
 
 
+def verify_retry_times(row, earlier):
+    timing = row.get('retry_times')
+    require(timing is not None and timing['quick'] is earlier and timing['count'] == row['paid'],
+            'Wrong retry timing population')
+    require(timing['slow_count'] == (row['paid'] + 99) // 100, 'Inconsistent slow buyers')
+    for lane, operation, maximum in (('receipts', 'receipt', 5), ('results', 'result', 14)):
+        observed = timing[operation + '_reads']
+        accelerated = timing['earlier_' + lane]
+        multiple = timing['repeated_' + lane]
+        require(all(type(value) is int and value >= 0 for value in (observed, accelerated, multiple))
+                and accelerated <= multiple <= timing['count'] and (earlier or not accelerated)
+                and multiple * 2 <= observed <= min(timing['count'] * maximum, row['requests'].get(operation, 0)),
+                'Invalid bounded reads')
+        if operation == 'result':
+            require(observed >= row['paid'] + multiple, 'Missing visible orders')
+        if row['audit_passed']:
+            require(observed == row['requests'].get(operation, 0), 'Missing matched read samples')
+    if not row['paid']:
+        require(timing['mean'] is None and timing['slow'] is None, 'No buyer completed')
+        return
+    for field, source in (('mean', 'mean'), ('slow', 'slowest_one_percent_mean')):
+        values = timing[field]
+        reference = row['journey_ms'][source]
+        require(all(values[k] >= 0 for k in ('timer', 'http', 'other', 'both', 'coupon', 'order', 'requested'))
+                and values['both'] <= min(values['coupon'], values['order']) + 0.001
+                and values['both'] <= values['timer'] + 0.001
+                and max(values['order'], values['coupon']) <= values['ready'] + 0.001
+                and abs(values['timer'] + values['http'] + values['other'] - values['ready']) <= 0.003
+                and values['ready'] == reference['ready'] and values['checkout'] == reference['checkout'],
+                'Invalid request and sleep split')
+
+
 def check_quote_path(row, enabled):
     d = row['delta']
     issued, used, fallback = (d['quote_' + k] for k in ('issued', 'used', 'fallback'))
@@ -569,7 +601,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    quoting = control['experiment'] == 'checkout-quote'
+    pacing = control['experiment'] == 'checkout-recheck'
+    quoting = pacing or control['experiment'] == 'checkout-quote'
     binding = quoting or control['experiment'] == 'checkout-bind'
     budget = binding or control['experiment'] == 'checkout-budget'
     lean = budget or control['experiment'] == 'checkout-lean'
@@ -593,7 +626,10 @@ def compare_profiles(control, candidate):
         if binding:
             require(subject['combined_binding'] is (quoting or second), 'Unexpected binding comparison configuration')
         if quoting:
-            require(subject['quote_context'] is second and subject['focused_quote'], 'Inconsistent quote context')
+            require(subject['quote_context'] is (pacing or second) and subject['focused_quote'], 'Inconsistent quote context')
+        if pacing:
+            require(subject['retry_pacing'] == ('earlier' if second else 'control')
+                    and subject['first_coupon_read_ms'] == 400, 'Unexpected retry plan')
         if budget:
             require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
                     and subject.get('grace_coverage', 50) == 50, 'Unverified grace deadline comparison')
@@ -628,8 +664,11 @@ def compare_profiles(control, candidate):
                 check_binding_reads(a, quoting)
                 check_binding_reads(b, True)
             if quoting:
-                check_quote_path(a, False)
+                check_quote_path(a, pacing)
                 check_quote_path(b, True)
+            if pacing:
+                verify_retry_times(a, False)
+                verify_retry_times(b, True)
             if lean:
                 check_ready_split(a)
                 check_ready_split(b)
@@ -698,7 +737,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.quote_trial = experiment == 'checkout-quote'
+        self.pacing_trial = experiment == 'checkout-recheck'
+        self.quote_trial = self.pacing_trial or experiment == 'checkout-quote'
         self.previous_quote_lookup = None
         self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
         self.budget_trial = self.binding_trial or experiment == 'checkout-budget'
@@ -715,7 +755,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -757,9 +797,11 @@ class PathRunner(lab.Runner):
             self.data['guarded_batches'] = lab.SECOND_STACK
         if self.binding_trial:
             self.data['combined_binding'] = self.quote_trial or lab.SECOND_STACK
+        if self.pacing_trial:
+            self.data['retry_pacing'] = 'earlier' if lab.SECOND_STACK else 'control'
         if self.quote_trial:
-            self.data['quote_context'] = lab.SECOND_STACK
-            if lab.SECOND_STACK:
+            self.data['quote_context'] = self.pacing_trial or lab.SECOND_STACK
+            if self.data['quote_context']:
                 self.context_key = secrets.token_hex(32)
         if self.budget_trial:
             self.data['grace_deadline_ms'] = 350 if self.binding_trial or lab.SECOND_STACK else 250
@@ -981,6 +1023,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.pacing_trial:
+            env['CHECKOUT_RETRY_PACING'] = self.data['retry_pacing']
         if self.quote_trial:
             env['CHECKOUT_QUOTE_CONTEXT'] = str(self.data['quote_context']).lower()
         if self.lean_trial:
@@ -1044,6 +1088,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.pacing_trial:
+            verify_retry_times(row, self.data['retry_pacing'] == 'earlier')
         if self.quote_trial:
             row['quote_path'] = check_quote_path(row, self.data['quote_context'])
         if self.binding_trial:

@@ -1,6 +1,81 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+test('only consecutive verified pending claims advance the second read, never a post', async () => {
+  const env = { ...process.env };
+  try {
+    process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+    process.env.CHECKOUT_EARLY_RECEIPT = 'true';
+    for (const quick of [false, true]) {
+      const trace = retryTrace(quick);
+      const steps = [], delays = [];
+      await claim(async (label, path, method, key) => {
+        steps.push([label, method, key]);
+        return { claimId: '12', userCouponId: '12', state: steps.length === 4 ? 'DELIVERED' : 'PENDING' };
+      }, '44', 7, 'once', trace, async n => delays.push(n));
+      assert.deepEqual(steps, [['claim', 'POST', 'once'], ...Array(3).fill(['receipt', 'GET', 'once'])]);
+      assert.equal(trace.receiptReads, 3);
+      assert.equal(trace.couponEarlier, quick);
+      assert.deepEqual(delays, [0, 1, 2].map(i => claimDelay(i, 7, true, quick)));
+    }
+    const trace = retryTrace(true);
+    await assert.rejects(claim(async label => {
+      const id = label === 'claim' ? '12' : '13';
+      return { claimId: id, userCouponId: id, state: 'PENDING' };
+    }, '44', 7, 'once', trace, async () => {}), /claim_identity/);
+    assert.equal(trace.couponEarlier, false);
+    for (let buyer = 1; buyer <= 256; buyer++) {
+      const delays = quick => Array.from({ length: 5 }, (_, i) => claimDelay(i, buyer, true, quick));
+      const old = delays(false);
+      assert.deepEqual(delays(true).map((v, i) => v - old[i]), [0, -1200, 1200, 0, 0]);
+    }
+  } finally {
+    for (const k of ['CHECKOUT_AWAIT_DELIVERY', 'CHECKOUT_EARLY_RECEIPT']) {
+      if (env[k] == null) delete process.env[k];
+      else process.env[k] = env[k];
+    }
+  }
+});
+
+test('the first empty fresh order read can move 600 ms, with full repayment if still pending', async () => {
+  const accepted = { orderId: '123', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 3, offset: 1, allocationToken: '1:4:1' };
+  const probe = async (quick, first, recover = false) => {
+    let get = 0;
+    const trace = retryTrace(quick);
+    const delays = [];
+    await buy(async label => {
+      if (label === 'buy') return recover ? { ...accepted, state: 'PENDING_CONFIRMATION' } : accepted;
+      if (label === 'admission') return accepted;
+      return ++get === 3 ? { orderId: '123' } : first;
+    }, '22', 31, 'one', false, async n => delays.push(n), trace);
+    assert.equal(trace.resultReads, 3);
+    return delays;
+  };
+  const previous = await probe(false, null);
+  const earlier = await probe(true, { message: 'pending' });
+  assert.deepEqual(earlier.map((n, i) => n - previous[i]), [0, -600, 600]);
+  for (const invalid of [{ unknown: true }, { orderStatus: 0 }, { receiptOrderId: '123' }, [], false]) {
+    assert.equal(emptyOrderResponse(invalid), false);
+    assert.deepEqual(await probe(true, invalid), previous);
+  }
+  assert.deepEqual(await probe(true, null, true), await probe(false, null, true));
+});
+
+test('readiness separates concurrent sleeps from even the slowest paid path without adding percentiles', () => {
+  const trace = { ...retryTrace(true), coupon: [[1, 5, 4], [8, 10, 2]], order: [[2, 7, 5]], couponHttp: 5,
+    orderHttp: 4, receiptReads: 2, resultReads: 1, couponEarlier: true };
+  const rows = [{ trace, ready: 12, orderVisible: 9, couponVisible: 11, checkout: 60 },
+    { trace: { ...retryTrace(true), orderHttp: 6, resultReads: 1 }, ready: 7, orderVisible: 6, couponVisible: 3, checkout: 8 }];
+  const sample = retrySummary(rows, true);
+  assert.deepEqual(sample.slow, { timer: 6, http: 5, other: 1, both: 3, coupon: 6, order: 5, requested: 11, ready: 12, checkout: 60 });
+  assert.equal(sample.mean.timer, 3);
+  assert.equal(sample.earlier_receipts, 1);
+  assert.equal(sample.receipt_reads, 2);
+  assert.equal(retrySummary([], false).slow, null);
+  assert.throws(() => retrySummary([{ ...rows[0], ready: 8 }], true), /retry_overlap/);
+});
 
 test('quote context stays with the selected coupon on the same order', () => {
   const observed = { orderId: 'a', quoteContext: 'sample', totalAmount: 21 };
