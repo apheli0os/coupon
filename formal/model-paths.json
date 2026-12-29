@@ -779,6 +779,7 @@
       "PaymentRecoveryScan"
     ],
     "order/job/OrderEventRelay.java": [
+      "OrderEventMasks",
       "OrderRelayFairScan",
       "SeckillProtocol",
       "OrderPaymentDeadline"
@@ -818,7 +819,13 @@
     "order/domain/dto/OrderSweepPage.java": [
       "OrderSweepProgress"
     ],
+    "order/mapper/CheckoutBatchLanguageDriver.java": [
+      "OrderEventMasks",
+      "OrderRelayFairScan",
+      "PaymentCaptureBatch"
+    ],
     "order/mapper/SeckillOrderMapper.java": [
+      "OrderEventMasks",
       "SeckillProtocol",
       "SeckillAdmission",
       "OrderPaymentDeadline",

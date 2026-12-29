@@ -133,6 +133,24 @@ def buyer_outcomes(sql, row):
                 neither=population - distinct, not_launched=unlaunched)
 
 
+def mixed_ack_counts(payload, enabled):
+    require(lab.value(payload, 'mall_order_outbox_combined_enabled') == int(enabled), 'Wrong mixed event setting')
+    result = {}
+    for metric in ('rounds', 'groups', 'rows'):
+        number = lab.value(payload, 'mall_order_outbox_combined_' + metric + '_total')
+        require(number is not None and number.is_integer() and number >= 0, 'Missing mixed acknowledgment counter')
+        result['mixed_ack_' + metric] = int(number)
+    return result
+
+
+def verify_mixed_ack(row, enabled):
+    rounds, groups, rows = (row['delta']['mixed_ack_' + key] for key in ('rounds', 'groups', 'rows'))
+    require(0 <= 2 * rounds <= groups <= 64 * rounds and 0 <= rows <= 64 * rounds
+            and (enabled or not rounds), 'Unexpected mixed acknowledgments')
+    return dict(rounds=rounds, groups=groups, affected=rows,
+                commits=row['timers']['order'].get('mall_order_db_connection_commit:outbox:ok', {}).get('count'))
+
+
 def intake_impact(row, enforced):
     decisions = row['intake_decisions']
     require(set(decisions) == {'both', 'claim_only', 'buy_only', 'neither'}
@@ -659,13 +677,14 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
+    mixed = control['experiment'] == 'checkout-relay'
     protect = control['experiment'] == 'checkout-protect'
     if protect:
         keys = tuple(k for k in keys if k != 'payment_priority')
         require(control['payment_priority'] == 'shadow' and candidate['payment_priority'] == 'enforce',
                 'Payment priority must compare observation with enforcement')
     signal = control['experiment'] == 'checkout-signal'
-    pacing = signal or protect or control['experiment'] == 'checkout-recheck'
+    pacing = signal or protect or mixed or control['experiment'] == 'checkout-recheck'
     quoting = pacing or control['experiment'] == 'checkout-quote'
     binding = quoting or control['experiment'] == 'checkout-bind'
     budget = binding or control['experiment'] == 'checkout-budget'
@@ -682,11 +701,13 @@ def compare_profiles(control, candidate):
                 and subject['second_stack'] == second
                 and subject['local_session_state'] == low_overhead and subject['optimized_pricing'] == tuned
                 and subject['merchant_batch_limit'] == (16 if tuned else 8)
-                and subject['outbox_wake_delay_ms'] == (25 if tuned else 0)
+                and subject['outbox_wake_delay_ms'] == (25 if tuned or (mixed and second) else 0)
                 and subject['background_order_flags'] == cloud_background.settings(low_overhead), 'Unverified checkout profile')
         if wallet:
             require(subject['prepared_wallet'] == (sales or ledger or serving or second) and subject['await_delivery'] and subject['coupon_trial']
                     and not subject['creation_pair'], 'Inconsistent wallet settings')
+        if mixed:
+            require(subject['mixed_ack'] is second and subject['payment_priority'] == 'off', 'Unexpected outbox layout')
         if binding:
             require(subject['combined_binding'] is (quoting or second), 'Unexpected binding comparison configuration')
         if quoting:
@@ -694,7 +715,7 @@ def compare_profiles(control, candidate):
         if signal:
             require(subject['first_signal'] is second, 'Incorrect signal assignment')
         if pacing:
-            require(subject['retry_pacing'] == ('earlier' if signal or (second and not protect) else 'control')
+            require(subject['retry_pacing'] == ('earlier' if signal or (second and not (protect or mixed)) else 'control')
                     and subject['first_coupon_read_ms'] == 400, 'Unexpected retry plan')
         if budget:
             require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
@@ -737,7 +758,10 @@ def compare_profiles(control, candidate):
                 verify_first_signal(b, True)
             if pacing:
                 verify_retry_times(a, signal)
-                verify_retry_times(b, not protect)
+                verify_retry_times(b, not (protect or mixed))
+            if mixed:
+                require(a['mixed_outbox'] == verify_mixed_ack(a, False) and b['mixed_outbox'] == verify_mixed_ack(b, True),
+                        'Inconsistent mixed outbox comparison')
             if protect:
                 require(a['intake_impact'] == intake_impact(a, False) and b['intake_impact'] == intake_impact(b, True),
                         'Inconsistent payment priority evidence')
@@ -811,7 +835,8 @@ class PathRunner(lab.Runner):
         self.query_trial = experiment == 'checkout-query'
         self.signal_trial = experiment == 'checkout-signal'
         self.protection_trial = experiment == 'checkout-protect'
-        self.pacing_trial = self.signal_trial or self.protection_trial or experiment == 'checkout-recheck'
+        self.mix_trial = experiment == 'checkout-relay'
+        self.pacing_trial = self.signal_trial or self.protection_trial or self.mix_trial or experiment == 'checkout-recheck'
         self.quote_trial = self.pacing_trial or experiment == 'checkout-quote'
         self.previous_quote_lookup = None
         self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
@@ -829,7 +854,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal', 'checkout-protect')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal', 'checkout-protect', 'checkout-relay')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -874,7 +899,7 @@ class PathRunner(lab.Runner):
         if self.signal_trial:
             self.data['first_signal'] = lab.SECOND_STACK
         if self.pacing_trial:
-            earlier = self.signal_trial or (lab.SECOND_STACK and not self.protection_trial)
+            earlier = self.signal_trial or (lab.SECOND_STACK and not (self.protection_trial or self.mix_trial))
             self.data['retry_pacing'] = 'earlier' if earlier else 'control'
         if self.quote_trial:
             self.data['quote_context'] = self.pacing_trial or lab.SECOND_STACK
@@ -888,6 +913,9 @@ class PathRunner(lab.Runner):
         if self.profile_trial:
             self.data.update(optimized_pricing=tuned, outbox_wake_delay_ms=25 if tuned else 0,
                              merchant_batch_limit=16 if tuned else 8)
+        if self.mix_trial:
+            self.data['mixed_ack'] = lab.SECOND_STACK
+            self.data['outbox_wake_delay_ms'] = 25 if lab.SECOND_STACK else 0
         if self.dispatch_trial:
             self.data['capture_linger_ms'] = 48 if lab.SECOND_STACK else 1
         if self.background:
@@ -925,6 +953,8 @@ class PathRunner(lab.Runner):
         options = super().service_options(service, name, port)
         if self.quote_trial and service in ('coupon', 'seckill'):
             options.append('--mall.checkout.quote-context.enabled=' + str(self.data['quote_context']).lower())
+        if self.mix_trial and service == 'order':
+            options.append('--mall.order.outbox-combined-ack=' + str(self.data['mixed_ack']).lower())
         if self.signal_trial and service == 'seckill':
             options.extend(['--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100'])
         if self.data['order_wait_trial'] and service == 'seckill':
@@ -1098,6 +1128,8 @@ class PathRunner(lab.Runner):
             return {}
         self.fetch_times.append(time.monotonic())
         counts = cloud_background.counters(payload)
+        if self.mix_trial:
+            counts.update(mixed_ack_counts(payload, self.data['mixed_ack']))
         if self.capture_trial:
             counts.update(capture_counters(payload, self.data['guarded_batches']))
         return counts
@@ -1173,6 +1205,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.mix_trial:
+            row['mixed_outbox'] = verify_mixed_ack(row, self.data['mixed_ack'])
         if self.signal_trial:
             verify_first_signal(row, self.data['first_signal'])
         if self.pacing_trial:

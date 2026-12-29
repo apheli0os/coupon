@@ -90,6 +90,27 @@ public interface SeckillOrderMapper extends BaseMapper<SeckillOrder> {
     @Select("SELECT order_id FROM seckill_order WHERE event_flags=#{flags} ORDER BY order_id DESC LIMIT 1")
     String lastPendingOrder(int flags);
 
+    record EventAck(String orderId, long userId, int eventFlags) {
+        public EventAck {
+            if (orderId == null || orderId.isBlank() || userId <= 0 || eventFlags < 1 || eventFlags > 7) {
+                throw new IllegalArgumentException("Invalid order event acknowledgment");
+            }
+        }
+    }
+
+    @Select("<script>SELECT order_id AS orderId, user_id AS userId, event_flags AS eventFlags "
+            + "FROM seckill_order FORCE INDEX (PRIMARY) WHERE event_flags != 0 AND " + PAYMENT_BATCH_KEYS
+            + "ORDER BY order_id FOR UPDATE SKIP LOCKED</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
+    List<SeckillOrder> lockPendingEventOwners(@Param("orders") List<EventAck> orders);
+
+    @Update("<script>UPDATE seckill_order SET event_flags = event_flags - (event_flags &amp; CASE "
+            + "<foreach collection='orders' item='row' separator=' '>"
+            + "WHEN user_id = #{row.userId} AND CAST(order_id AS BINARY) = CAST(#{row.orderId} AS BINARY) "
+            + "THEN #{row.eventFlags} </foreach> ELSE 0 END) WHERE " + PAYMENT_BATCH_KEYS + "</script>")
+    @Lang(CheckoutBatchLanguageDriver.class)
+    int acknowledgeEventMasks(@Param("orders") List<EventAck> orders);
+
     @Select("<script>SELECT order_id, user_id FROM seckill_order "
             + "WHERE (event_flags &amp; #{flag}) != 0 AND " + PAYMENT_BATCH_KEYS
             + "ORDER BY order_id FOR UPDATE SKIP LOCKED</script>")

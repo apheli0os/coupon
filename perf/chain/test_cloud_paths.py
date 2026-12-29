@@ -720,6 +720,34 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_event_relay_pair_preserves_delivery_and_measures_commits_per_stack(self):
+        control = self.runner('gateway', 'checkout-relay', False)
+        candidate = self.runner('gateway', 'checkout-relay', True)
+        self.assertEqual(control.schedule(), candidate.schedule())
+        self.assertEqual(control.driver_environment(), candidate.driver_environment())
+        for runner, enabled in ((control, False), (candidate, True)):
+            self.assertIs(runner.data['mixed_ack'], enabled)
+            self.assertEqual('off', runner.data['payment_priority'])
+            self.assertEqual(25 if enabled else 0, runner.data['outbox_wake_delay_ms'])
+            self.assertEqual('control', runner.data['retry_pacing'])
+            self.assertIn('--mall.order.outbox-combined-ack=' + str(enabled).lower(),
+                          runner.service_options('order', 'order', runner.ports['order']))
+            self.assertIn('--mall.order.outbox-wake-delay-ms=' + ('25' if enabled else '0'),
+                          lab.pricing_flags('order', runner.data['workload'], profile=runner.data))
+        payload = 'mall_order_outbox_combined_enabled 1'
+        for key, value in (('rounds', 2), ('groups', 5), ('rows', 14)):
+            payload += f'\nmall_order_outbox_combined_{key}_total {value}'
+        delta = paths.mixed_ack_counts(payload, True)
+        row = dict(delta=delta, timers=dict(order={'mall_order_db_connection_commit:outbox:ok': dict(count=9)}))
+        self.assertEqual(dict(rounds=2, groups=5, affected=14, commits=9), paths.verify_mixed_ack(row, True))
+        with self.assertRaises(RuntimeError):
+            paths.mixed_ack_counts(payload, False)
+        with self.assertRaises(RuntimeError):
+            paths.verify_mixed_ack(row, False)
+        for bad in (dict(delta, mixed_ack_rows=129), dict(delta, mixed_ack_groups=3), dict(delta, mixed_ack_rounds=-1)):
+            with self.assertRaises(RuntimeError):
+                paths.verify_mixed_ack(dict(row, delta=bad), True)
+
     def test_payment_priority_keeps_the_same_protected_checkout_in_both_stacks(self):
         left = self.runner('gateway', 'checkout-protect', False)
         right = self.runner('gateway', 'checkout-protect', True)

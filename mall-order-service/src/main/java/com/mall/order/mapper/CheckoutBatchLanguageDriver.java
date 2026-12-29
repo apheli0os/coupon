@@ -20,7 +20,7 @@ import java.util.Set;
 
 public final class CheckoutBatchLanguageDriver extends XMLLanguageDriver {
     private static final int CACHE_LIMIT = 64;
-    private static final Set<String> FIELDS = Set.of("userId", "orderId", "capturedAmount", "capturedAt", "couponId");
+    private static final Set<String> FIELDS = Set.of("userId", "orderId", "capturedAmount", "capturedAt", "couponId", "eventFlags");
 
     @Override
     public SqlSource createSqlSource(Configuration configuration, String script, Class<?> type) {
@@ -66,7 +66,7 @@ public final class CheckoutBatchLanguageDriver extends XMLLanguageDriver {
     private static Plan compile(SqlSource source, String collection, int size) {
         var slots = new ArrayList<Slot>(size);
         for (int i = 0; i < size; i++) {
-            slots.add(new Slot(i, 0L, "", BigDecimal.ZERO, LocalDateTime.MIN, 0L));
+            slots.add(new Slot(i, 0L, "", BigDecimal.ZERO, LocalDateTime.MIN, 0L, 0));
         }
         BoundSql template = source.getBoundSql(Map.of(collection, slots));
         var bindings = new ArrayList<Binding>();
@@ -89,7 +89,8 @@ public final class CheckoutBatchLanguageDriver extends XMLLanguageDriver {
         return new Plan(template.getSql(), List.copyOf(template.getParameterMappings()), List.copyOf(bindings));
     }
 
-    private record Slot(int index, long userId, String orderId, BigDecimal capturedAmount, LocalDateTime capturedAt, Long couponId) { }
+    private record Slot(int index, long userId, String orderId, BigDecimal capturedAmount,
+                        LocalDateTime capturedAt, Long couponId, Integer eventFlags) { }
 
     private record Binding(String name, int index) { }
 

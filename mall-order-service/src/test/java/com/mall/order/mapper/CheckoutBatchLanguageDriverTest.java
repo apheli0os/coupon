@@ -77,7 +77,7 @@ class CheckoutBatchLanguageDriverTest {
                 }
             }
         }
-        assertEquals(13, compared);
+        assertEquals(15, compared);
     }
 
     @Test
@@ -131,7 +131,9 @@ class CheckoutBatchLanguageDriverTest {
         for (int i = 0; i < count; i++) {
             long buyer = flag * 1000L + i;
             String id = "order'" + (i % 2 == 0 ? "X" : "x") + (i / 2) + "-" + flag;
-            if (method.equals("lockAcknowledgeableEvents") || method.equals("acknowledgeEvents")) {
+            if (method.equals("acknowledgeEventMasks") || method.equals("lockPendingEventOwners")) {
+                rows.add(new SeckillOrderMapper.EventAck(id, buyer, 1 + (i + flag) % 5));
+            } else if (method.equals("lockAcknowledgeableEvents") || method.equals("acknowledgeEvents")) {
                 var order = new SeckillOrder();
                 order.setUserId(buyer);
                 order.setOrderId(id);

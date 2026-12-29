@@ -285,6 +285,86 @@ class OrderEventRelayTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void mixedAcknowledgmentsPreserveConcurrentBitsAndSkipBusyOrAlreadyClearedOwners() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32);
+        var registry = new SimpleMeterRegistry();
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment()
+                .withProperty("mall.order.outbox-combined-ack", "true"));
+        relay.bindMeters(registry);
+        try {
+            when(mapper.pendingEventWindow(512)).thenReturn(List.of(order(1, 1), order(2, 2), order(3, 3), order(4, 5)));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            var foreign = order(2, 2);
+            foreign.setUserId(99L);
+            when(mapper.lockPendingEventOwners(any())).thenReturn(List.of(order(1, 3), foreign, order(3, 3), order(4, 4)));
+            when(mapper.acknowledgeEventMasks(any())).thenReturn(3);
+            relay.publishPending();
+            verify(mapper).acknowledgeEventMasks(List.of(
+                    new SeckillOrderMapper.EventAck("0001", 1, 1),
+                    new SeckillOrderMapper.EventAck("0003", 3, 3),
+                    new SeckillOrderMapper.EventAck("0004", 4, 4)));
+            assertEquals(1, registry.get("mall.order.outbox.combined.rounds").functionCounter().count());
+            assertEquals(6, registry.get("mall.order.outbox.combined.groups").functionCounter().count());
+            assertEquals(3, registry.get("mall.order.outbox.combined.rows").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void partialKafkaConfirmationOnlyClearsDeliveredBitsAndPartialSqlWritesAreRetried() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32);
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment()
+                .withProperty("mall.order.outbox-combined-ack", "true"));
+        try {
+            when(mapper.pendingEventWindow(512)).thenReturn(List.of(order(1, 2), order(2, 3)));
+            when(mapper.pendingEvents(2, null, null, 512)).thenReturn(List.of(order(1, 2)));
+            when(mapper.pendingEvents(3, null, null, 512)).thenReturn(List.of(order(2, 3)));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            var lost = CompletableFuture.<SendResult<String, Object>>failedFuture(new IllegalStateException("unconfirmed"));
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), any(String.class), any())).thenReturn(lost);
+            when(mapper.lockPendingEventOwners(any())).thenReturn(List.of(order(1, 2), order(2, 3)));
+            var expected = List.of(new SeckillOrderMapper.EventAck("0001", 1, 2),
+                    new SeckillOrderMapper.EventAck("0002", 2, 2));
+            when(mapper.acknowledgeEventMasks(expected)).thenReturn(1, 2);
+            assertThrows(IllegalStateException.class, relay::publishPending);
+            relay.publishPending();
+            verify(mapper).pendingEvents(3, null, null, 512);
+            verify(mapper, times(2)).acknowledgeEventMasks(expected);
+        } finally {
+            relay.destroy();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void groupedAcknowledgmentsAreDisabledOnShards() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32);
+        var env = new org.springframework.mock.env.MockEnvironment().withProperty("mall.order.outbox-combined-ack", "true");
+        env.setActiveProfiles("sharding");
+        relay.configureAcknowledgments(env);
+        try {
+            when(mapper.pendingEventWindow(512)).thenReturn(List.of(order(1, 3)));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            relay.publishPending();
+            verify(mapper, never()).lockPendingEventOwners(any());
+            verify(mapper).lockAcknowledgeableEvents(eq(1), any());
+            verify(mapper).lockAcknowledgeableEvents(eq(2), any());
+        } finally {
+            relay.destroy();
+        }
+    }
+
     private static SeckillOrder order(int id, int flags) {
         var row = new SeckillOrder();
         row.setOrderId("%04d".formatted(id));

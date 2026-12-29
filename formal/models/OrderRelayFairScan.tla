@@ -89,6 +89,10 @@ SweepOwnsScope == scanning /\ rounds < MaxRounds => scope # "idle"
 BoundedRounds == rounds \in 0..MaxRounds
 BlockedCursor == blocked => after # 0 /\ through # 0
 WindowPreservesProgress == Page = FairPage
+MixedOwnerScope ==
+    [][acknowledged' # acknowledged =>
+        /\ acknowledged' \ acknowledged \subseteq Sent
+        /\ \A row \in acknowledged' \ acknowledged : BuyerOrder[row] \in SentKeys /\ row \notin locked]_vars
 ExactOwnerAcknowledgment == Ackable \subseteq Sent
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
 SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}

@@ -1757,6 +1757,53 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void mixedOutboxAcknowledgmentsRejectAliasesSkipBusyRowsAndPreserveUnsentEvents() throws Exception {
+        var first = new Delivery(945101L, "ack-A");
+        var second = new Delivery(945102L, "ack-B");
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            transactions.executeWithoutResult(tx -> {
+                tx.setRollbackOnly();
+                insertBatchPaymentOrder(first, 94511, BigDecimal.TEN, BigDecimal.TEN);
+                insertBatchPaymentOrder(second, 94512, BigDecimal.TEN, BigDecimal.TEN);
+                jdbcTemplate.update("UPDATE seckill_order SET event_flags=3 WHERE order_id=?", first.orderId());
+                jdbcTemplate.update("UPDATE seckill_order SET event_flags=5 WHERE order_id=?", second.orderId());
+                var targets = List.of(new SeckillOrderMapper.EventAck(first.orderId(), first.userId(), 1),
+                        new SeckillOrderMapper.EventAck(second.orderId(), second.userId(), 5));
+                var other = List.of(new SeckillOrderMapper.EventAck("ack-a", first.userId(), 2),
+                        new SeckillOrderMapper.EventAck(second.orderId(), first.userId(), 5));
+                assertTrue(orderMapper.lockPendingEventOwners(other).isEmpty());
+                assertEquals(0, orderMapper.acknowledgeEventMasks(other));
+                var rows = orderMapper.lockPendingEventOwners(targets);
+                assertEquals(2, rows.size());
+                assertEquals(3, rows.get(0).getEventFlags());
+                assertEquals(5, rows.get(1).getEventFlags());
+                var future = pool.submit(() -> transactions.execute(inner -> orderMapper.lockPendingEventOwners(targets)));
+                try {
+                    assertTrue(future.get(5, TimeUnit.SECONDS).isEmpty());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                } catch (ExecutionException | java.util.concurrent.TimeoutException failure) {
+                    throw new IllegalStateException(failure);
+                }
+                assertEquals(2, orderMapper.acknowledgeEventMasks(targets));
+                assertEquals(2, orderMapper.findOwned(first.orderId(), first.userId()).getEventFlags());
+                assertEquals(0, orderMapper.findOwned(second.orderId(), second.userId()).getEventFlags());
+                var stillPending = orderMapper.lockPendingEventOwners(targets);
+                assertEquals(1, stillPending.size());
+                assertEquals(first.orderId(), stillPending.get(0).getOrderId());
+                assertEquals(2, stillPending.get(0).getEventFlags());
+            });
+            assertNull(orderMapper.findOwned(first.orderId(), first.userId()));
+            assertNull(orderMapper.findOwned(second.orderId(), second.userId()));
+        } finally {
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void guardedCouponUpdateObservesConcurrentChargeAndRefusesAWrongOwnerAndExpiredOrder() throws Exception {
         var order = new Delivery(910457L, "guarded-bind-existing-charge");
         var accepted = new Delivery(910458L, "guarded-bind-open");

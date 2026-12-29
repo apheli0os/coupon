@@ -5,13 +5,17 @@ import com.mall.common.message.OrderPaidMessage;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.SeckillOrderMapper;
+import com.mall.order.mapper.SeckillOrderMapper.EventAck;
+import com.mall.order.service.OrderShardRouting;
 import com.mall.order.service.OrderDbCategory;
 import com.mall.order.service.OrderDbContext;
+import io.micrometer.core.instrument.FunctionCounter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -28,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
 
 @Slf4j
 @Component
@@ -40,6 +45,10 @@ public final class OrderEventRelay implements DisposableBean {
     private final int maxRounds;
     private final boolean skipLocked;
     private final long wakeDelayMs;
+    private volatile boolean combinedAck;
+    private final LongAdder mixedRounds = new LongAdder();
+    private final LongAdder mixedGroups = new LongAdder();
+    private final LongAdder mixedRows = new LongAdder();
     private final Map<Integer, Cursor> cursors = new HashMap<>();
     private final Set<Integer> blockedSweeps = new HashSet<>();
     private final AtomicBoolean wakeScheduled = new AtomicBoolean();
@@ -122,10 +131,20 @@ public final class OrderEventRelay implements DisposableBean {
         this.dbContext = dbContext;
     }
 
+    @Autowired
+    void configureAcknowledgments(Environment environment) {
+        combinedAck = skipLocked && !OrderShardRouting.sharded(environment)
+                && environment.getProperty("mall.order.outbox-combined-ack", Boolean.class, false);
+    }
+
     @Autowired(required = false)
     void bindMeters(MeterRegistry registry) {
         if (registry != null) {
             registry.gauge("mall.order.outbox.wake_delay_ms", this, relay -> relay.wakeDelayMs);
+            registry.gauge("mall.order.outbox.combined.enabled", this, relay -> relay.combinedAck ? 1 : 0);
+            FunctionCounter.builder("mall.order.outbox.combined.rounds", mixedRounds, LongAdder::sum).register(registry);
+            FunctionCounter.builder("mall.order.outbox.combined.groups", mixedGroups, LongAdder::sum).register(registry);
+            FunctionCounter.builder("mall.order.outbox.combined.rows", mixedRows, LongAdder::sum).register(registry);
         }
     }
 
@@ -229,7 +248,9 @@ public final class OrderEventRelay implements DisposableBean {
                 blockedSweeps.add(item.flags());
             }
         }
-        if (!acknowledgments.isEmpty()) {
+        if (combinedAck && canCombine(acknowledgments)) {
+            acknowledgeTogether(acknowledgments);
+        } else if (!acknowledgments.isEmpty()) {
             transactions.executeWithoutResult(status -> {
                 for (var ack : acknowledgments) {
                     List<SeckillOrder> target = skipLocked
@@ -252,6 +273,71 @@ public final class OrderEventRelay implements DisposableBean {
             }
         }
         return next;
+    }
+
+    private record Owner(String orderId, long userId) { }
+
+    private static boolean canCombine(List<PendingAck> groups) {
+        if (groups.size() < 2) {
+            return false;
+        }
+        int count = 0;
+        for (var group : groups) {
+            for (var row : group.rows()) {
+                if (++count > 64 || row.getUserId() == null || row.getUserId() <= 0
+                        || row.getOrderId() == null || row.getOrderId().isBlank()) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void acknowledgeTogether(List<PendingAck> groups) {
+        var confirmed = new HashMap<Owner, Integer>();
+        for (var group : groups) {
+            for (var order : group.rows()) {
+                var owner = new Owner(order.getOrderId(), order.getUserId());
+                confirmed.merge(owner, group.flag(), (a, b) -> a | b);
+            }
+        }
+        var requested = confirmed.entrySet().stream()
+                .map(e -> new EventAck(e.getKey().orderId(), e.getKey().userId(), e.getValue())).toList();
+        var written = transactions.execute(status -> {
+            var available = orders.lockPendingEventOwners(requested);
+            var clearing = new HashMap<Owner, Integer>();
+            var rows = new ArrayList<EventAck>(available.size());
+            for (var order : available) {
+                var owner = new Owner(order.getOrderId(), order.getUserId());
+                int bits = confirmed.getOrDefault(owner, 0) & order.getEventFlags();
+                if (bits == 0) {
+                    continue;
+                }
+                if (clearing.putIfAbsent(owner, bits) != null) {
+                    throw new IllegalStateException("Duplicate acknowledgment owner");
+                }
+                rows.add(new EventAck(owner.orderId(), owner.userId(), bits));
+            }
+            if (!rows.isEmpty() && orders.acknowledgeEventMasks(rows) != rows.size()) {
+                throw new IllegalStateException("Incomplete order event acknowledgment");
+            }
+            return clearing;
+        });
+        if (written == null) {
+            throw new IllegalStateException("Unconfirmed order event acknowledgment");
+        }
+        for (var group : groups) {
+            for (var order : group.rows()) {
+                var owner = new Owner(order.getOrderId(), order.getUserId());
+                if ((written.getOrDefault(owner, 0) & group.flag()) == 0) {
+                    blockedSweeps.add(group.flags());
+                    break;
+                }
+            }
+        }
+        mixedRounds.increment();
+        mixedGroups.add(groups.size());
+        mixedRows.add(written.size());
     }
 
     private List<SeckillOrder> nextPage(int flags) {
