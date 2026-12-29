@@ -26,7 +26,7 @@ on:
         required: false
       issuer_control:
         type: choice
-        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'async']
+        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'async']
         default: 'none'
         required: false
       issuer_buckets:
@@ -430,7 +430,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure reference on a fresh stack on the same runner
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first') }}
         env:
           CHECKOUT_SECOND_STACK: 'true'
           ISSUER_TARGET: ${{ inputs.issuer_target }}
@@ -447,7 +447,7 @@ jobs:
           python3 -B perf/chain/check_issuer_pair.py before
           python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_PROFILE#*x}" --fast-batch "${ISSUER_PROFILE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
       - name: Check and publish reference evidence
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first') }}
         env:
           ISSUER_TARGET: ${{ inputs.issuer_target }}
           ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
@@ -456,7 +456,7 @@ jobs:
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: python3 -B perf/chain/check_issuer_pair.py after
       - name: Store separate reference
-        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session') }}
+        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first') }}
         uses: actions/upload-artifact@v6
         with:
           name: checkout-reference-${{ inputs.issuer_target }}-${{ github.run_attempt }}

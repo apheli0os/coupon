@@ -8,9 +8,9 @@ Members(s) == {s[i] : i \in DOMAIN s}
 Keys(S) == {Key(i) : i \in S}
 
 VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads
-VARIABLE window, limit, peak, verified, threshold
+VARIABLE window, limit, peak, verified, threshold, collectFirst
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
-vars == <<work, window, limit, peak, verified, threshold>>
+vars == <<work, window, limit, peak, verified, threshold, collectFirst>>
 WakeAt == IF limit <= threshold THEN limit ELSE threshold
 Candidate(queueAtRead, taken, finished, sameTemplate) ==
     IF finished /\ sameTemplate /\ queueAtRead = taken /\ Len(taken) = BatchSize
@@ -30,6 +30,7 @@ Init ==
   /\ verified = [s \in Keys(Requests) |-> 0]
   /\ peak = 0
   /\ limit \in BatchSize..MaxInflight
+  /\ collectFirst \in BOOLEAN
   /\ threshold \in 2..MaxInflight
   /\ window = "idle"
   /\ queue = <<>> /\ batch = <<>> /\ resolved = {} /\ withdrawn = {} /\ creators = {}
@@ -165,7 +166,7 @@ Drain ==
 
 OpenWindow ==
   /\ window = "idle" /\ Len(batch) = 0
-  /\ Len(queue) >= 2 /\ Len(queue) < WakeAt /\ Cardinality(Inflight) < MaxInflight
+  /\ Len(queue) >= (IF collectFirst THEN 1 ELSE 2) /\ Len(queue) < WakeAt /\ Cardinality(Inflight) < MaxInflight
   /\ window' = "collect"
   /\ UNCHANGED work
 
@@ -199,7 +200,7 @@ Next ==
        ELSE IF s \in running THEN verified[s]
        ELSE IF s \in prefetched' \cup shardReads' THEN CHOOSE c \in creators' : Key(c) = s
        ELSE 0]
-  /\ UNCHANGED <<limit, threshold>>
+  /\ UNCHANGED <<limit, threshold, collectFirst>>
   /\ peak' = IF Cardinality(Inflight') > peak THEN Cardinality(Inflight') ELSE peak
 
 ScopedSnapshots ==
@@ -219,7 +220,10 @@ AdmissionHighWater == Cardinality(Inflight) <= peak /\ peak <= MaxInflight
 PeakTracksArrivals == [][peak' >= peak /\ (peak' > peak => Inflight' \ Inflight # {})]_vars
 
 RequiresSameLaneDemand ==
-  [][window = "idle" /\ window' = "collect" => Len(queue) >= 2 /\ Len(queue) < WakeAt]_vars
+  [][window = "idle" /\ window' = "collect" =>
+       /\ Len(queue) > 0 /\ Len(queue) < WakeAt
+       /\ (Len(queue) = 1 => collectFirst)
+       /\ Cardinality(Inflight) < MaxInflight]_vars
 
 WindowBound ==
   /\ WakeAt <= limit /\ WakeAt <= MaxInflight /\ WakeAt >= 2

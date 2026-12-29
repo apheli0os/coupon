@@ -43,9 +43,18 @@ Init ==
 BucketBuyers(b) == {u \in Buyers : BucketOf(u) = b}
 Remaining(b) == quota[b] - issued[b]
 
+CollectPeers(leader, waiting) == {leader} \cup (waiting \cap BucketBuyers(BucketOf(leader)))
+FirstRequestIsolation ==
+    \A leader \in Buyers, waiting \in SUBSET Buyers :
+        LET batch == CollectPeers(leader, waiting)
+        IN /\ leader \in batch
+           /\ batch \subseteq BucketBuyers(BucketOf(leader))
+           /\ (batch = {leader} <=> (waiting \ {leader}) \cap BucketBuyers(BucketOf(leader)) = {})
+ASSUME FirstRequestIsolation
+
 AdmitBatch(b, group) ==
     /\ group \subseteq BucketBuyers(b)
-    /\ group # {}
+    /\ \E leader \in group : group = CollectPeers(leader, group \ {leader})
     /\ LET k == Cardinality(group)
            rem == Remaining(b)
            n == IF rem >= k THEN k ELSE rem IN

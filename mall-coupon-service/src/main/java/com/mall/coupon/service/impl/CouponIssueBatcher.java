@@ -38,6 +38,7 @@ public final class CouponIssueBatcher {
     private CouponAdmissionReadAhead readAhead;
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
+    private volatile boolean collectFirst;
     private int inflight;
     private int peakInflight;
 
@@ -84,6 +85,13 @@ public final class CouponIssueBatcher {
             throw new IllegalArgumentException("mall.coupon.issue.bucket-count must be 1, 2, 4, 8, or 16");
         }
         this.bucketCount = bucketCount;
+    }
+
+    @Autowired
+    void configureFirstRequest(@Value("${mall.coupon.issue.collect-first:false}") boolean enabled,
+                               MeterRegistry registry) {
+        collectFirst = enabled;
+        registry.gauge("mall.coupon.issue.batch.collect.first", this, batcher -> batcher.collectFirst ? 1 : 0);
     }
 
     @Autowired
@@ -312,7 +320,8 @@ public final class CouponIssueBatcher {
 
     private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
         int size = lanes.get(key).size();
-        if (size < 2 || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
+        boolean waitForPeer = collectFirst && bucketCount > 1 && leader.promise == null;
+        if ((!waitForPeer && size < 2) || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
             return null;
         }
         leader.filled = new CountDownLatch(1);

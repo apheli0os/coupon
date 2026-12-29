@@ -207,6 +207,21 @@ class ThreadComparisonTest(unittest.TestCase):
                 arms.append([f for f in flags if not f.startswith(prefix)])
         self.assertEqual(*arms)
 
+    def test_first_request_control_requires_striped_lanes_and_a_deadline(self):
+        env = dict(ISSUER_CONTROL='first', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                with self.assertRaises(RuntimeError):
+                    driver.configure_target(subject, 1600, 0)
+                with patch.dict(driver.os.environ, ISSUER_BUCKETS='1'), self.assertRaises(RuntimeError):
+                    driver.configure_target(subject, 1600, 12)
+                driver.configure_target(subject, 1600, 12)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertIn('--mall.coupon.issue.collect-first=' + str(not reference).lower(), flags)
+                self.assertNotIn('issuer_local_session', subject.data)
+
     def test_block_control_changes_only_coupon_partition_routing(self):
         env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
         arms = []

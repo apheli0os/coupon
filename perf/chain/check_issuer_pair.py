@@ -10,7 +10,7 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first'), 'Unknown paired measurement')
     if comparison in ('templates', 'wallet'):
         require(target == 1600 and wait == 12 and profile == '64x256' and buckets == 2 and
                 data.get('template_count') == (10 if reference or comparison == 'wallet' else 1), 'Wrong active template layout')
@@ -18,6 +18,12 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             require(data.get('combine_wallets') is (not reference), 'Wrong wallet grouping arm')
     else:
         require('template_count' not in data, 'Unexpected template diagnostic')
+    if comparison == 'first':
+        require(buckets == 2 and wait == 12 and data.get('issuer_collect_first') is (not reference)
+                and data.get('observed_collect_first') is (not reference), 'Wrong first request policy')
+    else:
+        require('issuer_collect_first' not in data and 'observed_collect_first' not in data,
+                'Unexpected first request policy')
     if comparison == 'session':
         require(data.get('issuer_local_session') is (not reference), 'Wrong JDBC session arm')
     else:

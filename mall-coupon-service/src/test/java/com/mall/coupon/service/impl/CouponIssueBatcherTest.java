@@ -350,6 +350,45 @@ class CouponIssueBatcherTest {
     }
 
     @Test
+    void stripedFirstRequestCanJoinItsReplayBeforeAdmission() throws Exception {
+        var target = controlledWindow(batcher);
+        target.configureBucketCount(2);
+        target.configureLinger(12, registry);
+        target.configureFirstRequest(true, registry);
+        doAnswer(call -> {
+            entered.countDown();
+            return call.getArgument(0, CountDownLatch.class).await(5, TimeUnit.SECONDS);
+        }).when(target).awaitFill(any(), anyLong());
+        var first = enqueueReplay(target);
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        var replay = enqueueReplay(target);
+        assertEquals(accepted(3), first.get(5, TimeUnit.SECONDS));
+        assertEquals(new Acceptance(accepted(3).issue(), false), replay.get(5, TimeUnit.SECONDS));
+        verify(metrics).observeBatchWait(eq("linger_target"), anyLong());
+        verify(ledger, never()).acceptBucket(eq(44L), eq(1), any());
+        assertEquals(0, target.activeLaneCount());
+        assertEquals(0, target.inflight());
+    }
+
+    @Test
+    void firstRequestDeadlineAndLedgerFailureReleaseTheLane() throws Exception {
+        var target = spy(batcher);
+        target.configureBucketCount(2);
+        target.configureLinger(12, registry);
+        target.configureFirstRequest(true, registry);
+        doAnswer(call -> TimeUnit.MILLISECONDS.toNanos(12)).when(target).remainingBudget(anyLong());
+        doAnswer(call -> false).when(target).awaitFill(any(), anyLong());
+        when(ledger.acceptBucket(eq(44L), eq(1), any()))
+                .thenThrow(new IllegalStateException()).thenReturn(accepted(3));
+        assertThrows(IllegalStateException.class, () -> target.accept(44, 3, "C", CouponClaimThrottledException::new));
+        assertEquals(0, target.inflight());
+        assertEquals(accepted(3), target.accept(44, 3, "C", CouponClaimThrottledException::new));
+        verify(metrics, times(2)).observeBatchWait(eq("linger_deadline"), anyLong());
+        assertEquals(0, target.activeLaneCount());
+        assertEquals(1.0, registry.get("mall.coupon.issue.batch.collect.first").gauge().value());
+    }
+
+    @Test
     void wakesAtEightAndPreservesReceiptIdentityWhileAnotherTemplateProceeds() throws Exception {
         var target = controlledWindow();
         var collecting = new CountDownLatch(1);

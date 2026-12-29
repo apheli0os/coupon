@@ -265,7 +265,7 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
@@ -273,6 +273,9 @@ def configure_target(runner, target, wait):
         lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
         runner.data['burst_only'] = True
+    if comparison == 'first':
+        lab.require(buckets == 2 and wait == 12, 'First request measurement needs striped lanes and bounded waiting')
+        runner.data['issuer_collect_first'] = not lab.SECOND_STACK
     if comparison == 'session':
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in ('templates', 'wallet'):
@@ -802,6 +805,8 @@ class ThreadExperiment(claims.ClaimRunner):
                                 '--server.tomcat.accesslog.rotate=false',
                                 '--server.tomcat.accesslog.prefix=burst', '--server.tomcat.accesslog.suffix=.log',
                                 '--server.tomcat.accesslog.pattern=%{X-Bench-Index}i %{begin:msec}t %{end:msec}t %s'])
+            if 'issuer_collect_first' in self.data:
+                options.append('--mall.coupon.issue.collect-first=' + str(self.data['issuer_collect_first']).lower())
             if 'issuer_local_session' in self.data:
                 local = str(self.data['issuer_local_session']).lower()
                 options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
@@ -832,6 +837,10 @@ class ThreadExperiment(claims.ClaimRunner):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
             verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            if 'issuer_collect_first' in self.data:
+                actual = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
+                lab.require(actual == int(self.data['issuer_collect_first']), 'Unexpected first request policy')
+                self.data['observed_collect_first'] = bool(actual)
             counters.update(auth_counters(coupon, self.data['revocation_wait_us']))
             if 'combine_wallets' in self.data:
                 counters.update(wallet_group_counters(coupon, self.data['combine_wallets']))

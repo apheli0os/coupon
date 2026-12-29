@@ -72,6 +72,18 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'session evidence'):
             check_arm(self.data, *args, True, 'session')
 
+    def test_first_request_comparison_checks_the_runtime_gauge(self):
+        args = self.sha, 2250, 12, '64x256', False
+        self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2,
+                         assignment=[4, 4], issuer_collect_first=True)
+        self.data['stages'][0].update(delta=dict(issuer_routed=10, credit_single_sum=10, credit_mixed_sum=0))
+        for value in (False, None):
+            with self.assertRaisesRegex(ValueError, 'first request'):
+                check_arm(dict(self.data, observed_collect_first=value), *args, 'first', 2)
+        check_arm(dict(self.data, observed_collect_first=True), *args, 'first', 2)
+        with self.assertRaisesRegex(ValueError, 'first request'):
+            check_arm(self.data, *args, 'wake', 2)
+
     def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
         self.data.update(direct_batch=128)
         sample = self.data['stages'][0]
