@@ -22,7 +22,8 @@ def verify_curve(curve, n):
 class Recovery(merchant.MerchantDrain):
     def service_options(self, service, name, port):
         return super().service_options(service, name, port) + [
-            '--mall.local-payments.retry-ms=' + str(self.data['interval_ms'])]
+            '--mall.local-payments.retry-ms=' + str(self.data['interval_ms']),
+            '--mall.local-payments.recovery-pages=' + str(self.data['pages'])]
 
     def drain(self, start, n):
         self.phase(f'Recover {n} due charges')
@@ -64,11 +65,11 @@ class Recovery(merchant.MerchantDrain):
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.data.update(workload='component-recovery', scope='isolated-captured-retry', batch_limit=16,
-                         interval_ms=1000 if lab.SECOND_STACK else 5000, services=['order'])
+                         interval_ms=5000, pages=4 if lab.SECOND_STACK else 1, services=['order'])
         if lab.SECOND_STACK:
             previous = json.loads(lab.OUTPUT.read_text(encoding='utf8'))
             require(previous['revision'] == self.data['revision'] and previous['workload'] == self.data['workload']
-                    and previous['interval_ms'] == 5000 and previous['passed'], 'No exact recovery reference')
+                    and previous['interval_ms'] == 5000 and previous['pages'] == 1 and previous['passed'], 'No exact recovery reference')
             self.data['reference'] = previous
         self.dependencies()
         if lab.SECOND_STACK:
@@ -79,6 +80,8 @@ class Recovery(merchant.MerchantDrain):
                   50, 'No merchant workers')
         require(lab.value(lab.fetch(merchant.PORT, 'prometheus'), 'mall_order_payment_merchant_batch_limit') == 16,
                 'Merchant batch mismatch')
+        require(lab.value(lab.fetch(merchant.PORT, 'prometheus'), 'mall_order_recovery_payment_pages')
+                == self.data['pages'], 'Recovery page bound was not applied')
         self.prepare(FIRST, COUNT)
         self.drain(FIRST, LATE)
         self.drain(FIRST+LATE, COUNT-LATE)

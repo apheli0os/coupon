@@ -805,14 +805,16 @@ jobs:
               raise SystemExit("Order and settlement checks were incomplete")
           PY
       - name: Check receipt ownership, recovery or payment batch models
-        if: ${{ !cancelled() && (inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted' }}
+        if: ${{ !cancelled() && (matrix.mode == 'component-recovery' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') && runner.environment == 'github-hosted' }}
         run: |
           jar="$RUNNER_TEMP/checkout-tla2tools.jar"
           curl -fsSL --retry 2 https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$jar"
           echo "660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  $jar" | sha256sum --check
           cd formal/models
           models=(OrderShardBatchRouting OrderRelayFairScan SeckillProtocol)
-          if [[ "$SUITE" == checkout-capture ]]; then
+          if [[ "$SUITE" == component-recovery ]]; then
+            models=(PaymentRecoveryScan LocalChannelPayment)
+          elif [[ "$SUITE" == checkout-capture ]]; then
             models=(PaymentCaptureBatch OrderPaymentDeadline OrderShardBatchRouting)
           elif [[ "$SUITE" == checkout-sales ]]; then
             models=(SalesContributionLock SalesGroupProgress OrderCreationSignal)
