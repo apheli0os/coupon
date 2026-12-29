@@ -10,7 +10,7 @@ def require(valid, message):
 
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
-    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet'), 'Unknown paired measurement')
+    require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session'), 'Unknown paired measurement')
     if comparison in ('templates', 'wallet'):
         require(target == 1600 and wait == 12 and profile == '64x256' and buckets == 2 and
                 data.get('template_count') == (10 if reference or comparison == 'wallet' else 1), 'Wrong active template layout')
@@ -18,6 +18,10 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             require(data.get('combine_wallets') is (not reference), 'Wrong wallet grouping arm')
     else:
         require('template_count' not in data, 'Unexpected template diagnostic')
+    if comparison == 'session':
+        require(data.get('issuer_local_session') is (not reference), 'Wrong JDBC session arm')
+    else:
+        require('issuer_local_session' not in data, 'Unexpected JDBC session override')
     control = comparison if reference else 'none'
     require(buckets in (1, 2) and (comparison not in ('blocks', 'buckets', 'view') or buckets == 2)
             and data['buckets'] == (1 if control == 'buckets' else buckets), 'Unexpected coupon bucket count')
@@ -98,6 +102,11 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         require(row['client_limit'] == 1536 and row['endpoint_port'] == (24181 if reference else 23181)
                 and row['admission_before']['threads'] == row['admission_after']['threads'] == threads,
                 'Unexpected client or server limits')
+        if comparison == 'session' and n:
+            sql = row.get('sql', {})
+            commits = sql.get('mall_coupon:COMMIT:other', {}).get('count', 0)
+            reads = sql.get('mall_coupon:SELECT:session_readonly', {}).get('count', 0)
+            require(commits > 0 and (reads > 0 if reference else reads == 0), 'Missing JDBC session evidence')
         if comparison == 'revocation' and row.get('qualified'):
             checks = row['delta']
             require(checks['auth_keys'] == checks['auth_checks'] == checks['jwt_checks'] == n

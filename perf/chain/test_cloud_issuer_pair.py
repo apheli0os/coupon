@@ -49,6 +49,29 @@ class IssuerPairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'assignment'):
             check_arm(dict(self.data, assignment=[8]), *args, True, 'blocks', 2)
 
+    def test_session_pair_requires_transaction_and_session_evidence(self):
+        args = self.sha, 2250, 12, '64x256'
+        row = self.data['stages'][0]
+        self.data.update(issuer_local_session=True)
+        with self.assertRaisesRegex(ValueError, 'override'):
+            check_arm(self.data, *args, False)
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, False, 'session')
+        row['sql'] = {'mall_coupon:COMMIT:other': dict(count=3)}
+        check_arm(self.data, *args, False, 'session')
+        row['sql']['mall_coupon:SELECT:session_readonly'] = dict(count=3)
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, False, 'session')
+        row.update(endpoint_port=24181)
+        self.data.update(issuer_control='session', second_stack=True, variant='reference-2250')
+        with self.assertRaisesRegex(ValueError, 'session arm'):
+            check_arm(self.data, *args, True, 'session')
+        self.data.update(issuer_local_session=False)
+        check_arm(self.data, *args, True, 'session')
+        row['sql'].pop('mall_coupon:SELECT:session_readonly')
+        with self.assertRaisesRegex(ValueError, 'session evidence'):
+            check_arm(self.data, *args, True, 'session')
+
     def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
         self.data.update(direct_batch=128)
         sample = self.data['stages'][0]

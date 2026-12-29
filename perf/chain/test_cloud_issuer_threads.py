@@ -192,6 +192,21 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertIn(f'--mall.coupon.issue.bucket-count={expected}', flags)
                 self.assertIn('--spring.kafka.producer.compression-type=lz4', flags)
 
+    def test_session_control_changes_only_the_coupon_pool(self):
+        env = dict(ISSUER_CONTROL='session', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
+        prefix = '--spring.datasource.hikari.data-source-properties[useLocalSessionState]='
+        arms = []
+        for reference in (False, True):
+            with patch.object(driver.lab, 'SECOND_STACK', reference), patch.dict(driver.os.environ, env), patch.object(
+                    driver.os, 'sched_getaffinity', create=True, return_value=set(range(4))), driver.ExitStack() as stack:
+                subject = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(subject, 1600, 12)
+                flags = subject.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                self.assertEqual([f for f in flags if f.startswith(prefix)], [prefix + str(not reference).lower()])
+                self.assertFalse(any(f.startswith(prefix) for f in subject.service_options('order', 'order', 18083)))
+                arms.append([f for f in flags if not f.startswith(prefix)])
+        self.assertEqual(*arms)
+
     def test_block_control_changes_only_coupon_partition_routing(self):
         env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
         arms = []

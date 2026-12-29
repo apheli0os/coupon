@@ -265,7 +265,7 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet')
+    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session')
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
@@ -273,6 +273,8 @@ def configure_target(runner, target, wait):
         lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
         runner.data['burst_only'] = True
+    if comparison == 'session':
+        runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
@@ -800,6 +802,9 @@ class ThreadExperiment(claims.ClaimRunner):
                                 '--server.tomcat.accesslog.rotate=false',
                                 '--server.tomcat.accesslog.prefix=burst', '--server.tomcat.accesslog.suffix=.log',
                                 '--server.tomcat.accesslog.pattern=%{X-Bench-Index}i %{begin:msec}t %{end:msec}t %s'])
+            if 'issuer_local_session' in self.data:
+                local = str(self.data['issuer_local_session']).lower()
+                options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
             if 'combine_wallets' in self.data:
                 options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
