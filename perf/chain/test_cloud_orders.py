@@ -25,5 +25,16 @@ class DirectOrderTest(unittest.TestCase):
             duplicate = [rows[0], tuple(rows[0][i] if i == pos else v for i, v in enumerate(rows[1]))]
             self.assertFalse(orders.matches(duplicate, duplicate, 1, 2))
 
+    def test_exact_sku_closure_across_different_table_collations(self):
+        runner = object.__new__(orders.Orders)
+        runner.sql = MagicMock(return_value='2 7 10 3 10 1')
+        row = dict(activity='11', first=560000000, launched=7, planned=10)
+        self.assertTrue(runner.closing(row))
+        self.assertEqual(runner.sql.call_args.args[0].count("BINARY "), 3)
+        runner.sql.return_value = '2 7 10 2 10 1'
+        self.assertFalse(runner.closing(row))
+        with self.assertRaises(RuntimeError):
+            runner.closing(dict(row, activity='bad'))
+
     def test_schedule_has_bounded_independent_cohorts(self):
         self.assertLessEqual(max(rate*seconds for rate, seconds in orders.schedule()), 19200)

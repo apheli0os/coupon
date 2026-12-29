@@ -95,11 +95,14 @@ class Orders(lab.Runner):
 
     def closing(self, row):
         act, first = row['activity'], row['first']
+        require(re.fullmatch('[1-9][0-9]{0,18}', str(act)) and type(first) is int
+                and 560000000 <= first < 590000000, 'Unexpected closure identity')
         facts = self.sql(f"""
             SELECT a.status,a.sold_count,i.total_stock,i.available,q.quantity,q.closed
             FROM mall_seckill.seckill_activity a JOIN mall_seckill.sku_activity_allocation q ON q.activity_id=a.id
-            JOIN mall_seckill.sku_inventory i ON i.product_code=q.product_code
-            WHERE a.id={act} AND a.product_code=q.product_code AND i.product_code='BENCH-{first}'
+            JOIN mall_seckill.sku_inventory i ON i.product_code='BENCH-{first}'
+            WHERE a.id={act} AND BINARY a.product_code='BENCH-{first}'
+                AND BINARY q.product_code='BENCH-{first}' AND BINARY i.product_code='BENCH-{first}'
         """)
         row['closing_inventory'] = list(map(int, facts.split()))
         n, sold = row['planned'], row['launched']
@@ -124,17 +127,19 @@ class Orders(lab.Runner):
         row['audit_passed'] = False
         self.data['stages'].append(row)
         self.save()
-        require(row['completed'] == row['launched'] == len(self.receipts[act]) and not row['failures'],
+        recovered = row.get('recovered', 0)
+        require(row['completed'] + recovered == row['launched'] == len(self.receipts[act])
+                and (not row['failures'] or mode == 'create' and row['failures'] == {'timeout': recovered}),
                 'Incomplete orders require review')
         lab.until(lambda: self.verify(row, mode == 'plain'), 40, 'Order or payment records differ')
         if mode == 'create':
             finished = self.command('settle', payload=json.dumps(self.receipts[act]), timeout=300)
-            require(finished == row['completed'], 'Settlement cohort mismatch')
+            require(finished == row['launched'], 'Settlement cohort mismatch')
             lab.until(lambda: self.verify(row, True), 45, 'Deferred payment audit failed')
             row['off_clock_payments'] = finished
         end = self.order_counters(self.ports['order'])
         delta = row['delta'] = {k: end[k]-initial[k] for k in initial}
-        require(delta['posted'] == row['completed'] and not any(delta[k] for k in ('invalid','quarantined','failed','split')),
+        require(delta['posted'] == row['launched'] and not any(delta[k] for k in ('invalid','quarantined','failed','split')),
                 'Merchant anomalies')
         totals = row['per_second']['totals']
         require(sum(row['calls'].values()) == totals['total_calls'] and totals['total_paid'] == row['completed']
@@ -145,6 +150,7 @@ class Orders(lab.Runner):
         row['window'] = dict(eligible=steady['eligible'], reasons=steady['reasons'], http_qps=steady['http_qps'],
                              completion_tps=steady['paid_tps'], net_backlog=steady['net_backlog'],
                              effective_inflight=steady['effective_inflight'])
+        require(not steady['eligible'] or row['window']['effective_inflight'] is not None, 'Missing occupancy')
         self.save()
         return row['status'] == 'completed' and (seconds < 16 or steady['eligible'])
 

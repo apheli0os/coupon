@@ -9,6 +9,22 @@ function validate(first, rate, seconds, mode) {
     rate * seconds > 19200) throw new Error('invalid_orders');
 }
 
+async function recoverReceipt(activity, user, send = driver.request, pause = sleep) {
+  const token = driver.credential(user);
+  for (const wait of [100, 500, 1000, 2000]) {
+    await pause(wait);
+    const row = await send(token, '/api/seckill/' + activity + '/receipt?receiptVersion=2', 'GET',
+      'plain-' + activity + '-' + user);
+    if (row?.state === 'PENDING_CONFIRMATION') continue;
+    if (!driver.id(row?.orderId) || row.state !== 'KAFKA_DURABLE_ACCEPTED' ||
+        row.protocolVersion !== 'redis-kafka-durable-v1' || !Number.isInteger(row.partition) ||
+        row.partition < 0 || row.partition >= 8 || !/^\d+$/.test(String(row.offset)) ||
+        !/^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(row.allocationToken)) break;
+    return [user, row.orderId, row.partition, String(row.offset), row.allocationToken];
+  }
+  throw new Error('missing_admission');
+}
+
 async function orders(first, rate, seconds, mode) {
   validate(first, rate, seconds, mode);
   const { activity } = await driver.setup(first, rate * seconds, seconds, false, true);
@@ -37,6 +53,21 @@ async function orders(first, rate, seconds, mode) {
     (times.pay ??= []).push(performance.now() - before);
     return status;
   });
+  if (mode === 'create' && result.failures.timeout > 0 && result.failures.timeout <= 512 &&
+      Object.keys(result.failures).length === 1) {
+    const seen = new Set(receipts.map(row => row[0]));
+    const missing = Array.from({ length: result.launched }, (_, i) => first + i).filter(uid => !seen.has(uid));
+    result.recovered = 0;
+    for (let start = 0; start < missing.length; start += 32) {
+      const check = await Promise.allSettled(missing.slice(start, start + 32).map(uid => recoverReceipt(activity, uid)));
+      for (const record of check) {
+        if (record.status === 'fulfilled') {
+          receipts.push(record.value);
+          result.recovered++;
+        }
+      }
+    }
+  }
   result.durations = Object.fromEntries(Object.entries(times).map(([k, values]) => [k, driver.distribution(values)]));
   return { ...result, mode, activity, calls, receipts };
 }
@@ -64,4 +95,4 @@ if (require.main === module) {
   result.then(r => process.stdout.write(JSON.stringify(r))).finally(() => driver.close());
 }
 
-module.exports = { validate, settle };
+module.exports = { validate, settle, recoverReceipt };

@@ -84,7 +84,7 @@ async function timed(first, rate, seconds, operation) {
 if (require.main === module) {
   if (process.argv[2] === 'evaluate') {
     const r = JSON.parse(fs.readFileSync(0, 'utf8'));
-    process.stdout.write(JSON.stringify(evaluateSteadyState(r.per_second, r)));
+    process.stdout.write(JSON.stringify(evaluateSteadyState(r.per_second, { ...r, paid: r.completed })));
   } else {
     measure(...process.argv.slice(2).map(Number)).then(r => process.stdout.write(JSON.stringify(r)))
       .finally(() => driver.close());
