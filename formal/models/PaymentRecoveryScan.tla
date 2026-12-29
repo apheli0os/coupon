@@ -38,7 +38,9 @@ Recover == /\ ~healthy /\ healthy' = TRUE
            /\ UNCHANGED <<cursor, sent, saved, retried, attempted, scan>>
 Spec == Init /\ [][Scan \/ Recover]_vars /\ WF_vars(Scan) /\ WF_vars(Recover)
 BoundedRecovery == remaining \in 0..4 /\ dispatched + remaining <= 4
-NoDuplicateInTick == dispatched = Cardinality(visited) /\ visited \subseteq attempted
+NoDuplicateInTick == /\ dispatched = Cardinality(visited)
+                     /\ visited \subseteq attempted
+                     /\ visited \subseteq Rows
 NoLostWork == saved \subseteq sent /\ sent \subseteq attempted /\ retried \subseteq attempted
 NoSkippedRow == cursor = 4 => attempted = Rows
 NoBlockedTail == <>(attempted = Rows)

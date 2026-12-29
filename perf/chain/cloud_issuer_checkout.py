@@ -69,6 +69,13 @@ class IssuerCheckout(lab.Runner):
                          '--mall.coupon.issue.batch-size=' + width, '--mall.coupon.issue.fetch-wait-ms=75']
         return base
 
+    def schedule(self):
+        original = super().schedule()
+        if self.data['issuer_sql'] != 'issued':
+            return original
+        lab.require(original[:2] == [('single', 1, 1), ('warmup', 5, 20)], 'Unexpected protected start')
+        return [original[0], ('primer', 1, 20), ('primer', 3, 20), *original[1:]]
+
     def ready(self):
         return super().ready() and issuer.routing_ready(self.data.get('issuer_span', 0))
 
@@ -102,6 +109,8 @@ class IssuerCheckout(lab.Runner):
         return counts
 
     def measure(self, index, kind, rate, seconds):
+        if index == 1 and kind == 'primer' and self.data.get('issuer_sql') == 'issued':
+            self.settle('after-cold-probe')
         row = super().measure(index, kind, rate, seconds)
         if self.prepared:
             verify_writes(row)

@@ -16,7 +16,7 @@ import java.util.Set;
 
 @Slf4j
 @Component
-public class LocalPaymentDeliveryJob {
+public final class LocalPaymentDeliveryJob {
 
     private static final int PAGE_SIZE = 50;
     private static final int MAX_PAGES = 4;

@@ -6,6 +6,20 @@ import cloud_issuer_checkout as journey
 
 
 class IssuerCheckoutTest(unittest.TestCase):
+    def test_issued_profile_drains_before_ramping_with_every_original_stage_intact(self):
+        runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
+        runner.data = dict(workload='warmed', issuer_sql='issued')
+        runner.prepared = False
+        original = lab.boot_plan('warmed') + lab.probe_plan('warmed')
+        plan = runner.schedule()
+        self.assertEqual(plan[1:3], [('primer', 1, 20), ('primer', 3, 20)])
+        self.assertEqual([plan[0], *plan[3:]], original)
+        with patch.object(lab.Runner, 'measure', return_value=dict(audit_passed=False)), patch.object(runner, 'settle') as settle:
+            runner.measure(1, *plan[1])
+            settle.assert_called_once_with('after-cold-probe')
+        runner.data['issuer_sql'] = 'mapper'
+        self.assertEqual(runner.schedule(), original)
+
     def test_post_benchmark_application_settings_preserve_gateway_and_payment_protection(self):
         runner = journey.IssuerCheckout.__new__(journey.IssuerCheckout)
         runner.lanes = 1

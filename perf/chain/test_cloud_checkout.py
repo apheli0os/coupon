@@ -87,7 +87,8 @@ class CloudCheckoutTest(unittest.TestCase):
             self.assertFalse(drain_ready(mode, '0,1,2', dict(busy, cpu1=float('nan')), 0, True))
         for mode in ('target', 'creation-pair', 'smoke'):
             self.assertEqual([('single', 1, 1), ('warmup', 5, 20)], boot_plan(mode))
-        self.assertEqual([('single', 1, 1), ('warmup', 3, 20)], boot_plan('replica'))
+        self.assertEqual([('single', 1, 1), ('primer', 1, 20), ('warmup', 3, 20)], boot_plan('replica'))
+        self.assertEqual([('probe', 3, 20)] * 3, probe_plan('replica'))
 
     def test_worker_experiment_only_changes_listener_count_and_checks_all_eight_partitions(self):
         for mode, workers in EFFICIENCY_RUNS.items():

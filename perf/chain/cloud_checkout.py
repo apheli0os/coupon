@@ -168,7 +168,9 @@ def value(text, name, *tags):
 
 def boot_plan(mode):
     ramp = [('primer', 1, 20), ('primer', 3, 20)] if mode in PAIRED_STACKS else []
-    return [('single', 1, 1), *ramp, ('warmup', 3 if mode == 'replica' else 5, 20)]
+    if mode == 'replica':
+        return [('single', 1, 1), ('primer', 1, 20), ('warmup', 3, 20)]
+    return [('single', 1, 1), *ramp, ('warmup', 5, 20)]
 
 
 def drain_ready(mode, servers, busy, lag, healthy):
@@ -1388,6 +1390,7 @@ class Runner:
         schedule = self.schedule()
         if mode == 'target':
             self.data['objective'] = evaluate_goal([])
+        replica_probes = 0
         for index, step in enumerate(schedule):
             if mode == 'target' and step[1] > RATES[-1]:
                 require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient space before high input')
@@ -1397,16 +1400,18 @@ class Runner:
                 break
             if row['kind'] in ('probe', 'conditioning', 'primer') and not row['steady']['eligible']:
                 break
-            if mode == 'replica' and index == 2:
-                self.withdraw_replica(row)
-            if mode == 'replica' and index == 3:
-                self.start_service('order', 'returned', PEER_PORT, [])
-                self.settle('rejoin')
+            if mode == 'replica' and row['kind'] == 'probe':
+                replica_probes += 1
+                if replica_probes == 1:
+                    self.withdraw_replica(row)
+                elif replica_probes == 2:
+                    self.start_service('order', 'returned', PEER_PORT, [])
+                    self.settle('rejoin')
             if mode == 'target' and row['seconds'] == 60 and meets_window(row):
                 before = self.data['stages'][-2]
                 if before['rate'] == row['rate'] and meets_window(before):
                     break
-            if row['kind'] == 'single' and mode in PAIRED_STACKS:
+            if row['kind'] == 'single' and mode in (*PAIRED_STACKS, 'replica'):
                 self.settle('cold')
             elif row['kind'] == 'primer':
                 self.settle('primer-' + str(row['rate']))
