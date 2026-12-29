@@ -33,6 +33,7 @@ param(
     [switch]$BindingReads,
     [switch]$QuoteContext,
     [switch]$RetryPacing,
+    [switch]$FirstSignal,
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
@@ -49,6 +50,9 @@ if ($AutoMerge -and $NoAutoMerge) {
 }
 if ($ExtendedOrderWait -and -not $OrderReadiness) {
     throw "The extended order wait requires -CheckoutPaths -OrderReadiness."
+}
+if ($FirstSignal -and -not $RetryPacing) {
+    throw "The first-read comparison requires -RetryPacing."
 }
 if ($RetryPacing -and -not $QuoteContext) {
     throw "The retry comparison requires -QuoteContext."
@@ -320,7 +324,9 @@ try {
             throw "Unexpected experiment head."
         }
         if ($CheckoutPaths) {
-            $pathMode = if ($RetryPacing) {
+            $pathMode = if ($FirstSignal) {
+                'checkout-signal'
+            } elseif ($RetryPacing) {
                 'checkout-recheck'
             } elseif ($QuoteContext) {
                 'checkout-quote'

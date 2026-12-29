@@ -594,7 +594,7 @@ class Runner:
             output = OUTPUT.with_name('checkout-background.json')
         elif self.data.get('experiment') == 'checkout-jdbc' and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-jdbc.json')
-        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck') and not self.data['second_stack']:
+        elif self.data.get('experiment') in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture', 'checkout-notify', 'checkout-wallet', 'checkout-charges', 'checkout-sales', 'checkout-ledger', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal') and not self.data['second_stack']:
             output = OUTPUT.with_name('checkout-baseline.json')
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(self.data, indent=2, allow_nan=False), encoding='utf8')
@@ -1294,6 +1294,9 @@ class Runner:
                 verify_readiness_groups(row)
                 if self.data.get('order_wait_trial'):
                     verify_wait_groups(row)
+            elif self.data.get('first_signal'):
+                require(self.data.get('experiment') == 'checkout-signal' and self.data['second_stack']
+                        and row['creation_wait_reads'] <= row['requests'].get('result', 0), 'Unexpected awaited order reads')
             else:
                 require(row['creation_wait_reads'] == 0, 'Order notification would confound the coupon trial')
         if self.data['page_reads']:

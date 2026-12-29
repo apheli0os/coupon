@@ -720,6 +720,43 @@ class PathTests(unittest.TestCase):
                         expected[expected.index(old)] = new
                 self.assertEqual(expected, arm.service_options(name, name, port))
 
+    def test_first_signal_uses_the_same_server_and_only_changes_the_initial_lookup(self):
+        reference = self.runner('gateway', 'checkout-signal', False)
+        candidate = self.runner('gateway', 'checkout-signal', True)
+        for runner in (reference, candidate):
+            self.assertEqual(runner.data['retry_pacing'], 'earlier')
+            self.assertTrue(runner.data['quote_context'])
+            self.assertFalse(runner.data['creation_pair'])
+            options = runner.service_options('seckill', 'seckill', runner.ports['seckill'])
+            self.assertIn('--mall.seckill.result.await-creation=true', options)
+            self.assertIn('--mall.seckill.result.extended-wait-percent=100', options)
+        self.assertFalse(reference.data['first_signal'])
+        self.assertTrue(candidate.data['first_signal'])
+        self.assertEqual(reference.schedule(), candidate.schedule())
+        self.assertEqual(dict(reference.driver_environment(), CHECKOUT_FIRST_SIGNAL='true'), candidate.driver_environment())
+        for name, port in reference.ports.items():
+            self.assertEqual(reference.service_options(name, name, port), candidate.service_options(name, name, port))
+
+    def test_waited_calls_match_real_listener_observations_and_pending_ack_recovery(self):
+        payload = ['mall_seckill_creation_read_extended_percent 100']
+        for name, number in (('selected', 3), ('granted', 2), ('timeout', 1)):
+            payload.append(f'mall_seckill_creation_read_extended_{name}_total {number}')
+        for name, number in (('direct', 1), ('skipped', 0), ('timeout', 1), ('signalled', 1)):
+            payload.append(f'mall_seckill_creation_read_total{{outcome="{name}"}} {number}')
+        counts = paths.first_signal_counters('\n'.join(payload))
+        row = dict(kind='probe', paid=4, launched=4, requests=dict(result=5, admission=1), audit_passed=True,
+                   creation_wait_reads=3, delta=counts)
+        paths.verify_first_signal(row, True)
+        with self.assertRaises(RuntimeError):
+            paths.verify_first_signal(row, False)
+        for bad in (dict(row, creation_wait_reads=4), dict(row, requests=dict(result=4)),
+                    dict(row, delta=dict(counts, first_extended_granted=4)),
+                    dict(row, delta=dict(counts, first_signal_direct=0))):
+            with self.assertRaises(RuntimeError):
+                paths.verify_first_signal(bad, True)
+        with self.assertRaises(RuntimeError):
+            paths.first_signal_counters('\n'.join(payload[1:]))
+
     def test_retry_pacing_only_changes_the_buyer_delay_policy(self):
         reference = self.runner('gateway', 'checkout-quote', True)
         for second in (False, True):

@@ -38,6 +38,26 @@ test('only consecutive verified pending claims advance the second read, never a 
   }
 });
 
+test('fresh signal reads only accelerate the first retry of the exact accepted order', async () => {
+  const accepted = { orderId: '345', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 1, offset: 11, allocationToken: '1:1:1' };
+  const trace = retryTrace(true);
+  const seen = [], delays = [];
+  const result = await buy(async (op, url) => {
+    if (op === 'buy') return accepted;
+    seen.push(url);
+    return seen.length === 1 ? { message: 'not yet' } : { orderId: '345' };
+  }, '5', 120, 'entry', true, async ms => delays.push(ms), trace);
+  assert.equal(result, accepted);
+  assert.equal(trace.resultReads, 2);
+  assert.equal(trace.orderEarlier, true);
+  assert.equal(delays.length, 1);
+  assert.ok(delays[0] >= 400 && delays[0] < 900);
+  assert.deepEqual(seen, ['/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+    '/api/seckill/result?activityId=5&orderId=345']);
+  assert.equal(trace.order.length, 1);
+});
+
 test('the first empty fresh order read can move 600 ms, with full repayment if still pending', async () => {
   const accepted = { orderId: '123', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
     partition: 3, offset: 1, allocationToken: '1:4:1' };

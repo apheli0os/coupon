@@ -382,6 +382,37 @@ def quote_counters(payload, enabled, outcomes):
     return counters
 
 
+def first_signal_counters(payload):
+    prefix = 'mall_seckill_creation_read_'
+    require(lab.value(payload, prefix + 'extended_percent') == 100, 'Wrong initial order wait rollout')
+    result = {}
+    for name in ('selected', 'granted', 'timeout'):
+        val = lab.value(payload, prefix + 'extended_' + name + '_total')
+        require(val is not None and val.is_integer() and val >= 0, 'Invalid extended order counter')
+        result['first_extended_' + name] = int(val)
+    for name in ('direct', 'signalled', 'timeout', 'skipped'):
+        val = lab.value(payload, prefix + 'total', f'outcome="{name}"')
+        require(val is not None and val.is_integer() and val >= 0, 'Invalid order wait observation')
+        result['first_signal_' + name] = int(val)
+    return result
+
+
+def verify_first_signal(row, enabled):
+    d = row['delta']
+    outcomes = [d['first_signal_' + key] for key in ('direct', 'signalled', 'timeout', 'skipped')]
+    selected, granted, expired = (d['first_extended_' + key] for key in ('selected', 'granted', 'timeout'))
+    waits = row['creation_wait_reads']
+    require(min(outcomes) >= 0 and 0 <= expired <= granted <= selected <= waits <= row['launched']
+            and sum(outcomes) <= selected and expired <= outcomes[2], 'Mismatched order signal counters')
+    if not enabled:
+        require(waits == 0, 'Reference used an order signal')
+    elif row['audit_passed']:
+        require(waits == selected == sum(outcomes) and waits + row['requests'].get('admission', 0) >= row['paid']
+                and row['requests'].get('result', 0) >= row['paid'], 'Unverified first order lookup')
+        if row['kind'] == 'probe':
+            require(waits > 0, 'No confirmed order exercised the signal')
+
+
 def verify_retry_times(row, earlier):
     timing = row.get('retry_times')
     require(timing is not None and timing['quick'] is earlier and timing['count'] == row['paid'],
@@ -601,7 +632,8 @@ def compare_profiles(control, candidate):
     notify = control['experiment'] == 'checkout-notify'
     sales = control['experiment'] == 'checkout-sales'
     ledger = control['experiment'] == 'checkout-ledger'
-    pacing = control['experiment'] == 'checkout-recheck'
+    signal = control['experiment'] == 'checkout-signal'
+    pacing = signal or control['experiment'] == 'checkout-recheck'
     quoting = pacing or control['experiment'] == 'checkout-quote'
     binding = quoting or control['experiment'] == 'checkout-bind'
     budget = binding or control['experiment'] == 'checkout-budget'
@@ -627,8 +659,10 @@ def compare_profiles(control, candidate):
             require(subject['combined_binding'] is (quoting or second), 'Unexpected binding comparison configuration')
         if quoting:
             require(subject['quote_context'] is (pacing or second) and subject['focused_quote'], 'Inconsistent quote context')
+        if signal:
+            require(subject['first_signal'] is second, 'Incorrect signal assignment')
         if pacing:
-            require(subject['retry_pacing'] == ('earlier' if second else 'control')
+            require(subject['retry_pacing'] == ('earlier' if signal or second else 'control')
                     and subject['first_coupon_read_ms'] == 400, 'Unexpected retry plan')
         if budget:
             require(subject['grace_deadline_ms'] == (350 if binding or second else 250)
@@ -666,8 +700,11 @@ def compare_profiles(control, candidate):
             if quoting:
                 check_quote_path(a, pacing)
                 check_quote_path(b, True)
+            if signal:
+                verify_first_signal(a, False)
+                verify_first_signal(b, True)
             if pacing:
-                verify_retry_times(a, False)
+                verify_retry_times(a, signal)
                 verify_retry_times(b, True)
             if lean:
                 check_ready_split(a)
@@ -737,7 +774,8 @@ class PathRunner(lab.Runner):
         self.dispatch_trial = experiment == 'checkout-dispatch'
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
-        self.pacing_trial = experiment == 'checkout-recheck'
+        self.signal_trial = experiment == 'checkout-signal'
+        self.pacing_trial = self.signal_trial or experiment == 'checkout-recheck'
         self.quote_trial = self.pacing_trial or experiment == 'checkout-quote'
         self.previous_quote_lookup = None
         self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
@@ -755,7 +793,7 @@ class PathRunner(lab.Runner):
         self.wallet_trial = self.sales_trial or self.ledger_trial or self.time_admission or experiment == 'checkout-wallet'
         self.profile_trial = experiment in ('checkout-tuned', 'checkout-dispatch', 'checkout-capture',
                                             'checkout-hotspots', 'checkout-notify', 'checkout-wallet', 'checkout-charges',
-                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck')
+                                            'checkout-sales', 'checkout-ledger', 'checkout-fence', 'checkout-query', 'checkout-node', 'checkout-lean', 'checkout-budget', 'checkout-bind', 'checkout-quote', 'checkout-recheck', 'checkout-signal')
         require(single or self.profile_trial or experiment in ('checkout-paths', 'checkout-grace', 'checkout-intake', 'checkout-background', 'checkout-jdbc'),
                 'Unexpected path experiment')
         self.background = self.profile_trial or experiment == 'checkout-background'
@@ -797,8 +835,10 @@ class PathRunner(lab.Runner):
             self.data['guarded_batches'] = lab.SECOND_STACK
         if self.binding_trial:
             self.data['combined_binding'] = self.quote_trial or lab.SECOND_STACK
+        if self.signal_trial:
+            self.data['first_signal'] = lab.SECOND_STACK
         if self.pacing_trial:
-            self.data['retry_pacing'] = 'earlier' if lab.SECOND_STACK else 'control'
+            self.data['retry_pacing'] = 'earlier' if self.signal_trial or lab.SECOND_STACK else 'control'
         if self.quote_trial:
             self.data['quote_context'] = self.pacing_trial or lab.SECOND_STACK
             if self.data['quote_context']:
@@ -848,6 +888,8 @@ class PathRunner(lab.Runner):
         options = super().service_options(service, name, port)
         if self.quote_trial and service in ('coupon', 'seckill'):
             options.append('--mall.checkout.quote-context.enabled=' + str(self.data['quote_context']).lower())
+        if self.signal_trial and service == 'seckill':
+            options.extend(['--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100'])
         if self.data['order_wait_trial'] and service == 'seckill':
             options.append('--mall.seckill.result.extended-wait-percent=50')
         if self.jdbc_trial and service in ('order', 'coupon', 'seckill'):
@@ -981,6 +1023,8 @@ class PathRunner(lab.Runner):
         if self.quote_trial:
             data = lab.fetch(self.ports['seckill'], 'prometheus')
             counts.update(quote_counters(data, self.data['quote_context'], ('issued',)))
+            if self.signal_trial:
+                counts.update(first_signal_counters(data))
         if self.binding_trial:
             counts.update(binding_updates(self.sql))
         if self.sales_trial:
@@ -1023,6 +1067,8 @@ class PathRunner(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.signal_trial:
+            env['CHECKOUT_FIRST_SIGNAL'] = str(self.data['first_signal']).lower()
         if self.pacing_trial:
             env['CHECKOUT_RETRY_PACING'] = self.data['retry_pacing']
         if self.quote_trial:
@@ -1088,6 +1134,8 @@ class PathRunner(lab.Runner):
         if self.time_admission:
             row['admission_times'] = admission_times(row)
             row['activity_denied'] = activity_totals(row)
+        if self.signal_trial:
+            verify_first_signal(row, self.data['first_signal'])
         if self.pacing_trial:
             verify_retry_times(row, self.data['retry_pacing'] == 'earlier')
         if self.quote_trial:

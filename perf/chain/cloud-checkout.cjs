@@ -626,6 +626,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   const couponTrial = delivery === 'coupon';
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
   const pacing = process.env.CHECKOUT_RETRY_PACING;
+  const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
+  if (firstSignal && (!pacing || creation || !traceReady)) throw new Error('invalid_initial_signal');
   if (pacing && (!traceReady || !['control', 'earlier'].includes(pacing) || process.env.CHECKOUT_EARLY_RECEIPT !== 'true')) {
     throw new Error('invalid_retry_pacing');
   }
@@ -727,7 +729,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, delivery === 'combined' || creationMode === 'signal', t.trace);
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace);
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
