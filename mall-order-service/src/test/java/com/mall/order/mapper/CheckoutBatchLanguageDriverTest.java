@@ -53,7 +53,7 @@ class CheckoutBatchLanguageDriverTest {
                 compared++;
                 var mapped = config.getMappedStatement(owner.getName() + "." + method.getName());
                 var nativeSource = new XMLLanguageDriver().createSqlSource(config, script(method), Map.class);
-                for (int count : List.of(1, 2, 8, 16, 64, 65)) {
+                for (int count : List.of(1, 2, 8, 16, 17, 32, 64, 65)) {
                     BoundSql first = null;
                     for (int flag : List.of(1, 4)) {
                         var args = params(method.getName(), count, flag);

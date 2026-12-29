@@ -44,6 +44,7 @@ import com.mall.coupon.service.impl.CouponIssueSnapshot;
 import com.mall.coupon.service.impl.CouponIssueTransactions;
 import com.mall.coupon.service.impl.CouponIssueWallet;
 import com.mall.coupon.service.impl.CouponLockExpirationTest;
+import com.mall.coupon.service.impl.GuardedRedemptionMysqlFixture;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
 import org.apache.kafka.common.TopicPartition;
@@ -221,6 +222,11 @@ class CouponServiceIntegrationIT {
     @Test
     void lockTouchCommitsAndRollsBackAtTheCorrectBoundaryInMysqlAndLocalShards() throws Exception {
         CouponLockExpirationTest.verifyMysql(MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword());
+    }
+
+    @Test
+    void guardedPaidRedemptionRollsBackPartialAndCaseMismatchedRowsBeforeReplay() throws Exception {
+        GuardedRedemptionMysqlFixture.verify(context);
     }
 
     @Test

@@ -52,6 +52,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 @Slf4j
@@ -73,7 +74,13 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
     private final DataSource dataSource;
     private final CouponLockMetrics lockMetrics;
     private final boolean combinedPrefetchEnabled;
+    private volatile GuardedCouponRedemption guardedRedemption;
     private SweepCursor nextSweep;
+
+    @Autowired
+    void configureRedemption(GuardedCouponRedemption redemption) {
+        guardedRedemption = redemption.supports(dataSource, transactionTemplate) ? redemption : null;
+    }
 
     private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
 
@@ -543,6 +550,14 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         if (messages == null || messages.isEmpty()) {
             return;
         }
+        boolean exact = guardedRedemption != null && guardedRedemption.available();
+        if (exact) {
+            var owners = guardedRedemption.redeem(messages);
+            if (!owners.isEmpty()) {
+                userCouponCacheService.evictUnusedCouponsBatch(owners);
+                return;
+            }
+        }
         var keyed = new LinkedHashMap<SettlementKey, OrderPaidMessage>();
         var unkeyed = new ArrayList<OrderPaidMessage>();
         for (OrderPaidMessage msg : messages) {
@@ -572,7 +587,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         if (keyed.size() == 1) {
             var only = keyed.keySet().iterator().next();
             try {
-                settleByOrder(only.orderId(), only.userId(), only.couponId());
+                settleKey(only, exact);
             } catch (RuntimeException failure) {
                 firstFailure = recordFailure(firstFailure, failure);
             }
@@ -591,9 +606,9 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
             try {
                 if (group.size() == 1) {
                     var only = group.get(0);
-                    settleByOrder(only.orderId(), only.userId(), only.couponId());
+                    settleKey(only, exact);
                 } else {
-                    settleShardGroup(group);
+                    settleShardGroup(group, exact);
                 }
             } catch (RuntimeException failure) {
                 firstFailure = recordFailure(firstFailure, failure);
@@ -604,7 +619,12 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         }
     }
 
-    private void settleShardGroup(List<SettlementKey> keys) {
+    private void settleKey(SettlementKey key, boolean exact) {
+        transitionLockedSettlement(key.userId(), key.orderId(), key.couponId(), CouponEnums.SETTLEMENT_SETTLED, true, exact);
+    }
+
+    private void settleShardGroup(List<SettlementKey> keys, boolean exact) {
+        Set<SettlementKey> expected = exact ? Set.copyOf(keys) : Set.of();
         List<Long> evictUsers = null;
         boolean split = false;
         try {
@@ -614,7 +634,11 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                 var byKey = new LinkedHashMap<SettlementKey, CouponSettlement>();
                 for (CouponSettlement row : found) {
                     if (row.getUserId() != null && row.getOrderId() != null && row.getUserCouponId() != null) {
-                        byKey.putIfAbsent(new SettlementKey(row.getUserId(), row.getOrderId(), row.getUserCouponId()), row);
+                        var identity = new SettlementKey(row.getUserId(), row.getOrderId(), row.getUserCouponId());
+                        if (exact && !expected.contains(identity)) {
+                            throw new DataIntegrityViolationException("Unexpected settlement identity");
+                        }
+                        byKey.putIfAbsent(identity, row);
                     }
                 }
                 var locked = new ArrayList<CouponSettlement>();
@@ -622,7 +646,9 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                 for (var key : keys) {
                     var settlement = byKey.get(key);
                     if (settlement == null) {
-                        toEvict.add(key.userId());
+                        if (!exact) {
+                            toEvict.add(key.userId());
+                        }
                         continue;
                     }
                     if (Integer.valueOf(CouponEnums.SETTLEMENT_REFUNDED).equals(settlement.getStatus())) {
@@ -636,7 +662,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                 if (!locked.isEmpty()) {
                     var lockedUsers = locked.stream().map(CouponSettlement::getUserId).distinct().toList();
                     if (settlementMapper.advanceBatchToSettled(lockedUsers, locked) != locked.size()
-                            || userCouponMapper.settleLockedCouponBatch(lockedUsers, locked) != locked.size()) {
+                            || settleWalletGroup(lockedUsers, locked, exact) != locked.size()) {
                         tx.setRollbackOnly();
                         return null;
                     }
@@ -653,7 +679,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
             RuntimeException firstFailure = null;
             for (var key : keys) {
                 try {
-                    settleByOrder(key.orderId(), key.userId(), key.couponId());
+                    settleKey(key, exact);
                 } catch (RuntimeException failure) {
                     firstFailure = recordFailure(firstFailure, failure);
                     if (!isDeterministicSettlementConflict(failure)) {
@@ -669,6 +695,14 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         if (!evictUsers.isEmpty()) {
             userCouponCacheService.evictUnusedCouponsBatch(evictUsers);
         }
+    }
+
+    private int settleWalletGroup(List<Long> users, List<CouponSettlement> locked, boolean exact) {
+        if (!exact) {
+            return userCouponMapper.settleLockedCouponBatch(users, locked);
+        }
+        return guardedRedemption.settleWallet(locked.stream()
+                .map(row -> new SettlementKey(row.getUserId(), row.getOrderId(), row.getUserCouponId())).toList());
     }
 
     private static boolean isDeterministicSettlementConflict(RuntimeException failure) {
@@ -903,9 +937,18 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
             Long userCouponId,
             int targetStatus,
             boolean settle) {
-        AtomicReference<Long> affectedUserId = new AtomicReference<>(userId);
+        transitionLockedSettlement(userId, orderId, userCouponId, targetStatus, settle, false);
+    }
+
+    private void transitionLockedSettlement(Long userId, String orderId, Long userCouponId,
+                                            int targetStatus, boolean settle, boolean exact) {
+        AtomicReference<Long> affectedUserId = new AtomicReference<>(exact ? null : userId);
         Boolean completed = transactionTemplate.execute(tx -> {
             CouponSettlement settlement = findSettlementByOrderAndCoupon(userId, orderId, userCouponId);
+            if (exact && settlement != null && (!orderId.equals(settlement.getOrderId())
+                    || !userId.equals(settlement.getUserId()) || !userCouponId.equals(settlement.getUserCouponId()))) {
+                throw new DataIntegrityViolationException("Unexpected settlement identity");
+            }
             if (settlement != null && settlement.getUserId() != null) {
                 affectedUserId.set(settlement.getUserId());
             }
@@ -927,11 +970,16 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
             if (updated == 0) {
                 return Boolean.FALSE;
             }
-            int couponUpdated = settle
-                    ? userCouponMapper.settleLockedCoupon(
-                            settlement.getUserCouponId(), settlement.getUserId(), orderId)
-                    : userCouponMapper.unlockLockedCoupon(
-                            settlement.getUserCouponId(), settlement.getUserId(), orderId);
+            int couponUpdated;
+            if (exact) {
+                couponUpdated = guardedRedemption.settleWallet(List.of(new SettlementKey(userId, orderId, userCouponId)));
+            } else if (settle) {
+                couponUpdated = userCouponMapper.settleLockedCoupon(
+                        settlement.getUserCouponId(), settlement.getUserId(), orderId);
+            } else {
+                couponUpdated = userCouponMapper.unlockLockedCoupon(
+                        settlement.getUserCouponId(), settlement.getUserId(), orderId);
+            }
             if (couponUpdated == 0) {
                 throw new IllegalStateException(
                         "优惠券状态与结算单不一致 orderId=" + orderId + " couponId=" + userCouponId);

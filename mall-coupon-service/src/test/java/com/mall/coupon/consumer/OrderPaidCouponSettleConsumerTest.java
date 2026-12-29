@@ -2,15 +2,55 @@ package com.mall.coupon.consumer;
 
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.coupon.service.CouponSettlementService;
+import com.mall.coupon.service.impl.GuardedCouponRedemption;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class OrderPaidCouponSettleConsumerTest {
+
+    @Test
+    void timesEachNonemptyServiceDispatchOnceIncludingTheFailedGroup() {
+        for (boolean enabled : List.of(false, true)) {
+            var service = mock(CouponSettlementService.class);
+            var guard = mock(GuardedCouponRedemption.class);
+            when(guard.enabled()).thenReturn(enabled);
+            var meters = new SimpleMeterRegistry();
+            try {
+                var listener = new OrderPaidCouponSettleConsumer(service, guard, meters);
+                var timer = meters.get("mall.coupon.settlement.redemption.duration").timer();
+                var message = new OrderPaidMessage();
+                listener.onOrderPaid(List.of(message));
+                assertEquals(0, timer.count());
+                message.setUserId(5L);
+                message.setOrderId("single");
+                message.setCouponId(7L);
+                listener.onOrderPaid(List.of(message));
+                if (enabled) {
+                    verify(service).settleBatchByOrders(List.of(message));
+                } else {
+                    verify(service).settleByOrder("single", 5L, 7L);
+                }
+                var group = List.of(message, message);
+                var error = new IllegalStateException("unavailable");
+                doThrow(error).when(service).settleBatchByOrders(group);
+                assertSame(error, assertThrows(IllegalStateException.class, () -> listener.onOrderPaid(group)));
+                assertEquals(2, timer.count());
+            } finally {
+                meters.close();
+            }
+        }
+    }
 
     @Test
     void onOrderPaid_shouldSettleBoundOrdersAndSkipEmptyOrUnbound() {

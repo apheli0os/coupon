@@ -17,22 +17,24 @@ DRIVER = 'perf/chain/cloud-component.cjs'
 PLAN = ((1, 1), (20, 5), (80, 20), (160, 20), (320, 20), (640, 20), (1000, 20), (2000, 20), (4000, 20))
 POLL_ARMS = {'component-pay-poll': ('default', 'long'), 'component-pay-poll-reverse': ('long', 'default')}
 WORKER_ARMS = {'component-pay-workers': (1, 2), 'component-pay-workers-reverse': (2, 1)}
+WIDTH_ARMS = {'component-pay-width': (16, 32), 'component-pay-width-reverse': (32, 16)}
+CAPTURE_TRIALS = WORKER_ARMS.keys() | WIDTH_ARMS.keys()
 WORKER_PLAN = (*PLAN[:-2], (1500, 20), (2000, 20))
 
 
 def payment_plan(suite):
-    return WORKER_PLAN if suite in WORKER_ARMS else PLAN
+    return WORKER_PLAN if suite in CAPTURE_TRIALS else PLAN
 
 
 def payment_arm(suite, second):
-    require(suite == 'component-pay' or suite in POLL_ARMS or suite in WORKER_ARMS, 'Unknown direct payment experiment')
+    require(suite == 'component-pay' or suite in POLL_ARMS or suite in CAPTURE_TRIALS, 'Unknown direct payment experiment')
     arm = POLL_ARMS[suite][second] if suite in POLL_ARMS else None
-    workers = 1
-    if suite in WORKER_ARMS:
-        arm, workers = 'long', WORKER_ARMS[suite][second]
+    if suite in CAPTURE_TRIALS:
+        arm = 'long'
     return dict(experiment=suite, second_stack=second, order_port=lab.listener_ports(second)[0]['order'],
                 batched=arm is not None or second, fetch_arm=arm,
-                capture_workers=workers, capture_batch_limit=16, capture_queue_limit=64, capture_wait_ms=120,
+                capture_workers=WORKER_ARMS.get(suite, (1, 1))[second], capture_queue_limit=64, capture_wait_ms=120,
+                capture_batch_limit=WIDTH_ARMS.get(suite, (16, 16))[second],
                 fetch_options=background.settings(arm == 'long') if arm else [])
 
 
@@ -49,19 +51,21 @@ def verify_arm(data, suite, second):
                     == (871000000 + i * 100000, rate, s, rate * s)
                     for i, (r, (rate, s)) in enumerate(zip(rows, plan)))
             and (len(rows) == len(plan) or data.get('stop_rate') == rows[-1]['rate']), 'Incomplete payment audit')
-    if suite in WORKER_ARMS:
+    if suite in CAPTURE_TRIALS:
         workers = data['capture_workers']
+        width = data['capture_batch_limit'] if suite in WIDTH_ARMS else None
         for row in rows:
             require(data.get('observed_capture_workers') == row.get('observed_capture_workers') == workers
-                    and row.get('capture_evidence') == capture_evidence(row, workers)
+                    and data.get('observed_capture_batch_limit') == row.get('observed_capture_batch_limit') == width
+                    and row.get('capture_evidence') == capture_evidence(row, workers, width)
                     and row.get('poll_evidence', {}).get('capture') == row['capture_evidence']
                     and row['stop_reasons'] == stop_reasons(row, workers_trial=True),
-                    'Unverified capture worker evidence')
+                    'Unverified capture trial evidence')
         cutoff = rows[-1]['stop_reasons']
         require(not any(r['stop_reasons'] for r in rows[:-1]) and (cutoff or len(rows) == len(plan))
                 and data.get('stop_rate') == (rows[-1]['rate'] if cutoff else None)
                 and data.get('stop_reasons', []) == cutoff,
-                'Invalid capture worker cutoff')
+                'Invalid capture trial cutoff')
     if data['fetch_arm']:
         empty = {key: [0] * 8 for key in background.TOPICS}
         require(data.get('initial_offsets') == data.get('final_offsets') == empty
@@ -81,6 +85,8 @@ def verify_reference(base, current):
 
 
 def comparison_key(data):
+    if data['experiment'] in WIDTH_ARMS:
+        return 'width-' + str(data['capture_batch_limit'])
     if data['experiment'] in WORKER_ARMS:
         return 'workers-' + str(data['capture_workers'])
     return data['fetch_arm']
@@ -132,7 +138,7 @@ def posting_pressure(samples, count):
                 net_growth_per_sample_span=round(slope, 3))
 
 
-def capture_evidence(row, workers):
+def capture_evidence(row, workers, batch_limit=None):
     delta = row['delta']
     exits = {reason: delta['capture_queue_' + reason] for reason in CAPTURE_QUEUE_EXITS}
     batches, batched = delta['capture_batches'], delta['capture_batched']
@@ -141,7 +147,7 @@ def capture_evidence(row, workers):
     require(all(type(v) is int and v >= 0 for v in (*exits.values(), batches, batched, singles, failures,
                                                      fallback, bypass, queued))
             and sum(exits.values()) == bypass and queued <= row['launched']
-            and 2 * batches <= batched <= 16 * batches and failures != 1 and fallback != 1,
+            and 2 * batches <= batched <= (batch_limit or 16) * batches and failures != 1 and fallback != 1,
             'Unattributed capture queue exits or batches')
     if workers:
         require(batched + failures + singles + exits['interrupted'] <= queued
@@ -159,9 +165,17 @@ def capture_evidence(row, workers):
     warnings = ['capture_queue_' + key for key, count in exits.items() if count]
     if failures:
         warnings.append('capture_failures')
-    return dict(workers=workers, batches=batches, batched=batched, singles=singles, fallback=fallback,
-                bypass=bypass, queue_exits=exits, queued=queued, failures=failures, warnings=warnings,
-                bypass_ratio=round(bypass / queued, 6) if queued else None, path_exercised=batched > 0)
+    result = dict(workers=workers, batches=batches, batched=batched, singles=singles, fallback=fallback,
+                  bypass=bypass, queue_exits=exits, queued=queued, failures=failures, warnings=warnings,
+                  bypass_ratio=round(bypass / queued, 6) if queued else None, path_exercised=batched > 0)
+    if batch_limit is not None:
+        large, rows = delta.get('capture_large_batches'), delta.get('capture_large_rows')
+        require(workers == 1 and batch_limit in (16, 32) and type(large) is int and type(rows) is int
+                and 0 <= large <= batches and 17 * large <= rows <= batch_limit * large
+                and 2 * (batches - large) <= batched - rows <= 16 * (batches - large),
+                'Invalid large capture attribution')
+        result.update(batch_limit=batch_limit, large_batches=large, large_rows=rows, path_exercised=large > 0)
+    return result
 
 
 def stop_reasons(row, workers_trial=False):
@@ -218,6 +232,8 @@ class DirectPayment(merchant.MerchantDrain):
         expected = payment_arm(self.data['experiment'], self.data['second_stack'])
         require(all(self.data.get(k) == v for k, v in expected.items()), 'Unexpected payment service settings')
         flags = super().service_options(service, name, port)
+        if self.data['experiment'] in WIDTH_ARMS:
+            flags.append('--mall.order.payment.guarded-batch-limit=' + str(self.data['capture_batch_limit']))
         enabled = str(self.data['batched']).lower()
         return flags + ['--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true',
                         '--mall.order.payment.capture-batches=' + enabled,
@@ -247,8 +263,11 @@ class DirectPayment(merchant.MerchantDrain):
 
     def order_counters(self, port):
         payload = lab.fetch(port, 'prometheus')
+        width = self.data['capture_batch_limit'] if self.data['experiment'] in WIDTH_ARMS else None
         counters = super().order_counters(port) | capture_counters(
-            payload, self.data['batched'], workers=self.data['capture_workers'], observe_queue=True)
+            payload, self.data['batched'], workers=self.data['capture_workers'], observe_queue=True, batch_limit=width)
+        if width is not None:
+            self.data['observed_capture_batch_limit'] = int(lab.value(payload, 'mall_order_payment_capture_guarded_batch_limit'))
         self.data['observed_capture_workers'] = int(lab.value(payload, 'mall_order_payment_capture_workers'))
         for outcome in ('acknowledged', 'deferred', 'failed'):
             value = lab.value(payload, 'mall_order_payment_dispatch_total', f'result="{outcome}"')
@@ -282,8 +301,8 @@ class DirectPayment(merchant.MerchantDrain):
         self.seed(first, count)
         env = self.driver_environment() | dict(CHECKOUT_ROUTE='direct', CHECKOUT_SCALE='true',
                                                 MODE='component-pay', RUNNER_OS='Linux', RUNNER_ENVIRONMENT='github-hosted')
-        workers_trial = self.data['experiment'] in WORKER_ARMS
-        if workers_trial:
+        capture_trial = self.data['experiment'] in CAPTURE_TRIALS
+        if capture_trial:
             env['CHECKOUT_CAPTURE_WORKERS'] = str(self.data['capture_workers'])
         cmd = ['taskset', '-c', self.client, 'node', DRIVER, str(first), str(rate), str(seconds)]
         port = self.ports['order']
@@ -373,11 +392,13 @@ class DirectPayment(merchant.MerchantDrain):
                     and totals_seen['total_failures'] == sum(row['failures'].values()) and not totals_seen['final_inflight'],
                     'Invalid payment timeline')
         row['observed_capture_workers'] = self.data['observed_capture_workers']
-        row['capture_evidence'] = capture_evidence(row, row['observed_capture_workers'])
+        if self.data['experiment'] in WIDTH_ARMS:
+            row['observed_capture_batch_limit'] = self.data['observed_capture_batch_limit']
+        row['capture_evidence'] = capture_evidence(row, row['observed_capture_workers'], row.get('observed_capture_batch_limit'))
         row['audit_passed'] = True
         row['status'] = 'completed' if row['captured'] == count and row['settled_on_time'] else 'incomplete'
         row['steady'] = json.loads(lab.execute(['node', DRIVER, 'evaluate'], data=json.dumps(row)))
-        row['stop_reasons'] = stop_reasons(row, workers_trial)
+        row['stop_reasons'] = stop_reasons(row, capture_trial)
         if self.data['fetch_arm']:
             row['poll_evidence'] = poll_evidence(row)
         verify_http_trace(row)

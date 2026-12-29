@@ -413,17 +413,35 @@ For `claims-fast`, `striped-wake` compares wake thresholds of 24 and 8 and `stri
 
 | Paired manual runs | Change under test | Evidence |
 | --- | --- | --- |
+| `component-admit-pair`, `component-admit-reverse` | Default coupon handling and a prepared issuer profile in the same immediate checkout | Measured batch limits, wallet and ledger execution, observed grouping, credential checks and paid receipts |
+| `component-bind-pair`, `component-bind-reverse` | Individual and same-shard grouped order binding on the immediate coupon path | Actual grouped binds, fallbacks, verified captures, redemptions and cleared posting debt |
+| `component-redemption-pair`, `component-redemption-reverse` | Original read-first settlement and guarded exact-key updates after payment | Committed rows, rollback to the original path, wallet mutations, Kafka offsets and repeated events |
 | `component-expedite-pair`, `component-expedite-reverse` | Check for an available expedite worker before a remote order lookup on the receipt path | Reservation accounting, remote validation, pending reads, wallet replays and verified charges |
 | `component-quota-pair`, `component-quota-reverse` | One quota versus two buckets, one order partition | Per-user issue counts and actual quotas, issues and confirmations at closure |
 | `component-lanes-pair`, `component-lanes-reverse` | One versus eight active order partitions, two quota buckets | Both services' partition settings and the actual partition, offset and allocation slot for every created order |
 | `component-pay-poll`, `component-pay-poll-reverse` | Compatibility consumer fetch settings with guarded capture batches in both stacks | Empty order topics, merchant debt, readback, queue times and settled charges |
 | `component-pay-workers`, `component-pay-workers-reverse` | One or two capture workers per shard, fixed long compatibility polling and guarded batch writes | Actual worker count, queue exits, per-stage commits, merchant debt and client socket writes |
+| `component-pay-width`, `component-pay-width-reverse` | Up to 16 or 32 guarded captures, one worker, fixed long compatibility polling | Configured limit, committed batches above 16, committed rows in those batches and all worker-pair evidence |
 
-For the worker pair, keep the batch limit at 16, the queue at 64 and the wait at 120 ms. The ladder includes 1,500/s and stops at 2,000/s at the latest. Keep the original safety checks. An interrupted wait, a failed capture or more than 5% of queued attempts bypassing the batch stops escalation. The last threshold is an experimental guard for this comparison only.
+For the worker pair, keep the batch limit at 16, the queue at 64 and the wait at 120 ms. The width pair uses the same guardrails with one capture worker. Both ladders include 1,500/s and stop at 2,000/s at the latest. Keep the original safety checks. An interrupted wait, a failed capture or more than 5% of queued attempts bypassing the batch stops escalation. The last threshold is an experimental guard for these comparisons only.
+
+The default guarded capture limit is 16. Use `mall.order.payment.guarded-batch-limit=32` only for a single-database guarded deferred capture deployment. This changes how much existing demand a leader can drain in one transaction. It adds no wait to collect a larger batch. A higher configured value alone cannot explain any observed performance difference. Check `mall_order_payment_capture_guarded_batch_limit`, `mall_order_payment_capture_large_batches_total` and `mall_order_payment_capture_large_rows_total`. The last two counters are subsets of successful capture batches and rows. Compare queue exits, lock and commit latency, merchant backlog and reconciled payments. Revert to 16 if contention or latency rises.
 
 Each direct payment stage records the first second in ten 100 ms intervals and retains separate cutoff and final counts. The first second can include drain after a short run. A Node request finish event means the runtime handed the request to the operating system. It cannot establish server receipt or a payment commit. Only verified CAPTURED responses count toward buyer throughput. Reconcile uncertain outcomes against the final charge and posting records separately.
 
 The wallet layout pairs use identical quote assignments on both stacks. Every complete block of 16 buyers gives each order lane one signed and one ordinary quote. An interrupted cohort still needs recovery and cannot establish capacity. Each independent job runs on one standard hosted Linux machine. Keep the most recent failed rate alongside the highest qualified rate when presenting results.
+
+### Following a claim under pressure
+
+An immediate checkout can finish the order request even if the coupon request fails. The client keeps aggregate 429 responses by endpoint, including HTTP 200 application responses carrying code 429. The `claim_pressure` section compares claim responses with Sentinel, queue expiration and overflow events. Acceleration calls are a separate endpoint. A client may miss an error after a connection closes. Preserve any unmatched count and reconcile the order and its eventual inventory release before making an attribution.
+
+The admission pair fixes one active order partition, two coupon buckets, native coupon routing and the same quote assignment. The prepared profile uses prepared statements, combined history and quota reads, optimistic confirmation, reusable verified snapshots and collection from the first request in a bucket. It can group up to 64 requests, wakes at eight and waits at most 12 ms for the group. Check the observed settings and actual counters. This comparison measures the combined profile and cannot attribute a gain to a single setting. A batch can shrink after wakeup when a queued caller withdraws.
+
+### Attributing binding and redemption work
+
+The binding pair uses identical quote assignments, order creation settings, payment checks and buyer deadlines. The grouped arm can only combine requests for the same order database. Report how many rows actually used grouped commits, the three queue exit reasons, any fallback, and the resulting paid and redeemed counts. Exclude interrupted cohorts from capacity, even if they reconcile after the cutoff.
+
+For the redemption pair, both stacks run the coupon service alone. Seed 512 and 16,384 locked wallets with matching settlement records. Verify both tables and the cumulative offsets across eight partitions. Replay 64 settled events and require zero new mutations. Only the guarded arm tries the conditional update first. Verify that the rollback counter accounts for replay misses. Report elapsed time from producer launch to final visibility and the remaining time after producer exit separately. A short drain rate for a prepared backlog does not establish continuous payment throughput.
 
 ### Checking wallet history in the locked bucket transaction
 

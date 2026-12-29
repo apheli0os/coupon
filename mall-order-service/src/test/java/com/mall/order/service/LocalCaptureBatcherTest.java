@@ -8,12 +8,15 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -619,8 +622,138 @@ class LocalCaptureBatcherTest {
         assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
     }
 
+    private static MockEnvironment wideProfile() {
+        return new MockEnvironment().withProperty("mall.order.payment.capture-batches", "true")
+                .withProperty("mall.order.payment.guarded-batches", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.guarded-batch-limit", "32");
+    }
+
+    private void rejectWidth(MockEnvironment env) {
+        assertThrows(IllegalArgumentException.class, () -> new LocalCaptureBatcher(tx, env, metrics));
+        assertThrows(IllegalArgumentException.class, () -> new LocalPaymentTransactions(mock(), mock(), env, metrics));
+    }
+
+    @Test
+    void wideLimitRequiresAnExplicitUnshardedAsynchronousGuardedProfileAtBothEntrypoints() {
+        assertEquals(16, metrics.get("mall.order.payment.capture.guarded.batch.limit").gauge().value());
+        assertEquals(16, LocalPaymentTransactions.configuredGuardedBatchLimit(
+                new MockEnvironment().withProperty("mall.order.payment.guarded-batch-limit", "16")));
+        for (String value : List.of("0", "15", "17", "31", "33", "32.0", "032", " 32", "")) {
+            rejectWidth(wideProfile().withProperty("mall.order.payment.guarded-batch-limit", value));
+        }
+        for (String option : List.of("capture-batches", "guarded-batches", "async-posting")) {
+            rejectWidth(wideProfile().withProperty("mall.order.payment." + option, "false"));
+        }
+        rejectWidth(wideProfile().withProperty("mall.order.payment.async-posting", "1"));
+        rejectWidth(wideProfile().withProperty("mall.order.payment.guarded-capture-percent", "99"));
+        var sharding = wideProfile();
+        sharding.setActiveProfiles("sharding");
+        rejectWidth(sharding);
+    }
+
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.CsvSource({"success,false", "fallback,false", "unknown,false",
+    @CsvSource({"17,success", "32,success", "32,fallback", "32,unknown"})
+    void wideDeferredQueueCountsOnlyAcknowledgedBatchesAndNeverReplaysAnUncertainCharge(int size, String outcome) throws Exception {
+        var registry = new SimpleMeterRegistry();
+        try {
+            batcher = new LocalCaptureBatcher(tx, wideProfile(), registry, 5000);
+            assertEquals(32, registry.get("mall.order.payment.capture.guarded.batch.limit").gauge().value());
+            var first = blockFirst();
+            var requests = new ArrayList<ConfirmedCapture>();
+            var followers = new ArrayList<Future<PostingAction>>();
+            for (int i = 2; i < size + 2; i++) {
+                var buyer = new Delivery(i, "o" + i);
+                var price = new ConfirmedPayment(BigDecimal.valueOf(i, 2), i % 2 == 0 ? null : 100L + i);
+                requests.add(new ConfirmedCapture(buyer, price));
+                when(tx.tryConfirmedCapture(buyer.userId(), buyer.orderId(), price)).thenReturn(true);
+                followers.add(pool.submit(() -> batcher.captureForDelivery(buyer.userId(), buyer.orderId(), price)));
+            }
+            await().atMost(3, SECONDS).until(() -> batcher.queued() == size);
+            when(tx.tryConfirmedCaptureBatch(anyList())).thenAnswer(invocation -> {
+                List<ConfirmedCapture> received = invocation.getArgument(0);
+                assertEquals(size, received.size());
+                assertEquals(Set.copyOf(requests), Set.copyOf(received));
+                if (outcome.equals("unknown")) {
+                    throw new IllegalStateException("commit acknowledgement lost");
+                }
+                return outcome.equals("success");
+            });
+            var extra = new ConfirmedPayment(new BigDecimal("19.00"), null);
+            Future<PostingAction> overflow = null;
+            if (size == 32) {
+                when(tx.tryConfirmedCapture(34L, "o34", extra)).thenReturn(true);
+                overflow = pool.submit(() -> batcher.captureForDelivery(34L, "o34", extra));
+                await().atMost(2, SECONDS).until(() -> batcher.queued() == 33);
+            }
+            release.countDown();
+            first.get(2, SECONDS);
+            for (var follower : followers) {
+                if (outcome.equals("unknown")) {
+                    assertThrows(ExecutionException.class, () -> follower.get(3, SECONDS));
+                } else {
+                    assertEquals(PostingAction.PUBLISH, follower.get(3, SECONDS));
+                }
+            }
+            if (overflow != null) {
+                assertEquals(PostingAction.PUBLISH, overflow.get(3, SECONDS));
+                verify(tx).tryConfirmedCapture(34L, "o34", extra);
+            }
+            verify(tx).tryConfirmedCaptureBatch(anyList());
+            verify(tx, never()).captureForDeliveryBatch(anyList());
+            for (var request : requests) {
+                var buyer = request.delivery();
+                verify(tx, times(outcome.equals("fallback") ? 1 : 0))
+                        .tryConfirmedCapture(buyer.userId(), buyer.orderId(), request.confirmation());
+                verify(tx, never()).captureForDelivery(buyer.userId(), buyer.orderId(), request.confirmation());
+            }
+            int committed = outcome.equals("success") ? size : 0;
+            String prefix = "mall.order.payment.capture.";
+            assertEquals(committed, registry.get(prefix + "large.rows").counter().count());
+            assertEquals(committed, registry.get(prefix + "batched").counter().count());
+            assertEquals(committed > 0 ? 1 : 0, registry.get(prefix + "large.batches").counter().count());
+            assertEquals(outcome.equals("fallback") ? size : 0, registry.get(prefix + "fallback").counter().count());
+            assertEquals(outcome.equals("unknown") ? size : 0, registry.get(prefix + "failures").counter().count());
+            assertEquals(0, batcher.queued());
+            assertEquals(0, batcher.activeLanes());
+        } finally {
+            release.countDown();
+            registry.close();
+        }
+    }
+
+    @Test
+    void wideProfileStillCapsLegacyAndSynchronousConfirmedAtSixteenPerTransaction() throws Exception {
+        batcher = new LocalCaptureBatcher(tx, wideProfile(), metrics, 5000);
+        var first = blockFirst();
+        var followers = new ArrayList<Future<?>>();
+        for (int i = 2; i <= 19; i++) {
+            followers.add(capture(i));
+        }
+        await().atMost(2, SECONDS).until(() -> batcher.queued() == 18);
+        var price = new ConfirmedPayment(new BigDecimal("19.00"), null);
+        for (int i = 20; i <= 37; i++) {
+            int buyer = i;
+            followers.add(pool.submit(() -> batcher.captureConfirmed(buyer, "o" + buyer, price)));
+        }
+        await().atMost(2, SECONDS).until(() -> batcher.queued() == 36);
+        var sizes = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        when(tx.captureBatch(anyList())).thenAnswer(invocation -> sizes.add("legacy-" + invocation.getArgument(0, List.class).size()));
+        when(tx.captureConfirmedBatch(anyList())).thenAnswer(invocation -> sizes.add("confirmed-" + invocation.getArgument(0, List.class).size()));
+        release.countDown();
+        first.get(3, SECONDS);
+        for (var follower : followers) {
+            follower.get(3, SECONDS);
+        }
+        assertEquals(List.of("legacy-16", "legacy-2", "confirmed-16", "confirmed-2"), List.copyOf(sizes));
+        assertEquals(0, count("large.batches"));
+        assertEquals(0, count("large.rows"));
+        verify(tx, never()).tryConfirmedCaptureBatch(anyList());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"success,false", "fallback,false", "unknown,false",
             "success,true", "fallback,true", "unknown,true"})
     void deferredQueueIsolatesProtocolsAndPreservesExactPostingAction(String outcome, boolean guarded) throws Exception {
         if (guarded) {

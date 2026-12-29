@@ -101,6 +101,7 @@ public final class CouponIssueBatcher {
             throw new IllegalArgumentException("Coupon batch linger must be 0..50 ms and below the queue timeout");
         }
         lingerNanos = nanos;
+        registry.gauge("mall.coupon.issue.batch.limit", this, batcher -> batcher.batchSize);
         registry.gauge("mall.coupon.issue.batch.wake.size", this, batcher -> batcher.wakeSize);
         registry.gauge("mall.coupon.issue.admission.capacity", this, batcher -> batcher.maxInflight);
         registry.gauge("mall.coupon.issue.admission.active", this, CouponIssueBatcher::inflight);

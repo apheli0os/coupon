@@ -1,6 +1,14 @@
 const driver = require('./cloud-checkout.cjs');
 const { timed, classify } = require('./cloud-component.cjs');
 
+const observedEndpoints = new Set(['claim', 'receipt', 'expedite', 'buy', 'result', 'quote', 'apply', 'pay']);
+
+function observeThrottle(totals, label, error) {
+  if (observedEndpoints.has(label) && /^(?:http_200_429|http_429_(?:-?\d+|invalid))$/.test(error?.message)) {
+    totals[label] = (totals[label] || 0) + 1;
+  }
+}
+
 function validate(first, rate, seconds, mode, env = {}) {
   const regular = ['existing', 'stages'].includes(mode) && [1, 5, 10, 20, 40, 80, 160].includes(rate)
     && [1, 20].includes(seconds);
@@ -104,6 +112,7 @@ async function run(first, rate, seconds, mode) {
   const arms = Object.fromEntries(['snapshot', 'lookup'].map(name => [name, { snapshot: name === 'snapshot',
     ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0, expedited: 0, throttled: 0 }]));
   const calls = {};
+  const throttling = {};
   const clientReceipts = process.env.CHECKOUT_WALLET_PAIR === 'true'
     ? { claim: { PENDING: 0, DELIVERED: 0 }, expedite: { PENDING: 0, DELIVERED: 0 } } : undefined;
   const pair = process.env.CHECKOUT_RECEIPT_PAIR === 'true';
@@ -126,7 +135,10 @@ async function run(first, rate, seconds, mode) {
         sent();
         calls[label] = (calls[label] || 0) + 1;
         if (delivery && label === 'receipt') delivery[receiptArm(user - first)].reads++;
-        return driver.request(buyer.token, ...args);
+        return driver.request(buyer.token, ...args).catch(error => {
+          observeThrottle(throttling, label, error);
+          throw error;
+        });
       };
       return work(buyer, send);
     });
@@ -190,7 +202,7 @@ async function run(first, rate, seconds, mode) {
       for (const k of ['ready', 'buyer']) group[k] = group[k].length ? driver.distribution(group[k]) : null;
     }
   }
-  return { ...ids, first, rate, seconds, mode, calls, split, delivery, layout_balanced: layout, client_receipts: clientReceipts,
+  return { ...ids, first, rate, seconds, mode, calls, throttling, split, delivery, layout_balanced: layout, client_receipts: clientReceipts,
     planned: count, receipts, unconfirmed,
     interrupted, reports, template_closed: true };
 }
@@ -216,4 +228,4 @@ function evidence(cohort) {
   return { receipts, unconfirmed };
 }
 
-module.exports = { validate, choose, evidence, quoteArm, layoutQuoteArm, receiptArm, checkout, summarizeArm };
+module.exports = { observeThrottle, validate, choose, evidence, quoteArm, layoutQuoteArm, receiptArm, checkout, summarizeArm };

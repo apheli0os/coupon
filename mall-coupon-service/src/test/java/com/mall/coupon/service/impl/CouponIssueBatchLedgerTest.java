@@ -403,6 +403,36 @@ class CouponIssueBatchLedgerTest {
                 .withProperty("mall.coupon.issue.combined-bucket-view", "true"), meters);
     }
 
+    @Test
+    void readGaugesFollowLiveDependenciesAndRejectShardedConfiguration() {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var options = fusedEnvironment().withProperty("mall.coupon.issue.prepared-delivery-read", "true");
+            ledger.configureBatchQuota(options, meters);
+            var view = meters.get("mall.coupon.issue.ledger.bucket.view.enabled").gauge();
+            var prepared = meters.get("mall.coupon.issue.ledger.delivery.prepared").gauge();
+            assertEquals(0, view.value());
+            assertEquals(0, prepared.value());
+            ledger.attachBatchStore(store);
+            assertEquals(0, view.value());
+            assertEquals(1, prepared.value());
+            twoBuckets(ledger);
+            assertEquals(1, view.value());
+            when(store.sharesWallet(wallet)).thenReturn(false);
+            assertEquals(0, view.value());
+            assertEquals(1, prepared.value());
+            options.setActiveProfiles("sharding");
+            ledger.configureBatchQuota(options, meters);
+            assertEquals(0, view.value());
+            assertEquals(0, prepared.value());
+        } finally {
+            meters.close();
+        }
+    }
+
     private static MockEnvironment fusedEnvironment() {
         return new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
                 .withProperty("mall.coupon.issue.combined-preflight", "true")

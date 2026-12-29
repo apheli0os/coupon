@@ -45,6 +45,8 @@ import java.util.OptionalInt;
 @Transactional(propagation = Propagation.REQUIRES_NEW)
 public class LocalPaymentTransactions {
 
+    static final int DEFAULT_CAPTURE_BATCH_LIMIT = 16;
+
     private final SeckillOrderMapper orders;
     private final LocalPaymentMapper payments;
     private final boolean singleDatabase;
@@ -52,6 +54,7 @@ public class LocalPaymentTransactions {
     private final boolean shardGrouped;
     private final boolean combinedPaymentRead;
     private final boolean combinedCapture;
+    private final int guardedBatchLimit;
     private final boolean bulkPosting;
     private final Counter bulkBatches;
     private final Counter bulkOrders;
@@ -69,6 +72,7 @@ public class LocalPaymentTransactions {
         this.payments = payments;
         sharded = OrderShardRouting.sharded(environment);
         singleDatabase = !sharded;
+        guardedBatchLimit = configuredGuardedBatchLimit(environment);
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
         bulkPosting = shardGrouped && environment.getProperty("mall.order.payment.merchant-bulk-sql", Boolean.class, false);
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
@@ -81,6 +85,24 @@ public class LocalPaymentTransactions {
         bulkBatches = registry.counter("mall.order.payment.merchant.bulk.batches");
         bulkOrders = registry.counter("mall.order.payment.merchant.bulk.orders");
         combinedCaptureHits = registerCombinedCaptureHits(registry);
+    }
+
+    static int configuredGuardedBatchLimit(Environment environment) {
+        String limit = environment.getProperty("mall.order.payment.guarded-batch-limit", "16");
+        if ("16".equals(limit)) {
+            return DEFAULT_CAPTURE_BATCH_LIMIT;
+        }
+        if (!"32".equals(limit)) {
+            throw new IllegalArgumentException("mall.order.payment.guarded-batch-limit must be 16 or 32");
+        }
+        if (OrderShardRouting.sharded(environment)
+                || !environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false)
+                || !environment.getProperty("mall.order.payment.guarded-batches", Boolean.class, false)
+                || environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) != 100
+                || !"true".equalsIgnoreCase(environment.getProperty("mall.order.payment.async-posting"))) {
+            throw new IllegalArgumentException("32-row capture requires one database, async posting and 100% guarded capture batches");
+        }
+        return 32;
     }
 
     @Transactional(readOnly = true)
@@ -268,7 +290,7 @@ public class LocalPaymentTransactions {
 
     public boolean tryConfirmedCaptureBatch(List<ConfirmedCapture> requests) {
         if (!singleDatabase || !TransactionSynchronizationManager.isActualTransactionActive()
-                || requests == null || requests.size() < 2 || requests.size() > 16) {
+                || requests == null || requests.size() < 2 || requests.size() > guardedBatchLimit) {
             return false;
         }
         var ordersSeen = new HashSet<String>();

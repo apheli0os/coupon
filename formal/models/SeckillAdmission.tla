@@ -55,13 +55,15 @@ Cutover ==
   /\ mirror' = Projection(revision, remaining)
   /\ UNCHANGED <<receipt, active, pending, orders, released, remaining, revision, staged, lastReply, soldOut, delivery, lastBlocked>>
 
+CandidateBatch(S) == 1 <= Cardinality(S) /\ Cardinality(S) <= remaining
 EligibleBatch(S, ids) ==
-  /\ 1 <= Cardinality(S) /\ Cardinality(S) <= remaining
+  /\ CandidateBatch(S)
   /\ \A k \in S : BatchReceipt(k) = None /\ Unused(ids[k])
   /\ \A a, b \in S : a # b => ids[a] # ids[b]
 
+CanStagePurchase == LegacyWritesFenced /\ staged = NoStage
 StagePurchase(S, ids, exhausted) ==
-  /\ LegacyWritesFenced /\ staged = NoStage /\ EligibleBatch(S, ids)
+  /\ CanStagePurchase /\ EligibleBatch(S, ids)
   /\ exhausted \subseteq {k \in Requests \ S : BatchReceipt(k) = None}
   /\ exhausted # {} => Cardinality(S) = remaining
   /\ staged' = [key |-> 0, ids |-> ids, exhausted |-> exhausted, op |-> "PURCHASE"]
@@ -172,9 +174,14 @@ BlockBeforeBusiness(k) ==
   /\ UNCHANGED <<mode, receipt, active, pending, orders, released, remaining, revision, mirror, staged, lastReply, soldOut, delivery>>
 
 Next ==
-  \/ \E k \in Requests, id \in OrderIds : Reserve(k, id)
-  \/ \E S \in SUBSET Requests : \E ids \in [S -> OrderIds] :
-       \E exhausted \in SUBSET {k \in Requests \ S : BatchReceipt(k) = None} : StagePurchase(S, ids, exhausted)
+  \/ mode = "REDIS" /\ \E k \in Requests, id \in OrderIds : Reserve(k, id)
+  \/ /\ CanStagePurchase
+     /\ \E S \in SUBSET Requests :
+          /\ CandidateBatch(S)
+          /\ \E ids \in [S -> OrderIds] :
+               /\ EligibleBatch(S, ids)
+               /\ \E exhausted \in SUBSET {k \in Requests \ S : BatchReceipt(k) = None} :
+                    StagePurchase(S, ids, exhausted)
   \/ \E k \in Requests : Expire(k) \/ StageRelease(k) \/ CreateLegacy(k) \/ Confirm(k) \/ CancelLegacy(k) \/ Publish(k) \/ BlockBeforeBusiness(k)
   \/ \E k \in Requests :
        \/ SqlAdmission /\ Replay(k, BatchReceipt(k))
@@ -203,9 +210,10 @@ StableReceipts == [][\A k \in Issued : receipt'[k] = receipt[k]]_vars
 BatchReceiptsMatchIssued ==
   SqlAdmission => \A k \in Requests : BatchReceipt(k) = FallbackReceipt(k) /\ BatchReceipt(k) = receipt[k]
 ProjectionSelfHeal ==
-  \A S \in SUBSET Requests : \A ids \in [S -> OrderIds] :
-    (SqlAdmission /\ staged = NoStage /\ SafeProjection /\ EligibleBatch(S, ids))
-      => ENABLED (StagePurchase(S, ids, {}) \/ RepairMissingProjection)
+  (SqlAdmission /\ staged = NoStage /\ SafeProjection) =>
+    \A S \in SUBSET Requests : CandidateBatch(S) =>
+      \A ids \in [S -> OrderIds] : EligibleBatch(S, ids) =>
+        ENABLED (StagePurchase(S, ids, {}) \/ RepairMissingProjection)
 NoFalseSoldOut == soldOut # {} => remaining = 0
 PendingCanBeRepublished == \A k \in pending \ delivery.published : SqlAdmission => ENABLED Publish(k)
 OrdersRequireReceipt == orders \subseteq Issued

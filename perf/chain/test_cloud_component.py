@@ -37,11 +37,14 @@ class CaptureTest(unittest.TestCase):
         self.assertLessEqual(len(module.PLAN), 11)
         for suite in ('component-pay', *module.POLL_ARMS):
             self.assertEqual(module.payment_plan(suite), module.PLAN)
-        for suite in module.WORKER_ARMS:
+        for suite in module.CAPTURE_TRIALS:
             self.assertEqual(module.payment_plan(suite), (*module.PLAN[:-2], (1500, 20), (2000, 20)))
 
-    def test_worker_arms_change_only_the_capture_worker_count_from_long_polling(self):
-        for suite, workers in [('component-pay-workers', (1, 2)), ('component-pay-workers-reverse', (2, 1))]:
+    def test_capture_arms_change_only_the_selected_setting_from_long_polling(self):
+        for suite, workers, limits in [('component-pay-workers', (1, 2), None),
+                                       ('component-pay-workers-reverse', (2, 1), None),
+                                       ('component-pay-width', (1, 1), (16, 32)),
+                                       ('component-pay-width-reverse', (1, 1), (32, 16))]:
             for second in (False, True):
                 port = module.lab.listener_ports(second)[0]['order']
                 long_poll = 'component-pay-poll' if second else 'component-pay-poll-reverse'
@@ -53,11 +56,16 @@ class CaptureTest(unittest.TestCase):
                     reference = runner.service_options('order', 'order', port)
                     runner.data = base | module.payment_arm(suite, second)
                     options = runner.service_options('order', 'order', port)
-                self.assertEqual([flag.replace('capture-workers=1', f'capture-workers={workers[second]}')
-                                  for flag in reference], options)
+                expected = [flag.replace('capture-workers=1', f'capture-workers={workers[second]}') for flag in reference]
+                if limits:
+                    expected.append(f'--mall.order.payment.guarded-batch-limit={limits[second]}')
+                self.assertCountEqual(expected, options)
                 self.assertEqual((runner.data['capture_workers'], runner.data['capture_batch_limit'],
                                   runner.data['capture_queue_limit'], runner.data['capture_wait_ms']),
-                                 (workers[second], 16, 64, 120))
+                                 (workers[second], limits[second] if limits else 16, 64, 120))
+                runner.data['capture_workers'] = 3 - workers[second]
+                with self.assertRaises(RuntimeError):
+                    runner.service_options('order', 'order', port)
 
     def test_both_poll_orders_change_only_compatibility_settings(self):
         for suite, arms in [('component-pay-poll', ('default', 'long')),
@@ -167,6 +175,25 @@ class CaptureTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 module.poll_evidence(bad)
 
+    def test_width_needs_committed_large_batches_and_valid_remaining_small_batches(self):
+        def evidence(width, sizes, count, rows):
+            n = sum(sizes)
+            delta = self.delta(n, capture_singles=0, capture_batches=len(sizes), capture_batched=n,
+                               capture_large_batches=count, capture_large_rows=rows)
+            row = dict(planned=n, launched=n, captured=n, posted=n, unknown_confirmed=0, delta=delta)
+            return module.capture_evidence(row, 1, width)
+
+        for limit in (16, 32):
+            self.assertFalse(evidence(limit, (2, 16), 0, 0)['path_exercised'])
+        large = evidence(32, (17, 32, 2, 16), 2, 49)
+        self.assertTrue(large['path_exercised'])
+        self.assertEqual((large['large_batches'], large['large_rows'], large['batch_limit']), (2, 49, 32))
+        for count, rows in ((1, 16), (1, 33), (1, 31), (2, 36), (0, 0), (1, None), (-1, -17)):
+            with self.assertRaises(RuntimeError):
+                evidence(32, (32, 16), count, rows)
+        with self.assertRaises(RuntimeError):
+            evidence(16, (16, 16), 1, 17)
+
     def test_early_stop_reports_cutoff_costs_and_late_posting_without_counting_a_lost_receipt(self):
         runner = object.__new__(module.DirectPayment)
         runner.ports = dict(order=24183)
@@ -243,12 +270,19 @@ class CaptureTest(unittest.TestCase):
                        replay_checked=rate == 1, settled_on_time=True, audit_passed=True,
                        steady=dict(eligible=seconds >= 16), debt=dict(overloaded=stop),
                        stop_reasons=['merchant_backlog'] if stop else [], poll_evidence=dict(rate=rate))
-            if suite in module.WORKER_ARMS:
+            if suite in module.CAPTURE_TRIALS:
                 workers = runner.data['capture_workers']
                 runner.data['observed_capture_workers'] = workers
                 row.update(observed_capture_workers=workers, delta=self.delta(rate*seconds), launched=rate*seconds,
                            captured=rate*seconds, unknown_confirmed=0)
-                row['capture_evidence'] = module.capture_evidence(row, workers)
+                width = None
+                if suite in module.WIDTH_ARMS:
+                    width = runner.data['capture_batch_limit']
+                    runner.data['observed_capture_batch_limit'] = row['observed_capture_batch_limit'] = width
+                    size = 17 if width == 32 and rate >= 1000 else 0
+                    row['delta'].update(capture_singles=rate*seconds-size, capture_batches=int(size > 0),
+                                        capture_batched=size, capture_large_batches=int(size > 0), capture_large_rows=size)
+                row['capture_evidence'] = module.capture_evidence(row, workers, width)
                 row['poll_evidence']['capture'] = row['capture_evidence']
             runner.data['stages'].append(row)
             return not stop
@@ -332,3 +366,20 @@ class CaptureTest(unittest.TestCase):
         for other in ['component-pay', 'component-pay-poll']:
             with self.assertRaises(RuntimeError):
                 self.simulate(other, first)
+
+    def test_width_trials_keep_actual_width_and_exercised_windows_in_both_orders(self):
+        for suite, widths in module.WIDTH_ARMS.items():
+            first = self.simulate(suite, stop_rate=1500)
+            second = self.simulate(suite, first, stop_rate=None)
+            self.assertEqual(list(second['comparison']), [f'width-{n}' for n in widths])
+            for width in widths:
+                for stage in second['comparison'][f'width-{width}']:
+                    self.assertEqual(stage['capture']['workers'], 1)
+                    self.assertEqual(stage['capture']['batch_limit'], width)
+                    self.assertEqual(stage['capture']['path_exercised'], width == 32 and stage['rate'] >= 1000)
+            last = first['stages'][-1]
+            for bad in (dict(observed_capture_batch_limit=widths[1]), dict(capture_workers=2),
+                        dict(capture_batch_limit=widths[1]), dict(fetch_arm='default'),
+                        dict(stages=[*first['stages'][:-1], last | dict(observed_capture_batch_limit=widths[1])])):
+                with self.assertRaises(RuntimeError):
+                    module.verify_reference(first | bad, second)

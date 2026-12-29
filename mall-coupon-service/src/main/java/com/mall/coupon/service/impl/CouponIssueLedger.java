@@ -68,7 +68,7 @@ public class CouponIssueLedger {
     private final boolean optimisticConfirm;
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
-    private boolean combinedBucketView;
+    private volatile boolean combinedBucketView;
     private volatile boolean fusedBucketPreflight;
     private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
@@ -154,6 +154,10 @@ public class CouponIssueLedger {
         fusedBucketPreflight = combinedBucketView
                 && environment.getProperty("mall.coupon.issue.fused-bucket-preflight", Boolean.class, false);
         registry.gauge("mall.coupon.issue.fused.bucket.enabled", this, ledger -> ledger.fusedBucketAvailable() ? 1 : 0);
+        registry.gauge("mall.coupon.issue.ledger.bucket.view.enabled", this,
+                ledger -> ledger.combinedBucketView && ledger.hasStripedBuckets() && ledger.preflightAvailable() ? 1 : 0);
+        registry.gauge("mall.coupon.issue.ledger.delivery.prepared", this,
+                ledger -> ledger.preparedDeliveryRead && ledger.batchStore != null ? 1 : 0);
         registry.gauge("mall.coupon.issue.preflight.enabled", this, ledger -> ledger.preflightAvailable() ? 1 : 0);
     }
 

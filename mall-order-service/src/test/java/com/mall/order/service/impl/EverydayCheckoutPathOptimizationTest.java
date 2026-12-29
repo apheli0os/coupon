@@ -40,6 +40,8 @@ import org.apache.ibatis.reflection.SystemMetaObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.springframework.aop.framework.ProxyFactory;
@@ -416,11 +418,17 @@ class EverydayCheckoutPathOptimizationTest {
         assertEquals(2, count("seckill_order WHERE order_id LIKE 'guard-%' AND status=0"));
     }
 
-    @Test
-    void guardedBatchCapturesSixteenWithTwoStatementsAndDoesNotRepeatCommittedOrders() {
-        var tx = paymentTx(new MockEnvironment());
-        var batch = new java.util.ArrayList<ConfirmedCapture>();
-        for (int i = 0; i < 16; i++) {
+    private static MockEnvironment wideGuardedProfile() {
+        return new MockEnvironment().withProperty("mall.order.payment.capture-batches", "true")
+                .withProperty("mall.order.payment.guarded-batches", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.guarded-batch-limit", "32");
+    }
+
+    private List<ConfirmedCapture> guardedRows(int size) {
+        var batch = new ArrayList<ConfirmedCapture>();
+        for (int i = 0; i < size; i++) {
             String id = "settle-" + i;
             Long coupon = i % 2 == 0 ? null : 500L + i;
             long buyer = 7200L + i;
@@ -429,19 +437,71 @@ class EverydayCheckoutPathOptimizationTest {
             batch.add(new ConfirmedCapture(new Delivery(buyer, id), new ConfirmedPayment(amount, coupon)));
         }
         db.update("UPDATE seckill_order SET pay_amount=NULL WHERE order_id='settle-0'");
+        return batch;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {16, 17, 32})
+    void guardedBatchCapturesWithTwoStatementsAndDoesNotRepeatCommittedOrders(int size) {
+        var tx = paymentTx(size == 16 ? new MockEnvironment() : wideGuardedProfile());
+        var batch = guardedRows(size);
         dialect.reset();
         txManager.reset();
         assertTrue(tx.tryConfirmedCaptureBatch(batch));
         assertEquals(2, dialect.count());
         assertEquals(1, txManager.commits());
         assertFalse(tx.tryConfirmedCaptureBatch(batch));
-        assertEquals(16, count("seckill_order WHERE status=3 AND active_flag=1"));
-        assertEquals(16, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertEquals(size, count("seckill_order WHERE status=3 AND active_flag=1"));
+        assertEquals(size, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
         assertEquals(0, count("order_payment_ledger"));
         for (var item : batch) {
             var buyer = item.delivery();
             assertEquals(item.confirmation().payAmount(), payments.charge(buyer.userId(), buyer.orderId()).capturedAmount());
         }
+    }
+
+    @Test
+    void widerCaptureRejectsOverflowDuplicateOrderAndEveryUnrelatedWritePathBeforeSql() {
+        var standard = paymentTx(new MockEnvironment());
+        var wide = paymentTx(wideGuardedProfile());
+        var batch = guardedRows(33);
+        var seventeen = batch.subList(0, 17);
+        var duplicate = new ArrayList<>(batch.subList(0, 32));
+        var first = duplicate.get(0);
+        duplicate.set(31, new ConfirmedCapture(new Delivery(7231, first.delivery().orderId()), first.confirmation()));
+        dialect.reset();
+        assertFalse(standard.tryConfirmedCaptureBatch(seventeen));
+        assertFalse(wide.tryConfirmedCaptureBatch(batch));
+        assertFalse(wide.tryConfirmedCaptureBatch(duplicate));
+        assertFalse(wide.captureConfirmedBatch(seventeen));
+        assertFalse(wide.captureForDeliveryBatch(seventeen));
+        assertFalse(wide.captureBatch(seventeen.stream().map(ConfirmedCapture::delivery).toList()));
+        assertEquals(0, dialect.count());
+        assertEquals(33, count("seckill_order WHERE status=0"));
+        assertEquals(0, count("local_channel_charge"));
+    }
+
+    @Test
+    void wideCaptureRollsBackMixedStatesAndReconcilesALostCommitWithoutAnotherCharge() {
+        var tx = paymentTx(wideGuardedProfile());
+        var batch = guardedRows(32);
+        var last = batch.get(31);
+        db.update("UPDATE seckill_order SET status=2 WHERE order_id='settle-31'");
+        assertFalse(tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(31, count("seckill_order WHERE status=0"));
+        assertEquals(0, count("local_channel_charge"));
+        db.update("UPDATE seckill_order SET status=0 WHERE order_id='settle-31'");
+        txManager.reset();
+        txManager.loseNextAcknowledgement = true;
+        assertThrows(org.springframework.transaction.TransactionSystemException.class, () -> tx.tryConfirmedCaptureBatch(batch));
+        assertEquals(1, txManager.commits());
+        assertEquals(32, count("seckill_order WHERE status=3"));
+        assertEquals(32, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
+        assertFalse(tx.tryConfirmedCaptureBatch(batch));
+        var buyer = last.delivery();
+        assertEquals(PostingAction.ALREADY_PENDING, tx.captureForDelivery(buyer.userId(), buyer.orderId(), last.confirmation()));
+        assertEquals(32, count("local_channel_charge"));
+        assertEquals(0, count("order_payment_ledger"));
     }
 
     @Test

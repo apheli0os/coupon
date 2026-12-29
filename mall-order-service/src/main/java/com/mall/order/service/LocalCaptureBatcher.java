@@ -24,7 +24,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 final class LocalCaptureBatcher {
-    private static final int BATCH_LIMIT = 16;
+    private static final int BATCH_LIMIT = LocalPaymentTransactions.DEFAULT_CAPTURE_BATCH_LIMIT;
     private static final int QUEUE_LIMIT = 64;
     private static final long WAIT_MILLIS = 120;
     private static final String METRIC = "mall.order.payment.capture.";
@@ -60,6 +60,7 @@ final class LocalCaptureBatcher {
     private final boolean enabled;
     private final int guardedPercent;
     private final boolean guardedBatches;
+    private final int guardedBatchLimit;
     private final Timer guardedDuration;
     private final Timer lockedDuration;
     private final Counter guardedCommit;
@@ -69,6 +70,8 @@ final class LocalCaptureBatcher {
     private final long waitMillis;
     private final Counter committed;
     private final Counter batched;
+    private final Counter largeBatches;
+    private final Counter largeRows;
     private final Counter singles;
     private final Counter fallback;
     private final Counter failures;
@@ -79,12 +82,17 @@ final class LocalCaptureBatcher {
     private final Timer queue;
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry) {
+        this(transactions, environment, registry, WAIT_MILLIS);
+    }
+
+    LocalCaptureBatcher(LocalPaymentTransactions transactions, Environment environment, MeterRegistry registry, long waitMillis) {
         this(transactions, OrderShardRouting.shardGroupedEnabled(environment)
                         && environment.getProperty("mall.order.payment.capture-batches", Boolean.class, false),
-                OrderShardRouting.sharded(environment), registry, WAIT_MILLIS, configuredWorkers(environment),
+                OrderShardRouting.sharded(environment), registry, waitMillis, configuredWorkers(environment),
                 OrderShardRouting.shardGroupedEnabled(environment)
                         ? environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) : 0,
-                environment.getProperty("mall.order.payment.guarded-batches", Boolean.class, false));
+                environment.getProperty("mall.order.payment.guarded-batches", Boolean.class, false),
+                LocalPaymentTransactions.configuredGuardedBatchLimit(environment));
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis) {
@@ -102,6 +110,12 @@ final class LocalCaptureBatcher {
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
                         MeterRegistry registry, long waitMillis, int workers, int guardedPercent, boolean guardedBatches) {
+        this(transactions, enabled, sharded, registry, waitMillis, workers, guardedPercent, guardedBatches, BATCH_LIMIT);
+    }
+
+    private LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
+                                MeterRegistry registry, long waitMillis, int workers, int guardedPercent, boolean guardedBatches,
+                                int guardedBatchLimit) {
         if (workers != 1 && workers != 2) {
             throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         }
@@ -118,6 +132,8 @@ final class LocalCaptureBatcher {
             throw new IllegalArgumentException("Guarded batches require one database, capture batches and 100% guarded capture");
         }
         this.guardedBatches = guardedBatches;
+        this.guardedBatchLimit = guardedBatchLimit;
+        registry.gauge(METRIC + "guarded.batch.limit", this, batcher -> batcher.guardedBatchLimit);
         registry.gauge(METRIC + "guarded.batches.enabled", this, batcher -> batcher.guardedBatches ? 1 : 0);
         this.guardedPercent = guardedPercent;
         registry.gauge(METRIC + "guarded.percent", this, batcher -> batcher.guardedPercent);
@@ -132,6 +148,8 @@ final class LocalCaptureBatcher {
         registry.gauge(METRIC + "shard_grouped", this, batcher -> batcher.enabled && batcher.sharded ? 1.0 : 0.0);
         committed = registry.counter(METRIC + "batches");
         batched = registry.counter(METRIC + "batched");
+        largeBatches = registry.counter(METRIC + "large.batches");
+        largeRows = registry.counter(METRIC + "large.rows");
         singles = registry.counter(METRIC + "singles");
         fallback = registry.counter(METRIC + "fallback");
         failures = registry.counter(METRIC + "failures");
@@ -282,11 +300,12 @@ final class LocalCaptureBatcher {
     }
 
     private synchronized List<Ticket> take(Ticket leader) {
-        var batch = new ArrayList<Ticket>(BATCH_LIMIT);
+        int limit = guardedBatches && leader.mode == Mode.DEFERRED ? guardedBatchLimit : BATCH_LIMIT;
+        var batch = new ArrayList<Ticket>(limit);
         batch.add(leader);
         Lane lane = lanes.get(leader.shard);
         if (lane != null) {
-            while (batch.size() < BATCH_LIMIT && !lane.waiting.isEmpty() && leader.mode == lane.waiting.getFirst().mode) {
+            while (batch.size() < limit && !lane.waiting.isEmpty() && leader.mode == lane.waiting.getFirst().mode) {
                 batch.add(lane.waiting.removeFirst());
             }
         }
@@ -317,6 +336,10 @@ final class LocalCaptureBatcher {
                         : transactions.captureForDeliveryBatch(requests);
                 if (guardedBatches && success) {
                     count(guardedCommit, batch.size());
+                    if (batch.size() > BATCH_LIMIT) {
+                        count(largeBatches, 1);
+                        count(largeRows, batch.size());
+                    }
                 }
             }
             if (success) {
