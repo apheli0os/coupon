@@ -49,6 +49,28 @@ def wallet_schedule(scope):
                                 for seconds in (30, 60)]
 
 
+def verify_delivery(row):
+    groups = row['delivery']
+    require(set(groups) == {'wait', 'immediate'} and groups['wait']['wait'] and not groups['immediate']['wait'],
+            'Invalid delivery cohorts')
+    require(sum(g['launched'] for g in groups.values()) == row['launched'], 'Mismatched buyer count')
+    for call, field in [('expedite', 'expedited'), ('receipt', 'reads')]:
+        require(sum(g[field] for g in groups.values()) == row['calls'].get(call, 0), 'Unmatched receipt traffic')
+    if row['interrupted']:
+        return
+    counters = row['path_delta']
+    waiting = groups['wait']['launched']
+    require(sum(counters['receipt_' + k] for k in ('direct', 'notified', 'timeout')) == waiting,
+            'Receipt observation mismatch')
+    require(groups['wait']['reads'] + groups['wait']['expedited'] >= counters['receipt_timeout'],
+            'Unconfirmed timed out receipt')
+    for g in groups.values():
+        require(all((g[k] or {}).get('count', 0) == g['launched'] for k in ('ready', 'buyer'))
+                and 0 <= g['throttled'] <= g['expedited'] <= g['launched'], 'Unmatched delivery timing')
+        if row['planned'] > 1:
+            require(g['launched'] * 2 == row['planned'] == 4 * g['snapshots'], 'Unbalanced quote cohort')
+
+
 def check_instant(row):
     calls, counts, split = row['calls'], row['path_delta'], row['split']
     snap, lookup = split['snapshot'], split['lookup']
@@ -84,12 +106,15 @@ class Wallet(cloud_green.GreenCheckout):
         self.data.update(scope=scope, variant='preissued', experiment='component-wallet', await_delivery=True,
                          direct_expedite=False, intended_mix=None, mix_rate=None, primary='buyer_capture')
         self.scope = scope
+        self.paired_delivery = os.getenv('SUITE') == 'component-delivery'
         if scope == 'instant':
             self.quote_trial = True
             self.data['order_fetch_options'] = cloud_background.settings(True)
             self.context_key = secrets.token_hex(32)
             self.data.update(variant='parallel-quote', quote_context=True, direct_expedite=True, await_delivery=False,
                              merchant_polling=False, primary='CAPTURED', combined_binding=True)
+            if self.paired_delivery:
+                self.data.update(variant='paired-delivery', await_delivery=True)
 
     def service_options(self, service, name, port):
         flags = super().service_options(service, name, port)
@@ -103,6 +128,11 @@ class Wallet(cloud_green.GreenCheckout):
         coupon = lab.fetch(self.ports['coupon'], 'prometheus')
         sale = lab.fetch(self.ports['seckill'], 'prometheus')
         counts = self.observed_coupon_counters(coupon)
+        if self.paired_delivery:
+            for outcome in ('direct', 'notified', 'timeout'):
+                value = lab.value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
+                require(value is not None and value.is_integer() and value >= 0, 'Missing receipt counter')
+                counts['receipt_' + outcome] = int(value)
         counts.update(cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')))
         counts.update(cloud_paths.quote_counters(coupon, True, ('used', 'fallback')))
         counts.update(cloud_paths.quote_counters(sale, True, ('issued',)))
@@ -130,6 +160,7 @@ class Wallet(cloud_green.GreenCheckout):
         env = super().driver_environment() | dict(MODE='component-wallet')
         env.pop('CHECKOUT_GREEN_PERCENT')
         env.pop('CHECKOUT_GREEN_NOTIFY')
+        env['CHECKOUT_RECEIPT_PAIR'] = str(self.paired_delivery).lower()
         cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-wallet.cjs', self.scope,
                str(first), str(rate), str(seconds)]
         before = self.order_counters(self.ports['order'])
@@ -173,6 +204,8 @@ class Wallet(cloud_green.GreenCheckout):
             row['path_delta'] = {k: after[k]-v for k, v in initial.items()}
             row['fetches'] = cloud_background.activity(row['path_delta'])
             check_instant(row)
+            if self.paired_delivery:
+                verify_delivery(row)
         if row['interrupted']:
             require(row['template_closed'] and len(receipts) + len(unconfirmed) <= count, 'Invalid capture subset')
             row['eligible'] = False
@@ -213,7 +246,8 @@ class Wallet(cloud_green.GreenCheckout):
     def run(self):
         lab.check_host()
         require(not lab.SECOND_STACK and os.getenv('MODE') == 'component-wallet'
-                and os.environ['SUITE'] == 'component-' + self.scope
+                and (os.environ['SUITE'] == 'component-' + self.scope
+                     or self.paired_delivery and self.scope == 'instant')
                 and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Hosted wallet test required')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
@@ -248,7 +282,8 @@ class Wallet(cloud_green.GreenCheckout):
 
 if __name__ == '__main__':
     with ExitStack() as stack:
-        runner = Wallet(stack, os.environ['SUITE'].split('-')[-1])
+        scope = os.environ['SUITE'].split('-')[-1]
+        runner = Wallet(stack, 'instant' if scope == 'delivery' else scope)
         try:
             runner.run()
         except Exception:

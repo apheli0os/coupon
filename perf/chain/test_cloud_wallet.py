@@ -50,3 +50,16 @@ class WalletTest(unittest.TestCase):
         for rate in (200, 500, 1000):
             self.assertIn((rate, 30), steps)
             self.assertIn((rate, 60), steps)
+
+    def test_delivery_and_quote_mixes_have_the_same_size_and_cover_pending_reads(self):
+        group = dict(launched=10, snapshots=5, expedited=5, throttled=0, reads=1, ready=dict(count=10), buyer=dict(count=10))
+        accounts = dict(wait=group | dict(wait=True), immediate=group | dict(wait=False))
+        row = dict(planned=20, launched=20, delivery=accounts, interrupted=False, calls=dict(expedite=10, receipt=2),
+                   path_delta=dict(receipt_direct=1, receipt_notified=3, receipt_timeout=6))
+        wallet.verify_delivery(row)
+        for field in ['launched', 'snapshots', 'expedited', 'reads']:
+            other = row | dict(delivery=accounts | dict(wait=accounts['wait'] | {field: 0}))
+            with self.assertRaises(RuntimeError):
+                wallet.verify_delivery(other)
+        with self.assertRaises(RuntimeError):
+            wallet.verify_delivery(row | dict(path_delta=dict(receipt_direct=1, receipt_notified=2, receipt_timeout=7)))

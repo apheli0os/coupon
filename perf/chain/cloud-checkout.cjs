@@ -212,7 +212,7 @@ async function greenStep(send, path, order, key, untilOrder, delay, pause) {
 
 async function claim(send, template, user, key, trace = null, pause = sleep, green = null) {
   const path = '/api/coupon/claim/' + template;
-  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' ? '&awaitDelivery=true' : '';
+  const wait = process.env.CHECKOUT_AWAIT_DELIVERY === 'true' && green?.wait !== false ? '&awaitDelivery=true' : '';
   let receipt = await send('claim', path + '/requests?receiptVersion=2' + wait, 'POST', key);
   const coupon = receipt?.claimId;
   const early = process.env.CHECKOUT_EARLY_RECEIPT === 'true';

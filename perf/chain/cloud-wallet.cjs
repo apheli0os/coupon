@@ -22,9 +22,13 @@ function quoteArm(index) {
   return index % 4 === 0 || index % 4 === 3 ? 'snapshot' : 'lookup';
 }
 
-async function checkout(buyer, send, ids, key, arm, bind, capture) {
+function receiptArm(index) {
+  return [0, 1, 6, 7].includes(index % 8) ? 'immediate' : 'wait';
+}
+
+async function checkout(buyer, send, ids, key, arm, bind, capture, delivery) {
   let observed;
-  const green = {};
+  const green = { wait: delivery?.wait };
   const start = performance.now();
   const observe = async (label, ...args) => {
     let result;
@@ -45,11 +49,19 @@ async function checkout(buyer, send, ids, key, arm, bind, capture) {
   } finally {
     if (green.used) arm.expedited++;
     if (green.throttled) arm.throttled++;
+    if (delivery) {
+      delivery.launched++;
+      if (arm.snapshot) delivery.snapshots++;
+      if (green.used) delivery.expedited++;
+      if (green.throttled) delivery.throttled++;
+    }
   }
   const [, orderId, coupon, partition, offset, allocationToken] = row;
   buyer.order = { orderId, partition, offset, allocationToken };
   buyer.coupon = coupon;
-  arm.ready.push(performance.now() - start);
+  const readyTime = performance.now() - start;
+  arm.ready.push(readyTime);
+  if (delivery) delivery.ready.push(readyTime);
   const payload = driver.quoteRequest(orderId, coupon, true, arm.snapshot ? observed : undefined);
   if (payload.quoteContext) arm.forwarded++;
   const quoteStart = performance.now();
@@ -62,7 +74,9 @@ async function checkout(buyer, send, ids, key, arm, bind, capture) {
   const beforePay = performance.now();
   const result = await capture(buyer, send);
   arm.pay.push(performance.now() - beforePay);
-  arm.buyer.push(performance.now() - start);
+  const buyerTime = performance.now() - start;
+  arm.buyer.push(buyerTime);
+  if (delivery) delivery.buyer.push(buyerTime);
   return result;
 }
 
@@ -79,6 +93,11 @@ async function run(first, rate, seconds, mode) {
   const arms = Object.fromEntries(['snapshot', 'lookup'].map(name => [name, { snapshot: name === 'snapshot',
     ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0, expedited: 0, throttled: 0 }]));
   const calls = {};
+  const pair = process.env.CHECKOUT_RECEIPT_PAIR === 'true';
+  if (pair && (mode !== 'instant' || process.env.CHECKOUT_AWAIT_DELIVERY !== 'true')) throw new Error('unexpected_pair');
+  const delivery = pair ? Object.fromEntries(['immediate', 'wait'].map(k => [k, {
+    wait: k === 'wait', launched: 0, snapshots: 0, expedited: 0, throttled: 0, reads: 0, ready: [], buyer: [],
+  }])) : null;
   const cohort = new Map();
   const reports = {};
   const incomplete = new Error('incomplete');
@@ -90,6 +109,7 @@ async function run(first, rate, seconds, mode) {
       const send = (label, ...args) => {
         sent();
         calls[label] = (calls[label] || 0) + 1;
+        if (delivery && label === 'receipt') delivery[receiptArm(user - first)].reads++;
         return driver.request(buyer.token, ...args);
       };
       return work(buyer, send);
@@ -128,7 +148,7 @@ async function run(first, rate, seconds, mode) {
     }
     if (mode === 'instant') {
       await step('checkout', rate, (buyer, send) => checkout(buyer, send, ids, key(buyer.user),
-        arms[quoteArm(buyer.user - first)], bind, capture));
+        arms[quoteArm(buyer.user - first)], bind, capture, delivery?.[receiptArm(buyer.user - first)]));
     } else if (mode === 'stages') {
       await step('prepare_order', Math.min(rate, 20), create);
       await step('quote', rate, quote);
@@ -149,7 +169,12 @@ async function run(first, rate, seconds, mode) {
   const { receipts, unconfirmed } = evidence(cohort);
   await driver.request(driver.credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
   const split = mode === 'instant' ? { lookup: summarizeArm(arms.lookup), snapshot: summarizeArm(arms.snapshot) } : null;
-  return { ...ids, first, rate, seconds, mode, calls, split, planned: count, receipts, unconfirmed,
+  if (delivery) {
+    for (const group of Object.values(delivery)) {
+      for (const k of ['ready', 'buyer']) group[k] = group[k].length ? driver.distribution(group[k]) : null;
+    }
+  }
+  return { ...ids, first, rate, seconds, mode, calls, split, delivery, planned: count, receipts, unconfirmed,
     interrupted, reports, template_closed: true };
 }
 
@@ -174,4 +199,4 @@ function evidence(cohort) {
   return { receipts, unconfirmed };
 }
 
-module.exports = { validate, choose, evidence, quoteArm, checkout, summarizeArm };
+module.exports = { validate, choose, evidence, quoteArm, receiptArm, checkout, summarizeArm };

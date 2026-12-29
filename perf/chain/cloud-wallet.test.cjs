@@ -96,3 +96,34 @@ test('an expedite refusal uses the original receipt and keeps failure counts eve
     assert.equal(stats.throttled, denied ? 0 : 1);
   }
 });
+
+test('both receipt policies cover both quote arms with identical counts', () => {
+  const { receiptArm, quoteArm } = require('./cloud-wallet.cjs');
+  for (const n of [20, 60, 100, 300, 1200, 60000]) {
+    const counts = new Map();
+    for (let i = 0; i < n; i++) {
+      const arm = receiptArm(i) + ':' + quoteArm(i);
+      counts.set(arm, (counts.get(arm) || 0) + 1);
+    }
+    assert.deepEqual([...counts.values()], Array(4).fill(n / 4));
+  }
+});
+
+test('only the wait arm opts into a delivery notification before expediting', async () => {
+  const { claim } = require('./cloud-checkout.cjs');
+  const previous = process.env.CHECKOUT_AWAIT_DELIVERY;
+  process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+  try {
+    for (const wait of [true, false]) {
+      const send = async (label, url) => {
+        assert.equal(label, 'claim');
+        assert.equal(url.includes('&awaitDelivery=true'), wait);
+        return {claimId: '83', userCouponId: '83', state: 'DELIVERED'};
+      };
+      assert.equal(await claim(send, '11', 81, 'original', null, async () => {}, { wait }), '83');
+    }
+  } finally {
+    if (previous === undefined) delete process.env.CHECKOUT_AWAIT_DELIVERY;
+    else process.env.CHECKOUT_AWAIT_DELIVERY = previous;
+  }
+});
