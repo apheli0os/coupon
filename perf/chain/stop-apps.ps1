@@ -1,7 +1,8 @@
 param([ValidateSet('all','coupon','order','order-peer','seckill','gateway','gateway-peer')][string]$Service = 'all', [switch]$MeasureExit)
 
 $ErrorActionPreference = 'Stop'
-$ports = @{ gateway = 33180; 'gateway-peer' = 33188; order = 33183; 'order-peer' = 33187; seckill = 33182; coupon = 33181 }
+. (Join-Path $PSScriptRoot 'chain-ports.ps1')
+$ports = Get-ChainPortMap
 $windowsHost = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $benchDir = & (Join-Path $PSScriptRoot 'state-path.ps1')

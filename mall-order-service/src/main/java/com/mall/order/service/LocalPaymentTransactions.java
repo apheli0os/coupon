@@ -66,13 +66,19 @@ public class LocalPaymentTransactions {
         observer = target;
     }
 
+    @Autowired
     public LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments,
                                     Environment environment, MeterRegistry registry) {
+        this(orders, payments, environment, registry, configuredGuardedBatchLimit(environment));
+    }
+
+    private LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments,
+                                     Environment environment, MeterRegistry registry, int guardedBatchLimit) {
         this.orders = orders;
         this.payments = payments;
         sharded = OrderShardRouting.sharded(environment);
         singleDatabase = !sharded;
-        guardedBatchLimit = configuredGuardedBatchLimit(environment);
+        this.guardedBatchLimit = guardedBatchLimit;
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
         bulkPosting = shardGrouped && environment.getProperty("mall.order.payment.merchant-bulk-sql", Boolean.class, false);
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);

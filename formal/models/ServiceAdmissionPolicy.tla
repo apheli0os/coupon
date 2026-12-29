@@ -12,6 +12,22 @@ BatchCoverage ==
        /\ first + second - large <= (2 - count) * 64
        /\ (cap = 64 => count = 0)
 ASSUME BatchCoverage
+PortOffsets == {180,181,182,183,187,188,406,479,492}
+Bindings(prefix) == {prefix * 1000 + port : port \in PortOffsets}
+EligiblePrefix(prefix, first, last, busy) ==
+  /\ prefix \in 20..29
+  /\ \A port \in Bindings(prefix) : (port < first \/ port > last) /\ port \notin busy
+SmokePortIsolation ==
+  /\ \A p, q \in (20..29 \cup {33}) :
+       p # q => Bindings(p) \cap Bindings(q) = {}
+  /\ \A p \in 20..29 :
+       /\ EligiblePrefix(p, 32768, 60999, {})
+       /\ \A port \in Bindings(p) :
+            /\ port > 1024 /\ port < 32768
+            /\ ~EligiblePrefix(p, 32768, 60999, {port})
+            /\ ~EligiblePrefix(p, port, port, {})
+  /\ ~EligiblePrefix(33, 32768, 60999, {})
+ASSUME SmokePortIsolation
 Services == {"seckill", "couponClaim"}
 Modes == {"default", "capacity", "explicitQps", "both", "nacosTemplate"}
 Concurrent(m) == m # "explicitQps"

@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $state = & (Join-Path $PSScriptRoot 'state-path.ps1')
 $secretFile = Join-Path $state 'local.env'
+. (Join-Path $PSScriptRoot 'chain-ports.ps1')
+$null = Get-ChainPortMap
 $project = 'mall-chain-bench'
 $compose = Join-Path $PSScriptRoot 'compose.yml'
 $compact = Join-Path $PSScriptRoot 'compose-mixed.yml'
