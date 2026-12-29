@@ -1,7 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
 import { getPaymentReceipt, PaymentReceiptMismatch } from '@/api'
 import type { MerchantPayment, PaymentObservation, SeckillOrder } from '@/types'
-import { buildPayConfirmedPayload, classifyCheckoutFailure, formatPayAmount, verifiedCheckoutPosting } from './payConfirm'
+import { buildPayConfirmedPayload, classifyCheckoutFailure, verifiedCheckoutPosting, validMerchantPayment } from './payConfirm'
 import { findPaymentAttempt, retainPendingRefund, retirePaymentAttempt, type PaymentAttempt } from './paymentAttempt'
 import type { OrderSession } from './useOrderSession'
 
@@ -28,7 +28,7 @@ function matchesSnapshot(order: SeckillOrder, attempt: PaymentAttempt) {
 function observe(attempt: PaymentAttempt, state: PaymentObservation['state']) {
   const known = attempt.proof
   if (state === 'UNCONFIRMED') return known ?? attempt.blocked ?? (attempt.leftPending ? 'REVIEW' : state)
-  if (known === 'REVIEW' || known === 'REFUNDED') return known
+  if (known === 'REFUNDED') return known
   if (state === 'REVIEW' || state === 'REFUNDED') return attempt.proof = state
   if (known === 'REFUND_PENDING' || (known === 'PAID' && state === 'CAPTURED')) return known
   if (known && known !== state && (known === 'CLOSED' || state === 'CLOSED')) return attempt.proof = 'REVIEW'
@@ -84,16 +84,7 @@ export function useOrderPaymentRecovery(
     const entry = attempt.value
     if (disposed || loading.value || paying.value || !session.current()
         || target?.status !== 1 || !entry?.proof || !entry.snapshot || !matchesSnapshot(target, entry)
-        || posting.orderId !== target.orderId || typeof posting.capturedAmount !== 'number'
-        || formatPayAmount(posting.capturedAmount) !== entry.snapshot.expectedPayAmount
-        || typeof posting.paidAt !== 'string' || !posting.paidAt.trim()) return
-    if (posting.state === 'PAID') {
-      if (!verifiedCheckoutPosting({ ...target, payment: posting }, buyer)) return
-    } else if (posting.state === 'REFUND_PENDING') {
-      if (posting.refundedAmount !== 0 || posting.refundedAt != null) return
-    } else if (posting.state === 'REFUNDED') {
-      if (posting.refundedAmount !== posting.capturedAmount || typeof posting.refundedAt !== 'string' || !posting.refundedAt.trim()) return
-    } else return
+        || !validMerchantPayment(target, buyer, posting)) return
     paymentState.value = observe(entry, posting.state)
     reconcile(entry)
   }
@@ -158,7 +149,7 @@ export function useOrderPaymentRecovery(
     }
     if (target && target.status !== 0) entry.leftPending = true
     reconcile(entry)
-    if (!entry.proof && entry.blocked !== 'DENIED') void check([1500, 3000])
+    if (entry.blocked !== 'DENIED' && (!entry.proof || entry.proof === 'REVIEW')) void check([1500, 3000])
   }
 
   watch([order, loading, paying, missingPaymentOrderId], resume, { flush: 'sync', immediate: true })

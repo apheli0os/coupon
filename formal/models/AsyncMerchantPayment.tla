@@ -306,6 +306,15 @@ ReceiptAcrossCommitBoundaries ==
     /\ (ledger # "empty" \/ channel = "reversed" => ~PendingReceipt("owner"))
 
 EmbeddedPosting == IF order = "paid" /\ ReadOwnLedger = "paid" THEN "settled" ELSE "absent"
+RefundAction(buyer, identityMatches, amountMatches) ==
+    /\ buyer = "owner" /\ identityMatches /\ amountMatches
+    /\ EmbeddedPosting = "settled" /\ refunded = 0
+RefundRequiresVerifiedPosting ==
+    \A buyer \in Buyers, identityMatches \in BOOLEAN, amountMatches \in BOOLEAN :
+        RefundAction(buyer, identityMatches, amountMatches) =>
+          /\ buyer = "owner" /\ orderIdentity = "owned"
+          /\ identityMatches /\ amountMatches /\ channel = "charged"
+          /\ amount = 1 /\ captured = 1 /\ paidEvent = 1 /\ refunded = 0
 EmbeddedPostingConfirmed ==
     EmbeddedPosting = "settled" => (orderIdentity = "owned" /\ channel = "charged" /\ paidEvent = 1)
 LookupRequiresPosting ==

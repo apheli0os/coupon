@@ -353,7 +353,7 @@ test('unknown checkout has a finite read budget and only an explicit unchanged c
       }, {
         detail: () => jsonResponse(makeOrder({ couponId: userCouponId, payAmount: 68.5 })),
         pay() {
-          if (h.writes().length === 1) return jsonResponse(undefined)
+          if (h.writes().length === 1) return jsonResponse({})
           return jsonResponse({ orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus: 'PAID' })
         },
       })
@@ -553,7 +553,7 @@ test('when order detail is unavailable the original receipt stays queryable but 
 })
 
 test('a confirmed payment adds no recovery read and trusted posting retires storage without reopening stale checkout', async t => {
-  for (const merchantStatus of ['PENDING', 'PAID', 'legacy']) {
+  for (const merchantStatus of ['PENDING', 'PAID', 'legacy', 'omitted']) {
     await t.test(merchantStatus, async sub => {
       const posting = {
         orderId: checkoutId, state: 'PAID', reason: 'SETTLED', capturedAmount: 100,
@@ -564,6 +564,7 @@ test('a confirmed payment adds no recovery read and trusted posting retires stor
         detail: () => jsonResponse(detail),
         pay() {
           detail = makeOrder({ status: 1, payment: posting })
+          if (merchantStatus === 'omitted') return jsonResponse(undefined)
           return jsonResponse(merchantStatus === 'legacy' ? null : {
             orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus,
           })
@@ -589,6 +590,54 @@ test('a confirmed payment adds no recovery read and trusted posting retires stor
   }
 })
 
+test('an incomplete gateway envelope is never an old-server payment success', async t => {
+  for (const body of [{ code: 0, service: 'order' }, { message: 'ok' }]) {
+    const h = checkoutHarness(t, () => jsonResponse(receiptData('REVIEW')), {
+      pay: () => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    })
+    const page = await mountOrders(h)
+    assert.equal(page.requestPayConfirm(), true)
+    await page.confirmPay()
+    await settle()
+    assert.equal(page.paymentState.value, 'REVIEW')
+    assert.equal(h.writes().length, 1)
+    page.unmount()
+    h.scope.stop()
+  }
+})
+
+test('a closed order can leave review through a verified refund without enabling payment', async t => {
+  let state = 'REVIEW'
+  let status = 0
+  const h = checkoutHarness(t, () => jsonResponse(receiptData(state)), {
+    detail: () => jsonResponse(makeOrder({ status })),
+    pay() {
+      status = 2
+      throw new TypeError('lost response')
+    },
+  })
+  const page = await mountOrders(h)
+  page.requestPayConfirm()
+  await page.confirmPay()
+  await settle()
+  assert.equal(page.paymentState.value, 'REVIEW')
+  state = 'UNCONFIRMED'
+  await page.queryPaymentReceipt()
+  assert.equal(page.paymentState.value, 'REVIEW')
+  assert.equal(page.requestPaymentRetry(), false)
+  state = 'REFUND_PENDING'
+  await page.openOrder(checkoutId)
+  await settle()
+  assert.equal(page.paymentState.value, state)
+  state = 'REFUNDED'
+  await page.queryPaymentReceipt()
+  assert.equal(page.paymentState.value, state)
+  assert.equal(h.sessionStore.size, 0)
+  assert.equal(page.requestPaymentRetry(), false)
+  assert.equal(page.requestPayConfirm(), false)
+  assert.equal(h.writes().length, 1)
+})
+
 test('the merchant panel advances a verified debit to paid, pending refund and refunded without re-enabling payment', async t => {
   const posting = {
     orderId: checkoutId, state: 'PAID', reason: 'SETTLED', capturedAmount: 100,
@@ -603,7 +652,7 @@ test('the merchant panel advances a verified debit to paid, pending refund and r
       return jsonResponse({ orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' })
     },
     posting: () => jsonResponse(merchant),
-    refund: () => jsonResponse({ ...posting, state: 'REFUND_PENDING' }),
+    refund: () => jsonResponse({ ...posting, state: 'REFUND_PENDING', reason: 'REQUESTED' }),
   })
   const page = await mountOrders(h)
   page.requestPayConfirm()
@@ -615,6 +664,12 @@ test('the merchant panel advances a verified debit to paid, pending refund and r
     page.observePosting(data)
   })
   assert.equal(page.paymentState.value, 'CAPTURED')
+  assert.equal(page.showRecovery.value, true)
+  assert.equal(panel.payment.value, null)
+  assert.equal(panel.error.value, true)
+  panel.confirming.value = true
+  await panel.refund()
+  assert.equal(h.writes().length, 1)
   merchant = posting
   await panel.load()
   assert.equal(page.paymentState.value, 'PAID')

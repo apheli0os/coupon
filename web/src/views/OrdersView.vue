@@ -93,7 +93,7 @@
                 {{ order.stockRestored === 1 ? '已归还' : '待确认' }}
               </el-descriptions-item>
             </el-descriptions>
-            <LocalPaymentStatus v-if="!loading && !paying && !showRecovery && order.userId === auth.userId && order.status !== 0 && order.status !== 3"
+            <LocalPaymentStatus v-if="!loading && !paying && (!showRecovery || paymentState === 'CAPTURED') && order.userId === auth.userId && order.status !== 0 && order.status !== 3"
               :key="order.orderId" :order="order" :session="session" @observed="observePosting" />
             <p v-if="!showRecovery && order.status === 3" class="pay-confirm-hint text-muted" role="status">
               已扣款，商户确认中，请勿重复支付。
@@ -295,7 +295,7 @@ const {
 })
 const ownPendingOrder = computed(() => !paymentBlocked.value && order.value?.status === 0 && order.value.userId === auth.userId)
 const showRecovery = computed(() => paymentBlocked.value && !paying.value
-  && !(order.value?.status === 1 && (paymentState.value === 'PAID' || paymentState.value === 'CAPTURED')))
+  && !(order.value?.status === 1 && paymentState.value === 'PAID'))
 const greenStatusLabel = computed(() => {
   if (greenStatus.value === 'expediting') return '加速中'
   if (greenStatus.value === 'polling') return '等待到账'

@@ -1,5 +1,5 @@
 import { PurchaseSessionChanged, RequestFailure } from '@/api/request'
-import type { CheckoutPosting, CouponQuoteItem, PayConfirmedRequest, SeckillOrder } from '@/types'
+import type { CheckoutPosting, MerchantPayment, CouponQuoteItem, PayConfirmedRequest, SeckillOrder } from '@/types'
 
 const amountPattern = /^(0|[1-9]\d{0,9})(?:\.(\d{1,2}))?$/
 const positiveIdPattern = /^[1-9]\d{0,18}$/
@@ -49,6 +49,22 @@ export function verifiedCheckoutPosting(order: SeckillOrder, buyer: string): Che
   }
   const expected = buildPayConfirmedPayload(order)
   return expected && formatPayAmount(entry.capturedAmount) === expected.expectedPayAmount ? entry : null
+}
+
+export function validMerchantPayment(
+  order: SeckillOrder, buyer: string, entry: MerchantPayment | null | undefined,
+): entry is MerchantPayment {
+  if (!entry || !buyer || order.userId !== buyer || !order.orderId || order.orderId !== entry.orderId) return false
+  if (entry.state === 'PAID') return !!verifiedCheckoutPosting({ ...order, payment: entry }, buyer)
+  const expected = buildPayConfirmedPayload(order)
+  if (!expected || typeof entry.capturedAmount !== 'number'
+      || formatPayAmount(entry.capturedAmount) !== expected.expectedPayAmount) return false
+  const paid = order.status === 1 && typeof entry.paidAt === 'string' && !!entry.paidAt.trim()
+  const closed = order.status === 2 && entry.paidAt == null
+  const requested = (paid && entry.reason === 'REQUESTED') || (closed && entry.reason === 'ORDER_CLOSED')
+  if (entry.state === 'REFUND_PENDING') return requested && entry.refundedAmount === 0 && entry.refundedAt == null
+  return entry.state === 'REFUNDED' && (requested || ((paid || closed) && entry.reason === 'CHANNEL_REVERSED'))
+    && entry.refundedAmount === entry.capturedAmount && typeof entry.refundedAt === 'string' && !!entry.refundedAt.trim()
 }
 
 export function isVerifiedBoundOrder(

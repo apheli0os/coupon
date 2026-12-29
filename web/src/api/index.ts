@@ -236,7 +236,9 @@ export const getOrder = (orderId: string, signal: AbortSignal, purchaseSession: 
 })
 async function checkoutWrite<T>(config: Parameters<typeof requestEnvelope>[0]): Promise<T> {
   const response = await requestEnvelope<T>({ ...config, method: 'post', suppressErrorToast: true })
-  if (response.status !== 200) throw new RequestFailure('请核实原订单状态', response.status, response.data.code)
+  if (response.status !== 200 || response.data.code !== 0 || 'service' in response.data) {
+    throw new RequestFailure('请核实原订单状态', response.status, response.data.code)
+  }
   return response.data.data
 }
 
@@ -271,7 +273,7 @@ export const payOrderConfirmed = async (
     params: { receiptVersion: 2 },
     data: { expectedPayAmount: payload.expectedPayAmount, expectedCouponId: payload.expectedCouponId },
   })
-  if (data === null) return null
+  if (data == null) return null
   if (isPaymentReceipt(data)) {
     if (data.orderId === orderId) return data
     throw new PaymentReceiptMismatch('支付回执与原订单不一致')

@@ -53,7 +53,8 @@ Observations == {"unknown", "captured", "paid", "refunding", "refunded", "review
 ObserveReceipt(buyer, matches, proof) ==
   /\ stage = "done" /\ Current /\ sentAs = buyer /\ displayed = buyer
   /\ observation' = IF ~matches THEN "review"
-                    ELSE IF observation \in {"review", "refunded"} THEN observation
+                    ELSE IF observation = "refunded" THEN observation
+                    ELSE IF observation = "review" /\ proof = "unknown" THEN observation
                     ELSE IF observation = "refunding" /\ proof \notin {"refunded","review"} THEN observation
                     ELSE IF observation = "paid" /\ proof \in {"captured", "unknown"} THEN observation
                     ELSE IF observation = "captured" /\ proof = "unknown" THEN observation
@@ -81,5 +82,8 @@ ReceiptIsLocal == [][(observation' # observation /\ observation' # None) =>
     (Current /\ displayed = owner /\ stage = "done")]_vars
 KnownChargeNeverBecomesUnknown == [][(observation \in {"captured","paid","refunding","refunded","review"} /\ ReceiptStep)
     => observation' \notin {None, "unknown"}]_vars
+ReviewCanObserveRefund ==
+    (stage = "done" /\ observation = "review" /\ Current)
+        => ENABLED (ObserveReceipt(owner, TRUE, "refunded") /\ observation' = "refunded")
 NoReopen == [][expired => UNCHANGED vars]_vars
 ====

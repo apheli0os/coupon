@@ -25,7 +25,7 @@
 import { onScopeDispose, ref, watch } from 'vue'
 import { ElButton, ElDialog } from 'element-plus'
 import { request } from '@/api/request'
-import { verifiedCheckoutPosting } from '@/composables/payConfirm'
+import { verifiedCheckoutPosting, validMerchantPayment } from '@/composables/payConfirm'
 import type { OrderSession } from '@/composables/useOrderSession'
 import type { MerchantPayment as Payment, SeckillOrder } from '@/types'
 
@@ -49,10 +49,15 @@ async function load() {
   if (!current()) return
   const version = ++sequence
   confirming.value = false
+  payment.value = null
   try {
     const fresh = await request<Payment | null>({ ...props.session.config, url: base + '/payment', method: 'get' })
     if (!current() || version !== sequence) return
-    payment.value = fresh
+    if (fresh != null && !validMerchantPayment(props.order, props.session.config.purchaseSession.userId, fresh)) {
+      error.value = true
+      return
+    }
+    payment.value = fresh ?? null
     if (fresh) emit('observed', fresh)
     error.value = false
   } catch {
@@ -63,15 +68,21 @@ async function load() {
 }
 
 async function refund() {
-  if (!confirming.value || busy.value || payment.value?.state !== 'PAID' || !current()) return
+  if (!confirming.value || busy.value || error.value || payment.value?.state !== 'PAID' || !current()
+      || !validMerchantPayment(props.order, props.session.config.purchaseSession.userId, payment.value)) return
   confirming.value = false
   busy.value = true
   try {
     const latest = await request<Payment>({ ...props.session.config, url: base + '/refund', method: 'post' })
     if (!current()) return
     sequence++
+    if (!validMerchantPayment(props.order, props.session.config.purchaseSession.userId, latest) || latest.state === 'PAID') {
+      payment.value = null
+      error.value = true
+      return
+    }
     payment.value = latest
-    if (latest) emit('observed', latest)
+    emit('observed', latest)
     error.value = false
   } catch {
     await load()

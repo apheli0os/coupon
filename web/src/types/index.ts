@@ -220,8 +220,9 @@ export interface CheckoutPosting {
 export type MerchantPayment = CheckoutPosting | {
   orderId: string
   state: 'REFUND_PENDING' | 'REFUNDED'
+  reason: 'REQUESTED' | 'ORDER_CLOSED' | 'CHANNEL_REVERSED'
   capturedAmount: number
-  paidAt: string
+  paidAt?: string | null
   refundedAmount: number
   refundedAt?: string | null
 }

@@ -159,8 +159,10 @@ AutomaticReceipt(i, result) ==
   /\ UNCHANGED <<detail, cart, expedite>>
 
 ManualReceipt(result) ==
-  /\ ReceiptContext /\ payState \in {"unknown", "unconfirmed"}
-  /\ payState' = ReceiptResult(result)
+  /\ ReceiptContext /\ payState \in {"unknown", "unconfirmed", "review", "refundPending"}
+  /\ payState' = CASE payState = "review" /\ result \in {"unconfirmed", "error"} -> "review"
+                   [] payState = "refundPending" /\ result \notin {"refunded", "review"} -> "refundPending"
+                   [] OTHER -> ReceiptResult(result)
   /\ UNCHANGED <<detail, cart, expedite>>
 
 Reconfirm(result, sameOpenQuote, consent) ==
@@ -233,6 +235,9 @@ RetryRequiresFreshConsent == [][
 ReceiptProofs == {"captured", "paid", "refundPending", "refunded", "closed", "review"}
 ReceiptFinality == [][(payState \in ReceiptProofs) =>
     (UNCHANGED writes /\ (payState' \in ReceiptProofs \/ phase' = "cancelled"))]_vars
+ReviewCanRecover ==
+    (ReceiptContext /\ payState \in {"refundPending", "review"}) =>
+        ENABLED (ManualReceipt("refunded") /\ payState' = "refunded")
 BadQuoteNotSubmitted == [][InvalidQuote => UNCHANGED <<writes, payState>>]_vars
 NoAutoBindOnExpedite == [][(expedite # "delivered" /\ expedite' = "delivered")
     => (expedite = "waiting" /\ UNCHANGED <<writes, checkout, quoteOwner>>)]_vars
