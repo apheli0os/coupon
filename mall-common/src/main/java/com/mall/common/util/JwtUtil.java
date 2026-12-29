@@ -230,7 +230,7 @@ public final class JwtUtil {
                         }
                         Number value = parser.getNumberValue();
                         if (!(value instanceof Integer || value instanceof Long) || value.longValue() < 1
-                                || (!"userId".equals(name) && value.longValue() > 253402300799L)) {
+                                || !"userId".equals(name) && value.longValue() > 253402300799L) {
                             return FALLBACK;
                         }
                         claims.put(name, value);

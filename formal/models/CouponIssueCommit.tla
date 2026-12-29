@@ -299,6 +299,11 @@ BatchPreservesOwnership ==
      /\ UNCHANGED <<received, credited, issuer>>]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
 
+SnapshotClock(year, nanos) ==
+  IF year \in 1..9999 /\ nanos = 0 THEN <<year % 10000, 0>> ELSE <<year, nanos>>
+ASSUME \A year \in {0, 1, 9999, 10000}, nanos \in {0, 1, 456000000} :
+    SnapshotClock(year, nanos) = <<year, nanos>>
+
 SnapshotAuthorization(key, decoded, buyer) ==
   IF key \in Issued /\ decoded = issuer[key] /\ buyer = Buyer(key)
   THEN DeliveryAuthorization({decoded}, TRUE)

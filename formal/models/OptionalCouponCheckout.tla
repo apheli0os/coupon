@@ -39,10 +39,12 @@ Expedite ==
     /\ fast' = "active"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
+QueueResult(prefer, enabled) == IF prefer /\ enabled THEN "queuePending" ELSE "throttled"
+
 ExpediteThrottled ==
     /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
     /\ fast = "idle" /\ charge = 0
-    /\ fast' \in {"throttled", "queuePending"}
+    /\ \E prefer, enabled \in BOOLEAN : fast' = QueueResult(prefer, enabled)
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 QueryReceipt ==

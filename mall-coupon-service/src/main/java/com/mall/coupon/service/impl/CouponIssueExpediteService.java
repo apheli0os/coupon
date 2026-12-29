@@ -62,7 +62,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     private final CouponIssueDelivery delivery;
     private final OrderFeignClient orderFeignClient;
     private final boolean enabled;
-    private boolean preferPendingOnFullQueue;
+    private volatile boolean preferPendingOnFullQueue;
     private final long timeoutNanos;
     private final long deliveryWaitNanos;
     private final Semaphore entryPermits;

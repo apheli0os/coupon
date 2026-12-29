@@ -170,7 +170,8 @@ ReadOnlyFallback ==
   /\ lastRejection' = IF issueState = "DELIVERED" THEN "READ_HIT" ELSE "READ_PENDING"
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
-QueuePending ==
+QueuePending(preferReceipt, enabled, full) ==
+  /\ preferReceipt /\ enabled /\ full
   /\ issueState = "PENDING"
   /\ ~quarantined /\ ~clockDeferred /\ ~recoveryLeased /\ ~inFlight
   /\ lastRejection' = "QUEUE_PENDING"
@@ -356,7 +357,7 @@ Next ==
   \/ ExpediteCoalesce
   \/ ExpediteRejectEntryPermit
   \/ ReadOnlyFallback
-  \/ QueuePending
+  \/ \E prefer, enabled, full \in BOOLEAN : QueuePending(prefer, enabled, full)
   \/ ExpediteRejectWorkerQueue
   \/ ExpediteTimeout
   \/ ExpediteWaitDefer
@@ -401,7 +402,7 @@ DeliveredMatchesState == (issueState = "DELIVERED") = (credited = 1)
 DeliveredImpliesMaterialized == (issueState = "DELIVERED") => (wallet /\ evicted)
 ReceiptHitRequiresCredit == issueState = "DELIVERED" => (credited = 1 /\ ~ENABLED ExpediteStart)
 ReadHitIsCommitted == lastRejection = "READ_HIT" => (credited = 1 /\ wallet /\ evicted)
-LookupCannotIssue == [][(ReadOnlyFallback \/ QueuePending) => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>]_vars
+LookupCannotIssue == [][(ReadOnlyFallback \/ QueuePending(TRUE, TRUE, TRUE)) => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>]_vars
 
 NoLeaseOverlap ==
   /\ ~(recoveryLeased /\ expediteLeased)

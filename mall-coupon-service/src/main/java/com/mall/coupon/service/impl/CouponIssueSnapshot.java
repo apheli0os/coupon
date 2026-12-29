@@ -103,7 +103,7 @@ public class CouponIssueSnapshot {
     }
 
     private static boolean wholeSecondOrNull(LocalDateTime time) {
-        return time == null || (time.getNano() == 0 && time.getYear() >= 1 && time.getYear() <= 9999);
+        return time == null || time.getNano() == 0 && time.getYear() >= 1 && time.getYear() <= 9999;
     }
 
     private String encodeFast(CouponClaimMessage m) {
