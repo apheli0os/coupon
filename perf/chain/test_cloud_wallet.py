@@ -20,3 +20,27 @@ class WalletTest(unittest.TestCase):
         totals['total_calls'] = 2
         with self.assertRaises(RuntimeError):
             wallet.verify_steps(row, 'stages')
+
+    def test_immediate_comparison_verifies_remote_reads_and_denies_hidden_queries(self):
+        times = dict.fromkeys(('ready', 'quote', 'bind', 'pay', 'buyer'), dict(count=2))
+        split = dict(snapshot=dict(times=times, forwarded=2, expedited=1), lookup=dict(times=times, forwarded=0, expedited=0))
+        delta = dict(quote_used=1, quote_fallback=3, quote_issued=4, remote_order_reads=3,
+                     green_disabled=0, green_quarantined=0, green_failed=0)
+        calls = dict(claim=4, buy=4, quote=4, apply=4, pay=4, expedite=1, result=4)
+        checkout = dict(per_second=dict(totals=dict(total_calls=25)))
+        row = dict(planned=4, calls=calls, path_delta=delta, split=split, interrupted=False, reports=dict(checkout=checkout))
+        wallet.check_instant(row)
+        self.assertTrue(row['measured_reuse'])
+        for fields in [dict(path_delta=delta | dict(remote_order_reads=1)),
+                       dict(calls=calls | dict(result=3, payment_lookup=1)),
+                       dict(path_delta=delta | dict(quote_used=3, quote_fallback=1, remote_order_reads=1))]:
+            with self.assertRaises(RuntimeError):
+                wallet.check_instant(row | fields)
+
+    def test_instant_ladder_has_short_and_long_windows_without_cohort_overlap(self):
+        steps = wallet.wallet_schedule('instant')
+        self.assertEqual(len(set(steps)), len(steps))
+        self.assertTrue(all(rate * seconds < 100000 for rate, seconds in steps))
+        for rate in (200, 500, 1000):
+            self.assertIn((rate, 30), steps)
+            self.assertIn((rate, 60), steps)

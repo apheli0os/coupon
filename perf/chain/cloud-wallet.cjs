@@ -2,8 +2,12 @@ const driver = require('./cloud-checkout.cjs');
 const { timed, classify } = require('./cloud-component.cjs');
 
 function validate(first, rate, seconds, mode) {
-  if (!['existing', 'stages'].includes(mode) || !Number.isInteger(first) || first < 570000000 || first >= 580000000 ||
-      ![1, 5, 10, 20, 40, 80, 160].includes(rate) || ![1, 20].includes(seconds)) throw new Error('invalid_wallet');
+  const regular = ['existing', 'stages'].includes(mode) && [1, 5, 10, 20, 40, 80, 160].includes(rate)
+    && [1, 20].includes(seconds);
+  const instant = mode === 'instant' && ([1, 5].includes(rate) && seconds === (rate === 1 ? 1 : 20)
+    || [10, 20, 40, 80, 120, 160, 200, 320, 500, 1000].includes(rate) && [30, 60].includes(seconds));
+  if ((!regular && !instant) || !Number.isInteger(first) || first < 570000000 || first >= 580000000 ||
+      rate * seconds > 60000) throw new Error('invalid_wallet');
 }
 
 function choose(quote, coupon) {
@@ -14,10 +18,61 @@ function choose(quote, coupon) {
   }
 }
 
+function quoteArm(index) {
+  return index % 4 === 0 || index % 4 === 3 ? 'snapshot' : 'lookup';
+}
+
+async function checkout(buyer, send, ids, key, arm, bind, capture) {
+  let observed;
+  const green = {};
+  const start = performance.now();
+  const observe = async (label, ...args) => {
+    let result;
+    try {
+      result = await send(label, ...args);
+    } catch (error) {
+      if (label === 'expedite' && /^http_429_/.test(error.message)) throw new Error('expedite_' + error.message);
+      throw error;
+    }
+    if (label === 'result' && result?.orderId) observed = result;
+    return result;
+  };
+  const [, orderId, coupon, partition, offset, allocationToken] =
+    await driver.enroll(observe, ids, buyer.user, key, true, null, green);
+  buyer.order = { orderId, partition, offset, allocationToken };
+  buyer.coupon = coupon;
+  arm.ready.push(performance.now() - start);
+  if (green.used) arm.expedited++;
+  if (green.throttled) arm.throttled++;
+  const payload = driver.quoteRequest(orderId, coupon, true, arm.snapshot ? observed : undefined);
+  if (payload.quoteContext) arm.forwarded++;
+  const quoteStart = performance.now();
+  const quote = await send('quote', '/api/coupon/quote', 'POST', null, payload);
+  choose(quote, coupon);
+  arm.quote.push(performance.now() - quoteStart);
+  const beforeBind = performance.now();
+  await bind(buyer, send);
+  arm.bind.push(performance.now() - beforeBind);
+  const beforePay = performance.now();
+  const result = await capture(buyer, send);
+  arm.pay.push(performance.now() - beforePay);
+  arm.buyer.push(performance.now() - start);
+  return result;
+}
+
+function summarizeArm(arm) {
+  const times = Object.fromEntries(['ready', 'quote', 'bind', 'pay', 'buyer']
+    .map(k => [k, arm[k].length ? driver.distribution(arm[k]) : null]));
+  return { times, expedited: arm.expedited, throttled: arm.throttled, forwarded: arm.forwarded };
+}
+
 async function run(first, rate, seconds, mode) {
   validate(first, rate, seconds, mode);
   const count = rate * seconds;
-  const ids = await driver.setup(first, count, seconds * 4 + Math.ceil(count / 20) * 2);
+  const ids = await driver.setup(first, count, mode === 'instant' ? seconds : seconds * 4 + Math.ceil(count / 20) * 2);
+  const arms = Object.fromEntries(['snapshot', 'lookup'].map(name => [name, { snapshot: name === 'snapshot',
+    ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0, expedited: 0, throttled: 0 }]));
+  const calls = {};
   const cohort = new Map();
   const reports = {};
   const incomplete = new Error('incomplete');
@@ -28,6 +83,7 @@ async function run(first, rate, seconds, mode) {
       cohort.set(user, buyer);
       const send = (label, ...args) => {
         sent();
+        calls[label] = (calls[label] || 0) + 1;
         return driver.request(buyer.token, ...args);
       };
       return work(buyer, send);
@@ -59,10 +115,15 @@ async function run(first, rate, seconds, mode) {
   };
   let interrupted = false;
   try {
-    await step('prepare_coupon', Math.min(40, rate), async (buyer, send) => {
-      buyer.coupon = await driver.claim(send, ids.template, buyer.user, key(buyer.user));
-    });
-    if (mode === 'stages') {
+    if (mode !== 'instant') {
+      await step('prepare_coupon', Math.min(40, rate), async (buyer, send) => {
+        buyer.coupon = await driver.claim(send, ids.template, buyer.user, key(buyer.user));
+      });
+    }
+    if (mode === 'instant') {
+      await step('checkout', rate, (buyer, send) => checkout(buyer, send, ids, key(buyer.user),
+        arms[quoteArm(buyer.user - first)], bind, capture));
+    } else if (mode === 'stages') {
       await step('prepare_order', Math.min(rate, 20), create);
       await step('quote', rate, quote);
       await step('bind', rate, bind);
@@ -81,7 +142,9 @@ async function run(first, rate, seconds, mode) {
   }
   const { receipts, unconfirmed } = evidence(cohort);
   await driver.request(driver.credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
-  return { ...ids, first, rate, seconds, mode, planned: count, receipts, unconfirmed, interrupted, reports, template_closed: true };
+  const split = mode === 'instant' ? { lookup: summarizeArm(arms.lookup), snapshot: summarizeArm(arms.snapshot) } : null;
+  return { ...ids, first, rate, seconds, mode, calls, split, planned: count, receipts, unconfirmed,
+    interrupted, reports, template_closed: true };
 }
 
 if (require.main === module) {
@@ -105,4 +168,4 @@ function evidence(cohort) {
   return { receipts, unconfirmed };
 }
 
-module.exports = { validate, choose, evidence };
+module.exports = { validate, choose, evidence, quoteArm, checkout, summarizeArm };

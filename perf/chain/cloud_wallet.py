@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 import subprocess
 import time
 from contextlib import ExitStack
@@ -7,10 +8,12 @@ from pathlib import Path
 
 import cloud_checkout as lab
 import cloud_green
+import cloud_paths
+import cloud_profile as profile
 import cloud_expiry
 from cloud_checkout import require
 
-PLANS = {'stages': ('prepare_coupon', 'prepare_order', 'quote', 'bind', 'capture'),
+PLANS = {'instant': ('checkout',), 'stages': ('prepare_coupon', 'prepare_order', 'quote', 'bind', 'capture'),
          'existing': ('prepare_coupon', 'checkout')}
 
 
@@ -38,6 +41,37 @@ def sample_summary(points):
                 pending_end=points[-1][1]-points[-1][3])
 
 
+def wallet_schedule(scope):
+    if scope != 'instant':
+        return ((1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20))
+    return [(1, 1), (5, 20)] + [(rate, seconds) for rate in (10, 20, 40, 80, 120, 160, 200, 320, 500, 1000)
+                                for seconds in (30, 60)]
+
+
+def check_instant(row):
+    calls, counts, split = row['calls'], row['path_delta'], row['split']
+    snap, lookup = split['snapshot'], split['lookup']
+    require(lookup['forwarded'] == 0 and min(counts.values()) >= 0, 'Invalid price context baseline')
+    require(calls.get('expedite', 0) == snap['expedited'] + lookup['expedited']
+            and calls.get('payment_lookup', 0) == 0, 'Hidden frontend request')
+    require(sum(calls.values()) == row['reports']['checkout']['per_second']['totals']['total_calls'],
+            'Frontend call counts differ')
+    if row['interrupted']:
+        return
+    n = row['planned']
+    require(all(calls.get(k, 0) == n for k in ('claim', 'buy', 'quote', 'apply', 'pay')),
+            'Incomplete immediate checkout')
+    for arm, size in ((snap, (n+1)//2), (lookup, n//2)):
+        for key in ('ready', 'quote', 'bind', 'pay', 'buyer'):
+            require((arm['times'][key] or {}).get('count', 0) == size, 'Price arm timing mismatch')
+    require((n+1)//2 >= snap['forwarded'] >= counts['quote_used'] and counts['quote_issued'] >= snap['forwarded']
+            and counts['quote_used'] + counts['quote_fallback'] == n
+            and counts['remote_order_reads'] == counts['quote_fallback'], 'Quote attribution mismatch')
+    require(not counts['green_disabled'] and not counts['green_quarantined'] and not counts['green_failed'],
+            'Expedited delivery unavailable')
+    row['measured_reuse'] = counts['quote_used'] > 0 and n > 1
+
+
 class Wallet(cloud_green.GreenCheckout):
     def __init__(self, stack, scope):
         super().__init__(stack)
@@ -45,6 +79,27 @@ class Wallet(cloud_green.GreenCheckout):
         self.data.update(scope=scope, variant='preissued', experiment='component-wallet', await_delivery=True,
                          direct_expedite=False, intended_mix=None, mix_rate=None, primary='buyer_capture')
         self.scope = scope
+        if scope == 'instant':
+            self.quote_trial = True
+            self.context_key = secrets.token_hex(32)
+            self.data.update(variant='parallel-quote', quote_context=True, direct_expedite=True, await_delivery=False,
+                             merchant_polling=False, primary='CAPTURED', combined_binding=True)
+
+    def service_options(self, service, name, port):
+        flags = super().service_options(service, name, port)
+        if self.scope == 'instant':
+            flags.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true')
+        return flags
+
+    def instant_counters(self):
+        coupon = lab.fetch(self.ports['coupon'], 'prometheus')
+        sale = lab.fetch(self.ports['seckill'], 'prometheus')
+        counts = self.observed_coupon_counters(coupon)
+        counts.update(cloud_paths.quote_counters(coupon, True, ('used', 'fallback')))
+        counts.update(cloud_paths.quote_counters(sale, True, ('issued',)))
+        key = 'mall_internal_http:mall-order-service:getOrder:200'
+        counts['remote_order_reads'] = int(profile.timer_snapshot(coupon).get(key, {}).get('count', 0))
+        return counts
 
     def sample(self, first, count):
         cohort = f'user_id BETWEEN {first} AND {first+count-1}'
@@ -65,6 +120,7 @@ class Wallet(cloud_green.GreenCheckout):
         cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-wallet.cjs', self.scope,
                str(first), str(rate), str(seconds)]
         before = self.order_counters(self.ports['order'])
+        initial = self.instant_counters() if self.scope == 'instant' else None
         cpu = lab.cpu_ticks()
         start = time.monotonic()
         points = []
@@ -99,6 +155,10 @@ class Wallet(cloud_green.GreenCheckout):
         act = row['activity']
         self.expected_receipts[act] = receipts
         self.unconfirmed[act] = unconfirmed
+        if self.scope == 'instant':
+            after = self.instant_counters()
+            row['path_delta'] = {k: after[k]-v for k, v in initial.items()}
+            check_instant(row)
         if row['interrupted']:
             require(row['template_closed'] and len(receipts) + len(unconfirmed) <= count, 'Invalid capture subset')
             row['eligible'] = False
@@ -129,6 +189,10 @@ class Wallet(cloud_green.GreenCheckout):
                                         http_qps=steady['http_qps'], effective_inflight=steady['effective_inflight'])
         row['eligible'] = (all(w['eligible'] for w in row['windows'].values())
                            and row['debt']['pending_end'] <= max(1, count * 0.05))
+        if self.scope == 'instant':
+            row['eligible'] = (row['eligible'] and row['measured_reuse']
+                               and row['debt']['pending_post_peak'] <= max(1, count * 0.05)
+                               and row['debt']['pending_use_peak'] <= max(1, count * 0.05))
         self.save()
         return row['eligible']
 
@@ -141,7 +205,7 @@ class Wallet(cloud_green.GreenCheckout):
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
         self.launch()
-        for i, (rate, seconds) in enumerate(((1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20))):
+        for i, (rate, seconds) in enumerate(wallet_schedule(self.scope)):
             eligible = self.measure_wallet(570000000+i*100000, rate, seconds)
             if not eligible and (seconds > 1 or self.data['stages'][-1]['interrupted']):
                 self.data['stop_rate'] = rate
@@ -155,6 +219,11 @@ class Wallet(cloud_green.GreenCheckout):
         require(all(not any(row['delta'][k] for k in ('invalid', 'failed', 'split', 'quarantined'))
                     for row in self.data['stages']), 'Abnormal posting counters')
         self.data['highest_clean_input'] = max((r['rate'] for r in self.data['stages'] if r['eligible']), default=0)
+        if self.scope == 'instant':
+            eligible = [r for r in self.data['stages'] if r['eligible'] and r['measured_reuse']]
+            short = {r['rate'] for r in eligible if r['seconds'] == 30}
+            long = {r['rate'] for r in eligible if r['seconds'] == 60}
+            self.data['highest_repeated_input'] = max(short & long, default=None)
         require(self.data['highest_clean_input'], 'No stable wallet sample')
         self.data['passed'] = True
         self.phase('finished')
