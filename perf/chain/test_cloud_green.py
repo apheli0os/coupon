@@ -1,9 +1,15 @@
 import unittest
+from types import SimpleNamespace
 
 import cloud_green as green
 
 
 class GreenTest(unittest.TestCase):
+    def test_same_rate_and_duration_in_all_arms(self):
+        runner = SimpleNamespace(data=dict(mix_rate=10))
+        rows = green.GreenCheckout.schedule(runner)
+        self.assertEqual(rows[2:], [('probe', 10, 30)] * 5)
+
     def test_zero_intent_cannot_expedite(self):
         row = dict(launched=100, planned=100, requests={}, green=dict(selected=0, used=0, percent=0, throttled=0),
                    delta={'green_' + k: 0 for k in green.EVENTS})

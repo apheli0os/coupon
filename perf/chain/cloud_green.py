@@ -39,6 +39,8 @@ class GreenCheckout(cloud_paths.PathRunner):
         super().__init__(stack, 'direct')
         self.data.update(experiment='component-green', service_limits='sentinel-disabled-unreachable-rules',
                          direct_expedite=True, primary='buyer_capture', intended_mix=LEVELS)
+        self.data.update(await_delivery=False, order_notification=True, first_coupon_read_ms=400,
+                         variant='pending-first', mix_rate=10)
         self.percent = 0
 
     def save(self):
@@ -46,9 +48,8 @@ class GreenCheckout(cloud_paths.PathRunner):
         lab.OUTPUT.write_text(json.dumps(self.data, allow_nan=False), encoding='utf8')
 
     def schedule(self):
-        return [('single', 1, 1), ('warmup', 5, 20)] + [('probe', 5, 20)] * len(LEVELS) + [
-            ('probe', rate, seconds) for rate in (10, 20, 40, 60, 80, 120, 160)
-            for seconds in (30, 60)]
+        return [('single', 1, 1), ('warmup', 5, 20)] + [
+            ('probe', self.data['mix_rate'], 30) for _ in LEVELS]
 
     def service_options(self, service, name, port):
         flags = super().service_options(service, name, port)
@@ -58,7 +59,8 @@ class GreenCheckout(cloud_paths.PathRunner):
             flags += [f'--mall.sentinel.coupon-claim-max-concurrent={unlimited}',
                       f'--mall.coupon.issue.max-inflight={unlimited}', '--mall.coupon.issue.expedite.enabled=true']
         if service == 'seckill':
-            flags += [f'--mall.sentinel.seckill-max-concurrent={unlimited}']
+            flags += [f'--mall.sentinel.seckill-max-concurrent={unlimited}', '--mall.seckill.result.await-creation=true',
+                      '--mall.seckill.result.extended-wait-percent=100']
         return flags
 
     def launch(self):
@@ -75,13 +77,13 @@ class GreenCheckout(cloud_paths.PathRunner):
         return counts
 
     def driver_environment(self):
-        return super().driver_environment() | dict(CHECKOUT_GREEN_PERCENT=str(self.percent))
+        return super().driver_environment() | dict(CHECKOUT_GREEN_PERCENT=str(self.percent), CHECKOUT_GREEN_NOTIFY='true')
 
     def measure_stage(self, index, kind, rate, seconds):
         self.percent = LEVELS[index - 2] if 2 <= index < 2 + len(LEVELS) else (30 if kind == 'probe' else 0)
         row = super().measure_stage(index, kind, rate, seconds)
         validate_mix(row, self.percent)
-        probes = [x for x in self.data['stages'] if x['kind'] == 'probe' and x['rate'] == 5]
+        probes = [x for x in self.data['stages'] if x['kind'] == 'probe' and x['rate'] == self.data['mix_rate']]
         self.data['completed_mixes'] = [x['green']['percent'] for x in probes if x['status'] == 'completed']
         self.save()
         return row
@@ -95,7 +97,11 @@ def main():
         runner = GreenCheckout(stack)
         try:
             runner.run()
-            runner.data['complete_comparison'] = runner.data['completed_mixes'] == list(LEVELS)
+            probes = [row for row in runner.data['stages'] if row['kind'] == 'probe']
+            runner.data['complete_comparison'] = (runner.data['completed_mixes'] == list(LEVELS)
+                                                  and all(lab.eligible(row) for row in probes))
+            runner.data['priority_exercised'] = (runner.data['complete_comparison']
+                                                 and all(row['green']['used'] > 0 for row in probes[1:]))
             runner.save()
         except Exception:
             runner.data['passed'] = False

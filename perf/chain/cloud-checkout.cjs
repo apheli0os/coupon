@@ -718,6 +718,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   };
   if (green && (process.env.CHECKOUT_ROUTE !== 'direct' || prepared ||
       pathPort('/api/coupon/claim/1/expedite', process.env, port) !== 23181)) throw new Error('green_scope');
+  const greenNotify = green && process.env.CHECKOUT_GREEN_NOTIFY === 'true';
   const timeline = createTimeline(seconds);
   const epochStart = Date.now();
   async function journey(user) {
@@ -798,7 +799,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
