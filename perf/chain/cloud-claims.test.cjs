@@ -410,3 +410,13 @@ test('the same issuer cohort sizes receive a balanced cold and preconnected sequ
   assert.throws(() => preloadCount(start(6), 1600, 30));
   await assert.rejects(preloadedPool(257), /unexpected_pool_host/);
 });
+
+test('only the isolated preload ladder can opt into a new pool on sustained tiers', () => {
+  const { reserveForStage } = require('./cloud-claims.cjs');
+  const env = { CLAIM_PRELOAD_LADDER: 'true' };
+  assert.equal(reserveForStage(first, 400, 30, env), null);
+  assert.equal(reserveForStage(first, 2000, 60, {}), null);
+  assert.equal(reserveForStage(first + cohortStride * 9, 3000, 60, env), 256);
+  assert.throws(() => reserveForStage(first, 10000, 15, env));
+  assert.throws(() => reserveForStage(first, 1600, 30, { ...env, CLAIM_PRELOAD_PAIR: 'true' }));
+});

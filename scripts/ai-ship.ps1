@@ -8,7 +8,7 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
-    [ValidateSet('component-pay','component-green','component-create','component-plain','component-existing','component-instant','component-stages','component-recovery','component-issuer','component-pools')][string]$Component,
+    [ValidateSet('component-pay','component-green','component-create','component-plain','component-existing','component-instant','component-stages','component-recovery','component-issuer','component-pools','component-preload')][string]$Component,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,

@@ -58,7 +58,18 @@ class Envelope(threads.ThreadExperiment):
         env = super().driver_environment()
         if self.data.get('pool_pair'):
             env['CLAIM_PRELOAD_PAIR'] = 'true'
+        if self.data.get('preload_ladder'):
+            env['CLAIM_PRELOAD_LADDER'] = 'true'
         return env
+
+    def stage(self, kind, rate, seconds):
+        qualified = super().stage(kind, rate, seconds)
+        if self.data.get('preload_ladder') and rate >= 1000:
+            row = self.data['stages'][-1]
+            validate_pool(row, 256)
+            if qualified:
+                require(row['writes']['pool']['used'] > 0, 'No preconnected socket used')
+        return qualified
 
     def pool_comparison(self):
         self.stage('conditioning', 400, 30)
@@ -101,11 +112,12 @@ class Envelope(threads.ThreadExperiment):
         lab.check_host()
         require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
                 and os.environ.get('MODE') == 'component-issuer' and not lab.SECOND_STACK
-                and os.environ.get('SUITE') in ('component-issuer', 'component-pools'),
+                and os.environ.get('SUITE') in ('component-issuer', 'component-pools', 'component-preload'),
                 'Direct hosted issuer only')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.data['pool_pair'] = os.environ['SUITE'] == 'component-pools'
+        self.data['preload_ladder'] = os.environ['SUITE'] == 'component-preload'
         self.dependencies()
         self.launch()
         self.stage('warmup', 10, 60)

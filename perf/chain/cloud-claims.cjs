@@ -230,6 +230,16 @@ async function connectionTrial() {
   }
 }
 
+function reserveForStage(first, rate, seconds, env) {
+  if (env.CLAIM_PRELOAD_PAIR === 'true' && env.CLAIM_PRELOAD_LADDER === 'true') throw new Error('conflicting_pools');
+  if (env.CLAIM_PRELOAD_PAIR === 'true') return preloadCount(first, rate, seconds);
+  if (env.CLAIM_PRELOAD_LADDER !== 'true') return null;
+  const index = (first - 800000000) / cohortStride;
+  if (!Number.isInteger(index) || index < 0 || index >= 16 || ![30, 60].includes(seconds)
+    || ![10, 100, 400, 1000, 1600, 2000, 2500, 3000, 4000].includes(rate)) throw new Error('invalid_pool_ladder');
+  return rate >= 1000 ? 256 : null;
+}
+
 function preloadCount(first, rate, seconds) {
   const index = (first - 800000000) / cohortStride;
   if (!Number.isInteger(index) || index < 0 || index > 5) throw new Error('unexpected_pool_cohort');
@@ -329,7 +339,7 @@ async function measure(first, rate, seconds) {
   const preparing = performance.now();
   const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
   const prepared = performance.now() - preparing;
-  const reserve = process.env.CLAIM_PRELOAD_PAIR === 'true' ? preloadCount(first, rate, seconds) : null;
+  const reserve = reserveForStage(first, rate, seconds, process.env);
   const trial = rate === 10000 ? await connectionTrial() : reserve === null ? null : await preloadedPool(reserve);
   const send = (user, path, key, written) => {
     const arm = trial?.trial(user - first);
@@ -435,4 +445,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { preloadCount, preloadedPool, assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
