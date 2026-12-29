@@ -62,20 +62,21 @@
         <el-form-item label="优惠券">{{ current.couponName || current.templateId }}</el-form-item>
         <el-form-item label="订单号">
           <el-input v-model="orderId" placeholder="请输入本人待支付的真实秒杀订单号" clearable />
+          <span v-if="paymentBlocked" role="alert">该订单已提交支付，请先到订单页核对回执。</span>
         </el-form-item>
         <el-alert type="info" :closable="false" show-icon
           title="两阶段锁券" description="绑定后本券进入「锁定中」，订单按折后实付金额成交；支付则券变为已使用，取消订单则自动释放。" />
       </el-form>
       <template #footer>
         <el-button @click="useVisible=false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="submitUse">绑定并锁价</el-button>
+        <el-button type="primary" :loading="submitting" :disabled="paymentBlocked" @click="submitUse">绑定并锁价</el-button>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import {
   ElAlert, ElButton, ElDialog, ElForm, ElFormItem, ElInput, ElMessage, ElOption, ElPagination, ElSelect, ElTable,
   ElTableColumn as TableColumn, ElTag,
@@ -85,6 +86,7 @@ import CouponPendingClaims from './CouponPendingClaims.vue'
 import { applyOrderCoupon, validOrderId } from '@/api'
 import { matchesPurchaseSession, RequestFailure } from '@/api/request'
 import { classifyCheckoutFailure, isVerifiedBoundOrder } from '@/composables/payConfirm'
+import { findPaymentAttempt } from '@/composables/paymentAttempt'
 import { useCouponWallet } from '@/composables/useCouponWallet'
 import { useAuthStore } from '@/stores/auth'
 import { USER_COUPON_STATUS, COUPON_TARGET } from '@/types'
@@ -98,6 +100,8 @@ const submitting = ref(false)
 const useVisible = ref(false)
 const current = ref<UserCoupon | null>(null)
 const orderId = ref('')
+const paymentBlocked = computed(() => validOrderId(orderId.value.trim())
+  && !!findPaymentAttempt(auth.userId, orderId.value.trim()))
 let binding: AbortController | undefined
 const { pageNum, pageSize, total, coupons, status, loading, error, filter, changePage, changeSize, load } =
   useCouponWallet(session, () => {
@@ -127,6 +131,7 @@ async function submitUse() {
   if (!current.value || submitting.value || current.value.userId !== owner.userId || !matchesPurchaseSession(owner)) return
   const oid = orderId.value.trim()
   if (!validOrderId(oid)) { ElMessage.warning('请输入真实待支付订单号'); return }
+  if (findPaymentAttempt(owner.userId, oid)) return
   const userCouponId = current.value.id
   submitting.value = true
   const controller = binding = new AbortController()

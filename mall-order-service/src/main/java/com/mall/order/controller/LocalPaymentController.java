@@ -5,13 +5,17 @@ import com.mall.common.context.UserContext;
 import com.mall.order.domain.dto.LocalPayment.Event;
 import com.mall.order.domain.dto.LocalPayment.Ledger;
 import com.mall.order.domain.dto.LocalPayment.Statement;
+import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.service.LocalPaymentTransactions;
 import com.mall.order.service.LocalPayments;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.PositiveOrZero;
 import lombok.RequiredArgsConstructor;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -36,6 +40,12 @@ public class LocalPaymentController {
     @GetMapping("/{orderId}/payment")
     public R<Ledger> detail(@PathVariable String orderId) {
         return R.ok(payments.detail(orderId, UserContext.getRequired()));
+    }
+
+    @GetMapping(value = "/{orderId}/payment-receipt", produces = MediaType.APPLICATION_JSON_VALUE)
+    public R<PaymentReceipt> receipt(@PathVariable String orderId, HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "private, no-store");
+        return R.ok(channel.receiptInSnapshot(orderId, UserContext.getRequired()));
     }
 
     @PostMapping("/{orderId}/refund")

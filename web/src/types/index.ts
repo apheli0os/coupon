@@ -217,10 +217,28 @@ export interface CheckoutPosting {
   refundedAt?: null
 }
 
+export type MerchantPayment = CheckoutPosting | {
+  orderId: string
+  state: 'REFUND_PENDING' | 'REFUNDED'
+  reason: 'REQUESTED' | 'ORDER_CLOSED' | 'CHANNEL_REVERSED'
+  capturedAmount: number
+  paidAt?: string | null
+  refundedAmount: number
+  refundedAt?: string | null
+}
+
 export interface PaymentReceipt {
   orderId: string
   paymentStatus: 'CAPTURED'
   merchantStatus: 'PENDING' | 'PAID'
+}
+
+export interface PaymentObservation {
+  orderId: string
+  userId: string
+  couponId: string
+  payAmount: string
+  state: 'UNCONFIRMED' | 'CAPTURED' | 'PAID' | 'REFUND_PENDING' | 'REFUNDED' | 'CLOSED' | 'REVIEW'
 }
 
 export const COUPON_STATUS: Record<number, string> = { 0: '草稿', 1: '进行中', 2: '已结束' }

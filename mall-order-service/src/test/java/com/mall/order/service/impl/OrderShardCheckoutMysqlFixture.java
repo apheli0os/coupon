@@ -12,6 +12,7 @@ import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.LocalPayment.MerchantStatus;
 import com.mall.order.domain.dto.LocalPayment.State;
+import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.order.feign.CouponFeignClient;
 import com.mall.order.mapper.LocalPaymentMapper;
@@ -221,11 +222,14 @@ public final class OrderShardCheckoutMysqlFixture {
                 assertTrue(tx.tryConfirmedCapture(buyer, id, confirmation));
                 assertFalse(tx.tryConfirmedCapture(buyer, id, confirmation));
                 assertEquals(3, orders.paymentStatus(id, buyer));
+                assertEquals(new PaymentReceipt(id, Long.toString(buyer), Long.toString(coupon), "70.00", PaymentReceipt.State.CAPTURED),
+                        tx.receiptInSnapshot(id, buyer));
                 assertEquals(0, other.queryForObject("SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=?",
                         Integer.class, buyer, id));
                 var batch = List.of(new Delivery(buyer, id));
                 assertEquals(1, tx.postCapturedBatch(batch));
                 assertEquals(0, tx.postCapturedBatch(batch));
+                assertEquals(PaymentReceipt.State.PAID, tx.receiptInSnapshot(id, buyer).state());
                 assertEquals(1, local.queryForObject("""
                         SELECT COUNT(*) FROM local_channel_charge c JOIN order_payment_ledger l
                         ON c.user_id=l.user_id AND c.order_id=l.order_id

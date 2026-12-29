@@ -10,6 +10,8 @@ import com.mall.order.domain.dto.LocalPayment.Event;
 import com.mall.order.domain.dto.LocalPayment.Ledger;
 import com.mall.order.domain.dto.LocalPayment.Reason;
 import com.mall.order.domain.dto.LocalPayment.State;
+import com.mall.order.domain.dto.PaymentReceipt;
+import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.LocalPaymentMapper;
 import com.mall.order.mapper.LocalPaymentMapper.BatchCharge;
 import com.mall.order.mapper.SeckillOrderMapper;
@@ -22,6 +24,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.interceptor.TransactionAspectSupport;
@@ -82,11 +85,25 @@ public class LocalPaymentTransactions {
 
     @Transactional(readOnly = true)
     public Ledger detailInSnapshot(String orderId, long userId) {
+        requireOwnedOrder(orderId, userId);
+        return payments.ledger(userId, orderId);
+    }
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ, propagation = Propagation.REQUIRES_NEW)
+    public PaymentReceipt receiptInSnapshot(String orderId, long userId) {
+        if (userId <= 0 || orderId == null || orderId.isBlank() || orderId.length() > 64) {
+            throw new BizException(ResultCode.ORDER_NOT_FOUND);
+        }
+        var order = requireOwnedOrder(orderId, userId);
+        return PaymentReceipt.from(order, payments.charge(userId, orderId), payments.ledger(userId, orderId));
+    }
+
+    private SeckillOrder requireOwnedOrder(String orderId, long userId) {
         var order = orders.findOwned(orderId, userId);
         if (order == null || !orderId.equals(order.getOrderId()) || !Long.valueOf(userId).equals(order.getUserId())) {
             throw new BizException(ResultCode.ORDER_NOT_FOUND);
         }
-        return payments.ledger(userId, orderId);
+        return order;
     }
 
     public void capture(long userId, String orderId, BigDecimal providerAmount) {

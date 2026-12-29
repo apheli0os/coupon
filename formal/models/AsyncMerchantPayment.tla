@@ -193,8 +193,12 @@ ReleaseStock ==
                    nextAttempt, mq, acked, coupon,
                    captured, refunded, paidEvent, capturedAt, settledAt, batchVars>>
 
+PendingReceipt(buyer) ==
+    /\ buyer = "owner" /\ orderIdentity = "owned"
+    /\ order \in {"open", "debited"} /\ channel = "charged" /\ amount = 1 /\ ledger = "empty"
+
 ReadPendingReceipt ==
-    /\ asyncV2 /\ order = "debited" /\ channel = "charged"
+    /\ PendingReceipt("owner")
     /\ UNCHANGED vars
 
 ReplaySettled ==
@@ -292,7 +296,25 @@ MatchedPayment ==
          /\ orderIdentity = "owned" /\ channel = "charged")
 
 ReadOwnLedger == IF orderIdentity = "owned" THEN ledger ELSE "missing"
+ReceiptAcrossCommitBoundaries ==
+    /\ ~PendingReceipt("other")
+    /\ (PendingReceipt("owner") =>
+          /\ captured = 1 /\ paidEvent = 0 /\ refunded = 0 /\ ReadOwnLedger = "empty"
+          /\ IF asyncV2 THEN order = "debited" /\ nextAttempt \in {"due", "waiting"} ELSE order = "open")
+    /\ (captured = 1 /\ channel = "charged" /\ amount = 1 /\ order \in {"open", "debited"} =>
+          PendingReceipt("owner"))
+    /\ (ledger # "empty" \/ channel = "reversed" => ~PendingReceipt("owner"))
+
 EmbeddedPosting == IF order = "paid" /\ ReadOwnLedger = "paid" THEN "settled" ELSE "absent"
+RefundAction(buyer, identityMatches, amountMatches) ==
+    /\ buyer = "owner" /\ identityMatches /\ amountMatches
+    /\ EmbeddedPosting = "settled" /\ refunded = 0
+RefundRequiresVerifiedPosting ==
+    \A buyer \in Buyers, identityMatches \in BOOLEAN, amountMatches \in BOOLEAN :
+        RefundAction(buyer, identityMatches, amountMatches) =>
+          /\ buyer = "owner" /\ orderIdentity = "owned"
+          /\ identityMatches /\ amountMatches /\ channel = "charged"
+          /\ amount = 1 /\ captured = 1 /\ paidEvent = 1 /\ refunded = 0
 EmbeddedPostingConfirmed ==
     EmbeddedPosting = "settled" => (orderIdentity = "owned" /\ channel = "charged" /\ paidEvent = 1)
 LookupRequiresPosting ==

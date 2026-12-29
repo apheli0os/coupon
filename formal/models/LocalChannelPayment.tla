@@ -118,6 +118,33 @@ SingleReadCannotExposeUnpostedMoney ==
     order = "debited" /\ ledger = "empty" /\ orderIdentity = "owned"
         => CombinedDetailRead("owner") = "empty"
 
+PaymentReceipt(buyer, exactKey, consistent) ==
+    IF buyer # "owner" \/ ~exactKey \/ orderIdentity # "owned" THEN "missing"
+    ELSE IF ~consistent \/ couponIdentity = "nonpositive" THEN "review"
+    ELSE CASE channel = "empty" /\ ledger = "empty" /\ order = "open" -> "unconfirmed"
+           [] channel = "empty" /\ ledger = "empty" /\ order = "closed" -> "closed"
+           [] channel = "charged" /\ amount = 1 /\ ledger = "empty" /\ order \in {"open", "debited"} -> "captured"
+           [] channel = "charged" /\ amount = 1 /\ ledger = "paid" /\ order = "paid" -> "paid"
+           [] channel # "empty" /\ amount = 1 /\ ledger = "refundDue" /\ order \in {"paid", "closed"} -> "refundPending"
+           [] channel = "refunded" /\ amount = 1 /\ ledger = "refunded" /\ order \in {"paid", "closed"} -> "refunded"
+           [] OTHER -> "review"
+
+ReceiptScope ==
+    /\ PaymentReceipt("other", TRUE, TRUE) = "missing"
+    /\ PaymentReceipt("owner", FALSE, TRUE) = "missing"
+    /\ PaymentReceipt("owner", TRUE, FALSE) \in {"missing", "review"}
+    /\ (orderIdentity # "owned" => PaymentReceipt("owner", TRUE, TRUE) = "missing")
+
+ReceiptEvidence ==
+    LET result == PaymentReceipt("owner", TRUE, TRUE)
+    IN /\ (result \in {"unconfirmed", "closed"} => captured = 0 /\ ledger = "empty")
+       /\ (result \in {"paid", "captured"} => captured = 1 /\ refunded = 0 /\ amount = 1 /\ channelCoupon = orderCoupon)
+       /\ (result = "captured" => paidEvent = 0 /\ ledger = "empty")
+       /\ (result = "paid" => paidEvent = 1 /\ order = "paid" /\ ledger = "paid")
+       /\ (result = "refunded" => refunded = 1 /\ ledger = "refunded")
+       /\ (result = "refundPending" => captured = 1 /\ ledger = "refundDue")
+       /\ (channel = "refunded" /\ ledger # "refunded" => result \notin {"paid", "captured", "refunded"})
+
 NotifyFrom(evidence) ==
           /\ evidence.charge # "empty"
           /\ IF evidence.charge = "refunded"

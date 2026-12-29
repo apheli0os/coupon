@@ -31,7 +31,7 @@
         </el-table-column>
         <el-table-column label="状态" min-width="95">
           <template #default="{ row }">
-            <el-tag :type="statusTag(row.status)">{{ ORDER_STATUS[row.status] ?? row.status }}</el-tag>
+            <el-tag :type="statusTag(row.status)">{{ orderLabel(row) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="创建时间" min-width="165">
@@ -57,14 +57,22 @@
           <el-input v-model="orderId" placeholder="输入订单号" clearable @keyup.enter="search">
             <template #append><el-button @click="search" :loading="loading">查询</el-button></template>
           </el-input>
-          <el-button v-if="loading || order" link @click="cancelDetail">{{ loading ? '取消查询' : '关闭详情' }}</el-button>
+          <el-button v-if="loading || order || missingPaymentOrderId" link @click="cancelDetail">{{ loading ? '取消查询' : '关闭详情' }}</el-button>
         </div>
       </el-col>
       <el-col :xs="24" :md="14">
         <div class="card" v-loading="loading">
           <div class="page-header"><h3 style="margin:0">订单详情</h3></div>
-          <div v-if="!order" class="text-muted" style="padding:32px 0;text-align:center">选择列表中的订单或按订单号查询</div>
-          <template v-else>
+          <div v-if="showRecovery" class="payment-recovery" role="status">
+            <span v-if="!order">订单 {{ missingPaymentOrderId }} 的详情暂时不可用。</span>
+            <p>{{ paymentHint }}</p>
+            <div class="toolbar">
+              <el-button :loading="paymentChecking" :disabled="loading" @click="queryPaymentReceipt">查询支付回执</el-button>
+              <el-button v-if="canRetryPayment" @click="requestPaymentRetry">我已核对，重新确认付款</el-button>
+            </div>
+          </div>
+          <div v-if="!order && !showRecovery" class="text-muted" style="padding:32px 0;text-align:center">选择列表中的订单或按订单号查询</div>
+          <template v-else-if="order">
             <el-descriptions :column="2" border>
               <el-descriptions-item label="订单号" :span="2"><span class="code">{{ order.orderId }}</span></el-descriptions-item>
               <el-descriptions-item label="商品">{{ order.productName }}</el-descriptions-item>
@@ -77,7 +85,7 @@
               <el-descriptions-item label="实付金额" :span="2">
                 <span class="payable">{{ order.payAmount != null ? '¥' + order.payAmount : (order.couponId ? '待刷新核对' : '¥' + order.totalAmount) }}</span>
               </el-descriptions-item>
-              <el-descriptions-item label="状态"><el-tag :type="statusTag(order.status)">{{ ORDER_STATUS[order.status] ?? order.status }}</el-tag></el-descriptions-item>
+              <el-descriptions-item label="状态"><el-tag :type="statusTag(order.status)">{{ orderLabel(order) }}</el-tag></el-descriptions-item>
               <el-descriptions-item label="用户">{{ order.userId }}</el-descriptions-item>
               <el-descriptions-item label="创建时间">{{ fmt(order.createTime) }}</el-descriptions-item>
               <el-descriptions-item label="支付时间">{{ fmt(order.payTime) }}</el-descriptions-item>
@@ -85,9 +93,9 @@
                 {{ order.stockRestored === 1 ? '已归还' : '待确认' }}
               </el-descriptions-item>
             </el-descriptions>
-            <LocalPaymentStatus v-if="!loading && order.userId === auth.userId && order.status !== 0 && order.status !== 3"
-              :key="order.orderId" :order="order" :session="session" />
-            <p v-if="order.status === 3" class="pay-confirm-hint text-muted" role="status">
+            <LocalPaymentStatus v-if="!loading && !paying && (!showRecovery || paymentState === 'CAPTURED') && order.userId === auth.userId && order.status !== 0 && order.status !== 3"
+              :key="order.orderId" :order="order" :session="session" @observed="observePosting" />
+            <p v-if="!showRecovery && order.status === 3" class="pay-confirm-hint text-muted" role="status">
               已扣款，商户确认中，请勿重复支付。
             </p>
             <div v-if="ownPendingOrder && !order.couponId && (pendingItems.length > 0 || storageError || greenNotice)"
@@ -135,7 +143,7 @@
             <div class="toolbar" style="margin-top:16px">
               <el-button v-if="ownPendingOrder && !order.couponId" type="primary" :disabled="paying || greenBinding || bindingId !== ''" @click="openQuoteSafe">选择优惠券</el-button>
               <el-button v-if="ownPendingOrder" type="primary" :loading="paying" :disabled="greenBinding || bindUncertain || bindingId !== ''" @click="requestPayConfirm">支付订单</el-button>
-              <el-button v-if="order.status === 0 && (ownPendingOrder || auth.isAdmin)"
+              <el-button v-if="order.status === 0 && !paymentBlocked && (ownPendingOrder || auth.isAdmin)"
                 :loading="acting" :disabled="paying || greenBinding || bindingId !== ''" @click="act('cancel')">取消订单</el-button>
               <el-button @click="openOrder(order.orderId)">刷新</el-button>
             </div>
@@ -157,12 +165,13 @@
             <span class="payable">¥{{ paySnapshot.expectedPayAmount }}</span>
           </el-descriptions-item>
         </el-descriptions>
-        <p class="pay-confirm-hint text-muted">提交时会再次核对上述实付金额和优惠券；若发生变动，将暂停支付并为您刷新订单。</p>
+        <p v-if="paySnapshot.retry" role="alert">上次付款仍可能成功。请确认已核对支付流水，继续将按原订单、原金额和原优惠券再次提交付款。</p>
+        <p class="pay-confirm-hint text-muted">提交时会再次核对上述实付金额和优惠券。若发生变动，将暂停支付并为您刷新订单。</p>
       </div>
       <template #footer>
         <el-button :disabled="paying" @click="closePayConfirm">取消</el-button>
-        <el-button type="primary" :loading="paying" @click="confirmPay">
-          确认支付{{ paySnapshot ? ' ¥' + paySnapshot.expectedPayAmount : '' }}
+        <el-button type="primary" :loading="paying || paymentChecking" @click="confirmPay">
+          {{ paySnapshot?.retry ? '确认再次支付' : '确认支付' }}{{ paySnapshot ? ' ¥' + paySnapshot.expectedPayAmount : '' }}
         </el-button>
       </template>
     </el-dialog>
@@ -218,6 +227,7 @@ import { listOrders, cancelOrder } from '@/api'
 import { useOrderDetail } from '@/composables/useOrderDetail'
 import { useOrderGreenChannel } from '@/composables/useOrderGreenChannel'
 import { useOrderPayConfirm } from '@/composables/useOrderPayConfirm'
+import { findPaymentAttempt } from '@/composables/paymentAttempt'
 import { useOrderSession } from '@/composables/useOrderSession'
 import { useAuthStore } from '@/stores/auth'
 import OrderExportButton from './OrderExportButton.vue'
@@ -230,8 +240,9 @@ const ElTableColumn = TableColumn<OrderListItem>
 const route = useRoute()
 const auth = useAuthStore()
 const { session, expired } = useOrderSession(auth)
+const acting = ref(false)
 const orderId = ref(typeof route.query.orderId === 'string' ? route.query.orderId.trim() : '')
-const { order, loading, openOrder, cancelDetail, quoteVisible, quote, quoting, bindingId, openQuote, closeQuote, bind } =
+const { order, loading, missingPaymentOrderId, openOrder, cancelDetail, quoteVisible, quote, quoting, bindingId, openQuote, closeQuote, bind } =
   useOrderDetail(auth, orderId, refreshList)
 function notify(kind: 'success' | 'warning' | 'error', text: string) {
   if (kind === 'success') ElMessage.success(text)
@@ -259,11 +270,21 @@ const {
   paying,
   snapshot: paySnapshot,
   requestPayConfirm,
+  paymentBlocked,
+  paymentChecking,
+  paymentState,
+  paymentHint,
+  canRetryPayment,
+  requestPaymentRetry,
+  queryPaymentReceipt,
+  observePosting,
   closePayConfirm,
   confirmPay,
 } = useOrderPayConfirm(session, order, loading, {
   refreshOrder: openOrder,
   refreshList,
+  missingPaymentOrderId,
+  blocked: () => acting.value || greenBinding.value || bindUncertain.value || bindingId.value !== '',
   onBeforeConfirm: () => {
     closeQuote()
     if (greenStatus.value === 'expediting' || greenStatus.value === 'polling' || greenStatus.value === 'requoting') {
@@ -272,7 +293,9 @@ const {
   },
   onNotify: notify,
 })
-const ownPendingOrder = computed(() => order.value?.status === 0 && order.value.userId === auth.userId)
+const ownPendingOrder = computed(() => !paymentBlocked.value && order.value?.status === 0 && order.value.userId === auth.userId)
+const showRecovery = computed(() => paymentBlocked.value && !paying.value
+  && !(order.value?.status === 1 && paymentState.value === 'PAID'))
 const greenStatusLabel = computed(() => {
   if (greenStatus.value === 'expediting') return '加速中'
   if (greenStatus.value === 'polling') return '等待到账'
@@ -306,7 +329,6 @@ const nextCursor = ref<string | null>(null)
 const listLoading = ref(false)
 const listError = ref(false)
 let listRequest = 0
-const acting = ref(false)
 
 function reload() { window.location.reload() }
 watch(expired, () => {
@@ -318,6 +340,21 @@ watch(expired, () => {
 
 function fmt(v?: string) { return v ? v.replace('T', ' ').slice(0, 19) : '-' }
 function statusTag(status: number) { return status === 1 ? 'success' : status === 0 || status === 3 ? 'warning' : 'info' }
+function orderLabel(item: Pick<OrderListItem, 'status' | 'orderId' | 'userId'>) {
+  if (item.userId === auth.userId && (item.status === 0 || item.orderId === order.value?.orderId)) {
+    const attempt = findPaymentAttempt(item.userId, item.orderId)
+    if (attempt && (item.status === 0 || showRecovery.value)) {
+      if (item.orderId === order.value?.orderId && paying.value) return '支付提交中'
+      if (attempt.proof === 'CAPTURED') return ORDER_STATUS[3]
+      if (attempt.proof === 'PAID') return ORDER_STATUS[1]
+      if (attempt.proof === 'REFUND_PENDING') return '退款中'
+      if (attempt.proof === 'REFUNDED') return '已退款'
+      if (attempt.proof === 'CLOSED') return '已关闭'
+      return '支付待核对'
+    }
+  }
+  return ORDER_STATUS[item.status] ?? item.status
+}
 async function fetchPage(cursor?: string) {
   if (!session.current()) return
   const request = ++listRequest
@@ -357,32 +394,33 @@ async function search() {
   await openOrder(id)
 }
 function openQuoteSafe() {
-  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  if (!ownPendingOrder.value || paying.value || greenBinding.value || bindingId.value !== '') return
   closePayConfirm()
   cancelGreenChannel()
   void openQuote()
 }
 function startExpedite(templateId: string) {
-  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  if (!ownPendingOrder.value || paying.value || greenBinding.value || bindingId.value !== '') return
   closePayConfirm()
   closeQuote()
   void expedite(templateId)
 }
 function startRefreshReceipt(templateId: string) {
-  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  if (!ownPendingOrder.value || paying.value || greenBinding.value || bindingId.value !== '') return
   closePayConfirm()
   closeQuote()
   void refreshReceipt(templateId)
 }
 function skipAndPay() {
-  if (paying.value || greenBinding.value || bindingId.value !== '') return
+  if (!ownPendingOrder.value || paying.value || greenBinding.value || bindingId.value !== '') return
   closeQuote()
   skipCoupon()
   requestPayConfirm()
 }
 async function act(op: 'cancel') {
   const id = order.value?.orderId
-  if (!id || order.value?.status !== 0 || loading.value || acting.value || paying.value || greenBinding.value || bindingId.value !== '' || !session.current()) return
+  if (!id || order.value?.status !== 0 || (!ownPendingOrder.value && !auth.isAdmin) || findPaymentAttempt(order.value.userId, id)
+    || loading.value || acting.value || paying.value || greenBinding.value || bindingId.value !== '' || !session.current()) return
   acting.value = true
   try {
     await cancelOrder(id, session)
@@ -433,4 +471,7 @@ watch(() => route.query.orderId, (nextOrderId) => {
 .green-channel-text { margin: 6px 0; font-size: 13px; color: var(--el-text-color-secondary); }
 .green-channel-skip { margin-top: 8px; display: flex; justify-content: flex-end; }
 .pay-confirm-hint { margin: 12px 0 0; font-size: 12px; }
+.payment-recovery { margin: 14px 0; padding: 12px; background: var(--el-fill-color-lighter); border-radius: 6px; }
+.payment-recovery p { margin: 0 0 10px; }
+.payment-recovery .toolbar { flex-wrap: wrap; }
 </style>

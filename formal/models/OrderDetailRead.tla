@@ -110,7 +110,7 @@ ConfirmPay ==
   /\ payState' = "confirming"
   /\ UNCHANGED <<detail, cart, expedite>>
 
-RefreshOriginalOrder ==
+RefreshOriginalOrder(afterRefresh) ==
   /\ phase' = "inFlight"
   /\ attempts' = 1
   /\ first' = "pending"
@@ -119,12 +119,12 @@ RefreshOriginalOrder ==
   /\ checkout' = "closed"
   /\ quoteOwner' = NoOwner
   /\ expedite' = "idle"
-  /\ payState' = "none"
+  /\ payState' = afterRefresh
   /\ UNCHANGED <<origin, live, generation, writes>>
 
 UnknownBind ==
   /\ phase = "done" /\ visible = live /\ checkout = "binding"
-  /\ RefreshOriginalOrder
+  /\ RefreshOriginalOrder("none")
 
 InvalidQuote ==
   /\ phase = "done" /\ visible = live /\ checkout \in {"loading", "ready"}
@@ -142,12 +142,41 @@ PostingRead(i, result) ==
                       [] OTHER -> result
   /\ UNCHANGED <<detail, cart, expedite>>
 
+ReceiptChecks == <<"check1", "check2", "check3">>
+CheckingReceipt == \E i \in 1..3 : payState = ReceiptChecks[i]
+ReceiptReplies == {"unconfirmed", "captured", "paid", "refundPending", "refunded", "closed", "review",
+                   "wrongBuyer", "wrongOrder", "wrongCoupon", "wrongAmount", "error"}
+ReceiptResult(result) ==
+  CASE result \in {"wrongBuyer", "wrongOrder", "wrongCoupon", "wrongAmount"} -> "review"
+    [] result = "error" -> "unknown"
+    [] OTHER -> result
+
+ReceiptContext == phase = "done" /\ visible = origin /\ live = origin /\ checkout = "closed"
+AutomaticReceipt(i, result) ==
+  /\ ReceiptContext /\ payState = ReceiptChecks[i]
+  /\ payState' = IF i < 3 /\ result \in {"unconfirmed", "error"}
+                 THEN ReceiptChecks[i+1] ELSE ReceiptResult(result)
+  /\ UNCHANGED <<detail, cart, expedite>>
+
+ManualReceipt(result) ==
+  /\ ReceiptContext /\ payState \in {"unknown", "unconfirmed", "review", "refundPending"}
+  /\ payState' = CASE payState = "review" /\ result \in {"unconfirmed", "error"} -> "review"
+                   [] payState = "refundPending" /\ result \notin {"refunded", "review"} -> "refundPending"
+                   [] OTHER -> ReceiptResult(result)
+  /\ UNCHANGED <<detail, cart, expedite>>
+
+Reconfirm(result, sameOpenQuote, consent) ==
+  /\ ReceiptContext /\ payState = "unconfirmed" /\ consent
+  /\ payState' = IF ~sameOpenQuote THEN "review"
+                 ELSE IF result = "unconfirmed" THEN "confirming" ELSE ReceiptResult(result)
+  /\ UNCHANGED <<detail, cart, expedite>>
+
 PayOutcome(outcome) ==
   /\ phase = "done" /\ visible = live /\ payState = "confirming"
   /\ IF outcome \in {"ok", "captured"}
      THEN /\ payState' = IF outcome = "captured" THEN PendingStates[1] ELSE "paid"
           /\ UNCHANGED <<detail, cart, expedite>>
-     ELSE RefreshOriginalOrder
+     ELSE RefreshOriginalOrder(IF outcome = "mismatch" THEN "review" ELSE ReceiptChecks[1])
 
 Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuote \/ CloseQuote
         \/ (\E g \in 1..generation : QuoteEvent(g))
@@ -155,6 +184,9 @@ Next == (\E result \in Outcomes : Receive(result)) \/ Retry \/ Cancel \/ OpenQuo
         \/ StartExpedite \/ ExpediteDeliver \/ SkipCoupon \/ ConfirmPay \/ UnknownBind \/ InvalidQuote
         \/ (\E outcome \in {"ok", "captured", "mismatch", "unknown", "systemEnvelope", "pendingDuplicate", "accepted"} : PayOutcome(outcome))
         \/ (\E i \in 1..4, r \in PostingReplies : PostingRead(i, r))
+        \/ (\E i \in 1..3, r \in ReceiptReplies : AutomaticReceipt(i, r))
+        \/ (\E r \in ReceiptReplies : ManualReceipt(r))
+        \/ (\E r \in ReceiptReplies, same \in BOOLEAN, consent \in BOOLEAN : Reconfirm(r, same, consent))
         \/ (phase = "cancelled" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 BoundedReads == attempts \in 1..2
@@ -171,7 +203,8 @@ SelectedQuoteNeverBinds ==
       /\ UNCHANGED <<writes, payState>>
       /\ ((owner # live \/ id # "selected") => UNCHANGED cart)]_vars
 StaleQuoteIgnored == [][(\E g \in 1..generation : g # generation /\ QuoteEvent(g)) => UNCHANGED cart]_vars
-GreenMatchesDetail == (expedite = "idle" /\ payState = "none") \/ (phase = "done" /\ visible = live)
+GreenMatchesDetail == (expedite = "idle" /\ payState \in {"none", "review", ReceiptChecks[1]})
+                      \/ (phase = "done" /\ visible = live)
 PayOnlyWhenClosed == payState = "confirming" => checkout = "closed" /\ expedite # "waiting"
 FirstPaidDetails ==
   [][PostingRead(1, "paid") =>
@@ -186,8 +219,25 @@ NoRepaymentWhilePosting == [][InPosting => (payState' # "confirming" /\ UNCHANGE
 CapturedIsNotPosted == [][PayOutcome("captured") => payState' = PendingStates[1]]_vars
 AmbiguousMutationRequiresRead == [][
     (UnknownBind \/ PayOutcome("systemEnvelope") \/ PayOutcome("pendingDuplicate") \/ PayOutcome("unknown") \/ PayOutcome("accepted"))
-    => (phase' = "inFlight" /\ visible' = NoOwner /\ checkout' = "closed" /\ payState' = "none"
+    => (phase' = "inFlight" /\ visible' = NoOwner /\ checkout' = "closed"
+        /\ payState' = (IF payState = "confirming" THEN ReceiptChecks[1] ELSE "none")
         /\ UNCHANGED <<origin, live, writes>>)]_vars
+ReceiptLock == payState # "none" => checkout = "closed" /\ live = origin
+ReceiptBudget == [][\A i \in 1..3 :
+    payState = ReceiptChecks[i] /\ CheckingReceipt' /\ payState' # payState =>
+    IF i < 3 THEN payState' = ReceiptChecks[i+1] ELSE FALSE]_vars
+ReceiptReadOnly == [][
+    (CheckingReceipt \/ payState \in {"unknown", "unconfirmed"}) =>
+    (UNCHANGED writes /\ (payState' = "none" => phase' = "cancelled"))]_vars
+RetryRequiresFreshConsent == [][
+    payState \notin {"none", "confirming"} /\ payState' = "confirming"
+    => Reconfirm("unconfirmed", TRUE, TRUE)]_vars
+ReceiptProofs == {"captured", "paid", "refundPending", "refunded", "closed", "review"}
+ReceiptFinality == [][(payState \in ReceiptProofs) =>
+    (UNCHANGED writes /\ (payState' \in ReceiptProofs \/ phase' = "cancelled"))]_vars
+ReviewCanRecover ==
+    (ReceiptContext /\ payState \in {"refundPending", "review"}) =>
+        ENABLED (ManualReceipt("refunded") /\ payState' = "refunded")
 BadQuoteNotSubmitted == [][InvalidQuote => UNCHANGED <<writes, payState>>]_vars
 NoAutoBindOnExpedite == [][(expedite # "delivered" /\ expedite' = "delivered")
     => (expedite = "waiting" /\ UNCHANGED <<writes, checkout, quoteOwner>>)]_vars

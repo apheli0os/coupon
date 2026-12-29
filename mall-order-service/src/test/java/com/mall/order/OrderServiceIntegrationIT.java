@@ -13,6 +13,7 @@ import com.mall.common.seckill.KafkaDurableCredential;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.OrderListItem;
+import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.mapper.KafkaDurableRecordMapper;
 import com.mall.order.mapper.LocalPaymentMapper;
@@ -420,6 +421,48 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void lostPaymentReplyReadsOnlyCommittedEvidenceWithoutConsumingTheRecoveryTask() {
+        var row = new Delivery(910981L, "Receipt-Snapshot-A");
+        var id = row.orderId();
+        long buyer = row.userId();
+        var amount = new BigDecimal("17.00");
+        try {
+            insertBatchPaymentOrder(row, 94981L, amount, null);
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> channel.receiptInSnapshot("receipt-snapshot-a", buyer)).getCode());
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> channel.receiptInSnapshot(id, buyer + 1)).getCode());
+            transactions.executeWithoutResult(tx -> {
+                assertEquals(1, paymentMapper.capture(buyer, id, amount));
+                assertEquals(PaymentReceipt.State.UNCONFIRMED, channel.receiptInSnapshot(id, buyer).state());
+            });
+            var query = "SELECT next_attempt FROM local_channel_charge WHERE user_id=? AND order_id=?";
+            var retry = jdbcTemplate.queryForObject(query, LocalDateTime.class, buyer, id);
+            assertNotNull(retry);
+            var captured = new PaymentReceipt(id, Long.toString(buyer), "NONE", "17.00", PaymentReceipt.State.CAPTURED);
+            assertEquals(captured, channel.receiptInSnapshot(id, buyer));
+            assertEquals(captured, channel.receiptInSnapshot(id, buyer));
+            assertEquals(0, orderMapper.paymentStatus(id, buyer));
+            assertNull(localPayments.detail(id, buyer));
+            assertEquals(retry, jdbcTemplate.queryForObject(query, LocalDateTime.class, buyer, id));
+
+            assertEquals(State.PAID, channel.apply(buyer, id, Event.CAPTURE, amount).state());
+            assertEquals(PaymentReceipt.State.PAID, channel.receiptInSnapshot(id, buyer).state());
+            assertEquals(1, jdbcTemplate.update("""
+                    UPDATE order_payment_ledger SET paid_at=paid_at+INTERVAL 1 MICROSECOND
+                    WHERE user_id=? AND order_id=?
+                    """, buyer, id));
+            assertEquals(PaymentReceipt.State.REVIEW, channel.receiptInSnapshot(id, buyer).state());
+            assertEquals(1, jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id=?", buyer, id));
+            assertEquals(PaymentReceipt.State.REVIEW, channel.receiptInSnapshot(id, buyer).state());
+            assertNull(paymentMapper.charge(buyer, id));
+        } finally {
+            jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", buyer, id);
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
     void localChannelReconcilesIndependentCommitsAndResumesRefundAfterProviderCredit() {
         String orderId = "channel-delay-77";
         long user = 900077L;
@@ -436,9 +479,12 @@ class OrderServiceIntegrationIT {
             assertEquals(State.PAID, channel.apply(user, orderId, Event.CAPTURE, price).state());
             assertEquals(State.PAID, channel.apply(user, orderId, Event.CAPTURE, price).state());
             channel.requestRefund(user, orderId);
+            assertEquals(PaymentReceipt.State.REFUND_PENDING, channel.receiptInSnapshot(orderId, user).state());
             channel.refundAtChannel(user, orderId, null);
+            assertEquals(PaymentReceipt.State.REFUND_PENDING, channel.receiptInSnapshot(orderId, user).state());
             assertEquals("PENDING_REFUND", localPayments.statement(user, "", 1).records().get(0).result());
             assertEquals(State.REFUNDED, localPayments.deliver(user, orderId).state());
+            assertEquals(PaymentReceipt.State.REFUNDED, channel.receiptInSnapshot(orderId, user).state());
             assertEquals(State.REFUNDED, localPayments.refund(orderId, user).state());
             assertEquals(price, localPayments.detail(orderId, user).refundedAmount());
             assertEquals("MATCH", localPayments.statement(user, "", 1).records().get(0).result());

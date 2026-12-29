@@ -4,6 +4,7 @@ import { applyOrderCoupon, getOrder, quoteCoupons } from '@/api'
 import { isPurchaseSessionStorageKey, matchesPurchaseSession, RequestFailure, type PurchaseSession } from '@/api/request'
 import type { CouponQuoteItem, CouponQuoteResponse, SeckillOrder } from '@/types'
 import { classifyCheckoutFailure, isBindableQuote, isVerifiedBoundOrder } from './payConfirm'
+import { findPaymentAttempt } from './paymentAttempt'
 
 export function orderRetryDelay(error: unknown): number | null {
   if (!(error instanceof RequestFailure) || !error.orderFallback || error.status !== 503 || error.code !== 503) return null
@@ -41,6 +42,7 @@ function pendingPollDelays(fresh: boolean): number[] {
 
 export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refreshList: () => Promise<void>) {
   const order = ref<SeckillOrder | null>(null)
+  const missingPaymentOrderId = ref('')
   const loading = ref(false)
   let active: AbortController | undefined
   let disposed = false
@@ -48,8 +50,9 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
   function cancelDetail() {
     active?.abort()
     active = undefined
-    loading.value = false
+    missingPaymentOrderId.value = ''
     order.value = null
+    loading.value = false
   }
 
   function storageChanged(event: StorageEvent) {
@@ -101,12 +104,15 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     active = controller
     const current = () => active === controller && matchesPurchaseSession(session)
     const previous = order.value
+    const attempt = findPaymentAttempt(session.userId, id)
+    const protectedOrder = attempt && previous?.orderId === id && previous.userId === session.userId ? previous : null
     const captured = previous?.orderId === id && previous.userId === session.userId
       && (previous.status === 3 || (receipt === 'captured' && previous.status === 0))
       ? { ...previous, status: 3 }
       : null
     let polling = false
     loading.value = true
+    missingPaymentOrderId.value = ''
     try {
       if (!current() || !id || id === '.' || id === '..') {
         order.value = null
@@ -125,17 +131,23 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
         return read()
       })
       if (!current()) return
-      if (detail?.orderId !== id || (captured && captured.userId !== detail.userId)) throw new Error('订单信息不匹配')
+      if (detail?.orderId !== id || ((attempt || captured) && session.userId !== detail.userId)) {
+        if (attempt) attempt.blocked = 'MISMATCH'
+        throw new Error('订单信息不匹配')
+      }
       const visible = captured && detail.status === 0 ? captured : detail
       order.value = visible
-      if (visible.status === 3 && current()) {
+      if (visible.status === 3 && current() && (!attempt || attempt.proof === 'CAPTURED')) {
         polling = true
         const fresh = receipt === 'captured' && visible.userId === session.userId && !recovered && performance.now() - started < 250
         void pollPendingOrder(id, visible.userId, session, controller, fresh)
       }
     } catch (error) {
       if (!current()) return
-      order.value = error instanceof RequestFailure && (error.status === 401 || error.status === 403) ? null : captured
+      const denied = classifyCheckoutFailure(error) === 'auth'
+      if (denied && attempt) attempt.blocked = 'DENIED'
+      order.value = denied ? null : captured ?? protectedOrder
+      if (attempt && !order.value && !denied) missingPaymentOrderId.value = id
       if (!(error instanceof RequestFailure && error.status === 401)) {
         ElMessage.error(error instanceof RequestFailure ? error.message : '订单查询失败，请重新查询')
       }
@@ -152,7 +164,7 @@ export function useOrderDetail(auth: PurchaseSession, orderId: Ref<string>, refr
     }
   }
 
-  return { order, loading, openOrder, cancelDetail, ...useOrderQuote(auth, order, loading, refreshList, openOrder) }
+  return { order, loading, missingPaymentOrderId, openOrder, cancelDetail, ...useOrderQuote(auth, order, loading, refreshList, openOrder) }
 }
 
 type Checkout = { id: string; session: PurchaseSession; controller: AbortController }
@@ -187,14 +199,15 @@ function useOrderQuote(
   function current(checkout: Checkout) {
     if (active !== checkout) return false
     if (order.value?.orderId === checkout.id && order.value.userId === checkout.session.userId
-      && matchesPurchaseSession(checkout.session)) return true
+      && matchesPurchaseSession(checkout.session) && !findPaymentAttempt(checkout.session.userId, checkout.id)) return true
     closeQuote()
     return false
   }
 
   async function openQuote() {
     const detail = order.value
-    if (loading.value || !detail || detail.status !== 0 || detail.couponId || detail.userId !== auth.userId) return
+    if (loading.value || !detail || detail.status !== 0 || detail.couponId || detail.userId !== auth.userId
+      || findPaymentAttempt(auth.userId, detail.orderId)) return
     closeQuote()
     const session = { userId: auth.userId, token: auth.token }
     if (!matchesPurchaseSession(session)) return
