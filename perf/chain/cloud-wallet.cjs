@@ -20,6 +20,7 @@ async function run(first, rate, seconds, mode) {
   const ids = await driver.setup(first, count, seconds * 4 + Math.ceil(count / 20) * 2);
   const cohort = new Map();
   const reports = {};
+  const incomplete = new Error('incomplete');
   const key = user => 'checkout-' + ids.template + '-' + user;
   async function step(name, hz, work) {
     const sample = await timed(first, hz, count / hz, async (user, sent) => {
@@ -32,7 +33,7 @@ async function run(first, rate, seconds, mode) {
       return work(buyer, send);
     });
     reports[name] = sample;
-    if (sample.completed !== count || cohort.size !== count) throw new Error('incomplete_' + name);
+    if (sample.completed !== count || cohort.size !== count) throw incomplete;
   }
   const create = async (buyer, send) => {
     buyer.order = await driver.buy(send, ids.activity, buyer.user, key(buyer.user), true);
@@ -47,31 +48,40 @@ async function run(first, rate, seconds, mode) {
       { userCouponId: coupon });
     if (result?.couponId !== coupon || Number(result.payAmount) !== 0.9) throw new Error('binding');
   };
-  const capture = async ({ order, coupon }, send) => {
+  const capture = async (buyer, send) => {
+    const { order, coupon } = buyer;
+    buyer.attempted = true;
     const value = await send('pay', '/api/orders/' + order.orderId + '/pay-confirmed?receiptVersion=2', 'POST', null,
       { expectedCouponId: coupon, expectedPayAmount: '0.90' });
-    return classify(value, order.orderId);
+    const result = classify(value, order.orderId);
+    buyer.captured = true;
+    return result;
   };
-  await step('prepare_coupon', Math.min(40, rate), async (buyer, send) => {
-    buyer.coupon = await driver.claim(send, ids.template, buyer.user, key(buyer.user));
-  });
-  if (mode === 'stages') {
-    await step('prepare_order', Math.min(rate, 20), create);
-    await step('quote', rate, quote);
-    await step('bind', rate, bind);
-    await step('capture', rate, capture);
-  } else {
-    await step('checkout', rate, async (buyer, send) => {
-      await create(buyer, send);
-      await quote(buyer, send);
-      await bind(buyer, send);
-      return capture(buyer, send);
+  let interrupted = false;
+  try {
+    await step('prepare_coupon', Math.min(40, rate), async (buyer, send) => {
+      buyer.coupon = await driver.claim(send, ids.template, buyer.user, key(buyer.user));
     });
+    if (mode === 'stages') {
+      await step('prepare_order', Math.min(rate, 20), create);
+      await step('quote', rate, quote);
+      await step('bind', rate, bind);
+      await step('capture', rate, capture);
+    } else {
+      await step('checkout', rate, async (buyer, send) => {
+        await create(buyer, send);
+        await quote(buyer, send);
+        await bind(buyer, send);
+        return capture(buyer, send);
+      });
+    }
+  } catch (error) {
+    if (error !== incomplete) throw error;
+    interrupted = true;
   }
-  const receipts = Array.from(cohort.values(), ({ user, order, coupon }) =>
-    [user, order.orderId, coupon, order.partition, String(order.offset), order.allocationToken]);
+  const { receipts, unconfirmed } = evidence(cohort);
   await driver.request(driver.credential(first - 1, 'ADMIN'), '/api/coupon/templates/' + ids.template + '/terminate', 'POST');
-  return { ...ids, first, rate, seconds, mode, planned: count, receipts, reports, template_closed: true };
+  return { ...ids, first, rate, seconds, mode, planned: count, receipts, unconfirmed, interrupted, reports, template_closed: true };
 }
 
 if (require.main === module) {
@@ -85,4 +95,14 @@ if (require.main === module) {
     }).finally(() => driver.close());
 }
 
-module.exports = { validate, choose };
+function evidence(cohort) {
+  const receipts = [];
+  const unconfirmed = [];
+  for (const { user, order, coupon, attempted, captured } of cohort.values()) {
+    if (captured) receipts.push([user, order.orderId, coupon, order.partition, String(order.offset), order.allocationToken]);
+    else if (attempted) unconfirmed.push([user, order.orderId, coupon]);
+  }
+  return { receipts, unconfirmed };
+}
+
+module.exports = { validate, choose, evidence };

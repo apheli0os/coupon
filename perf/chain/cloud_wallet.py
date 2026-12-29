@@ -7,6 +7,7 @@ from pathlib import Path
 
 import cloud_checkout as lab
 import cloud_green
+import cloud_expiry
 from cloud_checkout import require
 
 PLANS = {'stages': ('prepare_coupon', 'prepare_order', 'quote', 'bind', 'capture'),
@@ -86,16 +87,29 @@ class Wallet(cloud_green.GreenCheckout):
         require(proc.returncode == 0, 'Wallet client stopped before complete cohort')
         row = json.loads(raw)
         receipts = row.pop('receipts')
+        unconfirmed = row.pop('unconfirmed')
         require((row['first'], row['rate'], row['seconds'], row['planned'], row['mode']) ==
                 (first, rate, seconds, count, self.scope), 'Mismatched wallet cohort')
-        row.update(launched=count, paid=count, captured=count, kind='wallet', scope=self.scope, audit_passed=False,
+        last = list(row['reports'].values())[-1]
+        row.update(launched=last['launched'], paid=len(receipts), captured=len(receipts),
+                   kind='wallet', scope=self.scope, audit_passed=False,
                    cpu_busy_pct=lab.busy_pct(cpu, lab.cpu_ticks()), ledger_samples=points)
         self.data['stages'].append(row)
         self.save()
-        verify_steps(row, self.scope)
         act = row['activity']
         self.expected_receipts[act] = receipts
-        self.unconfirmed[act] = []
+        self.unconfirmed[act] = unconfirmed
+        if row['interrupted']:
+            require(row['template_closed'] and len(receipts) + len(unconfirmed) <= count, 'Invalid capture subset')
+            row['eligible'] = False
+            row['interrupted_step'] = list(row['reports'])[-1]
+            row['audit'] = self.accounting(row)
+            end = self.order_counters(self.ports['order'])
+            row['delta'] = {k: end[k]-before[k] for k in before}
+            self.save()
+            return False
+        require(len(receipts) == count and not unconfirmed, 'Incomplete payment receipts')
+        verify_steps(row, self.scope)
         terminal = self.sample(first, count)
         points.append([round(time.monotonic()-start, 6), *terminal])
         row['debt'] = sample_summary(points)
@@ -129,7 +143,7 @@ class Wallet(cloud_green.GreenCheckout):
         self.launch()
         for i, (rate, seconds) in enumerate(((1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20))):
             eligible = self.measure_wallet(570000000+i*100000, rate, seconds)
-            if seconds > 1 and not eligible:
+            if not eligible and (seconds > 1 or self.data['stages'][-1]['interrupted']):
                 self.data['stop_rate'] = rate
                 break
         self.phase('verify closed inventory and coupon settlement')
@@ -137,6 +151,9 @@ class Wallet(cloud_green.GreenCheckout):
             lab.until(lambda: self.closed(row), 420, 'Wallet expiry did not reconcile')
             row['expiry_confirmed'] = True
             self.save()
+        cloud_expiry.observe_returns(self)
+        require(all(not any(row['delta'][k] for k in ('invalid', 'failed', 'split', 'quarantined'))
+                    for row in self.data['stages']), 'Abnormal posting counters')
         self.data['highest_clean_input'] = max((r['rate'] for r in self.data['stages'] if r['eligible']), default=0)
         require(self.data['highest_clean_input'], 'No stable wallet sample')
         self.data['passed'] = True

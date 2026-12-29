@@ -17,3 +17,13 @@ test('only isolated cohorts with fixed schedules may run', () => {
   assert.throws(() => validate(530000000, 80, 20, 'existing'));
   assert.throws(() => validate(570000000, 80, 20, 'direct'));
 });
+
+test('missing responses remain separate from completed payments and unattempted orders', () => {
+  const order = { orderId: 'o', partition: 2, offset: 3, allocationToken: '1:2:3' };
+  const state = { user: 1, order, coupon: 'c', attempted: true };
+  const { receipts, unconfirmed } = require('./cloud-wallet.cjs').evidence([
+    { user: 3 }, state, { ...state, user: 2, captured: true },
+  ]);
+  assert.deepEqual(unconfirmed, [[1, 'o', 'c']]);
+  assert.deepEqual(receipts, [[2, 'o', 'c', 2, '3', '1:2:3']]);
+});
