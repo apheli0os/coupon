@@ -92,7 +92,9 @@ function Assert-LaunchAdmissionMode {
         $started.Add($ArgumentList)
         [pscustomobject]@{ Id = $started.Count }
     }
-    $keys = 'SECKILL_ADMISSION_MODE','GATEWAY_ADAPTIVE_KAFKA_TOPIC','GATEWAY_ADAPTIVE_KAFKA_GROUP','KAFKA_CONCURRENCY'
+    $keys = 'SECKILL_ADMISSION_MODE','GATEWAY_ADAPTIVE_KAFKA_TOPIC','GATEWAY_ADAPTIVE_KAFKA_GROUP','KAFKA_CONCURRENCY',
+        'BENCH_CI_PORT_PREFIX','BENCH_MYSQL_IN_COMPOSE','GITHUB_ACTIONS','RUNNER_ENVIRONMENT',
+        'MYSQL_PORT','REDIS_PORT','KAFKA_BOOTSTRAP'
     $previous = @{}
     foreach ($key in $keys) {
         $previous[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -121,6 +123,17 @@ function Assert-LaunchAdmissionMode {
         if ($started[5] -match '^--spring\.kafka\.listener\.concurrency=') {
             throw 'Benchmark launcher overrode KAFKA_CONCURRENCY'
         }
+        $env:BENCH_CI_PORT_PREFIX = '22'
+        $env:BENCH_MYSQL_IN_COMPOSE = '1'
+        $env:GITHUB_ACTIONS = 'true'
+        $env:RUNNER_ENVIRONMENT = 'github-hosted'
+        & $launch coupon | Out-Null
+        if ($started[6] -cnotcontains '--server.port=22181' -or
+            $started[6] -cnotcontains '--spring.cloud.discovery.client.simple.instances.mall-seckill-service[0].uri=http://127.0.0.1:22182' -or
+            $started[6] -cnotcontains '--spring.cloud.discovery.client.simple.instances.mall-order-service[0].uri=http://127.0.0.1:22183' -or
+            $env:MYSQL_PORT -cne '22406' -or $env:REDIS_PORT -cne '22479' -or $env:KAFKA_BOOTSTRAP -cne '127.0.0.1:22492') {
+            throw 'Hosted launcher lost the selected port block'
+        }
     } finally {
         foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,$previous[$key]) }
     }
@@ -128,6 +141,7 @@ function Assert-LaunchAdmissionMode {
 
 New-Item -ItemType Directory -Path $state -Force | Out-Null
 try {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'chain-ports.ps1') -Destination (Join-Path $chain 'chain-ports.ps1')
     $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'environment.ps1'))
     $mutexLiteral = [regex]::Escape($lockBase) + "'"
     if ([regex]::Matches($source,$mutexLiteral).Count -ne 2) { throw 'Cannot isolate the benchmark mutex for this fixture' }
