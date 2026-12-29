@@ -33,11 +33,11 @@ def progress_window(points, count):
     return dict(start=start, end=end, tps=round((end[1] - start[1]) * 1000 / (end[0] - start[0]), 3))
 
 
-def synced(output, records):
+def synced(output, records, group=GROUP, topic=TOPIC):
     offsets = {}
     for line in output.splitlines():
         cols = line.split()
-        if cols[:2] != [GROUP, TOPIC]:
+        if cols[:2] != [group, topic]:
             continue
         if len(cols) < 6 or not all(v.isdecimal() for v in cols[2:6]):
             return False
