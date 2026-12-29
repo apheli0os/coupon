@@ -4,7 +4,7 @@ import type {
   R, CouponTemplate, CouponTemplateCreate, CouponTemplatePageQuery, PageResult,
   UserCoupon, CouponQuoteResponse, UserCouponPageQuery, CouponClaimReceipt, StockIncreaseReceipt,
   SeckillActivity, SeckillActivityCreate, SeckillReceipt, SeckillResult, SeckillOrder, OrderListPage, OrderListQuery,
-  PayConfirmedRequest, PaymentReceipt,
+  PayConfirmedRequest, PaymentReceipt, PaymentObservation,
 } from '@/types'
 
 export async function demoLogin(userId: string | number, role = 'USER', secret = ''): Promise<string> {
@@ -271,9 +271,35 @@ export const payOrderConfirmed = async (
     params: { receiptVersion: 2 },
     data: { expectedPayAmount: payload.expectedPayAmount, expectedCouponId: payload.expectedCouponId },
   })
-  if (data == null) return null
-  if (isPaymentReceipt(data) && data.orderId === orderId) return data
+  if (data === null) return null
+  if (isPaymentReceipt(data)) {
+    if (data.orderId === orderId) return data
+    throw new PaymentReceiptMismatch('支付回执与原订单不一致')
+  }
   throw new RequestFailure('支付回执格式或状态无效', 200)
+}
+
+export class PaymentReceiptMismatch extends Error {}
+
+export async function getPaymentReceipt(
+  orderId: string, expected: PayConfirmedRequest, signal: AbortSignal, purchaseSession: PurchaseSession,
+) {
+  if (!validOrderId(orderId)) throw new Error('订单号无效')
+  const response = await requestEnvelope<PaymentObservation>({
+    url: `/api/orders/${encodeURIComponent(orderId)}/payment-receipt`, method: 'get',
+    signal, purchaseSession, suppressErrorToast: true, timeout: 5000,
+  })
+  const receipt = response.data.data
+  if (response.status !== 200 || !receipt || 'service' in response.data) {
+    throw new RequestFailure('暂未查到支付回执', response.status)
+  }
+  if (receipt.orderId !== orderId || receipt.userId !== purchaseSession.userId
+      || typeof receipt.payAmount !== 'string' || !/^(0|[1-9]\d{0,9})\.\d{2}$/.test(receipt.payAmount)
+      || receipt.payAmount !== expected.expectedPayAmount || receipt.couponId !== expected.expectedCouponId
+      || !['UNCONFIRMED', 'CAPTURED', 'PAID', 'REFUND_PENDING', 'REFUNDED', 'CLOSED', 'REVIEW'].includes(receipt.state)) {
+    throw new PaymentReceiptMismatch('支付回执与本次确认信息不一致')
+  }
+  return receipt
 }
 export const cancelOrder = (orderId: string, session: OrderSession) =>
   request<void>({ ...session.config, url: `/api/orders/${encodeURIComponent(orderId)}/cancel`, method: 'post' })

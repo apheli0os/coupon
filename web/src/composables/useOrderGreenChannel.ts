@@ -8,6 +8,7 @@ import {
   acceptedPendingClaims, claimStorageAddress, failureCode, readIntent, serializedUpdate, unresolved, withReceipt,
 } from './couponIntent'
 import { classifyCheckoutFailure, isBindableQuote, isVerifiedBoundOrder } from './payConfirm'
+import { findPaymentAttempt } from './paymentAttempt'
 
 export type PendingClaimSummary = {
   templateId: string
@@ -103,6 +104,7 @@ export function useOrderGreenChannel(
       && targetOrder.userId === session.userId
       && validOrderId(targetOrder.orderId)
       && matchesPurchaseSession(session)
+      && !findPaymentAttempt(session.userId, targetOrder.orderId)
   }
 
   function isCurrent(run: Run) {

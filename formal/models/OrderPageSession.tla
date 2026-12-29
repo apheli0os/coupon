@@ -1,8 +1,8 @@
 ---- MODULE OrderPageSession ----
 EXTENDS Naturals
 
-VARIABLES owner, stored, expired, stage, sentAs, displayed, attempts
-vars == <<owner, stored, expired, stage, sentAs, displayed, attempts>>
+VARIABLES owner, stored, expired, stage, sentAs, displayed, attempts, observation
+vars == <<owner, stored, expired, stage, sentAs, displayed, attempts, observation>>
 Sessions == {"first", "renewed", "other"}
 None == "none"
 Current == ~expired /\ stored = owner
@@ -15,18 +15,20 @@ Init ==
   /\ sentAs = None
   /\ displayed = None
   /\ attempts = 0
+  /\ observation = None
 
 StorageChange ==
   /\ stored = owner
   /\ ~expired
   /\ stored' \in (Sessions \ {owner}) \cup {None}
-  /\ UNCHANGED <<owner, expired, stage, sentAs, displayed, attempts>>
+  /\ UNCHANGED <<owner, expired, stage, sentAs, displayed, attempts, observation>>
 
 Expire ==
   /\ ~expired
   /\ expired' = TRUE
   /\ stage' = "closed"
   /\ displayed' = None
+  /\ observation' = None
   /\ UNCHANGED <<owner, stored, sentAs, attempts>>
 
 Dispatch ==
@@ -35,7 +37,7 @@ Dispatch ==
      THEN /\ stage' = "sent"
           /\ sentAs' = owner
           /\ attempts' = attempts + 1
-          /\ UNCHANGED <<owner, stored, expired, displayed>>
+          /\ UNCHANGED <<owner, stored, expired, displayed, observation>>
      ELSE Expire
 
 Receive ==
@@ -43,10 +45,25 @@ Receive ==
   /\ IF Current
      THEN /\ stage' = "done"
           /\ displayed' = sentAs
-          /\ UNCHANGED <<owner, stored, expired, sentAs, attempts>>
+          /\ UNCHANGED <<owner, stored, expired, sentAs, attempts, observation>>
      ELSE Expire
 
-Next == StorageChange \/ Expire \/ Dispatch \/ Receive \/ (expired /\ UNCHANGED vars)
+Observations == {"unknown", "captured", "paid", "refunding", "refunded", "review"}
+
+ObserveReceipt(buyer, matches, proof) ==
+  /\ stage = "done" /\ Current /\ sentAs = buyer /\ displayed = buyer
+  /\ observation' = IF ~matches THEN "review"
+                    ELSE IF observation \in {"review", "refunded"} THEN observation
+                    ELSE IF observation = "refunding" /\ proof \notin {"refunded","review"} THEN observation
+                    ELSE IF observation = "paid" /\ proof \in {"captured", "unknown"} THEN observation
+                    ELSE IF observation = "captured" /\ proof = "unknown" THEN observation
+                    ELSE proof
+  /\ UNCHANGED <<owner, stored, expired, stage, sentAs, displayed, attempts>>
+
+ReceiptStep == \E buyer \in Sessions, matches \in BOOLEAN, proof \in Observations :
+    ObserveReceipt(buyer, matches, proof)
+
+Next == ReceiptStep \/ StorageChange \/ Expire \/ Dispatch \/ Receive \/ (expired /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 SessionBound == sentAs \in {None, owner} /\ displayed \in {None, owner}
 UseFirstPosting(buyer, settled, verified) ==
@@ -59,5 +76,10 @@ NoResubmission == attempts \in 0..1
 ClosedPageHidden == expired => (stage = "closed" /\ displayed = None)
 DispatchWhileCurrent == [][attempts' # attempts => Current /\ sentAs' = owner]_vars
 DisplayWhileCurrent == [][displayed' # displayed /\ displayed' # None => Current]_vars
+ReceiptIsReadOnly == [][ReceiptStep => UNCHANGED <<attempts, sentAs, displayed>>]_vars
+ReceiptIsLocal == [][(observation' # observation /\ observation' # None) =>
+    (Current /\ displayed = owner /\ stage = "done")]_vars
+KnownChargeNeverBecomesUnknown == [][(observation \in {"captured","paid","refunding","refunded","review"} /\ ReceiptStep)
+    => observation' \notin {None, "unknown"}]_vars
 NoReopen == [][expired => UNCHANGED vars]_vars
 ====

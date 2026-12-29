@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
-import { effectScope, reactive, ref } from 'vue'
+import { createRenderer, effectScope, onScopeDispose, reactive, ref } from 'vue'
+import { compileScript, parse } from 'vue/compiler-sfc'
 
 let server, api, request, couponIntent, payConfirm, useOrderSession, useOrderGreenChannel, useOrderPayConfirm
 let runParallelSeckill, formatCouponTemplateRule
@@ -17,6 +18,11 @@ const otherCouponId = '9100000000000000033'
 let originalKey
 const pendingReceipt = { claimId, userCouponId, state: 'PENDING' }
 const deliveredReceipt = { claimId, userCouponId, state: 'DELIVERED' }
+const views = new Map([
+  ['/orders-view.setup.ts', 'OrdersView'],
+  ['/payment-status.setup.ts', 'LocalPaymentStatus'],
+  ['/wallet-view.setup.ts', 'MyCouponsView'],
+])
 
 before(async () => {
   server = await createServer({
@@ -27,12 +33,28 @@ before(async () => {
     plugins: [{
       name: 'green-channel-test',
       enforce: 'pre',
-      resolveId(id) { if (id === 'element-plus') return '\0element-plus' },
+      resolveId(id) {
+        if (id === 'element-plus' || id === 'vue-router' || id.endsWith('.vue')) return '\0' + id
+        if (views.has(id)) return id
+      },
       load(id) {
-        if (id === '\0element-plus') return 'export const ElMessage = { error() {}, warning() {}, success() {} }'
+        if (id === '\0element-plus') return `
+          export const ElMessage = { error() {}, warning() {}, success() {} }
+          export const ElButton = {}, ElCol = {}, ElDescriptions = {}, ElDescriptionsItem = {}, ElDialog = {},
+            ElInput = {}, ElOption = {}, ElRadioButton = {}, ElRadioGroup = {}, ElRow = {}, ElSelect = {},
+            ElTable = {}, ElTableColumn = {}, ElTag = {}, ElAlert = {}, ElForm = {}, ElFormItem = {}, ElPagination = {}
+        `
+        if (id === '\0vue-router') return 'export const useRoute = () => window.route'
+        if (id.endsWith('/stores/auth.ts')) return 'export const useAuthStore = () => window.auth'
+        if (id.endsWith('.vue')) return 'export default {}'
+        if (views.has(id)) {
+          const filename = fileURLToPath(new URL('../src/views/' + views.get(id) + '.vue', import.meta.url))
+          const { descriptor } = parse(readFileSync(filename, 'utf8'), { filename })
+          return compileScript(descriptor, { id: 'orders-test' }).content
+        }
       },
     }],
-    ssr: { noExternal: ['element-plus'] },
+    ssr: { noExternal: ['element-plus', 'vue-router'] },
     optimizeDeps: { noDiscovery: true, include: [] },
     server: { middlewareMode: true, hmr: false, watch: null },
   })
@@ -82,6 +104,12 @@ function setupHarness(t, respond, initialUser = buyer) {
     removeItem: key => { saved.delete(key) },
   }
   const browser = new EventTarget()
+  const sessionStore = new Map()
+  browser.sessionStorage = {
+    getItem: key => sessionStore.get(key) ?? null,
+    setItem: (key, value) => { sessionStore.set(key, value) },
+    removeItem: key => { sessionStore.delete(key) },
+  }
   browser.navigator = {
     locks: {
       request(name, { signal }, action) {
@@ -143,7 +171,7 @@ function setupHarness(t, respond, initialUser = buyer) {
     const raw = saved.get(`mall:coupon:v2:claim:${uid}:${tpl}`)
     return raw ? JSON.parse(raw) : null
   }
-  return { saved, calls, storage, browser, auth, scope, switchUser, saveClaim, readClaim }
+  return { saved, calls, storage, browser, auth, scope, switchUser, saveClaim, readClaim, sessionStore }
 }
 
 test('selected quote consumes the exact price context once without exposing it to storage or other sessions', async t => {
@@ -194,6 +222,418 @@ const makeOrder = (overrides = {}) => ({
   status: 0,
   createTime: '2026-12-20T00:00:00',
   ...overrides,
+})
+
+const checkoutId = 'ORD-2026-AB12'
+const checkoutPath = '/api/orders/' + checkoutId
+const receiptData = (state, patch = {}) => ({
+  orderId: checkoutId, userId: buyer, payAmount: '100.00', couponId: 'NONE', state, ...patch,
+})
+
+function checkoutHarness(t, readReceipt, options = {}) {
+  const h = setupHarness(t, call => {
+    if (call.path === checkoutPath + '/pay-confirmed') {
+      if (options.pay) return options.pay(call)
+      throw new TypeError('payment timeout')
+    }
+    if (call.path === checkoutPath + '/payment-receipt') return readReceipt(call)
+    if (call.path === checkoutPath + '/payment') return options.posting?.() ?? jsonResponse(null)
+    if (call.path === checkoutPath + '/refund') return options.refund?.() ?? jsonResponse(null)
+    if (call.path === '/api/coupon/my/page') return jsonResponse({ total: 0, current: 1, size: 20, records: [] })
+    if (call.path === '/api/orders') return jsonResponse({ records: [], nextCursor: null })
+    if (call.path === checkoutPath) return options.detail?.() ?? jsonResponse(makeOrder())
+    if (call.path === '/api/orders/OTHER') return jsonResponse(makeOrder({ orderId: 'OTHER' }))
+    return jsonResponse(null, 500)
+  })
+  const writes = () => h.calls.filter(call => call.method !== 'GET')
+  const reads = () => h.calls.filter(call => call.path.endsWith('/payment-receipt'))
+  return { ...h, writes, reads }
+}
+
+async function mountView(h, module, props = {}, emit = () => {}) {
+  const { default: view } = await server.ssrLoadModule(module)
+  window.auth = h.auth
+  if (module === '/orders-view.setup.ts') window.route = reactive({ query: { orderId: checkoutId } })
+  let page
+  const app = createRenderer({
+    createComment: () => ({}), insert() {}, remove() {}, parentNode: () => null, nextSibling: () => null,
+  }).createApp({
+    setup() {
+      page = view.setup(props, { expose() {}, emit })
+      return () => null
+    },
+  })
+  app.mount({})
+  let mounted = true
+  const unmount = () => {
+    if (mounted) app.unmount()
+    mounted = false
+  }
+  h.scope.run(() => onScopeDispose(unmount))
+  await settle()
+  return { ...page, unmount }
+}
+
+const mountOrders = h => mountView(h, '/orders-view.setup.ts')
+
+test('order page records the confirmed inputs before dispatch and recovers debit, posting and refund despite stale detail', async t => {
+  let state = 'CAPTURED'
+  let storedAtDispatch
+  const h = checkoutHarness(t, () => jsonResponse(receiptData(state)), {
+    pay() {
+      storedAtDispatch = JSON.parse([...h.sessionStore.values()][0])
+      throw new TypeError('lost response')
+    },
+  })
+  const page = await mountOrders(h)
+  assert.equal(page.requestPayConfirm(), true)
+  await Promise.all([page.confirmPay(), page.confirmPay()])
+  await settle()
+  assert.deepEqual(storedAtDispatch, {
+    userId: buyer, orderId: checkoutId, expectedCouponId: 'NONE', expectedPayAmount: '100.00',
+    submittedAt: storedAtDispatch.submittedAt,
+  })
+  assert.ok(Number.isSafeInteger(storedAtDispatch.submittedAt))
+  assert.deepEqual(h.calls.map(call => call.path), [
+    '/api/orders', checkoutPath, checkoutPath + '/pay-confirmed', checkoutPath,
+    checkoutPath + '/payment-receipt', '/api/orders',
+  ])
+  const read = h.reads()[0]
+  assert.equal(read.method, 'GET')
+  assert.equal(read.bodyText, '')
+  assert.deepEqual(read.params, {})
+  assert.equal(read.auth, 'Bearer token-' + buyer)
+  assert.equal(read.key, null)
+  assert.equal(page.order.value.status, 0)
+  assert.equal(page.paymentState.value, 'CAPTURED')
+  assert.match(page.paymentHint.value, /已扣款，商户确认中/)
+  assert.equal(page.orderLabel(page.order.value), '已扣款待入账')
+  const wallet = await mountView(h, '/wallet-view.setup.ts')
+  wallet.openUse({ id: userCouponId, userId: buyer, status: 0 })
+  wallet.orderId.value = checkoutId
+  assert.equal(wallet.paymentBlocked.value, true)
+  await wallet.submitUse()
+  assert.equal(h.writes().length, 1)
+  wallet.unmount()
+  for (const [answer, expected] of [
+    ['UNCONFIRMED', 'CAPTURED'], ['PAID', 'PAID'], ['REFUND_PENDING', 'REFUND_PENDING'],
+    ['PAID', 'REFUND_PENDING'], ['REFUNDED', 'REFUNDED'], ['CAPTURED', 'REFUNDED'],
+  ]) {
+    state = answer
+    await page.queryPaymentReceipt()
+    await page.openOrder(checkoutId)
+    assert.equal(page.paymentState.value, expected)
+    assert.equal(page.paymentBlocked.value, true)
+    assert.equal(page.ownPendingOrder.value, false)
+    assert.equal(page.requestPayConfirm(), false)
+    assert.equal(page.requestPaymentRetry(), false)
+    await page.confirmPay()
+    await page.act('cancel')
+    await page.openQuote()
+    page.startExpedite(templateId)
+    page.startRefreshReceipt(templateId)
+    page.skipAndPay()
+    assert.equal(page.confirmVisible.value, false)
+    assert.equal(page.quoteVisible.value, false)
+    assert.equal(h.writes().length, 1)
+  }
+})
+
+test('unknown checkout has a finite read budget and only an explicit unchanged confirmation may send again', async t => {
+  for (const final of ['UNCONFIRMED', 'CAPTURED', 'REVIEW', 'failed']) {
+    await t.test(final, async sub => {
+      const expected = { expectedPayAmount: '68.50', expectedCouponId: userCouponId }
+      const receipt = state => jsonResponse(receiptData(state, { couponId: userCouponId, payAmount: '68.50' }))
+      const h = checkoutHarness(sub, () => {
+        if (h.reads().length === 1) return jsonResponse(null)
+        if (h.reads().length === 2) throw new TypeError('read timeout')
+        if (h.reads().length <= 4) return receipt('UNCONFIRMED')
+        if (final === 'failed') return jsonResponse(null, 503, 503)
+        return receipt(final)
+      }, {
+        detail: () => jsonResponse(makeOrder({ couponId: userCouponId, payAmount: 68.5 })),
+        pay() {
+          if (h.writes().length === 1) return jsonResponse(undefined)
+          return jsonResponse({ orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus: 'PAID' })
+        },
+      })
+      const page = await mountOrders(h)
+      sub.mock.timers.enable({ apis: ['setTimeout'] })
+      assert.equal(page.requestPayConfirm(), true)
+      await page.confirmPay()
+      await settle()
+      assert.equal(h.reads().length, 1)
+      assert.equal(page.paymentState.value, 'UNKNOWN')
+      assert.equal(page.requestPaymentRetry(), false)
+      assert.equal(page.requestPayConfirm(), false)
+      for (const [delay, count] of [[1499, 1], [1, 2], [2999, 2], [1, 3], [60000, 3]]) {
+        sub.mock.timers.tick(delay)
+        await settle()
+        assert.equal(h.reads().length, count)
+        assert.equal(h.writes().length, 1)
+      }
+      assert.equal(h.calls.filter(call => call.path === '/api/orders').length, 1)
+      assert.equal(page.canRetryPayment.value, true)
+      assert.equal(page.requestPayConfirm(), false)
+      await page.queryPaymentReceipt()
+      assert.equal(h.reads().length, 4)
+      assert.equal(page.requestPaymentRetry(), true)
+      assert.equal(page.paySnapshot.value.retry, true)
+      assert.equal(h.writes().length, 1)
+      await Promise.all([page.confirmPay(), page.confirmPay()])
+      await settle()
+      assert.equal(h.reads().length, 5)
+      assert.equal(h.writes().length, final === 'UNCONFIRMED' ? 2 : 1)
+      for (const call of h.writes()) {
+        assert.equal(call.path, checkoutPath + '/pay-confirmed')
+        assert.deepEqual(JSON.parse(call.bodyText), expected)
+      }
+      assert.equal(page.confirmVisible.value, false)
+      assert.equal(page.requestPayConfirm(), false)
+      assert.equal(page.canRetryPayment.value, false)
+    })
+  }
+})
+
+test('the payment receipt must match the buyer, order, canonical amount, coupon, HTTP status and known state', async t => {
+  for (const [label, answer, expected] of [
+    ['buyer', () => jsonResponse(receiptData('UNCONFIRMED', { userId: '2002' })), 'MISMATCH'],
+    ['order', () => jsonResponse(receiptData('PAID', { orderId: 'OTHER' })), 'MISMATCH'],
+    ['amount', () => jsonResponse(receiptData('CAPTURED', { payAmount: '101.00' })), 'MISMATCH'],
+    ['decimal', () => jsonResponse(receiptData('UNCONFIRMED', { payAmount: '100.0' })), 'MISMATCH'],
+    ['number', () => jsonResponse(receiptData('UNCONFIRMED', { payAmount: 100 })), 'MISMATCH'],
+    ['coupon', () => jsonResponse(receiptData('UNCONFIRMED', { couponId: userCouponId })), 'MISMATCH'],
+    ['missing', () => jsonResponse(receiptData('UNCONFIRMED', { couponId: null })), 'MISMATCH'],
+    ['state', () => jsonResponse(receiptData('DECLINED')), 'MISMATCH'],
+    ['authorization', () => jsonResponse(null, 403, 403), 'DENIED'],
+    ['unauthorized envelope', () => jsonResponse(null, 401), 'DENIED'],
+    ['review', () => jsonResponse(receiptData('REVIEW')), 'REVIEW'],
+    ['closed', () => jsonResponse(receiptData('CLOSED')), 'CLOSED'],
+    ['HTTP 202', () => jsonResponse(receiptData('UNCONFIRMED'), 0, 202), 'UNKNOWN'],
+    ['empty', () => jsonResponse(null), 'UNKNOWN'],
+  ]) {
+    await t.test(label, async sub => {
+      const h = checkoutHarness(sub, answer)
+      const page = await mountOrders(h)
+      sub.mock.timers.enable({ apis: ['setTimeout'] })
+      page.requestPayConfirm()
+      await page.confirmPay()
+      await settle()
+      for (const delay of [1500, 3000, 60000]) {
+        sub.mock.timers.tick(delay)
+        await settle()
+      }
+      assert.equal(h.reads().length, expected === 'UNKNOWN' ? 3 : 1)
+      assert.equal(page.paymentState.value, expected)
+      assert.equal(page.paymentChecking.value, false)
+      assert.equal(page.requestPayConfirm(), false)
+      assert.equal(page.requestPaymentRetry(), false)
+      await page.act('cancel')
+      await page.confirmPay()
+      assert.equal(h.writes().length, 1)
+    })
+  }
+})
+
+test('a late receipt cannot act on a different order, buyer, expired session or disposed order page', async t => {
+  for (const trigger of ['order', 'account', 'expire', 'dispose']) {
+    await t.test(trigger, async sub => {
+      const gate = deferred()
+      const h = checkoutHarness(sub, () => gate.promise)
+      const page = await mountOrders(h)
+      page.requestPayConfirm()
+      await page.confirmPay()
+      await settle()
+      const active = h.reads()[0]
+      assert.equal(active.signal.aborted, false)
+      if (trigger === 'order') window.route.query.orderId = 'OTHER'
+      if (trigger === 'account') h.switchUser('2002')
+      if (trigger === 'expire') window.dispatchEvent(Object.assign(new Event('storage'), { key: 'mall_admin_token' }))
+      if (trigger === 'dispose') page.unmount()
+      await settle()
+      assert.equal(active.signal.aborted, true)
+      gate.resolve(jsonResponse(receiptData('PAID')))
+      await settle()
+      assert.equal(h.calls.filter(call => call.path === '/api/orders').length, 1)
+      assert.equal(h.writes().length, 1)
+      assert.notEqual(page.paymentState.value, 'PAID')
+      if (trigger === 'order') {
+        assert.equal(page.order.value.orderId, 'OTHER')
+        assert.equal(page.requestPayConfirm(), true)
+        window.route.query.orderId = checkoutId
+        await settle()
+        assert.equal(page.confirmVisible.value, false)
+        assert.equal(page.requestPayConfirm(), false)
+        assert.equal(h.reads().length, 2)
+        assert.equal(h.writes().length, 1)
+      } else {
+        assert.equal(page.requestPayConfirm(), false)
+      }
+    })
+  }
+})
+
+test('reload, damaged session storage and storage failures never turn the previous confirmation into authorization', async t => {
+  for (const mode of ['reload', 'bad JSON', 'wrong owner', 'drift', 'memory', 'another buyer']) {
+    await t.test(mode, async sub => {
+      let detail = makeOrder()
+      const h = checkoutHarness(sub, () => jsonResponse(receiptData('CAPTURED')), {
+        detail: () => jsonResponse(detail),
+      })
+      if (mode === 'memory') {
+        Object.defineProperty(h.browser, 'sessionStorage', { get() { throw new Error('storage disabled') } })
+      }
+      const first = await mountOrders(h)
+      first.requestPayConfirm()
+      await first.confirmPay()
+      await settle()
+      first.unmount()
+      if (mode !== 'memory') {
+        const [[key, value]] = h.sessionStore
+        if (mode === 'bad JSON') h.sessionStore.set(key, '{')
+        if (mode === 'wrong owner') h.sessionStore.set(key, JSON.stringify({ ...JSON.parse(value), userId: '2002' }))
+        if (mode === 'drift') detail = makeOrder({ couponId: userCouponId, payAmount: 68.5 })
+        if (mode === 'another buyer') {
+          h.switchUser('2002')
+          detail = makeOrder({ userId: '2002' })
+        }
+        const reload = new EventTarget()
+        reload.sessionStorage = h.browser.sessionStorage
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: reload })
+      }
+      const reopened = await mountOrders(h)
+      assert.equal(h.writes().length, 1)
+      assert.equal(reopened.requestPayConfirm(), mode === 'another buyer')
+      assert.equal(reopened.requestPaymentRetry(), false)
+      assert.equal(reopened.paymentBlocked.value, mode !== 'another buyer')
+      assert.equal(h.reads().length, mode === 'reload' ? 2 : 1)
+      if (mode === 'reload' || mode === 'memory') assert.equal(reopened.paymentState.value, 'CAPTURED')
+      else if (mode !== 'another buyer') assert.equal(reopened.paymentState.value, 'MISMATCH')
+    })
+  }
+})
+
+test('when order detail is unavailable the original receipt stays queryable but cannot authorize payment', async t => {
+  let available = true
+  let state = 'UNCONFIRMED'
+  const h = checkoutHarness(t, () => jsonResponse(receiptData(state)), {
+    detail: () => available ? jsonResponse(makeOrder()) : jsonResponse(null, 503, 503),
+    pay() {
+      available = false
+      throw new TypeError('timeout')
+    },
+  })
+  const page = await mountOrders(h)
+  page.requestPayConfirm()
+  await page.confirmPay()
+  await settle()
+  assert.equal(page.order.value.orderId, checkoutId)
+  assert.equal(page.requestPayConfirm(), false)
+  page.unmount()
+  const reload = new EventTarget()
+  reload.sessionStorage = h.browser.sessionStorage
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: reload })
+  const reopened = await mountOrders(h)
+  assert.equal(reopened.order.value, null)
+  assert.equal(reopened.showRecovery.value, true)
+  assert.equal(reopened.missingPaymentOrderId.value, checkoutId)
+  assert.equal(h.reads().length, 2)
+  assert.equal(reopened.requestPayConfirm(), false)
+  assert.equal(reopened.requestPaymentRetry(), false)
+  reopened.cancelDetail()
+  assert.equal(reopened.showRecovery.value, false)
+  state = 'PAID'
+  await reopened.openOrder(checkoutId)
+  await settle()
+  assert.equal(reopened.paymentState.value, 'PAID')
+  assert.equal(h.reads().length, 3)
+  await reopened.queryPaymentReceipt()
+  assert.equal(h.reads().length, 4)
+  assert.equal(h.writes().length, 1)
+})
+
+test('a confirmed payment adds no recovery read and trusted posting retires storage without reopening stale checkout', async t => {
+  for (const merchantStatus of ['PENDING', 'PAID', 'legacy']) {
+    await t.test(merchantStatus, async sub => {
+      const posting = {
+        orderId: checkoutId, state: 'PAID', reason: 'SETTLED', capturedAmount: 100,
+        refundedAmount: 0, paidAt: '2026-12-20T00:00:00', refundedAt: null,
+      }
+      let detail = makeOrder()
+      const h = checkoutHarness(sub, () => jsonResponse(null), {
+        detail: () => jsonResponse(detail),
+        pay() {
+          detail = makeOrder({ status: 1, payment: posting })
+          return jsonResponse(merchantStatus === 'legacy' ? null : {
+            orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus,
+          })
+        },
+      })
+      const page = await mountOrders(h)
+      page.requestPayConfirm()
+      await page.confirmPay()
+      await settle()
+      assert.equal(h.calls.length, 5)
+      assert.equal(page.paymentState.value, 'PAID')
+      assert.equal(page.showRecovery.value, false)
+      assert.equal(h.sessionStore.size, 0)
+      detail = makeOrder()
+      await page.openOrder(checkoutId)
+      assert.equal(page.orderLabel(page.order.value), '已支付')
+      assert.equal(page.requestPayConfirm(), false)
+      await page.openQuote()
+      await page.act('cancel')
+      assert.equal(h.reads().length, 0)
+      assert.equal(h.writes().length, 1)
+    })
+  }
+})
+
+test('the merchant panel advances a verified debit to paid, pending refund and refunded without re-enabling payment', async t => {
+  const posting = {
+    orderId: checkoutId, state: 'PAID', reason: 'SETTLED', capturedAmount: 100,
+    paidAt: '2026-12-20T00:00:00', refundedAmount: 0, refundedAt: null,
+  }
+  let orderStatus = 0
+  let merchant = { ...posting, capturedAmount: 1 }
+  const h = checkoutHarness(t, () => jsonResponse(receiptData('REFUNDED')), {
+    detail: () => jsonResponse(makeOrder({ status: orderStatus })),
+    pay() {
+      orderStatus = 1
+      return jsonResponse({ orderId: checkoutId, paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' })
+    },
+    posting: () => jsonResponse(merchant),
+    refund: () => jsonResponse({ ...posting, state: 'REFUND_PENDING' }),
+  })
+  const page = await mountOrders(h)
+  page.requestPayConfirm()
+  await page.confirmPay()
+  const panel = await mountView(h, '/payment-status.setup.ts', {
+    order: page.order.value, session: page.session,
+  }, (event, data) => {
+    assert.equal(event, 'observed')
+    page.observePosting(data)
+  })
+  assert.equal(page.paymentState.value, 'CAPTURED')
+  merchant = posting
+  await panel.load()
+  assert.equal(page.paymentState.value, 'PAID')
+  assert.equal(h.sessionStore.size, 0)
+  assert.equal(h.reads().length, 0)
+  panel.confirming.value = true
+  await panel.refund()
+  assert.equal(page.paymentState.value, 'REFUND_PENDING')
+  assert.equal(page.showRecovery.value, true)
+  assert.equal(h.sessionStore.size, 1)
+  await page.queryPaymentReceipt()
+  assert.equal(page.paymentState.value, 'REFUNDED')
+  assert.equal(h.sessionStore.size, 0)
+  orderStatus = 0
+  await page.openOrder(checkoutId)
+  assert.equal(page.orderLabel(page.order.value), '已退款')
+  assert.equal(page.requestPayConfirm(), false)
+  assert.equal(page.requestPaymentRetry(), false)
+  assert.deepEqual(h.writes().map(call => call.path), [checkoutPath + '/pay-confirmed', checkoutPath + '/refund'])
 })
 
 test('validOrderId supports alphanumeric hyphen historical IDs and rejects traversal or blanks', () => {
@@ -426,7 +866,8 @@ test('payConfirm handles legacy null payAmount only without coupon and rejects b
 test('useOrderPayConfirm keeps dialog snapshot equal to request, refuses drift, and never retries timeout', async t => {
   let mode = 'timeout'
   const h = setupHarness(t, call => {
-    assert.equal(call.path, '/api/orders/ORD-2026-AB12/pay-confirmed')
+    if (call.method === 'GET') return jsonResponse(null)
+    assert.equal(call.path, mode === 'timeout' ? '/api/orders/ORD-2026-AB12/pay-confirmed' : '/api/orders/ORD-2/pay-confirmed')
     if (mode === 'timeout') throw new TypeError('network timeout')
     if (mode === 'mismatch') return jsonResponse(null, 409, 409)
     return jsonResponse(null)
@@ -451,38 +892,41 @@ test('useOrderPayConfirm keeps dialog snapshot equal to request, refuses drift, 
   assert.equal(pay.snapshot.value.expectedPayAmount, '88.50')
   assert.equal(pay.snapshot.value.expectedCouponId, 'NONE')
   await Promise.all([pay.confirmPay(), pay.confirmPay()])
-  assert.equal(h.calls.length, 1)
+  await settle()
+  const posts = () => h.calls.filter(call => call.method === 'POST')
+  assert.equal(posts().length, 1)
+  assert.equal(pay.requestPayConfirm(), false)
   assert.deepEqual(JSON.parse(h.calls[0].bodyText), { expectedPayAmount: '88.50', expectedCouponId: 'NONE' })
   assert.equal(pay.confirmVisible.value, false)
   assert.deepEqual(refreshes, ['ORD-2026-AB12'])
-  assert.deepEqual(listRefreshes, ['list'])
+  assert.deepEqual(listRefreshes, [])
   assert.match(notices.at(-1)[1], /未确认/)
 
   mode = 'mismatch'
-  order.value = makeOrder({ payAmount: 68.5, totalAmount: 88.5, couponId: userCouponId })
+  order.value = makeOrder({ orderId: 'ORD-2', payAmount: 68.5, totalAmount: 88.5, couponId: userCouponId })
   assert.equal(pay.requestPayConfirm(), true)
   assert.equal(pay.snapshot.value.expectedPayAmount, '68.50')
   assert.equal(pay.snapshot.value.expectedCouponId, userCouponId)
   await pay.confirmPay()
-  assert.equal(h.calls.length, 2)
-  assert.deepEqual(JSON.parse(h.calls[1].bodyText), { expectedPayAmount: '68.50', expectedCouponId: userCouponId })
+  assert.equal(posts().length, 2)
+  assert.deepEqual(JSON.parse(posts()[1].bodyText), { expectedPayAmount: '68.50', expectedCouponId: userCouponId })
   assert.equal(pay.confirmVisible.value, false)
-  assert.deepEqual(refreshes, ['ORD-2026-AB12', 'ORD-2026-AB12'])
+  assert.deepEqual(refreshes, ['ORD-2026-AB12', 'ORD-2'])
   assert.match(notices.at(-1)[1], /已变更/)
 
-  order.value = makeOrder({ payAmount: null, totalAmount: 88.5, couponId: userCouponId })
+  order.value = makeOrder({ orderId: 'ORD-3', payAmount: null, totalAmount: 88.5, couponId: userCouponId })
   assert.equal(pay.requestPayConfirm(), false)
   assert.equal(pay.confirmVisible.value, false)
-  assert.equal(h.calls.length, 2)
-  assert.deepEqual(refreshes, ['ORD-2026-AB12', 'ORD-2026-AB12', 'ORD-2026-AB12'])
+  assert.equal(posts().length, 2)
+  assert.deepEqual(refreshes, ['ORD-2026-AB12', 'ORD-2', 'ORD-3'])
 
   mode = 'ok'
-  order.value = makeOrder({ payAmount: 68.5, totalAmount: 88.5, couponId: userCouponId })
+  order.value = makeOrder({ orderId: 'ORD-3', payAmount: 68.5, totalAmount: 88.5, couponId: userCouponId })
   assert.equal(pay.requestPayConfirm(), true)
-  order.value = makeOrder({ payAmount: 88.5, totalAmount: 88.5, couponId: undefined })
+  order.value = makeOrder({ orderId: 'ORD-3', payAmount: 88.5, totalAmount: 88.5, couponId: undefined })
   assert.equal(pay.confirmVisible.value, false)
   await pay.confirmPay()
-  assert.equal(h.calls.length, 2)
+  assert.equal(posts().length, 2)
 })
 
 test('acceptedPendingClaims only lists current buyer accepted PENDING entries and hides keys from UI', async t => {
@@ -797,12 +1241,15 @@ test('unconfirmed payment in a successful HTTP envelope reads the same order wit
     onNotify: (kind, text) => { notices.push([kind, text]) },
   }))
   for (code of [500, 503, 9001, 9002, 9003, 0]) {
-    const before = h.calls.length
+    order.value = makeOrder({ orderId: 'ORD-' + code, payAmount: 80, couponId: userCouponId })
+    const before = h.calls.filter(call => call.method === 'POST').length
     assert.equal(pay.requestPayConfirm(), true)
     await pay.confirmPay()
-    assert.equal(h.calls.length, before + 1)
+    await settle()
+    assert.equal(h.calls.filter(call => call.method === 'POST').length, before + 1)
     assert.equal(refreshes.length, before + 1)
-    assert.equal(refreshes.at(-1), 'ORD-2026-AB12')
+    assert.equal(refreshes.at(-1), order.value.orderId)
+    assert.equal(pay.requestPayConfirm(), false)
     assert.equal(notices.at(-1)[0], 'warning')
     assert.match(notices.at(-1)[1], /请勿重复支付/)
     assert.doesNotMatch(notices.at(-1)[1], /重试/)
@@ -878,7 +1325,11 @@ test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty da
     { body: { orderId: 'ORD-2026-AB12', paymentStatus: 'FAILED', merchantStatus: 'PENDING' }, kind: 'warning', pattern: /未确认/ },
   ]
   let idx = 0
-  const h = setupHarness(t, () => jsonResponse(cases[idx].body))
+  const h = setupHarness(t, call => {
+    if (call.method === 'GET') return jsonResponse(null)
+    const body = cases[idx].body
+    return jsonResponse(body?.orderId === 'ORD-2026-AB12' ? { ...body, orderId: order.value.orderId } : body)
+  })
   const order = ref(makeOrder({ payAmount: 50, totalAmount: 50, couponId: undefined }))
   const page = h.scope.run(() => useOrderSession(h.auth))
   const refreshes = []
@@ -890,17 +1341,22 @@ test('payOrderConfirmed supports receiptVersion 2 PENDING, PAID, legacy empty da
     onNotify: (kind, text) => { notices.push([kind, text]) },
   }))
   for (idx = 0; idx < cases.length; idx++) {
+    order.value = makeOrder({ orderId: 'ORD-' + idx, payAmount: 50, totalAmount: 50 })
     const before = h.calls.length
     assert.equal(pay.requestPayConfirm(), true)
     await pay.confirmPay()
-    assert.equal(h.calls.length, before + 1)
+    await settle()
+    const accepted = idx < 3
+    assert.equal(h.calls.length, before + (accepted ? 1 : 2))
+    assert.equal(h.calls.slice(before).filter(call => call.method === 'POST').length, 1)
     assert.deepEqual(h.calls[before].params, { receiptVersion: '2' })
+    assert.equal(pay.requestPayConfirm(), false)
     assert.equal(pay.confirmVisible.value, false)
     assert.equal(notices.at(-1)[0], cases[idx].kind)
     assert.match(notices.at(-1)[1], cases[idx].pattern)
     if (cases[idx].kind !== 'success') assert.doesNotMatch(notices.at(-1)[1], /支付成功/)
-    assert.equal(refreshes.length, before + 1)
-    assert.equal(listRefreshes.length, before + 1)
+    assert.equal(refreshes.length, idx + 1)
+    assert.equal(listRefreshes.length, Math.min(idx + 1, 3))
   }
 })
 

@@ -703,6 +703,10 @@
       "LocalChannelPayment",
       "OptionalCouponCheckout"
     ],
+    "order/controller/LocalPaymentController.java": [
+      "LocalChannelPayment",
+      "AsyncMerchantPayment"
+    ],
     "order/domain/dto/ConfirmedPayment.java": [
       "LocalChannelPayment",
       "OptionalCouponCheckout"
@@ -768,6 +772,10 @@
     ],
     "order/domain/dto/LocalPayment.java": [
       "LocalChannelPayment"
+    ],
+    "order/domain/dto/PaymentReceipt.java": [
+      "LocalChannelPayment",
+      "AsyncMerchantPayment"
     ],
     "order/domain/entity/SeckillOrder.java": [
       "SeckillProtocol",
@@ -1140,6 +1148,13 @@
     "composables/useOrderPayConfirm.ts": [
       "OrderDetailRead",
       "OptionalCouponCheckout",
+      "AsyncMerchantPayment"
+    ],
+    "composables/paymentAttempt.ts": [
+      "OrderDetailRead"
+    ],
+    "composables/useOrderPaymentRecovery.ts": [
+      "OrderDetailRead",
       "AsyncMerchantPayment"
     ],
     "composables/useParallelSeckill.ts": [

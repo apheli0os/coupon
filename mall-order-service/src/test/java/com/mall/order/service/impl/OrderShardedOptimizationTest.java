@@ -13,6 +13,7 @@ import com.mall.order.consumer.PaymentCapturedConsumer;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.LocalPayment.Delivery;
 import com.mall.order.domain.dto.LocalPayment.State;
+import com.mall.order.domain.dto.PaymentReceipt;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.order.feign.CouponFeignClient;
@@ -589,6 +590,29 @@ class OrderShardedOptimizationTest {
         var calls = RecordingH2Driver.statements(first ? url0 : url1);
         assertEquals(expected, calls.size());
         assertTrue(calls.stream().allMatch(sql -> sql.contains("seckill_order_" + OrderShardRouting.tableShard(userId))));
+    }
+
+    @Test
+    void receiptReadsExactlyThreeUnlockedRowsFromTheBuyersShard() {
+        var tx = paymentTx(shardedOptimizedEnv());
+        for (long userId = 1; userId <= 8; userId++) {
+            insertOpenOrder("same-id", userId, userId, PAY);
+            boolean first = OrderShardRouting.databaseShard(userId) == 0;
+            if (first) {
+                payments.capture(userId, "same-id", PAY);
+            }
+            clearLogs();
+            var state = first ? PaymentReceipt.State.CAPTURED : PaymentReceipt.State.UNCONFIRMED;
+            var buyer = Long.toString(userId);
+            assertEquals(new PaymentReceipt("same-id", buyer, buyer, "70.00", state), tx.receiptInSnapshot("same-id", userId));
+            assertTrue(RecordingH2Driver.statements(first ? url1 : url0).isEmpty());
+            var statements = RecordingH2Driver.statements(first ? url0 : url1);
+            assertEquals(3, statements.size());
+            assertTrue(statements.stream().allMatch(sql -> sql.startsWith("SELECT") && !sql.contains("FOR UPDATE")));
+            assertTrue(statements.get(0).contains("seckill_order_" + OrderShardRouting.tableShard(userId)));
+            assertTrue(statements.get(1).contains("local_channel_charge"));
+            assertTrue(statements.get(2).contains("order_payment_ledger"));
+        }
     }
 
     @Test

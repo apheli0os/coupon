@@ -1,8 +1,10 @@
 import { onScopeDispose, ref, shallowRef, watch, type Ref } from 'vue'
-import { payOrderConfirmed } from '@/api'
+import { payOrderConfirmed, PaymentReceiptMismatch, validOrderId } from '@/api'
 import { RequestFailure } from '@/api/request'
 import type { SeckillOrder } from '@/types'
 import { buildPayConfirmedPayload, classifyCheckoutFailure } from './payConfirm'
+import { findPaymentAttempt, recordPaymentAttempt } from './paymentAttempt'
+import { useOrderPaymentRecovery } from './useOrderPaymentRecovery'
 import type { OrderSession } from './useOrderSession'
 
 export type PayConfirmSnapshot = {
@@ -10,6 +12,7 @@ export type PayConfirmSnapshot = {
   expectedPayAmount: string
   expectedCouponId: string
   productName: string
+  retry: boolean
 }
 
 export function useOrderPayConfirm(
@@ -19,6 +22,8 @@ export function useOrderPayConfirm(
   actions: {
     refreshOrder: (orderId: string, receipt?: 'captured') => Promise<void>
     refreshList: () => Promise<void>
+    blocked?: () => boolean
+    missingPaymentOrderId?: Ref<string>
     onBeforeConfirm?: () => void
     onNotify?: (kind: 'success' | 'warning' | 'error', text: string) => void
   },
@@ -26,6 +31,8 @@ export function useOrderPayConfirm(
   const confirmVisible = ref(false)
   const paying = ref(false)
   const snapshot = shallowRef<PayConfirmSnapshot | null>(null)
+  const recovery = useOrderPaymentRecovery(session, order, loading, paying, actions.refreshList, actions.missingPaymentOrderId)
+  const buyer = session.config.purchaseSession.userId
   let disposed = false
 
   function notify(kind: 'success' | 'warning' | 'error', text: string) {
@@ -40,13 +47,18 @@ export function useOrderPayConfirm(
   function isOwnPending(target: SeckillOrder | null): target is SeckillOrder {
     return !!target
       && target.status === 0
-      && target.userId === session.config.purchaseSession.userId
+      && target.userId === buyer && validOrderId(target.orderId)
   }
 
-  function requestPayConfirm() {
-    if (disposed || loading.value || paying.value || !session.current()) return false
+  function canConfirm(id: string, retry: boolean) {
+    if (disposed || loading.value || paying.value || actions.blocked?.() || !session.current()) return false
+    if (retry) return recovery.canRetryPayment.value
+    return !findPaymentAttempt(buyer, id)
+  }
+
+  function openConfirm(retry: boolean) {
     const detail = order.value
-    if (!isOwnPending(detail)) return false
+    if (!isOwnPending(detail) || !canConfirm(detail.orderId, retry)) return false
     const payload = buildPayConfirmedPayload(detail)
     if (!payload) {
       clearDialog()
@@ -60,6 +72,7 @@ export function useOrderPayConfirm(
       expectedPayAmount: payload.expectedPayAmount,
       expectedCouponId: payload.expectedCouponId,
       productName: detail.productName,
+      retry,
     }
     confirmVisible.value = true
     return true
@@ -77,8 +90,9 @@ export function useOrderPayConfirm(
         await actions.refreshOrder(id, outcome === 'captured' ? 'captured' : undefined)
       }
     }
-    const results = await Promise.allSettled([refreshList(), refreshOrder()])
-    if (disposed || !session.current() || outcome === 'unknown' || results.every(result => result.status === 'fulfilled')) return
+    const results = await Promise.allSettled(outcome === 'unknown' ? [refreshOrder()] : [refreshList(), refreshOrder()])
+    if (disposed || !session.current() || outcome === 'unknown'
+        || results.every(result => result.status === 'fulfilled')) return
     if (order.value?.orderId === id && isOwnPending(order.value)) {
       order.value = { ...order.value, status: outcome === 'captured' ? 3 : 1 }
     }
@@ -87,7 +101,15 @@ export function useOrderPayConfirm(
 
   async function confirmPay() {
     const snap = snapshot.value
-    if (disposed || !snap || paying.value || loading.value || !session.current()) return
+    if (!snap || !canConfirm(snap.orderId, snap.retry)) return
+    if (snap.retry) {
+      const stillUnconfirmed = await recovery.queryPaymentReceipt()
+      if (snapshot.value !== snap) return
+      if (!stillUnconfirmed || !canConfirm(snap.orderId, true)) {
+        clearDialog()
+        return
+      }
+    }
     const detail = order.value
     const livePayload = isOwnPending(detail) && detail.orderId === snap.orderId
       ? buildPayConfirmedPayload(detail)
@@ -100,14 +122,18 @@ export function useOrderPayConfirm(
       if (detail?.orderId === snap.orderId) void actions.refreshOrder(snap.orderId)
       return
     }
+    const attempt = recordPaymentAttempt(buyer, snap.orderId, snap)
     paying.value = true
+    const current = () => !disposed && session.current() && order.value?.orderId === snap.orderId
+      && order.value.userId === buyer && findPaymentAttempt(buyer, snap.orderId) === attempt
     try {
       const receipt = await payOrderConfirmed(
         snap.orderId,
         { expectedPayAmount: snap.expectedPayAmount, expectedCouponId: snap.expectedCouponId },
         session,
       )
-      if (disposed || !session.current()) return
+      if (!current()) return
+      attempt.proof = receipt?.merchantStatus === 'PENDING' ? 'CAPTURED' : 'PAID'
       clearDialog()
       if (receipt?.merchantStatus === 'PENDING') {
         notify('warning', '已扣款，商户确认中，请勿重复支付。')
@@ -116,20 +142,22 @@ export function useOrderPayConfirm(
       }
       await refreshPayment(snap.orderId, receipt?.merchantStatus === 'PENDING' ? 'captured' : 'settled')
     } catch (error) {
-      if (disposed || !session.current()) return
+      if (!current()) return
       const kind = classifyCheckoutFailure(error)
       clearDialog()
       if (kind === 'auth') {
+        attempt.blocked = 'DENIED'
         notify('warning', '登录状态已变更或无权限支付，请重新登录后核对原订单。')
         return
       }
-      if (kind === 'mismatch') {
-        notify('warning', '订单金额或优惠券状态已变更，请核对刷新后的订单并重新确认支付。')
-      } else if (kind === 'business') {
-        const message = error instanceof RequestFailure && error.message
-          ? error.message
-          : '支付未成功，请核对订单状态后重试。'
-        notify('error', message)
+      if (error instanceof PaymentReceiptMismatch) {
+        attempt.blocked = 'MISMATCH'
+        notify('warning', '支付回执与原订单不一致，付款结果未确认，请勿重复支付。')
+      } else if (kind === 'mismatch') {
+        attempt.blocked = 'MISMATCH'
+        notify('warning', '订单金额或优惠券状态已变更，请核对原订单，勿重复支付。')
+      } else if (kind === 'business' && error instanceof RequestFailure && error.message) {
+        notify('error', error.message)
       } else {
         notify('warning', '支付结果未确认，正在刷新原订单核对状态，请勿重复支付。')
       }
@@ -141,7 +169,7 @@ export function useOrderPayConfirm(
 
   watch([order, loading], ([nextOrder, isLoading]) => {
     const snap = snapshot.value
-    if (!snap || paying.value) return
+    if (!snap) return
     if (isLoading || !isOwnPending(nextOrder) || nextOrder.orderId !== snap.orderId) {
       clearDialog()
       return
@@ -154,8 +182,10 @@ export function useOrderPayConfirm(
     }
   }, { flush: 'sync' })
 
+  session.config.signal.addEventListener('abort', clearDialog)
   onScopeDispose(() => {
     disposed = true
+    session.config.signal.removeEventListener('abort', clearDialog)
     clearDialog()
   })
 
@@ -163,7 +193,9 @@ export function useOrderPayConfirm(
     confirmVisible,
     paying,
     snapshot,
-    requestPayConfirm,
+    ...recovery,
+    requestPayConfirm: () => openConfirm(false),
+    requestPaymentRetry: () => openConfirm(true),
     closePayConfirm,
     confirmPay,
   }

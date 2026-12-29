@@ -4,7 +4,7 @@ import type { CheckoutPosting, CouponQuoteItem, PayConfirmedRequest, SeckillOrde
 const amountPattern = /^(0|[1-9]\d{0,9})(?:\.(\d{1,2}))?$/
 const positiveIdPattern = /^[1-9]\d{0,18}$/
 
-function validCouponId(id: unknown): id is string {
+export function validCouponId(id: unknown): id is string {
   return typeof id === 'string' && positiveIdPattern.test(id)
     && (id.length < 19 || id <= '9223372036854775807')
 }
