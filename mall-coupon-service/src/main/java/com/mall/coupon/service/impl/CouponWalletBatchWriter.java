@@ -133,7 +133,7 @@ final class CouponWalletBatchWriter {
             statement.setString(index++, row.getProductCode());
             statement.setInt(index++, row.getStatus());
             LocalDateTime expire = row.getExpireTime();
-            if (expire != null && expire.getNano() == 0) {
+            if (canFormatWholeSecond(expire)) {
                 if (!expire.equals(lastExpire)) {
                     lastExpire = expire;
                     lastExpireText = formatWholeSecond(expire);
@@ -143,7 +143,7 @@ final class CouponWalletBatchWriter {
                 statement.setObject(index++, expire);
             }
             LocalDateTime create = row.getCreateTime();
-            if (create != null && create.getNano() == 0) {
+            if (canFormatWholeSecond(create)) {
                 if (!create.equals(lastCreate)) {
                     lastCreate = create;
                     lastCreateText = formatWholeSecond(create);
@@ -153,7 +153,7 @@ final class CouponWalletBatchWriter {
                 statement.setObject(index++, create);
             }
             LocalDateTime update = row.getUpdateTime();
-            if (update != null && update.getNano() == 0) {
+            if (canFormatWholeSecond(update)) {
                 if (update.equals(lastCreate)) {
                     statement.setString(index++, lastCreateText);
                 } else {
@@ -167,6 +167,10 @@ final class CouponWalletBatchWriter {
                 statement.setObject(index++, update);
             }
         }
+    }
+
+    private static boolean canFormatWholeSecond(LocalDateTime time) {
+        return time != null && time.getNano() == 0 && time.getYear() >= 1000 && time.getYear() <= 9999;
     }
 
     static String formatWholeSecond(LocalDateTime time) {

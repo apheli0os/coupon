@@ -299,20 +299,14 @@ BatchPreservesOwnership ==
      /\ UNCHANGED <<received, credited, issuer>>]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
 
-DecodedMatchesPersisted(persisted, fastDecoded, fallbackDecoded) ==
-  IF fastDecoded # 0 THEN fastDecoded = persisted ELSE fallbackDecoded = persisted
-
-SnapshotDecodePreservesIdentity ==
-  \A id \in Ids :
-    /\ DecodedMatchesPersisted(id, id, id)
-    /\ DecodedMatchesPersisted(id, 0, id)
-ASSUME SnapshotDecodePreservesIdentity
-
-EncodedMatchesObjectMapper(id, wholeSecond) ==
-  IF wholeSecond THEN id ELSE id
-
-SnapshotEncodePreservesIdentity ==
-  \A id \in Ids, wholeSecond \in BOOLEAN :
-    EncodedMatchesObjectMapper(id, wholeSecond) = id
-ASSUME SnapshotEncodePreservesIdentity
+SnapshotAuthorization(key, decoded, buyer) ==
+  IF key \in Issued /\ decoded = issuer[key] /\ buyer = Buyer(key)
+  THEN DeliveryAuthorization({decoded}, TRUE)
+  ELSE {}
+SnapshotIdentity ==
+  \A key \in Keys, decoded \in Ids \cup {0}, buyer \in Buyers :
+    LET approved == SnapshotAuthorization(key, decoded, buyer)
+    IN /\ (decoded # issuer[key] \/ buyer # Buyer(key) \/ decoded = 0) => approved = {}
+       /\ approved \subseteq pending
+       /\ approved # {} => Receipt(key, buyer).id = decoded
 ====

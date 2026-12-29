@@ -21,6 +21,8 @@ def validate(run, repo, branch, revision):
 
 def verify_sample(data, revision, target, wait=0, profile='64x128', buckets=1):
     require(buckets in (1, 2) and data.get('buckets') == buckets, 'Unexpected number of coupon buckets')
+    require(not {'issuer_collect_first', 'issuer_local_session', 'observed_collect_first'}.intersection(data),
+            'Experimental collection or session settings cannot promote a default profile')
     require('template_count' not in data, 'Template diagnostics are not promotion evidence')
     proof = data.get('revocation_probe', {})
     require(proof.get('issued') == proof.get('denied') == proof.get('denied_replays') == 8

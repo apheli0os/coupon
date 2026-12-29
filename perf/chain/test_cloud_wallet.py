@@ -27,7 +27,7 @@ class WalletTest(unittest.TestCase):
         split = dict(snapshot=dict(times=times, forwarded=2, expedited=1, throttled=0),
                      lookup=dict(times=times, forwarded=0, expedited=0, throttled=0))
         delta = dict(quote_used=1, quote_fallback=3, quote_issued=4, remote_order_reads=3,
-                     green_disabled=0, green_quarantined=0, green_failed=0, green_order_validations=0)
+                     green_queue_pending=0, green_entry_permit=0, green_worker_queue=0, green_rejected=0, green_disabled=0, green_quarantined=0, green_failed=0, green_order_validations=0)
         calls = dict(claim=4, buy=4, quote=4, apply=4, pay=4, expedite=1, result=4)
         checkout = dict(per_second=dict(totals=dict(total_calls=25)))
         row = dict(planned=4, calls=calls, path_delta=delta, split=split, interrupted=False, reports=dict(checkout=checkout))
@@ -42,6 +42,17 @@ class WalletTest(unittest.TestCase):
                        dict(path_delta=delta | dict(quote_used=3, quote_fallback=1, remote_order_reads=1))]:
             with self.assertRaises(RuntimeError):
                 wallet.check_instant(row | fields)
+
+    def test_worker_pressure_is_distinct_from_client_throttling(self):
+        counts = dict(green_entry_permit=2, green_worker_queue=34, green_rejected=36,
+                      green_queue_pending=2, green_order_validations=36)
+        split = dict(snapshot=dict(throttled=1), lookup=dict(throttled=1))
+        self.assertEqual(wallet.priority_pressure(counts, split, 40),
+                         dict(entry_rejected=2, worker_rejected=34, client_throttled=2, queue_pending=2))
+        for delta in (dict(green_rejected=35), dict(green_queue_pending=5), dict(green_worker_queue=-1, green_rejected=1),
+                      dict(green_entry_permit=7, green_rejected=41)):
+            with self.assertRaises(RuntimeError):
+                wallet.priority_pressure(counts | delta, split, 40)
 
     def test_instant_ladder_has_short_and_long_windows_without_cohort_overlap(self):
         steps = wallet.wallet_schedule('instant')

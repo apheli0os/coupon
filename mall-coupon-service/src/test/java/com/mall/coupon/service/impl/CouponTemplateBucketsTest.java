@@ -715,6 +715,16 @@ class CouponTemplateBucketsTest {
             order.verify(templates).incrReceivedBy(55L, 2);
             order.verify(issues).confirm(55L, List.of(101L, 102L));
             order.verify(bucketMapper).confirmIssued(55L, 0, 2);
+
+            when(issues.confirm(55L, List.of(101L, 102L))).thenReturn(1);
+            when(templates.lockForConfirmation(55L)).thenThrow(new IllegalStateException("retry locked"));
+            var retry = org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> ledger.confirmIssues(55L, pending));
+            assertEquals("retry locked", retry.getMessage());
+            order.verify(templates).incrReceivedBy(55L, 2);
+            order.verify(issues).confirm(55L, List.of(101L, 102L));
+            order.verify(templates).lockForConfirmation(55L);
+            org.mockito.Mockito.verify(bucketMapper, org.mockito.Mockito.times(1)).confirmIssued(55L, 0, 2);
         } finally {
             registry.close();
         }

@@ -16,7 +16,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-existing, component-instant, component-delivery, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -75,7 +75,7 @@ jobs:
             '[{"mode":"component-recovery","lanes":1}]' ||
             (inputs.mode == 'component-stages' || inputs.mode == 'component-existing' || inputs.mode == 'component-instant' || inputs.mode == 'component-delivery') &&
             '[{"mode":"component-wallet","lanes":1}]' ||
-            (inputs.mode == 'component-create' || inputs.mode == 'component-plain') &&
+            (inputs.mode == 'component-create' || inputs.mode == 'component-plain' || inputs.mode == 'component-poll' || inputs.mode == 'component-poll-reverse') &&
             '[{"mode":"component-orders","lanes":1}]' ||
             inputs.mode == 'component-green' &&
             '[{"mode":"component-green","lanes":1}]' ||

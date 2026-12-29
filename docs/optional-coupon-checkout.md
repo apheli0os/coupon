@@ -29,6 +29,7 @@ Idempotency-Key: claim-42-01
 | `mall.coupon.issue.expedite.entry-max-concurrency` | 8 | 限制每实例进入查询和远程校验的并发数 |
 | `mall.coupon.issue.expedite.max-concurrency` | 2 | 优先交付工作线程数 |
 | `mall.coupon.issue.expedite.queue-capacity` | 8 | 等待执行的加速任务上限 |
+| `mall.coupon.issue.expedite.prefer-pending-on-full-queue` | false | 仅在买家选择优先读取回执、确认归属及快照、队列已满且没有同券任务可复用时，直接返回原券号的 PENDING。该分支不查订单、不取租约、不发券；实际加速仍需校验订单。观察 queue_pending 计数，必要时关闭开关恢复原路径。 |
 | `mall.coupon.issue.expedite.timeout-ms` | 1500 | 等待同一请求的处理结果时使用的超时上限 |
 | `mall.coupon.issue.expedite.delivery-wait-ms` | 120 | 已验证归属并派发或复用交付任务后，同步等待只用本次请求的剩余预算，最多取两个超时设置中的较小值 |
 

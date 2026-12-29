@@ -301,6 +301,32 @@ class CouponVerifiedSnapshotTest {
     }
 
     @Test
+    void historicalArrayDatesRespectConfiguredPrecisionAndIdentity() throws Exception {
+        for (boolean nanos : List.of(true, false)) {
+            var mapper = new ObjectMapper().findAndRegisterModules()
+                    .configure(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATE_TIMESTAMPS_AS_NANOSECONDS, nanos)
+                    .configure(com.fasterxml.jackson.databind.DeserializationFeature.READ_DATE_TIMESTAMPS_AS_NANOSECONDS, nanos);
+            var message = new CouponClaimMessage();
+            message.setId(10L);
+            message.setTemplateId(41L);
+            message.setUserId(18L);
+            message.setMerchantId(99L);
+            message.setCreateTime(LocalDateTime.of(2026, 12, 29, 11, 22, 33, 456_000_000));
+            String payload = mapper.writeValueAsString(message);
+            var row = new CouponIssue(10L, 41L, 18L, 99L, "k1", 1L, payload, "trace", 0, false);
+            assertEquals(message, new CouponIssueSnapshot(mapper).decode(row));
+        }
+    }
+
+    @Test
+    void duplicateNullOwnerCannotRetainAnEarlierValue() {
+        var mapper = new ObjectMapper().findAndRegisterModules();
+        String payload = "{\"id\":10,\"templateId\":41,\"merchantId\":99,\"userId\":18,\"userId\":null}";
+        var row = new CouponIssue(10L, 41L, 18L, 99L, "k1", 1L, payload, "trace", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> new CouponIssueSnapshot(mapper).decode(row));
+    }
+
+    @Test
     void fastEncodeMatchesObjectMapperAcrossEscapesNullsAndSubSecondFallback() throws Exception {
         var springMapper = new ObjectMapper().findAndRegisterModules()
                 .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);

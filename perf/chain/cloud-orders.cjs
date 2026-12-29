@@ -5,7 +5,7 @@ const driver = require('./cloud-checkout.cjs');
 
 function validate(first, rate, seconds, mode) {
   if (!['create', 'plain'].includes(mode) || !Number.isInteger(first) || first < 560000000 || first >= 590000000 ||
-    ![1, 5, 20, 40, 80, 160, 320, 640].includes(rate) || ![1, 20, 30, 60].includes(seconds) ||
+    ![1, 5, 10, 20, 40, 80, 160, 320, 640].includes(rate) || ![1, 20, 30, 60].includes(seconds) ||
     rate * seconds > 19200) throw new Error('invalid_orders');
 }
 
@@ -31,9 +31,11 @@ async function orders(first, rate, seconds, mode) {
   const calls = {};
   const receipts = [];
   const times = {};
+  let awaited = 0;
   const result = await timed(first, rate, seconds, async (user, sent) => {
     const token = driver.credential(user);
     const send = async (label, ...args) => {
+      if (label === 'result' && args[0].endsWith('&awaitCreation=true')) awaited++;
       calls[label] = (calls[label] || 0) + 1;
       sent();
       const start = performance.now();
@@ -69,7 +71,7 @@ async function orders(first, rate, seconds, mode) {
     }
   }
   result.durations = Object.fromEntries(Object.entries(times).map(([k, values]) => [k, driver.distribution(values)]));
-  return { ...result, mode, activity, calls, receipts };
+  return { ...result, mode, activity, calls, receipts, awaited_orders: awaited };
 }
 
 async function settle(receipts) {

@@ -79,13 +79,25 @@ BorrowOnEmpty(targetB, donorB) ==
             quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
     /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
 
-OptimisticConfirmGuard(pendingCount, updatedCount, bucketConfirmed, bucketIssued) ==
-    updatedCount = pendingCount /\ bucketConfirmed + updatedCount <= bucketIssued
+Attempt(requested, due, creditedCount, capacity) ==
+    LET matched == requested \cap due
+        count == Cardinality(requested)
+        bucketWrite == matched = requested
+        commit == bucketWrite /\ creditedCount + count <= capacity
+    IN [templateDelta |-> IF commit THEN count ELSE 0,
+        bucketWrite |-> bucketWrite,
+        bucketDelta |-> IF commit THEN count ELSE 0,
+        remaining |-> IF commit THEN due \ matched ELSE due]
+
 OptimisticConfirmOrder ==
-    \A pendingCount, updatedCount, bucketConfirmed, bucketIssued \in 0..MaxTotal :
-        OptimisticConfirmGuard(pendingCount, updatedCount, bucketConfirmed, bucketIssued) =>
-            /\ updatedCount = pendingCount
-            /\ bucketConfirmed + pendingCount <= bucketIssued
+    \A due \in SUBSET Buyers, requested \in SUBSET Buyers, free \in 0..MaxTotal :
+        LET step == Attempt(requested, due, 0, free)
+        IN /\ (~(requested \subseteq due) => ~step.bucketWrite)
+           /\ ((~step.bucketWrite \/ free < Cardinality(requested))
+                => step.remaining = due /\ step.bucketDelta = 0 /\ step.templateDelta = 0)
+           /\ step.templateDelta = Cardinality(due \ step.remaining)
+           /\ step.bucketDelta = step.templateDelta
+           /\ (requested \subseteq due /\ free >= Cardinality(requested) => step.remaining = due \ requested)
 ASSUME OptimisticConfirmOrder
 
 BucketCountSum ==

@@ -3,11 +3,15 @@ EXTENDS Naturals, Sequences, FiniteSets
 Requests == 1..3
 Tokens == {1,2}
 Key(i) == IF i = 3 THEN 1 ELSE i
-SegmentClasses == {"public", "internal", "encoded"}
-FastInternalScan(s) == s \in {"internal", "encoded"}
-FullInternalCheck(s) == s = "internal" \/ s = "encoded"
+SegmentClasses == {"public", "internal", "encoded", "unicode", "matrix"}
+NeedsFullCheck(s) == s \in {"internal", "encoded", "unicode", "matrix"}
+RouteAllowed(s, internal, authenticated) ==
+  IF NeedsFullCheck(s) /\ internal THEN authenticated ELSE TRUE
 InternalScanConservative ==
-  \A s \in SegmentClasses : FullInternalCheck(s) => FastInternalScan(s)
+  \A s \in SegmentClasses \ {"public"} :
+    /\ ~RouteAllowed(s, TRUE, FALSE)
+    /\ RouteAllowed(s, TRUE, TRUE)
+    /\ RouteAllowed(s, FALSE, FALSE)
 ASSUME InternalScanConservative
 VARIABLES revoked, waiting, reading, checked, allowed, denied, arrivals
 vars == <<revoked, waiting, reading, checked, allowed, denied, arrivals>>

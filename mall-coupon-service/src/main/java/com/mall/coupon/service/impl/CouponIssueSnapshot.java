@@ -103,7 +103,7 @@ public class CouponIssueSnapshot {
     }
 
     private static boolean wholeSecondOrNull(LocalDateTime time) {
-        return time == null || time.getNano() == 0;
+        return time == null || (time.getNano() == 0 && time.getYear() >= 1 && time.getYear() <= 9999);
     }
 
     private String encodeFast(CouponClaimMessage m) {
@@ -264,6 +264,7 @@ public class CouponIssueSnapshot {
             return null;
         }
         try (JsonParser parser = factory.createParser(payload)) {
+            parser.enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
             if (parser.nextToken() != JsonToken.START_OBJECT) {
                 return null;
             }
@@ -474,20 +475,6 @@ public class CouponIssueSnapshot {
     private static LocalDateTime readDateTime(JsonParser parser, JsonToken token) throws IOException {
         if (token == JsonToken.VALUE_STRING) {
             return parseDateTimeChars(parser.getTextCharacters(), parser.getTextOffset(), parser.getTextLength());
-        }
-        if (token == JsonToken.START_ARRAY) {
-            int[] parts = new int[7];
-            int count = 0;
-            while (parser.nextToken() != JsonToken.END_ARRAY) {
-                if (parser.currentToken() != JsonToken.VALUE_NUMBER_INT || count >= parts.length) {
-                    return null;
-                }
-                parts[count++] = parser.getIntValue();
-            }
-            if (count < 5) {
-                return null;
-            }
-            return LocalDateTime.of(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6]);
         }
         return null;
     }

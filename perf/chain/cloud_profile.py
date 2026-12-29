@@ -34,6 +34,7 @@ TIMERS = {
     'mall_order_payment_merchant_created_to_listener': (),
     'mall_order_payment_merchant_listener_to_transaction': (),
     'mall_coupon_issue_stage': ('phase',),
+    'mall_coupon_issue_expedite_duration': ('phase',),
     'mall_coupon_lock_latency': ('path',),
     'mall_coupon_lock_stage': ('stage',),
     'mall_internal_http': ('destination', 'operation', 'status'),

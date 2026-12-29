@@ -88,6 +88,17 @@ def verify_delivery(row):
             require(g['launched'] * 2 == row['planned'] == 4 * g['snapshots'], 'Unbalanced quote cohort')
 
 
+def priority_pressure(counts, split, calls):
+    entry = counts['green_entry_permit']
+    queue = counts['green_worker_queue']
+    pending = counts['green_queue_pending']
+    require(0 <= pending <= calls - counts['green_order_validations'], 'Unverified read-only fallback')
+    throttled = sum(group['throttled'] for group in split.values())
+    require(min(entry, queue, throttled) >= 0 and entry + queue == counts['green_rejected']
+            and entry + queue <= calls and throttled <= calls, 'Unmatched expedite pressure')
+    return dict(entry_rejected=entry, worker_rejected=queue, client_throttled=throttled, queue_pending=pending)
+
+
 def check_instant(row):
     calls, counts, split = row['calls'], row['path_delta'], row['split']
     snap, lookup = split['snapshot'], split['lookup']
@@ -98,6 +109,7 @@ def check_instant(row):
             and calls.get('payment_lookup', 0) == 0, 'Hidden frontend request')
     require(sum(calls.values()) == row['reports']['checkout']['per_second']['totals']['total_calls'],
             'Frontend call counts differ')
+    row['pressure'] = priority_pressure(counts, split, calls.get('expedite', 0))
     if row['interrupted']:
         return
     n = row['planned']
@@ -130,6 +142,7 @@ class Wallet(cloud_green.GreenCheckout):
             self.context_key = secrets.token_hex(32)
             self.data.update(variant='parallel-quote', quote_context=True, direct_expedite=True, await_delivery=False,
                              merchant_polling=False, primary='CAPTURED', combined_binding=True)
+            self.data['queue_pending_enabled'] = True
             if self.paired_delivery:
                 self.data.update(variant='paired-delivery', await_delivery=True)
 
@@ -137,20 +150,29 @@ class Wallet(cloud_green.GreenCheckout):
         flags = super().service_options(service, name, port)
         if self.scope == 'instant':
             flags.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true')
+            if service == 'coupon':
+                flags.append('--mall.coupon.issue.expedite.prefer-pending-on-full-queue=true')
             if service == 'order':
                 flags += self.data['order_fetch_options']
         return flags
 
-    def instant_counters(self):
-        coupon = lab.fetch(self.ports['coupon'], 'prometheus')
-        sale = lab.fetch(self.ports['seckill'], 'prometheus')
+    def instant_counters(self, metrics):
+        coupon = metrics['coupon']
+        sale = metrics['seckill']
         counts = self.observed_coupon_counters(coupon)
         if self.paired_delivery:
             for outcome in ('direct', 'notified', 'timeout'):
                 value = lab.value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
                 require(value is not None and value.is_integer() and value >= 0, 'Missing receipt counter')
                 counts['receipt_' + outcome] = int(value)
-        counts.update(cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')))
+        pending = lab.value(coupon, 'mall_coupon_issue_expedite_operations_total', 'outcome="queue_pending"')
+        require(pending is not None and pending.is_integer() and pending >= 0, 'Missing queue fallback count')
+        counts['green_queue_pending'] = int(pending)
+        for reason in ('entry_permit', 'worker_queue'):
+            value = lab.value(coupon, 'mall_coupon_issue_expedite_rejections_total', f'reason="{reason}"')
+            require(value is not None and value.is_integer() and value >= 0, 'Missing priority rejection reason')
+            counts['green_' + reason] = int(value)
+        counts.update(cloud_background.counters(metrics['order']))
         counts.update(cloud_paths.quote_counters(coupon, True, ('used', 'fallback')))
         counts.update(cloud_paths.quote_counters(sale, True, ('issued',)))
         validations = lab.value(coupon, 'mall_coupon_issue_expedite_duration_seconds_count', 'phase="order_validation"')
@@ -170,6 +192,12 @@ class Wallet(cloud_green.GreenCheckout):
               (SELECT COUNT(*) FROM mall_coupon.coupon_settlement WHERE {cohort} AND status=1)
         """).split()))
 
+    def diagnostics_snapshot(self):
+        metrics = {name: lab.fetch(port, 'prometheus') for name, port in self.ports.items()}
+        timers = {name: profile.timer_snapshot(payload) for name, payload in metrics.items()}
+        counters = self.instant_counters(metrics) if self.scope == 'instant' else None
+        return timers, counters
+
     def measure_wallet(self, first, rate, seconds):
         count = rate * seconds
         self.phase(f'{self.scope} {rate}/s for {seconds}s')
@@ -181,7 +209,10 @@ class Wallet(cloud_green.GreenCheckout):
         cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-wallet.cjs', self.scope,
                str(first), str(rate), str(seconds)]
         before = self.order_counters(self.ports['order'])
-        initial = self.instant_counters() if self.scope == 'instant' else None
+        sql = profile.statement_snapshot(self.sql)
+        timers, initial = self.diagnostics_snapshot()
+        sched = {name: profile.scheduler(proc.pid) for name, proc in self.apps.items()}
+        cores = profile.cpu_snapshot(self.pids)
         cpu = lab.cpu_ticks()
         start = time.monotonic()
         points = []
@@ -202,6 +233,12 @@ class Wallet(cloud_green.GreenCheckout):
                     proc.kill()
                     proc.wait()
         require(proc.returncode == 0, 'Wallet client stopped before complete cohort')
+        end_cpu = lab.cpu_ticks()
+        usage = profile.core_delta(cores, profile.cpu_snapshot(self.pids))
+        require(usage.keys() == self.pids.keys(), 'Missing wallet process CPU data')
+        schedule = {name: profile.schedule_delta(sched[name], profile.scheduler(proc.pid))
+                    for name, proc in self.apps.items()}
+        finished, after = self.diagnostics_snapshot()
         row = json.loads(raw)
         receipts = row.pop('receipts')
         unconfirmed = row.pop('unconfirmed')
@@ -210,14 +247,15 @@ class Wallet(cloud_green.GreenCheckout):
         last = list(row['reports'].values())[-1]
         row.update(launched=last['launched'], paid=len(receipts), captured=len(receipts),
                    kind='wallet', scope=self.scope, audit_passed=False,
-                   cpu_busy_pct=lab.busy_pct(cpu, lab.cpu_ticks()), ledger_samples=points)
+                   cpu_busy_pct=lab.busy_pct(cpu, end_cpu), ledger_samples=points,
+                   cores=usage, scheduler=schedule, statements=profile.statement_delta(sql, profile.statement_snapshot(self.sql)),
+                   timers={name: profile.timer_delta(values, finished[name]) for name, values in timers.items()})
         self.data['stages'].append(row)
         self.save()
         act = row['activity']
         self.expected_receipts[act] = receipts
         self.unconfirmed[act] = unconfirmed
         if self.scope == 'instant':
-            after = self.instant_counters()
             row['path_delta'] = {k: after[k]-v for k, v in initial.items()}
             row['fetches'] = cloud_background.activity(row['path_delta'])
             check_instant(row)

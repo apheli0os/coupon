@@ -54,6 +54,27 @@ class JwtUtilTest {
     }
 
     @Test
+    void parsedClaimsUseLibraryConversionsAndRejectDuplicateNames() {
+        String secret = java.util.UUID.randomUUID().toString();
+        var util = new JwtUtil(secret, 3600);
+        var key = io.jsonwebtoken.security.Keys.hmacShaKeyFor(secret.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var standard = io.jsonwebtoken.Jwts.parser().verifyWith(key).build();
+        String token = util.generateToken(5_000_000_000L, "buyer");
+        var expected = standard.parseSignedClaims(token).getPayload();
+        var actual = util.parseClaims(token);
+        assertEquals(expected, actual);
+        assertEquals(expected.getIssuedAt(), actual.getIssuedAt());
+        assertThrows(io.jsonwebtoken.RequiredTypeException.class, () -> expected.get("userId", Integer.class));
+        assertThrows(io.jsonwebtoken.RequiredTypeException.class, () -> actual.get("userId", Integer.class));
+        long now = System.currentTimeMillis() / 1000;
+        String payload = "{\"sub\":\"2\",\"userId\":1,\"userId\":2,\"iat\":" + now
+                + ",\"exp\":" + (now + 600) + ",\"jti\":\"test\"}";
+        String duplicate = io.jsonwebtoken.Jwts.builder().content(payload).signWith(key).compact();
+        assertThrows(io.jsonwebtoken.JwtException.class, () -> standard.parseSignedClaims(duplicate));
+        assertNull(util.parseClaims(duplicate));
+    }
+
+    @Test
     void fastPathMatchesJjwtAcrossAlgorithmsClaimsAndRejections() {
         for (String secret : java.util.List.of(
                 "0123456789abcdef0123456789abcdef",

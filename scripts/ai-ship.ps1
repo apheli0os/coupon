@@ -8,7 +8,7 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
-    [ValidateSet('component-pay','component-green','component-create','component-plain','component-existing','component-instant','component-delivery','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption')][string]$Component,
+    [ValidateSet('component-pay','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption')][string]$Component,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,
@@ -157,6 +157,9 @@ if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -noti
 }
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
+}
+if ($IssuerControl -in @('first', 'first-session') -and ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12')) {
+    throw "A first request comparison requires two buckets and a 12 ms wait."
 }
 if ($IssuerControl -in @('buckets', 'blocks', 'view') -and $IssuerBuckets -ne '2') {
     throw "A bucket comparison requires the two-bucket candidate."

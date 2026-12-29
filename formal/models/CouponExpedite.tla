@@ -170,6 +170,13 @@ ReadOnlyFallback ==
   /\ lastRejection' = IF issueState = "DELIVERED" THEN "READ_HIT" ELSE "READ_PENDING"
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
+QueuePending ==
+  /\ issueState = "PENDING"
+  /\ ~quarantined /\ ~clockDeferred /\ ~recoveryLeased /\ ~inFlight
+  /\ lastRejection' = "QUEUE_PENDING"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
+                 leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
 ExpediteRejectWorkerQueue ==
   /\ issueState = "PENDING"
   /\ budgetUsed = MaxBudget
@@ -349,6 +356,7 @@ Next ==
   \/ ExpediteCoalesce
   \/ ExpediteRejectEntryPermit
   \/ ReadOnlyFallback
+  \/ QueuePending
   \/ ExpediteRejectWorkerQueue
   \/ ExpediteTimeout
   \/ ExpediteWaitDefer
@@ -384,7 +392,7 @@ TypeOk ==
   /\ wallet \in BOOLEAN
   /\ evicted \in BOOLEAN
   /\ credited \in 0..2
-  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE", "READ_HIT", "READ_PENDING"}
+  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE", "READ_HIT", "READ_PENDING", "QUEUE_PENDING"}
 
 DeliveredAtMostOnce == credited <= 1
 
@@ -393,7 +401,7 @@ DeliveredMatchesState == (issueState = "DELIVERED") = (credited = 1)
 DeliveredImpliesMaterialized == (issueState = "DELIVERED") => (wallet /\ evicted)
 ReceiptHitRequiresCredit == issueState = "DELIVERED" => (credited = 1 /\ ~ENABLED ExpediteStart)
 ReadHitIsCommitted == lastRejection = "READ_HIT" => (credited = 1 /\ wallet /\ evicted)
-LookupCannotIssue == [][ReadOnlyFallback => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased>>]_vars
+LookupCannotIssue == [][(ReadOnlyFallback \/ QueuePending) => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>]_vars
 
 NoLeaseOverlap ==
   /\ ~(recoveryLeased /\ expediteLeased)

@@ -21,10 +21,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.util.Arrays;
+import java.util.Base64;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.Map;
 import java.util.UUID;
 
 @Component
@@ -38,24 +37,10 @@ public final class JwtUtil {
     private static final String HEADER_HS512 = "eyJhbGciOiJIUzUxMiJ9";
     private static final int MAX_FAST_TOKEN_LENGTH = 4096;
     private static final long CLOCK_BOUNDARY_FALLBACK_MS = 1000L;
-    private static final JsonFactory JSON_FACTORY = new JsonFactory();
-    private static final byte[] BASE64URL = new byte[128];
-    private static final Claims FALLBACK = new ParsedJwtClaims(Map.of());
-
-    static {
-        Arrays.fill(BASE64URL, (byte) -1);
-        for (int c = 'A'; c <= 'Z'; c++) {
-            BASE64URL[c] = (byte) (c - 'A');
-        }
-        for (int c = 'a'; c <= 'z'; c++) {
-            BASE64URL[c] = (byte) (c - 'a' + 26);
-        }
-        for (int c = '0'; c <= '9'; c++) {
-            BASE64URL[c] = (byte) (c - '0' + 52);
-        }
-        BASE64URL['-'] = 62;
-        BASE64URL['_'] = 63;
-    }
+    private static final JsonFactory JSON_FACTORY = new JsonFactory()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+    private static final Claims FALLBACK = Jwts.claims().build();
 
     private final SecretKey key;
     private final JwtParser jwtParser;
@@ -63,8 +48,6 @@ public final class JwtUtil {
     private final String fastHeader;
     private final int fastSignatureBytes;
     private final ThreadLocal<Mac> fastMac;
-    private final ThreadLocal<byte[]> fastSigningBuffer = ThreadLocal.withInitial(() -> new byte[512]);
-    private final ThreadLocal<byte[]> fastDecodeBuffer = ThreadLocal.withInitial(() -> new byte[512]);
 
     @Autowired
     public JwtUtil(@Value("${mall.jwt.secret:}") String secret,
@@ -198,42 +181,33 @@ public final class JwtUtil {
         if (dot2 <= dot1 + 1 || dot2 >= raw.length() - 1 || raw.indexOf('.', dot2 + 1) >= 0) {
             return null;
         }
-        byte[] sigBuf = ensureBuffer(fastDecodeBuffer, fastSignatureBytes);
-        int sigLen = decodeBase64Url(raw, dot2 + 1, raw.length(), sigBuf);
-        if (sigLen != fastSignatureBytes) {
-            return null;
-        }
-        byte[] signInput = ensureBuffer(fastSigningBuffer, dot2);
-        for (int i = 0; i < dot2; i++) {
-            char ch = raw.charAt(i);
-            if (ch >= 128) {
-                return null;
-            }
-            if (i != dot1 && BASE64URL[ch] < 0) {
-                return FALLBACK;
-            }
-            signInput[i] = (byte) ch;
-        }
-        Mac mac = fastMac.get();
-        mac.reset();
-        mac.update(signInput, 0, dot2);
-        byte[] expected = mac.doFinal();
-        if (!constantTimeEquals(expected, sigBuf, fastSignatureBytes)) {
-            return null;
-        }
-        int payloadChars = dot2 - dot1 - 1;
-        int maxPayloadBytes = (payloadChars * 3) / 4 + 3;
-        byte[] payloadBuf = ensureBuffer(fastDecodeBuffer, maxPayloadBytes);
-        int payloadLen = decodeBase64Url(raw, dot1 + 1, dot2, payloadBuf);
-        if (payloadLen <= 0) {
+        int signatureLength = (fastSignatureBytes * 8 + 5) / 6;
+        if (raw.length() - dot2 - 1 != signatureLength || !isCompactAscii(raw, dot1)) {
             return FALLBACK;
         }
-        return parsePayloadClaims(payloadBuf, payloadLen);
+        byte[] signature = URL_DECODER.decode(raw.substring(dot2 + 1));
+        Mac mac = fastMac.get();
+        byte[] expected = mac.doFinal(raw.substring(0, dot2).getBytes(StandardCharsets.US_ASCII));
+        if (!MessageDigest.isEqual(expected, signature)) {
+            return null;
+        }
+        return parsePayloadClaims(URL_DECODER.decode(raw.substring(dot1 + 1, dot2)));
     }
 
-    private static Claims parsePayloadClaims(byte[] payloadBuf, int payloadLen) {
+    private static boolean isCompactAscii(String raw, int dot) {
+        for (int i = dot + 1; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c != '.' && c != '-' && c != '_' && !(c >= '0' && c <= '9')
+                    && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Claims parsePayloadClaims(byte[] payload) {
         var claims = new HashMap<String, Object>(12);
-        try (JsonParser parser = JSON_FACTORY.createParser(payloadBuf, 0, payloadLen)) {
+        try (JsonParser parser = JSON_FACTORY.createParser(payload)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) {
                 return FALLBACK;
             }
@@ -242,25 +216,25 @@ public final class JwtUtil {
                     return FALLBACK;
                 }
                 String name = parser.currentName();
-                JsonToken valueToken = parser.nextToken();
-                if (valueToken == null) {
-                    return FALLBACK;
-                }
-                switch (valueToken) {
-                    case VALUE_STRING -> claims.put(name, parser.getText());
-                    case VALUE_NUMBER_INT -> {
-                        JsonParser.NumberType type = parser.getNumberType();
-                        if (type == JsonParser.NumberType.INT) {
-                            claims.put(name, parser.getIntValue());
-                        } else if (type == JsonParser.NumberType.LONG) {
-                            claims.put(name, parser.getLongValue());
-                        } else {
+                JsonToken token = parser.nextToken();
+                switch (name) {
+                    case Claims.ID, Claims.SUBJECT, "role", "username", "merchantBinding" -> {
+                        if (token != JsonToken.VALUE_STRING || parser.getText().isBlank()) {
                             return FALLBACK;
                         }
+                        claims.put(name, parser.getText());
                     }
-                    case VALUE_TRUE -> claims.put(name, Boolean.TRUE);
-                    case VALUE_FALSE -> claims.put(name, Boolean.FALSE);
-                    case VALUE_NULL -> claims.put(name, null);
+                    case Claims.EXPIRATION, Claims.ISSUED_AT, "userId" -> {
+                        if (token != JsonToken.VALUE_NUMBER_INT) {
+                            return FALLBACK;
+                        }
+                        Number value = parser.getNumberValue();
+                        if (!(value instanceof Integer || value instanceof Long) || value.longValue() < 1
+                                || (!"userId".equals(name) && value.longValue() > 253402300799L)) {
+                            return FALLBACK;
+                        }
+                        claims.put(name, value);
+                    }
                     default -> {
                         return FALLBACK;
                     }
@@ -272,105 +246,12 @@ public final class JwtUtil {
         } catch (IOException malformed) {
             return FALLBACK;
         }
-        long now = System.currentTimeMillis();
-        Object exp = claims.get(Claims.EXPIRATION);
-        if (exp != null) {
-            if (!(exp instanceof Number number)) {
-                return FALLBACK;
-            }
-            long expMillis = number.longValue() * 1000L;
-            if (now >= expMillis + CLOCK_BOUNDARY_FALLBACK_MS) {
-                return null;
-            }
-            if (now >= expMillis - CLOCK_BOUNDARY_FALLBACK_MS) {
-                return FALLBACK;
-            }
+        if (!(claims.get(Claims.EXPIRATION) instanceof Number exp)
+                || !claims.containsKey(Claims.ID) || !claims.containsKey(Claims.ISSUED_AT)
+                || !claims.containsKey("userId") || !claims.get("userId").toString().equals(claims.get(Claims.SUBJECT))
+                || System.currentTimeMillis() >= exp.longValue() * 1000L - CLOCK_BOUNDARY_FALLBACK_MS) {
+            return FALLBACK;
         }
-        Object nbf = claims.get(Claims.NOT_BEFORE);
-        if (nbf != null) {
-            if (!(nbf instanceof Number number)) {
-                return FALLBACK;
-            }
-            long nbfMillis = number.longValue() * 1000L;
-            if (now + CLOCK_BOUNDARY_FALLBACK_MS < nbfMillis) {
-                return null;
-            }
-            if (now <= nbfMillis + CLOCK_BOUNDARY_FALLBACK_MS) {
-                return FALLBACK;
-            }
-        }
-        return new ParsedJwtClaims(claims);
-    }
-
-    private static byte[] ensureBuffer(ThreadLocal<byte[]> holder, int needed) {
-        byte[] current = holder.get();
-        if (current.length >= needed) {
-            return current;
-        }
-        byte[] resized = new byte[Math.max(needed, current.length * 2)];
-        holder.set(resized);
-        return resized;
-    }
-
-    private static int decodeBase64Url(String source, int start, int end, byte[] target) {
-        int len = end - start;
-        int rem = len & 3;
-        if (len <= 0 || rem == 1) {
-            return -1;
-        }
-        int out = 0;
-        int i = start;
-        int fullEnd = end - rem;
-        while (i < fullEnd) {
-            int b0 = decodeChar(source.charAt(i));
-            int b1 = decodeChar(source.charAt(i + 1));
-            int b2 = decodeChar(source.charAt(i + 2));
-            int b3 = decodeChar(source.charAt(i + 3));
-            if ((b0 | b1 | b2 | b3) < 0) {
-                return -1;
-            }
-            int combined = b0 << 18 | b1 << 12 | b2 << 6 | b3;
-            target[out++] = (byte) (combined >> 16);
-            target[out++] = (byte) (combined >> 8);
-            target[out++] = (byte) combined;
-            i += 4;
-        }
-        if (rem == 2) {
-            int b0 = decodeChar(source.charAt(i));
-            int b1 = decodeChar(source.charAt(i + 1));
-            if ((b0 | b1) < 0 || (b1 & 0x0f) != 0) {
-                return -1;
-            }
-            target[out++] = (byte) (b0 << 2 | b1 >> 4);
-        } else if (rem == 3) {
-            int b0 = decodeChar(source.charAt(i));
-            int b1 = decodeChar(source.charAt(i + 1));
-            int b2 = decodeChar(source.charAt(i + 2));
-            if ((b0 | b1 | b2) < 0 || (b2 & 0x03) != 0) {
-                return -1;
-            }
-            int combined = b0 << 10 | b1 << 4 | b2 >> 2;
-            target[out++] = (byte) (combined >> 8);
-            target[out++] = (byte) combined;
-        }
-        return out;
-    }
-
-    private static int decodeChar(char ch) {
-        return ch < 128 ? BASE64URL[ch] : -1;
-    }
-
-    private static boolean constantTimeEquals(byte[] expected, byte[] actual, int len) {
-        if (expected.length != len || actual.length < len) {
-            return false;
-        }
-        if (actual.length == len) {
-            return MessageDigest.isEqual(expected, actual);
-        }
-        int diff = 0;
-        for (int i = 0; i < len; i++) {
-            diff |= expected[i] ^ actual[i];
-        }
-        return diff == 0;
+        return Jwts.claims().add(claims).build();
     }
 }

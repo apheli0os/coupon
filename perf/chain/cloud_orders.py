@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import re
@@ -5,6 +6,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import cloud_background as background
 import cloud_checkout as lab
 import cloud_claims
 import cloud_paths
@@ -19,12 +21,53 @@ def matches(actual, receipts, first, count):
             and len({a[1] for a in rows}) == len({a[2:4] for a in rows}) == len({a[4] for a in rows}) == count)
 
 
+def wait_for_reuse(ports, ephemeral):
+    def ready():
+        try:
+            lab.check_lab_ports(ports, ephemeral, lab.check_loopback)
+            return True
+        except RuntimeError as error:
+            if isinstance(error.__cause__, OSError) and error.__cause__.errno == errno.EADDRINUSE:
+                return False
+            raise
+    lab.until(ready, 75, 'Previous isolated listeners did not become available')
+
+
+def fetch_arms(suite):
+    if suite == 'component-poll':
+        return ('default', 'long')
+    if suite == 'component-poll-reverse':
+        return ('long', 'default')
+    require(suite in ('component-create', 'component-plain'), 'Unexpected order experiment')
+    return (None,)
+
+
+def fetch_schedule():
+    return [(1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20), (320, 20), (640, 20)]
+
+
+def visibility_counters(metrics):
+    readings = cloud_paths.first_signal_counters(metrics)
+    return {key.removeprefix('first_signal_'): value for key, value in readings.items()
+            if key.startswith('first_signal_')}
+
+
+def visibility_delta(before, after, row):
+    values = {key: after[key] - val for key, val in before.items()}
+    reads = row['calls'].get('result', 0)
+    initial = row['awaited_orders']
+    require(min(values.values()) >= 0 and sum(values.values()) == initial <= row['launched'] <= reads
+            and row['launched'] - initial <= row['calls'].get('admission', 0),
+            'Missing or duplicate initial order query')
+    return dict(**values, without_wait=row['launched'] - initial, repeat_reads=reads - row['launched'])
+
+
 def schedule():
     return [(1, 1), (5, 20), (40, 20), (80, 20), (160, 20), (320, 20), (640, 20)]
 
 
 class Orders(lab.Runner):
-    def __init__(self, stack, scope):
+    def __init__(self, stack, scope, arm=None, previous=None):
         super().__init__(stack, 1, 'target')
         require(scope in ('plain', 'create'), 'Unknown order scope')
         self.ports = {k: lab.PORTS[k] for k in ('order', 'seckill')}
@@ -32,9 +75,20 @@ class Orders(lab.Runner):
                          completion='CAPTURED' if scope == 'plain' else 'order_visible', gateway_observation=False,
                          await_delivery=False, identity_reuse=False, combined_quota=False)
         self.receipts = {}
+        self.arm = arm
+        if arm is not None:
+            require(scope == 'plain' and arm in ('default', 'long'), 'Invalid fetch comparison')
+            self.data.update(fetch_arm=arm, fetch_options=background.settings(arm == 'long'))
+            if previous is not None:
+                require(previous['passed'] and previous['phase'] == 'finished'
+                        and previous['revision'] == self.data['revision'] and previous['fetch_arm'] != arm,
+                        'Invalid first fetch comparison')
+                self.data['first_arm'] = previous
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if service == 'order' and self.arm:
+            options.extend(self.data['fetch_options'])
         if service == 'seckill':
             options += ['--spring.cloud.sentinel.enabled=false', '--spring.cloud.sentinel.filter.enabled=false',
                         '--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100',
@@ -114,6 +168,11 @@ class Orders(lab.Runner):
         self.phase(f'{mode} {rate}/s over {seconds}s')
         lab.until(self.ready, 30, 'Consumers not ready')
         initial = self.order_counters(self.ports['order'])
+        if self.arm:
+            fetch = background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            visibility = visibility_counters(lab.fetch(self.ports['seckill'], 'prometheus'))
+            sched = {name: profile.scheduler(proc.pid) for name, proc in self.apps.items()}
+            cores = profile.cpu_snapshot(self.pids)
         sql = profile.statement_snapshot(self.sql)
         cpu = lab.cpu_ticks()
         row = self.command(mode, first, rate, seconds, timeout=seconds+90)
@@ -124,6 +183,15 @@ class Orders(lab.Runner):
         self.receipts[act] = row.pop('receipts')
         row['cpu_busy_pct'] = lab.busy_pct(cpu, lab.cpu_ticks())
         row['statements'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        if self.arm:
+            row['cores'] = profile.core_delta(cores, profile.cpu_snapshot(self.pids))
+            row['scheduler'] = {name: profile.schedule_delta(sched[name], profile.scheduler(proc.pid))
+                                for name, proc in self.apps.items()}
+            end_fetch = background.counters(lab.fetch(self.ports['order'], 'prometheus'))
+            require(fetch.keys() == end_fetch.keys(), 'Consumer membership changed')
+            row['fetches'] = background.activity({k: v-fetch[k] for k, v in end_fetch.items()})
+            end_visibility = visibility_counters(lab.fetch(self.ports['seckill'], 'prometheus'))
+            row['visibility_observed'] = {k: end_visibility[k] - v for k, v in visibility.items()}
         row['audit_passed'] = False
         self.data['stages'].append(row)
         self.save()
@@ -131,6 +199,8 @@ class Orders(lab.Runner):
         require(row['completed'] + recovered == row['launched'] == len(self.receipts[act])
                 and (not row['failures'] or mode == 'create' and row['failures'] == {'timeout': recovered}),
                 'Incomplete orders require review')
+        if self.arm:
+            row['visibility'] = visibility_delta(visibility, end_visibility, row)
         lab.until(lambda: self.verify(row, mode == 'plain'), 40, 'Order or payment records differ')
         if mode == 'create':
             finished = self.command('settle', payload=json.dumps(self.receipts[act]), timeout=300)
@@ -158,8 +228,11 @@ class Orders(lab.Runner):
         lab.check_host()
         require(not lab.SECOND_STACK and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
                 and os.environ.get('MODE') == 'component-orders' and os.environ['SUITE'] in
-                ('component-create', 'component-plain'), 'Explicit isolated order test required')
+                ('component-create', 'component-plain', 'component-poll', 'component-poll-reverse'),
+                'Explicit isolated order test required')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        if os.environ['SUITE'] in ('component-poll', 'component-poll-reverse') and 'first_arm' in self.data:
+            wait_for_reuse(lab.LAB_PORTS, ephemeral)
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
         self.launch()
@@ -170,7 +243,9 @@ class Orders(lab.Runner):
         self.data['observed_limits'] = limits
         self.data['assignments'] = lab.assignments(lab.fetch(self.ports['seckill'], 'prometheus'),
                                                    'seckill-sold-counter-group')
-        for i, (rate, seconds) in enumerate(schedule()):
+        if self.arm:
+            self.data['initial_offsets'] = background.observe_offsets(self.name)
+        for i, (rate, seconds) in enumerate(fetch_schedule() if self.arm else schedule()):
             if not self.measure_order(i, rate, seconds):
                 self.data['stop_rate'] = rate
                 break
@@ -180,17 +255,29 @@ class Orders(lab.Runner):
             require(self.verify(row, True), 'Payment record changed at closure')
             row['closed'] = True
             self.save()
+        if self.arm:
+            n = sum(r['launched'] for r in self.data['stages'])
+            self.data['final_offsets'] = background.observe_offsets(self.name, n)
         self.data['highest_observed_input'] = max((r['rate'] for r in self.data['stages'] if r['window']['eligible']), default=0)
         self.data['passed'] = self.data['highest_observed_input'] > 0
         self.phase('finished')
         require(self.data['passed'], 'No complete order window')
 
 
+def main():
+    suite = os.environ['SUITE']
+    previous = None
+    for arm in fetch_arms(suite):
+        with ExitStack() as stack:
+            runner = Orders(stack, 'plain' if arm else suite.split('-')[-1], arm, previous)
+            try:
+                runner.run()
+            except Exception:
+                runner.data['passed'] = False
+                runner.diagnostics()
+                raise
+            previous = runner.data
+
+
 if __name__ == '__main__':
-    with ExitStack() as stack:
-        runner = Orders(stack, os.environ['SUITE'].split('-')[-1])
-        try:
-            runner.run()
-        except Exception:
-            runner.diagnostics()
-            raise
+    main()

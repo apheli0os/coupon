@@ -186,7 +186,7 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         int length = uri.length();
         for (int i = 0; i < length; i++) {
             char ch = uri.charAt(i);
-            if (ch == '%') {
+            if (ch == '%' || ch > 127) {
                 return true;
             }
             if ((ch == 'i' || ch == 'I') && i + 8 <= length && uri.regionMatches(true, i, "internal", 0, 8)) {
