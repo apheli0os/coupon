@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import Mock
 
 import cloud_wallet as wallet
 
@@ -63,3 +64,39 @@ class WalletTest(unittest.TestCase):
                 wallet.verify_delivery(other)
         with self.assertRaises(RuntimeError):
             wallet.verify_delivery(row | dict(path_delta=dict(receipt_direct=1, receipt_notified=2, receipt_timeout=7)))
+
+    def test_repeat_requires_one_buyer_full_audit_and_no_throttling_or_delayed_settlement(self):
+        timeline = dict(window_seconds=30, total_seconds=30.04, totals=dict(final_inflight=0))
+        report = dict(per_second=timeline, failures={}, dropped=0, late=0, peak=9)
+        window = dict(reasons=['persistent_net_backlog'], net_backlog=1)
+        debt = dict(pending_end=0, pending_post_peak=1, pending_use_peak=3)
+        row = dict(scope='instant', eligible=False, interrupted=False, seconds=30, planned=300, paid=300,
+                   launched=300, captured=300, matched_receipts=300, measured_reuse=True, audit_passed=True,
+                   template_closed=True, debt=debt, windows=dict(checkout=window), reports=dict(checkout=report),
+                   path_delta=dict(green_rejected=0))
+        self.assertTrue(wallet.single_buyer_drift(row))
+        for change in (dict(windows=dict(checkout=window | dict(net_backlog=2))), dict(audit_passed=False),
+                       dict(path_delta=dict(green_rejected=1)), dict(debt=debt | dict(pending_end=1)),
+                       dict(interrupted=True), dict(matched_receipts=299), dict(scope='existing'),
+                       dict(reports=dict(checkout=report | dict(late=1))), dict(debt=debt | dict(pending_use_peak=16))):
+            self.assertFalse(wallet.single_buyer_drift(row | change))
+
+    def test_recheck_keeps_original_and_needs_two_clean_new_cohorts(self):
+        for results in ((True, True), (True, False), (False, True)):
+            original = dict(first=570000000, rate=10, seconds=30, eligible=False)
+            job = object.__new__(wallet.Wallet)
+            job.data = dict(stages=[original])
+            job.settle = Mock()
+            job.delivery_sample = Mock(return_value=(0, dict(covered=True, ready=True, orders=0, sales=0)))
+            job.save = Mock()
+            def measure(first, rate, seconds):
+                self.assertEqual((rate, seconds), (10, 30))
+                ok = results[len(job.data['stages']) - 1]
+                job.data['stages'].append(dict(first=first, eligible=ok))
+                return ok
+            job.measure_wallet = measure
+            self.assertEqual(job.recheck(original), all(results))
+            self.assertFalse(original['eligible'])
+            rows = job.data['stages']
+            self.assertEqual([r['first'] for r in rows], [570000000 + i*100000 for i in range(2+int(results[0]))])
+            self.assertTrue(all(r['repeat_of'] == original['first'] for r in rows[1:]))

@@ -49,6 +49,23 @@ def wallet_schedule(scope):
                                 for seconds in (30, 60)]
 
 
+def single_buyer_drift(row):
+    if row['scope'] != 'instant' or row['interrupted'] or row['eligible'] or row['seconds'] < 20:
+        return False
+    window = row['windows']['checkout']
+    report = row['reports']['checkout']
+    timeline = report['per_second']
+    counts = row['path_delta']
+    return (window['reasons'] == ['persistent_net_backlog'] and window['net_backlog'] == 1
+            and row['measured_reuse'] and row['audit_passed'] and row['template_closed']
+            and row['planned'] == row['paid'] == row['captured'] == row['launched'] == row['matched_receipts']
+            and report['peak'] < 512 and not (report['failures'] or report['dropped'] or report['late'])
+            and not counts['green_rejected'] and timeline['totals']['final_inflight'] == 0
+            and 0 <= timeline['total_seconds'] - timeline['window_seconds'] <= 1
+            and row['debt']['pending_end'] == 0
+            and max(row['debt']['pending_post_peak'], row['debt']['pending_use_peak']) <= row['planned'] * 0.05)
+
+
 def verify_delivery(row):
     groups = row['delivery']
     require(set(groups) == {'wait', 'immediate'} and groups['wait']['wait'] and not groups['immediate']['wait'],
@@ -243,6 +260,25 @@ class Wallet(cloud_green.GreenCheckout):
         self.save()
         return row['eligible']
 
+    def fixed_window(self, rate, seconds):
+        first = 570000000 + len(self.data['stages']) * 100000
+        return self.measure_wallet(first, rate, seconds)
+
+    def recheck(self, row):
+        for attempt in (1, 2):
+            label = f"repeat-{row['first']}-{attempt}"
+            self.settle(label)
+            if not cloud_paths.empty_sample(self.delivery_sample()[1]):
+                return False
+            confirmed = self.fixed_window(row['rate'], row['seconds'])
+            current = self.data['stages'][-1]
+            current['repeat_of'] = row['first']
+            current['repeat_number'] = attempt
+            self.save()
+            if not confirmed:
+                return False
+        return True
+
     def run(self):
         lab.check_host()
         require(not lab.SECOND_STACK and os.getenv('MODE') == 'component-wallet'
@@ -253,9 +289,14 @@ class Wallet(cloud_green.GreenCheckout):
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
         self.launch()
+        self.data['drift_rechecks'] = []
         for i, (rate, seconds) in enumerate(wallet_schedule(self.scope)):
-            eligible = self.measure_wallet(570000000+i*100000, rate, seconds)
-            if not eligible and (seconds > 1 or self.data['stages'][-1]['interrupted']):
+            eligible = self.fixed_window(rate, seconds)
+            current = self.data['stages'][-1]
+            if not eligible and single_buyer_drift(current) and len(self.data['drift_rechecks']) < 2:
+                self.data['drift_rechecks'].append(current['first'])
+                eligible = self.recheck(current)
+            if not eligible and (seconds > 1 or current['interrupted']):
                 self.data['stop_rate'] = rate
                 break
             if self.scope == 'instant' and rate <= 5:
@@ -274,7 +315,8 @@ class Wallet(cloud_green.GreenCheckout):
             eligible = [r for r in self.data['stages'] if r['eligible'] and r['measured_reuse']]
             short = {r['rate'] for r in eligible if r['seconds'] == 30}
             long = {r['rate'] for r in eligible if r['seconds'] == 60}
-            self.data['highest_repeated_input'] = max(short & long, default=None)
+            failed = {r['rate'] for r in self.data['stages'] if not r['eligible'] and r['seconds'] >= 30}
+            self.data['highest_repeated_input'] = max((short & long) - failed, default=None)
         require(self.data['highest_clean_input'], 'No stable wallet sample')
         self.data['passed'] = True
         self.phase('finished')
