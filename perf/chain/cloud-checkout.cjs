@@ -16,16 +16,18 @@ function pathPort(path, env, fallback) {
     if (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway') throw new Error('checkout_route');
     return fallback;
   }
+  const pairedOrder = env.MODE === 'component-pay' && env.CHECKOUT_SECOND_STACK === 'true'
+    && env.CHECKOUT_GATEWAY_PORT === '24180' && /^\/api\/orders\/\d+\/pay-confirmed\?receiptVersion=2$/.test(path);
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux'
       || env.CHECKOUT_SCALE !== 'true' || env.CLAIM_DIRECT === 'true'
-      || env.CHECKOUT_SECOND_STACK !== 'false' || env.CHECKOUT_GATEWAY_PORT !== '23180') {
+      || (!pairedOrder && (env.CHECKOUT_SECOND_STACK !== 'false' || env.CHECKOUT_GATEWAY_PORT !== '23180'))) {
     throw new Error('direct_scope');
   }
   const route = path.split('?', 1)[0];
   if (!/^\/api\/[a-z0-9/-]+$/.test(route) || route.includes('//')) throw new Error('direct_path');
   const destination = destinations.get(route.split('/')[2]);
   if (!destination) throw new Error('direct_path');
-  return destination;
+  return pairedOrder ? 24183 : destination;
 }
 const inflightLimit = target ? 8192 : 512;
 const agent = new http.Agent({ keepAlive: true, maxSockets: inflightLimit * 2, maxFreeSockets: target ? 1024 : 256 });

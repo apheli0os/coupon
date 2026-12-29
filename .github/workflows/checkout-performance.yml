@@ -462,6 +462,7 @@ jobs:
           python3 -B -m unittest discover -s perf/chain -p test_cloud_component.py
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true package
           python3 -B perf/chain/cloud_component.py
+          CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_component.py
       - name: Verify driver and build four applications
         if: ${{ !startsWith(matrix.mode, 'claims') && matrix.mode != 'component-pay' }}
         run: |

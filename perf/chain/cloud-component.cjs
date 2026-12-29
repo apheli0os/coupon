@@ -11,7 +11,8 @@ function classify(result, order) {
 
 function hosted(env) {
   return env.CHECKOUT_ROUTE === 'direct' && env.MODE === 'component-pay' &&
-    driver.pathPort('/api/orders/1/pay-confirmed', env, 0) === 23183;
+    driver.pathPort('/api/orders/1/pay-confirmed?receiptVersion=2', env, 0) ===
+    (env.CHECKOUT_SECOND_STACK === 'true' ? 24183 : 23183);
 }
 
 async function capture(user) {

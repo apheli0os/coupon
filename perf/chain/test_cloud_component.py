@@ -13,6 +13,14 @@ class CaptureTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 module.verify_totals(row, totals, matched)
 
+    def test_increasing_merchant_debt_blocks_next_rate(self):
+        growing = [[n, 100 * n, 60 * n] for n in range(1, 10)]
+        self.assertTrue(module.posting_pressure(growing, 1000)['overloaded'])
+        self.assertIsNone(module.posting_pressure([], 100)['overloaded'])
+        self.assertFalse(module.posting_pressure([[n, 100*n, 100*n - 10] for n in range(1, 10)], 1000)['overloaded'])
+        with self.assertRaises(RuntimeError):
+            module.posting_pressure([[1, 10, 11]], 12)
+
     def test_bounded_distinct_orders(self):
         self.assertTrue(all(0 < rate * seconds <= 80000 for rate, seconds in module.PLAN))
         self.assertLessEqual(len(module.PLAN), 11)

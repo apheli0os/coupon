@@ -8,6 +8,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_merchant_drain as merchant
 import cloud_profile as profile
+from cloud_paths import capture_counters
 from cloud_checkout import require
 
 DRIVER = 'perf/chain/cloud-component.cjs'
@@ -26,7 +27,39 @@ def verify_totals(row, totals, matched):
     return charges - row['captured']
 
 
+def posting_pressure(samples, count):
+    previous = (0, 0, 0)
+    gaps = []
+    for at, charges, posted in samples:
+        require(at > previous[0] and previous[1] <= charges <= count and previous[2] <= posted <= charges,
+                'Invalid merchant progress')
+        gaps.append(charges - posted)
+        previous = (at, charges, posted)
+    peak = max(gaps, default=0)
+    if len(samples) < 5:
+        return dict(peak=peak, measured=False, overloaded=None)
+    step = len(samples) // 4
+    start, end = sum(gaps[:step]) / step, sum(gaps[-step:]) / step
+    slope = (end - start) / (samples[-1][0] - samples[0][0])
+    over = end - start > max(1, count * 0.05) or (end > start and all(
+        b > a for a, b in zip(gaps[-4:-1], gaps[-3:])))
+    return dict(peak=peak, measured=True, start_mean=start, end_mean=end, overloaded=over,
+                net_growth_per_sample_span=round(slope, 3))
+
+
 class DirectPayment(merchant.MerchantDrain):
+    def service_options(self, service, name, port):
+        flags = super().service_options(service, name, port)
+        enabled = str(self.data['batched']).lower()
+        return flags + ['--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true',
+                        '--mall.order.payment.capture-batches=' + enabled,
+                        '--mall.order.payment.guarded-batches=' + enabled,
+                        '--mall.order.payment.capture-workers=1']
+
+    def order_counters(self, port):
+        return super().order_counters(port) | capture_counters(lab.fetch(port, 'prometheus'), self.data['batched'])
+
+
     def seed(self, first, count):
         for start in range(first, first + count, 500):
             rows = ','.join(f"('{uid}',{uid},1.00,1.00,1.00,0,NOW())"
@@ -92,6 +125,7 @@ class DirectPayment(merchant.MerchantDrain):
         row['settle_observed_ms'] = round((time.monotonic() - end) * 1000, 2)
         totals = self.totals(first, count)
         row['posted'] = totals[2]
+        row['debt'] = posting_pressure(samples, count)
         row['unknown_confirmed'] = verify_totals(row, totals, self.check(first, count, True))
         lab.until(lambda: self.order_counters(port)['posted'] - initial['posted'] >= totals[2],
                   8, 'Missing posting observations')
@@ -100,6 +134,10 @@ class DirectPayment(merchant.MerchantDrain):
         require(delta['posted'] == totals[2] and not any(delta[k] for k in ('invalid', 'quarantined', 'failed', 'split')),
                 'Abnormal posting counters')
         row['statements'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
+        if row['captured'] == count:
+            require(delta['capture_singles'] + delta['capture_batched'] == delta['guarded_committed'] == count
+                    and delta['capture_failures'] == 0 and 2 * delta['capture_batches'] <= delta['capture_batched']
+                    <= 16 * delta['capture_batches'], 'Unattributed charge')
         row['audit_passed'] = True
         row['status'] = 'completed' if row['captured'] == count else 'incomplete'
         row['steady'] = json.loads(lab.execute(['node', DRIVER, 'evaluate'], data=json.dumps(row)))
@@ -110,17 +148,27 @@ class DirectPayment(merchant.MerchantDrain):
             row['replay_checked'] = True
         self.save()
         print('capture', rate, row['captured'], row['steady']['paid_tps'], row['steady']['reasons'], flush=True)
-        return row['status'] == 'completed' and (seconds < 16 or row['steady']['eligible'])
+        return row['status'] == 'completed' and (seconds < 16 or
+            row['steady']['eligible'] and row['debt']['overloaded'] is False)
 
     def run(self):
         lab.check_host()
-        require(not lab.SECOND_STACK and os.environ.get('MODE') == os.environ.get('SUITE') == 'component-pay'
+        require(os.environ.get('MODE') == os.environ.get('SUITE') == 'component-pay'
                 and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Explicit direct capture only')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.data.update(workload='component-pay', scope='seeded-unbound-capture', services=['order'],
                          front_end='CAPTURED', gateway=False, order_polling=False, batch_limit=16)
+        self.data.update(batched=lab.SECOND_STACK, local_session_state=True)
+        if lab.SECOND_STACK:
+            baseline = json.loads(lab.OUTPUT.read_text(encoding='utf8'))
+            require(baseline['revision'] == self.data['revision'] and baseline['workload'] == 'component-pay'
+                    and baseline['passed'] and baseline['batched'] is False and baseline['local_session_state']
+                    and baseline['phase'] == 'finished', 'Invalid payment reference')
+            self.data['reference'] = baseline
         self.dependencies()
+        if lab.SECOND_STACK:
+            require(self.data['durability'] == baseline['durability'], 'Mismatched durability')
         self.app_environment = self.application_environment()
         self.start_service('order', 'order', merchant.PORT, [])
         for key in ('gateway', 'coupon', 'seckill'):
@@ -139,7 +187,9 @@ class DirectPayment(merchant.MerchantDrain):
                     and self.totals(row['first'], row['planned'])[1:3] == [row['posted']] * 2,
                     'Final payment recheck failed')
         require(len(rows) >= 3 and rows[0].get('replay_checked'), 'Payment warmup failed')
-        self.data['highest_clean_input'] = max((r['rate'] for r in rows if r['steady']['eligible']), default=0)
+        self.data['highest_capture_input'] = max((r['rate'] for r in rows if r['steady']['eligible']), default=0)
+        self.data['highest_clean_input'] = max((r['rate'] for r in rows if r['steady']['eligible']
+                                                and r['debt']['overloaded'] is False), default=0)
         self.data['passed'] = True
         self.phase('finished')
 

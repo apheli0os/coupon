@@ -16,6 +16,9 @@ test('no remote or gateway fallback', () => {
     CHECKOUT_SCALE: 'true', CHECKOUT_ROUTE: 'direct', CHECKOUT_GATEWAY_PORT: '23180',
     CHECKOUT_SECOND_STACK: 'false', MODE: 'component-pay' };
   assert.equal(hosted(env), true);
+  const second = { ...env, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' };
+  assert.equal(hosted(second), true);
+  assert.throws(() => require('./cloud-checkout.cjs').pathPort('/api/coupon/claim/1', second, 0));
   assert.equal(hosted({ ...env, CHECKOUT_ROUTE: 'gateway' }), false);
   assert.throws(() => hosted({ ...env, RUNNER_ENVIRONMENT: 'self-hosted' }));
 });
