@@ -739,6 +739,26 @@ class PathTests(unittest.TestCase):
             if enabled:
                 self.assertEqual(arm.service_environment('coupon'), arm.service_environment('seckill'))
 
+    def test_quote_lookup_timing_accounts_for_first_registration_and_rejects_lost_evidence(self):
+        runner = self.runner('gateway', 'checkout-quote', False)
+        timer = 'mall_internal_http:mall-order-service:getOrder:200'
+        def sample(count, total):
+            return {'coupon': {timer: dict(count=count, sum=total)}}
+        with patch.object(lab.Runner, 'read_timers', side_effect=[
+                {'coupon': {}}, sample(1, 0.05), sample(1, 0.05), sample(3, 0.12),
+                {'coupon': {}}, sample(2, 0.12), sample(3, 0.1), {'coupon': {timer: {'count': 3}}}]):
+            before = runner.read_timers()['coupon']
+            after = runner.read_timers()['coupon']
+            first = lab.profile.timer_delta(before, after)
+            self.assertEqual(dict(count=1, total_ms=50, mean_ms=50), first[timer])
+            self.assertEqual(2, lab.profile.timer_delta(runner.read_timers()['coupon'], runner.read_timers()['coupon'])[timer]['count'])
+            for _ in range(4):
+                with self.assertRaises(RuntimeError):
+                    runner.read_timers()
+        control = self.runner('gateway', 'checkout-bind', True)
+        with patch.object(lab.Runner, 'read_timers', return_value={'coupon': {}}):
+            self.assertEqual({'coupon': {}}, control.read_timers())
+
     def test_quote_validation_rejects_missing_or_contradictory_evidence(self):
         field = 'mall_internal_http:mall-order-service:getOrder:200'
         metric = 'mall_checkout_quote_context_total{outcome="issued"} 3'

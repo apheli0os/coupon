@@ -699,6 +699,7 @@ class PathRunner(lab.Runner):
         self.hotspots = experiment == 'checkout-hotspots'
         self.query_trial = experiment == 'checkout-query'
         self.quote_trial = experiment == 'checkout-quote'
+        self.previous_quote_lookup = None
         self.binding_trial = self.quote_trial or experiment == 'checkout-bind'
         self.budget_trial = self.binding_trial or experiment == 'checkout-budget'
         self.lean_trial = self.budget_trial or experiment == 'checkout-lean'
@@ -913,6 +914,22 @@ class PathRunner(lab.Runner):
 
     def observed_gateway_counters(self, payload):
         return activity_counters(payload) if self.time_admission else {}
+
+    def read_timers(self):
+        snapshot = super().read_timers()
+        if self.quote_trial:
+            timers = snapshot['coupon']
+            previous = self.previous_quote_lookup
+            name = 'mall_internal_http:mall-order-service:getOrder:200'
+            if name not in timers:
+                require(previous is None, 'Lost quote lookup timer')
+                timers[name] = dict(count=0, sum=0)
+            else:
+                current = timers[name]
+                require(all(k in current and current[k] >= (previous[k] if previous else 0) for k in ('count', 'sum'))
+                        and int(current['count']) == current['count'], 'Incomplete or reset quote lookup timer')
+                self.previous_quote_lookup = current.copy()
+        return snapshot
 
     def gateway_counters(self):
         return {} if self.direct else super().gateway_counters()
