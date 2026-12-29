@@ -37,7 +37,7 @@ spring:
       minimum-idle: 5
       data-source-properties:
         cachePrepStmts: true
-        prepStmtCacheSize: 96
+        prepStmtCacheSize: 512
         prepStmtCacheSqlLimit: 2048
   data:
     redis:

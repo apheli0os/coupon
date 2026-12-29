@@ -1215,15 +1215,16 @@ public class CouponIssueLedger {
     }
 
     public int confirm(long template, List<Long> ids) {
-        return confirmInternal(template, ids, Map.of());
+        return confirmInternal(template, List.copyOf(ids), Map.of());
     }
 
     public int confirmIssues(long template, List<CouponIssue> pending) {
         if (pending == null || pending.isEmpty()) {
             return 0;
         }
-        var ids = new ArrayList<Long>(pending.size());
-        var userById = new HashMap<Long, Long>(pending.size() * 2);
+        int size = pending.size();
+        var ids = new ArrayList<Long>(size);
+        var userById = new HashMap<Long, Long>((int) (size / 0.75f) + 1);
         for (var issue : pending) {
             ids.add(issue.claimId());
             userById.put(issue.claimId(), issue.userId());
@@ -1240,13 +1241,14 @@ public class CouponIssueLedger {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
             if (userById.isEmpty()) {
-                userById = new HashMap<>();
+                var loaded = new HashMap<Long, Long>((int) (ids.size() / 0.75f) + 1);
                 for (var row : byId(ids).values()) {
-                    userById.put(row.claimId(), row.userId());
+                    loaded.put(row.claimId(), row.userId());
                 }
+                userById = loaded;
             }
         }
-        var ticket = new ConfirmTicket(List.copyOf(ids), Map.copyOf(userById));
+        var ticket = new ConfirmTicket(ids, userById);
         synchronized (confirmLanes) {
             var lane = confirmLanes.get(template);
             if (lane == null) {

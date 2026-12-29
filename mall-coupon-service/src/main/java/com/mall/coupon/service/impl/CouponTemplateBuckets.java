@@ -16,7 +16,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
@@ -280,28 +279,36 @@ public final class CouponTemplateBuckets {
         if (!enabled() || userIds == null || userIds.isEmpty()) {
             return true;
         }
-        var perBucket = new TreeMap<Integer, Integer>();
+        int[] counts = new int[bucketCount];
         int records = 0;
+        int distinct = 0;
+        int lastBucket = -1;
         for (Long userId : userIds) {
             if (userId != null) {
-                perBucket.merge(bucketOf(userId), 1, Integer::sum);
+                int bucket = bucketOf(userId);
+                if (counts[bucket] == 0) {
+                    distinct++;
+                    lastBucket = bucket;
+                }
+                counts[bucket]++;
                 records++;
             }
         }
-        if (perBucket.isEmpty()) {
+        if (distinct == 0) {
             return true;
         }
-        recordAttempt(perBucket.size(), records);
+        recordAttempt(distinct, records);
         int updated;
         int expected;
-        if (perBucket.size() == 1) {
-            var entry = perBucket.entrySet().iterator().next();
+        if (distinct == 1) {
             expected = 1;
-            updated = buckets.confirmIssued(templateId, entry.getKey(), entry.getValue());
+            updated = buckets.confirmIssued(templateId, lastBucket, counts[lastBucket]);
         } else {
-            var deltas = new ArrayList<BucketDelta>(perBucket.size());
-            for (var entry : perBucket.entrySet()) {
-                deltas.add(new BucketDelta(entry.getKey(), entry.getValue()));
+            var deltas = new ArrayList<BucketDelta>(distinct);
+            for (int bucket = 0; bucket < bucketCount; bucket++) {
+                if (counts[bucket] > 0) {
+                    deltas.add(new BucketDelta(bucket, counts[bucket]));
+                }
             }
             expected = deltas.size();
             updated = buckets.confirmIssuedBatch(templateId, deltas);

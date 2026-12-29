@@ -299,4 +299,31 @@ class CouponVerifiedSnapshotTest {
         var malformed = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, "{broken", "trace-fast", 0, false);
         assertThrows(DataIntegrityViolationException.class, () -> fastSnapshots.decode(malformed));
     }
+
+    @Test
+    void fastEncodeMatchesObjectMapperAcrossEscapesNullsAndSubSecondFallback() throws Exception {
+        var springMapper = new ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var module = new com.fasterxml.jackson.databind.module.SimpleModule();
+        module.addSerializer(Long.class, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        module.addSerializer(Long.TYPE, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        springMapper.registerModule(module);
+        var fastSnapshots = new CouponIssueSnapshot(springMapper);
+        var template = new CouponTemplate();
+        template.setId(41L);
+        template.setType(1);
+        template.setDiscountValue(new BigDecimal("5.00"));
+        template.setName("a\"b\\c\nd\te\u0007");
+        template.setValidDays(2);
+        var now = LocalDateTime.of(2026, 12, 29, 13, 33, 12);
+        template.setEndTime(now.plusDays(5));
+        var created = CouponIssueSnapshot.create(template, 1001L, 9000000000000000123L, now, "trace-esc");
+        String fastJson = fastSnapshots.encode(created);
+        assertEquals(springMapper.readTree(springMapper.writeValueAsString(created)), springMapper.readTree(fastJson));
+        assertEquals(created, springMapper.readValue(fastJson, CouponClaimMessage.class));
+
+        created.setCreateTime(now.withNano(123_000_000));
+        String fallbackJson = fastSnapshots.encode(created);
+        assertEquals(springMapper.readTree(springMapper.writeValueAsString(created)), springMapper.readTree(fallbackJson));
+    }
 }

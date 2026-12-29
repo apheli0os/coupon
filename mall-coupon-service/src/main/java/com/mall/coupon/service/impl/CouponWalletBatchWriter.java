@@ -23,6 +23,9 @@ final class CouponWalletBatchWriter {
     private static final String READ = "SELECT id,user_id,template_id,merchant_id,coupon_name,type,discount_value,"
             + "max_discount_amount,threshold,target,product_code,expire_time,create_time FROM user_coupon WHERE user_id IN ";
     private static final String VALUES = "(?,?,?,?,?,?,?,?,?,COALESCE(?,0),?,?,?,?,?)";
+    private static final int SQL_CACHE_LIMIT = 256;
+    private static final String[] INSERT_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] READ_SQL = new String[SQL_CACHE_LIMIT + 1];
     private final DataSource dataSource;
     private final JdbcTemplate jdbc;
     private final Counter bound;
@@ -43,14 +46,14 @@ final class CouponWalletBatchWriter {
             throw new IllegalArgumentException("Expected a nonempty MySQL wallet batch");
         }
         CouponBatchJdbc.requireTransaction(dataSource);
-        String sql = INSERT + VALUES + ("," + VALUES).repeat(rows.size() - 1);
+        int size = rows.size();
+        String sql = insertSql(size);
         jdbc.update(sql, statement -> {
             CouponBatchJdbc.requireBound(dataSource, statement);
             bind(statement, rows);
         });
-        bound.increment(rows.size());
-        String ids = "(?" + ",?".repeat(rows.size() - 1) + ")";
-        return jdbc.query(READ + ids + " AND id IN " + ids, statement -> {
+        bound.increment(size);
+        return jdbc.query(readSql(size), statement -> {
             CouponBatchJdbc.requireBound(dataSource, statement);
             int index = 1;
             for (var row : rows) {
@@ -60,6 +63,34 @@ final class CouponWalletBatchWriter {
                 statement.setLong(index++, row.getId());
             }
         }, (result, index) -> read(result));
+    }
+
+    private static String insertSql(int size) {
+        if (size <= SQL_CACHE_LIMIT) {
+            String cached = INSERT_SQL[size];
+            if (cached != null) {
+                return cached;
+            }
+            String built = INSERT + VALUES + ("," + VALUES).repeat(size - 1);
+            INSERT_SQL[size] = built;
+            return built;
+        }
+        return INSERT + VALUES + ("," + VALUES).repeat(size - 1);
+    }
+
+    private static String readSql(int size) {
+        if (size <= SQL_CACHE_LIMIT) {
+            String cached = READ_SQL[size];
+            if (cached != null) {
+                return cached;
+            }
+            String ids = "(?" + ",?".repeat(size - 1) + ")";
+            String built = READ + ids + " AND id IN " + ids;
+            READ_SQL[size] = built;
+            return built;
+        }
+        String ids = "(?" + ",?".repeat(size - 1) + ")";
+        return READ + ids + " AND id IN " + ids;
     }
 
     private static UserCoupon read(ResultSet result) throws SQLException {

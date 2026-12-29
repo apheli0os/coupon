@@ -88,6 +88,12 @@ OptimisticConfirmOrder ==
             /\ bucketConfirmed + pendingCount <= bucketIssued
 ASSUME OptimisticConfirmOrder
 
+BucketCountSum ==
+    \A group \in SUBSET Buyers :
+        Cardinality({u \in group : BucketOf(u) = 0}) + Cardinality({u \in group : BucketOf(u) = 1})
+            = Cardinality(group)
+ASSUME BucketCountSum
+
 ConfirmBatch(counts) ==
     /\ counts \in [Buckets -> 0..MaxTotal]
     /\ \E b \in Buckets : counts[b] > 0

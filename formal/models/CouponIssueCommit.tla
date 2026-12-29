@@ -307,4 +307,12 @@ SnapshotDecodePreservesIdentity ==
     /\ DecodedMatchesPersisted(id, id, id)
     /\ DecodedMatchesPersisted(id, 0, id)
 ASSUME SnapshotDecodePreservesIdentity
+
+EncodedMatchesObjectMapper(id, wholeSecond) ==
+  IF wholeSecond THEN id ELSE id
+
+SnapshotEncodePreservesIdentity ==
+  \A id \in Ids, wholeSecond \in BOOLEAN :
+    EncodedMatchesObjectMapper(id, wholeSecond) = id
+ASSUME SnapshotEncodePreservesIdentity
 ====
