@@ -398,3 +398,15 @@ test('arrival samples preserve buyer keys and response times across reversed com
   assert.ok(row.samples.every(([user, timestamp, end, coupon], i) =>
     user === first + i && end >= timestamp && coupon === accepted(user).claimId));
 });
+
+test('the same issuer cohort sizes receive a balanced cold and preconnected sequence', async () => {
+  const { preloadCount, preloadedPool } = require('./cloud-claims.cjs');
+  const start = i => 800000000 + i * cohortStride;
+  assert.equal(preloadCount(start(0), 10, 60), null);
+  assert.equal(preloadCount(start(1), 400, 30), null);
+  assert.deepEqual([2, 3, 4, 5].map(i => preloadCount(start(i), 1600, 30)), [0, 256, 256, 0]);
+  assert.throws(() => preloadCount(start(2), 2000, 30));
+  assert.throws(() => preloadCount(start(3) + 1, 1600, 30));
+  assert.throws(() => preloadCount(start(6), 1600, 30));
+  await assert.rejects(preloadedPool(257), /unexpected_pool_host/);
+});

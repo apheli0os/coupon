@@ -32,6 +32,14 @@ class EnvelopeTest(unittest.TestCase):
         self.assertTrue(envelope.classify(self.row))
         self.assertEqual(self.row['middle_sent'], 2400)
 
+    def test_pool_evidence_reconciles_unused_and_new_connections(self):
+        pool = dict(requested=256, used=151, unused=100, expired=5, cold=49, reused=800, free=195, setup_ms=65)
+        writes = dict(pool=pool, observed=1000, connections=dict(fresh=dict(count=200), reused=dict(count=800)))
+        envelope.validate_pool(dict(writes=writes), 256)
+        for change in [dict(requested=0), dict(expired=0), dict(used=-1), dict(reused=799), dict(cold=50)]:
+            with self.assertRaises(RuntimeError):
+                envelope.validate_pool(dict(writes=writes | dict(pool=pool | change)), 256)
+
     def test_invalid_time_buckets(self):
         self.row['timeline'][10]['second'] = 9
         with self.assertRaises(RuntimeError):

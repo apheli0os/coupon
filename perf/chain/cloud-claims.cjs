@@ -230,6 +230,69 @@ async function connectionTrial() {
   }
 }
 
+function preloadCount(first, rate, seconds) {
+  const index = (first - 800000000) / cohortStride;
+  if (!Number.isInteger(index) || index < 0 || index > 5) throw new Error('unexpected_pool_cohort');
+  if (index === 0 && rate === 10 && seconds === 60) return null;
+  if (index === 1 && rate === 400 && seconds === 30) return null;
+  if (index < 2 || rate !== 1600 || seconds !== 30) throw new Error('unexpected_pool_profile');
+  return [0, 256, 256, 0][index - 2];
+}
+
+async function preloadedPool(count) {
+  if (port !== 23181 || process.env.CLAIM_DIRECT !== 'true' || process.env.GITHUB_ACTIONS !== 'true' ||
+      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
+      ![0, 256].includes(count)) throw new Error('unexpected_pool_host');
+  const http = require('node:http');
+  const net = require('node:net');
+  const { once } = require('node:events');
+  const pool = new http.Agent({ keepAlive: true, maxSockets: 1536, maxFreeSockets: 1024 });
+  const connect = pool.createConnection.bind(pool);
+  const reserve = [];
+  const known = new WeakSet();
+  const statistics = { requested: count, used: 0, unused: 0, expired: 0, cold: 0, reused: 0 };
+  const dispose = () => {
+    for (const socket of reserve) socket.destroy();
+    pool.destroy();
+  };
+  pool.createConnection = (...args) => {
+    while (reserve.length) {
+      const socket = reserve.pop();
+      if (socket.writable && !socket.destroyed) return socket;
+      statistics.expired++;
+      socket.destroy();
+    }
+    return connect(...args);
+  };
+  const before = performance.now();
+  try {
+    for (let i = 0; i < count; i += 16) {
+      await Promise.all(Array.from({ length: 16 }, async () => {
+        const socket = net.createConnection({ host: '127.0.0.1', port });
+        reserve.push(socket);
+        known.add(socket);
+        socket.on('error', () => socket.destroy());
+        await once(socket, 'connect', { signal: AbortSignal.timeout(3000) });
+      }));
+    }
+    statistics.setup_ms = performance.now() - before;
+    const free = () => Object.values(pool.freeSockets).reduce((n, sockets) =>
+      n + sockets.filter(socket => !socket.destroyed && socket.writable).length, 0);
+    return {
+      dispose, free,
+      snapshot: () => ({ ...statistics, unused: reserve.length, free: free() }),
+      trial: () => ({ agent: pool, index: null, record(socket, reused) {
+        if (reused) statistics.reused++;
+        else if (known.has(socket)) statistics.used++;
+        else statistics.cold++;
+      } }),
+    };
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+}
+
 async function measure(first, rate, seconds) {
   const wide = process.env.CLAIM_CAPACITY_RUN === 'true';
   if (wide && process.env.CHECKOUT_SCALE !== 'true') throw new Error('socket_budget');
@@ -266,7 +329,8 @@ async function measure(first, rate, seconds) {
   const preparing = performance.now();
   const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
   const prepared = performance.now() - preparing;
-  const trial = rate === 10000 ? await connectionTrial() : null;
+  const reserve = process.env.CLAIM_PRELOAD_PAIR === 'true' ? preloadCount(first, rate, seconds) : null;
+  const trial = rate === 10000 ? await connectionTrial() : reserve === null ? null : await preloadedPool(reserve);
   const send = (user, path, key, written) => {
     const arm = trial?.trial(user - first);
     const record = arm ? (reused, socket) => arm.record(socket, reused, written(reused)) : written;
@@ -275,8 +339,9 @@ async function measure(first, rate, seconds) {
   let result;
   try {
     result = await drive(first, rate, seconds, templates, send, undefined, undefined, undefined,
-      wide, pacing, process.argv[2] === '--session' ? idleSockets : null);
-    if (trial) result.trial = trial.result;
+      wide, pacing, trial?.free ?? (process.argv[2] === '--session' ? idleSockets : null));
+    if (trial?.snapshot) result.writes.pool = trial.snapshot();
+    if (trial?.result) result.trial = trial.result;
   } finally {
     trial?.dispose();
   }
@@ -298,8 +363,8 @@ async function cohorts(lines, run, publish) {
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;
-    result.writes.idle_before = idle;
-    result.writes.idle_after = idleSockets();
+    result.writes.idle_before = result.writes.pool ? 0 : idle;
+    result.writes.idle_after = result.writes.pool?.free ?? idleSockets();
     await publish(result);
   }
 }
@@ -370,4 +435,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { preloadCount, preloadedPool, assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

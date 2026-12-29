@@ -41,7 +41,46 @@ def classify(row):
     return row['flow_complete']
 
 
+def validate_pool(row, expected):
+    pool = row['writes']['pool']
+    require(pool['requested'] == expected and 0 <= pool['setup_ms'] <= 30000
+            and all(type(pool[key]) is int and pool[key] >= 0 for key in
+                    ('used', 'expired', 'unused', 'reused', 'cold', 'free')), 'Invalid connection evidence')
+    require(pool['used'] + pool['unused'] + pool['expired'] == expected
+            and pool['cold'] + pool['used'] == row['writes']['connections']['fresh']['count']
+            and pool['reused'] == row['writes']['connections']['reused']['count']
+            and pool['cold'] + pool['used'] + pool['reused'] == row['writes']['observed'],
+            'Unexplained sockets in issuer measurement')
+
+
 class Envelope(threads.ThreadExperiment):
+    def driver_environment(self):
+        env = super().driver_environment()
+        if self.data.get('pool_pair'):
+            env['CLAIM_PRELOAD_PAIR'] = 'true'
+        return env
+
+    def pool_comparison(self):
+        self.stage('conditioning', 400, 30)
+        control = self.data['stages'][-1]
+        require(classify(control), 'Incomplete pool conditioning')
+        planned = (0, 256, 256, 0)
+        for reserve in planned:
+            self.stage('probe', 1600, 30)
+            row = self.data['stages'][-1]
+            validate_pool(row, reserve)
+            flow = classify(row)
+            self.save()
+            if not flow:
+                break
+        probes = self.data['stages'][2:]
+        complete = len(probes) == len(planned) and all(r['flow_complete'] for r in probes)
+        self.data['comparison_complete'] = complete
+        self.capture_profiles()
+        self.data['passed'] = complete and all(r['writes']['pool']['used'] > 0 for r in probes[1:3])
+        self.phase('finished')
+        require(self.data['passed'], 'Unfinished pool comparison')
+
     def save(self):
         lab.OUTPUT.parent.mkdir(exist_ok=True, parents=True)
         lab.OUTPUT.write_text(json.dumps(self.data, allow_nan=False), encoding='utf8')
@@ -61,15 +100,20 @@ class Envelope(threads.ThreadExperiment):
     def run(self):
         lab.check_host()
         require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
-                and os.environ.get('MODE') == os.environ.get('SUITE') == 'component-issuer' and not lab.SECOND_STACK,
+                and os.environ.get('MODE') == 'component-issuer' and not lab.SECOND_STACK
+                and os.environ.get('SUITE') in ('component-issuer', 'component-pools'),
                 'Direct hosted issuer only')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.data['pool_pair'] = os.environ['SUITE'] == 'component-pools'
         self.dependencies()
         self.launch()
         self.stage('warmup', 10, 60)
         warm = self.data['stages'][0]
         require(warm['audited'] and not warm['stop'] and warm['planned'] == warm['delivered'], 'Warmup failed')
+        if self.data['pool_pair']:
+            self.pool_comparison()
+            return
         self.data.update(flow_repeated=None, sla_repeated=None, flow_peak=None, sla_peak=None)
         self.data['steady_rechecks'] = 0
         for rate in RATES:
