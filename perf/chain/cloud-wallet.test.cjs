@@ -64,3 +64,35 @@ test('immediate checkout joins the same signed order, accelerates once and only 
     assert.equal(arm.expedited, 1);
   }
 });
+
+test('an expedite refusal uses the original receipt and keeps failure counts even if enrollment stops', async () => {
+  const { checkout } = require('./cloud-wallet.cjs');
+  for (const problem of ['http_200_429', 'http_429_429', 'http_200_403']) {
+    let lookups = 0;
+    let submissions = 0;
+    const stats = { snapshot: false, ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0,
+      expedited: 0, throttled: 0 };
+    const send = async (label, path, method, key) => {
+      if (label === 'claim') {
+        submissions++;
+        return { claimId: '62', userCouponId: '62', state: 'PENDING' };
+      }
+      if (label === 'buy') return { orderId: '24', protocolVersion: 'redis-kafka-durable-v1',
+        state: 'KAFKA_DURABLE_ACCEPTED', allocationToken: '1:2:1', partition: 1, offset: '12' };
+      if (label === 'result') return { orderId: '24' };
+      if (label === 'expedite') throw new Error(problem);
+      assert.equal(label, 'receipt');
+      assert.equal(method, 'GET');
+      assert.equal(key, 'original');
+      lookups++;
+      throw new Error('timeout');
+    };
+    const denied = problem === 'http_200_403';
+    await assert.rejects(checkout({user: 1}, send, {template:'11', activity:'22'}, 'original', stats),
+      denied ? /http_200_403/ : /timeout/);
+    assert.equal(submissions, 1);
+    assert.equal(lookups, denied ? 0 : 1);
+    assert.equal(stats.expedited, 1);
+    assert.equal(stats.throttled, denied ? 0 : 1);
+  }
+});

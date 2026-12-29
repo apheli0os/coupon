@@ -204,7 +204,7 @@ async function greenStep(send, path, order, key, untilOrder, delay, pause) {
   try {
     return await send('expedite', path + '/expedite?orderId=' + ready + '&preferReceipt=true', 'POST', key);
   } catch (error) {
-    if (!/^expedite_http_429_/.test(error.message)) throw error;
+    if (error.message !== 'expedite_http_200_429' && !/^expedite_http_429_/.test(error.message)) throw error;
     order.throttled = true;
     return null;
   }

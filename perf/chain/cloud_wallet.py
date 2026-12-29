@@ -53,6 +53,8 @@ def check_instant(row):
     calls, counts, split = row['calls'], row['path_delta'], row['split']
     snap, lookup = split['snapshot'], split['lookup']
     require(lookup['forwarded'] == 0 and min(counts.values()) >= 0, 'Invalid price context baseline')
+    require(all(0 <= arm['throttled'] <= arm['expedited'] for arm in (snap, lookup)),
+            'Invalid receipt fallback count')
     require(calls.get('expedite', 0) == snap['expedited'] + lookup['expedited']
             and calls.get('payment_lookup', 0) == 0, 'Hidden frontend request')
     require(sum(calls.values()) == row['reports']['checkout']['per_second']['totals']['total_calls'],

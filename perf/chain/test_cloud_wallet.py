@@ -23,7 +23,8 @@ class WalletTest(unittest.TestCase):
 
     def test_immediate_comparison_verifies_remote_reads_and_denies_hidden_queries(self):
         times = dict.fromkeys(('ready', 'quote', 'bind', 'pay', 'buyer'), dict(count=2))
-        split = dict(snapshot=dict(times=times, forwarded=2, expedited=1), lookup=dict(times=times, forwarded=0, expedited=0))
+        split = dict(snapshot=dict(times=times, forwarded=2, expedited=1, throttled=0),
+                     lookup=dict(times=times, forwarded=0, expedited=0, throttled=0))
         delta = dict(quote_used=1, quote_fallback=3, quote_issued=4, remote_order_reads=3,
                      green_disabled=0, green_quarantined=0, green_failed=0, green_order_validations=0)
         calls = dict(claim=4, buy=4, quote=4, apply=4, pay=4, expedite=1, result=4)

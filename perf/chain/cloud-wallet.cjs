@@ -31,19 +31,25 @@ async function checkout(buyer, send, ids, key, arm, bind, capture) {
     try {
       result = await send(label, ...args);
     } catch (error) {
-      if (label === 'expedite' && /^http_429_/.test(error.message)) throw new Error('expedite_' + error.message);
+      if (label === 'expedite' && (error.message === 'http_200_429' || /^http_429_/.test(error.message))) {
+        throw new Error('expedite_' + error.message);
+      }
       throw error;
     }
     if (label === 'result' && result?.orderId) observed = result;
     return result;
   };
-  const [, orderId, coupon, partition, offset, allocationToken] =
-    await driver.enroll(observe, ids, buyer.user, key, true, null, green);
+  let row;
+  try {
+    row = await driver.enroll(observe, ids, buyer.user, key, true, null, green);
+  } finally {
+    if (green.used) arm.expedited++;
+    if (green.throttled) arm.throttled++;
+  }
+  const [, orderId, coupon, partition, offset, allocationToken] = row;
   buyer.order = { orderId, partition, offset, allocationToken };
   buyer.coupon = coupon;
   arm.ready.push(performance.now() - start);
-  if (green.used) arm.expedited++;
-  if (green.throttled) arm.throttled++;
   const payload = driver.quoteRequest(orderId, coupon, true, arm.snapshot ? observed : undefined);
   if (payload.quoteContext) arm.forwarded++;
   const quoteStart = performance.now();

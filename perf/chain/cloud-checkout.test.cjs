@@ -617,7 +617,7 @@ test('green intent remains balanced over complete hundreds', () => {
 test('pending green request uses the previously confirmed order and exact claim key once', async () => {
   const { claim } = require('./cloud-checkout.cjs');
   const pending = { claimId: '11', userCouponId: '11', state: 'PENDING' };
-  for (const outcome of ['DELIVERED', 'PENDING', 'LIMITED', 'WRONG']) {
+  for (const outcome of ['DELIVERED', 'PENDING', 'LIMITED', 'BUSY', 'WRONG']) {
     const labels = [];
     const green = { ready: Promise.resolve('55') };
     const send = async (label, path, method, key) => {
@@ -628,13 +628,14 @@ test('pending green request uses the previously confirmed order and exact claim 
       assert.equal(path, '/api/coupon/claim/7/expedite?orderId=55&preferReceipt=true');
       assert.equal(method, 'POST');
       if (outcome === 'LIMITED') throw new Error('expedite_http_429_429');
+      if (outcome === 'BUSY') throw new Error('expedite_http_200_429');
       if (outcome === 'WRONG') return { ...pending, claimId: '13' };
       return { ...pending, state: outcome };
     };
     const response = claim(send, '7', 1, 'original', null, async () => {}, green);
     if (outcome === 'WRONG') await assert.rejects(response, /expedite_identity/);
     else assert.equal(await response, '11');
-    assert.equal(labels.join(','), ['LIMITED', 'PENDING'].includes(outcome) ? 'claim,expedite,receipt' : 'claim,expedite');
+    assert.equal(labels.join(','), ['LIMITED', 'BUSY', 'PENDING'].includes(outcome) ? 'claim,expedite,receipt' : 'claim,expedite');
   }
 });
 
