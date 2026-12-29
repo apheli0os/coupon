@@ -605,3 +605,46 @@ test('tail decomposition uses the same orders instead of adding separate percent
   assert.equal(result.slowest_one_percent_mean.checkout, 810);
   assert.equal(stageShares([]), null);
 });
+
+test('green intent remains balanced over complete hundreds', () => {
+  const { greenSelection } = require('./cloud-checkout.cjs');
+  for (const n of [0, 1, 10, 30, 100]) {
+    assert.equal(Array.from({ length: 200 }, (_, i) => greenSelection(i + 17, 17, n)).filter(Boolean).length, n * 2);
+  }
+  assert.throws(() => greenSelection(1, 1, 90));
+});
+
+test('pending green request uses the previously confirmed order and exact claim key once', async () => {
+  const { claim } = require('./cloud-checkout.cjs');
+  const pending = { claimId: '11', userCouponId: '11', state: 'PENDING' };
+  for (const outcome of ['DELIVERED', 'PENDING', 'LIMITED', 'WRONG']) {
+    const labels = [];
+    const green = { ready: Promise.resolve('55') };
+    const send = async (label, path, method, key) => {
+      assert.equal(key, 'original');
+      labels.push(label);
+      if (label === 'claim') return pending;
+      if (label === 'receipt') return { ...pending, state: 'DELIVERED' };
+      assert.equal(path, '/api/coupon/claim/7/expedite?orderId=55&preferReceipt=true');
+      assert.equal(method, 'POST');
+      if (outcome === 'LIMITED') throw new Error('expedite_http_429_429');
+      if (outcome === 'WRONG') return { ...pending, claimId: '13' };
+      return { ...pending, state: outcome };
+    };
+    const response = claim(send, '7', 1, 'original', null, async () => {}, green);
+    if (outcome === 'WRONG') await assert.rejects(response, /expedite_identity/);
+    else assert.equal(await response, '11');
+    assert.equal(labels.join(','), ['LIMITED', 'PENDING'].includes(outcome) ? 'claim,expedite,receipt' : 'claim,expedite');
+  }
+});
+
+test('already delivered and unavailable orders never accelerate', async () => {
+  const { claim } = require('./cloud-checkout.cjs');
+  for (const state of ['DELIVERED', 'PENDING']) {
+    const send = async label => {
+      assert.notEqual(label, 'expedite');
+      return { claimId: '11', userCouponId: '11', state: label === 'claim' ? state : 'DELIVERED' };
+    };
+    assert.equal(await claim(send, '7', 1, 'original', null, async () => {}, { ready: Promise.resolve(null) }), '11');
+  }
+});

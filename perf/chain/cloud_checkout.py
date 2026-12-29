@@ -1314,7 +1314,10 @@ class Runner:
             require(0 <= delta['signal_early'] <= delta['delivery_notified'], 'Invalid early confirmation coverage')
             require(delta['signal_saturated'] + delta['signal_duplicate'] <= delta['delivery_direct'],
                     'Invalid receipt wait fallback count')
-            require(row['requests'].get('receipt', 0) >= delta['delivery_timeout'],
+            reads = row['requests'].get('receipt', 0)
+            if self.data.get('experiment') == 'component-green':
+                reads += row['requests'].get('expedite', 0)
+            require(reads >= delta['delivery_timeout'],
                     'Missing read after pending receipt')
         paired = self.data['posting_pair'] and payment_only
         if paired:
