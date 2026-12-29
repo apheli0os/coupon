@@ -6,6 +6,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import cloud_background
 import cloud_checkout as lab
 import cloud_green
 import cloud_paths
@@ -44,7 +45,7 @@ def sample_summary(points):
 def wallet_schedule(scope):
     if scope != 'instant':
         return ((1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20))
-    return [(1, 1), (5, 20)] + [(rate, seconds) for rate in (10, 20, 40, 80, 120, 160, 200, 320, 500, 1000)
+    return [(1, 1), (1, 20), (3, 20), (5, 20)] + [(rate, seconds) for rate in (10, 20, 40, 80, 120, 160, 200, 320, 500, 1000)
                                 for seconds in (30, 60)]
 
 
@@ -83,6 +84,7 @@ class Wallet(cloud_green.GreenCheckout):
         self.scope = scope
         if scope == 'instant':
             self.quote_trial = True
+            self.data['order_fetch_options'] = cloud_background.settings(True)
             self.context_key = secrets.token_hex(32)
             self.data.update(variant='parallel-quote', quote_context=True, direct_expedite=True, await_delivery=False,
                              merchant_polling=False, primary='CAPTURED', combined_binding=True)
@@ -91,12 +93,15 @@ class Wallet(cloud_green.GreenCheckout):
         flags = super().service_options(service, name, port)
         if self.scope == 'instant':
             flags.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true')
+            if service == 'order':
+                flags += self.data['order_fetch_options']
         return flags
 
     def instant_counters(self):
         coupon = lab.fetch(self.ports['coupon'], 'prometheus')
         sale = lab.fetch(self.ports['seckill'], 'prometheus')
         counts = self.observed_coupon_counters(coupon)
+        counts.update(cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')))
         counts.update(cloud_paths.quote_counters(coupon, True, ('used', 'fallback')))
         counts.update(cloud_paths.quote_counters(sale, True, ('issued',)))
         validations = lab.value(coupon, 'mall_coupon_issue_expedite_duration_seconds_count', 'phase="order_validation"')
@@ -164,6 +169,7 @@ class Wallet(cloud_green.GreenCheckout):
         if self.scope == 'instant':
             after = self.instant_counters()
             row['path_delta'] = {k: after[k]-v for k, v in initial.items()}
+            row['fetches'] = cloud_background.activity(row['path_delta'])
             check_instant(row)
         if row['interrupted']:
             require(row['template_closed'] and len(receipts) + len(unconfirmed) <= count, 'Invalid capture subset')
@@ -216,6 +222,8 @@ class Wallet(cloud_green.GreenCheckout):
             if not eligible and (seconds > 1 or self.data['stages'][-1]['interrupted']):
                 self.data['stop_rate'] = rate
                 break
+            if self.scope == 'instant' and rate <= 5:
+                self.settle('checkout-primer-' + str(i))
         self.phase('verify closed inventory and coupon settlement')
         for row in self.data['stages']:
             lab.until(lambda: self.closed(row), 420, 'Wallet expiry did not reconcile')
@@ -224,7 +232,8 @@ class Wallet(cloud_green.GreenCheckout):
         cloud_expiry.observe_returns(self)
         require(all(not any(row['delta'][k] for k in ('invalid', 'failed', 'split', 'quarantined'))
                     for row in self.data['stages']), 'Abnormal posting counters')
-        self.data['highest_clean_input'] = max((r['rate'] for r in self.data['stages'] if r['eligible']), default=0)
+        self.data['highest_clean_input'] = max((r['rate'] for r in self.data['stages'] if r['eligible']
+                                                and (self.scope != 'instant' or r['rate'] >= 5)), default=0)
         if self.scope == 'instant':
             eligible = [r for r in self.data['stages'] if r['eligible'] and r['measured_reuse']]
             short = {r['rate'] for r in eligible if r['seconds'] == 30}

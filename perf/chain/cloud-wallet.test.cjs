@@ -31,6 +31,9 @@ test('missing responses remain separate from completed payments and unattempted 
 test('immediate checkout joins the same signed order, accelerates once and only forwards the intended context', async () => {
   const { checkout, quoteArm, summarizeArm } = require('./cloud-wallet.cjs');
   validate(570000000, 1000, 60, 'instant');
+  validate(570000000, 1, 20, 'instant');
+  validate(570000000, 3, 20, 'instant');
+  assert.throws(() => validate(570000000, 3, 60, 'instant'));
   assert.throws(() => validate(570000000, 1001, 60, 'instant'));
   assert.deepEqual([0, 1, 2, 3].map(quoteArm), ['snapshot', 'lookup', 'lookup', 'snapshot']);
   for (const snapshot of [true, false]) {

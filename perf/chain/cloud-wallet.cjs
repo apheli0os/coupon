@@ -4,7 +4,7 @@ const { timed, classify } = require('./cloud-component.cjs');
 function validate(first, rate, seconds, mode) {
   const regular = ['existing', 'stages'].includes(mode) && [1, 5, 10, 20, 40, 80, 160].includes(rate)
     && [1, 20].includes(seconds);
-  const instant = mode === 'instant' && ([1, 5].includes(rate) && seconds === (rate === 1 ? 1 : 20)
+  const instant = mode === 'instant' && ((rate === 1 && seconds === 1 || [1, 3, 5].includes(rate) && seconds === 20)
     || [10, 20, 40, 80, 120, 160, 200, 320, 500, 1000].includes(rate) && [30, 60].includes(seconds));
   if ((!regular && !instant) || !Number.isInteger(first) || first < 570000000 || first >= 580000000 ||
       rate * seconds > 60000) throw new Error('invalid_wallet');

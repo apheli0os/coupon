@@ -43,6 +43,7 @@ class WalletTest(unittest.TestCase):
 
     def test_instant_ladder_has_short_and_long_windows_without_cohort_overlap(self):
         steps = wallet.wallet_schedule('instant')
+        self.assertEqual(steps[:4], [(1, 1), (1, 20), (3, 20), (5, 20)])
         self.assertEqual(len(set(steps)), len(steps))
         self.assertTrue(all(rate * seconds < 100000 for rate, seconds in steps))
         for rate in (200, 500, 1000):
