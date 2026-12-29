@@ -398,3 +398,33 @@ Use `claims-fast` with `issuer_buckets=2`, `issuer_wait_ms=12`, `issuer_profile=
 | first-session | First request wait and local session state | First request wait and server session reads |
 
 The service default for `mall.coupon.issue.collect-first` is false. The opt-in shares the original enqueue deadline and wake threshold. Sparse traffic can pay the entire remaining wait without gaining another request. Keep session state local only in the controlled pool without out-of-band session mutations. Check the runtime gauge, commit and session digests, matched inventory, both delivery clocks, window backlog and drain. Report failed cohorts even if later rows qualify. Neither option changes production configuration.
+
+### Same-host component comparisons
+
+Use `component-capture-pair` or `component-capture-reverse` to compare guarded individual and grouped charges. Use `component-notify-pair` or `component-notify-reverse` to compare a pending response with bounded confirmation notification. Each job runs two isolated stacks sequentially on a single hosted machine. The first stack is recorded under `first_arm`. A rate that failed in either arm is not a matched stable result. Check `path_exercised` before attributing a benefit to an optimization. Eligibility still requires complete launch, stable demand, accounting, recovery and bounded settlement debt.
+
+The component driver yields to the event loop inside the last three milliseconds of the input window. It never launches a slot early or extends a deadline for delayed arrivals. Inspect `stop_at` and the number of unlaunched buyers when a target is missed. The protected journey records a buyer receipt separately from the final posting view. `posted_without_capture_receipt` counts posted orders missing the original buyer receipt. `captured_without_posting_observation` counts successful charges for which the subsequent merchant read did not finish. Their sum is the legacy `posted_without_client_confirmation` field. Final readback cannot improve the original payment throughput.
+
+For `claims-fast`, `striped-wake` compares wake thresholds of 24 and 8 and `striped-keepalive` compares connector limits of 10,000 and 100 requests. Both require two buckets, 64x256, 12 ms, first-request collection and local JDBC session state. The connector diagnostic reads the local application on the isolated runner after measurement and requires a matching process, listener and limit. Experimental reports do not qualify as default promotion evidence.
+
+### Separating client and service capacity
+
+`striped-buffer` keeps the wake threshold at 24 in both arms. The load driver compares compact storage of the pre-signed buyer tokens against an array of strings. Neither arm shares a buyer token across requests. Use the observed scheduling delay, GC overlap, process CPU and runnable wait to inspect a truncated window. Overlap alone cannot prove the cause of a missed dispatch. The wake, keep-alive and buffer comparisons accept an additional diagnostic target of 4,500 buyers/s. The nonexperimental promotion gate keeps its original targets.
+
+| Paired manual runs | Change under test | Evidence |
+| --- | --- | --- |
+| `component-expedite-pair`, `component-expedite-reverse` | Check for an available expedite worker before a remote order lookup on the receipt path | Reservation accounting, remote validation, pending reads, wallet replays and verified charges |
+| `component-quota-pair`, `component-quota-reverse` | One quota versus two buckets, one order partition | Per-user issue counts and actual quotas, issues and confirmations at closure |
+| `component-lanes-pair`, `component-lanes-reverse` | One versus eight active order partitions, two quota buckets | Both services' partition settings and the actual partition, offset and allocation slot for every created order |
+| `component-pay-poll`, `component-pay-poll-reverse` | Compatibility consumer fetch settings with guarded capture batches in both stacks | Empty order topics, merchant debt, readback, queue times and settled charges |
+| `component-pay-workers`, `component-pay-workers-reverse` | One or two capture workers per shard, fixed long compatibility polling and guarded batch writes | Actual worker count, queue exits, per-stage commits, merchant debt and client socket writes |
+
+For the worker pair, keep the batch limit at 16, the queue at 64 and the wait at 120 ms. The ladder includes 1,500/s and stops at 2,000/s at the latest. Keep the original safety checks. An interrupted wait, a failed capture or more than 5% of queued attempts bypassing the batch stops escalation. The last threshold is an experimental guard for this comparison only.
+
+Each direct payment stage records the first second in ten 100 ms intervals and retains separate cutoff and final counts. The first second can include drain after a short run. A Node request finish event means the runtime handed the request to the operating system. It cannot establish server receipt or a payment commit. Only verified CAPTURED responses count toward buyer throughput. Reconcile uncertain outcomes against the final charge and posting records separately.
+
+The wallet layout pairs use identical quote assignments on both stacks. Every complete block of 16 buyers gives each order lane one signed and one ordinary quote. An interrupted cohort still needs recovery and cannot establish capacity. Each independent job runs on one standard hosted Linux machine. Keep the most recent failed rate alongside the highest qualified rate when presenting results.
+
+### Checking wallet history in the locked bucket transaction
+
+`striped-fused` and `striped-fused-reverse` use the existing two-bucket, 64x256, 12 ms profile with early wake at 8. Only the candidate enables `mall.coupon.issue.fused-bucket-preflight`. Use a target no higher than 4,000. Compare `fused_preflight` counts with total preflight requests, physical statement counts, connection usage and the locked admission timer. A wallet or issuance history hit must fall back to the existing checks. Do not attribute a speedup to the new read when its counters show no confirmed fresh requests. Production keeps the option off.

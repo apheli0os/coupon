@@ -52,6 +52,30 @@ FirstRequestIsolation ==
            /\ (batch = {leader} <=> (waiting \ {leader}) \cap BucketBuyers(BucketOf(leader)) = {})
 ASSUME FirstRequestIsolation
 
+FusedAttempt(free, demand, history, wallets, active) ==
+    LET users == {u \in {1, 2} : demand[u] > 0}
+        requested == demand[1] + demand[2]
+        reserved == IF requested <= free THEN requested ELSE 0
+        read == reserved > 0
+        prior == (users \cap history) # {} \/ (users \cap wallets) # {}
+        allowed == \A u \in users : demand[u] <= PerUserLimit
+        proceed == read /\ active /\ ~prior /\ allowed
+    IN [read |-> read, rollback |-> reserved > 0 /\ ~proceed,
+        write |-> proceed, after |-> IF proceed THEN free - reserved ELSE free]
+
+FusedRollback ==
+    \A free \in 0..MaxTotal, demand \in [{1, 2} -> 0..(PerUserLimit + 1)],
+       history \in SUBSET {1, 2}, wallets \in SUBSET {1, 2}, active \in BOOLEAN :
+        LET result == FusedAttempt(free, demand, history, wallets, active)
+            count == demand[1] + demand[2]
+            clean == \A u \in {1, 2} : demand[u] > 0 =>
+                       u \notin history \cup wallets /\ demand[u] <= PerUserLimit
+        IN /\ (result.read <=> count > 0 /\ count <= free)
+           /\ (result.write <=> result.read /\ active /\ clean)
+           /\ (result.write => ~result.rollback /\ result.after + count = free)
+           /\ (~result.write => result.after = free /\ (result.read => result.rollback))
+ASSUME FusedRollback
+
 AdmitBatch(b, group) ==
     /\ group \subseteq BucketBuyers(b)
     /\ \E leader \in group : group = CollectPeers(leader, group \ {leader})

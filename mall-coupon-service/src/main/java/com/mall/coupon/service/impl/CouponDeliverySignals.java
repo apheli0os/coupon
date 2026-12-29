@@ -13,18 +13,20 @@ import org.springframework.stereotype.Component;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 import java.util.function.LongSupplier;
 
 @Component
 @ConditionalOnProperty(name = "mall.coupon.issue.await-delivery", havingValue = "true")
 public final class CouponDeliverySignals {
     private static final String METRIC = "mall.coupon.issue.receipt";
-    private final ConcurrentHashMap<Key, CompletableFuture<CouponClaimReceipt>> waiting = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Key, LongConsumer> waiting = new ConcurrentHashMap<>();
     private final long graceDeadlineMillis;
     private final Semaphore available;
     private final Semaphore graceSlots;
@@ -140,7 +142,8 @@ public final class CouponDeliverySignals {
             return immediate(receipt);
         }
         var result = new CompletableFuture<CouponClaimReceipt>();
-        if (waiting.putIfAbsent(key, result) != null) {
+        LongConsumer notify = observed -> result.complete(CouponClaimReceipt.of(key.claim(), true));
+        if (waiting.putIfAbsent(key, notify) != null) {
             available.release();
             count(duplicate);
             return immediate(receipt);
@@ -151,7 +154,7 @@ public final class CouponDeliverySignals {
             count(extended);
         }
         result.whenComplete((response, failure) -> {
-            waiting.remove(key, result);
+            waiting.remove(key, notify);
             boolean delivered = response != null && response.state() == CouponClaimReceipt.State.DELIVERED;
             if (longer) {
                 graceSlots.release();
@@ -177,6 +180,42 @@ public final class CouponDeliverySignals {
         return result.completeOnTimeout(receipt, longer ? budget : timeoutMillis, TimeUnit.MILLISECONDS);
     }
 
+    Optional<CompletableFuture<CouponClaimReceipt>> awaitPending(long template, long buyer,
+            CouponClaimReceipt receipt, long started, long budgetNanos) {
+        if (receipt.state() != CouponClaimReceipt.State.PENDING || clock.getAsLong() - started >= budgetNanos) {
+            return Optional.empty();
+        }
+        Key key = new Key(template, buyer, Long.parseLong(receipt.claimId()));
+        if (!available.tryAcquire()) {
+            return Optional.empty();
+        }
+        var result = new CompletableFuture<CouponClaimReceipt>();
+        LongConsumer notify = observed -> {
+            if (observed - started > 0) {
+                result.complete(clock.getAsLong() - started < budgetNanos ? CouponClaimReceipt.of(key.claim(), true) : receipt);
+            }
+        };
+        if (waiting.putIfAbsent(key, notify) != null) {
+            available.release();
+            return Optional.empty();
+        }
+        result.whenComplete((response, failure) -> {
+            waiting.remove(key, notify);
+            available.release();
+        });
+        Long observed = confirmedAt.getIfPresent(key);
+        if (observed != null) {
+            notify.accept(observed);
+        }
+        long remaining = budgetNanos - Math.max(0L, clock.getAsLong() - started);
+        if (remaining <= 0) {
+            result.complete(receipt);
+        } else {
+            result.completeOnTimeout(receipt, remaining, TimeUnit.NANOSECONDS);
+        }
+        return Optional.of(result);
+    }
+
     void afterConfirmation(List<CouponIssue> pending, int credited) {
         if (credited != pending.size()) {
             return;
@@ -185,9 +224,9 @@ public final class CouponDeliverySignals {
             var key = new Key(issue.templateId(), issue.userId(), issue.claimId());
             long observed = clock.getAsLong();
             confirmedAt.put(key, observed);
-            var result = waiting.get(key);
-            if (result != null) {
-                result.complete(CouponClaimReceipt.of(issue.claimId(), true));
+            var notify = waiting.get(key);
+            if (notify != null) {
+                notify.accept(observed);
             }
             observeLate(key, observed);
         }

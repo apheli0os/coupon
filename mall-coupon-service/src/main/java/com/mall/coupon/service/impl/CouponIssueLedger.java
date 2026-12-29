@@ -69,11 +69,15 @@ public class CouponIssueLedger {
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
     private boolean combinedBucketView;
+    private boolean fusedBucketPreflight;
     private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
     private Counter preflightFresh;
     private Counter preflightHistory;
     private Counter preflightFailed;
+    private Counter fusedFresh;
+    private Counter fusedHistory;
+    private Counter fusedFallback;
     private Counter batchQuotaHits;
     private CouponIssueShardExecutor admissionReads;
     private volatile CouponTemplateBuckets templateBuckets;
@@ -144,6 +148,12 @@ public class CouponIssueLedger {
                 && environment.getProperty("mall.coupon.issue.combined-preflight", Boolean.class, false);
         combinedBucketView = combinedPreflight
                 && environment.getProperty("mall.coupon.issue.combined-bucket-view", Boolean.class, false);
+        fusedBucketPreflight = combinedBucketView
+                && environment.getProperty("mall.coupon.issue.fused-bucket-preflight", Boolean.class, false);
+        fusedFresh = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "fresh");
+        fusedHistory = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "history");
+        fusedFallback = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "fallback");
+        registry.gauge("mall.coupon.issue.fused.bucket.enabled", this, ledger -> ledger.fusedBucketAvailable() ? 1 : 0);
         registry.gauge("mall.coupon.issue.preflight.enabled", this, ledger -> ledger.preflightAvailable() ? 1 : 0);
     }
 
@@ -201,8 +211,19 @@ public class CouponIssueLedger {
 
     private static final int CONFIRM_BATCH_LIMIT = 256;
 
+    private enum BucketAdmission { RESERVE, FUSED, LOCK }
+
     private static final class RetryLockedAdmission extends RuntimeException {
         private static final long serialVersionUID = 1L;
+        private final boolean history;
+
+        private RetryLockedAdmission() {
+            this(false);
+        }
+
+        private RetryLockedAdmission(boolean history) {
+            this.history = history;
+        }
     }
 
     private static final class ConfirmTicket {
@@ -313,8 +334,11 @@ public class CouponIssueLedger {
         requests.forEach(request -> missing.putIfAbsent(request.identity(), request));
         var outcomes = new HashMap<RequestKey, Outcome>();
         var started = System.nanoTime();
-        var preflight = initialWallet(template, missing, true);
-        if (preflight.isEmpty()) {
+        boolean fused = fusedBucketAvailable() && buckets.isProvisioned(template)
+                && missing.size() == requests.size() && !TransactionSynchronizationManager.isActualTransactionActive()
+                && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
+        var preflight = fused ? Optional.<Map<Long, Long>>empty() : initialWallet(template, missing, true);
+        if (!fused && preflight.isEmpty()) {
             loadExisting(template, missing, outcomes);
         }
         if (!missing.isEmpty()) {
@@ -322,7 +346,7 @@ public class CouponIssueLedger {
                 throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
             }
             try {
-                admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes, preflight, started);
+                admitBucketWithBoundedRetry(template, bucket, buckets, missing, outcomes, preflight, started, fused);
             } catch (RuntimeException failure) {
                 if (outcomes.isEmpty()) {
                     throw failure;
@@ -344,12 +368,16 @@ public class CouponIssueLedger {
 
     private void admitBucketWithBoundedRetry(long template, int bucket, CouponTemplateBuckets buckets,
                                              Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
-                                             Optional<Map<Long, Long>> preflight, long startedNanos) {
+                                             Optional<Map<Long, Long>> preflight, long startedNanos, boolean fused) {
         int holdRetries = 0;
         int rebalanceBudget = buckets.autoRebalanceEnabled() ? buckets.bucketCount() : 0;
         boolean first = true;
+        BucketAdmission next = fused ? BucketAdmission.FUSED : BucketAdmission.RESERVE;
         while (!missing.isEmpty()) {
-            var baseline = first && preflight.isPresent() ? preflight.get() : walletBaseline(template, missing, outcomes);
+            var attempt = next;
+            next = BucketAdmission.RESERVE;
+            Map<Long, Long> baseline = attempt == BucketAdmission.FUSED ? Map.of()
+                    : first && preflight.isPresent() ? preflight.get() : walletBaseline(template, missing, outcomes);
             if (first) {
                 metrics.observeWait("admission_prelock", startedNanos);
                 first = false;
@@ -361,7 +389,10 @@ public class CouponIssueLedger {
                 long started = System.nanoTime();
                 var decisions = new HashMap<RequestKey, Outcome>();
                 try {
-                    int created = commitBucketAdmission(template, bucket, buckets, missing, decisions, baseline, started);
+                    int created = commitBucketAdmission(template, bucket, buckets, missing, decisions, baseline, started, attempt);
+                    if (attempt == BucketAdmission.FUSED) {
+                        recordPreflight(fusedFresh, created);
+                    }
                     metrics.record("accepted", created);
                 } finally {
                     metrics.duration("admission", started);
@@ -388,6 +419,13 @@ public class CouponIssueLedger {
                     missing.remove(key);
                 }
                 return;
+            } catch (RetryLockedAdmission retry) {
+                if (attempt != BucketAdmission.FUSED) {
+                    throw retry;
+                }
+                recordPreflight(retry.history ? fusedHistory : fusedFallback, missing.size());
+                loadExisting(template, missing, outcomes);
+                next = BucketAdmission.LOCK;
             } catch (HoldRefused refused) {
                 metrics.record("admission_split", 1);
                 outcomes.put(refused.request, new Outcome(null, (BizException) refused.getCause()));
@@ -406,18 +444,21 @@ public class CouponIssueLedger {
 
     private int commitBucketAdmission(long template, int bucket, CouponTemplateBuckets buckets,
                                       Map<RequestKey, Request> missing, Map<RequestKey, Outcome> decisions,
-                                      Map<Long, Long> baseline, long startedNanos) {
+                                      Map<Long, Long> baseline, long startedNanos, BucketAdmission attempt) {
         return templateGate.callBucket(template, bucket, () -> {
             if (startedNanos > 0) {
                 metrics.observeWait("admission_gate", startedNanos);
             }
             try {
                 return transactions.commit(() -> admitBucketLocked(
-                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, false));
+                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, attempt));
             } catch (RetryLockedAdmission retry) {
+                if (attempt != BucketAdmission.RESERVE) {
+                    throw retry;
+                }
                 decisions.clear();
                 return transactions.commit(() -> admitBucketLocked(
-                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, true));
+                        template, bucket, buckets, new LinkedHashMap<>(missing), decisions, baseline, BucketAdmission.LOCK));
             }
         });
     }
@@ -441,7 +482,7 @@ public class CouponIssueLedger {
                     single.put(request.identity(), request);
                     var baseline = admissionCounts(template, List.of(request.buyer()));
                     var decisions = new HashMap<RequestKey, Outcome>();
-                    int created = commitBucketAdmission(template, bucket, buckets, single, decisions, baseline, 0L);
+                    int created = commitBucketAdmission(template, bucket, buckets, single, decisions, baseline, 0L, BucketAdmission.RESERVE);
                     Outcome decision = decisions.get(request.identity());
                     if (isSoldOutFailure(decision) && rebalanceBudget > 0
                             && buckets.borrowForBucket(template, bucket, 1) > 0) {
@@ -480,8 +521,9 @@ public class CouponIssueLedger {
 
     private int admitBucketLocked(long template, int bucket, CouponTemplateBuckets buckets,
                                   Map<RequestKey, Request> missing, Map<RequestKey, Outcome> outcomes,
-                                  Map<Long, Long> baseline, boolean lockBucketFirst) {
+                                  Map<Long, Long> baseline, BucketAdmission attempt) {
         int requested = missing.size();
+        boolean lockBucketFirst = attempt == BucketAdmission.LOCK;
         BucketRow bucketRow = null;
         if (lockBucketFirst) {
             bucketRow = buckets.lockBucket(template, bucket);
@@ -494,7 +536,19 @@ public class CouponIssueLedger {
         metrics.observeTransactionTail("admission_locked");
         var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
         boolean direct = preflightAvailable() && missing.keySet().stream().allMatch(key -> externalKey(key.key()));
-        var view = direct && combinedBucketView && !lockBucketFirst ? batchStore.bucketView(template, buyers) : null;
+        CouponIssueBatchStore.BucketView view = null;
+        if (attempt == BucketAdmission.FUSED) {
+            view = batchStore.fusedBucketView(template, buyers);
+            if (view.history() || view.walletHistory()) {
+                recordPreflight(preflightHistory, requested);
+                throw new RetryLockedAdmission(true);
+            }
+            if (view.template() != null) {
+                recordPreflight(preflightFresh, requested);
+            }
+        } else if (direct && combinedBucketView && !lockBucketFirst) {
+            view = batchStore.bucketView(template, buyers);
+        }
         var current = view == null ? templates.findReadOnly(template) : view.template();
         var now = LocalDateTime.now();
         var unavailable = current == null ? ResultCode.COUPON_TEMPLATE_NOT_FOUND : unavailableReason(current, now);
@@ -638,6 +692,10 @@ public class CouponIssueLedger {
 
     boolean preflightAvailable() {
         return combinedPreflight && batchStore != null && batchStore.sharesWallet(wallet);
+    }
+
+    private boolean fusedBucketAvailable() {
+        return fusedBucketPreflight && hasStripedBuckets() && preflightAvailable() && batchStore.singleMysql();
     }
 
     private Optional<Map<Long, Long>> initialWallet(long template, Map<RequestKey, Request> missing, boolean bucket) {

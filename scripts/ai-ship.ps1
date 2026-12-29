@@ -8,7 +8,7 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
-    [ValidateSet('component-pay','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption')][string]$Component,
+    [ValidateSet('component-pay','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-capture-pair','component-capture-reverse','component-notify-pair','component-notify-reverse','component-expedite-pair','component-expedite-reverse','component-quota-pair','component-quota-reverse','component-lanes-pair','component-lanes-reverse','component-pay-poll','component-pay-poll-reverse','component-pay-workers','component-pay-workers-reverse','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption')][string]$Component,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,
@@ -40,10 +40,10 @@ param(
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
-    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '10000')][string]$IssuerTarget = '2000'
+    [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '4500', '10000')][string]$IssuerTarget = '2000'
 )
 
 $ErrorActionPreference = "Stop"
@@ -148,6 +148,10 @@ if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
         $PSBoundParameters.ContainsKey('IssuerBuckets') -or $PSBoundParameters.ContainsKey('IssuerWaitMs'))) {
     throw "Use -MerchantDrain with -BenchmarkOnly and no issuer settings."
 }
+if ($IssuerTarget -eq '4500' -and (-not $BenchmarkOnly -or
+        $IssuerControl -notin @('striped-wake', 'striped-keepalive', 'striped-buffer'))) {
+    throw "The 4500 target is reserved for isolated striped comparisons."
+}
 if ($IssuerControl -eq 'async' -and $IssuerTarget -ne '10000') {
     throw "Async diagnostics require the bounded direct burst."
 }
@@ -157,6 +161,10 @@ if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -noti
 }
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
+}
+if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse') -and
+        ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256')) {
+    throw "Striped comparisons require two buckets, 64x256 and a 12 ms wait."
 }
 if ($IssuerControl -in @('first', 'first-session') -and ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12')) {
     throw "A first request comparison requires two buckets and a 12 ms wait."

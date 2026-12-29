@@ -13,6 +13,9 @@ import com.mall.coupon.service.CouponService;
 import com.mall.coupon.service.impl.CouponIssueExpediteService;
 import com.mall.coupon.service.impl.CouponIssueRequests;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -80,14 +83,20 @@ public class CouponController {
         return R.ok(requests.lookup(templateId, key));
     }
 
+    @ApiResponse(responseCode = "200", content = @Content(schema = @Schema(implementation = CouponReceiptResponse.class)))
     @PostMapping(value = "/claim/{templateId}/expedite", params = "preferReceipt=true")
-    public R<CouponClaimReceipt> expediteIfPending(@PathVariable Long templateId,
+    public Object expediteIfPending(@PathVariable Long templateId,
             @RequestParam("orderId") String orderId,
             @RequestHeader("Idempotency-Key") String key) {
         if (expediteService == null) {
             throw new BizException(ResultCode.SYSTEM_ERROR);
         }
-        return R.ok(expediteService.expediteIfPending(templateId, key, orderId));
+        var receipt = expediteService.expediteIfPendingAsync(templateId, key, orderId);
+        return receipt.isDone() ? R.ok(receipt.getNow(null)) : receipt.thenApply(R::ok);
+    }
+
+    static final class CouponReceiptResponse extends R<CouponClaimReceipt> {
+        private static final long serialVersionUID = 1L;
     }
 
     @PostMapping("/claim/{templateId}/expedite")

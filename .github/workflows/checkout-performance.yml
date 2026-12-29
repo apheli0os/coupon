@@ -8,6 +8,7 @@ on:
       - 'perf/chain/cloud*'
       - 'perf/chain/CheckoutProfile.java'
       - 'perf/chain/CheckoutLagProbe.java'
+      - 'perf/chain/IssuerConnectorProbe.java'
       - 'perf/chain/steady-state*'
       - 'monitoring/grafana/dashboards/mall-order-chain.json'
       - 'scripts/check_dashboard.py'
@@ -16,7 +17,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       issuer_wait_ms:
@@ -26,7 +27,7 @@ on:
         required: false
       issuer_control:
         type: choice
-        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'async']
+        options: ['none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'async']
         default: 'none'
         required: false
       issuer_buckets:
@@ -41,7 +42,7 @@ on:
         required: false
       issuer_target:
         type: choice
-        options: ['1600', '2000', '2250', '2500', '3000', '4000', '10000']
+        options: ['1600', '2000', '2250', '2500', '3000', '4000', '4500', '10000']
         default: '2000'
         required: false
 
@@ -49,7 +50,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ (startsWith(inputs.mode, 'component-') || inputs.mode == 'merchant-drain') && inputs.mode || inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ (startsWith(inputs.mode, 'component-') || inputs.mode == 'merchant-drain') && inputs.mode || inputs.mode == 'claims-fast' && inputs.issuer_control == 'async' && 'async-burst' || inputs.mode == 'claims-fast' && startsWith(inputs.issuer_control, 'striped-') && inputs.issuer_control || 'checkout' }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -73,13 +74,13 @@ jobs:
             '[{"mode":"component-redemption","lanes":1}]' ||
             inputs.mode == 'component-recovery' &&
             '[{"mode":"component-recovery","lanes":1}]' ||
-            (inputs.mode == 'component-stages' || inputs.mode == 'component-existing' || inputs.mode == 'component-instant' || inputs.mode == 'component-delivery') &&
+            (inputs.mode == 'component-stages' || inputs.mode == 'component-existing' || inputs.mode == 'component-instant' || inputs.mode == 'component-delivery' || inputs.mode == 'component-capture-pair' || inputs.mode == 'component-capture-reverse' || inputs.mode == 'component-notify-pair' || inputs.mode == 'component-notify-reverse' || inputs.mode == 'component-expedite-pair' || inputs.mode == 'component-expedite-reverse' || inputs.mode == 'component-quota-pair' || inputs.mode == 'component-quota-reverse' || inputs.mode == 'component-lanes-pair' || inputs.mode == 'component-lanes-reverse') &&
             '[{"mode":"component-wallet","lanes":1}]' ||
             (inputs.mode == 'component-create' || inputs.mode == 'component-plain' || inputs.mode == 'component-poll' || inputs.mode == 'component-poll-reverse') &&
             '[{"mode":"component-orders","lanes":1}]' ||
             inputs.mode == 'component-green' &&
             '[{"mode":"component-green","lanes":1}]' ||
-            inputs.mode == 'component-pay' &&
+            (inputs.mode == 'component-pay' || inputs.mode == 'component-pay-poll' || inputs.mode == 'component-pay-poll-reverse' || inputs.mode == 'component-pay-workers' || inputs.mode == 'component-pay-workers-reverse') &&
             '[{"mode":"component-pay","lanes":1}]' ||
             inputs.mode == 'merchant-drain' &&
             '[{"mode":"merchant-drain","lanes":1}]' ||
@@ -169,7 +170,7 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.mode == 'checkout-charges' && 85 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
+    timeout-minutes: ${{ (startsWith(inputs.mode, 'component-capture-') || startsWith(inputs.mode, 'component-notify-') || startsWith(inputs.mode, 'component-expedite-') || startsWith(inputs.mode, 'component-quota-') || startsWith(inputs.mode, 'component-lanes-')) && 90 || inputs.mode == 'checkout-charges' && 85 || startsWith(inputs.issuer_control, 'striped-') && 45 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
       SUITE: ${{ inputs.mode }}
@@ -205,6 +206,14 @@ jobs:
           DIRECT_FIRST: ${{ matrix.first }}
           DIRECT_LAST: ${{ matrix.last }}
         run: |
+          if [ "$ISSUER_TARGET" = 4500 ]; then
+            test "$MODE" = claims-fast
+            case "$ISSUER_CONTROL" in
+              striped-wake|striped-keepalive|striped-buffer) ;;
+              *) exit 2 ;;
+            esac
+            test "$ISSUER_BUCKETS:$ISSUER_PROFILE:$ISSUER_WAIT_MS" = 2:64x256:12
+          fi
           if [ "$SUITE" = wallet-checks ]; then
             test "$ISSUER_CONTROL:$ISSUER_TARGET:$ISSUER_WAIT_MS:$ISSUER_PROFILE:$ISSUER_BUCKETS" = wallet:1600:12:64x256:2
           fi
@@ -430,7 +439,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Measure reference on a fresh stack on the same runner
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session' || inputs.issuer_control == 'striped-wake' || inputs.issuer_control == 'striped-keepalive' || inputs.issuer_control == 'striped-buffer' || inputs.issuer_control == 'striped-fused' || inputs.issuer_control == 'striped-fused-reverse') }}
         env:
           CHECKOUT_SECOND_STACK: 'true'
           ISSUER_TARGET: ${{ inputs.issuer_target }}
@@ -447,7 +456,7 @@ jobs:
           python3 -B perf/chain/check_issuer_pair.py before
           python3 -B perf/chain/cloud_issuer_threads.py --threads "${ISSUER_PROFILE#*x}" --fast-batch "${ISSUER_PROFILE%x*}" --fast-target "$ISSUER_TARGET" --fast-wait-ms "$ISSUER_WAIT_MS"
       - name: Check and publish reference evidence
-        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
+        if: ${{ !cancelled() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session' || inputs.issuer_control == 'striped-wake' || inputs.issuer_control == 'striped-keepalive' || inputs.issuer_control == 'striped-buffer' || inputs.issuer_control == 'striped-fused' || inputs.issuer_control == 'striped-fused-reverse') }}
         env:
           ISSUER_TARGET: ${{ inputs.issuer_target }}
           ISSUER_BUCKETS: ${{ inputs.issuer_buckets || '1' }}
@@ -456,7 +465,7 @@ jobs:
           ISSUER_WAIT_MS: ${{ inputs.issuer_wait_ms || '0' }}
         run: python3 -B perf/chain/check_issuer_pair.py after
       - name: Store separate reference
-        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session') }}
+        if: ${{ always() && matrix.mode == 'claims-fast' && (inputs.issuer_control == 'wake' || inputs.issuer_control == 'redo' || inputs.issuer_control == 'heap' || inputs.issuer_control == 'compression' || inputs.issuer_control == 'buckets' || inputs.issuer_control == 'blocks' || inputs.issuer_control == 'producer' || inputs.issuer_control == 'view' || inputs.issuer_control == 'width' || inputs.issuer_control == 'revocation' || inputs.issuer_control == 'templates' || inputs.issuer_control == 'wallet' || inputs.issuer_control == 'session' || inputs.issuer_control == 'first' || inputs.issuer_control == 'first-session' || inputs.issuer_control == 'striped-wake' || inputs.issuer_control == 'striped-keepalive' || inputs.issuer_control == 'striped-buffer' || inputs.issuer_control == 'striped-fused' || inputs.issuer_control == 'striped-fused-reverse') }}
         uses: actions/upload-artifact@v6
         with:
           name: checkout-reference-${{ inputs.issuer_target }}-${{ github.run_attempt }}
@@ -506,6 +515,8 @@ jobs:
         run: |
           node --test perf/chain/cloud-component.test.cjs perf/chain/cloud-checkout.test.cjs perf/chain/steady-state.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_component.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_capture_trace.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_background.py
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-order-service -am -Dskip.ut=true -Djacoco.skip=true package
           python3 -B perf/chain/cloud_component.py
           CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_component.py
@@ -573,6 +584,7 @@ jobs:
         run: |
           node --test perf/chain/cloud-wallet.test.cjs perf/chain/cloud-component.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet.py
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_layout_trial.py
           python3 -B perf/chain/cloud_wallet.py
       - name: Exercise pending coupon delivery on the direct checkout path
         if: matrix.mode == 'component-green' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'

@@ -1698,9 +1698,18 @@ def probe_plan(mode):
 def recovery_identities(row, matched, receipts, unconfirmed):
     client = {tuple(map(str, record)) for record in receipts}
     late = set(matched) - client
-    known = {(str(user), order, coupon) for user, order, coupon in unconfirmed}
-    require(len(known) == len(unconfirmed) and all(record[:3] in known for record in late),
+    require(all(isinstance(attempt, list) and len(attempt) in (3, 4)
+                and (len(attempt) == 3 or attempt[3] == 'CAPTURED') for attempt in unconfirmed),
+            'Unexpected client payment milestone')
+    known = {tuple(map(str, attempt[:3])) for attempt in unconfirmed}
+    captured = {tuple(map(str, attempt[:3])) for attempt in unconfirmed if len(attempt) == 4}
+    posted = {record[:3] for record in late}
+    require(len(known) == len(unconfirmed) and posted <= known
+            and all(len({identity[k] for identity in known}) == len(known) for k in range(3))
+            and not any({record[k] for record in client} & {identity[k] for identity in known} for k in range(3)),
             'Posted payment lacks a matching client attempt')
+    require(captured <= posted and len(captured) == row.get('captured', row['paid']) - row['paid'],
+            'Captured receipt lacks the same posted order')
     if row['kind'] == 'single' and not late:
         require(len(client) == 1, 'Missing single order for receipt replay')
         late = client
@@ -1740,6 +1749,8 @@ def reconcile_postings(row, matched, receipts):
             and all(row['first'] <= int(v[0]) < row['first'] + row['planned'] for v in matched)):
         return False
     row['posted_without_client_confirmation'] = len(matched) - row['paid']
+    row['posted_without_capture_receipt'] = len(matched) - row['captured']
+    row['captured_without_posting_observation'] = row['captured'] - row['paid']
     return True
 
 
@@ -1769,6 +1780,8 @@ def stage_summary(row):
                 late=row['late'], dropped=row['dropped'], posted=row.get('verified_payments'),
                 paid=row['paid'], expired=row.get('expiry_confirmed', False),
                 posted_without_confirmation=row.get('posted_without_client_confirmation'),
+                posted_without_capture_receipt=row.get('posted_without_capture_receipt'),
+                captured_without_posting_observation=row.get('captured_without_posting_observation'),
                 settlement_states=row.get('settlement_states'),
                 result_503=row.get('result_503'), recovery=row.get('recovery'), creation_groups=row.get('creation_groups'),
                 delivery_groups=row.get('delivery_groups'),

@@ -19,9 +19,10 @@ VARIABLES
   wallet,
   evicted,
   credited,
-  lastRejection
+  lastRejection,
+  reservation
 
-vars == <<
+workVars == <<
   issueState,
   recoveryLeased,
   quarantined,
@@ -40,6 +41,8 @@ vars == <<
   lastRejection
 >>
 
+vars == <<workVars, reservation>>
+
 Init ==
   /\ issueState = "PENDING"
   /\ recoveryLeased = FALSE
@@ -57,6 +60,7 @@ Init ==
   /\ evicted = FALSE
   /\ credited = 0
   /\ lastRejection = "NONE"
+  /\ reservation = "FREE"
 
 RecoveryLease ==
   /\ issueState = "PENDING"
@@ -178,11 +182,57 @@ QueuePending(preferReceipt, enabled, full) ==
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
                  leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
+ReserveCandidate ==
+  /\ issueState = "PENDING"
+  /\ ~quarantined /\ ~clockDeferred /\ ~recoveryLeased /\ ~inFlight
+
+ReserveBeforeValidation ==
+  /\ ReserveCandidate /\ reservation = "FREE"
+  /\ reservation' = "VALIDATING"
+  /\ UNCHANGED workVars
+
+ValidateOrder ==
+  /\ reservation = "VALIDATING"
+  /\ reservation' = "VALIDATED"
+  /\ UNCHANGED workVars
+
+RejectOrJoin ==
+  /\ reservation \in {"VALIDATING", "VALIDATED"}
+  /\ reservation' = "FREE"
+  /\ UNCHANGED workVars
+
+SubmitReserved ==
+  /\ reservation = "VALIDATED"
+  /\ ExpediteStart
+  /\ reservation' = "WORKER"
+
+ReservePending(preferReceipt, enabled, full) ==
+  /\ preferReceipt /\ enabled /\ full /\ ReserveCandidate
+  /\ lastRejection' = "RESERVE_PENDING"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
+                 leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
 ExpediteRejectWorkerQueue ==
   /\ issueState = "PENDING"
   /\ budgetUsed = MaxBudget
   /\ lastRejection' = "WORKER_QUEUE"
   /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive, leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
+SignalCandidates == {"READ_PENDING", "QUEUE_PENDING", "RESERVE_PENDING", "WORKER_QUEUE"}
+SignalOutcomes == {"SIGNAL_WAIT", "SIGNAL_HIT", "SIGNAL_PENDING"}
+
+ObservePending(preferReceipt, enabled, room, remaining) ==
+  /\ lastRejection \in SignalCandidates
+  /\ preferReceipt /\ enabled
+  /\ lastRejection' = IF room /\ remaining THEN "SIGNAL_WAIT" ELSE "SIGNAL_PENDING"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
+                 leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+
+FinishObservation(localCredit, inTime) ==
+  /\ lastRejection = "SIGNAL_WAIT"
+  /\ lastRejection' = IF issueState = "DELIVERED" /\ localCredit /\ inTime THEN "SIGNAL_HIT" ELSE "SIGNAL_PENDING"
+  /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
+                 leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
 
 ExpediteTimeout ==
   /\ inFlight
@@ -342,7 +392,7 @@ KafkaReplayAfterDelivered ==
   /\ evicted
   /\ UNCHANGED vars
 
-Next ==
+WorkStep ==
   \/ RecoveryLease
   \/ RecoveryExpire
   \/ RecoveryQuarantine
@@ -358,7 +408,10 @@ Next ==
   \/ ExpediteRejectEntryPermit
   \/ ReadOnlyFallback
   \/ \E prefer, enabled, full \in BOOLEAN : QueuePending(prefer, enabled, full)
+  \/ \E prefer, enabled, full \in BOOLEAN : ReservePending(prefer, enabled, full)
   \/ ExpediteRejectWorkerQueue
+  \/ \E prefer, enabled, room, remaining \in BOOLEAN : ObservePending(prefer, enabled, room, remaining)
+  \/ \E local, inTime \in BOOLEAN : FinishObservation(local, inTime)
   \/ ExpediteTimeout
   \/ ExpediteWaitDefer
   \/ ExpediteMaterialize
@@ -375,9 +428,18 @@ Next ==
   \/ KafkaConfirm
   \/ KafkaReplayAfterDelivered
 
+Next ==
+  \/ ReserveBeforeValidation
+  \/ ValidateOrder
+  \/ RejectOrJoin
+  \/ SubmitReserved
+  \/ /\ WorkStep
+     /\ reservation' = IF reservation = "WORKER" /\ ~inFlight' THEN "FREE" ELSE reservation
+
 Spec == Init /\ [][Next]_vars
 
 TypeOk ==
+  /\ reservation \in {"FREE", "VALIDATING", "VALIDATED", "WORKER"}
   /\ issueState \in {"PENDING", "DELIVERED"}
   /\ recoveryLeased \in BOOLEAN
   /\ quarantined \in BOOLEAN
@@ -393,7 +455,7 @@ TypeOk ==
   /\ wallet \in BOOLEAN
   /\ evicted \in BOOLEAN
   /\ credited \in 0..2
-  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "WORKER_QUEUE", "READ_HIT", "READ_PENDING", "QUEUE_PENDING"}
+  /\ lastRejection \in {"NONE", "ENTRY_PERMIT", "READ_HIT"} \cup SignalCandidates \cup SignalOutcomes
 
 DeliveredAtMostOnce == credited <= 1
 
@@ -401,8 +463,29 @@ DeliveredMatchesState == (issueState = "DELIVERED") = (credited = 1)
 
 DeliveredImpliesMaterialized == (issueState = "DELIVERED") => (wallet /\ evicted)
 ReceiptHitRequiresCredit == issueState = "DELIVERED" => (credited = 1 /\ ~ENABLED ExpediteStart)
-ReadHitIsCommitted == lastRejection = "READ_HIT" => (credited = 1 /\ wallet /\ evicted)
-LookupCannotIssue == [][(ReadOnlyFallback \/ QueuePending(TRUE, TRUE, TRUE)) => UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>]_vars
+ReadHitIsCommitted == lastRejection \in {"READ_HIT", "SIGNAL_HIT"} => (credited = 1 /\ wallet /\ evicted)
+LookupCannotIssue == [][
+  (ReadOnlyFallback \/ QueuePending(TRUE, TRUE, TRUE) \/ ReservePending(TRUE, TRUE, TRUE)) =>
+    UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>
+]_vars
+
+ReservationOwnsWork == reservation = "WORKER" => inFlight /\ budgetUsed = 1
+
+ReservationLifecycle == [][
+  /\ (reservation # "WORKER" /\ reservation' = "WORKER" =>
+        reservation = "VALIDATED" /\ ~inFlight /\ inFlight')
+  /\ (reservation = "WORKER" => reservation' = IF inFlight' THEN "WORKER" ELSE "FREE")
+  /\ (reservation # reservation' /\ reservation # "WORKER" /\ reservation' # "WORKER" => UNCHANGED workVars)
+  /\ (lastRejection # lastRejection' /\ lastRejection' = "RESERVE_PENDING" => UNCHANGED reservation)
+]_vars
+
+SignalIsReadOnly == [][
+  (lastRejection # lastRejection' /\ lastRejection' \in SignalOutcomes) =>
+    /\ (lastRejection' = "SIGNAL_WAIT" => lastRejection \in SignalCandidates)
+    /\ (lastRejection' = "SIGNAL_HIT" => lastRejection = "SIGNAL_WAIT" /\ issueState = "DELIVERED")
+    /\ UNCHANGED <<issueState, recoveryLeased, quarantined, clockDeferred, expediteLeased, otherLeaseActive,
+                   leaseOwned, inFlight, waiters, timedOut, waitDeferred, budgetUsed, wallet, evicted, credited>>
+]_vars
 
 NoLeaseOverlap ==
   /\ ~(recoveryLeased /\ expediteLeased)

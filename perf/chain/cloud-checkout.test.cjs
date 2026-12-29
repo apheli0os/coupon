@@ -179,6 +179,20 @@ function mockPayment(merchantStatus, change = {}) {
   };
 }
 
+test('a failed merchant read preserves a valid charge receipt but a missing charge response cannot create one', async () => {
+  let captured = 0;
+  const post = async label => {
+    if (label === 'pay') return { orderId: '11', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' };
+    assert.equal(label, 'payment_lookup');
+    throw new Error('lookup_timeout');
+  };
+  await assert.rejects(payBound(post, '11', '88', () => captured++, true), /lookup_timeout/);
+  assert.equal(captured, 1);
+  await assert.rejects(payBound(async () => { throw new Error('pay_timeout'); },
+    '11', '88', () => captured++, true), /pay_timeout/);
+  assert.equal(captured, 1);
+});
+
 test('unconfirmed payment recovery only reads the original owned paid order and merchant ledger', async () => {
   const owner = { orderId: '11', userId: '510000001', status: 1, couponId: '88', payAmount: 0.9 };
   const ledger = await mockPayment('PAID')('payment_lookup');

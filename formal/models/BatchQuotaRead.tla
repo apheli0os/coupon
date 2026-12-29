@@ -98,6 +98,23 @@ BucketViewSafety ==
         IN /\ read = BucketRows(users)
            /\ (~hit => \A b \in users : Matching(b) = {} /\ MaxOrdinal(Owned(b)) = 0)
            /\ (hit => \A b \in users : Owned(b) # {} => Selected(b))
+FusedView(users) ==
+    [history |-> \E id \in issued : Owner(id) \in users,
+     priorWallet |-> \E b \in users : wallet[b] > 0]
+FusedBucketSafety ==
+    locked => \A users \in SUBSET Buyers :
+        LET view == FusedView(users)
+            fresh == ~view.history /\ ~view.priorWallet
+        IN /\ (fresh <=> \A b \in users : wallet[b] = 0 /\ Owned(b) = {})
+           /\ \A b \in users :
+               LET replay == IF fresh THEN {} ELSE CombinedReplay(b)
+                   position == IF fresh THEN 0 ELSE Bigger(wallet[b], CombinedLast(b))
+               IN /\ replay = Matching(b)
+                  /\ position = Bigger(wallet[b], MaxOrdinal(Owned(b)))
+                  /\ \A remaining \in 0..3 :
+                       LET answer == IF replay # {} THEN "reuse" ELSE IF remaining = 0 THEN "sold" ELSE
+                                     IF position >= 2 THEN "limited" ELSE "create"
+                       IN answer = Decision(b, Matching(b), MaxOrdinal(Owned(b)), remaining)
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked

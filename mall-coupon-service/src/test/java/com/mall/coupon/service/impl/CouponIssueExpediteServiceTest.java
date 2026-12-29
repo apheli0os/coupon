@@ -23,6 +23,7 @@ import io.micrometer.core.instrument.Timer;
 import io.micrometer.core.instrument.distribution.DistributionStatisticConfig;
 import io.micrometer.core.instrument.distribution.pause.PauseDetector;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -41,6 +42,7 @@ import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,8 +65,10 @@ import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class CouponIssueExpediteServiceTest {
@@ -73,6 +77,7 @@ class CouponIssueExpediteServiceTest {
     private static final long CLAIM_ID = 1_820_000_000_000_000_123L;
     private static final long MERCHANT_ID = 77L;
     private static final String KEY = "req-key-1";
+    private static final String OTHER_KEY = "req-key-2";
     private static final String ORDER_ID = "ORD20261220001";
     private static final String OTHER_ORDER_ID = "ORD20261220002";
 
@@ -176,6 +181,32 @@ class CouponIssueExpediteServiceTest {
         return registry.get(CouponIssueExpediteService.OPERATIONS_METRIC).tag("outcome", outcome).counter().count();
     }
 
+    private double reserveGauge(String name) {
+        return registry.get(CouponIssueExpediteService.RESERVE_METRIC + "." + name).gauge().value();
+    }
+
+    private void reserveSingleWorker(long waitMs) {
+        service.close();
+        registry.clear();
+        service = newService(true, 1, 1, 5000L, 8, waitMs);
+        service.setReserveBeforeValidation(true);
+        service.setPreferPendingOnFullQueue(true);
+        assertEquals(1, reserveGauge("enabled"));
+        assertEquals(1, reserveGauge("capacity"));
+    }
+
+    private ExpediteState stubOtherPending() {
+        var other = new ExpediteState(CLAIM_ID + 1, TEMPLATE_ID, BUYER_ID, MERCHANT_ID, OTHER_KEY, 1L, "{}",
+                "trace-2", 0, false, false, false, false);
+        var message = validSnapshot();
+        message.setId(other.claimId());
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, OTHER_KEY)).thenReturn(other);
+        when(snapshots.decode(other.issue())).thenReturn(message);
+        when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID)).thenReturn(R.ok(order(
+                OTHER_ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        return other;
+    }
+
     private double rejectionCounter(String reason) {
         return registry.get(CouponIssueExpediteService.REJECTIONS_METRIC).tag("reason", reason).counter().count();
     }
@@ -193,6 +224,243 @@ class CouponIssueExpediteServiceTest {
     }
 
     @Test
+    void reservationIsOptInAndNeverChangesStrictOrAlreadyDeliveredRequests() throws Exception {
+        var setter = CouponIssueExpediteService.class.getDeclaredMethod("setReserveBeforeValidation", boolean.class);
+        assertEquals("${mall.coupon.issue.expedite.reserve-before-validation:false}", setter.getAnnotation(Value.class).value());
+        assertEquals(0, reserveGauge("enabled"));
+        assertEquals(2, reserveGauge("capacity"));
+        var pending = state(false, false, false, false, 0);
+        stubValidPrerequisites(pending);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(pending.issue())).thenReturn(true);
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID));
+        service.setReserveBeforeValidation(true);
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(state(true, false, false, false, 0));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID));
+        verify(orderFeignClient, times(2)).getOrder(ORDER_ID, BUYER_ID);
+        verify(delivery, times(2)).expediteLeased(pending.issue());
+        assertEquals(0, counter("reserve_attempt"));
+        assertEquals(0, counter("reserve_started"));
+        assertEquals(0, reserveGauge("held"));
+    }
+
+    @Test
+    void busyValidationReturnsOnlyAVerifiedPendingReceiptWithoutStartingAnotherOrderRead() throws Exception {
+        reserveSingleWorker(5000);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var other = stubOtherPending();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return R.ok(order(ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+        });
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenReturn(true);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(1, reserveGauge("held"));
+            assertEquals(0, service.inFlightCount());
+            when(issues.expediteState(TEMPLATE_ID, BUYER_ID, "wrong")).thenReturn(other);
+            assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                    assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, "wrong", OTHER_ORDER_ID)).getCode());
+            assertEquals(CouponClaimReceipt.of(other.claimId(), false), service.expediteIfPending(TEMPLATE_ID, OTHER_KEY, OTHER_ORDER_ID));
+            verify(snapshots).decode(other.issue());
+            assertEquals(0, counter("queue_pending"));
+            assertEquals(0, counter("rejected"));
+            assertEquals(1, counter("reserve_pending"));
+            assertEquals(0, counter("reserve_started"));
+            when(snapshots.decode(other.issue())).thenReturn(validSnapshot());
+            assertEquals(ResultCode.SYSTEM_ERROR.getCode(),
+                    assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, OTHER_KEY, OTHER_ORDER_ID)).getCode());
+            assertEquals(2, counter("reserve_attempt"));
+            verify(orderFeignClient, never()).getOrder(OTHER_ORDER_ID, BUYER_ID);
+            verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+            assertEquals(1, counter("reserve_started"));
+            assertEquals(1, counter("reserve_released"));
+            assertEquals(0, reserveGauge("held"));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void rejectionAndFailuresBeforeOrDuringExecutionReturnExactlyOneReservation() {
+        reserveSingleWorker(5000);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID))
+                .thenThrow(new DataAccessResourceFailureException("unavailable"))
+                .thenReturn(R.ok(order(ORDER_ID, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")))
+                .thenReturn(R.ok(order(ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
+        for (var code : List.of(ResultCode.SYSTEM_ERROR, ResultCode.NOT_FOUND)) {
+            assertEquals(code.getCode(), assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID)).getCode());
+            assertEquals(0, reserveGauge("held"));
+        }
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenThrow(new DataAccessResourceFailureException("uncertain"));
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(new ReceiptStatus(CLAIM_ID, false));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID));
+        verify(issues).releaseExpediteLease(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0, 2);
+        service.close();
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID));
+        assertEquals(1, rejectionCounter("worker_queue"));
+        assertEquals(4, counter("reserve_attempt"));
+        assertEquals(4, counter("reserve_released"));
+        assertEquals(1, counter("reserve_started"));
+        assertEquals(0, counter("reserve_pending"));
+        assertEquals(0, reserveGauge("held"));
+        assertEquals(0, service.inFlightCount());
+        assertEquals(0, service.entryInFlightCount());
+    }
+
+    @Test
+    void racingValidationsForOneClaimReleaseTheUnusedSlotBeforeJoiningTheSameWorker() throws Exception {
+        service.setReserveBeforeValidation(true);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var validations = new CyclicBarrier(2);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        for (var id : List.of(ORDER_ID, OTHER_ORDER_ID)) {
+            when(orderFeignClient.getOrder(id, BUYER_ID)).thenAnswer(call -> {
+                validations.await(5, TimeUnit.SECONDS);
+                return R.ok(order(id, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+            });
+        }
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID)));
+            var other = pool.submit(() -> runAsBuyer(() -> service.expediteIfPending(TEMPLATE_ID, KEY, OTHER_ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> counter("coalesced") == 1);
+            assertEquals(2, counter("reserve_attempt"));
+            assertEquals(1, counter("reserve_released"));
+            assertEquals(1, reserveGauge("held"));
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), other.get(5, TimeUnit.SECONDS));
+            verify(delivery).expediteLeased(current.issue());
+            assertEquals(1, counter("reserve_started"));
+            assertEquals(2, counter("reserve_released"));
+            assertEquals(0, reserveGauge("held"));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void timedOutReservationStaysWithTheWorkerAndLateJoinCannotStartAnotherDelivery() throws Exception {
+        reserveSingleWorker(80);
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var other = stubOtherPending();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(delivery.expediteLeased(current.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        try {
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), service.expediteIfPending(TEMPLATE_ID, KEY, ORDER_ID));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            assertEquals(1, counter("wait_deferred"));
+            assertEquals(0, counter("reserve_released"));
+            assertEquals(1, reserveGauge("held"));
+            assertEquals(CouponClaimReceipt.of(other.claimId(), false), service.expediteIfPending(TEMPLATE_ID, OTHER_KEY, OTHER_ORDER_ID));
+            assertEquals(1, counter("reserve_pending"));
+            when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID))
+                    .thenReturn(R.ok(order(OTHER_ORDER_ID, BUYER_ID, 1, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")))
+                    .thenAnswer(call -> {
+                        release.countDown();
+                        awaitTimerCount("worker", 1);
+                        return R.ok(order(OTHER_ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+                    });
+            assertEquals(ResultCode.ORDER_STATUS_INVALID.getCode(),
+                    assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, KEY, OTHER_ORDER_ID)).getCode());
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expediteIfPending(TEMPLATE_ID, KEY, OTHER_ORDER_ID));
+            verify(delivery).expediteLeased(current.issue());
+            verify(orderFeignClient, times(2)).getOrder(OTHER_ORDER_ID, BUYER_ID);
+            assertEquals(1, counter("coalesced"));
+            assertEquals(2, counter("reserve_attempt"));
+            assertEquals(1, counter("reserve_started"));
+            assertEquals(1, counter("reserve_released"));
+            assertEquals(0, reserveGauge("held"));
+            assertEquals(0, service.inFlightCount());
+        } finally {
+            release.countDown();
+            awaitTimerCount("worker", 1);
+        }
+    }
+
+    @Test
+    void cancellingCallerAndClosingPoolStillDrainAnAcceptedReservedTaskExactlyOnce() throws Exception {
+        reserveSingleWorker(5000);
+        var strict = state(false, false, false, false, 0);
+        stubValidPrerequisites(strict);
+        var other = stubOtherPending();
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, KEY, CLAIM_ID, 0)).thenReturn(1);
+        when(issues.leaseForExpedite(TEMPLATE_ID, BUYER_ID, OTHER_KEY, other.claimId(), 0)).thenReturn(1);
+        when(delivery.expediteLeased(strict.issue())).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return true;
+        });
+        when(delivery.expediteLeased(other.issue())).thenAnswer(call -> {
+            assertEquals(1, reserveGauge("held"));
+            return true;
+        });
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var first = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var queued = pool.submit(() -> runAsBuyer(() -> service.expediteIfPending(TEMPLATE_ID, OTHER_KEY, OTHER_ORDER_ID)));
+            org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> service.queuedCount() == 1);
+            assertTrue(queued.cancel(true));
+            org.awaitility.Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() -> service.entryInFlightCount() == 1);
+            service.close();
+            assertEquals(1, reserveGauge("held"));
+            assertEquals(0, counter("reserve_started"));
+            assertEquals(0, counter("reserve_released"));
+            release.countDown();
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), first.get(5, TimeUnit.SECONDS));
+            awaitTimerCount("worker", 2);
+            verify(delivery).expediteLeased(other.issue());
+            assertEquals(1, counter("reserve_started"));
+            assertEquals(1, counter("reserve_released"));
+            assertEquals(0, reserveGauge("held"));
+            assertEquals(0, service.inFlightCount());
+            assertEquals(0, service.entryInFlightCount());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void springSelectsReceiptShortcutOnlyOnExplicitOptIn() throws Exception {
         var controller = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
         var mvc = MockMvcBuilders.standaloneSetup(controller).build();
@@ -200,7 +468,7 @@ class CouponIssueExpediteServiceTest {
         String url = "/api/coupon/claim/{id}/expedite";
         mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID)
                         .param("preferReceipt", "true").header("Idempotency-Key", KEY))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
+                .andExpect(request().asyncNotStarted()).andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
         verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
         mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID).header("Idempotency-Key", KEY))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.state").value("DELIVERED"));
@@ -211,7 +479,8 @@ class CouponIssueExpediteServiceTest {
     void receiptPreferenceReturnsOnlyOwnedDeliveryWithoutOrderOrTemplateLookup() {
         var controller = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
         when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(state(true, false, false, false, 0));
-        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), controller.expediteIfPending(TEMPLATE_ID, ORDER_ID, KEY).getData());
+        var reply = (R<?>) controller.expediteIfPending(TEMPLATE_ID, ORDER_ID, KEY);
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), reply.getData());
         assertEquals(1.0, counter("receipt_hit"));
         when(issues.expediteState(TEMPLATE_ID, BUYER_ID, "other")).thenReturn(state(true, false, false, false, 0));
         assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
@@ -251,6 +520,9 @@ class CouponIssueExpediteServiceTest {
         assertEquals("${mall.coupon.issue.expedite.delivery-wait-ms:120}",
                 expediteParams[10].getAnnotation(Value.class).value());
         var method = CouponController.class.getMethod("expedite", Long.class, String.class, String.class);
+        var preferred = CouponController.class.getMethod("expediteIfPending", Long.class, String.class, String.class);
+        var schema = preferred.getAnnotation(ApiResponse.class).content()[0].schema().implementation();
+        assertEquals(method.getGenericReturnType(), schema.getGenericSuperclass());
         var post = method.getAnnotation(PostMapping.class);
         assertEquals("/claim/{templateId}/expedite", post.value()[0]);
         assertEquals("orderId", method.getParameters()[1].getAnnotation(RequestParam.class).value());
@@ -321,6 +593,160 @@ class CouponIssueExpediteServiceTest {
             workers.shutdownNow();
             assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    void pendingReadOnlyFallbackReleasesPermitAndNeverLooksUpAnotherOrderOrWrites() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 5000L, 1);
+        var signals = new CouponDeliverySignals(registry, 2, 5000L);
+        service.bindPendingSignals(signals, true);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        when(issues.templateSummary(TEMPLATE_ID)).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(release.await(5, TimeUnit.SECONDS));
+            return null;
+        });
+        when(issues.receiptStatus(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(new ReceiptStatus(CLAIM_ID, false));
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var leader = pool.submit(() -> runAsBuyer(() -> service.expedite(TEMPLATE_ID, KEY, ORDER_ID)));
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            var waiting = service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID);
+            assertFalse(waiting.isDone());
+            var duplicate = service.expediteIfPendingAsync(TEMPLATE_ID, KEY, OTHER_ORDER_ID);
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, false), duplicate.getNow(null));
+            assertEquals(2, counter("receipt_fallback"));
+            assertEquals(1, counter("signal_wait"));
+            assertEquals(1, counter("signal_skipped"));
+            assertThrows(BizException.class, () -> service.expediteIfPendingAsync(TEMPLATE_ID, "absent", ORDER_ID));
+            assertEquals(1, counter("signal_wait"));
+            signals.afterConfirmation(List.of(state(false, false, false, false, 0).issue()), 1);
+            assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), waiting.getNow(null));
+            assertEquals(1, counter("signal_delivered"));
+            verify(issues, times(2)).receiptStatus(TEMPLATE_ID, BUYER_ID, KEY);
+            verify(issues, never()).expediteState(anyLong(), anyLong(), anyString());
+            verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+            verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+            verify(delivery, never()).expediteLeased(any());
+            release.countDown();
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class, () -> leader.get(2, TimeUnit.SECONDS));
+            assertTrue(failure.getCause() instanceof BizException);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void workerRejectionWaitsAsynchronouslyOnlyOnOptInAndUsesOriginalBuyer() throws Exception {
+        var controller = new CouponController(mock(CouponService.class), mock(CouponIssueRequests.class), service);
+        var mvc = MockMvcBuilders.standaloneSetup(controller).build();
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        service.close();
+        var signals = new CouponDeliverySignals(registry);
+        var active = registry.get(CouponIssueExpediteService.SIGNAL_ENABLED_METRIC).gauge();
+        assertEquals(0, active.value());
+        service.bindPendingSignals(signals, false);
+        assertEquals(0, active.value());
+        String url = "/api/coupon/claim/{id}/expedite";
+        mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID)
+                        .param("preferReceipt", "true").header("Idempotency-Key", KEY))
+                .andExpect(request().asyncNotStarted()).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("PENDING"))
+                .andExpect(jsonPath("$.data.claimId").value(Long.toString(CLAIM_ID)))
+                .andExpect(jsonPath("$.data.userCouponId").value(Long.toString(CLAIM_ID)));
+        service.bindPendingSignals(signals, true);
+        assertEquals(1, active.value());
+        mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID).header("Idempotency-Key", KEY))
+                .andExpect(request().asyncNotStarted()).andExpect(jsonPath("$.data.state").value("PENDING"));
+        assertEquals(0, counter("signal_wait"));
+        var waiting = mvc.perform(post(url, TEMPLATE_ID).accept("application/json").param("orderId", ORDER_ID)
+                        .param("preferReceipt", "true").header("Idempotency-Key", KEY))
+                .andExpect(request().asyncStarted()).andReturn();
+        assertEquals(0, service.entryInFlightCount());
+        assertEquals(0, service.inFlightCount());
+        assertEquals(3, rejectionCounter("worker_queue"));
+        assertEquals(1, counter("signal_wait"));
+        assertEquals(2, timerCount("request"));
+        UserContext.clear();
+        signals.afterConfirmation(List.of(current.issue()), 1);
+        mvc.perform(asyncDispatch(waiting)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.state").value("DELIVERED"))
+                .andExpect(jsonPath("$.data.claimId").value(Long.toString(CLAIM_ID)))
+                .andExpect(jsonPath("$.data.userCouponId").value(Long.toString(CLAIM_ID)));
+        assertEquals(1, counter("signal_delivered"));
+        assertEquals(3, timerCount("request"));
+        verify(issues, times(3)).expediteState(TEMPLATE_ID, BUYER_ID, KEY);
+        verify(orderFeignClient, times(3)).getOrder(ORDER_ID, BUYER_ID);
+        verify(issues, never()).receiptStatus(anyLong(), anyLong(), anyString());
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+        verify(delivery, never()).expediteLeased(any());
+    }
+
+    @Test
+    void validationCanObserveEarlyConfirmationButCannotBypassOwnershipOrOrderChecks() {
+        var signals = new CouponDeliverySignals(registry);
+        service.bindPendingSignals(signals, true);
+        service.close();
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID)).thenAnswer(call -> {
+            signals.afterConfirmation(List.of(current.issue()), 1);
+            return R.ok(order(ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+        });
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true),
+                service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID).getNow(null));
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, "wrong")).thenReturn(current);
+        assertEquals(ResultCode.COUPON_NOT_OWNED.getCode(),
+                assertThrows(BizException.class, () -> service.expediteIfPendingAsync(TEMPLATE_ID, "wrong", ORDER_ID)).getCode());
+        when(orderFeignClient.getOrder(OTHER_ORDER_ID, BUYER_ID)).thenAnswer(call -> {
+            signals.afterConfirmation(List.of(current.issue()), 1);
+            return R.ok(order(OTHER_ORDER_ID, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1"));
+        });
+        assertEquals(ResultCode.NOT_FOUND.getCode(),
+                assertThrows(BizException.class, () -> service.expediteIfPendingAsync(TEMPLATE_ID, KEY, OTHER_ORDER_ID)).getCode());
+        assertEquals(1, counter("signal_wait"));
+        assertEquals(1, counter("signal_delivered"));
+        assertEquals(0, counter("signal_skipped"));
+        verify(issues, never()).receiptStatus(anyLong(), anyLong(), anyString());
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
+    }
+
+    @Test
+    void onlyRejectedWorkMayObserveSignalsAndMissingNotificationPreservesPending() throws Exception {
+        service.close();
+        service = newService(true, 1, 1, 1500L, 1, 250L);
+        service.close();
+        var signals = new CouponDeliverySignals(registry);
+        service.bindPendingSignals(signals, true);
+        var pending = CouponClaimReceipt.of(CLAIM_ID, false);
+        for (var blocked : List.of(state(false, true, false, false, 0),
+                state(false, false, true, false, 0), state(false, false, false, true, 0))) {
+            stubValidPrerequisites(blocked);
+            assertEquals(pending, service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID).getNow(null));
+        }
+        assertEquals(0, counter("signal_wait"));
+        assertEquals(0, counter("signal_skipped"));
+        var current = state(false, false, false, false, 0);
+        stubValidPrerequisites(current);
+        var waiting = service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID);
+        assertFalse(waiting.isDone());
+        when(issues.expediteState(TEMPLATE_ID, BUYER_ID, KEY)).thenReturn(state(true, false, false, false, 0));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID).getNow(null));
+        assertEquals(1, counter("receipt_hit"));
+        assertEquals(0, counter("receipt_fallback"));
+        assertEquals(pending, waiting.get(3, TimeUnit.SECONDS));
+        signals.afterConfirmation(List.of(current.issue()), 1);
+        assertEquals(pending, waiting.getNow(null));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2)).until(() -> counter("signal_timeout") == 1);
+        assertEquals(1, counter("signal_wait"));
+        assertEquals(0, counter("signal_delivered"));
+        verify(issues, never()).receiptStatus(anyLong(), anyLong(), anyString());
+        verify(issues, never()).leaseForExpedite(anyLong(), anyLong(), anyString(), anyLong(), anyInt());
     }
 
     @Test
@@ -729,7 +1155,7 @@ class CouponIssueExpediteServiceTest {
                 .flatMap(m -> m.getId().getTags().stream())
                 .filter(tag -> List.of("claimId", "userId", "orderId", "templateId", "requestKey").contains(tag.getKey()))
                 .count());
-        assertEquals(14L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
+        assertEquals(22L, registry.find(CouponIssueExpediteService.OPERATIONS_METRIC).counters().size());
         assertEquals(2L, registry.find(CouponIssueExpediteService.REJECTIONS_METRIC).counters().size());
         assertEquals(4L, registry.find(CouponIssueExpediteService.DURATION_METRIC).timers().size());
         MeterRegistry isolated = new SimpleMeterRegistry();
@@ -815,6 +1241,16 @@ class CouponIssueExpediteServiceTest {
             assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
                     service.expediteIfPending(TEMPLATE_ID, thirdKey, thirdOrderId));
             assertEquals(1.0, counter("queue_pending"));
+            var signals = new CouponDeliverySignals(registry);
+            service.bindPendingSignals(signals, true);
+            var pending = service.expediteIfPendingAsync(TEMPLATE_ID, thirdKey, thirdOrderId);
+            assertFalse(pending.isDone());
+            assertEquals(2.0, counter("queue_pending"));
+            signals.afterConfirmation(List.of(thirdState.issue()), 1);
+            assertEquals(CouponClaimReceipt.of(thirdClaimId, true), pending.getNow(null));
+            assertEquals(1, counter("signal_wait"));
+            assertEquals(1, counter("signal_delivered"));
+            verify(issues, never()).receiptStatus(TEMPLATE_ID, BUYER_ID, thirdKey);
             verify(orderFeignClient, times(1)).getOrder(thirdOrderId, BUYER_ID);
             assertEquals(2, service.inFlightCount());
             assertEquals(CouponClaimReceipt.of(thirdClaimId, false),
@@ -836,7 +1272,7 @@ class CouponIssueExpediteServiceTest {
                     thirdOrderId, BUYER_ID + 1, 0, null, MERCHANT_ID, new BigDecimal("100.00"), "SKU-1")));
             assertEquals(ResultCode.NOT_FOUND.getCode(),
                     assertThrows(BizException.class, () -> service.expediteIfPending(TEMPLATE_ID, thirdKey, thirdOrderId)).getCode());
-            assertEquals(1.0, counter("queue_pending"));
+            assertEquals(2.0, counter("queue_pending"));
             verify(issues, never()).leaseForExpedite(TEMPLATE_ID, BUYER_ID, thirdKey, thirdClaimId, 0);
             assertEquals(0, service.inFlightCount());
             assertEquals(0, service.entryInFlightCount());

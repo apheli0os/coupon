@@ -354,6 +354,25 @@ class CloudCheckoutTest(unittest.TestCase):
                 recovery_identities(row, [first, late], [first], unconfirmed)
         self.assertEqual(dict(kind='probe', paid=1, status='incomplete'), row)
 
+    def test_capture_receipt_and_final_posting_observation_are_distinct_milestones(self):
+        matched = [('1', '11', '21', '0', '1', '1:1:1'), ('2', '12', '22', '0', '2', '1:2:1'),
+                   ('3', '13', '23', '0', '3', '1:3:1')]
+        receipts = matched[:1]
+        attempts = [[2, '12', '22', 'CAPTURED'], [3, '13', '23'], [4, '14', '24']]
+        row = dict(kind='probe', paid=1, captured=2, planned=4, first=1,
+                   final_counts=dict(charges=3, postings=3, orders=4))
+        self.assertTrue(reconcile_postings(row, matched, receipts))
+        self.assertEqual(2, row['posted_without_client_confirmation'])
+        self.assertEqual(1, row['posted_without_capture_receipt'])
+        self.assertEqual(1, row['captured_without_posting_observation'])
+        self.assertEqual([[2, '12', '22'], [3, '13', '23']],
+                         recovery_identities(row, matched, receipts, attempts))
+        for other in ([attempts[0][:3], attempts[1], [*attempts[2], 'CAPTURED']],
+                      [attempts[0][:3], attempts[1]], [*attempts, [4, '15', '25']],
+                      [*attempts, [5, '11', '26']], [*attempts, [6, '16', '27', 'PAID']]):
+            with self.assertRaises(RuntimeError):
+                recovery_identities(row, matched, receipts, other)
+
     def test_late_posting_does_not_raise_client_tps_or_pass_a_failed_stage(self):
         row = dict(paid=1, captured=1, first=1, planned=2, kind='probe', status='incomplete',
                    final_counts=dict(charges=2, postings=2, orders=2))

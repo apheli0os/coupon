@@ -16,15 +16,19 @@ import com.mall.coupon.domain.vo.CouponStockReceipt;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.CouponTemplateBucketMapper;
 import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.CouponStockOperations;
+import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.springframework.context.ApplicationContext;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -35,17 +39,21 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongFunction;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 public final class CouponTemplateBucketsMysqlFixture {
@@ -66,12 +74,15 @@ public final class CouponTemplateBucketsMysqlFixture {
         long uniformTemplate = 98501L;
         long skewedTemplate = 98502L;
         long tailTemplate = 98503L;
+        long fusedTemplate = 98504L;
         try {
             runArm(jdbc, redis, lua, templates, issues, bucketMapper, tx, json, uniformTemplate, 80, 80, false);
             runArm(jdbc, redis, lua, templates, issues, bucketMapper, tx, json, skewedTemplate, 40, 41, true);
             verifyConcurrentTail(context, jdbc, redis, lua, templates, issues, bucketMapper, tx, json, tailTemplate);
+            verifyFusedAdmission(context, jdbc, redis, lua, templates, issues, bucketMapper, tx, fusedTemplate);
         } finally {
-            for (long tid : List.of(uniformTemplate, skewedTemplate, tailTemplate)) {
+            jdbc.update("DELETE FROM user_coupon WHERE template_id = ?", fusedTemplate);
+            for (long tid : List.of(uniformTemplate, skewedTemplate, tailTemplate, fusedTemplate)) {
                 jdbc.update("DELETE FROM coupon_stock_operation WHERE template_id = ?", tid);
                 jdbc.update("DELETE FROM coupon_template_audit_log WHERE template_id = ?", tid);
                 jdbc.update("DELETE FROM coupon_template_bucket WHERE template_id = ?", tid);
@@ -82,6 +93,130 @@ public final class CouponTemplateBucketsMysqlFixture {
                     redis.delete(keys);
                 }
             }
+        }
+    }
+
+    private static void verifyFusedAdmission(
+            ApplicationContext context, JdbcTemplate jdbc, StringRedisTemplate redis, LuaScriptExecutor lua,
+            CouponTemplateMapper templates, CouponIssueMapper issues, CouponTemplateBucketMapper mapper,
+            CouponIssueTransactions tx, long templateId) throws Exception {
+        seed(jdbc, redis, templateId, 7);
+        var wallet = context.getBean(CouponIssueWallet.class);
+        var ids = context.getBean(IdGenerator.class);
+        var snapshots = context.getBean(CouponIssueSnapshot.class);
+        var legacy = CouponIssueSnapshot.create(templates.findReadOnly(templateId), 830010L, ids.nextId(), LocalDateTime.now().withNano(0));
+        wallet.materialize(List.of(legacy));
+        assertEquals(1, templates.incrReceivedBy(templateId, 1));
+        redis.opsForValue().set(RedisKey.couponStock(templateId), "6", Duration.ofHours(1));
+        var buckets = spy(new CouponTemplateBuckets(mapper, templates, issues, tx, 2, true));
+        assertTrue(buckets.ensureProvisioned(templateId));
+        var registry = new SimpleMeterRegistry();
+        try {
+            var store = new CouponIssueBatchStore(context.getBean(javax.sql.DataSource.class), registry);
+            var metrics = new CouponIssueMetrics(registry);
+            var cache = context.getBean(UserCouponCacheService.class);
+            var holds = new CouponIssueHolds(redis, lua, issues, templates, tx, cache);
+            holds.attachTemplateBuckets(buckets);
+            var options = new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                    .withProperty("mall.coupon.issue.combined-preflight", "true")
+                    .withProperty("mall.coupon.issue.combined-bucket-view", "true")
+                    .withProperty("mall.coupon.issue.fused-bucket-preflight", "true");
+            var replicas = new ArrayList<CouponIssueLedger>();
+            for (int i = 0; i < 3; i++) {
+                var replica = new CouponIssueLedger(templates, issues, wallet, holds, snapshots, tx, ids, metrics,
+                        context.getBean(CouponClaimReservations.class), true);
+                replica.attachTemplateBuckets(buckets);
+                replica.attachBatchStore(store);
+                replica.configureBatchQuota(options, registry);
+                replicas.add(replica);
+            }
+            var leader = replicas.get(0);
+            assertEquals(1, registry.get("mall.coupon.issue.fused.bucket.enabled").gauge().value());
+            var previous = new Request(legacy.getUserId(), "old-wallet", "legacy");
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(),
+                    assertThrows(BizException.class, () -> leader.acceptBucket(templateId, 0, previous)).getCode());
+            assertEquals(1, buckets.sumIssued(templateId));
+            assertEquals("6", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            var shared = new Request(830000L, "shared", "fused");
+            var owner = raceFusedReservations(replicas, templateId, buckets, shared);
+            assertEquals(2, buckets.sumIssued(templateId));
+            assertEquals(1, issues.pending(templateId));
+            assertEquals("5", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            var next = new Request(shared.buyer(), "another", "limit");
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(),
+                    assertThrows(BizException.class, () -> leader.acceptBucket(templateId, 0, next)).getCode());
+            assertEquals(5, registry.get("mall.coupon.issue.fused.bucket.reads").counter().count());
+            assertEquals(1, registry.get("mall.coupon.issue.fused.bucket.requests").tag("outcome", "fresh").counter().count());
+            assertEquals(4, registry.get("mall.coupon.issue.fused.bucket.requests").tag("outcome", "history").counter().count());
+            assertEquals(1, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+            var accepted = new ArrayList<CouponIssue>();
+            accepted.add(owner);
+            var tail = List.of(new Request(830002L, "tail-a", "t"), new Request(830004L, "tail-b", "t"),
+                    new Request(830006L, "tail-c", "t"));
+            for (var result : leader.acceptBucketBatch(templateId, 0, tail)) {
+                assertTrue(result.result().created());
+                accepted.add(result.result().issue());
+            }
+            assertEquals(4, accepted.size());
+            assertEquals(5, registry.get("mall.coupon.issue.fused.bucket.reads").counter().count());
+            assertEquals(3, registry.get("mall.coupon.issue.fused.bucket.requests").tag("outcome", "fallback").counter().count());
+            assertEquals(6, buckets.listBuckets(templateId).get(0).quota());
+            assertEquals(7, buckets.sumQuota(templateId));
+            assertEquals(5, buckets.sumIssued(templateId));
+            assertEquals(4, issues.pending(templateId));
+            assertEquals(4L, redis.opsForHash().size(RedisKey.couponClaimPayloads(templateId)));
+            assertEquals("2", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            var delivery = new CouponIssueDelivery(leader, wallet, snapshots, holds, context.getBean(CouponClaimReservations.class),
+                    cache, redis, issues, metrics, context.getBean(CouponIssueShardExecutor.class));
+            delivery.recover(accepted);
+            delivery.recover(accepted);
+            var coupons = context.getBean(UserCouponMapper.class);
+            assertEquals(5, coupons.countByTemplate(templateId));
+            for (var entry : accepted) {
+                var saved = issues.find(entry.claimId());
+                assertTrue(saved.delivered());
+                CouponIssueSnapshot.verify(snapshots.decode(saved), coupons.selectById(entry.claimId()));
+            }
+            var replay = replicas.get(1).acceptBucket(templateId, 0, shared);
+            assertFalse(replay.created());
+            assertTrue(replay.issue().delivered());
+            assertEquals(owner.claimId(), replay.issue().claimId());
+            assertEquals(0, issues.pending(templateId));
+            assertEquals(5, buckets.sumIssued(templateId));
+            assertEquals(5, buckets.sumConfirmed(templateId));
+            assertEquals(5, templates.findReadOnly(templateId).getReceived());
+            assertEquals("2", redis.opsForValue().get(RedisKey.couponStock(templateId)));
+            assertEquals(0L, redis.opsForHash().size(RedisKey.couponClaimPayloads(templateId)));
+            assertEquals(0L, redis.opsForZSet().size(RedisKey.couponClaimsDue(templateId)));
+        } finally {
+            registry.close();
+        }
+    }
+
+    private static CouponIssue raceFusedReservations(List<CouponIssueLedger> replicas, long templateId,
+                                                     CouponTemplateBuckets buckets, Request request) throws Exception {
+        var ready = new CyclicBarrier(replicas.size());
+        var racing = new AtomicBoolean(true);
+        doAnswer(call -> {
+            if (racing.get()) {
+                ready.await(10, TimeUnit.SECONDS);
+            }
+            return call.callRealMethod();
+        }).when(buckets).reserveQuota(templateId, 0, 1);
+        var pool = Executors.newFixedThreadPool(replicas.size());
+        try {
+            var attempts = replicas.stream().map(node -> pool.submit(() -> node.acceptBucket(templateId, 0, request))).toList();
+            var results = new ArrayList<CouponIssueLedger.Acceptance>();
+            for (var result : attempts) {
+                results.add(result.get(20, TimeUnit.SECONDS));
+            }
+            assertEquals(1, results.stream().filter(CouponIssueLedger.Acceptance::created).count());
+            assertEquals(1, results.stream().map(decision -> decision.issue().claimId()).distinct().count());
+            return results.stream().filter(CouponIssueLedger.Acceptance::created).findFirst().orElseThrow().issue();
+        } finally {
+            racing.set(false);
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(10, TimeUnit.SECONDS));
         }
     }
 

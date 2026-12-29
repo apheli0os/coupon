@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,6 +51,8 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     static final String OPERATIONS_METRIC = "mall.coupon.issue.expedite.operations";
     static final String REJECTIONS_METRIC = "mall.coupon.issue.expedite.rejections";
     static final String DURATION_METRIC = "mall.coupon.issue.expedite.duration";
+    static final String SIGNAL_ENABLED_METRIC = "mall.coupon.issue.expedite.await.pending.signal.enabled";
+    static final String RESERVE_METRIC = "mall.coupon.issue.expedite.reserve";
 
     private static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9._-]{1,64}");
     private static final int ORDER_UNPAID = 0;
@@ -63,10 +66,13 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     private final OrderFeignClient orderFeignClient;
     private final boolean enabled;
     private volatile boolean preferPendingOnFullQueue;
+    private volatile boolean reserveBeforeValidation;
+    private volatile CouponDeliverySignals pendingSignals;
     private final long timeoutNanos;
     private final long deliveryWaitNanos;
     private final Semaphore entryPermits;
     private final Semaphore receiptPermits;
+    private final Semaphore reservationPermits;
     private final ThreadPoolExecutor pool;
     private final ConcurrentHashMap<EntryKey, EntryFlight> entryInFlight = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, InFlight> inFlight = new ConcurrentHashMap<>();
@@ -104,6 +110,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         this.deliveryWaitNanos = TimeUnit.MILLISECONDS.toNanos(Math.min(timeoutMillis, deliveryWaitMillis));
         this.entryPermits = new Semaphore(entryMaxConcurrency, false);
         this.receiptPermits = new Semaphore(Math.min(maxConcurrency, entryMaxConcurrency), false);
+        this.reservationPermits = new Semaphore(maxConcurrency);
         var sequence = new AtomicInteger();
         this.pool = new ThreadPoolExecutor(
                 maxConcurrency,
@@ -119,7 +126,9 @@ public final class CouponIssueExpediteService implements AutoCloseable {
                 new ThreadPoolExecutor.AbortPolicy());
         for (var outcome : List.of("delivered", "already_delivered", "coalesced", "leased",
                 "quarantined", "clock_deferred", "rejected", "timeout", "wait_deferred", "failed", "disabled",
-                "receipt_hit", "receipt_fallback", "queue_pending")) {
+                "receipt_hit", "receipt_fallback", "queue_pending",
+                "reserve_attempt", "reserve_pending", "reserve_started", "reserve_released",
+                "signal_wait", "signal_delivered", "signal_timeout", "signal_skipped")) {
             var counter = CouponIssueMetrics.expediteCounter(registry, outcome);
             if (counter != null) {
                 counters.put(outcome, counter);
@@ -135,6 +144,17 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         orderValidationDuration = registerTimer(registry, "order_validation");
         workerQueueDuration = registerTimer(registry, "worker_queue");
         workerDuration = registerTimer(registry, "worker");
+        if (registry != null) {
+            try {
+                registry.gauge(SIGNAL_ENABLED_METRIC, this, service -> service.pendingSignals == null ? 0 : 1);
+                registry.gauge(RESERVE_METRIC + ".enabled", this, service -> service.reserveBeforeValidation ? 1 : 0);
+                registry.gauge(RESERVE_METRIC + ".capacity", pool, ThreadPoolExecutor::getMaximumPoolSize);
+                registry.gauge(RESERVE_METRIC + ".held", this,
+                        service -> service.pool.getMaximumPoolSize() - service.reservationPermits.availablePermits());
+            } catch (RuntimeException failure) {
+                warnThrottled("Coupon expedite metric failed outcome={} phase={} cause={}", "configuration", "gauge", failure);
+            }
+        }
     }
 
     public CouponIssueExpediteService(
@@ -157,6 +177,17 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         preferPendingOnFullQueue = prefer;
     }
 
+    @Value("${mall.coupon.issue.expedite.reserve-before-validation:false}")
+    void setReserveBeforeValidation(boolean reserve) {
+        reserveBeforeValidation = enabled && reserve;
+    }
+
+    @Autowired(required = false)
+    void bindPendingSignals(CouponDeliverySignals signals,
+            @Value("${mall.coupon.issue.expedite.await-pending-signal:false}") boolean await) {
+        pendingSignals = enabled && await ? signals : null;
+    }
+
     public CouponClaimReceipt expedite(Long templateId, String key, String orderId) {
         return expedite(templateId, key, orderId, false);
     }
@@ -168,47 +199,92 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     private CouponClaimReceipt expedite(Long templateId, String key, String orderId, boolean preferReceipt) {
         long started = System.nanoTime();
         try {
-            long buyer = UserContext.getRequired();
-            String trimmedOrderId = validateInputs(templateId, key, orderId);
-            if (!entryPermits.tryAcquire()) {
-                if (preferReceipt && receiptPermits.tryAcquire()) {
-                    try {
-                        record("receipt_fallback");
-                        var receipt = readOwnReceipt(templateId, buyer, key);
-                        if (receipt.state() == CouponClaimReceipt.State.DELIVERED) {
-                            record("receipt_hit");
-                        }
-                        return receipt;
-                    } finally {
-                        receiptPermits.release();
-                    }
-                }
-                recordRejection("entry_permit");
-                throw new CouponClaimThrottledException();
-            }
-            try {
-                if (!enabled) {
-                    record("disabled");
-                    return readOwnReceipt(templateId, buyer, key);
-                }
-                var entryKey = new EntryKey(templateId, buyer, key, trimmedOrderId, preferReceipt);
-                var existing = entryInFlight.get(entryKey);
-                if (existing != null) {
-                    record("coalesced");
-                    return awaitEntry(existing, started);
-                }
-                var created = new EntryFlight();
-                var raced = entryInFlight.putIfAbsent(entryKey, created);
-                if (raced != null) {
-                    record("coalesced");
-                    return awaitEntry(raced, started);
-                }
-                return executeEntry(entryKey, created, started);
-            } finally {
-                entryPermits.release();
-            }
+            return enter(templateId, key, orderId, preferReceipt, UserContext.getRequired(), started).receipt();
         } finally {
             recordDuration(requestDuration, started);
+        }
+    }
+
+    public CompletableFuture<CouponClaimReceipt> expediteIfPendingAsync(Long templateId, String key, String orderId) {
+        var signals = pendingSignals;
+        if (signals == null) {
+            return CompletableFuture.completedFuture(expediteIfPending(templateId, key, orderId));
+        }
+        long started = System.nanoTime();
+        try {
+            long buyer = UserContext.getRequired();
+            var reply = enter(templateId, key, orderId, true, buyer, started);
+            if (reply.signalEligible()) {
+                var wait = awaitSignal(signals, templateId, buyer, reply.receipt(), started);
+                if (wait.isPresent()) {
+                    record("signal_wait");
+                    var result = wait.get();
+                    result.whenComplete((receipt, failure) -> {
+                        record(receipt != null && receipt.state() == CouponClaimReceipt.State.DELIVERED
+                                ? "signal_delivered" : "signal_timeout");
+                        recordDuration(requestDuration, started);
+                    });
+                    return result;
+                }
+                record("signal_skipped");
+            }
+            recordDuration(requestDuration, started);
+            return CompletableFuture.completedFuture(reply.receipt());
+        } catch (RuntimeException | Error failure) {
+            recordDuration(requestDuration, started);
+            throw failure;
+        }
+    }
+
+    private Optional<CompletableFuture<CouponClaimReceipt>> awaitSignal(CouponDeliverySignals signals, long templateId,
+            long buyer, CouponClaimReceipt receipt, long started) {
+        try {
+            return signals.awaitPending(templateId, buyer, receipt, started, deliveryWaitNanos);
+        } catch (RuntimeException failure) {
+            warnThrottled("Coupon expedite signal unavailable claimId={} templateId={} cause={}", receipt.claimId(), templateId, failure);
+            return Optional.empty();
+        }
+    }
+
+    private EntryResult enter(Long templateId, String key, String orderId, boolean preferReceipt, long buyer, long started) {
+        String trimmedOrderId = validateInputs(templateId, key, orderId);
+        if (!entryPermits.tryAcquire()) {
+            if (preferReceipt && receiptPermits.tryAcquire()) {
+                try {
+                    record("receipt_fallback");
+                    var receipt = readOwnReceipt(templateId, buyer, key);
+                    if (receipt.state() == CouponClaimReceipt.State.DELIVERED) {
+                        record("receipt_hit");
+                        return direct(receipt);
+                    }
+                    return new EntryResult(receipt, true);
+                } finally {
+                    receiptPermits.release();
+                }
+            }
+            recordRejection("entry_permit");
+            throw new CouponClaimThrottledException();
+        }
+        try {
+            if (!enabled) {
+                record("disabled");
+                return direct(readOwnReceipt(templateId, buyer, key));
+            }
+            var entryKey = new EntryKey(templateId, buyer, key, trimmedOrderId, preferReceipt);
+            var existing = entryInFlight.get(entryKey);
+            if (existing != null) {
+                record("coalesced");
+                return direct(awaitEntry(existing, started));
+            }
+            var created = new EntryFlight();
+            var raced = entryInFlight.putIfAbsent(entryKey, created);
+            if (raced != null) {
+                record("coalesced");
+                return direct(awaitEntry(raced, started));
+            }
+            return executeEntry(entryKey, created, started);
+        } finally {
+            entryPermits.release();
         }
     }
 
@@ -228,8 +304,8 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         return Math.min(MAX_RELEASE_BACKOFF_SECONDS, MIN_RELEASE_BACKOFF_SECONDS + Math.max(0, expectedAttempts));
     }
 
-    private CouponClaimReceipt executeEntry(EntryKey entryKey, EntryFlight entryFlight, long requestStartedNanos) {
-        CouponClaimReceipt result = null;
+    private EntryResult executeEntry(EntryKey entryKey, EntryFlight entryFlight, long requestStartedNanos) {
+        EntryResult result = null;
         Throwable failure = null;
         try {
             var template = entryKey.preferReceipt() ? null : requireTemplate(entryKey.templateId());
@@ -247,7 +323,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
             }
             if (entryKey.preferReceipt() && state.delivered()) {
                 record("receipt_hit");
-                result = CouponClaimReceipt.of(state.claimId(), true);
+                result = direct(CouponClaimReceipt.of(state.claimId(), true));
                 return result;
             }
             if (template == null) {
@@ -259,12 +335,25 @@ public final class CouponIssueExpediteService implements AutoCloseable {
             CouponIssue issue = state.issue();
             CouponClaimMessage snapshot = snapshots.decode(issue);
             validateSnapshot(snapshot, state, LocalDateTime.now());
-            if (preferPendingOnFullQueue && entryKey.preferReceipt() && !state.quarantined()
-                    && !state.clockDeferred() && !state.recoveryLeased()
+            boolean mayDefer = entryKey.preferReceipt() && !state.quarantined() && !state.clockDeferred() && !state.recoveryLeased();
+            if (preferPendingOnFullQueue && mayDefer
                     && pool.getQueue().remainingCapacity() == 0 && !inFlight.containsKey(state.claimId())) {
                 record("queue_pending");
-                result = CouponClaimReceipt.of(state.claimId(), false);
+                result = new EntryResult(CouponClaimReceipt.of(state.claimId(), false), true);
                 return result;
+            }
+            InFlight joining = null;
+            if (reserveBeforeValidation && mayDefer) {
+                joining = inFlight.get(state.claimId());
+                if (joining == null) {
+                    record("reserve_attempt");
+                    if (!reservationPermits.tryAcquire()) {
+                        record("reserve_pending");
+                        result = new EntryResult(CouponClaimReceipt.of(state.claimId(), false), true);
+                        return result;
+                    }
+                    entryFlight.reserved = true;
+                }
             }
             OrderQueryResult order;
             long orderValidationStarted = System.nanoTime();
@@ -278,25 +367,26 @@ public final class CouponIssueExpediteService implements AutoCloseable {
 
             if (state.delivered()) {
                 record("already_delivered");
-                result = CouponClaimReceipt.of(state.claimId(), true);
+                result = direct(CouponClaimReceipt.of(state.claimId(), true));
                 return result;
             }
             if (state.quarantined()) {
                 record("quarantined");
-                result = CouponClaimReceipt.of(state.claimId(), false);
+                result = direct(CouponClaimReceipt.of(state.claimId(), false));
                 return result;
             }
             if (state.clockDeferred()) {
                 record("clock_deferred");
-                result = CouponClaimReceipt.of(state.claimId(), false);
+                result = direct(CouponClaimReceipt.of(state.claimId(), false));
                 return result;
             }
-            result = dispatchOrCoalesce(state, issue, requestStartedNanos);
+            result = dispatchOrCoalesce(state, issue, requestStartedNanos, entryFlight, joining);
             return result;
         } catch (RuntimeException | Error error) {
             failure = error;
             throw error;
         } finally {
+            releaseEntryReservation(entryFlight);
             entryInFlight.remove(entryKey, entryFlight);
             if (failure != null) {
                 entryFlight.future.completeExceptionally(failure);
@@ -325,53 +415,74 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         return CouponClaimReceipt.of(status.claimId(), status.delivered());
     }
 
-    private CouponClaimReceipt dispatchOrCoalesce(ExpediteState state, CouponIssue issue, long requestStartedNanos) {
+    private void releaseEntryReservation(EntryFlight entry) {
+        if (entry.reserved) {
+            entry.reserved = false;
+            releaseReservation();
+        }
+    }
+
+    private void releaseReservation() {
+        reservationPermits.release();
+        record("reserve_released");
+    }
+
+    private EntryResult dispatchOrCoalesce(ExpediteState state, CouponIssue issue, long requestStartedNanos,
+                                           EntryFlight entryFlight, InFlight joining) {
         long claimId = state.claimId();
-        var existing = inFlight.get(claimId);
+        var existing = joining != null ? joining : inFlight.get(claimId);
         if (existing != null) {
+            releaseEntryReservation(entryFlight);
             record("coalesced");
-            return await(claimId, existing, requestStartedNanos);
+            return direct(await(claimId, existing, requestStartedNanos));
         }
         if (state.recoveryLeased()) {
             record("leased");
-            return CouponClaimReceipt.of(claimId, false);
+            return direct(CouponClaimReceipt.of(claimId, false));
         }
         var created = new InFlight();
         var raced = inFlight.putIfAbsent(claimId, created);
         if (raced != null) {
+            releaseEntryReservation(entryFlight);
             record("coalesced");
-            return await(claimId, raced, requestStartedNanos);
+            return direct(await(claimId, raced, requestStartedNanos));
         }
-        var mdc = MDC.getCopyOfContextMap();
-        long enqueued = System.nanoTime();
         try {
-            pool.execute(() -> runWorker(state, issue, created, mdc, enqueued));
+            var mdc = MDC.getCopyOfContextMap();
+            long enqueued = System.nanoTime();
+            boolean reserved = entryFlight.reserved;
+            pool.execute(() -> runWorker(state, issue, created, mdc, enqueued, reserved));
+            entryFlight.reserved = false;
         } catch (RejectedExecutionException rejected) {
             completeAndRemove(claimId, created, false);
             recordRejection("worker_queue");
-            return CouponClaimReceipt.of(claimId, false);
+            return new EntryResult(CouponClaimReceipt.of(claimId, false), true);
         } catch (RuntimeException failure) {
             completeAndRemove(claimId, created, false);
             record("failed");
             warnThrottled("Coupon expedite submit failed claimId={} origin={} cause={}",
                     claimId, state.traceId(), failure);
-            return CouponClaimReceipt.of(claimId, false);
+            return direct(CouponClaimReceipt.of(claimId, false));
         } catch (Error error) {
             completeAndRemove(claimId, created, false);
             throw error;
         }
-        return await(claimId, created, requestStartedNanos);
+        return direct(await(claimId, created, requestStartedNanos));
     }
 
     private void runWorker(ExpediteState state, CouponIssue issue, InFlight entry, Map<String, String> mdc,
-                           long enqueued) {
+                           long enqueued, boolean reserved) {
         long claimId = state.claimId();
         long started = System.nanoTime();
-        recordElapsed(workerQueueDuration, started - enqueued);
-        var previous = MDC.getCopyOfContextMap();
+        Map<String, String> previous = null;
         boolean delivered = false;
         boolean leaseAcquired = false;
         try {
+            if (reserved) {
+                record("reserve_started");
+            }
+            recordElapsed(workerQueueDuration, started - enqueued);
+            previous = MDC.getCopyOfContextMap();
             restoreMdc(mdc);
             int acquired = issues.leaseForExpedite(
                     state.templateId(), state.userId(), state.requestKey(), claimId, state.attempts());
@@ -395,6 +506,9 @@ public final class CouponIssueExpediteService implements AutoCloseable {
                     claimId, state.traceId(), failure);
         } finally {
             try {
+                if (reserved) {
+                    releaseReservation();
+                }
                 completeAndRemove(claimId, entry, delivered);
             } finally {
                 restoreMdc(previous);
@@ -432,7 +546,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
 
     private CouponClaimReceipt awaitEntry(EntryFlight entry, long started) {
         try {
-            return entry.future.get(remainingDeliveryWaitNanos(started), TimeUnit.NANOSECONDS);
+            return entry.future.get(remainingDeliveryWaitNanos(started), TimeUnit.NANOSECONDS).receipt();
         } catch (TimeoutException timedOut) {
             record(isShortWaitDeferral(started) ? "wait_deferred" : "timeout");
             long knownClaim = entry.claimId;
@@ -669,9 +783,16 @@ public final class CouponIssueExpediteService implements AutoCloseable {
 
     private record EntryKey(long templateId, long buyer, String key, String orderId, boolean preferReceipt) { }
 
+    private record EntryResult(CouponClaimReceipt receipt, boolean signalEligible) { }
+
+    private static EntryResult direct(CouponClaimReceipt receipt) {
+        return new EntryResult(receipt, false);
+    }
+
     private static final class EntryFlight {
-        private final CompletableFuture<CouponClaimReceipt> future = new CompletableFuture<>();
+        private final CompletableFuture<EntryResult> future = new CompletableFuture<>();
         private volatile long claimId;
+        private boolean reserved;
     }
 
     private static final class InFlight {

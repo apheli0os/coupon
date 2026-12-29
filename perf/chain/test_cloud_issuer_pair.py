@@ -1,7 +1,9 @@
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from check_issuer_pair import check_arm, compare
+import cloud_issuer_threads as issuer
 
 
 class IssuerPairTest(unittest.TestCase):
@@ -98,6 +100,239 @@ class IssuerPairTest(unittest.TestCase):
                        dict(issuer_local_session=True)):
             with self.assertRaises(ValueError):
                 check_arm(self.data | change, *args)
+
+    def striped_report(self, comparison, reference, target=2250):
+        data = deepcopy(self.data)
+        wake = 24 if comparison == 'striped-buffer' or comparison == 'striped-wake' and not reference else 8
+        port = 24181 if reference else 23181
+        data.update(issuer_comparison=comparison, issuer_control=comparison if reference else 'none',
+                    second_stack=reference, variant=f'reference-{target}' if reference else f'fast-{target}', issuer_target=target,
+                    buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2, assignment=[4, 4],
+                    issuer_collect_first=True, observed_collect_first=True, issuer_local_session=True,
+                    batch_wake_size=wake, observed_batch_wake_size=wake, inflight_limit=1536, pacing='tick',
+                    fetch_ms=75, issue_fetch_min_bytes=32768, requested_sql_cache_limit=8192,
+                    preflight_mode='combined', snapshot_mode='reuse', ahead_mode='ahead', lock_plan='both',
+                    wallet_arm='prepared', ledger_arm='prepared', issuer_logs=dict(codec='lz4', replicas=3, partitions=8,
+                        partition_bytes=[100] * 8, bytes_per_replica=800, total_bytes=2400),
+                    durability=dict(mysql=['1', '1', '1', 'ON'], redis='AOF everysec', acks='all', min_isr=2, replicas=3),
+                    cpus=4, machine='x86_64', java='17', processors_per_service=2, application_compilation_flags=[],
+                    cpu_set=dict(client='3', services='0,1,2'), coupon_pool=16, qualified_waits=3, passed=True,
+                    confirmed_rate=target, stages=[])
+        if comparison == 'striped-buffer':
+            data['issuer_buyer_storage'] = 'array' if reference else 'buffer'
+        if comparison == 'striped-keepalive':
+            limit = 100 if reference else 10000
+            data.update(issuer_keep_alive_requests=limit, observed_keep_alive_requests=limit,
+                        keep_alive_probe=dict(available=True, port=port, requests=limit))
+        rates = issuer.fast_rates(target) if target == 4500 else (target,)
+        for kind, rate, seconds in [('warmup', 10, 60), *(('probe', v, 30) for v in rates), ('repeat', target, 60)]:
+            n = rate * seconds
+            peak = 300 if data.get('issuer_keep_alive_requests') == 10000 else 100
+            sockets = n // peak
+            row = deepcopy(self.data['stages'][0])
+            row.update(endpoint_port=port, qualified=True, stop='', kind=kind, rate=rate, seconds=seconds,
+                       planned=n, accepted=n, launched=n, delivered=n, within_500ms=n, scheduled_within_500ms=n,
+                       inventory=[n] * 4, redis=['0', str(n), '0'], bucket_counts=[[i, n//2, n//2, n//2] for i in range(2)],
+                       timeline=[dict(sent=n, registered=n, credited=n, late=0, pending_end=0)],
+                       sql={'mall_coupon:COMMIT:other': dict(count=3)}, http_boundary=dict(count=n),
+                       delta=dict(issuer_routed=n, credit_single_sum=n, credit_mixed_sum=0, auth_keys=n,
+                                  auth_checks=n, jwt_checks=n, auth_calls=n//5, admission_count=n//10, fresh_views=n//10,
+                                  admission_linger=n//10, linger_target=0, linger_deadline=n//10, linger_interrupted=0),
+                       writes=dict(pacing='tick', early=0, past_end=0, observed=n, cohort=len(data['stages']),
+                           connections=dict(fresh=dict(count=sockets, total_write_us=50*sockets, max_write_us=50, over_100ms=0),
+                                            reused=dict(count=n-sockets, total_write_us=5*(n-sockets), max_write_us=5, over_100ms=0)),
+                           turnover=dict(sockets=sockets, max_writes_per_socket=peak, missing_socket=0, replies=n,
+                                         close_headers=0, fresh_p99_us=50, reused_p99_us=5)))
+            if comparison == 'striped-buffer':
+                row.update(delay_ms=4, client_cpu_cores=.75)
+                row['writes'].update(prepared_buyers=n, preparation_ms=12,
+                                     client_diagnostics=self.client_sample(data['issuer_buyer_storage'], seconds))
+            data['stages'].append(row)
+        return data
+
+    @staticmethod
+    def client_sample(storage, seconds):
+        phase = dict(elapsed_ms=13, user_us=11000, system_us=1200, main_runtime_ms=12, main_runnable_ms=.1,
+                     gc=dict(count=0, major_count=0, total_ms=0, max_ms=0, max_at_ms=None))
+        return dict(storage=storage, preparation=phase, window=dict(phase, elapsed_ms=seconds * 1000,
+                    gc=dict(count=2, major_count=1, total_ms=3, max_ms=2, max_at_ms=2000)),
+                    event_loop=dict(resolution_ms=10, samples=seconds * 95, p99_ms=12, max_ms=14),
+                    worst_delay=dict(due_ms=2000, observed_ms=2004, gc_count=1, gc_major_count=1, gc_overlap_ms=2),
+                    memory_bytes={name: dict(heap_used=123456, external=234567, rss=1048576) for name in
+                                  ('before_prepare', 'after_prepare', 'window_start', 'window_end')})
+
+    def test_striped_arms_require_real_wake_session_durability_and_live_authorization_evidence(self):
+        for name in ('striped-wake', 'striped-keepalive', 'striped-buffer'):
+            arms = []
+            for reference in (False, True):
+                data = self.striped_report(name, reference)
+                args = self.sha, 2250, 12, '64x256', reference, name, 2
+                check_arm(data, *args)
+                for change in [dict(issuer_collect_first=False), dict(observed_collect_first=False),
+                               dict(issuer_local_session=False), dict(assignment=[8]), dict(partitions=4),
+                               dict(batch_wake_size=16), dict(observed_batch_wake_size=16), dict(issuer_span=0),
+                               dict(issuer_logs=dict(codec='lz4')), dict(durability=dict(data['durability'], acks='1')),
+                               dict(revocation_probe={}), dict(issuer_comparison='first-session')]:
+                    with self.subTest(name=name, reference=reference, change=change), self.assertRaises(ValueError):
+                        check_arm(data | change, *args)
+                for wait, profile, buckets in [(0, '64x256', 2), (12, '64x128', 2), (12, '64x256', 1)]:
+                    with self.assertRaises(ValueError):
+                        check_arm(data, self.sha, 2250, wait, profile, reference, name, buckets)
+                row = data['stages'][-1]
+                with patch.dict(row['sql'], {'mall_coupon:SELECT:session_readonly': dict(count=1)}), \
+                        self.assertRaisesRegex(ValueError, 'JDBC'):
+                    check_arm(data, *args)
+                with patch.dict(row['delta'], jwt_checks=1), self.assertRaisesRegex(ValueError, 'revocation'):
+                    check_arm(data, *args)
+                arms.append(data)
+            compare(*arms)
+
+    def test_storage_diagnostic_refuses_mismatched_arms_and_incomplete_or_impossible_measurements(self):
+        for reference in (False, True):
+            data = self.striped_report('striped-buffer', reference)
+            args = self.sha, 2250, 12, '64x256', reference, 'striped-buffer', 2
+            wrong = 'buffer' if reference else 'array'
+            with self.assertRaisesRegex(ValueError, 'storage'):
+                check_arm(dict(data, issuer_buyer_storage=wrong), *args)
+            row = data['stages'][-1]
+            writes = row['writes']
+            evidence = writes['client_diagnostics']
+            for obj, changes in [(writes, dict(prepared_buyers=1)), (writes, dict(client_diagnostics=None)),
+                                 (evidence, dict(storage=wrong)), (evidence, dict(unexpected='unsafe')),
+                                 (evidence['memory_bytes']['window_end'], dict(external=0)),
+                                 (evidence['memory_bytes']['before_prepare'], dict(heap_used=True)),
+                                 (evidence['preparation'], dict(main_runnable_ms=None)),
+                                 (evidence['window'], dict(user_us=-1)), (row, dict(client_cpu_cores=float('nan'))),
+                                 (evidence['window']['gc'], dict(max_at_ms=60000)),
+                                 (evidence['window']['gc'], dict(major_count=3)),
+                                 (evidence['preparation']['gc'], dict(total_ms=1)),
+                                 (evidence['event_loop'], dict(samples=0, p99_ms=None, max_ms=None)),
+                                 (evidence['event_loop'], dict(p99_ms=15)), (evidence['worst_delay'], dict(gc_count=0)),
+                                 (evidence['worst_delay'], dict(gc_overlap_ms=5)), (row, dict(delay_ms=5))]:
+                with self.subTest(reference=reference, changes=changes), patch.dict(obj, changes), self.assertRaises(ValueError):
+                    check_arm(data, *args)
+            other = self.striped_report('striped-wake', reference)
+            with patch.dict(other['stages'][0]['writes'], client_diagnostics=evidence), self.assertRaisesRegex(ValueError, 'storage'):
+                check_arm(other, self.sha, 2250, 12, '64x256', reference, 'striped-wake', 2)
+
+    def test_stopped_buffer_cohort_retains_the_unsent_buyer_and_never_qualifies_for_promotion(self):
+        arms = [self.striped_report('striped-buffer', second, 4000) for second in (False, True)]
+        for reference, arm in enumerate(arms):
+            row = arm['stages'][-1]
+            n = 3031
+            arm.update(passed=False, confirmed_rate=None)
+            stop = dict(reason='late', due_ms=757.75, observed_ms=870.21, remaining=240000 - n)
+            row.update(qualified=False, stop='scheduler', stop_at=stop, delay_ms=112.46, launched=n, accepted=n,
+                       delivered=n, within_500ms=n, scheduled_within_500ms=n, inventory=[240000, n, n, n],
+                       redis=[str(240000 - n), str(n), '0'], bucket_counts=[[0, 120000, 1516, 1516], [1, 120000, 1515, 1515]],
+                       timeline=[dict(sent=n, registered=n, credited=n, late=0, pending_end=0)])
+            row['delta'].update(issuer_routed=n, credit_single_sum=n)
+            writes = row['writes']
+            writes.update(observed=n)
+            writes['connections']['fresh'].update(count=31, total_write_us=1550)
+            writes['connections']['reused'].update(count=3000, total_write_us=15000)
+            writes['turnover'].update(sockets=31, replies=n)
+            evidence = writes['client_diagnostics']
+            evidence['window'].update(elapsed_ms=880)
+            evidence['window']['gc'].update(max_at_ms=789)
+            evidence['worst_delay'].update(due_ms=757.75, observed_ms=870.21)
+            args = self.sha, 4000, 12, '64x256', bool(reference), 'striped-buffer', 2
+            check_arm(arm, *args)
+            with patch.dict(stop, observed_ms=765), self.assertRaisesRegex(ValueError, 'stopped buyer'):
+                check_arm(arm, *args)
+            with self.assertRaisesRegex(ValueError, 'not sustained'):
+                compare(*arms)
+            report = '\n'.join(issuer.client_summary(arm))
+            self.assertIn('757.75 / 870.21', report)
+            self.assertIn('GC overlap shows timing only', report)
+
+    def test_fused_preflight_requires_matching_arm_and_complete_ledger_evidence(self):
+        for comparison in issuer.FUSED_CONTROLS:
+            for second in (False, True):
+                data = self.striped_report(comparison, second)
+                enabled = (comparison == 'striped-fused') != second
+                data['issuer_fused'] = enabled
+                for row in data['stages']:
+                    delta = row['delta']
+                    n = row['accepted']
+                    count = delta['admission_count']
+                    delta.update(fused_fresh=n if enabled else 0, fused_reads=count if enabled else 0,
+                                 fused_history=0, fused_fallback=0, preflight_fresh=n, ledger_bucket_reads=count)
+                    row['fused_preflight'] = issuer.verify_fused(row, enabled)
+                args = (self.sha, 2250, 12, '64x256', second, comparison, 2)
+                check_arm(data, *args)
+                with patch.dict(data, issuer_fused=not enabled), self.assertRaises(ValueError):
+                    check_arm(data, *args)
+                with patch.dict(data['stages'][-1]['fused_preflight'], fresh=-1), self.assertRaises(ValueError):
+                    check_arm(data, *args)
+                with self.assertRaises(ValueError):
+                    check_arm(data, self.sha, 4500, 12, '64x256', second, comparison, 2)
+
+    def test_4500_requires_a_complete_striped_ladder_or_an_audited_stop_before_the_reference(self):
+        for comparison in issuer.PACING_CONTROLS:
+            arms = [self.striped_report(comparison, second, 4500) for second in (False, True)]
+            for reference, data in enumerate(arms):
+                args = self.sha, 4500, 12, '64x256', bool(reference), comparison, 2
+                check_arm(data, *args)
+                rows = data['stages']
+                self.assertEqual(len(rows), 14)
+                with self.assertRaisesRegex(ValueError, 'Incomplete diagnostic'):
+                    check_arm(dict(data, stages=rows[:-1]), *args)
+                with patch.dict(rows[-1]['writes'], cohort=16), self.assertRaisesRegex(ValueError, 'diagnostic ladder'):
+                    check_arm(data, *args)
+                with patch.dict(rows[-2], qualified=False, stop='scheduler'):
+                    with self.assertRaisesRegex(ValueError, 'overload'):
+                        check_arm(data, *args)
+                    check_arm(dict(data, stages=rows[:-1], passed=False, confirmed_rate=None), *args)
+                with self.assertRaisesRegex(ValueError, 'striped diagnostic'):
+                    check_arm(data, self.sha, 4500, 12, '64x256', bool(reference), 'first-session', 2)
+            compare(*arms)
+
+    def test_keep_alive_cannot_be_inferred_from_startup_flags_or_mismatched_socket_totals(self):
+        name = 'striped-keepalive'
+        args = self.sha, 2250, 12, '64x256', True, name, 2
+        data = self.striped_report(name, True)
+        for change in [dict(issuer_keep_alive_requests=10000), dict(observed_keep_alive_requests=None),
+                       dict(keep_alive_probe=dict(available=False, reason='timeout')),
+                       dict(keep_alive_probe=dict(available=True, port=23181, requests=100))]:
+            with self.assertRaisesRegex(ValueError, 'Tomcat'):
+                check_arm(data | change, *args)
+        writes = data['stages'][0]['writes']
+        for change in [dict(max_writes_per_socket=101), dict(sockets=0), dict(replies=599), dict(missing_socket=1),
+                       dict(close_headers=601), dict(fresh_p99_us=51), dict(reused_p99_us=None)]:
+            with patch.dict(writes['turnover'], change), self.assertRaisesRegex(ValueError, 'socket'):
+                check_arm(data, *args)
+        with patch.dict(writes, past_end=1), self.assertRaisesRegex(ValueError, 'timing'):
+            check_arm(data, *args)
+        other = self.striped_report('striped-wake', False)
+        with self.assertRaisesRegex(ValueError, 'Tomcat'):
+            check_arm(dict(other, issuer_keep_alive_requests=100), self.sha, 2250, 12, '64x256', False, 'striped-wake', 2)
+
+    def test_audited_failure_allows_a_reference_without_passing_the_pair(self):
+        for name in ('striped-wake', 'striped-keepalive', 'striped-buffer'):
+            arms = [self.striped_report(name, second) for second in (False, True)]
+            for index, arm in enumerate(arms):
+                row = arm['stages'][-1]
+                with patch.dict(arm, passed=False, confirmed_rate=None), patch.dict(row, stop='scheduler', qualified=False), \
+                        patch.dict(row['writes'], past_end=1):
+                    check_arm(arm, self.sha, 2250, 12, '64x256', bool(index), name, 2)
+                    with self.assertRaisesRegex(ValueError, 'not sustained'):
+                        compare(*arms)
+                with patch.dict(row, scheduled_within_500ms=0), self.assertRaisesRegex(ValueError, 'Scheduled'):
+                    compare(*arms)
+                with patch.dict(row, stop='inflight'), self.assertRaisesRegex(ValueError, 'window'):
+                    check_arm(arm, self.sha, 2250, 12, '64x256', bool(index), name, 2)
+
+    def test_connection_summary_discloses_unavailable_probe_and_separate_write_populations(self):
+        data = self.striped_report('striped-keepalive', False)
+        data.update(passed=False, keep_alive_probe=dict(available=False, reason='timeout'))
+        with patch.dict(issuer.os.environ, GITHUB_STEP_SUMMARY='summary'), patch.object(issuer.Path, 'open') as output:
+            issuer.publish_connections(data)
+            report = output.return_value.__enter__.return_value.write.call_args.args[0]
+            self.assertIn('target failed', report)
+            self.assertIn('600 / 600 / 600', report)
+            self.assertIn('observed timeout', report)
+            self.assertIn('2 / 598 | 3.33 | 50 / 5', report)
 
     def test_width_pair_rejects_the_wrong_arm_or_wrong_timer_population(self):
         self.data.update(direct_batch=128)

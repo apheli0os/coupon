@@ -18,6 +18,21 @@ test('only isolated cohorts with fixed schedules may run', () => {
   assert.throws(() => validate(570000000, 80, 20, 'direct'));
 });
 
+test('serial comparisons retain immediate claims and balanced quote settings under a lower ceiling', () => {
+  const env = { CHECKOUT_WALLET_PAIR: 'true', CHECKOUT_RECEIPT_PAIR: 'false', CHECKOUT_AWAIT_DELIVERY: 'false',
+    CHECKOUT_CAPTURE_PERCENT: '100', CHECKOUT_QUOTE_CONTEXT: 'true' };
+  for (const [rate, seconds] of [[1, 1], [1, 20], [3, 20], [5, 20], [200, 30], [200, 60]]) {
+    validate(570000000, rate, seconds, 'instant', env);
+  }
+  validate(570000000, 320, 30, 'instant');
+  assert.throws(() => validate(570000000, 320, 30, 'instant', env), /invalid_wallet_pair/);
+  assert.throws(() => validate(570000000, 5, 20, 'existing', env), /invalid_wallet_pair/);
+  for (const change of [{ CHECKOUT_RECEIPT_PAIR: 'true' }, { CHECKOUT_AWAIT_DELIVERY: 'true' },
+    { CHECKOUT_CAPTURE_PERCENT: '50' }, { CHECKOUT_QUOTE_CONTEXT: 'false' }]) {
+    assert.throws(() => validate(570000000, 80, 30, 'instant', { ...env, ...change }), /invalid_wallet_pair/);
+  }
+});
+
 test('missing responses remain separate from completed payments and unattempted orders', () => {
   const order = { orderId: 'o', partition: 2, offset: 3, allocationToken: '1:2:3' };
   const state = { user: 1, order, coupon: 'c', attempted: true };
@@ -57,12 +72,37 @@ test('immediate checkout joins the same signed order, accelerates once and only 
     };
     const bind = async b => { assert.equal(b.coupon, '61'); calls.push('bind'); };
     const capture = async b => { assert.equal(b.order.orderId, '23'); calls.push('pay'); return 'PENDING'; };
-    const result = await checkout(buyer, send, { template:'8', activity:'9' }, 'original', arm, bind, capture);
+    const receipts = { claim: { PENDING: 0, DELIVERED: 0 }, expedite: { PENDING: 0, DELIVERED: 0 } };
+    const result = await checkout(buyer, send, { template:'8', activity:'9' }, 'original', arm, bind, capture,
+      undefined, receipts);
     assert.equal(result, 'PENDING');
+    assert.deepEqual(receipts, { claim: { PENDING: 1, DELIVERED: 0 }, expedite: { PENDING: 0, DELIVERED: 1 } });
     assert.deepEqual(calls, ['claim', 'buy', 'result', 'expedite', 'quote', 'bind', 'pay']);
     assert.equal(summarizeArm(arm).forwarded, snapshot ? 1 : 0);
     assert.equal(arm.expedited, 1);
   }
+});
+
+test('a pending expedite keeps the original read separate from delivery and does not reissue the claim', async () => {
+  const { checkout } = require('./cloud-wallet.cjs');
+  const arm = { snapshot: false, ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0, expedited: 0, throttled: 0 };
+  const receipts = { claim: { PENDING: 0, DELIVERED: 0 }, expedite: { PENDING: 0, DELIVERED: 0 } };
+  const labels = [];
+  const send = async (label, url, method, key) => {
+    labels.push(label);
+    if (label === 'claim' || label === 'expedite' || label === 'receipt') {
+      assert.equal(key, 'same');
+      return { claimId: '61', userCouponId: '61', state: label === 'receipt' ? 'DELIVERED' : 'PENDING' };
+    }
+    if (label === 'buy') return { orderId: '23', protocolVersion: 'redis-kafka-durable-v1',
+      state: 'KAFKA_DURABLE_ACCEPTED', allocationToken: '1:1:1', partition: 1, offset: '2' };
+    if (label === 'result') return { orderId: '23' };
+    return { availableCoupons: [{userCouponId: '61', payAmount: 0.9, discountAmount: 0.1}], unavailableCoupons: [] };
+  };
+  await checkout({ user: 42 }, send, { template: '8', activity: '9' }, 'same', arm, async () => {}, async () => 'PAID',
+    undefined, receipts);
+  assert.deepEqual(labels, ['claim', 'buy', 'result', 'expedite', 'receipt', 'quote']);
+  assert.deepEqual(receipts, { claim: { PENDING: 1, DELIVERED: 0 }, expedite: { PENDING: 1, DELIVERED: 0 } });
 });
 
 test('an expedite refusal uses the original receipt and keeps failure counts even if enrollment stops', async () => {
@@ -94,6 +134,22 @@ test('an expedite refusal uses the original receipt and keeps failure counts eve
     assert.equal(lookups, denied ? 0 : 1);
     assert.equal(stats.expedited, 1);
     assert.equal(stats.throttled, denied ? 0 : 1);
+  }
+});
+
+test('layout cohorts balance both quote choices within every full partition cycle', () => {
+  const { layoutQuoteArm } = require('./cloud-wallet.cjs');
+  for (const count of [1, 20, 60, 100, 300, 600, 1200, 2400, 12000]) {
+    const lanes = Array(8).fill(0);
+    let snapshots = 0;
+    for (let i = 0; i < count; i++) {
+      const arm = layoutQuoteArm(i);
+      assert.ok(arm === 'lookup' || arm === 'snapshot');
+      snapshots += Number(arm === 'snapshot');
+      lanes[i % 8] += arm === 'snapshot' ? 1 : -1;
+    }
+    assert.equal(snapshots, Math.ceil(count / 2));
+    assert.ok(lanes.every(gap => Math.abs(gap) <= 1));
   }
 });
 
