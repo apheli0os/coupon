@@ -217,6 +217,14 @@
       "CouponIssueCommit",
       "MessageOrigin"
     ],
+    "message/CouponLockBatchRequest.java": [
+      "CouponBindBatch",
+      "SettlementSweep"
+    ],
+    "message/CouponLockBatchResult.java": [
+      "CouponBindBatch",
+      "SettlementSweep"
+    ],
     "message/CouponLockRequest.java": [
       "CouponLifecycle",
       "SettlementSweep",
@@ -468,6 +476,15 @@
       "ActivityTemplateLifecycle",
       "CouponClaimRecovery",
       "CouponStockIncrease"
+    ],
+    "controller/CouponSettlementInternalController.java": [
+      "SettlementSweep"
+    ],
+    "service/CouponSettlementService.java": [
+      "SettlementSweep"
+    ],
+    "service/impl/GroupedCouponLocks.java": [
+      "SettlementSweep"
     ],
     "controller/CouponController.java": [
       "CouponIssueCommit",
@@ -755,6 +772,18 @@
       "OrderSweepProgress",
       "BatchStockRelease",
       "LegacyBatchReturn"
+    ],
+    "order/feign/CouponLockBatchReply.java": [
+      "CouponBindBatch"
+    ],
+    "order/feign/CouponFeignClient.java": [
+      "CouponBindBatch"
+    ],
+    "order/feign/fallback/CouponFeignClientFallbackFactory.java": [
+      "CouponBindBatch"
+    ],
+    "order/service/impl/GroupedCouponLocks.java": [
+      "CouponBindBatch"
     ],
     "order/feign/AdmissionFeignClient.java": [
       "LegacyBatchReturn",

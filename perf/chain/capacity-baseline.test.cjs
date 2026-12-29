@@ -140,3 +140,14 @@ test('CI rejects a missing measured stage, partial success, and reuse of the col
     assert.deepEqual(calls, ['smoke-preflight', 'smoke']);
   }
 });
+
+test('only hosted compose smoke uses an assigned benchmark port block', () => {
+  const { chainPorts } = require('./chain-ports.cjs');
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', BENCH_MYSQL_IN_COMPOSE: '1' };
+  assert.deepEqual(chainPorts({}), { gateway: 33180, seckill: 33182, order: 33183 });
+  assert.deepEqual(chainPorts({ ...hosted, BENCH_CI_PORT_PREFIX: '22' }), { gateway: 22180, seckill: 22182, order: 22183 });
+  assert.throws(() => chainPorts({ BENCH_CI_PORT_PREFIX: '22' }));
+  for (const prefix of ['33', '11', '223', '-1', '26\n', '127.0.0.1:20']) {
+    assert.throws(() => chainPorts({ ...hosted, BENCH_CI_PORT_PREFIX: prefix }));
+  }
+});

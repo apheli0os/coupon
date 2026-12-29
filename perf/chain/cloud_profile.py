@@ -35,6 +35,8 @@ TIMERS = {
     'mall_order_payment_merchant_listener_to_transaction': (),
     'mall_coupon_issue_stage': ('phase',),
     'mall_coupon_issue_expedite_duration': ('phase',),
+    'mall_coupon_lock_grouped_duration': (),
+    'mall_order_coupon_grouped_lock_queue': (),
     'mall_coupon_lock_latency': ('path',),
     'mall_coupon_lock_stage': ('stage',),
     'mall_internal_http': ('destination', 'operation', 'status'),
@@ -50,7 +52,8 @@ GATEWAY_ROUTES = {'coupon-claim-route', 'coupon-route', 'seckill-buy-route', 'se
 ROUTES = {'/api/orders', '/api/orders/{orderId}', '/api/orders/{orderId}/pay-confirmed', '/api/orders/{orderId}/apply-coupon',
           '/api/orders/{orderId}/payment', '/api/coupon/quote', '/api/seckill/result',
           '/api/seckill/{activityId}/buy', '/api/coupon/claim/{templateId}/requests',
-          '/api/coupon/claim/{templateId}/receipt'}
+          '/api/coupon/claim/{templateId}/receipt', '/api/coupon/internal/settlement/lock',
+          '/api/coupon/internal/settlement/lock-batch'}
 PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
 <configuration version="2.0" label="Checkout CPU" description="Bounded method sampling" provider="checkout">
   <event name="jdk.GCHeapSummary">
@@ -91,7 +94,7 @@ def timer_snapshot(payload):
         if match[1] == 'mall_internal_http' and (
             labels.get('destination') not in ('mall-order-service', 'mall-coupon-service', 'mall-seckill-service')
             or labels.get('operation') not in ('findByActivity', 'findKafkaDurableReceipt', 'kafkaDurableRecordCount',
-                                               'getOrder', 'lockCoupon', 'unlockCoupon', 'applyCoupon')
+                                               'getOrder', 'lockCoupon', 'lockCouponBatch', 'unlockCoupon', 'applyCoupon')
             or not re.fullmatch('(?:[1-5][0-9]{2}|none)', labels.get('status', ''))
         ):
             continue

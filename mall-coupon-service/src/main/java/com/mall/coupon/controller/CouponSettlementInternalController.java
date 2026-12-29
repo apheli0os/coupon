@@ -1,6 +1,8 @@
 package com.mall.coupon.controller;
 
 import com.mall.common.R;
+import com.mall.common.message.CouponLockBatchRequest;
+import com.mall.common.message.CouponLockBatchResult;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
@@ -22,6 +24,11 @@ public class CouponSettlementInternalController {
     @PostMapping("/lock")
     public R<CouponLockResult> lock(@Valid @RequestBody CouponLockRequest request) {
         return R.ok(settlementService.lockCoupon(request));
+    }
+
+    @PostMapping("/lock-batch")
+    public R<CouponLockBatchResult> lockBatch(@Valid @RequestBody CouponLockBatchRequest request) {
+        return R.ok(settlementService.lockBatch(request));
     }
 
     @PostMapping("/unlock")

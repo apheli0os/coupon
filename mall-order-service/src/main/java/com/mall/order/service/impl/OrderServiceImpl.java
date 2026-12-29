@@ -84,6 +84,7 @@ public class OrderServiceImpl implements OrderService {
     private volatile boolean combinedPaymentRead;
     private volatile boolean guardedCouponBind;
     private volatile LocalCouponBindBatcher couponBindBatcher;
+    private volatile GroupedCouponLocks groupedCouponLocks;
 
     @Autowired(required = false)
     void configureOptimizations(Environment environment, ObjectProvider<MeterRegistry> registryProvider) {
@@ -93,6 +94,7 @@ public class OrderServiceImpl implements OrderService {
             combinedPaymentRead = false;
             guardedCouponBind = false;
             couponBindBatcher = null;
+            groupedCouponLocks = null;
             return;
         }
         sharded = OrderShardRouting.sharded(environment);
@@ -104,6 +106,7 @@ public class OrderServiceImpl implements OrderService {
             registry.gauge("mall.order.coupon.bind.guarded", this, service -> service.guardedCouponBind ? 1.0 : 0.0);
         }
         couponBindBatcher = new LocalCouponBindBatcher(this::tryBindCouponBatch, environment, registry);
+        groupedCouponLocks = new GroupedCouponLocks(couponFeignClient, environment, registry);
     }
 
     public OrderServiceImpl(
@@ -594,7 +597,7 @@ public class OrderServiceImpl implements OrderService {
             precheckCharged = precheck.charged();
         } else {
             order = findByOrderIdForUser(orderId, userId, false);
-            if (!orderId.equals(order.getOrderId())) {
+            if (!orderId.equals(order.getOrderId()) || !Long.valueOf(userId).equals(order.getUserId())) {
                 throw new BizException(ResultCode.ORDER_NOT_FOUND);
             }
             precheckCharged = false;
@@ -622,7 +625,8 @@ public class OrderServiceImpl implements OrderService {
 
         R<CouponLockResult> lockResp;
         try {
-            lockResp = couponFeignClient.lockCoupon(lockRequest);
+            var locks = groupedCouponLocks;
+            lockResp = locks == null ? couponFeignClient.lockCoupon(lockRequest) : locks.lock(order.getActivityId(), lockRequest);
         } catch (Exception e) {
             log.error("调用优惠券锁券服务失败 orderId={} userId={} couponId={} cause={}",
                     orderId, userId, userCouponId, e.getMessage());

@@ -21,6 +21,8 @@ $env:_JAVA_OPTIONS = '-Xms64m -Xmx224m -Xss512k -XX:MaxDirectMemorySize=96m -XX:
 $state = & (Join-Path $PSScriptRoot 'state-path.ps1')
 $environment = Join-Path $PSScriptRoot 'environment.ps1'
 . (Join-Path $PSScriptRoot 'ci-smoke-diagnostics.ps1')
+. (Join-Path $PSScriptRoot 'chain-ports.ps1')
+$previousPortPrefix = $env:BENCH_CI_PORT_PREFIX
 $report = [ordered]@{
     run_id = $env:BENCH_RUN_KEY
     started_utc = [DateTime]::UtcNow.ToString('o')
@@ -153,6 +155,12 @@ try {
         $report.jar_sha256[$module] = (Get-FileHash -Algorithm SHA256 -LiteralPath $jar).Hash
     }
 
+    if ($env:GITHUB_ACTIONS -ceq 'true' -and $env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
+        $report.phase = 'select_loopback_ports'
+        $range = Get-Content -LiteralPath '/proc/sys/net/ipv4/ip_local_port_range' -Raw
+        $env:BENCH_CI_PORT_PREFIX = Select-ChainSmokePorts -EphemeralRange $range
+        $report.runtime.port_prefix = [int]$env:BENCH_CI_PORT_PREFIX
+    }
     $report.phase = 'start_dependencies_and_applications'
     if (Test-Path -LiteralPath $state) { throw 'Smoke run directory already exists' }
     [void][IO.Directory]::CreateDirectory($state)
@@ -232,6 +240,7 @@ try {
         'Insufficient runner disk space for the smoke', 'Required runner executable unavailable', 'Java executable unavailable in JAVA_HOME',
         'Docker Compose unavailable', 'Prebuilt application jar unavailable', 'Smoke run directory already exists',
         'Cannot secure the smoke run directory', 'Host RAM reserve reached during database startup', 'MySQL readiness timed out',
+        'Invalid ephemeral port range', 'No idle smoke port group outside the ephemeral range',
         'Redis readiness probe failed', 'Unexpected stages from the capacity driver', 'Capacity driver did not complete its smoke',
         'Smoke stages did not use distinct activities', 'Smoke evidence did not reconcile both stages'
     if ($safeReasons -ccontains $_.Exception.Message -or $_.Exception.Message -cmatch '^Docker exited with [0-9]+$') {
@@ -256,6 +265,7 @@ try {
             $failed = $true
         }
     }
+    $env:BENCH_CI_PORT_PREFIX = $previousPortPrefix
     $report.passed = !$failed
     $report.finished_utc = [DateTime]::UtcNow.ToString('o')
     Save-Report
