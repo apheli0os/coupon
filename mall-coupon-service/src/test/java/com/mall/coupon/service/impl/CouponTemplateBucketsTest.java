@@ -679,4 +679,44 @@ class CouponTemplateBucketsTest {
             registry.close();
         }
     }
+
+    @Test
+    void optimisticBucketConfirmationUpdatesIssuesBeforeCreditingBucketAndSkipsBucketOnShortConfirm() {
+        var registry = new SimpleMeterRegistry();
+        try {
+            var templates = mock(CouponTemplateMapper.class);
+            var issues = mock(CouponIssueMapper.class);
+            var bucketMapper = mock(CouponTemplateBucketMapper.class);
+            var tx = mock(CouponIssueTransactions.class);
+            when(tx.commit(org.mockito.ArgumentMatchers.any()))
+                    .thenAnswer(call -> call.<java.util.function.Supplier<?>>getArgument(0).get());
+            var buckets = new CouponTemplateBuckets(bucketMapper, templates, issues, tx, 2);
+            var ledger = new CouponIssueLedger(templates, issues, mock(), mock(),
+                    new CouponIssueSnapshot(new ObjectMapper().findAndRegisterModules()),
+                    tx, mock(), new CouponIssueMetrics(registry), mock(), true);
+            ledger.attachTemplateBuckets(buckets);
+            var template = new com.mall.coupon.domain.entity.CouponTemplate();
+            template.setId(55L);
+            template.setTotal(10);
+            template.setReceived(0);
+            when(templates.findForPublish(55L)).thenReturn(template);
+            when(bucketMapper.listBuckets(55L)).thenReturn(List.of(
+                    new CouponTemplateBucketMapper.BucketRow(55L, 0, 5, 2, 0),
+                    new CouponTemplateBucketMapper.BucketRow(55L, 1, 5, 0, 0)));
+            when(templates.incrReceivedBy(55L, 2)).thenReturn(1);
+            when(issues.confirm(55L, List.of(101L, 102L))).thenReturn(2);
+            when(bucketMapper.confirmIssued(55L, 0, 2)).thenReturn(1);
+
+            var pending = List.of(
+                    new CouponIssue(101L, 55L, 2L, 1L, "k1", 1L, "{}", "t1", 0, false),
+                    new CouponIssue(102L, 55L, 4L, 1L, "k2", 1L, "{}", "t2", 0, false));
+            assertEquals(2, ledger.confirmIssues(55L, pending));
+            var order = org.mockito.Mockito.inOrder(templates, issues, bucketMapper);
+            order.verify(templates).incrReceivedBy(55L, 2);
+            order.verify(issues).confirm(55L, List.of(101L, 102L));
+            order.verify(bucketMapper).confirmIssued(55L, 0, 2);
+        } finally {
+            registry.close();
+        }
+    }
 }

@@ -10,7 +10,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.dao.DataIntegrityViolationException;
-import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -18,6 +17,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import javax.sql.DataSource;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -29,10 +29,10 @@ import java.util.Optional;
 final class CouponIssueBatchStore {
     record BucketView(CouponTemplate template, boolean history) { }
 
-    private static final BeanPropertyRowMapper<CouponTemplate> TEMPLATE =
-            new BeanPropertyRowMapper<>(CouponTemplate.class, true);
-    private static final String BUCKET_VIEW = "SELECT t.*, EXISTS (SELECT 1 FROM coupon_claim_issue "
-            + "WHERE template_id=? AND user_id IN ";
+    private static final String BUCKET_VIEW = "SELECT t.id,t.merchant_id,t.name,t.type,t.discount_value,"
+            + "t.max_discount_amount,t.threshold,t.target,t.product_code,t.total,t.received,t.per_user_limit,"
+            + "t.valid_days,t.start_time,t.end_time,t.status,t.create_time,t.update_time,"
+            + "EXISTS (SELECT 1 FROM coupon_claim_issue WHERE template_id=? AND user_id IN ";
     private static final String SELECT = "SELECT " + CouponIssueMapper.FIELDS + " FROM coupon_claim_issue WHERE ";
     private static final String READ = SELECT + "template_id=? AND (";
     private static final String KEY = "(user_id=? AND request_key=?)";
@@ -185,7 +185,7 @@ final class CouponIssueBatchStore {
             if (rows.wasNull() || history < 0 || history > 1) {
                 throw new DataIntegrityViolationException("Missing bucket history marker");
             }
-            var current = TEMPLATE.mapRow(rows, 0);
+            var current = readTemplate(rows);
             if (!Long.valueOf(template).equals(current.getId()) || rows.next()) {
                 throw new DataIntegrityViolationException("Unexpected bucket template");
             }
@@ -195,6 +195,29 @@ final class CouponIssueBatchStore {
             }
             return new BucketView(current, history == 1);
         });
+    }
+
+    private static CouponTemplate readTemplate(ResultSet rows) throws SQLException {
+        var current = new CouponTemplate();
+        current.setId(rows.getObject(1, Long.class));
+        current.setMerchantId(rows.getObject(2, Long.class));
+        current.setName(rows.getString(3));
+        current.setType(rows.getObject(4, Integer.class));
+        current.setDiscountValue(rows.getBigDecimal(5));
+        current.setMaxDiscountAmount(rows.getBigDecimal(6));
+        current.setThreshold(rows.getBigDecimal(7));
+        current.setTarget(rows.getObject(8, Integer.class));
+        current.setProductCode(rows.getString(9));
+        current.setTotal(rows.getObject(10, Integer.class));
+        current.setReceived(rows.getObject(11, Integer.class));
+        current.setPerUserLimit(rows.getObject(12, Integer.class));
+        current.setValidDays(rows.getObject(13, Integer.class));
+        current.setStartTime(rows.getObject(14, LocalDateTime.class));
+        current.setEndTime(rows.getObject(15, LocalDateTime.class));
+        current.setStatus(rows.getObject(16, Integer.class));
+        current.setCreateTime(rows.getObject(17, LocalDateTime.class));
+        current.setUpdateTime(rows.getObject(18, LocalDateTime.class));
+        return current;
     }
 
     List<Position> bucketPositions(long template, List<Long> buyers) {

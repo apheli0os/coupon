@@ -82,6 +82,12 @@ final class CouponWalletBatchWriter {
 
     static void bind(PreparedStatement statement, List<UserCoupon> rows) throws SQLException {
         int index = 1;
+        LocalDateTime lastExpire = null;
+        String lastExpireText = null;
+        LocalDateTime lastCreate = null;
+        String lastCreateText = null;
+        LocalDateTime lastUpdate = null;
+        String lastUpdateText = null;
         for (var row : rows) {
             statement.setLong(index++, row.getId());
             statement.setLong(index++, row.getUserId());
@@ -95,9 +101,65 @@ final class CouponWalletBatchWriter {
             statement.setObject(index++, row.getTarget());
             statement.setString(index++, row.getProductCode());
             statement.setInt(index++, row.getStatus());
-            statement.setObject(index++, row.getExpireTime());
-            statement.setObject(index++, row.getCreateTime());
-            statement.setObject(index++, row.getUpdateTime());
+            LocalDateTime expire = row.getExpireTime();
+            if (expire != null && expire.getNano() == 0) {
+                if (!expire.equals(lastExpire)) {
+                    lastExpire = expire;
+                    lastExpireText = formatWholeSecond(expire);
+                }
+                statement.setString(index++, lastExpireText);
+            } else {
+                statement.setObject(index++, expire);
+            }
+            LocalDateTime create = row.getCreateTime();
+            if (create != null && create.getNano() == 0) {
+                if (!create.equals(lastCreate)) {
+                    lastCreate = create;
+                    lastCreateText = formatWholeSecond(create);
+                }
+                statement.setString(index++, lastCreateText);
+            } else {
+                statement.setObject(index++, create);
+            }
+            LocalDateTime update = row.getUpdateTime();
+            if (update != null && update.getNano() == 0) {
+                if (update.equals(lastCreate)) {
+                    statement.setString(index++, lastCreateText);
+                } else {
+                    if (!update.equals(lastUpdate)) {
+                        lastUpdate = update;
+                        lastUpdateText = formatWholeSecond(update);
+                    }
+                    statement.setString(index++, lastUpdateText);
+                }
+            } else {
+                statement.setObject(index++, update);
+            }
         }
+    }
+
+    static String formatWholeSecond(LocalDateTime time) {
+        char[] chars = new char[19];
+        int year = time.getYear();
+        chars[0] = (char) ('0' + year / 1000 % 10);
+        chars[1] = (char) ('0' + year / 100 % 10);
+        chars[2] = (char) ('0' + year / 10 % 10);
+        chars[3] = (char) ('0' + year % 10);
+        chars[4] = '-';
+        putTwoDigits(chars, 5, time.getMonthValue());
+        chars[7] = '-';
+        putTwoDigits(chars, 8, time.getDayOfMonth());
+        chars[10] = ' ';
+        putTwoDigits(chars, 11, time.getHour());
+        chars[13] = ':';
+        putTwoDigits(chars, 14, time.getMinute());
+        chars[16] = ':';
+        putTwoDigits(chars, 17, time.getSecond());
+        return new String(chars);
+    }
+
+    private static void putTwoDigits(char[] chars, int offset, int value) {
+        chars[offset] = (char) ('0' + value / 10);
+        chars[offset + 1] = (char) ('0' + value % 10);
     }
 }

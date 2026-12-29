@@ -30,6 +30,13 @@ public class CouponIssueHolds {
     private static final String SCRIPT_HOLD = "lua/coupon_issue_hold.lua";
     private static final String SCRIPT_HOLD_BATCH = "lua/coupon_issue_hold_batch.lua";
     private static final Pattern HOLD = Pattern.compile("ISSUE:([0-9]{1,19}):([a-f0-9]{64})");
+    private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+    });
     private final StringRedisTemplate redis;
     private final LuaScriptExecutor scripts;
     private final CouponIssueMapper issues;
@@ -289,11 +296,8 @@ public class CouponIssueHolds {
     }
 
     private static String digest(CouponIssue issue) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(issue.requestKey().getBytes(StandardCharsets.US_ASCII)));
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException(failure);
-        }
+        MessageDigest sha = SHA256.get();
+        sha.reset();
+        return HexFormat.of().formatHex(sha.digest(issue.requestKey().getBytes(StandardCharsets.US_ASCII)));
     }
 }

@@ -109,13 +109,13 @@ class CouponWalletBatchWriterTest {
         verify(statement).setLong(1, 31L);
         verify(statement).setObject(4, null);
         verify(statement).setString(5, first.getCouponName());
-        verify(statement).setObject(13, now.plusDays(7));
+        verify(statement).setString(13, "2026-01-08 10:00:00");
         verify(statement).setLong(16, 32L);
         verify(statement).setLong(17, 13L);
         verify(statement).setObject(19, 44L);
         verify(statement).setBigDecimal(24, second.getThreshold());
         verify(statement).setString(26, "sku-2");
-        verify(statement).setObject(30, now);
+        verify(statement).setString(30, "2026-01-01 10:00:00");
         verify(connection).commit();
         verify(coupons, never()).batchInsertIgnore(anyList());
         assertEquals(2, registry.get("mall.coupon.issue.wallet.bound").counter().count());
@@ -214,5 +214,19 @@ class CouponWalletBatchWriterTest {
         verify(coupons).batchInsertIgnore(List.of(row));
         verify(connection, never()).prepareStatement(anyString());
         verify(connection).commit();
+    }
+
+    @Test
+    void subSecondTimestampsKeepObjectBindingAndDistinctWholeSecondsAreFormatted() throws Exception {
+        configure();
+        var subSecond = LocalDateTime.of(2026, 1, 1, 10, 0, 1, 500_000_000);
+        var row = CouponIssueSnapshot.wallet(CouponIssueSnapshot.create(template(), 12, 31, subSecond));
+        row.setExpireTime(subSecond.plusDays(1));
+        row.setCreateTime(subSecond);
+        row.setUpdateTime(null);
+        CouponWalletBatchWriter.bind(statement, List.of(row));
+        verify(statement).setObject(13, subSecond.plusDays(1));
+        verify(statement).setObject(14, subSecond);
+        verify(statement).setObject(15, null);
     }
 }

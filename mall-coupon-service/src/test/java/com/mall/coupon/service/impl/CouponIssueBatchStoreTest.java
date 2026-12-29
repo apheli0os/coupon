@@ -114,6 +114,46 @@ class CouponIssueBatchStoreTest {
     }
 
     @Test
+    void bucketViewReadsAllTemplateFieldsDirectlyAndCountsFreshViews() throws Exception {
+        mysql();
+        ResultSet rows = mock();
+        var start = java.time.LocalDateTime.of(2026, 1, 1, 0, 0);
+        var end = start.plusDays(7);
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getInt("buyer_history")).thenReturn(0);
+        when(rows.getObject(1, Long.class)).thenReturn(41L);
+        when(rows.getObject(2, Long.class)).thenReturn(9L);
+        when(rows.getString(3)).thenReturn("direct");
+        when(rows.getObject(4, Integer.class)).thenReturn(1);
+        when(rows.getBigDecimal(5)).thenReturn(new java.math.BigDecimal("5.00"));
+        when(rows.getBigDecimal(6)).thenReturn(new java.math.BigDecimal("10.00"));
+        when(rows.getBigDecimal(7)).thenReturn(new java.math.BigDecimal("20.00"));
+        when(rows.getObject(8, Integer.class)).thenReturn(0);
+        when(rows.getString(9)).thenReturn("SKU-1");
+        when(rows.getObject(10, Integer.class)).thenReturn(100);
+        when(rows.getObject(11, Integer.class)).thenReturn(10);
+        when(rows.getObject(12, Integer.class)).thenReturn(2);
+        when(rows.getObject(13, Integer.class)).thenReturn(5);
+        when(rows.getObject(14, java.time.LocalDateTime.class)).thenReturn(start);
+        when(rows.getObject(15, java.time.LocalDateTime.class)).thenReturn(end);
+        when(rows.getObject(16, Integer.class)).thenReturn(1);
+        when(rows.getObject(17, java.time.LocalDateTime.class)).thenReturn(start);
+        when(rows.getObject(18, java.time.LocalDateTime.class)).thenReturn(start);
+        var view = transactions.commit(() -> store.bucketView(41L, List.of(17L)));
+        assertFalse(view.history());
+        assertEquals(41L, view.template().getId());
+        assertEquals(9L, view.template().getMerchantId());
+        assertEquals("direct", view.template().getName());
+        assertEquals("SKU-1", view.template().getProductCode());
+        assertEquals(100, view.template().getTotal());
+        assertEquals(2, view.template().getPerUserLimit());
+        assertEquals(start, view.template().getStartTime());
+        assertEquals(end, view.template().getEndTime());
+        assertEquals(1, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+    }
+
+    @Test
     void bucketPositionsUseTheOwningTransactionAndRetainAllMaximumOrdinals() throws Exception {
         mysql();
         var buyers = List.of(17L, 19L);

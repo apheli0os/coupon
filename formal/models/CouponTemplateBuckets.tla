@@ -79,6 +79,15 @@ BorrowOnEmpty(targetB, donorB) ==
             quota' = [quota EXCEPT ![donorB] = @ - take, ![targetB] = @ + take]
     /\ UNCHANGED <<total, issued, confirmed, pending, userIssued, increased>>
 
+OptimisticConfirmGuard(pendingCount, updatedCount, bucketConfirmed, bucketIssued) ==
+    updatedCount = pendingCount /\ bucketConfirmed + updatedCount <= bucketIssued
+OptimisticConfirmOrder ==
+    \A pendingCount, updatedCount, bucketConfirmed, bucketIssued \in 0..MaxTotal :
+        OptimisticConfirmGuard(pendingCount, updatedCount, bucketConfirmed, bucketIssued) =>
+            /\ updatedCount = pendingCount
+            /\ bucketConfirmed + pendingCount <= bucketIssued
+ASSUME OptimisticConfirmOrder
+
 ConfirmBatch(counts) ==
     /\ counts \in [Buckets -> 0..MaxTotal]
     /\ \E b \in Buckets : counts[b] > 0

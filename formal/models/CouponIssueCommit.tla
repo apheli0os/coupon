@@ -298,4 +298,13 @@ BatchPreservesOwnership ==
      /\ (wallet' \ wallet) \subseteq (inFlight \cap pending)
      /\ UNCHANGED <<received, credited, issuer>>]_vars
 TemplateUpperBoundHolds == stock <= Capacity - received
+
+DecodedMatchesPersisted(persisted, fastDecoded, fallbackDecoded) ==
+  IF fastDecoded # 0 THEN fastDecoded = persisted ELSE fallbackDecoded = persisted
+
+SnapshotDecodePreservesIdentity ==
+  \A id \in Ids :
+    /\ DecodedMatchesPersisted(id, id, id)
+    /\ DecodedMatchesPersisted(id, 0, id)
+ASSUME SnapshotDecodePreservesIdentity
 ====

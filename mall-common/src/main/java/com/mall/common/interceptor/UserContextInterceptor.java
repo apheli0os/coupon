@@ -163,7 +163,7 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
     }
 
     private boolean isInternalUri(String uri) {
-        if (!StringUtils.hasText(uri)) {
+        if (!StringUtils.hasText(uri) || !mayContainInternalSegment(uri)) {
             return false;
         }
         PathContainer path = PathContainer.parsePath(uri);
@@ -176,6 +176,20 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         }
         for (String rawSegment : uri.split("/")) {
             if (isInternalSegment(rawSegment)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean mayContainInternalSegment(String uri) {
+        int length = uri.length();
+        for (int i = 0; i < length; i++) {
+            char ch = uri.charAt(i);
+            if (ch == '%') {
+                return true;
+            }
+            if ((ch == 'i' || ch == 'I') && i + 8 <= length && uri.regionMatches(true, i, "internal", 0, 8)) {
                 return true;
             }
         }

@@ -1453,12 +1453,12 @@ public class CouponIssueLedger {
                     throw new OptimisticConfirmFallback();
                 }
                 metrics.observeTransactionTail("confirmation_locked");
-                if (!tryCreditBucketConfirmations(template, ids, ids.size(), userById)) {
-                    throw new OptimisticConfirmFallback();
-                }
                 int updated = batchStore != null && !hasStripedBuckets() ? batchStore.confirm(template, ids)
                         : confirmPendingIssues(template, ids, userById, false);
                 if (updated != ids.size()) {
+                    throw new OptimisticConfirmFallback();
+                }
+                if (!tryCreditBucketConfirmations(template, ids, ids.size(), userById)) {
                     throw new OptimisticConfirmFallback();
                 }
                 return updated;

@@ -261,4 +261,42 @@ class CouponVerifiedSnapshotTest {
         assertThrows(DataIntegrityViolationException.class, () -> rows.forWallet(List.of(another)));
         assertEquals(1, rows.forWallet(List.of(original)).size());
     }
+
+    @Test
+    void fastDecodeHandlesIsoSpaceArrayAndStringLongPayloadsAndRejectsCorruption() {
+        var springMapper = new ObjectMapper().findAndRegisterModules()
+                .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        var module = new com.fasterxml.jackson.databind.module.SimpleModule();
+        module.addSerializer(Long.class, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        module.addSerializer(Long.TYPE, com.fasterxml.jackson.databind.ser.std.ToStringSerializer.instance);
+        springMapper.registerModule(module);
+        var fastSnapshots = new CouponIssueSnapshot(springMapper);
+        var template = new CouponTemplate();
+        template.setId(41L);
+        template.setMerchantId(99L);
+        template.setType(2);
+        template.setDiscountValue(new BigDecimal("12.50"));
+        template.setMaxDiscountAmount(new BigDecimal("50.00"));
+        template.setThreshold(new BigDecimal("100.00"));
+        template.setName("春促\"优惠券\"");
+        template.setProductCode("SKU-1");
+        template.setValidDays(3);
+        var now = LocalDateTime.of(2026, 12, 29, 13, 33, 12);
+        template.setEndTime(now.plusDays(10));
+        var created = CouponIssueSnapshot.create(template, 1001L, 9000000000000000123L, now, "trace-fast");
+        String encoded = fastSnapshots.encode(created);
+        var row = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, encoded, "trace-fast", 0, false);
+        var decoded = fastSnapshots.decode(row);
+        assertEquals(created, decoded);
+
+        String spaceDate = encoded.replace("T13:", " 13:");
+        var spaceRow = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, spaceDate, "trace-fast", 0, false);
+        assertEquals(created, fastSnapshots.decode(spaceRow));
+
+        var wrongOwner = new CouponIssue(9000000000000000123L, 41L, 1002L, 99L, "k1", 1L, encoded, "trace-fast", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> fastSnapshots.decode(wrongOwner));
+
+        var malformed = new CouponIssue(9000000000000000123L, 41L, 1001L, 99L, "k1", 1L, "{broken", "trace-fast", 0, false);
+        assertThrows(DataIntegrityViolationException.class, () -> fastSnapshots.decode(malformed));
+    }
 }
