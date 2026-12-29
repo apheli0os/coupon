@@ -1,0 +1,154 @@
+import json
+import os
+import subprocess
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import cloud_checkout as lab
+import cloud_green
+from cloud_checkout import require
+
+PLANS = {'stages': ('prepare_coupon', 'prepare_order', 'quote', 'bind', 'capture'),
+         'existing': ('prepare_coupon', 'checkout')}
+
+
+def verify_steps(row, scope):
+    require(tuple(row['reports']) == PLANS[scope] and row['scope'] == scope, 'Unexpected wallet steps')
+    for name, r in row['reports'].items():
+        totals = r['per_second']['totals']
+        require(not r['failures'] and not r['late'] and not r['dropped'] and r['first'] == row['first']
+                and row['planned'] == r['planned'] == r['launched'] == r['completed'] == totals['total_paid']
+                and not totals['final_inflight'], 'Incomplete wallet step')
+        if name in ('quote', 'bind', 'capture'):
+            require(totals['total_calls'] == row['planned'], 'Unexpected request amplification')
+
+
+def sample_summary(points):
+    if not points:
+        return {}
+    prev = [-1, 0, 0, 0]
+    for at, charged, posted, redeemed in points:
+        require(at > prev[0] and charged >= prev[1] and posted >= prev[2] and redeemed >= prev[3]
+                and charged >= posted >= redeemed, 'Non-monotone settlement snapshot')
+        prev = [at, charged, posted, redeemed]
+    return dict(pending_post_peak=max(c-p for _, c, p, _ in points),
+                pending_use_peak=max(p-r for _, _, p, r in points),
+                pending_end=points[-1][1]-points[-1][3])
+
+
+class Wallet(cloud_green.GreenCheckout):
+    def __init__(self, stack, scope):
+        super().__init__(stack)
+        require(scope in PLANS, 'Invalid wallet scope')
+        self.data.update(scope=scope, variant='preissued', experiment='component-wallet', await_delivery=True,
+                         direct_expedite=False, intended_mix=None, mix_rate=None, primary='buyer_capture')
+        self.scope = scope
+
+    def sample(self, first, count):
+        cohort = f'user_id BETWEEN {first} AND {first+count-1}'
+        return list(map(int, self.sql(f"""
+            SELECT
+              (SELECT COUNT(*) FROM mall_order.local_channel_charge WHERE {cohort}),
+              (SELECT COUNT(*) FROM mall_order.order_payment_ledger WHERE {cohort} AND state='PAID'),
+              (SELECT COUNT(*) FROM mall_coupon.coupon_settlement WHERE {cohort} AND status=1)
+        """).split()))
+
+    def measure_wallet(self, first, rate, seconds):
+        count = rate * seconds
+        self.phase(f'{self.scope} {rate}/s for {seconds}s')
+        lab.until(self.ready, 35, 'No healthy consumers')
+        env = super().driver_environment() | dict(MODE='component-wallet')
+        env.pop('CHECKOUT_GREEN_PERCENT')
+        env.pop('CHECKOUT_GREEN_NOTIFY')
+        cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-wallet.cjs', self.scope,
+               str(first), str(rate), str(seconds)]
+        before = self.order_counters(self.ports['order'])
+        cpu = lab.cpu_ticks()
+        start = time.monotonic()
+        points = []
+        with subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, env=env) as proc:
+            try:
+                while True:
+                    try:
+                        raw, _ = proc.communicate(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        self.check_apps()
+                        require(time.monotonic()-start < 480, 'Wallet driver timed out')
+                        point = self.sample(first, count)
+                        if point[0]:
+                            points.append([round(time.monotonic()-start, 3), *point])
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        require(proc.returncode == 0, 'Wallet client stopped before complete cohort')
+        row = json.loads(raw)
+        receipts = row.pop('receipts')
+        require((row['first'], row['rate'], row['seconds'], row['planned'], row['mode']) ==
+                (first, rate, seconds, count, self.scope), 'Mismatched wallet cohort')
+        row.update(launched=count, paid=count, captured=count, kind='wallet', scope=self.scope, audit_passed=False,
+                   cpu_busy_pct=lab.busy_pct(cpu, lab.cpu_ticks()), ledger_samples=points)
+        self.data['stages'].append(row)
+        self.save()
+        verify_steps(row, self.scope)
+        act = row['activity']
+        self.expected_receipts[act] = receipts
+        self.unconfirmed[act] = []
+        terminal = self.sample(first, count)
+        points.append([round(time.monotonic()-start, 6), *terminal])
+        row['debt'] = sample_summary(points)
+        require(self.audit(row, receipts), 'Order or inventory totals do not reconcile')
+        end = self.order_counters(self.ports['order'])
+        row['delta'] = delta = {k: end[k]-before[k] for k in before}
+        require(delta['posted'] == count and not any(delta[k] for k in ('quarantined', 'invalid', 'failed', 'split')),
+                'Invalid merchant ledger')
+        require(self.sample(first, count) == [count]*3, 'Missing credit or use')
+        row['audit_passed'] = True
+        row['windows'] = {}
+        for name, r in row['reports'].items():
+            r.update(audit_passed=True, status='completed')
+            steady = json.loads(lab.execute(['node', 'perf/chain/cloud-component.cjs', 'evaluate'], data=json.dumps(r)))
+            row['windows'][name] = dict(eligible=steady['eligible'], net_backlog=steady['net_backlog'],
+                                        reasons=steady['reasons'], completion_tps=steady['paid_tps'],
+                                        http_qps=steady['http_qps'], effective_inflight=steady['effective_inflight'])
+        row['eligible'] = (all(w['eligible'] for w in row['windows'].values())
+                           and row['debt']['pending_end'] <= max(1, count * 0.05))
+        self.save()
+        return row['eligible']
+
+    def run(self):
+        lab.check_host()
+        require(not lab.SECOND_STACK and os.getenv('MODE') == 'component-wallet'
+                and os.environ['SUITE'] == 'component-' + self.scope
+                and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Hosted wallet test required')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.dependencies()
+        self.launch()
+        for i, (rate, seconds) in enumerate(((1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20))):
+            eligible = self.measure_wallet(570000000+i*100000, rate, seconds)
+            if seconds > 1 and not eligible:
+                self.data['stop_rate'] = rate
+                break
+        self.phase('verify closed inventory and coupon settlement')
+        for row in self.data['stages']:
+            lab.until(lambda: self.closed(row), 420, 'Wallet expiry did not reconcile')
+            row['expiry_confirmed'] = True
+            self.save()
+        self.data['highest_clean_input'] = max((r['rate'] for r in self.data['stages'] if r['eligible']), default=0)
+        require(self.data['highest_clean_input'], 'No stable wallet sample')
+        self.data['passed'] = True
+        self.phase('finished')
+
+
+if __name__ == '__main__':
+    with ExitStack() as stack:
+        runner = Wallet(stack, os.environ['SUITE'].split('-')[-1])
+        try:
+            runner.run()
+        except Exception:
+            runner.diagnostics()
+            runner.save()
+            raise
