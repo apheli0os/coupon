@@ -10,7 +10,8 @@ WaitBudget(spent) == IF spent < deadline - 100 THEN deadline - spent ELSE 100
 Init ==
   /\ deadline \in Deadlines
   /\ wallet = {} /\ confirmed = {} /\ waiting = {} /\ sent = {}
-  /\ response \in {"none", "scheduled"} /\ call \in Keys /\ budget = 0 /\ admission \in {0,75,149,150,249,250,300,450}
+  /\ response \in {"none", "scheduled", "readPending"} /\ call \in Keys
+  /\ budget = 0 /\ admission \in {0,75,119,120,149,150,249,250,300,450}
 
 AdmissionComplete ==
   /\ response = "scheduled"
@@ -28,6 +29,19 @@ Observe ==
   /\ budget' \in {100, WaitBudget(admission)} /\ UNCHANGED admission
   /\ UNCHANGED <<deadline, wallet, confirmed, sent, call>>
 
+ObserveSignal(available) ==
+  /\ response = "readPending"
+  /\ IF available /\ admission < 120
+     THEN /\ waiting' = {call} /\ response' = "signal"
+          /\ budget' = 120 - admission
+     ELSE /\ waiting' = {} /\ response' = "lookup" /\ budget' = 0
+  /\ UNCHANGED <<deadline, wallet, confirmed, sent, call, admission>>
+
+SignalDeadline ==
+  /\ response = "signal"
+  /\ response' = "signalExpired" /\ budget' = 0
+  /\ UNCHANGED <<deadline, wallet, confirmed, sent, call, admission, waiting>>
+
 Materialize(id) ==
   /\ wallet' = wallet \cup {id}
   /\ UNCHANGED <<deadline, waiting, confirmed, sent, response, call, admission, budget>>
@@ -40,6 +54,7 @@ Commit(batch, changed) ==
   /\ UNCHANGED <<deadline, wallet, waiting, response, call, admission, budget>>
 
 Notify ==
+  /\ response \in {"pending", "signal"}
   /\ call \in waiting \cap sent
   /\ response' = "delivered" /\ waiting' = {}
   /\ budget' = 0 /\ UNCHANGED <<deadline, wallet, confirmed, sent, call, admission>>
@@ -55,6 +70,8 @@ LoseNotification ==
 
 Next ==
   \/ AdmissionComplete \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ \E available \in BOOLEAN : ObserveSignal(available)
+  \/ SignalDeadline
   \/ \E id \in Items : Materialize(id)
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
@@ -63,22 +80,26 @@ AfterCommitOnly ==
   /\ confirmed \subseteq wallet
   /\ sent \subseteq {Owner(id) : id \in confirmed}
   /\ (response = "delivered" => call \in {Owner(id) : id \in confirmed})
-ObserveAfterAdmission == [][response # "pending" /\ response' = "pending" => response = "none"]_vars
+ObserveAfterAdmission == [][
+  /\ (response # "pending" /\ response' = "pending" => response = "none")
+  /\ (response # "signal" /\ response' = "signal" => response = "readPending" /\ admission < 120)
+]_vars
 CommittedWakeOnly == [][
   response # "delivered" /\ response' = "delivered" =>
-     /\ response \in {"none", "pending"}
+     /\ response \in {"none", "pending", "signal"}
      /\ call \in sent
      /\ call \in {Owner(id) : id \in confirmed}
      /\ waiting' = {} /\ budget' = 0
 ]_vars
 RefusalIsTerminal == [][response = "refused" => response' = "refused"]_vars
-Bounded == waiting \subseteq {call} /\ (response = "pending") = (call \in waiting)
+Bounded == waiting \subseteq {call} /\ (response \in {"pending", "signal", "signalExpired"}) = (call \in waiting)
 GraceBound ==
-  /\ ((waiting = {}) = (budget = 0))
-  /\ (waiting # {} => budget \in 100..deadline)
+  /\ ((waiting = {} \/ response = "signalExpired") = (budget = 0))
+  /\ (response = "pending" => budget \in 100..deadline)
   /\ (budget > 100 => admission + budget <= deadline)
+SignalBound == response = "signal" => (budget \in 1..120 /\ admission + budget = 120)
 DefaultUnchanged == deadline = 250 => budget <= 250
 NoExtraAfterDeadline == admission >= deadline - 100 => budget <= 100
 FallBackIsTerminal == [][response = "lookup" => response' = "lookup"]_vars
-EventuallyReleased == [](response = "pending" => <>(waiting = {}))
+EventuallyReleased == [](waiting # {} => <>(waiting = {}))
 ====

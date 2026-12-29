@@ -347,6 +347,26 @@ class PathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paths.capture_counters(payload.replace('workers 1', 'workers 2'), True)
 
+    def test_two_workers_require_explicit_batch_mode_and_queue_counters_are_individually_verified(self):
+        flags = dict(enabled=1, workers=2, guarded_batches_enabled=1, singles_total=4, batched_total=8,
+                     batches_total=2, failures_total=0, bypass_total=3, fallback_total=0, queue_seconds_count=12)
+        exits = ['queue_exit_total{reason="capacity",} 1', 'queue_exit_total{reason="timeout",} 2',
+                 'queue_exit_total{reason="interrupted",} 0']
+        text = '\n'.join('mall_order_payment_capture_' + item
+                         for item in [*(f'{k} {v}' for k, v in flags.items()), *exits])
+        delta = paths.capture_counters(text, True, workers=2, observe_queue=True)
+        self.assertEqual((1, 2, 0, 12), tuple(delta[f'capture_{k}'] for k in
+                                             ('queue_capacity', 'queue_timeout', 'queue_interrupted', 'queued')))
+        for bad in (text.replace('timeout', 'capacity'), text.replace('interrupted', 'invalid'),
+                    text.replace('} 1', '} -1'), text.replace('} 2', '} 2.5'),
+                    text.replace('queue_seconds_count', 'unknown'), text.replace('workers 2', 'workers 1'),
+                    text + '\nmall_order_payment_capture_' + exits[0]):
+            with self.assertRaises(RuntimeError):
+                paths.capture_counters(bad, True, workers=2, observe_queue=True)
+        for enabled, workers in [(False, 2), (True, 1), (True, 3), (True, True)]:
+            with self.assertRaisesRegex(RuntimeError, 'guarded batch'):
+                paths.capture_counters(text, enabled, workers=workers)
+
     def test_capture_pair_requires_disjoint_committed_rows_and_reports_missed_batches(self):
         a, b = [self.runner('gateway', 'checkout-capture', second).data for second in (False, True)]
         row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,

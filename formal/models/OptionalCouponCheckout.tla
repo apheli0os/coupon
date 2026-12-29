@@ -40,17 +40,32 @@ Expedite ==
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 QueueResult(prefer, enabled) == IF prefer /\ enabled THEN "queuePending" ELSE "throttled"
+PendingReceipts == {"queuePending", "readPending", "workerPending"}
+LookupStates == PendingReceipts \cup {"throttled", "lookup"}
 
 ExpediteThrottled ==
     /\ order = "open" /\ choice = "coupon" /\ claim = "pending"
     /\ fast = "idle" /\ charge = 0
-    /\ \E prefer, enabled \in BOOLEAN : fast' = QueueResult(prefer, enabled)
+    /\ \E prefer, enabled \in BOOLEAN :
+        \/ fast' = QueueResult(prefer, enabled)
+        \/ prefer /\ fast' \in {"readPending", "workerPending"}
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+WaitForSignal(enabled, available, remaining) ==
+    /\ fast \in PendingReceipts /\ enabled /\ available /\ remaining
+    /\ fast' = "waitSignal"
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
+FinishSignal ==
+    /\ fast = "waitSignal"
+    /\ \E local, inTime \in BOOLEAN :
+        fast' = IF local /\ inTime /\ claim = "delivered" THEN "idle" ELSE "lookup"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
 QueryReceipt ==
     /\ order = "open" /\ choice = "coupon" /\ charge = 0
     /\ claim \in {"pending", "delivered"}
-    /\ fast \in {"throttled", "queuePending"}
+    /\ fast \in LookupStates
     /\ fast' = "idle"
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
@@ -103,9 +118,10 @@ Close ==
 
 Next == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ ExpediteThrottled \/ QueryReceipt
         \/ Materialize \/ ConfirmDelivery \/ FinishFast \/ ChoosePlain \/ Bind
-        \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close
+        \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close \/ FinishSignal
+        \/ \E enabled, available, remaining \in BOOLEAN : WaitForSignal(enabled, available, remaining)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery)
-        /\ WF_vars(FinishFast) /\ WF_vars(QueryReceipt)
+        /\ WF_vars(FinishFast) /\ WF_vars(QueryReceipt) /\ WF_vars(FinishSignal)
 
 NoDoubleCredit == commits = (IF claim = "delivered" THEN 1 ELSE 0)
 PaidOnlyAsConfirmed == charge > 0 => (charge = shown /\ charge = Due /\ (bound = (choice = "coupon")))
@@ -113,9 +129,16 @@ BindingRequiresWallet == bound => (wallet /\ claim \in {"existing", "delivered"}
 NoCouponDependency == order = "new" => ENABLED Buy
 PlainCheckoutAvailable == (order = "open" /\ ~bound /\ charge = 0) => ENABLED ChoosePlain
 ThrottledCanQuery ==
-    (fast \in {"throttled", "queuePending"} /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
+    (fast \in LookupStates /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
         => ENABLED QueryReceipt
-NoSilentBinding == [][(Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ FinishFast \/ QueryReceipt) => UNCHANGED <<bound, choice, shown, charge>>]_vars
+NoSilentBinding == [][
+    (Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ FinishFast \/ QueryReceipt
+        \/ WaitForSignal(TRUE, TRUE, TRUE) \/ FinishSignal) => UNCHANGED <<bound, choice, shown, charge>>
+]_vars
+SignalOnlyReportsDelivery == [][
+    (fast = "waitSignal" /\ fast' = "idle") => (claim = "delivered" /\ wallet /\ commits = 1)
+]_vars
+SignalReturns == (fast = "waitSignal") ~> (fast # "waitSignal")
 NoLatePriceChange == [][charge > 0 => UNCHANGED <<bound, charge, shown>>]_vars
 NoLostClaim == (claim = "pending") ~> (claim = "delivered")
 ====

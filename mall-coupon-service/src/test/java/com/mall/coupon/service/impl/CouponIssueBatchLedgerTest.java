@@ -403,6 +403,262 @@ class CouponIssueBatchLedgerTest {
                 .withProperty("mall.coupon.issue.combined-bucket-view", "true"), meters);
     }
 
+    private static MockEnvironment fusedEnvironment() {
+        return new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.combined-preflight", "true")
+                .withProperty("mall.coupon.issue.combined-bucket-view", "true")
+                .withProperty("mall.coupon.issue.fused-bucket-preflight", "true")
+                .withProperty("mall.coupon.issue.reuse-created-dispatch", "true");
+    }
+
+    private CouponIssueBatchStore enableFused(SimpleMeterRegistry meters, CouponTemplateBuckets buckets) {
+        var store = mock(CouponIssueBatchStore.class);
+        when(store.enabled()).thenReturn(true);
+        when(store.sharesWallet(wallet)).thenReturn(true);
+        when(store.singleMysql()).thenReturn(true);
+        when(buckets.isProvisioned(17L)).thenReturn(true);
+        ledger.attachBatchStore(store);
+        ledger.configureBatchQuota(fusedEnvironment(), meters);
+        return store;
+    }
+
+    private static double fusedRequests(SimpleMeterRegistry meters, String outcome) {
+        return meters.get("mall.coupon.issue.fused.bucket.requests").tag("outcome", outcome).counter().count();
+    }
+
+    @Test
+    void fusedReadFollowsReservationAndPreservesDistinctKeysOrdinalsAndDispatch() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            var buyers = List.of(11L, 13L);
+            when(buckets.reserveQuota(17, 1, 3)).thenReturn(1);
+            when(store.fusedBucketView(17, buyers)).thenReturn(new CouponIssueBatchStore.BucketView(template, false, false));
+            when(store.insert(anyList())).thenReturn(3);
+            var results = ledger.acceptBucketBatch(17, 1, List.of(first, new Request(13, "alpha", "peer"), new Request(11, "beta", "t")));
+            var rows = results.stream().map(result -> result.result().issue()).toList();
+            assertEquals(List.of(1L, 1L, 2L), rows.stream().map(CouponIssue::userOrdinal).toList());
+            for (var outcome : results) {
+                var acceptance = outcome.result();
+                assertTrue(acceptance.created());
+                assertEquals(snapshots.decode(acceptance.issue()), acceptance.takeCreated());
+                assertNull(acceptance.takeCreated());
+            }
+            var order = inOrder(transactions, buckets, store, holds);
+            order.verify(transactions).commit(any());
+            order.verify(buckets).reserveQuota(17, 1, 3);
+            order.verify(store).fusedBucketView(17, buyers);
+            order.verify(store).insert(rows);
+            order.verify(holds).reserveBatch(rows, 2, 3L);
+            verify(store, never()).freshWallet(anyLong(), anyList());
+            verify(store, never()).find(anyLong(), anyList());
+            verify(store, never()).bucketView(anyLong(), anyList());
+            verify(store, never()).bucketPositions(anyLong(), anyList());
+            verifyNoInteractions(templates, wallet, issues);
+            assertEquals(1, meters.get("mall.coupon.issue.fused.bucket.enabled").gauge().value());
+            assertEquals(3, meters.get("mall.coupon.issue.preflight.requests").tag("outcome", "fresh").counter().count());
+            assertEquals(3, fusedRequests(meters, "fresh"));
+            assertEquals(0, fusedRequests(meters, "history"));
+            assertEquals(0, fusedRequests(meters, "fallback"));
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void fusedHistoryRollsBackBeforeReplayAndRereadsTheRemainingWalletInANewAttempt() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            var row = new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true);
+            var rolledBack = new AtomicBoolean();
+            doAnswer(call -> {
+                try {
+                    return call.<Supplier<?>>getArgument(0).get();
+                } catch (RuntimeException failure) {
+                    rolledBack.set(true);
+                    throw failure;
+                }
+            }).when(transactions).commit(any());
+            when(buckets.reserveQuota(17, 1, 2)).thenReturn(1);
+            when(store.fusedBucketView(17, List.of(11L, 13L))).thenReturn(new CouponIssueBatchStore.BucketView(template, true, true));
+            when(store.find(eq(17L), anyList())).thenAnswer(call -> {
+                assertTrue(rolledBack.get());
+                return List.of(row);
+            });
+            when(wallet.counts(17L, List.of(13L))).thenReturn(Map.of(13L, 1L));
+            when(buckets.lockBucket(17, 1)).thenReturn(new BucketRow(17L, 1, 3, 1, 1));
+            when(buckets.reserveQuota(17, 1, 1)).thenReturn(1);
+            when(store.insert(anyList())).thenReturn(1);
+            var results = ledger.acceptBucketBatch(17, 1, List.of(first, new Request(13, "beta", "t")));
+            assertSame(row, results.get(0).result().issue());
+            assertFalse(results.get(0).result().created());
+            assertNull(results.get(0).result().takeCreated());
+            var other = results.get(1).result().issue();
+            assertEquals(2, other.userOrdinal());
+            var order = inOrder(transactions, store, wallet, buckets, templates, holds);
+            order.verify(transactions).commit(any());
+            order.verify(store).fusedBucketView(17, List.of(11L, 13L));
+            order.verify(store).find(17L, List.of(new RequestKey(11, "alpha"), new RequestKey(13, "beta")));
+            order.verify(wallet).counts(17, List.of(13L));
+            order.verify(transactions).commit(any());
+            order.verify(buckets).lockBucket(17, 1);
+            order.verify(templates).findReadOnly(17);
+            order.verify(store).bucketPositions(17, List.of(13L));
+            order.verify(buckets).reserveQuota(17, 1, 1);
+            order.verify(store).insert(List.of(other));
+            order.verify(holds).reserve(other, 2, 3L);
+            assertEquals(2, fusedRequests(meters, "history"));
+            assertEquals(0, fusedRequests(meters, "fresh"));
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void walletOnlyHistoryCannotBypassThePersonalLimit() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            when(buckets.reserveQuota(17, 1, 1)).thenReturn(1);
+            when(store.fusedBucketView(17, List.of(11L))).thenReturn(new CouponIssueBatchStore.BucketView(template, false, true));
+            when(wallet.counts(17L, List.of(11L))).thenReturn(Map.of(11L, 2L));
+            when(buckets.lockBucket(17, 1)).thenReturn(new BucketRow(17L, 1, 3, 1, 1));
+            var refusal = assertThrows(BizException.class, () -> ledger.acceptBucket(17, 1, first));
+            assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), refusal.getCode());
+            verify(transactions, times(2)).commit(any());
+            verify(wallet).counts(17L, List.of(11L));
+            verify(store, never()).insert(anyList());
+            verifyNoInteractions(holds);
+            assertEquals(1, fusedRequests(meters, "history"));
+            assertEquals(0, fusedRequests(meters, "fresh"));
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void fusedShortageNeverOpensAReadViewBeforeTheLockAndRereadsAfterBorrow() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            when(buckets.autoRebalanceEnabled()).thenReturn(true);
+            when(buckets.reserveQuota(17, 1, 1)).thenReturn(0, 1);
+            when(buckets.lockBucket(17, 1)).thenReturn(new BucketRow(17, 1, 1, 1, 1));
+            when(buckets.borrowForBucket(17, 1, 1)).thenReturn(1);
+            when(wallet.counts(17L, List.of(11L))).thenReturn(Map.of(), Map.of(11L, 1L));
+            when(store.bucketView(17, List.of(11L))).thenReturn(new CouponIssueBatchStore.BucketView(template, false));
+            when(store.insert(anyList())).thenReturn(1);
+            assertEquals(2, ledger.acceptBucket(17, 1, first).issue().userOrdinal());
+            var order = inOrder(store, wallet, buckets);
+            order.verify(buckets).reserveQuota(17, 1, 1);
+            order.verify(store).find(eq(17L), anyList());
+            order.verify(wallet).counts(17, List.of(11L));
+            order.verify(buckets).lockBucket(17, 1);
+            order.verify(buckets).borrowForBucket(17, 1, 1);
+            order.verify(wallet).counts(17, List.of(11L));
+            order.verify(buckets).reserveQuota(17, 1, 1);
+            order.verify(store).bucketView(17, List.of(11L));
+            verify(store, never()).fusedBucketView(anyLong(), anyList());
+            verify(store, never()).freshWallet(anyLong(), anyList());
+            assertEquals(1, fusedRequests(meters, "fallback"));
+            assertEquals(0, fusedRequests(meters, "fresh"));
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void fusedPreflightRequiresProvisionedOriginalKeysAndASharedSingleMysqlDatabase() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            var old = new CouponIssue(57, 17, 11, null, "alpha", 1, "{}", "token", 0, true);
+            when(store.find(eq(17L), anyList())).thenReturn(List.of(old));
+            when(buckets.isProvisioned(17L)).thenReturn(false, true);
+            assertSame(old, ledger.acceptBucket(17, 1, first).issue());
+            var pair = ledger.acceptBucketBatch(17, 1, List.of(first, duplicate));
+            assertSame(old, pair.get(0).result().issue());
+            assertSame(old, pair.get(1).result().issue());
+            when(store.singleMysql()).thenReturn(false);
+            assertSame(old, ledger.acceptBucket(17, 1, first).issue());
+            when(store.singleMysql()).thenReturn(true);
+            when(store.sharesWallet(wallet)).thenReturn(false);
+            assertSame(old, ledger.acceptBucket(17, 1, first).issue());
+            when(store.sharesWallet(wallet)).thenReturn(true);
+            var routed = fusedEnvironment();
+            routed.setActiveProfiles("sharding");
+            ledger.configureBatchQuota(routed, meters);
+            assertSame(old, ledger.acceptBucket(17, 1, first).issue());
+            assertEquals(0, meters.get("mall.coupon.issue.fused.bucket.enabled").gauge().value());
+            verify(store, never()).fusedBucketView(anyLong(), anyList());
+            verifyNoInteractions(transactions, holds);
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void unavailableTemplateIsRecheckedAfterTheFusedReservationRollsBack() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            when(buckets.reserveQuota(17, 1, 1)).thenReturn(1);
+            when(store.fusedBucketView(17, List.of(11L))).thenReturn(new CouponIssueBatchStore.BucketView(null, false));
+            when(buckets.lockBucket(17, 1)).thenReturn(new BucketRow(17, 1, 3, 1, 1));
+            template.setStatus(CouponEnums.TEMPLATE_ENDED);
+            assertEquals(ResultCode.COUPON_ENDED.getCode(),
+                    assertThrows(BizException.class, () -> ledger.acceptBucket(17, 1, first)).getCode());
+            verify(transactions, times(2)).commit(any());
+            verify(templates).findReadOnly(17);
+            verify(store, never()).insert(anyList());
+            verifyNoInteractions(holds);
+            assertEquals(1, fusedRequests(meters, "fallback"));
+            assertEquals(0, meters.get("mall.coupon.issue.preflight.requests").tag("outcome", "fresh").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void fusedConflictsAndUnknownRedisOrCommitResultsNeverTriggerAnotherAttempt() {
+        var buckets = twoBuckets(ledger);
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableFused(meters, buckets);
+            when(buckets.reserveQuota(17, 1, 1)).thenReturn(1);
+            when(store.fusedBucketView(17, List.of(11L))).thenReturn(new CouponIssueBatchStore.BucketView(template, false));
+            var conflict = new DataIntegrityViolationException("duplicate ordinal");
+            var unknownHold = new DataAccessResourceFailureException("unknown hold");
+            var unknownCommit = new TransactionSystemException("unknown commit");
+            when(store.insert(anyList())).thenThrow(conflict).thenReturn(1);
+            doThrow(unknownHold).doNothing().when(holds).reserve(any(), eq(2), eq(3L));
+            doAnswer(call -> {
+                call.<Supplier<?>>getArgument(0).get();
+                throw unknownCommit;
+            }).when(transactions).commit(any());
+            for (var failure : List.of(conflict, unknownHold, unknownCommit)) {
+                assertSame(failure, assertThrows(RuntimeException.class, () -> ledger.acceptBucket(17, 1, first)));
+            }
+            verify(transactions, times(3)).commit(any());
+            verify(store, times(3)).insert(anyList());
+            verify(holds, times(2)).reserve(any(), eq(2), eq(3L));
+            verify(buckets, never()).lockBucket(17, 1);
+            verify(store, never()).find(anyLong(), anyList());
+            verifyNoInteractions(wallet);
+            assertEquals(0, fusedRequests(meters, "fallback"));
+            assertEquals(0, fusedRequests(meters, "fresh"));
+        } finally {
+            meters.close();
+        }
+    }
+
     @Test
     void bucketViewDetectsAConcurrentCommitAndIsNotReusedAfterRollback() {
         var store = enablePreflight();

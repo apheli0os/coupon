@@ -83,6 +83,70 @@ class CouponIssueBatchStoreTest {
     }
 
     @Test
+    void fusedViewBindsBothBuyerSetsInOneReadOnTheEnlistedConnection() throws Exception {
+        mysql();
+        var buyers = List.of(17L, 19L);
+        assertThrows(IllegalStateException.class, () -> store.fusedBucketView(41L, buyers));
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false);
+        when(rows.getObject(1, Long.class)).thenReturn(41L);
+        when(rows.getInt("wallet_history")).thenReturn(1);
+        var view = transactions.commit(() -> store.fusedBucketView(41L, buyers));
+        assertFalse(view.history());
+        assertTrue(view.walletHistory());
+        assertEquals(41L, view.template().getId());
+        var sql = ArgumentCaptor.forClass(String.class);
+        verify(connection).prepareStatement(sql.capture());
+        verify(statement).executeQuery();
+        assertTrue(sql.getValue().contains("EXISTS (SELECT 1 FROM coupon_claim_issue WHERE template_id=? AND user_id IN (?,?))"));
+        assertTrue(sql.getValue().contains("EXISTS (SELECT 1 FROM user_coupon WHERE template_id=? AND user_id IN (?,?))"));
+        assertTrue(sql.getValue().endsWith(" FROM coupon_template t WHERE t.id=?"));
+        verify(statement).setLong(1, 41L);
+        verify(statement).setLong(2, 17L);
+        verify(statement).setLong(3, 19L);
+        verify(statement).setLong(4, 41L);
+        verify(statement).setLong(5, 17L);
+        verify(statement).setLong(6, 19L);
+        verify(statement).setLong(7, 41L);
+        assertEquals(1, registry.get("mall.coupon.issue.fused.bucket.reads").counter().count());
+        assertEquals(0, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+    }
+
+    @Test
+    void fusedViewChecksBothMarkersEvenWhenIssuanceHistoryIsAlreadyKnown() throws Exception {
+        mysql();
+        ResultSet rows = mock();
+        when(statement.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true);
+        when(rows.getInt("buyer_history")).thenReturn(1);
+        when(rows.getInt("wallet_history")).thenReturn(0, -1, 2);
+        when(rows.wasNull()).thenReturn(false, true, false);
+        for (int i = 0; i < 3; i++) {
+            assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+                    () -> transactions.commit(() -> store.fusedBucketView(41L, List.of(17L))));
+        }
+        assertEquals(0, registry.get("mall.coupon.issue.fused.bucket.reads").counter().count());
+        assertEquals(0, registry.get("mall.coupon.issue.ledger.bucket.fresh").counter().count());
+    }
+
+    @Test
+    void fusedViewRejectsRoutedSourcesAndConnectionsOutsideTheLocalTransaction() throws Exception {
+        assertFalse(store.singleMysql());
+        mysql();
+        when(source.getJdbcUrl()).thenReturn("jdbc:mysql:replication://host,other/coupon");
+        assertFalse(store.singleMysql());
+        when(source.getJdbcUrl()).thenReturn("jdbc:mysql://host,other/coupon");
+        assertFalse(store.singleMysql());
+        when(source.getJdbcUrl()).thenReturn("jdbc:mysql://127.0.0.1:3306/coupon?serverTimezone=Asia/Shanghai");
+        assertTrue(store.singleMysql());
+        when(statement.getConnection()).thenReturn(mock(Connection.class));
+        assertThrows(IllegalStateException.class, () -> transactions.commit(() -> store.fusedBucketView(41L, List.of(17L))));
+        verify(statement, never()).executeQuery();
+        verify(connection).rollback();
+    }
+
+    @Test
     void bucketViewBindsBothTemplatePredicatesAndNeverTreatsMissingRowsAsValidTemplates() throws Exception {
         mysql();
         var buyers = List.of(17L, 19L);

@@ -278,7 +278,7 @@ class CouponTemplateBucketsTest {
             ddl.execute("CREATE TABLE coupon_claim_issue(claim_id BIGINT PRIMARY KEY, template_id BIGINT, user_id BIGINT,"
                     + "merchant_id BIGINT, request_key VARCHAR(64), user_ordinal BIGINT, payload VARCHAR(4096),"
                     + "trace_id VARCHAR(64), attempts INT DEFAULT 0, delivered_at TIMESTAMP, retry_at TIMESTAMP,"
-                    + "last_failure VARCHAR(64), accepted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    + "last_failure VARCHAR(64), accepted_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),"
                     + "UNIQUE(template_id,user_id,request_key), UNIQUE(template_id,user_id,user_ordinal))");
             ddl.execute("CREATE TABLE coupon_template_bucket(template_id BIGINT NOT NULL, bucket_id INT NOT NULL,"
                     + "quota INT NOT NULL, issued INT NOT NULL DEFAULT 0, confirmed INT NOT NULL DEFAULT 0,"
@@ -468,7 +468,7 @@ class CouponTemplateBucketsTest {
                     + "per_user_limit INT, valid_days INT, start_time TIMESTAMP, end_time TIMESTAMP, update_time TIMESTAMP)");
             ddl.execute("CREATE TABLE coupon_claim_issue(claim_id BIGINT PRIMARY KEY, template_id BIGINT, user_id BIGINT,"
                     + "merchant_id BIGINT, request_key VARCHAR(64), user_ordinal BIGINT, payload VARCHAR(4096),"
-                    + "trace_id VARCHAR(64), attempts INT DEFAULT 0, accepted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,"
+                    + "trace_id VARCHAR(64), attempts INT DEFAULT 0, accepted_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),"
                     + "delivered_at TIMESTAMP, retry_at TIMESTAMP, last_failure VARCHAR(48),"
                     + "UNIQUE(template_id,user_id,request_key), UNIQUE(template_id,user_id,user_ordinal))");
             ddl.execute("CREATE TABLE coupon_template_bucket(template_id BIGINT NOT NULL, bucket_id INT NOT NULL,"

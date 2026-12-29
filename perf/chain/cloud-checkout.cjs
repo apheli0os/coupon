@@ -817,6 +817,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
       let captureTime;
       paymentAttempt = [user, orderId, coupon];
       await payBound(send, orderId, coupon, () => {
+        paymentAttempt.push('CAPTURED');
         captureTime = performance.now();
         if (green) {
           (samples.buyer_capture ??= []).push(captureTime - started);

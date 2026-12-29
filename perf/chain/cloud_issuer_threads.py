@@ -17,7 +17,12 @@ import cloud_profile as profile
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
 
-FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000)
+FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000, 4500)
+FUSED_CONTROLS = ('striped-fused', 'striped-fused-reverse')
+PACING_CONTROLS = ('striped-wake', 'striped-keepalive', 'striped-buffer')
+STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_CONTROLS)
+PAIRED_CONTROLS = ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width',
+                   'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', *STRIPED_CONTROLS)
 ISSUER_REDO_MIB = 512
 ISSUER_WAKE_SIZE = 8
 ISSUER_PRODUCER_WAIT = 20
@@ -30,7 +35,7 @@ ISSUER_CACHE_FLAG = f'--spring.datasource.hikari.data-source-properties.prepStmt
 
 def fast_rates(target):
     lab.require(target in FAST_TARGETS, 'Unsupported fast target')
-    return tuple(n for n in (100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500, 3000) if n < target) + (target,)
+    return tuple(n for n in (100, 200, 400, 600, 1000, *FAST_TARGETS) if n <= target)
 
 
 def receive_cohort(stream, timeout):
@@ -133,6 +138,120 @@ def listener_capacity(lines, port, ceiling):
                 and int(matching[0][2]) == claims.WIDE_CLIENT and ceiling >= claims.WIDE_CLIENT,
                 'Unexpected burst listen queue')
     return dict(backlog=int(matching[0][2]), somaxconn=ceiling)
+
+
+def observe_keep_alive(app):
+    lab.check_host()
+    if app.poll() is not None:
+        return dict(available=False, reason='process')
+    try:
+        raw = lab.execute(['java', '-XX:ActiveProcessorCount=1', '-Xmx128m', '--add-modules', 'jdk.attach',
+                           'perf/chain/IssuerConnectorProbe.java'], timeout=20)
+    except subprocess.TimeoutExpired:
+        return dict(available=False, reason='timeout')
+    except (OSError, RuntimeError):
+        return dict(available=False, reason='launcher')
+    fields = raw.split()
+    if len(fields) == 2 and fields[0] == 'unavailable' and fields[1] in (
+            'scope', 'process', 'attach', 'connector', 'attribute'):
+        return dict(available=False, reason=fields[1])
+    if len(fields) != 3 or not all(x.isascii() and x.isdecimal() for x in fields):
+        return dict(available=False, reason='malformed')
+    pid, port, requests = map(int, fields)
+    if pid != app.pid or app.poll() is not None or port != lab.PORTS['coupon']:
+        return dict(available=False, reason='listener')
+    return dict(available=True, port=port, requests=requests)
+
+
+def verify_connections(row, limit):
+    writes = row['writes']
+    groups = writes.get('connections', {})
+    trace = writes.get('turnover', {})
+    lab.require(set(groups) == {'fresh', 'reused'} and all(
+        type(trace.get(k)) is int and trace[k] >= 0
+        for k in ('sockets', 'max_writes_per_socket', 'missing_socket', 'replies', 'close_headers')),
+        'Incomplete connection trace')
+    for name, group in groups.items():
+        lab.require(name + '_p99_us' in trace and all(type(group.get(k)) is int and group[k] >= 0
+                    for k in ('count', 'total_write_us', 'max_write_us', 'over_100ms')),
+                    'Incomplete socket write times')
+        n, maximum = group['count'], group['max_write_us']
+        p99 = trace[name + '_p99_us']
+        lab.require((type(p99) is int and 0 <= p99 <= maximum if n else p99 is None and maximum == 0)
+                    and maximum - 1 <= group['total_write_us'] <= n * maximum
+                    and 0 <= group['over_100ms'] <= n and bool(group['over_100ms']) == (maximum > 100000),
+                    'Inconsistent socket write times')
+    fresh = groups['fresh']['count']
+    observed = writes['observed']
+    sockets = trace['sockets']
+    peak = trace['max_writes_per_socket']
+    known = observed - trace['missing_socket']
+    lab.require(fresh + groups['reused']['count'] == observed <= row['launched']
+                and fresh <= sockets + trace['missing_socket'] and 0 <= sockets <= known <= sockets * peak
+                and peak <= known and peak + sockets <= known + 1 and (limit is None or peak <= limit)
+                and 0 <= trace['close_headers'] <= trace['replies'] <= observed
+                and trace['close_headers'] <= sockets + trace['missing_socket']
+                and (row['failures'] or (not trace['missing_socket'] and trace['replies'] == row['accepted'] == observed)),
+                'Unmatched socket lifecycle evidence')
+
+
+def verify_client_diagnostics(row, storage):
+    def quantity(value):
+        return type(value) in (float, int) and 0 <= value < float('inf')
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    def fields(values, names):
+        return type(values) is dict and set(values) == set(names.split())
+
+    writes = row.get('writes', {})
+    if storage is None:
+        lab.require('client_diagnostics' not in writes, 'Unexpected client diagnostics')
+        return
+    evidence = writes.get('client_diagnostics')
+    lab.require(storage in ('array', 'buffer') and fields(evidence, 'storage memory_bytes preparation window event_loop worst_delay')
+                and evidence['storage'] == storage and writes.get('prepared_buyers') == row['planned']
+                and quantity(writes.get('preparation_ms')) and quantity(row.get('client_cpu_cores')),
+                'Missing buyer storage evidence')
+    memory = evidence['memory_bytes']
+    lab.require(fields(memory, 'before_prepare after_prepare window_start window_end')
+                and all(fields(point, 'heap_used external rss') and all(count(v) and v > 0 for v in point.values())
+                        for point in memory.values()), 'Incomplete client memory evidence')
+    for name in ('preparation', 'window'):
+        phase = evidence[name]
+        lab.require(fields(phase, 'elapsed_ms user_us system_us main_runtime_ms main_runnable_ms gc')
+                    and quantity(phase['elapsed_ms']) and count(phase['user_us']) and count(phase['system_us'])
+                    and quantity(phase['main_runtime_ms']) and quantity(phase['main_runnable_ms']),
+                    'Incomplete client CPU or scheduler evidence')
+        gc = phase['gc']
+        elapsed = phase['elapsed_ms']
+        lab.require(fields(gc, 'count major_count total_ms max_ms max_at_ms') and count(gc['count'])
+                    and count(gc['major_count']) and gc['major_count'] <= gc['count']
+                    and quantity(gc['max_ms']) and quantity(gc['total_ms']) and gc['max_ms'] <= gc['total_ms'] <= elapsed
+                    and (quantity(gc['max_at_ms']) and gc['max_at_ms'] + gc['max_ms'] <= elapsed + .002
+                         if gc['count'] else gc['max_at_ms'] is None and gc['total_ms'] == 0),
+                    'Invalid client GC evidence')
+    loop = evidence['event_loop']
+    lab.require(fields(loop, 'resolution_ms samples p99_ms max_ms') and loop['resolution_ms'] == 10
+                and count(loop['samples']) and (quantity(loop['p99_ms']) and quantity(loop['max_ms'])
+                and loop['p99_ms'] <= loop['max_ms'] if loop['samples'] else
+                row['stop'] and loop['p99_ms'] is None and loop['max_ms'] is None), 'Invalid event loop evidence')
+    delay = evidence['worst_delay']
+    gc = evidence['window']['gc']
+    lab.require(fields(delay, 'due_ms observed_ms gc_count gc_major_count gc_overlap_ms')
+                and quantity(delay['due_ms']) and quantity(delay['observed_ms']) and quantity(row.get('delay_ms'))
+                and delay['due_ms'] <= delay['observed_ms'] <= evidence['window']['elapsed_ms']
+                and abs(delay['observed_ms'] - delay['due_ms'] - row['delay_ms']) <= .002
+                and count(delay['gc_count']) and count(delay['gc_major_count'])
+                and delay['gc_major_count'] <= delay['gc_count'] <= gc['count']
+                and delay['gc_major_count'] <= gc['major_count'] and quantity(delay['gc_overlap_ms'])
+                and delay['gc_overlap_ms'] <= min(gc['total_ms'], row['delay_ms'] + .002)
+                and (delay['gc_count'] or not delay['gc_overlap_ms']), 'Invalid client delay correlation')
+    stop = row.get('stop_at') or {}
+    if stop.get('reason') == 'late':
+        lab.require(abs(stop['due_ms'] - delay['due_ms']) <= .001 and abs(stop['observed_ms'] - delay['observed_ms']) <= .001,
+                    'Missing stopped buyer delay')
 
 
 def tcp_stats(source):
@@ -265,8 +384,9 @@ def configure_target(runner, target, wait):
     prefix = 'reference' if lab.SECOND_STACK else 'fast'
     comparison = os.environ.get('ISSUER_CONTROL', 'wake' if lab.SECOND_STACK else 'none')
     control = comparison if lab.SECOND_STACK else 'none'
-    lab.require(comparison in ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session')
+    lab.require(comparison in PAIRED_CONTROLS
                 or (not lab.SECOND_STACK and comparison == 'none'), 'Unexpected issuer control')
+    lab.require(target != 4500 or comparison in PACING_CONTROLS, '4500 requires a striped diagnostic')
     buckets = int(os.environ.get('ISSUER_BUCKETS', '1'))
     lab.require(buckets in (1, 2) and (comparison not in ('buckets', 'blocks', 'view') or buckets == 2), 'Invalid issuer bucket count')
     if target == claims.BURST_TARGET:
@@ -278,6 +398,19 @@ def configure_target(runner, target, wait):
         runner.data['issuer_collect_first'] = comparison == 'first-session' or not lab.SECOND_STACK
     if comparison in ('session', 'first-session'):
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
+    if comparison in STRIPED_CONTROLS:
+        lab.require((buckets, wait, runner.direct_batch, runner.servlet_limit) == (2, 12, 64, 256)
+                    and runner.data.get('partitions') == 8 and runner.data.get('issue_workers') == 2,
+                    'Unexpected striped issuer profile')
+        runner.data.update(issuer_comparison=comparison, issuer_collect_first=True, issuer_local_session=True)
+        if comparison in FUSED_CONTROLS:
+            lab.require(target <= 4000, 'Fused SQL comparisons require an established target')
+            runner.data['issuer_fused'] = (comparison == 'striped-fused') != lab.SECOND_STACK
+        if comparison == 'striped-buffer':
+            runner.data['issuer_buyer_storage'] = 'array' if lab.SECOND_STACK else 'buffer'
+        if comparison == 'striped-keepalive':
+            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK else 10000
+            runner.data['keep_alive_probe'] = dict(available=False, reason='not_sampled')
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected template diagnostic')
@@ -287,6 +420,7 @@ def configure_target(runner, target, wait):
     runner.data['revocation_wait_us'] = 0 if control == 'revocation' else 1000
     runner.data['issuer_view'] = buckets == 2 and comparison != 'buckets' and control != 'view'
     runner.data['issuer_span'] = 4 if buckets == 2 and comparison != 'buckets' and control != 'blocks' else 0
+    wake_24 = control == 'wake' or comparison == 'striped-buffer' or (comparison == 'striped-wake' and not lab.SECOND_STACK)
     runner.data.update(buckets=1 if control == 'buckets' else buckets, variant=f'{prefix}-{target}', issuer_target=target, linger_ms=wait, ahead_mode=runner.ahead_mode,
                        snapshot_mode=runner.snapshot_mode, requested_sql_cache_limit=ISSUER_CACHE_LIMIT,
                        issue_fetch_min_bytes=ISSUER_FETCH_MIN_BYTES,
@@ -294,7 +428,7 @@ def configure_target(runner, target, wait):
                        issuer_codec='none' if control == 'compression' else 'lz4',
                        issuer_initial_mib=128 if control == 'heap' else 384,
                        issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
-                       batch_wake_size=REFERENCE_WAKE_SIZE if control == 'wake' else ISSUER_WAKE_SIZE)
+                       batch_wake_size=REFERENCE_WAKE_SIZE if wake_24 else ISSUER_WAKE_SIZE)
 
 
 def require_target(data, target):
@@ -446,10 +580,12 @@ def dispatch_counters(payload, enabled):
 
 
 def verify_issuer_fetch(payload, wake=ISSUER_WAKE_SIZE):
-    lab.require(lab.value(payload, 'mall_coupon_issue_batch_wake_size') == wake, 'Unexpected early wake size')
+    observed = lab.value(payload, 'mall_coupon_issue_batch_wake_size')
+    lab.require(observed == wake, 'Unexpected early wake size')
     lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
                 and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
                 'Unexpected coupon fetch minimum or deadline')
+    return int(observed)
 
 
 def delivery_reads(payload):
@@ -551,6 +687,35 @@ def preflight_counters(payload, mode):
         lab.require(count is not None and count.is_integer() and count >= 0, 'Missing wallet preflight evidence')
         observed['preflight_' + outcome] = int(count)
     return observed
+
+
+def fused_counters(payload, expected):
+    prefix = 'mall_coupon_issue_fused_bucket_'
+    lab.require(lab.value(payload, prefix + 'enabled') == int(expected), 'Incorrect fused preflight setting')
+    counts = {}
+    for name in ('reads', 'fresh', 'history', 'fallback'):
+        observed = (lab.value(payload, prefix + 'reads_total') if name == 'reads' else
+                    lab.value(payload, prefix + 'requests_total', f'outcome="{name}"'))
+        lab.require(observed is not None and observed >= 0 and observed.is_integer(),
+                    'Missing fused preflight counter ' + name)
+        counts['fused_' + name] = int(observed)
+    return counts
+
+
+def verify_fused(row, enabled):
+    delta = row['delta']
+    reads, fresh, history, fallback = (delta['fused_' + k] for k in ('reads', 'fresh', 'history', 'fallback'))
+    lab.require(all(type(n) is int and n >= 0 for n in (reads, fresh, history, fallback)),
+                'Unexpected fused counter delta')
+    if not enabled:
+        lab.require(not any((reads, fresh, history, fallback)), 'Reference used fused preflight')
+    elif not row['failures'] and not row.get('stop'):
+        lab.require(history == 0 and 0 < reads <= fresh <= row['accepted'] <= row['planned']
+                    and fresh <= 64 * reads and fresh + fallback <= row['accepted']
+                    and fresh <= delta['preflight_fresh'] and reads <= delta['ledger_bucket_reads'],
+                    'Incomplete fused fresh-buyer coverage')
+    return dict(enabled=enabled, reads=reads, fresh=fresh, history=history, fallback=fallback,
+                separately_checked=delta['preflight_fresh'] - fresh)
 
 
 def verify_preflight(row, mode):
@@ -810,6 +975,10 @@ class ThreadExperiment(claims.ClaimRunner):
             if 'issuer_local_session' in self.data:
                 local = str(self.data['issuer_local_session']).lower()
                 options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
+            if 'issuer_fused' in self.data:
+                options.append('--mall.coupon.issue.fused-bucket-preflight=' + str(self.data['issuer_fused']).lower())
+            if 'issuer_keep_alive_requests' in self.data:
+                options.append('--server.tomcat.max-keep-alive-requests=' + str(self.data['issuer_keep_alive_requests']))
             if 'combine_wallets' in self.data:
                 options.append('--mall.coupon.issue.combine-wallets=' + str(self.data['combine_wallets']).lower())
             options.append(view_option(self.data['issuer_view']))
@@ -836,7 +1005,11 @@ class ThreadExperiment(claims.ClaimRunner):
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
-            verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            wake = verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            if self.data.get('issuer_comparison') in STRIPED_CONTROLS:
+                self.data['observed_batch_wake_size'] = wake
+            if 'issuer_fused' in self.data:
+                counters.update(fused_counters(coupon, self.data['issuer_fused']))
             if 'issuer_collect_first' in self.data:
                 actual = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
                 lab.require(actual == int(self.data['issuer_collect_first']), 'Unexpected first request policy')
@@ -863,6 +1036,10 @@ class ThreadExperiment(claims.ClaimRunner):
         env = super().driver_environment()
         if self.pacing:
             env['CLAIM_PACING'] = self.pacing
+        if self.data.get('issuer_comparison') in STRIPED_CONTROLS:
+            env.update(CLAIM_CONNECTION_TRACE='true', ISSUER_CONTROL=self.data['issuer_comparison'])
+        if self.data.get('issuer_comparison') == 'striped-buffer':
+            env['CLAIM_BUYER_STORAGE'] = self.data['issuer_buyer_storage']
         if self.data.get('burst_only'):
             env['CLAIM_BURST'] = 'true'
         if self.data.get('template_count'):
@@ -928,6 +1105,14 @@ class ThreadExperiment(claims.ClaimRunner):
             self.phase('verify revoked and active claims')
             self.data['revocation_probe'] = self.check_revocations()
             self.save()
+            if 'issuer_keep_alive_requests' in self.data:
+                self.phase('verify Tomcat connector')
+                probe = observe_keep_alive(self.apps['coupon'])
+                self.data['keep_alive_probe'] = probe
+                self.data['observed_keep_alive_requests'] = probe.get('requests')
+                self.save()
+                lab.require(probe['available'] and probe['requests'] == self.data['issuer_keep_alive_requests'],
+                            'Unverified Tomcat keep-alive limit: ' + probe.get('reason', 'mismatch'))
 
     def commit_monitor(self):
         if not self.data.get('issuer_target'):
@@ -952,6 +1137,8 @@ class ThreadExperiment(claims.ClaimRunner):
             try:
                 raw = (self.issue_session(first, rate, seconds) if self.data.get('issuer_target')
                        else super().issue_traffic(row, first, rate, seconds))
+                if self.data.get('issuer_comparison') == 'striped-buffer':
+                    self.pending_client_frame = row, raw
             finally:
                 stop.set()
                 if self.pacing:
@@ -960,10 +1147,28 @@ class ThreadExperiment(claims.ClaimRunner):
         self.process_samples = readings
         return raw
 
+    def diagnostics(self):
+        if getattr(self, 'pending_client_frame', None):
+            row, raw = self.pending_client_frame
+            self.pending_client_frame = None
+            try:
+                row['writes'] = json.loads(raw)['writes']
+            except (ValueError, KeyError, TypeError):
+                pass
+        super().diagnostics()
+
     def audit_claims(self, row, first, driver, template):
+        if self.data.get('issuer_comparison') == 'striped-buffer':
+            self.pending_client_frame = None
+            row['writes'] = driver['writes']
         passed = super().audit_claims(row, first, driver, template)
         if self.pacing:
             record_writes(row, driver, self.pacing)
+        if passed and self.data.get('issuer_comparison') in STRIPED_CONTROLS:
+            verify_connections(row, self.data.get('issuer_keep_alive_requests'))
+            verify_client_diagnostics(row, self.data.get('issuer_buyer_storage'))
+            if 'issuer_fused' in self.data:
+                row['fused_preflight'] = verify_fused(row, self.data['issuer_fused'])
         if passed and row['rate'] == claims.BURST_TARGET and not row['failures']:
             row['connections'] = read_connection_log(self.directory, driver)
         if self.data.get('issuer_target'):
@@ -1012,6 +1217,69 @@ class ThreadExperiment(claims.ClaimRunner):
         return passed
 
 
+def client_summary(data):
+    if data['issuer_comparison'] != 'striped-buffer':
+        return []
+    lines = ['', f"Buyer storage {data['issuer_buyer_storage']}. The window includes client drain. "
+             "GC overlap shows timing only. Event loop intervals include the 10 ms sampling period.",
+             '', '| Stage | Buyers/s | Heap / external / RSS after preparation (MiB) | Window CPU cores | '
+             'Main thread runnable ms | Loop P99 / max ms | Window GC count / total / max ms | '
+             'Worst due / observed ms | GC overlap ms |',
+             '| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |']
+    for row in data['stages']:
+        sample = row.get('writes', {}).get('client_diagnostics')
+        if not sample:
+            continue
+        try:
+            verify_client_diagnostics(row, data['issuer_buyer_storage'])
+        except RuntimeError:
+            lines.append(f"| {row['kind']} | {row['rate']} | incomplete evidence | - | - | - | - | - | - |")
+            continue
+        memory = sample['memory_bytes']['after_prepare']
+        sizes = ' / '.join(f'{memory[k] / 1024**2:.1f}' for k in ('heap_used', 'external', 'rss'))
+        window = sample['window']
+        gc = window['gc']
+        loop = sample['event_loop']
+        intervals = f"{loop['p99_ms']} / {loop['max_ms']}" if loop['samples'] else 'no samples'
+        delay = sample['worst_delay']
+        lines.append(f"| {row['kind']} | {row['rate']} | {sizes} | {row['client_cpu_cores']:.2f} | "
+                     f"{window['main_runnable_ms']} | {intervals} | {gc['count']} / {gc['total_ms']} / {gc['max_ms']} | "
+                     f"{delay['due_ms']} / {delay['observed_ms']} | {delay['gc_overlap_ms']} |")
+    return lines
+
+
+def publish_connections(data):
+    destination = os.getenv('GITHUB_STEP_SUMMARY')
+    if not destination or data.get('issuer_comparison') not in STRIPED_CONTROLS:
+        return
+    outcome = 'passed' if data.get('passed') is True else 'failed'
+    lines = [f"### {data['issuer_comparison']} / {data['variant']} / target {outcome}",
+             f"Observed early wake size {data.get('observed_batch_wake_size', 'unavailable')}."]
+    if 'keep_alive_probe' in data:
+        probe = data['keep_alive_probe']
+        lines.append(f"Tomcat requests per connection requested {data['issuer_keep_alive_requests']}, "
+                     f"observed {probe.get('requests', probe.get('reason'))}.")
+    lines += ["Socket counts and peak writes per socket cover this cohort only. Close headers count successful responses.",
+              "", "| Stage | Buyers/s | Within 500 ms from send / schedule / planned | Sockets | Peak writes/socket | "
+              "Close headers | Fresh / reused writes | "
+              "Fresh per 1000 writes | Fresh / reused write P99 µs |",
+              "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    for row in data['stages']:
+        if not row.get('audited'):
+            continue
+        writes = row['writes']
+        trace = writes['turnover']
+        fresh, reused = (writes['connections'][k]['count'] for k in ('fresh', 'reused'))
+        turnover = round(fresh * 1000 / writes['observed'], 2) if writes['observed'] else '-'
+        p99 = [trace[k + '_p99_us'] if trace[k + '_p99_us'] is not None else '-' for k in ('fresh', 'reused')]
+        lines.append(f"| {row['kind']} | {row['rate']} | {row['within_500ms']} / {row['scheduled_within_500ms']} "
+                     f"/ {row['planned']} | {trace['sockets']} | {trace['max_writes_per_socket']} | "
+                     f"{trace['close_headers']} | {fresh} / {reused} | {turnover} | {p99[0]} / {p99[1]} |")
+    lines.extend(client_summary(data))
+    with Path(destination).open('a', encoding='utf8') as report:
+        report.write('\n'.join(lines) + '\n\n')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--threads', type=int, choices=THREAD_LIMITS, required=True)
@@ -1054,6 +1322,7 @@ def main():
             sys.exit(1)
         finally:
             claims.publish_summary(runner.data)
+            publish_connections(runner.data)
 
 
 if __name__ == '__main__':

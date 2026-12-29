@@ -82,6 +82,75 @@ class CouponDeliverySignalsTest {
         assertEquals(0, waiting());
     }
 
+    @Test
+    void expeditedAndOrdinaryReceiptsShareBoundedSlotsWithoutSharingOutcomesOrKeys() {
+        long started = System.nanoTime();
+        long budget = TimeUnit.SECONDS.toNanos(5);
+        var first = signals.awaitPending(41, 23, pending, started, budget).orElseThrow();
+        assertTrue(signals.awaitPending(41, 23, pending, started, budget).isEmpty());
+        assertTrue(signals.awaitPending(41, 23, delivered, started, budget).isEmpty());
+        var ordinary = signals.await(42, 23, pending).toCompletableFuture();
+        assertEquals(2, waiting());
+        assertTrue(signals.awaitPending(41, 24, pending, started, budget).isEmpty());
+        signals.afterConfirmation(List.of(row(42, 23, 7), row(41, 24, 7), row(41, 23, 8)), 3);
+        assertEquals(delivered, ordinary.getNow(null));
+        assertFalse(first.isDone());
+        signals.afterConfirmation(List.of(row(41, 23, 7), row(41, 23, 8)), 1);
+        assertFalse(first.isDone());
+        assertTrue(first.cancel(false));
+        var retry = signals.awaitPending(41, 23, pending, started, budget).orElseThrow();
+        signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
+        assertEquals(delivered, retry.getNow(null));
+        assertEquals(0, waiting());
+        assertEquals(1, count("notified"));
+        assertEquals(0, count("direct"));
+        assertEquals(0, count("timeout"));
+    }
+
+    @Test
+    void expeditedSignalIsValidOnlyInsideOriginalRequestWindowEvenWithGraceOrDelayedTimeout() {
+        var now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        var arm = new CouponDeliverySignals(meters, 2, 100, 100, now::get, true);
+        long budget = TimeUnit.MILLISECONDS.toNanos(120);
+        var event = List.of(row(41, 23, 7));
+        arm.afterConfirmation(event, 1);
+        long started = now.incrementAndGet();
+        var stale = arm.awaitPending(41, 23, pending, started, budget).orElseThrow();
+        assertFalse(stale.isDone());
+        assertTrue(stale.cancel(false));
+        now.addAndGet(TimeUnit.MILLISECONDS.toNanos(90));
+        arm.afterConfirmation(event, 1);
+        assertEquals(delivered, arm.awaitPending(41, 23, pending, started, budget).orElseThrow().getNow(null));
+        now.set(started + budget);
+        assertTrue(arm.awaitPending(41, 23, pending, started, budget).isEmpty());
+        long next = now.incrementAndGet();
+        var late = arm.awaitPending(41, 23, pending, next, budget).orElseThrow();
+        now.addAndGet(budget);
+        arm.afterConfirmation(event, 1);
+        assertEquals(pending, late.getNow(null));
+        assertEquals(0, meters.get("mall.coupon.issue.receipt.grace.selected").counter().count());
+        assertEquals(0, meters.get("mall.coupon.issue.receipt.grace.extended").counter().count());
+        assertEquals(0, count("notified"));
+        assertEquals(0, count("timeout"));
+    }
+
+    @Test
+    void lostLocalSignalConsumesOnlyRemainingTimeAndLateCreditCannotRewriteReturnedReceipt() throws Exception {
+        var now = new AtomicLong(TimeUnit.SECONDS.toNanos(10));
+        var local = new CouponDeliverySignals(meters, 1, 5000, 100, now::get);
+        long budget = TimeUnit.SECONDS.toNanos(5);
+        long started = now.get() - budget + TimeUnit.MILLISECONDS.toNanos(5);
+        var reply = local.awaitPending(41, 23, pending, started, budget).orElseThrow();
+        var event = List.of(row(41, 23, 7));
+        signals.afterConfirmation(event, 1);
+        assertEquals(pending, reply.get(2, TimeUnit.SECONDS));
+        now.incrementAndGet();
+        local.afterConfirmation(event, 1);
+        assertEquals(pending, reply.getNow(null));
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2)).until(() ->
+                local.awaitPending(41, 23, pending, now.get(), budget).map(retry -> retry.cancel(false)).orElse(false));
+    }
+
     private double observed(SimpleMeterRegistry registry, String reason) {
         return registry.get("mall.coupon.issue.receipt.signal").tag("reason", reason).counter().count();
     }

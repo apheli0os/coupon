@@ -1,13 +1,16 @@
 const driver = require('./cloud-checkout.cjs');
 const { timed, classify } = require('./cloud-component.cjs');
 
-function validate(first, rate, seconds, mode) {
+function validate(first, rate, seconds, mode, env = {}) {
   const regular = ['existing', 'stages'].includes(mode) && [1, 5, 10, 20, 40, 80, 160].includes(rate)
     && [1, 20].includes(seconds);
   const instant = mode === 'instant' && ((rate === 1 && seconds === 1 || [1, 3, 5].includes(rate) && seconds === 20)
     || [10, 20, 40, 80, 120, 160, 200, 320, 500, 1000].includes(rate) && [30, 60].includes(seconds));
   if ((!regular && !instant) || !Number.isInteger(first) || first < 570000000 || first >= 580000000 ||
       rate * seconds > 60000) throw new Error('invalid_wallet');
+  if (env.CHECKOUT_WALLET_PAIR === 'true' && (!instant || rate > 200 || env.CHECKOUT_RECEIPT_PAIR !== 'false' ||
+      env.CHECKOUT_AWAIT_DELIVERY !== 'false' || env.CHECKOUT_CAPTURE_PERCENT !== '100' ||
+      env.CHECKOUT_QUOTE_CONTEXT !== 'true')) throw new Error('invalid_wallet_pair');
 }
 
 function choose(quote, coupon) {
@@ -22,11 +25,17 @@ function quoteArm(index) {
   return index % 4 === 0 || index % 4 === 3 ? 'snapshot' : 'lookup';
 }
 
+function layoutQuoteArm(index) {
+  const tag = quoteArm(index);
+  if (Math.floor(index / 8) % 2 === 0) return tag;
+  return tag === 'snapshot' ? 'lookup' : 'snapshot';
+}
+
 function receiptArm(index) {
   return [0, 1, 6, 7].includes(index % 8) ? 'immediate' : 'wait';
 }
 
-async function checkout(buyer, send, ids, key, arm, bind, capture, delivery) {
+async function checkout(buyer, send, ids, key, arm, bind, capture, delivery, receipts) {
   let observed;
   const green = { wait: delivery?.wait };
   const start = performance.now();
@@ -41,6 +50,8 @@ async function checkout(buyer, send, ids, key, arm, bind, capture, delivery) {
       throw error;
     }
     if (label === 'result' && result?.orderId) observed = result;
+    if (receipts && (label === 'claim' || label === 'expedite') &&
+        (result?.state === 'DELIVERED' || result?.state === 'PENDING')) receipts[label][result.state]++;
     return result;
   };
   let row;
@@ -87,17 +98,22 @@ function summarizeArm(arm) {
 }
 
 async function run(first, rate, seconds, mode) {
-  validate(first, rate, seconds, mode);
+  validate(first, rate, seconds, mode, process.env);
   const count = rate * seconds;
   const ids = await driver.setup(first, count, mode === 'instant' ? seconds : seconds * 4 + Math.ceil(count / 20) * 2);
   const arms = Object.fromEntries(['snapshot', 'lookup'].map(name => [name, { snapshot: name === 'snapshot',
     ready: [], quote: [], bind: [], pay: [], buyer: [], forwarded: 0, expedited: 0, throttled: 0 }]));
   const calls = {};
+  const clientReceipts = process.env.CHECKOUT_WALLET_PAIR === 'true'
+    ? { claim: { PENDING: 0, DELIVERED: 0 }, expedite: { PENDING: 0, DELIVERED: 0 } } : undefined;
   const pair = process.env.CHECKOUT_RECEIPT_PAIR === 'true';
   if (pair && (mode !== 'instant' || process.env.CHECKOUT_AWAIT_DELIVERY !== 'true')) throw new Error('unexpected_pair');
   const delivery = pair ? Object.fromEntries(['immediate', 'wait'].map(k => [k, {
     wait: k === 'wait', launched: 0, snapshots: 0, expedited: 0, throttled: 0, reads: 0, ready: [], buyer: [],
   }])) : null;
+  const layout = process.env.CHECKOUT_LAYOUT_PAIR === 'true';
+  if (layout && !clientReceipts) throw new Error('invalid_layout');
+  const quoteSelection = layout ? layoutQuoteArm : quoteArm;
   const cohort = new Map();
   const reports = {};
   const incomplete = new Error('incomplete');
@@ -148,7 +164,7 @@ async function run(first, rate, seconds, mode) {
     }
     if (mode === 'instant') {
       await step('checkout', rate, (buyer, send) => checkout(buyer, send, ids, key(buyer.user),
-        arms[quoteArm(buyer.user - first)], bind, capture, delivery?.[receiptArm(buyer.user - first)]));
+        arms[quoteSelection(buyer.user - first)], bind, capture, delivery?.[receiptArm(buyer.user - first)], clientReceipts));
     } else if (mode === 'stages') {
       await step('prepare_order', Math.min(rate, 20), create);
       await step('quote', rate, quote);
@@ -174,7 +190,8 @@ async function run(first, rate, seconds, mode) {
       for (const k of ['ready', 'buyer']) group[k] = group[k].length ? driver.distribution(group[k]) : null;
     }
   }
-  return { ...ids, first, rate, seconds, mode, calls, split, delivery, planned: count, receipts, unconfirmed,
+  return { ...ids, first, rate, seconds, mode, calls, split, delivery, layout_balanced: layout, client_receipts: clientReceipts,
+    planned: count, receipts, unconfirmed,
     interrupted, reports, template_closed: true };
 }
 
@@ -199,4 +216,4 @@ function evidence(cohort) {
   return { receipts, unconfirmed };
 }
 
-module.exports = { validate, choose, evidence, quoteArm, receiptArm, checkout, summarizeArm };
+module.exports = { validate, choose, evidence, quoteArm, layoutQuoteArm, receiptArm, checkout, summarizeArm };

@@ -7,13 +7,49 @@ const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 14
 
 function validate(first, rate, seconds, wide = false) {
   const allowed = rate === 10000 ? wide && seconds === 15
+    : rate === 4500 ? wide && [30, 60].includes(seconds)
     : (rates.has(rate) || (wide && wideRates.has(rate))) && [15, 30, 60].includes(seconds);
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
       !allowed) throw new Error('invalid_cohort');
 }
 
-function prepareBuyers(first, rate, seconds, sign = credential) {
+function bufferedBuyers(first, count, sign) {
+  const pages = [];
+  const pageIndex = new Uint32Array(count);
+  const offsets = new Uint32Array(count);
+  const lengths = new Uint32Array(count);
+  let page;
+  let offset = 0;
+  for (let index = 0; index < count; index++) {
+    const token = sign(first + index);
+    if (typeof token !== 'string' || !token.length || /[^\w.-]/.test(token)) throw new Error('invalid_buyer_token');
+    if (!page || offset + token.length > page.bytes.length) {
+      page = { bytes: Buffer.alloc(Math.max(65536, token.length)), remaining: 0 };
+      pages.push(page);
+      offset = 0;
+    }
+    pageIndex[index] = pages.length - 1;
+    offsets[index] = offset;
+    lengths[index] = token.length;
+    offset += page.bytes.write(token, offset, token.length, 'ascii');
+    page.remaining++;
+  }
+  return user => {
+    const index = user - first;
+    if (!Number.isSafeInteger(user) || !lengths[index]) throw new Error('unexpected_buyer');
+    const slot = pageIndex[index];
+    const source = pages[slot];
+    const token = source.bytes.toString('ascii', offsets[index], offsets[index] + lengths[index]);
+    lengths[index] = 0;
+    if (--source.remaining === 0) pages[slot] = undefined;
+    return token;
+  };
+}
+
+function prepareBuyers(first, rate, seconds, sign = credential, storage = 'array') {
   validate(first, rate, seconds, true);
+  if (storage === 'buffer') return bufferedBuyers(first, rate * seconds, sign);
+  if (storage !== 'array') throw new Error('invalid_buyer_storage');
   const tokens = Array.from({ length: rate * seconds }, (_, index) => sign(first + index));
   return user => {
     const index = user - first;
@@ -23,6 +59,124 @@ function prepareBuyers(first, rate, seconds, sign = credential) {
     const token = tokens[index];
     tokens[index] = undefined;
     return token;
+  };
+}
+
+function buyerStorage(env, rate) {
+  if (rate === 4500 && (!['striped-wake', 'striped-keepalive', 'striped-buffer'].includes(env.ISSUER_CONTROL)
+      || env.CLAIM_CONNECTION_TRACE !== 'true')) throw new Error('invalid_diagnostic_target');
+  const storage = env.CLAIM_BUYER_STORAGE;
+  if (env.ISSUER_CONTROL !== 'striped-buffer' && storage === undefined) return null;
+  const expected = env.CHECKOUT_SECOND_STACK === 'true' ? 'array' : 'buffer';
+  if (env.ISSUER_CONTROL !== 'striped-buffer' || storage !== expected ||
+      !['false', 'true'].includes(env.CHECKOUT_SECOND_STACK) || env.CLAIM_CONNECTION_TRACE !== 'true') {
+    throw new Error('invalid_buyer_storage');
+  }
+  return storage;
+}
+
+const milliseconds = n => Math.round(n * 1000) / 1000;
+
+function clientPoint() {
+  let schedule = [];
+  if (process.platform === 'linux') {
+    try {
+      schedule = require('node:fs').readFileSync('/proc/thread-self/schedstat', 'utf8').trim().split(/\s+/).map(Number);
+    } catch (error) {
+      if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
+    }
+  }
+  const { heapUsed, external, rss } = process.memoryUsage();
+  return { at: performance.now(), cpu: process.cpuUsage(), schedule, memory: { heap_used: heapUsed, external, rss } };
+}
+
+function gcEvidence(entries, begin, end) {
+  const { NODE_PERFORMANCE_GC_MAJOR } = require('node:perf_hooks').constants;
+  let count = 0;
+  let major = 0;
+  let total = 0;
+  let maximum = 0;
+  let at = null;
+  let covered = begin;
+  for (const entry of entries) {
+    const from = Math.max(begin, entry.startTime);
+    const to = Math.min(end, entry.startTime + entry.duration);
+    if (to <= from) continue;
+    count++;
+    if (entry.detail.kind === NODE_PERFORMANCE_GC_MAJOR) major++;
+    total += Math.max(0, to - Math.max(covered, from));
+    covered = Math.max(covered, to);
+    if (to - from > maximum) {
+      maximum = to - from;
+      at = milliseconds(from - begin);
+    }
+  }
+  return { count, major_count: major, total_ms: milliseconds(total), max_ms: milliseconds(maximum), max_at_ms: at };
+}
+
+function clientPhase(before, after, entries, start = before.at, end = after.at) {
+  const delta = i => Number.isFinite(after.schedule[i]) && after.schedule[i] >= before.schedule[i]
+    ? milliseconds((after.schedule[i] - before.schedule[i]) / 1e6) : null;
+  return { elapsed_ms: milliseconds(end - start), user_us: after.cpu.user - before.cpu.user,
+    system_us: after.cpu.system - before.cpu.system, main_runtime_ms: delta(0), main_runnable_ms: delta(1),
+    gc: gcEvidence(entries, start, end) };
+}
+
+function worstDelay(start, rate, sends, stopAt, entries) {
+  let due = 0;
+  let observed = 0;
+  for (let index = 0; index < sends.length; index++) {
+    const planned = index * 1000 / rate;
+    if (sends[index] - planned > observed - due) {
+      due = planned;
+      observed = sends[index];
+    }
+  }
+  if (stopAt && stopAt.observed_ms - stopAt.due_ms >= observed - due) {
+    due = stopAt.due_ms;
+    observed = stopAt.observed_ms;
+  }
+  const gc = gcEvidence(entries, start + due, start + observed);
+  return { due_ms: milliseconds(due), observed_ms: milliseconds(observed), gc_count: gc.count,
+    gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
+}
+
+function clientDiagnostics(storage) {
+  const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
+  const batches = [];
+  const observer = new PerformanceObserver(list => batches.push(list));
+  const resolution = 10;
+  const loop = monitorEventLoopDelay({ resolution });
+  let prepared;
+  let opening;
+  observer.observe({ entryTypes: ['gc'] });
+  const before = clientPoint();
+  return {
+    prepared() { prepared = clientPoint(); },
+    start() {
+      opening = clientPoint();
+      loop.enable();
+    },
+    async finish(start, end, rate, sends, stopAt) {
+      loop.disable();
+      const closing = clientPoint();
+      await yieldLoop();
+      await yieldLoop();
+      const entries = batches.flatMap(list => list.getEntries()).concat(observer.takeRecords())
+        .sort((a, b) => a.startTime - b.startTime);
+      const samples = loop.count;
+      return { storage, memory_bytes: { before_prepare: before.memory, after_prepare: prepared.memory,
+        window_start: opening.memory, window_end: closing.memory },
+        preparation: clientPhase(before, prepared, entries),
+        window: clientPhase(opening, closing, entries, start, end),
+        event_loop: { resolution_ms: resolution, samples, p99_ms: samples ? milliseconds(loop.percentile(99) / 1e6) : null,
+          max_ms: samples ? milliseconds(loop.max / 1e6) : null },
+        worst_delay: worstDelay(start, rate, sends, stopAt, entries) };
+    },
+    close() {
+      observer.disconnect();
+      loop.disable();
+    }
   };
 }
 
@@ -50,7 +204,7 @@ async function yieldAtBoundary(due, precise, poll) {
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null) {
   validate(first, rate, seconds, wide);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
@@ -71,6 +225,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   let stop = '';
   let firstError = null;
   let delay = 0;
+  diagnostics?.start();
   const initialCpu = process.cpuUsage();
   const epoch = Date.now();
   const start = now();
@@ -173,7 +328,11 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   }
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
-  const busy = (cpu.user + cpu.system) / Math.max(1, (now() - start) * 1000);
+  const finished = now();
+  const busy = (cpu.user + cpu.system) / Math.max(1, (finished - start) * 1000);
+  if (diagnostics) {
+    writes.client_diagnostics = await diagnostics.finish(start, finished, rate, sends.subarray(0, launched), stopAt);
+  }
   const samples = Array.from({ length: launched }, (_, i) => [first + i, sends[i], completions[i], receipts[i]]);
   if (pacing && !stop && (writes.observed !== launched || writes.early)) throw new Error('incomplete_write_timing');
   if (pacing && !stop && writes.past_end) {
@@ -303,6 +462,36 @@ async function preloadedPool(count) {
   }
 }
 
+function connectionTrace(planned) {
+  const counts = new WeakMap();
+  const stats = { sockets: 0, max_writes_per_socket: 0, missing_socket: 0, replies: 0, close_headers: 0 };
+  const times = [new Uint32Array(planned), new Uint32Array(planned)];
+  const sizes = [0, 0];
+  const p99 = index => {
+    const n = sizes[index];
+    return n ? times[index].subarray(0, n).sort()[Math.ceil(n * 0.99) - 1] : null;
+  };
+  return {
+    record(socket, reused, micros) {
+      const index = Number(reused);
+      times[index][sizes[index]++] = micros;
+      if (!socket) {
+        stats.missing_socket++;
+        return;
+      }
+      const uses = (counts.get(socket) ?? 0) + 1;
+      counts.set(socket, uses);
+      if (uses === 1) stats.sockets++;
+      stats.max_writes_per_socket = Math.max(stats.max_writes_per_socket, uses);
+    },
+    response(headers) {
+      stats.replies++;
+      if (/(?:^|,)\s*close\s*(?:,|$)/i.test(headers.connection ?? '')) stats.close_headers++;
+    },
+    snapshot: () => ({ ...stats, fresh_p99_us: p99(0), reused_p99_us: p99(1) }),
+  };
+}
+
 async function measure(first, rate, seconds) {
   const wide = process.env.CLAIM_CAPACITY_RUN === 'true';
   if (wide && process.env.CHECKOUT_SCALE !== 'true') throw new Error('socket_budget');
@@ -325,6 +514,12 @@ async function measure(first, rate, seconds) {
       || process.env.CLAIM_BURST !== 'true' || process.env.CHECKOUT_SECOND_STACK !== 'false')) {
     throw new Error('invalid_burst');
   }
+  const trace = process.env.CLAIM_CONNECTION_TRACE === 'true' ? connectionTrace(rate * seconds) : null;
+  const storage = buyerStorage(process.env, rate);
+  const reserve = reserveForStage(first, rate, seconds, process.env);
+  if (trace && (process.argv[2] !== '--session' || pacing !== 'tick' || rate === 10000 || count !== 1 || reserve !== null)) {
+    throw new Error('invalid_connection_trace');
+  }
   const templates = [];
   const setupStart = performance.now();
   for (let i = 0; i < count; i++) {
@@ -335,29 +530,35 @@ async function measure(first, rate, seconds) {
   let quotaHeaders = 0;
   const observe = headers => {
     if (Object.hasOwn(headers, 'x-ratelimit-remaining')) quotaHeaders++;
+    trace?.response(headers);
   };
-  const preparing = performance.now();
-  const identity = pacing ? prepareBuyers(first, rate, seconds) : credential;
-  const prepared = performance.now() - preparing;
-  const reserve = reserveForStage(first, rate, seconds, process.env);
-  const trial = rate === 10000 ? await connectionTrial() : reserve === null ? null : await preloadedPool(reserve);
-  const send = (user, path, key, written) => {
-    const arm = trial?.trial(user - first);
-    const record = arm ? (reused, socket) => arm.record(socket, reused, written(reused)) : written;
-    return request(identity(user), path, 'POST', key, null, observe, record, arm);
-  };
+  const diagnostics = storage ? clientDiagnostics(storage) : null;
+  let trial;
   let result;
   try {
+    const preparing = performance.now();
+    const identity = pacing ? prepareBuyers(first, rate, seconds, credential, storage ?? 'array') : credential;
+    const prepared = performance.now() - preparing;
+    diagnostics?.prepared();
+    trial = rate === 10000 ? await connectionTrial() : reserve === null ? null : await preloadedPool(reserve);
+    const send = (user, path, key, written) => {
+      const arm = trial?.trial(user - first);
+      const recording = arm ?? trace;
+      const record = recording ? (reused, socket) => recording.record(socket, reused, written(reused)) : written;
+      return request(identity(user), path, 'POST', key, null, observe, record, arm);
+    };
     result = await drive(first, rate, seconds, templates, send, undefined, undefined, undefined,
-      wide, pacing, trial?.free ?? (process.argv[2] === '--session' ? idleSockets : null));
+      wide, pacing, trial?.free ?? (process.argv[2] === '--session' ? idleSockets : null), diagnostics);
+    if (trace) result.writes.turnover = trace.snapshot();
     if (trial?.snapshot) result.writes.pool = trial.snapshot();
     if (trial?.result) result.trial = trial.result;
+    if (pacing) {
+      result.writes.prepared_buyers = rate * seconds;
+      result.writes.preparation_ms = milliseconds(prepared);
+    }
   } finally {
+    diagnostics?.close();
     trial?.dispose();
-  }
-  if (pacing) {
-    result.writes.prepared_buyers = rate * seconds;
-    result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
   }
   return { template, templates, setup_ms: Math.round(setupMs * 1000) / 1000, port, quota_headers: quotaHeaders, ...result };
 }
@@ -445,4 +646,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, validate, drive, receiptId, prepareBuyers, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

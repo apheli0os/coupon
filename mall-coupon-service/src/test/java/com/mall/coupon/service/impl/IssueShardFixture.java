@@ -165,7 +165,7 @@ final class IssueShardFixture implements AutoCloseable {
                 + "status INT, create_time TIMESTAMP, update_time TIMESTAMP)");
         issuer.execute("CREATE TABLE coupon_claim_issue (claim_id BIGINT PRIMARY KEY, template_id BIGINT, user_id BIGINT, "
                 + "merchant_id BIGINT, request_key VARCHAR(64),user_ordinal BIGINT, payload VARCHAR(8192),trace_id VARCHAR(64),"
-                + "accepted_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, retry_at TIMESTAMP, attempts INT DEFAULT 0, "
+                + "accepted_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), retry_at TIMESTAMP, attempts INT DEFAULT 0, "
                 + "last_failure VARCHAR(48), delivered_at TIMESTAMP, UNIQUE(template_id,user_id,request_key),"
                 + "UNIQUE(template_id,user_id,user_ordinal))");
         issuer.execute("CREATE TABLE coupon_stock_operation (operation_id VARCHAR(36) PRIMARY KEY,template_id BIGINT,"

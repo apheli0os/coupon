@@ -1,8 +1,9 @@
 ---- MODULE BatchQuotaRead ----
 EXTENDS Naturals, FiniteSets
 
-VARIABLES issued, pending, wallet, locked
-vars == <<issued, pending, wallet, locked>>
+VARIABLES issued, pending, wallet, locked, registered, published
+vars == <<issued, pending, wallet, locked, registered, published>>
+FusedCounters == <<"fresh", "history", "fallback">>
 Claims == 1..4
 Buyers == {1, 2}
 Owner(id) == CASE id = 4 -> 3 [] id = 3 -> 2 [] OTHER -> 1
@@ -12,6 +13,7 @@ Init == /\ issued \in SUBSET Claims
         /\ pending \in SUBSET issued
         /\ wallet \in [Buyers -> 0..2]
         /\ locked = FALSE
+        /\ registered = {} /\ published = FALSE
 
 Commit(id) == /\ ~locked /\ id \notin issued
               /\ issued' = issued \cup {id} /\ pending' = pending \cup {id}
@@ -19,8 +21,19 @@ Commit(id) == /\ ~locked /\ id \notin issued
 Confirm(id) == /\ ~locked /\ id \in pending
                /\ pending' = pending \ {id}
                /\ UNCHANGED <<issued, wallet, locked>>
-Lock == /\ ~locked /\ locked' = TRUE /\ UNCHANGED <<issued, pending, wallet>>
-Next == Lock \/ \E id \in Claims : Commit(id) \/ Confirm(id)
+Lock == /\ ~locked /\ locked' = TRUE /\ UNCHANGED <<issued, pending, wallet, registered, published>>
+Register ==
+    /\ ~published /\ Cardinality(registered) < 3
+    /\ registered' = registered \cup {FusedCounters[Cardinality(registered) + 1]}
+    /\ UNCHANGED <<issued, pending, wallet, locked, published>>
+Publish ==
+    /\ ~published /\ Cardinality(registered) = 3
+    /\ published' = TRUE
+    /\ UNCHANGED <<issued, pending, wallet, locked, registered>>
+Next == \/ Lock \/ Register \/ Publish
+        \/ /\ \E id \in Claims : Commit(id) \/ Confirm(id)
+           /\ UNCHANGED <<registered, published>>
+FusedPublication == published => registered = {"fresh", "history", "fallback"}
 Spec == Init /\ [][Next]_vars /\ WF_vars(Lock)
 
 Bigger(a, b) == IF a > b THEN a ELSE b
@@ -98,6 +111,23 @@ BucketViewSafety ==
         IN /\ read = BucketRows(users)
            /\ (~hit => \A b \in users : Matching(b) = {} /\ MaxOrdinal(Owned(b)) = 0)
            /\ (hit => \A b \in users : Owned(b) # {} => Selected(b))
+FusedView(users) ==
+    [history |-> \E id \in issued : Owner(id) \in users,
+     priorWallet |-> \E b \in users : wallet[b] > 0]
+FusedBucketSafety ==
+    locked => \A users \in SUBSET Buyers :
+        LET view == FusedView(users)
+            fresh == published /\ ~view.history /\ ~view.priorWallet
+        IN /\ (fresh <=> (published /\ \A b \in users : wallet[b] = 0 /\ Owned(b) = {}))
+           /\ \A b \in users :
+               LET replay == IF fresh THEN {} ELSE CombinedReplay(b)
+                   position == IF fresh THEN 0 ELSE Bigger(wallet[b], CombinedLast(b))
+               IN /\ replay = Matching(b)
+                  /\ position = Bigger(wallet[b], MaxOrdinal(Owned(b)))
+                  /\ \A remaining \in 0..3 :
+                       LET answer == IF replay # {} THEN "reuse" ELSE IF remaining = 0 THEN "sold" ELSE
+                                     IF position >= 2 THEN "limited" ELSE "create"
+                       IN answer = Decision(b, Matching(b), MaxOrdinal(Owned(b)), remaining)
 NoSkippedReplay == Summary = {} => \A b \in Buyers : Matching(b) = {}
 NoLostPending == pending \subseteq issued
 EventuallyLocked == <>locked

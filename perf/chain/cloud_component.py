@@ -5,14 +5,99 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import cloud_background as background
 import cloud_checkout as lab
 import cloud_merchant_drain as merchant
 import cloud_profile as profile
-from cloud_paths import capture_counters
+from cloud_capture_trace import verify_http_trace
+from cloud_paths import CAPTURE_QUEUE_EXITS, capture_counters
 from cloud_checkout import require
 
 DRIVER = 'perf/chain/cloud-component.cjs'
 PLAN = ((1, 1), (20, 5), (80, 20), (160, 20), (320, 20), (640, 20), (1000, 20), (2000, 20), (4000, 20))
+POLL_ARMS = {'component-pay-poll': ('default', 'long'), 'component-pay-poll-reverse': ('long', 'default')}
+WORKER_ARMS = {'component-pay-workers': (1, 2), 'component-pay-workers-reverse': (2, 1)}
+WORKER_PLAN = (*PLAN[:-2], (1500, 20), (2000, 20))
+
+
+def payment_plan(suite):
+    return WORKER_PLAN if suite in WORKER_ARMS else PLAN
+
+
+def payment_arm(suite, second):
+    require(suite == 'component-pay' or suite in POLL_ARMS or suite in WORKER_ARMS, 'Unknown direct payment experiment')
+    arm = POLL_ARMS[suite][second] if suite in POLL_ARMS else None
+    workers = 1
+    if suite in WORKER_ARMS:
+        arm, workers = 'long', WORKER_ARMS[suite][second]
+    return dict(experiment=suite, second_stack=second, order_port=lab.listener_ports(second)[0]['order'],
+                batched=arm is not None or second, fetch_arm=arm,
+                capture_workers=workers, capture_batch_limit=16, capture_queue_limit=64, capture_wait_ms=120,
+                fetch_options=background.settings(arm == 'long') if arm else [])
+
+
+def verify_arm(data, suite, second):
+    require(all(data.get(k) == v for k, v in payment_arm(suite, second).items())
+            and data['workload'] == 'component-pay' and data['local_session_state'] is True
+            and data['workers'] == 2 and data['partitions'] == 8 and data['batch_limit'] == 16
+            and data['guarded_capture_percent'] == 100
+            and data['inflight_limit'] == 512, 'Unexpected payment configuration')
+    rows = data['stages']
+    plan = payment_plan(suite)
+    require(3 <= len(rows) <= len(plan) and rows[0].get('replay_checked') is True
+            and all(r['audit_passed'] and (r['first'], r['rate'], r['seconds'], r['planned'])
+                    == (871000000 + i * 100000, rate, s, rate * s)
+                    for i, (r, (rate, s)) in enumerate(zip(rows, plan)))
+            and (len(rows) == len(plan) or data.get('stop_rate') == rows[-1]['rate']), 'Incomplete payment audit')
+    if suite in WORKER_ARMS:
+        workers = data['capture_workers']
+        for row in rows:
+            require(data.get('observed_capture_workers') == row.get('observed_capture_workers') == workers
+                    and row.get('capture_evidence') == capture_evidence(row, workers)
+                    and row.get('poll_evidence', {}).get('capture') == row['capture_evidence']
+                    and row['stop_reasons'] == stop_reasons(row, workers_trial=True),
+                    'Unverified capture worker evidence')
+        cutoff = rows[-1]['stop_reasons']
+        require(not any(r['stop_reasons'] for r in rows[:-1]) and (cutoff or len(rows) == len(plan))
+                and data.get('stop_rate') == (rows[-1]['rate'] if cutoff else None)
+                and data.get('stop_reasons', []) == cutoff,
+                'Invalid capture worker cutoff')
+    if data['fetch_arm']:
+        empty = {key: [0] * 8 for key in background.TOPICS}
+        require(data.get('initial_offsets') == data.get('final_offsets') == empty
+                and data.get('order_assignments') == {key: [1] * 8 for key in background.GROUPS}
+                and data.get('merchant_assignment') == [4, 4]
+                and all(data['idle_consumers']['activity'][key]['fetch'] > 0 for key in background.GROUPS)
+                and all(r.get('poll_evidence') for r in rows), 'Unverified idle order consumers')
+
+
+def verify_reference(base, current):
+    require(base.get('phase') == 'finished' and base.get('passed') is True and 'reference' not in base
+            and all(base.get(k) == current[k] for k in ('revision', 'run_id', 'run_attempt', 'cpu_set', 'cpus',
+                    'machine', 'scope', 'services', 'mode', 'await_posting', 'merge_merchant_poll')),
+            'Invalid payment reference')
+    verify_arm(base, current['experiment'], False)
+    require(all(r['settled_on_time'] for r in base['stages']), 'Unsettled payment reference')
+
+
+def comparison_key(data):
+    if data['experiment'] in WORKER_ARMS:
+        return 'workers-' + str(data['capture_workers'])
+    return data['fetch_arm']
+
+
+def order_fetches(payload):
+    require(lab.assignments(payload, merchant.GROUP) == [4, 4], 'Unexpected merchant partitions')
+    return background.counters(payload)
+
+
+def fetch_activity(before, after, seconds):
+    require(before.keys() == after.keys() and seconds > 0, 'Changed order consumer membership')
+    activity = background.activity({k: after[k] - v for k, v in before.items()})
+    require(seconds < 4 or all(v['fetch'] > 0 for v in activity.values()), 'Missing order fetch activity')
+    for group in activity.values():
+        group['per_second'] = round(group['fetch'] / seconds, 3)
+    return activity
 
 
 def verify_totals(row, totals, matched):
@@ -47,18 +132,124 @@ def posting_pressure(samples, count):
                 net_growth_per_sample_span=round(slope, 3))
 
 
+def capture_evidence(row, workers):
+    delta = row['delta']
+    exits = {reason: delta['capture_queue_' + reason] for reason in CAPTURE_QUEUE_EXITS}
+    batches, batched = delta['capture_batches'], delta['capture_batched']
+    singles, failures = delta['capture_singles'], delta['capture_failures']
+    fallback, bypass, queued = delta['capture_fallback'], delta['capture_bypass'], delta['capture_queued']
+    require(all(type(v) is int and v >= 0 for v in (*exits.values(), batches, batched, singles, failures,
+                                                     fallback, bypass, queued))
+            and sum(exits.values()) == bypass and queued <= row['launched']
+            and 2 * batches <= batched <= 16 * batches and failures != 1 and fallback != 1,
+            'Unattributed capture queue exits or batches')
+    if workers:
+        require(batched + failures + singles + exits['interrupted'] <= queued
+                and batched + failures + fallback + bypass <= queued
+                and (row['captured'] != row['planned'] or queued == row['planned']),
+                'Inconsistent capture queue counts')
+    else:
+        require(not any((queued, batched, failures, fallback, bypass)), 'Disabled capture used the queue')
+    require(singles + batched == delta['guarded_committed'] == row['posted']
+            and row['posted'] == row['captured'] + row['unknown_confirmed'] <= row['launched'],
+            'Unattributed charge')
+    if 'timers' in row:
+        require(row['timers'].get('mall_order_payment_capture_queue', {}).get('count', 0) == queued,
+                'Missing capture queue timing')
+    warnings = ['capture_queue_' + key for key, count in exits.items() if count]
+    if failures:
+        warnings.append('capture_failures')
+    return dict(workers=workers, batches=batches, batched=batched, singles=singles, fallback=fallback,
+                bypass=bypass, queue_exits=exits, queued=queued, failures=failures, warnings=warnings,
+                bypass_ratio=round(bypass / queued, 6) if queued else None, path_exercised=batched > 0)
+
+
+def stop_reasons(row, workers_trial=False):
+    reasons = []
+    if row['captured'] != row['planned']:
+        reasons.append(row.get('stop_at', {}).get('reason', 'incomplete_capture'))
+    if not row['settled_on_time']:
+        reasons.append('merchant_settlement_deadline')
+    if row['seconds'] >= 16:
+        if not row['steady']['eligible']:
+            reasons.extend(row['steady']['reasons'] or ['ineligible_window'])
+        if row['debt']['overloaded'] is not False:
+            reasons.append('merchant_backlog' if row['debt']['overloaded'] else 'insufficient_ledger_samples')
+    if workers_trial:
+        capture = row['capture_evidence']
+        if capture['queue_exits']['interrupted']:
+            reasons.append('capture_queue_interrupted')
+        if capture['failures']:
+            reasons.append('capture_failures')
+        if capture['bypass'] * 20 > capture['queued']:
+            reasons.append('capture_bypass_over_5pct')
+    return reasons
+
+
+def poll_evidence(row):
+    delta, timers, steady = row['delta'], row['timers'], row['steady']
+    calls, records = delta['poll_calls'], delta['poll_records']
+    require(0 <= delta['poll_merged'] <= calls <= records and (calls > 0) == (records > 0)
+            and records >= row['posted'], 'Invalid merchant poll measurements')
+    commits = {phase: timers.get(f'mall_order_db_payment_commit:{phase}:ok') for phase in
+               ('capture', 'capture_batch', 'apply')}
+    for phase, count in (('capture', delta['capture_singles']), ('capture_batch', delta['capture_batches']),
+                         ('apply', (row['posted'] + 15) // 16)):
+        observed = commits[phase]
+        require(count >= 0 and (count == 0 or observed and observed['count'] >= count), 'Missing payment commit evidence')
+    mysql = [v['count'] for k, v in row['statements'].items() if ':COMMIT:' in k]
+    return dict(rate=row['rate'], capture_eligible=steady['eligible'], clean=steady['eligible'] and not row['stop_reasons'],
+                middle_seconds=steady['steady_seconds'], middle_paid_tps=steady['paid_tps'], middle_http_qps=steady['http_qps'],
+                effective_inflight=steady['effective_inflight'], cohort_capture_ms=row['capture_ms'],
+                planned=row['planned'], launched=row['launched'], client_to_cutoff=row['client_to_cutoff'],
+                captured=row['captured'], unknown_confirmed=row['unknown_confirmed'], commits=commits,
+                mysql_commits=sum(mysql) if mysql else None,
+                queue_ms=timers.get('mall_order_payment_capture_queue', {}).get('mean_ms'),
+                capture=row['capture_evidence'], cutoff=row.get('stop_at'),
+                order_fetches=row['fetches'], consumer_seconds=row['consumer_seconds'],
+                cores=row['cores'], cpu_busy_pct=row['cpu_busy_pct'],
+                merchant=dict(polls=calls, records=records, merged=delta['poll_merged'], posted=row['posted'],
+                              debt=row['debt'], settle_observed_ms=row['settle_observed_ms']),
+                stop_reasons=row['stop_reasons'])
+
+
 class DirectPayment(merchant.MerchantDrain):
     def service_options(self, service, name, port):
+        expected = payment_arm(self.data['experiment'], self.data['second_stack'])
+        require(all(self.data.get(k) == v for k, v in expected.items()), 'Unexpected payment service settings')
         flags = super().service_options(service, name, port)
         enabled = str(self.data['batched']).lower()
         return flags + ['--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true',
                         '--mall.order.payment.capture-batches=' + enabled,
                         '--mall.order.payment.guarded-batches=' + enabled,
-                        '--mall.order.payment.capture-workers=1']
+                        '--mall.order.payment.capture-workers=' + str(self.data['capture_workers']),
+                        *self.data['fetch_options']]
+
+    def observe_idle(self, port):
+        self.phase('idle order consumers')
+
+        def assigned():
+            payload = lab.fetch(port, 'prometheus')
+            observed = {key: lab.assignments(payload, group) for key, group in background.GROUPS.items()}
+            self.data['order_assignments'] = observed
+            self.data['merchant_assignment'] = lab.assignments(payload, merchant.GROUP)
+            return all(v == [1] * 8 for v in observed.values()) and self.data['merchant_assignment'] == [4, 4]
+
+        lab.until(assigned, 50, 'Missing order consumer assignments')
+        before = order_fetches(lab.fetch(port, 'prometheus'))
+        start = time.monotonic()
+        time.sleep(4)
+        self.check_apps()
+        after = order_fetches(lab.fetch(port, 'prometheus'))
+        self.data['idle_consumers'] = background.idle(before, after, time.monotonic() - start)
+        self.data['initial_offsets'] = background.observe_offsets(self.name)
+        self.save()
 
     def order_counters(self, port):
         payload = lab.fetch(port, 'prometheus')
-        counters = super().order_counters(port) | capture_counters(payload, self.data['batched'])
+        counters = super().order_counters(port) | capture_counters(
+            payload, self.data['batched'], workers=self.data['capture_workers'], observe_queue=True)
+        self.data['observed_capture_workers'] = int(lab.value(payload, 'mall_order_payment_capture_workers'))
         for outcome in ('acknowledged', 'deferred', 'failed'):
             value = lab.value(payload, 'mall_order_payment_dispatch_total', f'result="{outcome}"')
             require(value is not None and value >= 0 and value.is_integer(), 'Missing dispatch evidence')
@@ -91,10 +282,19 @@ class DirectPayment(merchant.MerchantDrain):
         self.seed(first, count)
         env = self.driver_environment() | dict(CHECKOUT_ROUTE='direct', CHECKOUT_SCALE='true',
                                                 MODE='component-pay', RUNNER_OS='Linux', RUNNER_ENVIRONMENT='github-hosted')
+        workers_trial = self.data['experiment'] in WORKER_ARMS
+        if workers_trial:
+            env['CHECKOUT_CAPTURE_WORKERS'] = str(self.data['capture_workers'])
         cmd = ['taskset', '-c', self.client, 'node', DRIVER, str(first), str(rate), str(seconds)]
-        port = merchant.PORT
+        port = self.ports['order']
         initial = self.order_counters(port)
         sql = profile.statement_snapshot(self.sql)
+        if self.data['fetch_arm']:
+            payload = lab.fetch(port, 'prometheus')
+            fetch_start = time.monotonic()
+            fetches = order_fetches(payload)
+            timers = profile.timer_snapshot(payload)
+            cores = profile.cpu_snapshot(self.pids)
         cpu = lab.cpu_ticks()
         start = time.monotonic()
         samples = []
@@ -115,14 +315,19 @@ class DirectPayment(merchant.MerchantDrain):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+        end = time.monotonic()
         require(proc.returncode == 0, 'Capture client failed')
         row = json.loads(output)
         require((row['first'], row['rate'], row['seconds'], row['planned']) == (first, rate, seconds, count),
                 'Unexpected direct cohort')
         row.update(audit_passed=False, cpu_busy_pct=lab.busy_pct(cpu, lab.cpu_ticks()), ledger_samples=samples)
         self.data['stages'].append(row)
+        if self.data['fetch_arm']:
+            row['cores'] = profile.core_delta(cores, profile.cpu_snapshot(self.pids))
+            payload = lab.fetch(port, 'prometheus')
+            row['consumer_seconds'] = round(time.monotonic() - fetch_start, 3)
+            row['fetches'] = fetch_activity(fetches, order_fetches(payload), row['consumer_seconds'])
         self.save()
-        end = time.monotonic()
         row['debt'] = posting_pressure(samples, count)
         row['recovery'] = []
         while True:
@@ -160,62 +365,83 @@ class DirectPayment(merchant.MerchantDrain):
         require(delta['posted'] == totals[2] and not any(delta[k] for k in ('invalid', 'quarantined', 'failed', 'split')),
                 'Abnormal posting counters')
         row['statements'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
-        if row['captured'] == count:
-            require(delta['capture_singles'] + delta['capture_batched'] == delta['guarded_committed'] == count
-                    and delta['capture_failures'] == 0 and 2 * delta['capture_batches'] <= delta['capture_batched']
-                    <= 16 * delta['capture_batches'], 'Unattributed charge')
+        if self.data['fetch_arm']:
+            row['timers'] = profile.timer_delta(timers, profile.timer_snapshot(lab.fetch(port, 'prometheus')))
+            totals_seen = row['per_second']['totals']
+            require(totals_seen['total_calls'] == totals_seen['total_arrivals'] == row['launched']
+                    and totals_seen['total_paid'] == row['completed'] == row['captured']
+                    and totals_seen['total_failures'] == sum(row['failures'].values()) and not totals_seen['final_inflight'],
+                    'Invalid payment timeline')
+        row['observed_capture_workers'] = self.data['observed_capture_workers']
+        row['capture_evidence'] = capture_evidence(row, row['observed_capture_workers'])
         row['audit_passed'] = True
         row['status'] = 'completed' if row['captured'] == count and row['settled_on_time'] else 'incomplete'
         row['steady'] = json.loads(lab.execute(['node', DRIVER, 'evaluate'], data=json.dumps(row)))
+        row['stop_reasons'] = stop_reasons(row, workers_trial)
+        if self.data['fetch_arm']:
+            row['poll_evidence'] = poll_evidence(row)
+        verify_http_trace(row)
         if first == 871000000 and row['status'] == 'completed':
             replay = json.loads(lab.execute(cmd, env=env))
             require(replay['captured'] == 1 and self.totals(first, count) == totals and self.check(first, count, True) == 1,
                     'Duplicate payment changed a settled order')
             row['replay_checked'] = True
         self.save()
-        print('capture', rate, row['captured'], row['steady']['paid_tps'], row['steady']['reasons'], flush=True)
-        return row['status'] == 'completed' and (seconds < 16 or
-            row['steady']['eligible'] and row['debt']['overloaded'] is False)
+        print('capture', rate, row['captured'], row['steady']['paid_tps'], row['stop_reasons'], flush=True)
+        return not row['stop_reasons']
 
     def run(self):
         lab.check_host()
-        require(os.environ.get('MODE') == os.environ.get('SUITE') == 'component-pay'
-                and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Explicit direct capture only')
+        suite = os.getenv('SUITE')
+        require(os.getenv('MODE') == 'component-pay' and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+                and os.getenv('CHECKOUT_SECOND_STACK') == str(lab.SECOND_STACK).lower()
+                and os.getenv('GITHUB_RUN_ID') and os.getenv('GITHUB_RUN_ATTEMPT'), 'Explicit direct capture only')
+        self.data.update(payment_arm(suite, lab.SECOND_STACK))
+        port = self.ports['order']
+        require(port == self.data['order_port'], 'Unexpected direct payment port')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.data.update(workload='component-pay', scope='seeded-unbound-capture', services=['order'],
-                         front_end='CAPTURED', gateway=False, order_polling=False, batch_limit=16)
-        self.data.update(batched=lab.SECOND_STACK, local_session_state=True)
+                         front_end='CAPTURED', gateway=False, order_polling=False, batch_limit=16,
+                         local_session_state=True, run_id=os.environ['GITHUB_RUN_ID'],
+                         run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
         if lab.SECOND_STACK:
             baseline = json.loads(lab.OUTPUT.read_text(encoding='utf8'))
-            require(baseline['revision'] == self.data['revision'] and baseline['workload'] == 'component-pay'
-                    and baseline['passed'] and baseline['batched'] is False and baseline['local_session_state']
-                    and baseline['phase'] == 'finished', 'Invalid payment reference')
+            verify_reference(baseline, self.data)
             self.data['reference'] = baseline
         self.dependencies()
         if lab.SECOND_STACK:
             require(self.data['durability'] == baseline['durability'], 'Mismatched durability')
         self.app_environment = self.application_environment()
-        self.start_service('order', 'order', merchant.PORT, [])
+        self.start_service('order', 'order', port, [])
         for key in ('gateway', 'coupon', 'seckill'):
             lab.check_loopback(lab.PORTS[key])
-        lab.until(lambda: lab.assignments(lab.fetch(merchant.PORT, 'prometheus'), merchant.GROUP) == [4, 4],
+        lab.until(lambda: lab.assignments(lab.fetch(port, 'prometheus'), merchant.GROUP) == [4, 4],
                   50, 'Missing merchant consumer assignments')
-        require(lab.value(lab.fetch(merchant.PORT, 'prometheus'), 'mall_order_payment_merchant_batch_limit') == 16,
+        require(lab.value(lab.fetch(port, 'prometheus'), 'mall_order_payment_merchant_batch_limit') == 16,
                 'Unexpected batch limit')
-        for i, (rate, seconds) in enumerate(PLAN):
+        if self.data['fetch_arm']:
+            self.observe_idle(port)
+        for i, (rate, seconds) in enumerate(payment_plan(suite)):
             if not self.stage(871000000 + i * 100000, rate, seconds):
                 self.data['stop_rate'] = rate
+                self.data['stop_reasons'] = self.data['stages'][-1]['stop_reasons']
                 break
         rows = self.data['stages']
         for row in rows:
             require(self.check(row['first'], row['planned'], True) == row['posted']
                     and self.totals(row['first'], row['planned'])[1:3] == [row['posted']] * 2,
                     'Final payment recheck failed')
-        require(len(rows) >= 3 and rows[0].get('replay_checked'), 'Payment warmup failed')
+        if self.data['fetch_arm']:
+            self.data['final_offsets'] = background.observe_offsets(self.name)
+        verify_arm(self.data, suite, lab.SECOND_STACK)
         self.data['highest_capture_input'] = max((r['rate'] for r in rows if r['steady']['eligible']), default=0)
         self.data['highest_clean_input'] = max((r['rate'] for r in rows if r['steady']['eligible']
-                                                and r['debt']['overloaded'] is False), default=0)
+                                                and r['debt']['overloaded'] is False and not r['stop_reasons']), default=0)
+        if self.data['fetch_arm'] and lab.SECOND_STACK:
+            self.data['comparison'] = {comparison_key(arm): [r['poll_evidence'] for r in arm['stages'] if r['seconds'] >= 16]
+                                       for arm in (baseline, self.data)}
+            print(json.dumps(self.data['comparison']), flush=True)
         self.data['passed'] = all(row['settled_on_time'] for row in rows)
         self.phase('finished')
         require(self.data['passed'], 'Payment settled outside the original 60 second budget')

@@ -29,13 +29,22 @@ Idempotency-Key: claim-42-01
 | `mall.coupon.issue.expedite.entry-max-concurrency` | 8 | 限制每实例进入查询和远程校验的并发数 |
 | `mall.coupon.issue.expedite.max-concurrency` | 2 | 优先交付工作线程数 |
 | `mall.coupon.issue.expedite.queue-capacity` | 8 | 等待执行的加速任务上限 |
-| `mall.coupon.issue.expedite.prefer-pending-on-full-queue` | false | 仅在买家选择优先读取回执、确认归属及快照、队列已满且没有同券任务可复用时，直接返回原券号的 PENDING。该分支不查订单、不取租约、不发券；实际加速仍需校验订单。观察 queue_pending 计数，必要时关闭开关恢复原路径。 |
+| `mall.coupon.issue.expedite.prefer-pending-on-full-queue` | false | 优先读取回执时，确认归属及快照后，若工作队列已满且没有同券任务可复用，可回退到本人原券号的 PENDING。此分支计入 `queue_pending`，不查订单、不取租约、不发券。实际加速仍需校验订单。 |
+| `mall.coupon.issue.expedite.await-pending-signal` | false | 需同时启用 `mall.coupon.issue.await-delivery` 和加速服务。只对 `preferReceipt=true` 的指定回退路径，在本次交付预算内异步等候同实例的确认通知。 |
 | `mall.coupon.issue.expedite.timeout-ms` | 1500 | 等待同一请求的处理结果时使用的超时上限 |
 | `mall.coupon.issue.expedite.delivery-wait-ms` | 120 | 已验证归属并派发或复用交付任务后，同步等待只用本次请求的剩余预算，最多取两个超时设置中的较小值 |
 
 网关按用户为加速请求单独设每秒 3 个令牌、突发 6 个令牌及独立熔断器。普通领券、回执查询、支付确认分别使用自己的路由。后端入口满载可拒绝本次加速，普通发券继续。上述设置是初值，需用混合流量核对普通领券和恢复任务的等待。
 
 例如，模板、领取归属和订单资格校验用了 90 ms，已派发的交付工作还可同步等约 30 ms。若仍未结束，返回同一券号的 `PENDING`，客户端用原请求键查回执。工作线程继续持有去重记录并完成交付。若校验本身已超过 120 ms，派发后直接检查已有结果，不额外等待。120 ms 并不限制整个 HTTP 请求耗时。观察 `mall_coupon_issue_expedite_operations_total` 的 `wait_deferred`、`timeout` 和 `rejected` 分项，同时比较入口占用、查券次数、券可见 P99 和最终核销数。
+
+### 优先读取回执时等待本地确认
+
+客户端可在加速地址追加 `&preferReceipt=true`。只有入口满载后只读查到本人的已签发待到账回执、工作队列已满且选择了 `queue_pending`、或通过订单校验后工作池拒绝提交这三种情况，才尝试等待。入口合并的跟随请求沿用原回执。入口和只读许可都已释放，等待期间不补查数据库、不派发任务、不更新签发记录。原请求键、订单资格、试算与绑定规则保持不变。
+
+普通领券和加速共用每实例 256 个等待名额，同一模板、买家和券号最多挂起一个请求。加速从请求开始计时，使用 `delivery-wait-ms` 与 `timeout-ms` 的较小值，扣除前面已用时间，不使用普通领券的延长等待。消费者完成钱包写入、缓存驱逐且发行确认事务提交后，仅当本批待确认的券全部新记账才发送本地通知。若确认先于注册，本次请求开始后记录的同一券号、模板和买家标记也能在预算内唤醒请求。名额用完、同键重复、部分确认、跨实例处理、丢通知或预算耗尽时保留原 `PENDING`，客户端仍可用原键查回执。迟到的通知不能改写已经返回的结果。
+
+`mall_coupon_issue_expedite_await_pending_signal_enabled` 为 1 时等待功能生效。观察 `mall_coupon_issue_expedite_operations_total` 的 `outcome` 分项。成功注册计入 `signal_wait`，其中包含已命中本次请求内先到通知的情况。确认到账计入 `signal_delivered`，等待超时或取消计入 `signal_timeout`，未注册计入 `signal_skipped`。排空后，注册数应等于到账与超时或取消之和。加速不计入普通领券回执的 `direct`、`notified`、`timeout`。关闭 `await-pending-signal` 即可恢复原回退时机，无需停用普通领券通知。
 
 ## 确认支付
 
@@ -187,6 +196,14 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 4. 已发退款消息若未确认写回，仍可能按同一退款标识重投。支付退避、退款退避或确认写回抛出异常时继续处理本页其他任务。`PaymentRecoveryWriteFailure` 按 `payment_backoff`、`refund_backoff`、`refund_ack` 区分写回故障。先核对原单渠道凭证、商户入账和退款还券状态，保留未处理的待办。不要仅根据 Kafka 确认计数清理记录。
 
 [合批模型](../formal/models/PaymentCaptureBatch.tla) 和 [恢复扫描模型](../formal/models/PaymentRecoveryScan.tla) 覆盖确认失配、失去提交应答和同页后续工作。恢复收敛依赖服务和数据库最终恢复、任务持续获得执行机会。持续故障堵满整页时仍需运维介入。
+
+## 加急请求繁忙时的处理
+
+即领即用时，订单已就绪但买家还没查到券，客户端可以用原请求键查询并申请优先交付。正常的 Kafka 消费者可能在同一时间完成发券。如果加急工作线程已经占满，先查订单再排队会增加远程调用，也可能让等待时间超过调用方的时限。
+
+`mall.coupon.issue.expedite.reserve-before-validation` 默认关闭。启用后，优先取回执的路径在核对买家、模板和原始领券记录后，尝试先取得本实例的加急执行名额。无名额时只能返回本人已有的回执。收到 `PENDING` 仍须等待原券到账，不得当作可核销的券，也不应换键重领。取得名额后，仍要验证订单归属并通过原有的数据库租约、钱包写入和发行确认。一次 HTTP 等待超时不能释放仍在执行的任务所占名额。严格加急请求和普通 Kafka 消费者使用原有路径。
+
+用 `mall_coupon_issue_expedite_reserve_held` 和 `mall_coupon_issue_expedite_reserve_capacity` 观察占用。流量排空后检查 `reserve_attempt` 等于 `reserve_pending` 加 `reserve_released`，同时核对钱包完成量、订单远调和回执查询次数。若未触及名额上限，不能将吞吐变化归因于提前回退。若回执轮询或支付尾延迟上升，关闭开关即可恢复原流程，无需修改历史数据。
 
 ## 验证与运营
 

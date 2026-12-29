@@ -6,6 +6,27 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_fused_query_requires_observed_runtime_setting_and_distinct_counts(self):
+        payload = ('mall_coupon_issue_fused_bucket_enabled 1\n'
+                   'mall_coupon_issue_fused_bucket_reads_total 2\n'
+                   'mall_coupon_issue_fused_bucket_requests_total{outcome="fresh"} 80\n'
+                   'mall_coupon_issue_fused_bucket_requests_total{outcome="history"} 0\n'
+                   'mall_coupon_issue_fused_bucket_requests_total{outcome="fallback"} 0')
+        counts = driver.fused_counters(payload, True)
+        row = dict(delta=counts | dict(preflight_fresh=81, ledger_bucket_reads=3),
+                   failures={}, accepted=81, planned=81)
+        self.assertEqual(driver.verify_fused(row, True), dict(reads=2, fresh=80, separately_checked=1,
+                                                               history=0, fallback=0, enabled=True))
+        for enabled, sample in [(False, payload), (True, payload.splitlines()[0])]:
+            with self.assertRaises(RuntimeError):
+                driver.fused_counters(sample, enabled)
+        for changes in [dict(fused_reads=1), dict(fused_fresh=82), dict(fused_history=1), dict(fused_fallback=-1),
+                        dict(preflight_fresh=79), dict(ledger_bucket_reads=1)]:
+            with self.assertRaises(RuntimeError):
+                driver.verify_fused(row | dict(delta=row['delta'] | changes), True)
+        with self.assertRaises(RuntimeError):
+            driver.verify_fused(row, False)
+
     def test_bounded_publisher_must_drain_and_account_for_synchronous_fallback(self):
         report = ('mall_coupon_issue_publisher_capacity 128\n'
                   'mall_coupon_issue_publisher_actions_total{outcome="queued"} 9\n'
@@ -232,6 +253,131 @@ class ThreadComparisonTest(unittest.TestCase):
                 self.assertTrue(subject.data['issuer_collect_first'])
                 self.assertIs(subject.data['issuer_local_session'], not reference)
                 self.assertEqual(subject.data['linger_ms'], 12)
+
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40, RUNNER_ENVIRONMENT='github-hosted')
+    @patch.object(driver.os, 'sched_getaffinity', create=True, return_value=set(range(4)))
+    def test_striped_pairs_change_one_coupon_flag_and_keep_first_request_and_local_sessions(self, affinity):
+        for control, prefix, choices in (
+                ('striped-wake', '--mall.coupon.issue.batch-wake-size=', (24, 8)),
+                ('striped-fused', '--mall.coupon.issue.fused-bucket-preflight=', ('true', 'false')),
+                ('striped-fused-reverse', '--mall.coupon.issue.fused-bucket-preflight=', ('false', 'true')),
+                ('striped-keepalive', '--server.tomcat.max-keep-alive-requests=', (10000, 100))):
+            arms = []
+            for reference in (False, True):
+                with self.subTest(control=control, reference=reference), patch.dict(driver.os.environ, ISSUER_CONTROL=control), \
+                        patch.object(driver.lab, 'SECOND_STACK', reference), driver.ExitStack() as stack:
+                    runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                    driver.configure_target(runner, 3000, 12)
+                    runner.jwt = 'dummy'
+                    self.assertEqual(runner.driver_environment()['CLAIM_CONNECTION_TRACE'], 'true')
+                    self.assertEqual(runner.driver_environment()['ISSUER_CONTROL'], control)
+                    self.assertNotIn('CLAIM_BUYER_STORAGE', runner.driver_environment())
+                    flags = runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon'])
+                    self.assertIn('--mall.coupon.issue.collect-first=true', flags)
+                    self.assertIn('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true', flags)
+                    self.assertIn('--mall.coupon.issue.bucket-count=2', flags)
+                    self.assertIn('--mall.coupon.issue.partitions-per-bucket=4', flags)
+                    self.assertIn('--mall.coupon.issue.revocation-wait-us=1000', flags)
+                    self.assertEqual([f for f in flags if f.startswith(prefix)], [prefix + str(choices[reference])])
+                    self.assertFalse(any(f.startswith(prefix) for f in runner.service_options('order', 'order', 18083)))
+                    self.assertEqual(runner.data['issuer_control'], control if reference else 'none')
+                    self.assertEqual(runner.data['issuer_comparison'], control)
+                    self.assertEqual(runner.data['batch_wake_size'], 24 if control == 'striped-wake' and not reference else 8)
+                    self.assertEqual('issuer_keep_alive_requests' in runner.data, control == 'striped-keepalive')
+                    self.assertEqual(runner.data['issuer_span'], 4)
+                    self.assertEqual(runner.data['partitions'], 8)
+                    arms.append([f for f in flags if not f.startswith(prefix)])
+            self.assertEqual(*arms)
+
+    @patch.dict(driver.os.environ, ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40, RUNNER_ENVIRONMENT='github-hosted')
+    @patch.object(driver.os, 'sched_getaffinity', create=True, return_value=set(range(4)))
+    def test_buffer_pair_changes_only_buyer_storage_from_the_24_wake_profile(self, affinity):
+        flags = []
+        for control, reference in [('striped-wake', False), ('striped-buffer', False), ('striped-buffer', True)]:
+            with patch.dict(driver.os.environ, ISSUER_CONTROL=control), patch.object(driver.lab, 'SECOND_STACK', reference), \
+                    driver.ExitStack() as stack:
+                runner = driver.ThreadExperiment(stack, 256, pacing='tick', fast_batch=64)
+                driver.configure_target(runner, 4500, 12)
+                runner.jwt = 'dummy'
+                env = runner.driver_environment()
+                self.assertEqual(env['ISSUER_CONTROL'], control)
+                self.assertEqual(env['CLAIM_CONNECTION_TRACE'], 'true')
+                self.assertEqual(env['CHECKOUT_SECOND_STACK'], str(reference).lower())
+                self.assertEqual(env['CLAIM_PACING'], 'tick')
+                expected = ('array' if reference else 'buffer') if control == 'striped-buffer' else None
+                self.assertEqual(env.get('CLAIM_BUYER_STORAGE'), expected)
+                self.assertEqual(runner.data.get('issuer_buyer_storage'), expected)
+                self.assertEqual(runner.data['batch_wake_size'], 24)
+                self.assertTrue(runner.data['issuer_collect_first'] and runner.data['issuer_local_session'])
+                self.assertNotIn('issuer_keep_alive_requests', runner.data)
+                flags.append(runner.service_options('coupon', 'coupon', driver.lab.PORTS['coupon']))
+        self.assertEqual(flags[0], flags[1])
+        self.assertEqual(flags[0], flags[2])
+
+    def test_failed_audit_retains_received_client_evidence_without_copying_per_buyer_samples(self):
+        runner = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        runner.data = dict(issuer_comparison='striped-buffer')
+        row = {}
+        writes = dict(client_diagnostics=dict(storage='buffer'))
+        payload = dict(samples=[[1, 0, 10, '123']], writes=writes)
+        runner.pending_client_frame = row, driver.json.dumps(payload)
+        with patch.object(claims.ClaimRunner, 'diagnostics') as report:
+            runner.diagnostics()
+            report.assert_called_once()
+        self.assertEqual(row, dict(writes=writes))
+        self.assertIsNone(runner.pending_client_frame)
+        row.clear()
+        with patch.object(claims.ClaimRunner, 'audit_claims', side_effect=RuntimeError('unresolved')), \
+                self.assertRaisesRegex(RuntimeError, 'unresolved'):
+            runner.audit_claims(row, 1, payload, 123)
+        self.assertEqual(row, dict(writes=writes))
+
+    def test_striped_comparisons_reject_other_profiles_before_launch(self):
+        for control in ('striped-wake', 'striped-keepalive', 'striped-buffer'):
+            for reference in (False, True):
+                for batch, threads, wait, buckets, partitions, target in (
+                        (128, 256, 12, 2, 8, 3000), (64, 128, 12, 2, 8, 1600), (64, 256, 0, 2, 8, 1600),
+                        (64, 256, 12, 1, 8, 3000), (64, 256, 12, 2, 4, 3000), (64, 256, 12, 2, 8, 10000)):
+                    runner = Mock(data=dict(partitions=partitions, issue_workers=2), direct_batch=batch, servlet_limit=threads)
+                    with patch.dict(driver.os.environ, ISSUER_CONTROL=control, ISSUER_BUCKETS=str(buckets)), \
+                            patch.object(driver.lab, 'SECOND_STACK', reference), self.assertRaises(RuntimeError):
+                        driver.configure_target(runner, target, wait)
+
+    def test_connector_probe_never_accepts_a_different_process_listener_or_an_unavailable_measurement(self):
+        process = Mock(pid=123)
+        process.poll.return_value = None
+        with patch.object(driver.lab, 'check_host'), patch.object(driver.lab, 'execute') as run, \
+                patch.dict(driver.lab.PORTS, coupon=23181):
+            run.return_value = '123 23181 10000'
+            self.assertEqual(driver.observe_keep_alive(process), dict(available=True, port=23181, requests=10000))
+            self.assertEqual(run.call_args.args[0][-1], 'perf/chain/IssuerConnectorProbe.java')
+            self.assertNotIn('123', run.call_args.args[0])
+            for raw, reason in [('123 24181 100', 'listener'), ('999 23181 10000', 'listener'),
+                                ('unavailable attach', 'attach'), ('external failure', 'malformed'), ('', 'malformed')]:
+                run.return_value = raw
+                self.assertEqual(driver.observe_keep_alive(process), dict(available=False, reason=reason))
+            run.side_effect = driver.subprocess.TimeoutExpired('java', 20)
+            self.assertEqual(driver.observe_keep_alive(process), dict(available=False, reason='timeout'))
+            process.poll.return_value = 1
+            run.reset_mock()
+            self.assertEqual(driver.observe_keep_alive(process), dict(available=False, reason='process'))
+            run.assert_not_called()
+
+    def test_missing_or_wrong_connector_limit_preserves_revocation_and_failure_evidence(self):
+        runner = driver.ThreadExperiment.__new__(driver.ThreadExperiment)
+        runner.phase, runner.save = Mock(), Mock()
+        runner.apps = dict(coupon=Mock())
+        runner.check_revocations = Mock(return_value=dict(checked=24))
+        for result in (dict(available=False, reason='attribute'), dict(available=True, port=23181, requests=100)):
+            runner.data = dict(issuer_target=3000, issuer_codec='lz4', issuer_keep_alive_requests=10000)
+            runner.name = 'issuer'
+            with patch.object(claims.ClaimRunner, 'capture_profiles'), patch.object(driver, 'observe_segments'), \
+                    patch.object(driver, 'observe_keep_alive', return_value=result), self.assertRaisesRegex(RuntimeError, 'Tomcat'):
+                runner.capture_profiles()
+            self.assertEqual(runner.data['revocation_probe']['checked'], 24)
+            self.assertEqual(runner.data['keep_alive_probe'], result)
+            self.assertEqual(runner.data['observed_keep_alive_requests'], result.get('requests'))
+            runner.save.assert_called()
 
     def test_block_control_changes_only_coupon_partition_routing(self):
         env = dict(ISSUER_CONTROL='blocks', ISSUER_BUCKETS='2', GITHUB_SHA='b' * 40)
@@ -685,6 +831,8 @@ mall_auth_claim_verify_seconds_sum 0.02"""
 
     def test_only_the_requested_rate_has_a_long_stage_in_fast_mode(self):
         self.assertEqual(driver.fast_rates(4000)[-2:], (3000, 4000))
+        self.assertEqual(driver.fast_rates(4500), (*driver.fast_rates(4000), 4500))
+        self.assertEqual(len(driver.fast_rates(4500)) + 4, 16)
         self.assertLess(max(driver.FAST_TARGETS) * 60, claims.SLOT_STRIDE)
         self.assertLess(800000000 + 16 * claims.SLOT_STRIDE, driver.REVOCATION_FIRST)
         for target in driver.FAST_TARGETS:
@@ -697,6 +845,30 @@ mall_auth_claim_verify_seconds_sum 0.02"""
                                             rates=steps, fallback=False)
             self.assertEqual(result, target)
             self.assertEqual([('repeat', target, 60)], [call for call in calls if call[0] == 'repeat'])
+
+    def test_4500_never_runs_as_a_default_or_unpaired_promotion(self):
+        for control in ('none', *driver.PAIRED_CONTROLS):
+            with patch.dict(driver.os.environ, ISSUER_CONTROL=control, ISSUER_BUCKETS='2'), \
+                    patch.object(driver.lab, 'SECOND_STACK', False):
+                runner = Mock(data=dict(partitions=8, issue_workers=2), direct_batch=64, servlet_limit=256)
+                if control in driver.PACING_CONTROLS:
+                    driver.configure_target(runner, 4500, 12)
+                    self.assertEqual(runner.direct_rates[-2:], (4000, 4500))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'striped diagnostic'):
+                        driver.configure_target(runner, 4500, 12)
+        calls = []
+        self.assertIsNone(claims.direct_capacity(lambda *args: calls.append(args) or args[1] < 4000,
+                                                 rates=driver.fast_rates(4500), fallback=False))
+        self.assertEqual(calls[-1], ('probe', 4000, 30))
+        rows = [dict(kind=kind, rate=4500, seconds=seconds, qualified=True, audited=True, stop='', failures={},
+                     scheduled_within_500ms=4500 * seconds * 99 // 100) for kind, seconds in [('probe', 30), ('repeat', 60)]]
+        result = dict(passed=True, confirmed_rate=4500, stages=rows)
+        driver.require_target(result, 4500)
+        for row in rows:
+            with patch.dict(row, scheduled_within_500ms=row['scheduled_within_500ms'] - 1), \
+                    self.assertRaisesRegex(RuntimeError, 'Scheduled'):
+                driver.require_target(result, 4500)
 
     def test_fast_probe_stops_on_overload_and_never_substitutes_a_lower_rate(self):
         calls = []

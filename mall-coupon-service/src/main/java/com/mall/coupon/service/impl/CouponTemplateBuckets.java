@@ -76,11 +76,15 @@ public final class CouponTemplateBuckets {
         return bucketCount == 1 ? 0 : Math.floorMod(userId, bucketCount);
     }
 
+    boolean isProvisioned(long templateId) {
+        return provisioned.contains(templateId);
+    }
+
     public boolean ensureProvisioned(long templateId) {
         if (!enabled()) {
             return false;
         }
-        if (provisioned.contains(templateId)) {
+        if (isProvisioned(templateId)) {
             return true;
         }
         boolean ready = Boolean.TRUE.equals(transactions.commit(() -> provisionLocked(templateId)));

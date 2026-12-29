@@ -269,16 +269,31 @@ def dispatch_evidence(row):
     return result
 
 
-def capture_counters(payload, enabled):
+CAPTURE_QUEUE_EXITS = ('capacity', 'timeout', 'interrupted')
+
+
+def capture_counters(payload, enabled, *, workers=1, observe_queue=False):
     def read(metric):
         value = lab.value(payload, 'mall_order_payment_capture_' + metric)
         require(value is not None and value >= 0 and value.is_integer(), 'Missing capture measurement')
         return int(value)
 
-    require(read('guarded_batches_enabled') == read('enabled') == read('workers') == int(enabled),
+    require(type(workers) is int and (workers == 1 or workers == 2 and enabled)
+            and read('guarded_batches_enabled') == read('enabled') == int(enabled)
+            and read('workers') == (workers if enabled else 0),
             'Unverified guarded batch settings')
-    return {'capture_' + key: read(key + '_total') for key in
-            ('batches', 'batched', 'singles', 'fallback', 'failures', 'bypass')}
+    counts = {'capture_' + key: read(key + '_total') for key in
+              ('batches', 'batched', 'singles', 'fallback', 'failures', 'bypass')}
+    if observe_queue:
+        metric = 'mall_order_payment_capture_queue_exit_total'
+        readings = [line for line in payload.splitlines() if line.startswith(metric + '{')]
+        require(len(readings) == len(CAPTURE_QUEUE_EXITS), 'Unexpected capture queue exit series')
+        for reason in CAPTURE_QUEUE_EXITS:
+            value = lab.value(payload, metric, f'reason="{reason}"')
+            require(value is not None and value >= 0 and value.is_integer(), 'Missing capture queue exit ' + reason)
+            counts['capture_queue_' + reason] = int(value)
+        counts['capture_queued'] = read('queue_seconds_count')
+    return counts
 
 
 def capture_evidence(row, enabled):

@@ -50,6 +50,25 @@ test('a continuous session only uses the fixed local port for its own stack', ()
   }
 });
 
+test('connection turnover tracks each socket once and splits new and reused write latency', () => {
+  const { connectionTrace } = require('./cloud-claims.cjs');
+  const trace = connectionTrace(102);
+  const socket = {};
+  trace.record(socket, false, 3500);
+  for (let micros = 100; micros > 0; micros--) trace.record(socket, true, micros);
+  trace.record({}, false, 2000);
+  for (const connection of ['close', 'keep-alive, CLOSE', 'keep-alive', 'disclose', undefined]) {
+    trace.response({ connection });
+  }
+  assert.deepEqual(trace.snapshot(), { sockets: 2, max_writes_per_socket: 101, missing_socket: 0, replies: 5,
+    close_headers: 2, fresh_p99_us: 3500, reused_p99_us: 99 });
+  const next = connectionTrace(2);
+  next.record(socket, true, 23);
+  next.record(null, true, 25);
+  assert.deepEqual(next.snapshot(), { sockets: 1, max_writes_per_socket: 1, missing_socket: 1, replies: 0,
+    close_headers: 0, fresh_p99_us: null, reused_p99_us: 25 });
+});
+
 test('the persistent direct driver drains each cohort and never reuses a buyer range', async () => {
   const trace = [];
   const run = async (start, rate, seconds) => {
@@ -99,6 +118,128 @@ test('identity setup signs each buyer once without submitting any requests', () 
     assert.throws(() => take(invalid), /unexpected_buyer/);
   }
   assert.throws(() => prepareBuyers(first, 4001, 30, () => 'unused'), /invalid_cohort/);
+});
+
+test('paged buyer storage preserves variable-length ASCII tokens once across page boundaries', () => {
+  const original = user => 'h.' + 'A'.repeat(user === first ? 65532 : user === first + 1 ? 65537 : user % 13)
+    + '.s-' + user;
+  let signed = 0;
+  const take = prepareBuyers(first, 10, 15, user => {
+    assert.equal(user, first + signed++);
+    return original(user);
+  }, 'buffer');
+  assert.equal(signed, 150);
+  for (const buyer of [first - 1, first + 150, first + 2.5, NaN, String(first)]) {
+    assert.throws(() => take(buyer), /unexpected_buyer/);
+  }
+  for (let i = 0; i < 150; i++) {
+    const user = first + (i * 37) % 150;
+    assert.ok(take(user) === original(user));
+    assert.throws(() => take(user), /unexpected_buyer/);
+  }
+  assert.equal(signed, 150);
+  for (const token of [null, '', 'private-非ASCII', 'private-\n']) {
+    assert.throws(() => prepareBuyers(first, 10, 15, () => token, 'buffer'), { message: 'invalid_buyer_token' });
+  }
+  assert.throws(() => prepareBuyers(first, 10, 15, original, 'other'), /invalid_buyer_storage/);
+});
+
+test('buffered claims keep every independently signed JWT and its original expiry', t => {
+  const { credential } = require('./cloud-checkout.cjs');
+  const old = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = require('node:crypto').randomBytes(32).toString('hex');
+  t.after(() => {
+    if (old === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = old;
+  });
+  let clock = 1800000000000;
+  t.mock.method(Date, 'now', () => clock);
+  const tokens = new Map();
+  const take = prepareBuyers(first, 25, 15, user => {
+    const token = credential(user);
+    tokens.set(user, token);
+    clock += 1000;
+    return token;
+  }, 'buffer');
+  assert.equal(tokens.size, 375);
+  for (const [user, original] of tokens) {
+    const token = take(user);
+    assert.ok(token === original);
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString());
+    assert.equal(payload.userId, user);
+    assert.equal(payload.iat, 1800000000 + user - first);
+    assert.equal(payload.exp - payload.iat, 900);
+  }
+});
+
+test('only the two striped buffer arms can record buyer storage diagnostics', () => {
+  const { buyerStorage } = require('./cloud-claims.cjs');
+  assert.equal(buyerStorage({}), null);
+  assert.equal(buyerStorage({ ISSUER_CONTROL: 'striped-wake', CLAIM_CONNECTION_TRACE: 'true' }), null);
+  for (const [stack, storage] of [['false', 'buffer'], ['true', 'array']]) {
+    const env = { ISSUER_CONTROL: 'striped-buffer', CLAIM_CONNECTION_TRACE: 'true',
+      CHECKOUT_SECOND_STACK: stack, CLAIM_BUYER_STORAGE: storage };
+    assert.equal(buyerStorage(env), storage);
+    for (const change of [{ ISSUER_CONTROL: 'striped-wake' }, { CLAIM_CONNECTION_TRACE: 'false' },
+      { CHECKOUT_SECOND_STACK: String(stack !== 'true') }, { CHECKOUT_SECOND_STACK: 'unknown' },
+      { CLAIM_BUYER_STORAGE: undefined }]) {
+      assert.throws(() => buyerStorage({ ...env, ...change }), /invalid_buyer_storage/);
+    }
+  }
+});
+
+test('GC intersections clip to the blocked buyer and never double count overlapping observations', () => {
+  const { clientPhase, worstDelay } = require('./cloud-claims.cjs');
+  const { NODE_PERFORMANCE_GC_MAJOR: major, NODE_PERFORMANCE_GC_MINOR: minor } = require('node:perf_hooks').constants;
+  const entry = (startTime, duration, kind) => ({ startTime, duration, detail: { kind } });
+  const entries = [entry(850, 150, major), entry(1750, 40, minor), entry(1780, 95, major), entry(1900, 100, minor)];
+  const before = { at: 1000, cpu: { user: 300, system: 100 }, schedule: [4000000, 800000] };
+  const after = { at: 1900, cpu: { user: 2500, system: 900 }, schedule: [19000000, 1100000] };
+  assert.deepEqual(clientPhase(before, after, entries), {
+    elapsed_ms: 900, user_us: 2200, system_us: 800, main_runtime_ms: 15, main_runnable_ms: 0.3,
+    gc: { count: 2, major_count: 1, total_ms: 125, max_ms: 95, max_at_ms: 780 }
+  });
+  assert.equal(clientPhase(before, { ...after, schedule: [] }, entries).main_runnable_ms, null);
+  const stop = { reason: 'late', due_ms: 757.75, observed_ms: 870.21 };
+  assert.deepEqual(worstDelay(1000, 4000, [1, 3, 4], stop, entries), {
+    due_ms: 757.75, observed_ms: 870.21, gc_count: 2, gc_major_count: 1, gc_overlap_ms: 112.46 });
+  assert.deepEqual(worstDelay(1000, 4000, [1, 3, 4], { reason: 'late_write' }, entries), {
+    due_ms: 0.5, observed_ms: 4, gc_count: 0, gc_major_count: 0, gc_overlap_ms: 0 });
+});
+
+test('both instrumented clients retain diagnostics after scheduler failure without exposing identities', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  for (const storage of ['buffer', 'array']) {
+    const diagnostics = clientDiagnostics(storage);
+    try {
+      const take = prepareBuyers(first, 25, 15, user => 'test.buyer-' + user + '.sig', storage);
+      diagnostics.prepared();
+      let clock = performance.now();
+      const result = await drive(first, 25, 15, '123', async (user, path, key, write) => {
+        assert.ok(take(user) === 'test.buyer-' + user + '.sig');
+        write(true);
+        return accepted(user);
+      }, () => clock, async () => { clock += 180; }, undefined, true, 'tick', null, diagnostics);
+      assert.equal(result.stop, 'scheduler');
+      assert.equal(result.samples.length, 1);
+      assert.equal(result.client_limit, 1536);
+      assert.equal(result.delay_ms, 140);
+      const evidence = result.writes.client_diagnostics;
+      assert.equal(evidence.storage, storage);
+      assert.equal(evidence.worst_delay.due_ms, 40);
+      assert.equal(evidence.worst_delay.observed_ms, 180);
+      assert.equal(evidence.window.elapsed_ms, 180);
+      assert.equal(evidence.event_loop.resolution_ms, 10);
+      assert.ok(evidence.preparation.elapsed_ms >= 0);
+      for (const name of ['before_prepare', 'after_prepare', 'window_start', 'window_end']) {
+        const point = evidence.memory_bytes[name];
+        assert.ok(point.heap_used > 0 && point.external > 0 && point.rss > 0);
+      }
+      assert.ok(!JSON.stringify(result).includes('test.buyer-'));
+    } finally {
+      diagnostics.close();
+    }
+  }
 });
 
 test('independent arrivals use one key per buyer and no polling or payment', async () => {
@@ -217,6 +358,7 @@ test('tight tail scheduling records the final socket handoff and preserves absol
     }, true, mode);
     assert.ok(calls > 0);
     assert.equal(result.stop, '');
+    assert.equal(result.writes.client_diagnostics, undefined);
     assert.equal(result.writes.observed, 30000);
     assert.equal(result.writes.connections.fresh.count, 15000);
     assert.equal(result.writes.connections.reused.count, 15000);
@@ -301,14 +443,40 @@ test('an on-time call with a late socket write never qualifies', async () => {
 });
 
 test('only the wide claim experiment can use the high rates with disjoint cohorts', () => {
-  for (const rate of [2000, 2250, 2500, 3000, 4000]) {
+  for (const rate of [2000, 2250, 2500, 3000, 4000, 4500]) {
     assert.throws(() => validate(first, rate, 60));
     assert.doesNotThrow(() => validate(first, rate, 60, true));
     assert.ok(rate * 60 < cohortStride);
   }
   assert.throws(() => validate(first, 3001, 30, true));
   assert.throws(() => validate(first, 4001, 30, true));
+  assert.throws(() => validate(first, 4501, 30, true));
+  assert.throws(() => validate(first, 4500, 15, true));
   assert.ok(first + 16 * cohortStride < 809000000);
+});
+
+test('the striped 4500 ladder permits exactly two boundary rechecks and one long cohort', async () => {
+  const { buyerStorage } = require('./cloud-claims.cjs');
+  for (const control of ['striped-wake', 'striped-keepalive', 'striped-buffer']) {
+    const env = { ISSUER_CONTROL: control, CHECKOUT_SECOND_STACK: 'false', CLAIM_CONNECTION_TRACE: 'true' };
+    if (control === 'striped-buffer') env.CLAIM_BUYER_STORAGE = 'buffer';
+    assert.doesNotThrow(() => buyerStorage(env, 4500));
+    assert.throws(() => buyerStorage({ ...env, CLAIM_CONNECTION_TRACE: 'false' }, 4500), /invalid_diagnostic_target/);
+  }
+  assert.throws(() => buyerStorage({ ISSUER_CONTROL: 'none', CLAIM_CONNECTION_TRACE: 'true' }, 4500),
+    /invalid_diagnostic_target/);
+  const probes = [100, 200, 400, 600, 1000, 1600, 2000, 2250, 2500, 3000, 4000, 4000, 4500, 4500];
+  const lines = [10, ...probes, 4500].map((rate, i) => [first + i * cohortStride, rate, i === 0 || i === 15 ? 60 : 30].join(' '));
+  let end = first;
+  const run = async (user, rate, seconds) => {
+    assert.ok(user >= end);
+    end = user + rate * seconds;
+    return { writes: {} };
+  };
+  await cohorts(lines, run, async () => {});
+  assert.equal(end, 804770000);
+  await assert.rejects(cohorts([...lines, '804800000 4500 60'], async () => ({ writes: {} }), async () => {}),
+    /invalid_cohort/);
 });
 
 test('paired connections balance both inventory buckets within each eight arrivals', async () => {
