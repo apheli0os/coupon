@@ -11,6 +11,7 @@ VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivere
 VARIABLE window, limit, peak, verified, threshold, collectFirst
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 vars == <<work, window, limit, peak, verified, threshold, collectFirst>>
+MinimumToCollect == IF collectFirst THEN 1 ELSE 2
 WakeAt == IF limit <= threshold THEN limit ELSE threshold
 Candidate(queueAtRead, taken, finished, sameTemplate) ==
     IF finished /\ sameTemplate /\ queueAtRead = taken /\ Len(taken) = BatchSize
@@ -166,7 +167,7 @@ Drain ==
 
 OpenWindow ==
   /\ window = "idle" /\ Len(batch) = 0
-  /\ Len(queue) >= (IF collectFirst THEN 1 ELSE 2) /\ Len(queue) < WakeAt /\ Cardinality(Inflight) < MaxInflight
+  /\ Len(queue) >= MinimumToCollect /\ Len(queue) < WakeAt /\ Cardinality(Inflight) < MaxInflight
   /\ window' = "collect"
   /\ UNCHANGED work
 

@@ -320,8 +320,8 @@ public final class CouponIssueBatcher {
 
     private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
         int size = lanes.get(key).size();
-        boolean waitForPeer = collectFirst && bucketCount > 1 && leader.promise == null;
-        if ((!waitForPeer && size < 2) || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
+        int minimumToCollect = collectFirst && bucketCount > 1 && leader.promise == null ? 1 : 2;
+        if (size < minimumToCollect || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
             return null;
         }
         leader.filled = new CountDownLatch(1);
