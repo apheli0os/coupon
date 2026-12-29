@@ -69,7 +69,7 @@ public class CouponIssueLedger {
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
     private boolean combinedBucketView;
-    private boolean fusedBucketPreflight;
+    private volatile boolean fusedBucketPreflight;
     private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
     private Counter preflightFresh;
@@ -148,11 +148,11 @@ public class CouponIssueLedger {
                 && environment.getProperty("mall.coupon.issue.combined-preflight", Boolean.class, false);
         combinedBucketView = combinedPreflight
                 && environment.getProperty("mall.coupon.issue.combined-bucket-view", Boolean.class, false);
-        fusedBucketPreflight = combinedBucketView
-                && environment.getProperty("mall.coupon.issue.fused-bucket-preflight", Boolean.class, false);
         fusedFresh = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "fresh");
         fusedHistory = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "history");
         fusedFallback = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "fallback");
+        fusedBucketPreflight = combinedBucketView
+                && environment.getProperty("mall.coupon.issue.fused-bucket-preflight", Boolean.class, false);
         registry.gauge("mall.coupon.issue.fused.bucket.enabled", this, ledger -> ledger.fusedBucketAvailable() ? 1 : 0);
         registry.gauge("mall.coupon.issue.preflight.enabled", this, ledger -> ledger.preflightAvailable() ? 1 : 0);
     }

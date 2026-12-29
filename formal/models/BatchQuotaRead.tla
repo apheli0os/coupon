@@ -1,8 +1,9 @@
 ---- MODULE BatchQuotaRead ----
 EXTENDS Naturals, FiniteSets
 
-VARIABLES issued, pending, wallet, locked
-vars == <<issued, pending, wallet, locked>>
+VARIABLES issued, pending, wallet, locked, registered, published
+vars == <<issued, pending, wallet, locked, registered, published>>
+FusedCounters == <<"fresh", "history", "fallback">>
 Claims == 1..4
 Buyers == {1, 2}
 Owner(id) == CASE id = 4 -> 3 [] id = 3 -> 2 [] OTHER -> 1
@@ -12,6 +13,7 @@ Init == /\ issued \in SUBSET Claims
         /\ pending \in SUBSET issued
         /\ wallet \in [Buyers -> 0..2]
         /\ locked = FALSE
+        /\ registered = {} /\ published = FALSE
 
 Commit(id) == /\ ~locked /\ id \notin issued
               /\ issued' = issued \cup {id} /\ pending' = pending \cup {id}
@@ -19,8 +21,19 @@ Commit(id) == /\ ~locked /\ id \notin issued
 Confirm(id) == /\ ~locked /\ id \in pending
                /\ pending' = pending \ {id}
                /\ UNCHANGED <<issued, wallet, locked>>
-Lock == /\ ~locked /\ locked' = TRUE /\ UNCHANGED <<issued, pending, wallet>>
-Next == Lock \/ \E id \in Claims : Commit(id) \/ Confirm(id)
+Lock == /\ ~locked /\ locked' = TRUE /\ UNCHANGED <<issued, pending, wallet, registered, published>>
+Register ==
+    /\ ~published /\ Cardinality(registered) < 3
+    /\ registered' = registered \cup {FusedCounters[Cardinality(registered) + 1]}
+    /\ UNCHANGED <<issued, pending, wallet, locked, published>>
+Publish ==
+    /\ ~published /\ Cardinality(registered) = 3
+    /\ published' = TRUE
+    /\ UNCHANGED <<issued, pending, wallet, locked, registered>>
+Next == \/ Lock \/ Register \/ Publish
+        \/ /\ \E id \in Claims : Commit(id) \/ Confirm(id)
+           /\ UNCHANGED <<registered, published>>
+FusedPublication == published => registered = {"fresh", "history", "fallback"}
 Spec == Init /\ [][Next]_vars /\ WF_vars(Lock)
 
 Bigger(a, b) == IF a > b THEN a ELSE b
@@ -104,8 +117,8 @@ FusedView(users) ==
 FusedBucketSafety ==
     locked => \A users \in SUBSET Buyers :
         LET view == FusedView(users)
-            fresh == ~view.history /\ ~view.priorWallet
-        IN /\ (fresh <=> \A b \in users : wallet[b] = 0 /\ Owned(b) = {})
+            fresh == published /\ ~view.history /\ ~view.priorWallet
+        IN /\ (fresh <=> (published /\ \A b \in users : wallet[b] = 0 /\ Owned(b) = {}))
            /\ \A b \in users :
                LET replay == IF fresh THEN {} ELSE CombinedReplay(b)
                    position == IF fresh THEN 0 ELSE Bigger(wallet[b], CombinedLast(b))
