@@ -136,15 +136,29 @@ CREATE TABLE IF NOT EXISTS mall_coupon.coupon_claim_issue (
     attempts INT NOT NULL DEFAULT 0,
     last_failure VARCHAR(48) CHARACTER SET ascii NULL,
     delivered_at DATETIME(3) NULL,
+    credited_event_due_at DATETIME(3) NULL,
+    credited_event_sent_at DATETIME(3) NULL,
+    credited_event_lease_token CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    credited_event_attempts INT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (claim_id),
     UNIQUE KEY uk_issue_request (template_id, user_id, request_key),
     UNIQUE KEY uk_issue_ordinal (template_id, user_id, user_ordinal),
     KEY idx_issue_pending (template_id, delivered_at, claim_id),
     KEY idx_issue_recovery (retry_at, claim_id),
     KEY idx_issue_age (delivered_at, accepted_at),
+    KEY idx_issue_credited_due (credited_event_due_at, claim_id),
     CHECK (user_ordinal > 0 AND attempts >= 0),
     CHECK ((delivered_at IS NULL AND retry_at IS NOT NULL)
         OR (delivered_at IS NOT NULL AND retry_at IS NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS mall_coupon.coupon_credit_notice (
+    claim_id BIGINT NOT NULL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    template_id BIGINT NOT NULL,
+    created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    KEY idx_credit_notice_user (user_id, claim_id),
+    KEY idx_credit_notice_template (template_id, claim_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS mall_coupon.coupon_stock_operation (

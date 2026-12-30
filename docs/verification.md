@@ -1,5 +1,12 @@
 # 变更验证与合并
 
+## 仅托管机执行的候选
+
+需要把构建和测试全部放到 GitHub 标准托管机时，可在公开仓库专用的 `ai/hosted-*` 分支使用以下两步。默认发布流程保持原有顺序。
+
+1. 使用 `scripts/ai-ship.ps1 -Branch ai/hosted-... -Message "..." -NoAutoMerge -HostedCandidate`。脚本保留发布内容检查、主线保护、测试计划和提交树一致性检查，只推送待验收的候选。Hosted candidate 在推送修订上相对主线全新执行增量门禁、容器测试与专项模型，不复用提交者的本地测试结果。任何候选都不得用于自动合并。
+2. 候选通过后，在同一干净分支使用 `-NoAutoMerge -ReviewHosted RUN_ID` 替代 `-HostedCandidate` 并提供 PR 标题和说明。脚本核对工作流、仓库、分支、提交和三项任务。验证不通过时修复并重推候选。审阅 PR 还需通过当前修订完整 CI 和高风险门禁。
+
 ## 验证顺序
 
 1. 执行 `python -B scripts/verify_changed.py --plan` 只查看计划。范围包含相对当前 HEAD 的增删改、已暂存和未跟踪文件。

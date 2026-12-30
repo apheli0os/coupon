@@ -1,0 +1,30 @@
+mall:
+  coupon:
+    issue:
+      bucket-count: 4
+      bucket-rebalance-enabled: true
+      batch-size: 64
+      batch-linger-ms: 12
+      batch-wake-size: 8
+      max-inflight: 256
+      async-admission: true
+      await-delivery: true
+      admission-workers: 4
+      batch-quota-read: true
+      optimistic-confirm: true
+      reuse-created-dispatch: true
+      reuse-verified-snapshots: true
+      async-first-send: true
+      first-send-capacity: 128
+      shard-parallelism: 2
+      local-dispatch:
+        enabled: true
+        workers: 4
+        batch-size: 64
+        capacity-per-worker: 256
+      expedite:
+        enabled: true
+        prefer-pending-on-full-queue: true
+        await-pending-signal: true
+      credited-events:
+        enabled: true

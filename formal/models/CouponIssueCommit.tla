@@ -297,6 +297,11 @@ BatchPreservesOwnership ==
   [][wallet' # wallet =>
      /\ (wallet' \ wallet) \subseteq (inFlight \cap pending)
      /\ UNCHANGED <<received, credited, issuer>>]_vars
+RecoverableHandoff ==
+  /\ ById(issuer) \subseteq (pending \cup credited)
+  /\ credited \subseteq wallet
+  /\ \A k \in Issued : issuer[k] \in credited => Receipt(k, Buyer(k)).id = issuer[k]
+
 TemplateUpperBoundHolds == stock <= Capacity - received
 
 SnapshotClock(year, nanos) ==

@@ -4,6 +4,32 @@ evaluation_interval: 15s
 tests:
   - interval: 15s
     input_series:
+      - series: 'mall_coupon_issue_local_dispatch_oldest_seconds{instance="one"}'
+        values: '0.7+0x18'
+      - series: 'mall_coupon_credit_audit_total{result="wallet_mismatch"}'
+        values: '0+1x18'
+      - series: 'mall_coupon_issue_credited_events_total{outcome="retry"}'
+        values: '0+1x18'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname=~"CouponDispatchQueueSlow|CouponCreditAuditConflict|CouponCreditRelayErrors",alertstate="firing"}) or vector(0)'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{}', value: 3}
+  - interval: 15s
+    input_series:
+      - series: 'mall_coupon_issue_local_dispatch_oldest_seconds{instance="one"}'
+        values: '0.01+0x18'
+      - series: 'mall_coupon_credit_audit_total{result="verified"}'
+        values: '0+100x18'
+      - series: 'mall_coupon_issue_credited_events_total{outcome="sent"}'
+        values: '0+100x18'
+    promql_expr_test:
+      - expr: 'sum(ALERTS{alertname=~"CouponDispatchQueueSlow|CouponCreditAuditConflict|CouponCreditRelayErrors",alertstate="firing"}) or vector(0)'
+        eval_time: 3m
+        exp_samples:
+          - {labels: '{}', value: 0}
+  - interval: 15s
+    input_series:
       - series: 'mall_coupon_issue_oldest_pending_ms{instance="one"}'
         values: '70000+0x25'
       - series: 'mall_coupon_issue_oldest_pending_ms{instance="two"}'

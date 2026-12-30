@@ -179,7 +179,8 @@
       "RefundDlqRegistry",
       "OrderPaymentDeadline",
       "CouponIssueCommit",
-      "RedisKafkaDurable"
+      "RedisKafkaDurable",
+      "CouponCreditedRelay"
     ],
     "constants/RedisKey.java": [
       "CouponClaimRecoveryQueue",
@@ -315,6 +316,10 @@
     "seckill/KafkaDurablePartitioning.java": [
       "PartitionedSeckillOwnership",
       "RedisKafkaDurable"
+    ],
+    "message/CouponCreditedEvent.java": [
+      "CouponCreditedRelay",
+      "CouponCreditProjection"
     ]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
@@ -337,7 +342,8 @@
     "config/KafkaTopicConfig.java": [
       "CouponLifecycle",
       "RefundDlqRegistry",
-      "CouponIssueCommit"
+      "CouponIssueCommit",
+      "CouponCreditedRelay"
     ],
     "config/RefundDeadLetterPublisher.java": [
       "RefundDlqRegistry"
@@ -486,7 +492,8 @@
       "ClockRollbackBacklog",
       "CouponConfirmationClock",
       "CouponExpedite",
-      "BatchQuotaRead"
+      "BatchQuotaRead",
+      "CouponCreditedRelay"
     ],
     "domain/model/CouponIssue.java": [
       "CouponIssueCommit"
@@ -501,7 +508,8 @@
       "CouponConfirmationClock",
       "BatchQuotaRead",
       "CouponAdmissionRetry",
-      "CouponTemplateBuckets"
+      "CouponTemplateBuckets",
+      "CouponCreditedRelay"
     ],
     "service/impl/CouponTemplateGate.java": [
       "CouponIssueCommit",
@@ -555,7 +563,8 @@
       "CouponInitialPublisher",
       "CouponIssueCommit",
       "CouponIssueScheduling",
-      "ServiceAdmissionPolicy"
+      "ServiceAdmissionPolicy",
+      "CouponLocalDispatch"
     ],
     "service/impl/CouponIssueSnapshot.java": [
       "CouponIssueCommit"
@@ -565,7 +574,8 @@
     ],
     "service/impl/CouponIssueBatchStore.java": [
       "CouponIssueCommit",
-      "BatchQuotaRead"
+      "BatchQuotaRead",
+      "CouponCreditedRelay"
     ],
     "service/impl/CouponWalletBatchWriter.java": [
       "CouponIssueCommit"
@@ -611,6 +621,30 @@
     ],
     "service/impl/CouponTemplateBuckets.java": [
       "CouponTemplateBuckets"
+    ],
+    "config/CouponNoticeKafkaConfig.java": [
+      "CouponCreditProjection"
+    ],
+    "consumer/CouponNoticeConsumer.java": [
+      "CouponCreditProjection"
+    ],
+    "service/CouponCreditService.java": [
+      "CouponCreditProjection"
+    ],
+    "controller/CouponCreditController.java": [
+      "CouponCreditProjection"
+    ],
+    "mapper/CouponCreditNoticeMapper.java": [
+      "CouponCreditProjection"
+    ],
+    "mapper/CouponCreditedEventMapper.java": [
+      "CouponCreditedRelay"
+    ],
+    "service/impl/CouponCreditedRelay.java": [
+      "CouponCreditedRelay"
+    ],
+    "service/impl/CouponLocalDispatch.java": [
+      "CouponLocalDispatch"
     ]
   },
   "mall-gateway/src/main/java/com/mall/gateway": {
@@ -1254,7 +1288,8 @@
       "CouponIssueCommit",
       "CouponStockIncrease",
       "CouponSettlementRouting",
-      "CouponTemplateBuckets"
+      "CouponTemplateBuckets",
+      "CouponCreditProjection"
     ]
   },
   "mall-gateway/src/main/resources": {

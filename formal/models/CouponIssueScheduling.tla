@@ -290,5 +290,9 @@ Joined == result # "open" =>
           /\ (result = "ack") = (failed = {})
           /\ gateOwner = "idle" /\ confirmWaiters = <<>>
 EventuallyDrained == <>(result \in {"ack", "retry"})
+ObservedLane ==
+  /\ Len(batch) > 0 => Cardinality(Members(batch)) = Len(batch)
+  /\ gateOwner = "admit" => Members(batch) \subseteq Inflight
+
 BucketLaneIsolated == (gateOwner = "admit") => (Len(batch) > 0 /\ Cardinality(Members(batch)) <= limit)
 ====

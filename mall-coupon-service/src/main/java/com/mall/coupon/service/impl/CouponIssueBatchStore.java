@@ -54,7 +54,8 @@ final class CouponIssueBatchStore {
             + "UNION ALL SELECT user_id,MAX(user_ordinal),NULL FROM coupon_claim_issue "
             + "WHERE template_id=? AND user_id IN ";
     private static final String CONFIRM = "UPDATE coupon_claim_issue SET delivered_at=CURRENT_TIMESTAMP(3),"
-            + "retry_at=NULL,last_failure=NULL WHERE template_id=? AND delivered_at IS NULL "
+            + "retry_at=NULL,last_failure=NULL";
+    private static final String CONFIRM_PENDING = " WHERE template_id=? AND delivered_at IS NULL "
             + "AND accepted_at<=CURRENT_TIMESTAMP(3) AND claim_id IN ";
     private static final String INSERT = "INSERT INTO coupon_claim_issue (claim_id,template_id,user_id,merchant_id,"
             + "request_key,user_ordinal,payload,trace_id,retry_at) VALUES ";
@@ -70,6 +71,7 @@ final class CouponIssueBatchStore {
     private static final String[] BUCKET_POSITIONS_SQL = new String[SQL_CACHE_LIMIT + 1];
     private static final String[] QUOTA_SQL = new String[SQL_CACHE_LIMIT + 1];
     private static final String[] CONFIRM_SQL = new String[SQL_CACHE_LIMIT + 1];
+    private static final String[] CONFIRM_CREDITED_EVENT_SQL = new String[SQL_CACHE_LIMIT + 1];
     private static final String[] INSERT_SQL = new String[SQL_CACHE_LIMIT + 1];
 
     private static String placeholders(int size) {
@@ -336,7 +338,13 @@ final class CouponIssueBatchStore {
     }
 
     int confirm(long template, List<Long> ids) {
-        String sql = cachedSql(CONFIRM_SQL, requireTransactionalIds(ids), n -> CONFIRM + placeholders(n));
+        return confirm(template, ids, false);
+    }
+
+    int confirm(long template, List<Long> ids, boolean creditedEvents) {
+        String[] cache = creditedEvents ? CONFIRM_CREDITED_EVENT_SQL : CONFIRM_SQL;
+        String due = creditedEvents ? ",credited_event_due_at=CURRENT_TIMESTAMP(3)" : "";
+        String sql = cachedSql(cache, requireTransactionalIds(ids), n -> CONFIRM + due + CONFIRM_PENDING + placeholders(n));
         int matched = jdbc.update(sql, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             statement.setLong(1, template);
