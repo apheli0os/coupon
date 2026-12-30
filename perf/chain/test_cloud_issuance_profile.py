@@ -44,6 +44,8 @@ class IssuanceProfileTest(unittest.TestCase):
     def test_qualification_requires_selected_path_and_full_wallet_delivery(self):
         count = 150
         row = dict(audited=True, idle_drained=True, planned=count, launched=count, accepted=count, delivered=count,
+                   kind='fixed', within_500ms=count, scheduled_within_500ms=count, tail_ms=10, delay_ms=10,
+                   events_reconciled=True, observer_errors=0,
                    observed_writes=count, past_window_writes=0, kafka_produced=0,
                    delta=dict(accepted=count, delivered=count, retry=0, dispatch_failed=0, cleanup_failed=0,
                               recovery_error=0, admission_overflow=0, admission_timeout=0, sentinel_rejected=0,
@@ -51,6 +53,10 @@ class IssuanceProfileTest(unittest.TestCase):
                               local_fallback_full=0))
         self.assertTrue(qualified(row, True))
         self.assertFalse(qualified(row, False))
+        for patch in [dict(events_reconciled=False), dict(observer_errors=1), dict(delay_ms=101),
+                      dict(tail_ms=1001), dict(scheduled_within_500ms=145), dict(within_500ms=145)]:
+            with self.subTest(patch=patch):
+                self.assertFalse(qualified(dict(row, **patch), True))
         row['past_window_writes'] = 1
         self.assertFalse(qualified(row, True))
         row['past_window_writes'] = 0
@@ -65,4 +71,3 @@ class IssuanceProfileTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
-

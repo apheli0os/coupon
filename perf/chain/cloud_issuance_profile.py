@@ -135,6 +135,11 @@ def qualified(row, local):
     if not checked or not full or row.get('stop') or row.get('failures') or row.get('past_window_writes'):
         return False
     delivered = row['delivered']
+    if not row.get('events_reconciled') or row.get('observer_errors') or row.get('delay_ms', 101) > 100:
+        return False
+    if row.get('kind') == 'fixed' and (min(row['within_500ms'], row['scheduled_within_500ms']) * 100 < 99 * row['planned']
+                                      or row['tail_ms'] > 1000):
+        return False
     if row['observed_writes'] != delivered or stats['accepted'] != delivered or stats['delivered'] != delivered:
         return False
     if any(stats[key] for key in OPERATIONS if key not in ('accepted', 'delivered')):
@@ -164,7 +169,9 @@ class IssuanceProfile(lab.Runner):
         temporary.replace(self.path)
 
     def service_options(self, service, name, port):
-        return super().service_options(service, name, port) + [
+        options = super().service_options(service, name, port)
+        options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,issuance'
+        return options + [
             f'--mall.coupon.issue.batch-size={self.args.batch}',
             f'--mall.coupon.issue.batch-linger-ms={self.data["linger_ms"]}',
             f'--mall.coupon.issue.max-inflight={CLIENT_LIMIT}',
@@ -232,6 +239,27 @@ class IssuanceProfile(lab.Runner):
             FROM mall_coupon.coupon_claim_issue WHERE template_id IN ({selected})''').split()
         lab.require(len(fields) == 4 and all(v.isascii() and v.isdigit() for v in fields), 'Invalid ledger totals')
         return dict(zip(('issued', 'confirmed', 'retry_scheduled', 'wallet'), map(int, fields)))
+
+    def credit_evidence(self, row, ids):
+        selected = ','.join(ids)
+        expected = row['matched_wallet']
+        cutoff = time.monotonic() + 30
+        while True:
+            fields = self.sql(f'''SELECT COUNT(*),COUNT(i.credited_event_sent_at),COUNT(n.claim_id),
+                COUNT(i.credited_event_due_at),COUNT(i.credited_event_lease_token)
+                FROM mall_coupon.coupon_claim_issue i
+                LEFT JOIN mall_coupon.coupon_credit_notice n
+                  ON i.claim_id=n.claim_id AND i.template_id=n.template_id AND i.user_id=n.user_id
+                WHERE i.template_id IN ({selected}) AND i.delivered_at IS NOT NULL''').split()
+            lab.require(len(fields) == 5 and all(field.isdecimal() for field in fields), 'Invalid credit event evidence')
+            evidence = list(map(int, fields))
+            row['events'] = dict(zip(('confirmed', 'acknowledged', 'notices', 'due', 'leased'), evidence))
+            if evidence == [expected, expected, expected, 0, 0]:
+                count = self.sql(f'SELECT COUNT(*) FROM mall_coupon.coupon_credit_notice WHERE template_id IN ({selected})')
+                return count == str(expected)
+            if time.monotonic() >= cutoff:
+                return False
+            time.sleep(.5)
 
     def observe(self, row, start):
         try:
@@ -320,6 +348,7 @@ class IssuanceProfile(lab.Runner):
         self.drain(row, ids, start, receipts, driver is None or bool(row.get('failures')))
         parts = [claims.ClaimRunner.template_evidence(self, int(value)) for value in ids]
         row['audited'] = audit(row, driver, first, parts, self.args.buckets)
+        row['events_reconciled'] = self.credit_evidence(row, ids)
         last = self.payload()
         final_counts = counters(last, self.local)
         row['delta'] = {k: final_counts[k] - v for k, v in initial_counts.items() if not k.endswith('_max')}
@@ -385,4 +414,3 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
-

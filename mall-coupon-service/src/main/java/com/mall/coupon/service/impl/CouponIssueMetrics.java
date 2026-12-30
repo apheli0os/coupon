@@ -62,7 +62,8 @@ public final class CouponIssueMetrics {
                     .publishPercentileHistogram().register(registry));
         }
         for (var phase : List.of("admission_wallet", "admission_linger", "admission_gate", "confirmation_gate",
-                "admission_locked", "confirmation_locked", "admission_prelock")) {
+                "admission_locked", "confirmation_locked", "admission_prelock", "admission_lane", "ledger_insert",
+                "redis_reserve", "commit_tail")) {
             durations.put(phase, Timer.builder("mall.coupon.issue.wait").tag("phase", phase)
                     .serviceLevelObjectives(Duration.ofMillis(5), Duration.ofMillis(20),
                             Duration.ofMillis(100), Duration.ofMillis(500)).register(registry));

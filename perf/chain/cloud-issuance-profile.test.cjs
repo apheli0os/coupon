@@ -8,4 +8,3 @@ test('template assignment keeps a complete set of buyer buckets together', () =>
   assert.deepEqual(templateDemand(150, 4, 4), [40, 38, 36, 36]);
   assert.deepEqual(templateDemand(48000, 4, 4), [12000, 12000, 12000, 12000]);
 });
-

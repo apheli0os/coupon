@@ -370,6 +370,7 @@ public final class CouponIssueBatcher {
 
     private void process(LaneKey laneKey, boolean striped, List<Ticket> batch,
                          Supplier<CouponClaimThrottledException> throttled) {
+        long processingStarted = System.nanoTime();
         try {
             for (var ticket : batch) {
                 metrics.duration("admission_queue", ticket.started);
@@ -400,7 +401,9 @@ public final class CouponIssueBatcher {
                 ticket.failure = failure;
             }
         } finally {
-            if (handoff(laneKey, batch.size())) {
+            boolean reschedule = handoff(laneKey, batch.size());
+            metrics.observeWait("admission_lane", processingStarted);
+            if (reschedule) {
                 dispatch(laneKey, throttled);
             }
             for (var ticket : batch) {

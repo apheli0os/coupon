@@ -981,15 +981,19 @@ public class CouponIssueLedger {
     }
 
     private void reserveCandidates(List<CouponIssue> candidates, int limit, long initialAvailable) {
-        if (candidates.size() == 1) {
-            reserveCandidate(candidates.get(0), limit, initialAvailable);
-            return;
-        }
+        long start = System.nanoTime();
         try {
-            holds.reserveBatch(candidates, limit, initialAvailable);
+            if (candidates.size() == 1) {
+                reserveCandidate(candidates.get(0), limit, initialAvailable);
+            } else {
+                holds.reserveBatch(candidates, limit, initialAvailable);
+            }
+            metrics.observeTransactionTail("commit_tail");
         } catch (CouponIssueHolds.BatchRefusal refused) {
             var issue = refused.issue();
             throw new HoldRefused(new RequestKey(issue.userId(), issue.requestKey()), refused.refusal());
+        } finally {
+            metrics.observeWait("redis_reserve", start);
         }
     }
 
@@ -1055,7 +1059,13 @@ public class CouponIssueLedger {
                 }
                 var decision = prepareAcceptance(current, request, now, ordinal);
                 persist(List.of(decision.issue()));
-                holds.reserve(decision.issue(), current.getPerUserLimit(), available);
+                long reserveStarted = System.nanoTime();
+                try {
+                    holds.reserve(decision.issue(), current.getPerUserLimit(), available);
+                    metrics.observeTransactionTail("commit_tail");
+                } finally {
+                    metrics.observeWait("redis_reserve", reserveStarted);
+                }
                 return decision;
             });
             if (result.created()) {
@@ -1267,9 +1277,14 @@ public class CouponIssueLedger {
 
     private void persist(List<CouponIssue> rows) {
         boolean direct = batchStore != null && rows.stream().allMatch(row -> externalKey(row.requestKey()));
-        int affected = direct ? batchStore.insert(rows) : issues.insert(rows);
-        if (affected != rows.size()) {
-            throw new DataIntegrityViolationException("Missing coupon issuance inserts");
+        long start = System.nanoTime();
+        try {
+            int affected = direct ? batchStore.insert(rows) : issues.insert(rows);
+            if (affected != rows.size()) {
+                throw new DataIntegrityViolationException("Missing coupon issuance inserts");
+            }
+        } finally {
+            metrics.observeWait("ledger_insert", start);
         }
     }
 
