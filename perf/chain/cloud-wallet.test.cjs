@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { choose, validate } = require('./cloud-wallet.cjs');
+const { choose, validate, observeThrottle } = require('./cloud-wallet.cjs');
 
 test('only the exact owned coupon and agreed amount reach binding', () => {
   const item = { userCouponId: '321', discountAmount: '0.10', payAmount: '0.90' };
@@ -182,4 +182,14 @@ test('only the wait arm opts into a delivery notification before expediting', as
     if (previous === undefined) delete process.env.CHECKOUT_AWAIT_DELIVERY;
     else process.env.CHECKOUT_AWAIT_DELIVERY = previous;
   }
+});
+
+test('attribute HTTP and application throttling to the original step without copying messages', () => {
+  const totals = {};
+  for (const [label, reason] of [
+    ['claim', 'http_200_429'], ['claim', 'http_429_429'], ['expedite', 'http_429_invalid'],
+    ['receipt', 'http_503_429'], ['pay', 'http_200_0'], ['unrecognized', 'http_200_429'],
+    ['buy', 'http_200_429 other'], ['result', 'timeout'], ['apply', 'http_429_1902'],
+  ]) observeThrottle(totals, label, new Error(reason));
+  assert.deepEqual(totals, { claim: 2, expedite: 1, apply: 1 });
 });

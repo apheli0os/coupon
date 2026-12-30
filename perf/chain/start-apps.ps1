@@ -10,9 +10,11 @@ $secrets = ConvertFrom-StringData (Get-Content -LiteralPath (Join-Path $benchDir
 $env:DB_PASSWORD = $secrets['BENCH_DB_PASSWORD']
 $env:JWT_SECRET = $secrets['BENCH_JWT_SECRET']
 $env:MALL_INTERNAL_KEY = $secrets['BENCH_INTERNAL_KEY']
-$env:MYSQL_PORT = '33406'
-$env:REDIS_PORT = '33479'
-$env:KAFKA_BOOTSTRAP = '127.0.0.1:33492'
+. (Join-Path $PSScriptRoot 'chain-ports.ps1')
+$ports = Get-ChainPortMap
+$env:MYSQL_PORT = [string]$ports.mysql
+$env:REDIS_PORT = [string]$ports.redis
+$env:KAFKA_BOOTSTRAP = "127.0.0.1:$($ports.kafka)"
 $env:SERVER_ADDRESS = '127.0.0.1'
 $env:MALL_SENTINEL_SECKILL_MAX_CONCURRENT = if ($env:BENCH_RAW -eq '1') { [string]([int]$env:BENCH_CLIENT_INFLIGHT + 256) } else { '256' }
 $env:GATEWAY_ADAPTIVE_KAFKA_ENABLED = 'true'
@@ -27,17 +29,17 @@ $common = @(
     '--spring.cloud.nacos.discovery.enabled=false', '--spring.cloud.nacos.config.enabled=false',
     '--spring.cloud.service-registry.auto-registration.enabled=false', '--spring.main.banner-mode=off',
     '--logging.level.com.mall=warn',
-    '--spring.cloud.discovery.client.simple.instances.mall-seckill-service[0].uri=http://127.0.0.1:33182',
-    '--spring.cloud.discovery.client.simple.instances.mall-order-service[0].uri=http://127.0.0.1:33183'
+    "--spring.cloud.discovery.client.simple.instances.mall-seckill-service[0].uri=http://127.0.0.1:$($ports['seckill'])",
+    "--spring.cloud.discovery.client.simple.instances.mall-order-service[0].uri=http://127.0.0.1:$($ports['order'])"
 )
 if ($env:BENCH_HTTP_HA -eq '1') {
     $env:MALL_ORDER_EXPORT_DIRECTORY = Join-Path $benchDir 'shared-order-exports'
-    $common += '--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:33187'
+    $common += "--spring.cloud.discovery.client.simple.instances.mall-order-service[1].uri=http://127.0.0.1:$($ports['order-peer'])"
     $common += '--spring.cloud.loadbalancer.configurations=health-check'
     $common += '--spring.cloud.loadbalancer.health-check.interval=1s'
 }
 if ($env:BENCH_COUPON_APP -eq '1') {
-    $common += '--spring.cloud.discovery.client.simple.instances.mall-coupon-service[0].uri=http://127.0.0.1:33181'
+    $common += "--spring.cloud.discovery.client.simple.instances.mall-coupon-service[0].uri=http://127.0.0.1:$($ports['coupon'])"
 }
 if ($env:BENCH_ADMISSION_MAX_AGE) { $common += "--mall.seckill.admission.max-age=$env:BENCH_ADMISSION_MAX_AGE" }
 
@@ -71,12 +73,12 @@ function Start-BenchApp([string]$name, [string]$module, [int]$port, [string[]]$o
 
 $orderSettings = @('--spring.profiles.active=dev')
 if (!$env:KAFKA_CONCURRENCY) { $orderSettings += '--spring.kafka.listener.concurrency=8' }
-Start-BenchApp 'order' 'mall-order-service' 33183 $orderSettings
+Start-BenchApp 'order' 'mall-order-service' $ports["order"] $orderSettings
 if ($env:BENCH_COUPON_APP -eq '1' -or $Service -eq 'coupon') {
-    Start-BenchApp 'coupon' 'mall-coupon-service' 33181 @('--spring.profiles.active=dev')
+    Start-BenchApp 'coupon' 'mall-coupon-service' $ports["coupon"] @('--spring.profiles.active=dev')
 }
 if ($Service -eq 'order-peer') {
-    Start-BenchApp 'order-peer' 'mall-order-service' 33187 ($orderSettings + '--mall.worker-id=4')
+    Start-BenchApp 'order-peer' 'mall-order-service' $ports["order-peer"] ($orderSettings + '--mall.worker-id=4')
 }
 $seckillSettings = @(if ($env:BENCH_RAW -eq '1') { '--spring.profiles.active=dev,bench-raw' } else { '--spring.profiles.active=dev' })
 $seckillSettings += "--mall.seckill.admission.mode=$admissionMode"
@@ -85,8 +87,8 @@ if ($env:BENCH_SECKILL_REDIS_PORT) {
     if ($seckillRedisPort -lt 1024 -or $seckillRedisPort -gt 65535) { throw 'Invalid benchmark Redis port' }
     $seckillSettings += "--spring.data.redis.port=$seckillRedisPort"
 }
-Start-BenchApp 'seckill' 'mall-seckill-service' 33182 $seckillSettings
-Start-BenchApp 'gateway' 'mall-gateway' 33180 $gatewaySettings
+Start-BenchApp 'seckill' 'mall-seckill-service' $ports["seckill"] $seckillSettings
+Start-BenchApp 'gateway' 'mall-gateway' $ports["gateway"] $gatewaySettings
 if ($Service -eq 'gateway-peer') {
-    Start-BenchApp 'gateway-peer' 'mall-gateway' 33188 $gatewaySettings
+    Start-BenchApp 'gateway-peer' 'mall-gateway' $ports["gateway-peer"] $gatewaySettings
 }

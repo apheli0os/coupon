@@ -34,6 +34,7 @@ import com.mall.order.service.OrderService;
 import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mysql.cj.jdbc.MysqlDataSource;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
@@ -44,6 +45,7 @@ import org.apache.shardingsphere.driver.jdbc.core.datasource.ShardingSphereDataS
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -54,9 +56,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
@@ -592,6 +597,91 @@ class OrderServiceIntegrationIT {
                 jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
             }
             deleteBatchPaymentOrders(first, second);
+        }
+    }
+
+    private LocalPaymentTransactions wideCaptureChannel(MeterRegistry meters) {
+        var environment = new MockEnvironment().withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.capture-batches", "true")
+                .withProperty("mall.order.payment.guarded-batches", "true")
+                .withProperty("mall.order.payment.guarded-capture-percent", "100")
+                .withProperty("mall.order.payment.guarded-batch-limit", "32")
+                .withProperty("mall.order.payment.merchant-bulk-sql", "true");
+        var proxy = new ProxyFactory(new LocalPaymentTransactions(orderMapper, paymentMapper, environment, meters));
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(transactions.getTransactionManager());
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(advice);
+        return (LocalPaymentTransactions) proxy.getProxy();
+    }
+
+    @Test
+    void guardedWideBatchRollsBackConflictsAndPostsExactlyOnce() {
+        var meters = new SimpleMeterRegistry();
+        var owners = new ArrayList<Delivery>();
+        var requests = new ArrayList<LocalPaymentTransactions.ConfirmedCapture>();
+        try {
+            var wide = wideCaptureChannel(meters);
+            var total = new BigDecimal("17.00");
+            for (int i = 0; i < 33; i++) {
+                var owner = new Delivery(915800L + i, "guarded-width-" + i);
+                owners.add(owner);
+                Long coupon = i % 2 == 0 ? null : 950000L + i;
+                var price = coupon == null ? total : new BigDecimal("15.50");
+                insertBatchPaymentOrder(owner, 94580L, total, coupon == null ? null : price);
+                if (coupon != null) {
+                    jdbcTemplate.update("UPDATE seckill_order SET coupon_id=?,discount_amount=1.50 WHERE order_id=?", coupon, owner.orderId());
+                }
+                requests.add(new LocalPaymentTransactions.ConfirmedCapture(owner, new ConfirmedPayment(price, coupon)));
+            }
+            var batch = requests.subList(0, 32);
+            assertFalse(channel.tryConfirmedCaptureBatch(requests.subList(0, 17)));
+            assertFalse(wide.tryConfirmedCaptureBatch(requests));
+            var last = owners.get(31);
+            var duplicate = new ArrayList<>(batch);
+            duplicate.set(31, batch.get(0));
+            assertFalse(wide.tryConfirmedCaptureBatch(duplicate));
+            jdbcTemplate.update("UPDATE seckill_order SET status=2 WHERE order_id=?", last.orderId());
+            assertFalse(wide.tryConfirmedCaptureBatch(batch));
+            assertEquals(32, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM seckill_order WHERE user_id BETWEEN 915800 AND 915832 AND status=0", Integer.class));
+            jdbcTemplate.update("UPDATE seckill_order SET status=0 WHERE order_id=?", last.orderId());
+            assertEquals(1, paymentMapper.capture(last.userId(), last.orderId(), batch.get(31).confirmation().payAmount()));
+            assertFalse(wide.tryConfirmedCaptureBatch(batch));
+            assertEquals(33, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM seckill_order WHERE user_id BETWEEN 915800 AND 915832 AND status=0", Integer.class));
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM local_channel_charge WHERE user_id BETWEEN 915800 AND 915832", Integer.class));
+            assertEquals(1, jdbcTemplate.update("DELETE FROM local_channel_charge WHERE user_id=? AND order_id=?", last.userId(), last.orderId()));
+            assertTrue(wide.tryConfirmedCaptureBatch(batch));
+            assertFalse(wide.tryConfirmedCaptureBatch(batch));
+            assertFalse(wide.tryConfirmedCaptureBatch(requests.subList(1, 33)));
+            var extra = owners.get(32);
+            assertEquals(0, orderMapper.paymentStatus(extra.orderId(), extra.userId()));
+            assertNull(paymentMapper.charge(extra.userId(), extra.orderId()));
+            assertThrows(IllegalArgumentException.class, () -> wide.postCapturedBatch(owners.subList(0, 17)));
+            for (int offset : List.of(0, 16)) {
+                var part = owners.subList(offset, offset + 16);
+                assertEquals(16, wide.postCapturedBatch(part));
+                assertEquals(0, wide.postCapturedBatch(part));
+            }
+            assertFalse(wide.tryConfirmedCaptureBatch(batch));
+            for (var request : batch) {
+                var owner = request.delivery();
+                var charge = paymentMapper.charge(owner.userId(), owner.orderId());
+                var ledger = paymentMapper.ledger(owner.userId(), owner.orderId());
+                assertEquals(1, orderMapper.paymentStatus(owner.orderId(), owner.userId()));
+                assertEquals(request.confirmation().payAmount(), charge.capturedAmount());
+                assertEquals(charge.capturedAmount(), ledger.capturedAmount());
+                assertEquals(State.PAID, ledger.state());
+                assertEquals(Reason.SETTLED, ledger.reason());
+            }
+        } finally {
+            meters.close();
+            for (var row : owners) {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            }
+            deleteBatchPaymentOrders(owners.toArray(Delivery[]::new));
         }
     }
 

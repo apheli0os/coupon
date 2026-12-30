@@ -3,18 +3,35 @@ package com.mall.coupon.consumer;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.OrderPaidMessage;
 import com.mall.coupon.service.CouponSettlementService;
-import lombok.RequiredArgsConstructor;
+import com.mall.coupon.service.impl.GuardedCouponRedemption;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Component
-@RequiredArgsConstructor
 public class OrderPaidCouponSettleConsumer {
 
     private final CouponSettlementService settlementService;
+    private final boolean guarded;
+    private final Timer duration;
+
+    public OrderPaidCouponSettleConsumer(CouponSettlementService settlementService) {
+        this(settlementService, null, null);
+    }
+
+    @Autowired
+    public OrderPaidCouponSettleConsumer(CouponSettlementService settlementService, GuardedCouponRedemption redemption,
+                                         MeterRegistry registry) {
+        this.settlementService = settlementService;
+        guarded = redemption != null && redemption.enabled();
+        duration = registry == null ? null : registry.timer("mall.coupon.settlement.redemption.duration");
+    }
 
     @KafkaListener(topics = CommonConstant.MQ_TOPIC_ORDER_PAID,
             groupId = CommonConstant.MQ_GROUP_COUPON_ORDER_PAID)
@@ -31,11 +48,24 @@ public class OrderPaidCouponSettleConsumer {
                 valid.add(msg);
             }
         }
-        if (valid.size() == 1) {
-            OrderPaidMessage only = valid.get(0);
-            settlementService.settleByOrder(only.getOrderId(), only.getUserId(), only.getCouponId());
-        } else if (valid.size() > 1) {
-            settlementService.settleBatchByOrders(valid);
+        if (valid.isEmpty()) {
+            return;
+        }
+        long start = System.nanoTime();
+        try {
+            if (valid.size() == 1 && !guarded) {
+                OrderPaidMessage only = valid.get(0);
+                settlementService.settleByOrder(only.getOrderId(), only.getUserId(), only.getCouponId());
+            } else {
+                settlementService.settleBatchByOrders(valid);
+            }
+        } finally {
+            if (duration != null) {
+                try {
+                    duration.record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
+                } catch (RuntimeException ignored) {
+                }
+            }
         }
     }
 }

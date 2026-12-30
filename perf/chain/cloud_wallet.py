@@ -6,8 +6,11 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+import cloud_admission_trial as admission
 import cloud_background
+import cloud_bind_trial as bind
 import cloud_checkout as lab
+import cloud_claim_pressure as pressure
 import cloud_expedite_trial as expedite
 import cloud_green
 import cloud_layout_trial as layout
@@ -23,7 +26,7 @@ CAPTURE_ARMS = ('single', 'batch')
 NOTIFY_ARMS = ('immediate', 'signal')
 PAIRS = {'component-capture-pair': CAPTURE_ARMS, 'component-capture-reverse': CAPTURE_ARMS[::-1],
          'component-notify-pair': NOTIFY_ARMS, 'component-notify-reverse': NOTIFY_ARMS[::-1],
-         **layout.PAIRS, **expedite.PAIRS}
+         **layout.PAIRS, **expedite.PAIRS, **bind.PAIRS, **admission.PAIRS}
 
 
 def wallet_plan(suite):
@@ -199,8 +202,15 @@ def summarize_pair(data):
             'capture_path' if data['arm'] in CAPTURE_ARMS else 'notification_path')
     if data.get('suite') in expedite.PAIRS:
         path = 'expedite_path'
+    if data.get('suite') in bind.PAIRS:
+        path = 'bind_path'
+    if data.get('suite') in admission.PAIRS:
+        path = 'admission_path'
     data['matched_windows'] = []
-    for key in sorted(left.keys() & right.keys()):
+    matched = left.keys() & right.keys()
+    for key in sorted(matched):
+        if path in ('bind_path', 'admission_path') and key[1] == 60 and (key[0], 30) not in matched:
+            continue
         a, b = left[key], right[key]
         require(a['first'] == b['first'] and a['planned'] == b['planned'], 'Mismatched wallet comparison cohort')
         data['matched_windows'].append(dict(first=a['first'], rate=key[0], seconds=key[1],
@@ -246,7 +256,10 @@ class Wallet(cloud_green.GreenCheckout):
         self.arm = arm
         self.expedite_pair = arm is not None and os.getenv('SUITE') in expedite.PAIRS
         self.notification_pair = arm in NOTIFY_ARMS and not self.expedite_pair
+        self.bind_pair = arm in bind.ARMS
+        self.admission_pair = arm in admission.ARMS
         self.layout_trial = arm in layout.ARMS
+        self.layout_balanced = self.layout_trial or self.admission_pair
         self.paired_delivery = os.getenv('SUITE') == 'component-delivery'
         if scope == 'instant':
             self.quote_trial = True
@@ -266,10 +279,14 @@ class Wallet(cloud_green.GreenCheckout):
             if self.layout_trial:
                 self.lanes, buckets = layout.ARMS[arm]
                 self.data.update(partitions=self.lanes, buckets=buckets, issuer_partitioning='native')
+            elif self.admission_pair:
+                admission.configure(self.data)
             elif self.expedite_pair:
                 self.data.update(await_pending_signal=False, reserve_before_validation=arm == 'reserved')
             elif self.notification_pair:
                 self.data['await_pending_signal'] = arm == 'signal'
+            elif self.bind_pair:
+                self.data.update(bind_batches=arm == 'bind-batch', configured_bind_workers=1, await_pending_signal=False)
             elif arm in CAPTURE_ARMS:
                 self.capture_trial = True
                 self.data.update(guarded_batches=arm == 'batch', configured_capture_workers=1)
@@ -284,7 +301,18 @@ class Wallet(cloud_green.GreenCheckout):
                     layout.verify_first(previous, self.data)
                 if self.expedite_pair:
                     expedite.verify_first(previous, self.data)
+                if self.bind_pair:
+                    bind.verify_first(previous, self.data)
+                if self.admission_pair:
+                    admission.verify_first(previous, self.data)
                 self.data['first_arm'] = previous
+
+    def ready(self):
+        if not super().ready():
+            return False
+        if not self.admission_pair:
+            return True
+        return admission.assigned(lab.fetch(self.ports['coupon'], 'prometheus'), self.data)
 
     def service_options(self, service, name, port):
         flags = super().service_options(service, name, port)
@@ -292,14 +320,21 @@ class Wallet(cloud_green.GreenCheckout):
             flags.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true')
             if service == 'coupon':
                 flags.append('--mall.coupon.issue.expedite.prefer-pending-on-full-queue=true')
+                if self.admission_pair:
+                    flags.extend(admission.options(self.data))
                 if self.notification_pair or self.expedite_pair:
                     enabled = str(self.data['await_pending_signal']).lower()
                     flags.extend(['--mall.coupon.issue.await-delivery=true',
                                   '--mall.coupon.issue.expedite.await-pending-signal=' + enabled])
                 if self.expedite_pair and self.data['reserve_before_validation']:
                     flags.append('--mall.coupon.issue.expedite.reserve-before-validation=true')
+                if self.bind_pair:
+                    flags.append('--mall.coupon.issue.expedite.await-pending-signal=false')
             if service == 'order':
                 flags += self.data['order_fetch_options']
+                if self.bind_pair:
+                    flags.extend(['--mall.order.coupon.bind-batches=' + str(self.data['bind_batches']).lower(),
+                                  '--mall.order.coupon.bind-workers=1'])
         return flags
 
     def observed_order_counters(self, payload):
@@ -307,14 +342,21 @@ class Wallet(cloud_green.GreenCheckout):
         if self.capture_trial:
             counts.update(cloud_paths.capture_counters(payload, self.data['guarded_batches']))
             self.data['observed_capture_workers'] = int(lab.value(payload, 'mall_order_payment_capture_workers'))
+        if self.bind_pair:
+            counts.update(bind.counters(payload, self.data))
         return counts
 
     def instant_counters(self, metrics):
         coupon = metrics['coupon']
         sale = metrics['seckill']
         counts = self.observed_coupon_counters(coupon)
+        counts.update(pressure.counters(coupon))
         if self.layout_trial:
             counts.update(layout.counters(metrics, self.lanes, self.data))
+        if self.admission_pair:
+            counts.update(admission.counters(metrics, self.data))
+        if self.bind_pair:
+            self.data['observed_pending_signal'] = bind.coupon_controls(coupon)
         if self.expedite_pair:
             enabled = self.data['reserve_before_validation']
             counts.update(expedite.counters(coupon, enabled))
@@ -368,19 +410,26 @@ class Wallet(cloud_green.GreenCheckout):
         env['CHECKOUT_RECEIPT_PAIR'] = str(self.paired_delivery).lower()
         if self.arm:
             env['CHECKOUT_WALLET_PAIR'] = 'true'
-        if self.layout_trial:
+        if self.layout_balanced:
             env['CHECKOUT_LAYOUT_PAIR'] = 'true'
         return env
 
-    def finish_counters(self, row, before):
+    def finish_counters(self, row, before, *, settled=False):
         end = self.order_counters(self.ports['order'])
         row['delta'] = {k: end[k]-before[k] for k in before}
         if self.capture_trial:
             row['capture_path'] = capture_path(row, self.data['guarded_batches'])
-        if self.layout_trial:
+        if self.bind_pair:
+            if row['interrupted'] and not settled:
+                self.interrupted_bind_initial = before
+            else:
+                row['bind_path'] = bind.evidence(row, self.data)
+        if self.layout_balanced:
             row['layout_path'] = layout.attempts(row, self.data['buckets'])
             if not row['interrupted']:
                 layout.audit(self, row, row['audit'])
+        if self.admission_pair:
+            row['admission_path'] = admission.evidence(row, self.data)
         return row['delta']
 
     def observe_expedite(self, row, initial):
@@ -451,7 +500,7 @@ class Wallet(cloud_green.GreenCheckout):
             row.update(reserve_held_samples=[*held, self.reserve_held], missed_reserve_samples=missed)
         require((row['first'], row['rate'], row['seconds'], row['planned'], row['mode']) ==
                 (first, rate, seconds, count, self.scope), 'Mismatched wallet cohort')
-        require(row.get('layout_balanced', False) is self.layout_trial, 'Unverified quote allocation')
+        require(row.get('layout_balanced', False) is self.layout_balanced, 'Unverified quote allocation')
         last = list(row['reports'].values())[-1]
         row.update(launched=last['launched'], paid=len(receipts), captured=len(receipts),
                    kind='wallet', scope=self.scope, audit_passed=False,
@@ -467,6 +516,7 @@ class Wallet(cloud_green.GreenCheckout):
             row['path_delta'] = {k: after[k]-v for k, v in initial.items()}
             row['fetches'] = cloud_background.activity(row['path_delta'])
             check_instant(row)
+            row['claim_pressure'] = pressure.evidence(row)
             if self.arm:
                 verify_client_receipts(row)
             if self.paired_delivery:
@@ -571,11 +621,18 @@ class Wallet(cloud_green.GreenCheckout):
         self.phase('verify closed inventory and coupon settlement')
         for row in self.data['stages']:
             lab.until(lambda: self.closed(row), 420, 'Wallet expiry did not reconcile')
-            if self.layout_trial:
+            if self.bind_pair and row['interrupted']:
+                self.finish_counters(row, self.interrupted_bind_initial, settled=True)
+            if self.layout_balanced:
                 layout.audit(self, row, row['final_counts'])
+            if self.admission_pair:
+                admission.audit(self, row)
             row['expiry_confirmed'] = True
             self.save()
         cloud_expiry.observe_returns(self)
+        if self.bind_pair:
+            for row in self.data['stages']:
+                bind.settlement(row)
         if self.expedite_pair:
             for row in self.data['stages']:
                 if row['interrupted']:

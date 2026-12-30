@@ -254,6 +254,7 @@ class CouponIssueBatcherTest {
         var shortQueue = new CouponIssueBatcher(ledger, metrics, 2, 3, 10);
         assertThrows(IllegalArgumentException.class, () -> shortQueue.configureLinger(10, registry));
         batcher.configureLinger(24, registry);
+        assertEquals(2.0, registry.get("mall.coupon.issue.batch.limit").gauge().value());
         assertEquals(24.0, registry.get("mall.coupon.issue.batch.linger.ms").gauge().value());
         var filled = mock(CountDownLatch.class);
         assertFalse(batcher.awaitFill(filled, System.nanoTime() - TimeUnit.SECONDS.toNanos(1)));

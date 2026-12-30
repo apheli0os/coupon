@@ -24,3 +24,50 @@ if ((Get-SmokeStartupCause -Lines @('failed to pull', '429 Too Many Requests')) 
     throw 'Generic image failures must not obscure registry throttling'
 }
 Write-Output 'Smoke startup diagnostics return a single allowlisted category.'
+
+. (Join-Path $PSScriptRoot 'chain-ports.ps1')
+$before = @{}
+foreach ($name in 'GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'BENCH_MYSQL_IN_COMPOSE', 'BENCH_CI_PORT_PREFIX') {
+    $before[$name] = [Environment]::GetEnvironmentVariable($name)
+}
+try {
+    $env:BENCH_CI_PORT_PREFIX = $null
+    $ports = Get-ChainPortMap
+    if ($ports.gateway -ne 33180 -or $ports.order -ne 33183 -or $ports.seckill -ne 33182 -or
+        $ports.mysql -ne 33406 -or $ports.redis -ne 33479 -or $ports.kafka -ne 33492) {
+        throw 'Default benchmark ports changed'
+    }
+    $env:GITHUB_ACTIONS = 'true'
+    $env:RUNNER_ENVIRONMENT = 'github-hosted'
+    $env:BENCH_MYSQL_IN_COMPOSE = '1'
+    $candidate = Select-ChainSmokePorts -EphemeralRange "20001`t20999" -Check {
+        param([int[]]$Ports)
+        if ($Ports.Count -ne 9 -or $Ports -contains 20406) { throw 'Unsafe port candidate' }
+        return $Ports -notcontains 21492
+    }
+    if ($candidate -cne '22') { throw 'Expected the first available non-overlapping group' }
+    $env:BENCH_CI_PORT_PREFIX = $candidate
+    $ports = Get-ChainPortMap
+    if ($ports.gateway -ne 22180 -or $ports.seckill -ne 22182 -or $ports.order -ne 22183 -or
+        $ports.mysql -ne 22406 -or $ports.redis -ne 22479 -or $ports.kafka -ne 22492) {
+        throw 'Hosted port calculation mismatch'
+    }
+    foreach ($range in '0 10', '49920 40000', '32768 65536', 'none', '1024 65535') {
+        $failed = $false
+        try { $null = Select-ChainSmokePorts -EphemeralRange $range -Check { $true } }
+        catch { $failed = $true }
+        if (!$failed) { throw 'Expected invalid or unavailable range to fail' }
+    }
+    $failed = $false
+    try { $null = Select-ChainSmokePorts -EphemeralRange '32768 60999' -Check { $false } }
+    catch { $failed = $true }
+    if (!$failed) { throw 'Occupied port groups must not be selected' }
+    $env:RUNNER_ENVIRONMENT = 'self-hosted'
+    $failed = $false
+    try { $null = Get-ChainPortMap }
+    catch { $failed = $true }
+    if (!$failed) { throw 'Hosted port overrides must be isolated' }
+} finally {
+    foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+}
+Write-Output 'Smoke ports exclude ephemeral and occupied groups and preserve the default bindings.'

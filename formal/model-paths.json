@@ -453,6 +453,11 @@
       "CouponIssueCommit",
       "ServiceAdmissionPolicy"
     ],
+    "service/impl/GuardedCouponRedemption.java": [
+      "SettlementSweep",
+      "CouponLifecycle",
+      "MerchantCouponRefund"
+    ],
     "service/impl/CouponSettlementServiceImpl.java": [
       "SettlementSweep",
       "CouponLifecycle",

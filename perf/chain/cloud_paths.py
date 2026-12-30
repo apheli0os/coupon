@@ -272,7 +272,7 @@ def dispatch_evidence(row):
 CAPTURE_QUEUE_EXITS = ('capacity', 'timeout', 'interrupted')
 
 
-def capture_counters(payload, enabled, *, workers=1, observe_queue=False):
+def capture_counters(payload, enabled, *, workers=1, observe_queue=False, batch_limit=None):
     def read(metric):
         value = lab.value(payload, 'mall_order_payment_capture_' + metric)
         require(value is not None and value >= 0 and value.is_integer(), 'Missing capture measurement')
@@ -284,6 +284,13 @@ def capture_counters(payload, enabled, *, workers=1, observe_queue=False):
             'Unverified guarded batch settings')
     counts = {'capture_' + key: read(key + '_total') for key in
               ('batches', 'batched', 'singles', 'fallback', 'failures', 'bypass')}
+    if batch_limit is not None:
+        require(enabled and workers == 1 and batch_limit in (16, 32) and read('guarded_batch_limit') == batch_limit,
+                'Unverified guarded capture batch limit')
+        for key in ('large_batches', 'large_rows'):
+            count = read(key + '_total')
+            require(batch_limit == 32 or count == 0, 'Large capture on the reference limit')
+            counts['capture_' + key] = count
     if observe_queue:
         metric = 'mall_order_payment_capture_queue_exit_total'
         readings = [line for line in payload.splitlines() if line.startswith(metric + '{')]

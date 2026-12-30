@@ -367,6 +367,22 @@ class PathTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'guarded batch'):
                 paths.capture_counters(text, enabled, workers=workers)
 
+    def test_width_trial_requires_the_runtime_limit_and_committed_large_batch_counters(self):
+        metrics = dict(enabled=1, guarded_batches_enabled=1, workers=1, singles_total=1, batches_total=1,
+                       batched_total=17, failures_total=0, bypass_total=0, fallback_total=0,
+                       guarded_batch_limit=32, large_batches_total=1, large_rows_total=17)
+        payload = '\n'.join(f'mall_order_payment_capture_{key} {n}' for key, n in metrics.items())
+        counts = paths.capture_counters(payload, True, batch_limit=32)
+        self.assertEqual((1, 17), (counts['capture_large_batches'], counts['capture_large_rows']))
+        for bad in (payload.replace('limit 32', 'limit 16'), payload.replace('large_rows', 'unknown'),
+                    payload.replace('large_batches_total 1', 'large_batches_total 0.5')):
+            with self.assertRaises(RuntimeError):
+                paths.capture_counters(bad, True, batch_limit=32)
+        with self.assertRaises(RuntimeError):
+            paths.capture_counters(payload.replace('limit 32', 'limit 16'), True, batch_limit=16)
+        with self.assertRaises(RuntimeError):
+            paths.capture_counters(payload.replace('workers 1', 'workers 2'), True, workers=2, batch_limit=32)
+
     def test_capture_pair_requires_disjoint_committed_rows_and_reports_missed_batches(self):
         a, b = [self.runner('gateway', 'checkout-capture', second).data for second in (False, True)]
         row = dict(kind='probe', scope='journey', rate=20, seconds=30, planned=600, first=510000000,

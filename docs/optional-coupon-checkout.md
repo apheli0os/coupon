@@ -205,6 +205,16 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 
 用 `mall_coupon_issue_expedite_reserve_held` 和 `mall_coupon_issue_expedite_reserve_capacity` 观察占用。流量排空后检查 `reserve_attempt` 等于 `reserve_pending` 加 `reserve_released`，同时核对钱包完成量、订单远调和回执查询次数。若未触及名额上限，不能将吞吐变化归因于提前回退。若回执轮询或支付尾延迟上升，关闭开关即可恢复原流程，无需修改历史数据。
 
+## 已支付消息怎样推进券核销
+
+付款回执显示渠道扣款成功时，商户可能仍在等待入账。订单服务在商户入账完成后投递已支付事件。券服务使用事件中的买家、订单号和钱包券号找到该订单锁定的券。正常处理必须在同一本地事务中把结算单从锁定推进到已核销，并把该订单锁住的券改为已使用。若只改了其中一张表，重放和退款都会看到矛盾的结果。
+
+默认沿用先读结算单再更新的流程。`mall.coupon.settlement.guarded-redemption` 是可选的单库优化。只有确认数据源一致、没有外层事务且消息身份完整时，才尝试用原始键和状态依次更新两张表。订单号在规范化后按字节精确匹配。两次更新的行数都要等于本组记录数。提交成功后使相关用户的可用券缓存失效。
+
+以一组 10 条消息为例，若有 3 条已核销，第一条批量更新只会改动 7 行。整次尝试回滚，随后在新事务逐项判断重复、退款与仍需核销的记录。提交结果不明时由消息重试和对账恢复，不能把它当成已确认回滚。缺少完整字段的旧消息仍按原路径处理。
+
+检查 `mall_coupon_settlement_guarded_enabled`，并结合 `mall_coupon_settlement_guarded_rows_total` 和 `mall_coupon_settlement_guarded_fallbacks_total` 区分成功直写与回退。若重放频繁、锁争用或订单尾延迟上升，关闭开关即可回到原流程。这个开关不更改表结构，也不改变订单侧的支付金额校验。
+
 ## 验证与运营
 
 关注 `mall_coupon_issue_expedite_operations_total` 按 `outcome` 的交付、合并、拒绝、超时和失败情况，以及 `mall_coupon_issue_expedite_duration_seconds` 的请求、后台处理时间。请求超时后原工作可能成功，同一笔业务可产生多个事件，不能把各结果计数相加当作领取人数。

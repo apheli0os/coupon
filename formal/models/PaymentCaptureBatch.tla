@@ -1,7 +1,41 @@
 ---- MODULE PaymentCaptureBatch ----
 EXTENDS Naturals, FiniteSets, Sequences
 
-CONSTANT MaxWorkers
+CONSTANTS MaxWorkers, GuardedLimit
+DefaultLimit == 16
+WideEnabled(sharded, batching, guarded, percent, asynchronous) ==
+    ~sharded /\ batching /\ guarded /\ percent = 100 /\ asynchronous
+Configured(limit, sharded, batching, guarded, percent, asynchronous) ==
+    \/ limit = DefaultLimit
+    \/ limit = GuardedLimit /\ WideEnabled(sharded, batching, guarded, percent, asynchronous)
+TakeCount(limit, kind, waiting) ==
+    LET cap == IF kind = "deferred" THEN limit ELSE DefaultLimit
+    IN IF waiting + 1 <= cap THEN waiting + 1 ELSE cap
+GuardedReady(limit, requested, marked, inserted) ==
+    requested \in 2..limit /\ marked = requested /\ inserted = requested
+InitializedLimit(limit, sharded, batching, guarded, percent, asynchronous) ==
+    IF Configured(limit, sharded, batching, guarded, percent, asynchronous) THEN limit ELSE 0
+WidthSafety ==
+    /\ GuardedLimit = 32
+    /\ \A limit \in {0, 15, 16, 17, 31, 32, 33}, sharded, batching, guarded, asynchronous \in BOOLEAN, percent \in {0, 99, 100} :
+           LET initialized == InitializedLimit(limit, sharded, batching, guarded, percent, asynchronous)
+               allowed == limit = 16 \/ (limit = 32 /\ ~sharded /\ batching /\ guarded /\ percent = 100 /\ asynchronous)
+           IN /\ (Configured(limit, sharded, batching, guarded, percent, asynchronous) <=> allowed)
+              /\ (initialized # 0 <=> allowed)
+              /\ (initialized # 0 => initialized = limit)
+    /\ \A limit \in {DefaultLimit, GuardedLimit}, kind \in {"legacy", "confirmed", "deferred"}, waiting \in 0..64 :
+           LET size == TakeCount(limit, kind, waiting)
+               rest == waiting + 1 - size
+           IN /\ size \in 1..limit /\ rest \in 0..64
+              /\ (size > 16 <=> kind = "deferred" /\ limit = 32 /\ waiting >= 16)
+              /\ (rest > 0 => size = (IF kind = "deferred" THEN limit ELSE 16))
+    /\ \A limit \in {DefaultLimit, GuardedLimit}, n \in 2..33 :
+           \A marked \in {n - 1, n}, inserted \in {0, n - 1, n} :
+               GuardedReady(limit, n, marked, inserted) <=> n <= limit /\ marked = n /\ inserted = n
+    /\ TakeCount(GuardedLimit, "deferred", 32) = 32
+    /\ ~GuardedReady(GuardedLimit, 33, 33, 33)
+ASSUME WidthSafety
+
 Tickets == 1..3
 Orders == 1..2
 Workers == 1..MaxWorkers
@@ -128,7 +162,7 @@ GuardedBatch(w, late, outcome) ==
            marked == Keys(GuardedRows(group))
            inserted == IF activeGuard THEN marked \ late ELSE {}
        IN /\ late \subseteq marked
-          /\ IF Cardinality(marked) = Cardinality(group) /\ inserted = marked
+          /\ IF GuardedReady(GuardedLimit, Cardinality(group), Cardinality(marked), Cardinality(inserted))
                 THEN Finish(w, outcome)
                 ELSE /\ batches' = [batches EXCEPT ![w] = {}]
                      /\ phase' = SetPhase(group, "single")

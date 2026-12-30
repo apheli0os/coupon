@@ -16,8 +16,8 @@ const { setTimeout: delay } = require('node:timers/promises');
 const runCommand = promisify(execFile);
 const secrets = Object.fromEntries(readFileSync(join(state, 'local.env'), 'ascii').trim().split(/\r?\n/)
   .map((line) => line.split('=')));
-const gateway = 33180;
-const orderPort = 33183;
+const { chainPorts } = require('./chain-ports.cjs');
+const { gateway, seckill: seckillPort, order: orderPort } = chainPorts(process.env);
 const maxClientInFlight = Number(process.env.BENCH_CLIENT_INFLIGHT || 768);
 const buyerDeadlineMs = 3000;
 if (!Number.isInteger(maxClientInFlight) || maxClientInFlight < 256 || maxClientInFlight > 4096) throw new Error('Invalid client in-flight limit');
@@ -309,13 +309,13 @@ async function seckillDiagnostics(includeAdmission) {
     : poolGaugeMetrics;
   const scrape = '/actuator/prometheus?includedNames=' + included.join(',');
   if (includeAdmission) {
-    const response = await measurementGet(33182, scrape);
+    const response = await measurementGet(seckillPort, scrape);
     const lines = response.text.split('\n');
     return { admission: Object.fromEntries(admissionStages.map(stage => [stage, readHistogram(lines, name, stage)])),
       pools: readSeckillPool(lines, true) };
   }
   try {
-    const response = await request(33182, scrape, null, null, observationAgent, 'GET', undefined, AbortSignal.timeout(800), 800);
+    const response = await request(seckillPort, scrape, null, null, observationAgent, 'GET', undefined, AbortSignal.timeout(800), 800);
     if (response.http !== 200) return null;
     const pools = Object.entries(readSeckillPool(response.text.split('\n'), false));
     return pools.length ? Object.fromEntries(pools.map(([pool, data]) => [pool, data.gauges])) : null;
@@ -562,7 +562,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
     if (baseline) baseline.probe = 'admission_metrics';
     seckillBefore = diagnose ? await seckillDiagnostics(true) : null;
     rejectedBefore = diagnose ? await admissionRejections() : null;
-    receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', 33182) : null;
+    receiptRejectedBefore = diagnose ? await metric('mall.seckill.admission.backlog.rejected', '', seckillPort) : null;
     if (baseline) baseline.probe = 'host_headroom';
     if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM after preparing the stage');
     if (baseline) baseline.probe = 'complete';
@@ -733,7 +733,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
     .every(w => w.probes > 0 && w.missing === 0 && w.p99_ms != null && w.p99_ms <= visibilityBudget);
   const after = await readFields({ timing: timingSnapshot,
     ...diagnose && { seckill: () => seckillDiagnostics(true), rejected: admissionRejections,
-      receiptRejected: () => metric('mall.seckill.admission.backlog.rejected', '', 33182) } });
+      receiptRejected: () => metric('mall.seckill.admission.backlog.rejected', '', seckillPort) } });
   Object.assign(row.measurement_errors, after.errors);
   const { timing, seckill, rejected, receiptRejected } = after.values;
   row.receipt_audit = {};
@@ -874,8 +874,8 @@ async function waitForServices() {
     }
     const health = async port => (await measurementGet(port, '/actuator/health')).json.status;
     const readiness = await readFields({ guard: () => metric('mall.gateway.adaptive.kafka.admitting'),
-      seckill: () => health(33182), order: () => health(orderPort),
-      backlog: () => metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', 33182) });
+      seckill: () => health(seckillPort), order: () => health(orderPort),
+      backlog: () => metric(process.env.BENCH_RAW == null ? 'mall.seckill.admission.backlog.admitting' : 'mall.seckill.admission.backlog.healthy', '', seckillPort) });
     const ready = readiness.values;
     if (smoke) {
       const healthStatus = status => ['UP', 'DOWN', 'OUT_OF_SERVICE', 'UNKNOWN'].includes(status) ? status : null;
@@ -940,7 +940,7 @@ async function main() {
 
   if (process.env.BENCH_RAW != null) {
     const expected = process.env.BENCH_RAW === '1' ? 0 : 1;
-    const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', 33182),
+    const values = await Promise.all([metric('mall.seckill.admission.backlog.enforcing', '', seckillPort),
       metric('mall.gateway.adaptive.enforcing', '?tag=route:seckill-buy')]);
     if (values.some(v => v !== expected)) {
       if (smoke) report.readiness.blocker = 'admission_policy_mismatch';

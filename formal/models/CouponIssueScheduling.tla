@@ -226,8 +226,14 @@ RequiresSameLaneDemand ==
        /\ (Len(queue) = 1 => collectFirst)
        /\ Cardinality(Inflight) < MaxInflight]_vars
 
+AdmissionLimits == [configured |-> limit, wake |-> WakeAt, maxInflight |-> MaxInflight]
 WindowBound ==
-  /\ WakeAt <= limit /\ WakeAt <= MaxInflight /\ WakeAt >= 2
+  /\ Len(batch) <= AdmissionLimits.configured
+  /\ AdmissionLimits.wake <= AdmissionLimits.configured
+  /\ AdmissionLimits.wake <= AdmissionLimits.maxInflight
+  /\ AdmissionLimits.wake \in {threshold, AdmissionLimits.configured}
+  /\ AdmissionLimits.wake >= 2
+  /\ (window = "full" => Len(queue) + Cardinality(withdrawn) >= AdmissionLimits.wake)
   /\ (window # "idle" => Len(batch) = 0 /\ Len(queue) > 0 /\ gateOwner # "admit")
   /\ (window = "collect" => Len(queue) < WakeAt)
 
