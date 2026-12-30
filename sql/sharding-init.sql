@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_bucket (
 
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_template_audit_log LIKE mall_coupon.coupon_template_audit_log;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_claim_issue LIKE mall_coupon.coupon_claim_issue;
+CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_credit_notice LIKE mall_coupon.coupon_credit_notice;
 CREATE TABLE IF NOT EXISTS mall_coupon_0.coupon_stock_operation LIKE mall_coupon.coupon_stock_operation;
 CREATE TABLE IF NOT EXISTS mall_order_0.seckill_release_receipt LIKE mall_order.seckill_release_receipt;
 CREATE TABLE IF NOT EXISTS mall_order_1.seckill_release_receipt LIKE mall_order.seckill_release_receipt;

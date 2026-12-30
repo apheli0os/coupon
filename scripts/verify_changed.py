@@ -161,6 +161,9 @@ def invoke(root, command):
             for path in (root / module / 'src/test/java').rglob('*Test.java'):
                 for key in OPT_IN.findall(path.read_text(encoding='utf8')):
                     env.pop(key, None)
+    if (command[0] == 'mvn' and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('RUNNER_ENVIRONMENT') == 'github-hosted' and env.get('RUNNER_OS') == 'Linux'):
+        command = ('python', '-B', 'scripts/ci_maven.py', *(arg for arg in command[1:] if arg != '-o'))
     subprocess.run([executable(command[0]), *command[1:]], check=True, cwd=root, env=env)
 
 

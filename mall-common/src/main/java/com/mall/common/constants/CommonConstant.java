@@ -40,6 +40,7 @@ public final class CommonConstant {
     /** 领券异步落库 topic */
     public static final String MQ_TOPIC_COUPON_CLAIM = "coupon-claim-topic";
     public static final String MQ_TOPIC_COUPON_ISSUE = "coupon-issue-v2";
+    public static final String MQ_TOPIC_COUPON_CREDITED = "coupon-credited-v1";
     public static final String MQ_GROUP_COUPON_ISSUE = "coupon-issue-v2-group";
     public static final String MQ_GROUP_COUPON_CLAIM = "coupon-claim-consumer-group";
     /** 秒杀订单消费失败重试耗尽后的死信 topic */

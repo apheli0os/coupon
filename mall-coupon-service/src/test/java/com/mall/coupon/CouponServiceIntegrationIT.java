@@ -60,6 +60,7 @@ import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -152,6 +153,18 @@ class CouponServiceIntegrationIT {
         registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
         registry.add("spring.data.redis.password", () -> "");
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+    }
+
+    static void registerCreditedProps(DynamicPropertyRegistry registry) {
+        registerProps(registry);
+        String schema = "coupon_credited_" + java.util.UUID.randomUUID().toString().replace("-", "");
+        String base = "jdbc:mysql://" + MYSQL.getHost() + ":" + MYSQL.getMappedPort(3306) + "/";
+        String options = "?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&useSSL=false";
+        var admin = new JdbcTemplate(new DriverManagerDataSource(base + "mysql" + options, "root", MYSQL.getPassword()));
+        admin.execute("CREATE DATABASE " + schema);
+        admin.execute("GRANT ALL PRIVILEGES ON " + schema + ".* TO '" + MYSQL.getUsername() + "'@'%'");
+        registry.add("spring.datasource.url", () -> base + schema + options);
+        registry.add("spring.data.redis.database", () -> "7");
     }
 
     @Autowired

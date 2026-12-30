@@ -17,9 +17,25 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, component-issuance, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
+      issuance_rate:
+        type: choice
+        options: ['smoke', '100', '200', '400', '800', '1200', '1600']
+        default: smoke
+      issuance_buckets:
+        type: choice
+        options: ['1', '4']
+        default: '4'
+      issuance_templates:
+        type: choice
+        options: ['1', '4']
+        default: '1'
+      issuance_batch:
+        type: choice
+        options: ['64', '128', '256']
+        default: '64'
       issuer_wait_ms:
         type: choice
         options: ['0', '12']
@@ -54,8 +70,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  issuance:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'component-issuance' && github.event.repository.visibility == 'public'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        dispatch: [local, kafka]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Measure one isolated issuance stack and reconcile every receipt
+        env:
+          CHECKOUT_SECOND_STACK: 'false'
+          DELIVERY: ${{ matrix.dispatch }}
+          BUCKETS: ${{ inputs.issuance_buckets }}
+          BATCH_SIZE: ${{ inputs.issuance_batch }}
+          TEMPLATES: ${{ inputs.issuance_templates }}
+          TARGET_RATE: ${{ inputs.issuance_rate }}
+        run: |
+          node --test perf/chain/cloud-issuance-profile.test.cjs
+          python3 -B -m unittest discover -s perf/chain -p test_cloud_issuance_profile.py
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
+          args=(--dispatch "$DELIVERY" --buckets "$BUCKETS" --batch "$BATCH_SIZE" --templates "$TEMPLATES")
+          if [[ "$TARGET_RATE" != smoke ]]; then args+=(--rate "$TARGET_RATE"); fi
+          python3 -B perf/chain/cloud_issuance_profile.py "${args[@]}"
   measure:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: (github.event_name == 'workflow_dispatch' && inputs.mode != 'component-issuance') || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       max-parallel: 2

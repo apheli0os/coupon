@@ -68,6 +68,8 @@ public class CouponIssueLedger {
     private final boolean optimisticConfirm;
     private volatile Counter optimisticConfirmHits;
     private boolean batchQuotaRead;
+    @Value("${mall.coupon.issue.credited-events.enabled:false}")
+    private boolean creditedEventsEnabled;
     private volatile boolean combinedBucketView;
     private volatile boolean fusedBucketPreflight;
     private volatile boolean reuseCreated;
@@ -1517,7 +1519,7 @@ public class CouponIssueLedger {
                     throw new OptimisticConfirmFallback();
                 }
                 metrics.observeTransactionTail("confirmation_locked");
-                int updated = batchStore != null && !hasStripedBuckets() ? batchStore.confirm(template, ids)
+                int updated = batchStore != null && !hasStripedBuckets() ? confirmPrepared(template, ids)
                         : confirmPendingIssues(template, ids, userById, false);
                 if (updated != ids.size()) {
                     throw new OptimisticConfirmFallback();
@@ -1589,10 +1591,14 @@ public class CouponIssueLedger {
             if (lockBuckets) {
                 templateBuckets.lockForConfirmation(template, users);
             } else if (preflightAvailable()) {
-                return batchStore.confirm(template, ids);
+                return confirmPrepared(template, ids);
             }
         }
-        return issues.confirm(template, ids);
+        return creditedEventsEnabled ? issues.confirmWithCreditedEvent(template, ids) : issues.confirm(template, ids);
+    }
+
+    private int confirmPrepared(long template, List<Long> ids) {
+        return creditedEventsEnabled ? batchStore.confirm(template, ids, true) : batchStore.confirm(template, ids);
     }
 
     private List<Long> confirmationUsers(List<Long> ids, Map<Long, Long> userById, int expected) {

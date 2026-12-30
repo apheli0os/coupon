@@ -1,0 +1,76 @@
+name: Hosted candidate
+on:
+  push:
+    branches: ['ai/hosted-*']
+permissions:
+  contents: read
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  incremental:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run the complete incremental gate for the pushed tree
+        run: |
+          git merge-base --is-ancestor origin/main HEAD
+          git rev-parse origin/main
+          python3 -B scripts/verify_changed.py --fresh --against-main
+      - name: Check changed service modules
+        run: python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am test-compile checkstyle:check spotbugs:check
+  issuance-integration:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Verify the isolated MySQL, Redis and Kafka paths
+        run: |
+          python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true verify
+          python3 -B - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          reports = Path('mall-coupon-service/target/failsafe-reports')
+          runs = [ET.parse(p).getroot() for p in reports.glob('TEST-*.xml')]
+          if not any(t.get('name') == 'creditedNotificationSurvivesReplay' and t.find('skipped') is None
+                     for r in runs for t in r.findall('testcase')):
+              raise SystemExit('Required credit and replay integration test did not run')
+          PY
+  issuance-models:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Exercise delivery, recovery, and replay models
+        run: |
+          curl --retry 3 -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$RUNNER_TEMP/tla2tools.jar"
+          cd formal/models
+          for model in CouponLocalDispatch CouponCreditedRelay CouponCreditProjection; do
+            java -cp "$RUNNER_TEMP/tla2tools.jar" tlc2.TLC -workers 2 -cleanup -metadir "$RUNNER_TEMP/$model" -config "$model.cfg" "$model.tla"
+          done

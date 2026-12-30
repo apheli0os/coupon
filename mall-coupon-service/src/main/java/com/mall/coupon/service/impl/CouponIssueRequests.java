@@ -37,6 +37,12 @@ public class CouponIssueRequests {
     private final CouponIssueBatcher batcher;
     private CouponIssuePartitioning partitioning;
     private CouponInitialPublisher initialPublisher;
+    private CouponLocalDispatch localDispatch;
+
+    @Autowired(required = false)
+    void configureLocalDispatch(CouponLocalDispatch dispatch) {
+        this.localDispatch = dispatch;
+    }
 
     @Autowired(required = false)
     void configureInitialPublisher(CouponInitialPublisher publisher) {
@@ -112,15 +118,22 @@ public class CouponIssueRequests {
         if (decision.created()) {
             businessMetrics.recordCouponClaim();
             log.debug("Coupon issue accepted claimId={} origin={}", row.claimId(), row.traceId());
-            if (initialPublisher != null && row.requestKey() != null && !row.requestKey().startsWith("!")) {
-                initialPublisher.submit(() -> dispatch(decision));
-            } else {
-                dispatch(decision);
+            if (localDispatch == null || !localDispatch.offer(decision, this::dispatch)) {
+                dispatchThroughKafka(decision);
             }
         } else {
             metrics.record("key_reused", 1);
         }
         return row.receipt();
+    }
+
+    private void dispatchThroughKafka(CouponIssueLedger.Acceptance decision) {
+        String key = decision.issue().requestKey();
+        if (initialPublisher != null && key != null && !key.startsWith("!")) {
+            initialPublisher.submit(() -> dispatch(decision));
+        } else {
+            dispatch(decision);
+        }
     }
 
     private void dispatch(CouponIssueLedger.Acceptance decision) {

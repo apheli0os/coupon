@@ -16,6 +16,8 @@ public interface CouponIssueMapper {
             + "(delivered_at IS NOT NULL) AS delivered";
     String BY_REQUEST = " FROM coupon_claim_issue WHERE template_id=#{template} AND user_id=#{user} AND request_key=#{key}";
     String IDS = "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>";
+    String CONFIRM_PENDING = "WHERE claim_id IN " + IDS + " AND template_id=#{template} AND delivered_at IS NULL "
+            + "AND accepted_at &lt;= CURRENT_TIMESTAMP(3)</script>";
 
     record Position(long userId, long total) { }
 
@@ -165,9 +167,12 @@ public interface CouponIssueMapper {
     int insert(@Param("issues") List<CouponIssue> issues);
 
     @Update("<script>UPDATE coupon_claim_issue SET delivered_at=CURRENT_TIMESTAMP(3),retry_at=NULL,last_failure=NULL "
-            + "WHERE claim_id IN " + IDS + " AND template_id=#{template} AND delivered_at IS NULL "
-            + "AND accepted_at &lt;= CURRENT_TIMESTAMP(3)</script>")
+            + CONFIRM_PENDING)
     int confirm(@Param("template") long template, @Param("ids") List<Long> ids);
+
+    @Update("<script>UPDATE coupon_claim_issue SET delivered_at=CURRENT_TIMESTAMP(3),retry_at=NULL,last_failure=NULL,"
+            + "credited_event_due_at=CURRENT_TIMESTAMP(3) " + CONFIRM_PENDING)
+    int confirmWithCreditedEvent(@Param("template") long template, @Param("ids") List<Long> ids);
 
     @Update("<script>UPDATE coupon_claim_issue SET retry_at=accepted_at WHERE template_id=#{template} "
             + "AND claim_id IN " + IDS + " AND delivered_at IS NULL AND attempts=0 AND retry_at &gt; accepted_at</script>")
