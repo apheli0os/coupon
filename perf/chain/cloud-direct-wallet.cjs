@@ -1,6 +1,6 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { request, credential, setup, close, port, idleSockets } = require('./cloud-checkout.cjs');
-const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts, clientDiagnostics } = require('./cloud-claims.cjs');
+const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts, clientDiagnostics, preloadedPool } = require('./cloud-claims.cjs');
 
 const intervals = [25, 50, 100, 200, 400, 800];
 function postPath(template, env = process.env) {
@@ -123,9 +123,13 @@ async function delivered(template, key, token, written, arm, clock, send = reque
 
 const directOptions = Object.freeze({ index: null, clearDeadline: true });
 
-function directPost(token, path, key, written, clock, send = request) {
+function directPost(token, path, key, written, clock, send = request, options = directOptions) {
   clock.record(false);
-  return send(token, path, 'POST', key, null, clock.headers, written, directOptions).then(receipt => {
+  const observe = options.record ? (reused, socket) => {
+    options.record(socket, reused);
+    written(reused);
+  } : written;
+  return send(token, path, 'POST', key, null, clock.headers, observe, options).then(receipt => {
     if (receipt?.state !== 'DELIVERED') {
       if (receipt?.state === 'PENDING') clock.counts.pending++;
       throw new Error('invalid_receipt');
@@ -140,17 +144,24 @@ async function measure(args, arm) {
   const target = fixedRate(process.env);
   const storage = target ? 'buffer' : 'array';
   const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
+  let pool;
   try {
     const preparing = performance.now();
     const take = prepareBuyers(first, rate, seconds, credential, storage, target);
+    if (target && target === rate) {
+      close();
+      pool = await preloadedPool(1536);
+    }
     if (target) global.gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);
-    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock)
+    const options = pool ? { ...pool.trial(), clearDeadline: true } : directOptions;
+    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, request, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
     const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
-      true, 'tick', idleSockets, diagnostics, target);
+      true, 'tick', pool?.free ?? idleSockets, diagnostics, target);
+    if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
       result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
@@ -158,6 +169,7 @@ async function measure(args, arm) {
     if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
     return { ...result, template, port, ...clock.counts };
   } finally {
+    pool?.dispose();
     diagnostics?.close();
   }
 }

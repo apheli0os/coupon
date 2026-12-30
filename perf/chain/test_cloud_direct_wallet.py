@@ -18,6 +18,16 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_preopened_socket_counts_include_never_used_and_expired_connections(self):
+        pool = dict(requested=1536, used=500, unused=1034, expired=2, setup_ms=301.2, cold=3, reused=700, free=456)
+        writes = dict(pool=pool, connections=dict(fresh=dict(count=503), reused=dict(count=700)), observed=1203)
+        trial.check_socket_counts(dict(writes=writes, kind='probe'))
+        for change in [dict(used=501), dict(cold=4), dict(reused=701), dict(expired=-1), dict(setup_ms=float('nan'))]:
+            with patch.dict(pool, **change), self.assertRaises(RuntimeError):
+                trial.check_socket_counts(dict(writes=writes, kind='probe'))
+        with self.assertRaises(RuntimeError):
+            trial.check_socket_counts(dict(writes=writes, kind='ready'))
+
     def test_only_cold_latency_can_be_rechecked_at_the_same_rate_before_the_probe(self):
         row, driver = frame()
         trial.summarize(row, driver, 800000000)

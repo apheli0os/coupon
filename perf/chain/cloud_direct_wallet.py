@@ -86,6 +86,22 @@ def backlog_profile(middle):
                 rising=rising, step=step, high_tail=high_tail, growing=growing)
 
 
+def check_socket_counts(row):
+    writes = row['writes']
+    pool = writes.get('pool')
+    if row['kind'] != 'probe':
+        require(pool is None, 'Unexpected pool during startup')
+        return
+    require(pool and pool['requested'] == claims.WIDE_CLIENT and math.isfinite(pool['setup_ms'])
+            and pool['setup_ms'] >= 0 and all(type(pool[k]) is int and pool[k] >= 0
+            for k in ('used', 'unused', 'expired', 'cold', 'reused', 'free'))
+            and pool['used'] + pool['unused'] + pool['expired'] == pool['requested']
+            and pool['used'] + pool['cold'] == writes['connections']['fresh']['count']
+            and pool['reused'] == writes['connections']['reused']['count']
+            and pool['used'] + pool['cold'] + pool['reused'] == writes['observed'],
+            'Unmatched preconnected socket counts')
+
+
 def burst_report(data):
     print('wallet-scope', json.dumps({k: data[k] for k in (
         'run_id', 'run_attempt', 'issuer_target', 'cpus', 'cpu_set', 'durability', 'buckets', 'direct_batch',
@@ -98,7 +114,7 @@ def burst_report(data):
         stats = dict(summary(row), **{k: row[k] for k in (
             'audited', 'peak', 'delay_ms', 'stop_at', 'cores', 'client_cpu_cores', 'host_tcp_delta', 'backlog',
             'commits', 'inventory', 'redis', 'durable_without_response', 'timeline', 'sustained_growth', 'longest_growth')})
-        stats.update(elapsed_ms=row['elapsed_ms'], delivered_before_stop=row['delivered_before_stop'],
+        stats.update(pool=writes.get('pool'), elapsed_ms=row['elapsed_ms'], delivered_before_stop=row['delivered_before_stop'],
             client=writes['client_diagnostics'], socket={k: writes[k] for k in (
             'early', 'observed', 'past_end', 'max_delay_us', 'end_margin_us', 'connections')},
             db_commit_ms=round(sum(t['commit_ms'] for t in commits) / n, 3) if n else None,
@@ -577,6 +593,8 @@ def verify_arm(data, arm):
         if ceiling:
             require(row['client_connections'] == connection_summary(row['writes'], index),
                     'Stored wallet session connection counts differ')
+        if burst_rate():
+            check_socket_counts(row)
         if steady:
             issuer.verify_client_diagnostics(row, 'buffer' if burst_rate() else 'array')
         require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),

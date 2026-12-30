@@ -264,6 +264,25 @@ test('buffered direct POST measures real delivery and requires the original rece
   assert.equal(stat.counts.polls, 0);
 });
 
+test('preopened direct sockets report timing and reuse without attaching a buyer header', async () => {
+  const { directPost } = require('./cloud-direct-wallet.cjs');
+  const clock = traffic(15);
+  clock.clock();
+  const calls = [];
+  const socket = {};
+  const options = { index: null, clearDeadline: true, record: (s, reused) => calls.push([s, reused]) };
+  const mock = async (...args) => {
+    assert.equal(args[7], options);
+    args[6](false, socket);
+    return receipt();
+  };
+  await directPost('test', '/api/coupon/claim/42/requests?receiptVersion=2', 'K1',
+    reused => calls.push(reused), clock, mock, options);
+  assert.deepEqual(calls, [[socket, false], false]);
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  await assert.rejects(preloadedPool(1536), /unexpected_pool_host/);
+});
+
 test('direct HTTP deadlines release their timers on close and time out even without a socket', async t => {
   const { request } = require('./cloud-checkout.cjs');
   const { EventEmitter } = require('node:events');
