@@ -399,7 +399,8 @@ def configure_target(runner, target, wait):
     if comparison in ('session', 'first-session'):
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in STRIPED_CONTROLS:
-        lab.require((buckets, wait, runner.direct_batch, runner.servlet_limit) == (2, 12, 64, 256)
+        limits = (128, 256) if comparison in FUSED_CONTROLS else (256,)
+        lab.require((buckets, wait, runner.direct_batch) == (2, 12, 64) and runner.servlet_limit in limits
                     and runner.data.get('partitions') == 8 and runner.data.get('issue_workers') == 2,
                     'Unexpected striped issuer profile')
         runner.data.update(issuer_comparison=comparison, issuer_collect_first=True, issuer_local_session=True)

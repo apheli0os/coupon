@@ -343,6 +343,20 @@ class ThreadComparisonTest(unittest.TestCase):
                             patch.object(driver.lab, 'SECOND_STACK', reference), self.assertRaises(RuntimeError):
                         driver.configure_target(runner, target, wait)
 
+    def test_fused_pair_allows_narrow_threads_without_changing_admission_width(self):
+        for control in driver.FUSED_CONTROLS:
+            for reference in (False, True):
+                runner = Mock(data=dict(partitions=8, issue_workers=2), direct_batch=64, servlet_limit=128)
+                with patch.dict(driver.os.environ, ISSUER_CONTROL=control, ISSUER_BUCKETS='2'), \
+                        patch.object(driver.lab, 'SECOND_STACK', reference):
+                    driver.configure_target(runner, 2000, 12)
+                    self.assertIs(runner.data['issuer_fused'], (control == 'striped-fused') != reference)
+                    self.assertEqual(runner.data['batch_wake_size'], 8)
+                    for batch, limit in ((128, 256), (64, 129)):
+                        runner.direct_batch, runner.servlet_limit = batch, limit
+                        with self.assertRaises(RuntimeError):
+                            driver.configure_target(runner, 2000, 12)
+
     def test_connector_probe_never_accepts_a_different_process_listener_or_an_unavailable_measurement(self):
         process = Mock(pid=123)
         process.poll.return_value = None

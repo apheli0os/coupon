@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from check_issuer_pair import check_arm, compare
+from check_issuer_pair import check_arm, compare, fused_costs
 import cloud_issuer_threads as issuer
 
 
@@ -267,6 +267,30 @@ class IssuerPairTest(unittest.TestCase):
                     check_arm(data, *args)
                 with self.assertRaises(ValueError):
                     check_arm(data, self.sha, 4500, 12, '64x256', second, comparison, 2)
+
+                narrow = deepcopy(data)
+                narrow['servlet_limit'] = 128
+                for row in narrow['stages']:
+                    row['admission_before']['threads'] = row['admission_after']['threads'] = 128
+                check_arm(narrow, self.sha, 2250, 12, '64x128', second, comparison, 2)
+                with self.assertRaises(ValueError):
+                    check_arm(narrow, *args)
+                narrow['stages'][-1]['admission_after']['threads'] = 256
+                with self.assertRaises(ValueError):
+                    check_arm(narrow, self.sha, 2250, 12, '64x128', second, comparison, 2)
+
+    def test_fused_costs_use_only_complete_target_windows(self):
+        data = self.striped_report('striped-fused', False, 2000)
+        data['issuer_fused'] = True
+        for row in data['stages'][1:]:
+            row.update(fused_preflight=dict(fresh=row['delivered']), send_to_confirm_ms=dict(p99=180), tail_ms=5)
+            row['sql']['mall_coupon:SELECT:other'] = dict(count=117)
+        costs = fused_costs(data)
+        self.assertEqual([2, 1], [r['sql_per_1000'] for r in costs])
+        self.assertEqual([0.05, 0.025], [r['commits_per_1000'] for r in costs])
+        for change in (dict(qualified=False), dict(stop='scheduler'), dict(audited=False), dict(delivered=119999)):
+            with patch.dict(data['stages'][-1], **change), self.assertRaises(ValueError):
+                fused_costs(data)
 
     def test_4500_requires_a_complete_striped_ladder_or_an_audited_stop_before_the_reference(self):
         for comparison in issuer.PACING_CONTROLS:

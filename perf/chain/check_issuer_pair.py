@@ -13,7 +13,8 @@ def require(valid, message):
 
 
 def check_striped_profile(data, comparison, target, profile, wake):
-    require(data.get('issuer_comparison') == comparison and profile == '64x256' and target in issuer.FAST_TARGETS
+    profiles = ('64x128', '64x256') if comparison in issuer.FUSED_CONTROLS else ('64x256',)
+    require(data.get('issuer_comparison') == comparison and profile in profiles and target in issuer.FAST_TARGETS
             and data.get('observed_batch_wake_size') == wake and data.get('inflight_limit') == 1536
             and data.get('pacing') == 'tick' and data.get('fetch_ms') == 75 and data.get('issue_fetch_min_bytes') == 32768
             and data.get('requested_sql_cache_limit') == 8192 and data.get('preflight_mode') == 'combined'
@@ -251,6 +252,25 @@ def compare(candidate, reference):
                 raise ValueError(arm['variant'] + ' ' + str(error)) from error
 
 
+def fused_costs(data):
+    result = []
+    for row in data['stages']:
+        if row['rate'] != data['issuer_target'] or not row['qualified']:
+            continue
+        sql = row['sql']
+        commits = sql['mall_coupon:COMMIT:other']['count']
+        statements = sum(value['count'] for value in sql.values())
+        delivered = row['delivered']
+        require(delivered == row['planned'] > 0 and row['audited'] and not row['stop']
+                and not row['failures'] and 0 < commits <= statements, 'Invalid issuer cost sample')
+        result.append(dict(fused=data['issuer_fused'], seconds=row['seconds'], delivered=delivered,
+                           fresh=row['fused_preflight']['fresh'], sql_per_1000=round(1000 * statements / delivered, 3),
+                           commits_per_1000=round(1000 * commits / delivered, 3),
+                           confirmation_p99_ms=row['send_to_confirm_ms']['p99'], tail_ms=row['tail_ms']))
+    require([r['seconds'] for r in result] == [30, 60], 'Incomplete issuer cost comparison')
+    return result
+
+
 def main(phase):
     require(phase in ('before', 'after'), 'Unknown comparison step')
     sha = os.environ['GITHUB_SHA']
@@ -267,6 +287,8 @@ def main(phase):
         reference = json.loads((root / f'claims-reference-{target}.json').read_text(encoding='utf8'))
         check_arm(reference, sha, target, wait, arm, True, control, buckets)
         compare(candidate, reference)
+        if control in issuer.FUSED_CONTROLS:
+            print(json.dumps(fused_costs(candidate) + fused_costs(reference), allow_nan=False))
         print('Verified same-runner issuer comparison', control, arm)
 
 
