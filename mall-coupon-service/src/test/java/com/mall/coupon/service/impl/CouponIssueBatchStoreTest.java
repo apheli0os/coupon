@@ -301,6 +301,20 @@ class CouponIssueBatchStoreTest {
     }
 
     @Test
+    void confirmationWaitSeparatesHeadAcquisitionFromWaitingForAnEntireMergedBatch() {
+        var timers = new CouponIssueMetrics(registry);
+        timers.observeConfirmationWait(true, 3000000L);
+        timers.observeConfirmationWait(true, 4000000L);
+        timers.observeConfirmationWait(false, 11000000L);
+        var leaders = registry.get("mall.coupon.issue.wait").tag("phase", "confirmation_turn").timer();
+        var joined = registry.get("mall.coupon.issue.wait").tag("phase", "confirmation_join").timer();
+        assertEquals(2, leaders.count());
+        assertEquals(7.0, leaders.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS));
+        assertEquals(1, joined.count());
+        assertEquals(11.0, joined.totalTime(java.util.concurrent.TimeUnit.MILLISECONDS));
+    }
+
+    @Test
     void deliveryLookupBindsIdsAndPreservesDeliveredAndPendingRecords() throws Exception {
         assertThrows(IllegalStateException.class, () -> store.deliveryEntries(List.of(61L)));
         mysql();

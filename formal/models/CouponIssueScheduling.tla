@@ -268,7 +268,19 @@ AdmissionWritesRequireGate == [][creators' # creators => gateOwner = "admit"]_va
 ConfirmationWritesRequireGate ==
   [][(delivered' \ delivered) \cap Members(confirmWaiters) # {} =>
        (gateOwner = "confirm" /\ Head(confirmWaiters) \in (delivered' \ delivered))]_vars
+ConfirmationCohorts ==
+  \A width \in 1..Len(confirmWaiters) :
+    LET selected == SubSeq(confirmWaiters, 1, width)
+        leader == {Head(selected)}
+        joined == Members(Tail(selected))
+        pending == Members(SubSeq(confirmWaiters, width + 1, Len(confirmWaiters)))
+    IN /\ leader \cap joined = {}
+       /\ (leader \cup joined) \cap pending = {}
+       /\ leader \cup joined \cup pending = Members(confirmWaiters)
+       /\ Cardinality(joined) = width - 1
+
 ConfirmQueueDepth ==
+  /\ ConfirmationCohorts
   /\ Len(confirmWaiters) = Cardinality(Members(confirmWaiters))
   /\ Len(confirmWaiters) <= Cardinality(running)
   /\ (gateOwner = "confirm" => Head(confirmWaiters) \in running)

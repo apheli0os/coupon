@@ -1311,6 +1311,7 @@ public class CouponIssueLedger {
             }
         }
         var ticket = new ConfirmTicket(ids, userById);
+        long enqueued = System.nanoTime();
         synchronized (confirmLanes) {
             var lane = confirmLanes.get(template);
             if (lane == null) {
@@ -1321,13 +1322,14 @@ public class CouponIssueLedger {
             lane.addLast(ticket);
         }
         ticket.ready.acquireUninterruptibly();
+        long ready = System.nanoTime();
         if (ticket.leader) {
-            long started = System.nanoTime();
             templateGate.run(template, () -> {
-                metrics.observeWait("confirmation_gate", started);
+                metrics.observeWait("confirmation_gate", ready);
                 runConfirmBatch(template, takeConfirmBatch(template));
             });
         }
+        metrics.observeConfirmationWait(ticket.leader, ready - enqueued);
         if (ticket.failure instanceof RuntimeException exception) {
             throw exception;
         }

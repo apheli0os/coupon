@@ -83,6 +83,13 @@ RetryKept == \A i \in Ids :
 DeliveryOrder == \A i \in Ids \ Pending : delivered[i] >= Accepted(i)
 SingleCredit == received = Cardinality(Ids \ Pending)
 WithinCapacity == received <= Total
+JoinedFallbackIsIndividual ==
+    [][(splitQueue # {} /\ splitQueue' # splitQueue) =>
+        /\ splitQueue' \subseteq splitQueue
+        /\ Cardinality(splitQueue \ splitQueue') = 1
+        /\ Pending \ Pending' \subseteq splitQueue \ splitQueue'
+        /\ received' = received + Cardinality(Pending \ Pending')
+        /\ \A i \in splitQueue' : delivered'[i] = delivered[i] /\ retryAt'[i] = retryAt[i]]_vars
 RollbackPreservesState ==
     [][(splitQueue = {} /\ splitQueue' # {}) => UNCHANGED <<delivered, received, retryAt, attempts>>]_vars
 OptimisticCommitAtomicity ==

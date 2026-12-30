@@ -1688,6 +1688,8 @@ class CouponIssueBatchLedgerTest {
             var order = inOrder(fixture.localTemplates, fixture.localIssues);
             order.verify(fixture.localTemplates).incrReceivedBy(17L, 3);
             order.verify(fixture.localIssues).confirm(17L, List.of(2L, 3L, 4L));
+            verify(fixture.localMetrics, times(2)).observeConfirmationWait(eq(true), anyLong());
+            verify(fixture.localMetrics).observeConfirmationWait(eq(false), anyLong());
             verify(fixture.localTx, times(2)).commit(any());
             assertEquals(4, fixture.received);
             assertEquals(0, fixture.target.queuedConfirmations(17L));
