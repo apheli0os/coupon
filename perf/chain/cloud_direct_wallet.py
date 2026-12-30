@@ -20,6 +20,7 @@ PLAN = (('warmup', 10, 30), ('probe', 200, 30), ('probe', 600, 30), ('probe', 10
         ('probe', 1600, 30), ('repeat', 1600, 60))
 CEILING_PLAN = (*PLAN, ('probe', 2000, 30), ('probe', 3000, 30), ('repeat', 3000, 60),
                 ('probe', 4000, 30), ('repeat', 4000, 60))
+STEADY_PLAN = (*CEILING_PLAN[:7], ('repeat', 2000, 60), *CEILING_PLAN[7:])
 ARMS = ('async', 'direct')
 FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
@@ -205,16 +206,30 @@ def connection_summary(writes, index):
     return counts
 
 
+def steady_profile(samples, driver, seconds, servers):
+    start = driver['epoch']
+    elapsed = seconds * 1000
+    if driver['stop']:
+        elapsed = max(max(item[2] for item in driver['samples']),
+                      (driver['stop_at'] or {}).get('observed_ms', 0))
+    end = start + elapsed
+    return dict(observation_epoch=start, observation_duration_ms=elapsed,
+                host_intervals=issuer.host_intervals(samples, start, end, servers),
+                commit_intervals=issuer.commit_intervals(samples, start, end),
+                lock_profile=issuer.lock_profile(samples, start, end))
+
+
 class WalletTrial(issuer.ThreadExperiment):
     def __init__(self, stack, arm):
         arms = selected_arms()
         require(arm in arms, 'Unsupported wallet arm')
-        self.auth = arm if arm in AUTH_ARMS else None
-        self.ceiling = arm == 'ceiling' or self.auth is not None
-        if arm == 'ceiling':
+        self.steady = arm == 'ceiling'
+        self.auth = 'plain' if self.steady else arm if arm in AUTH_ARMS else None
+        self.ceiling = self.steady or self.auth is not None
+        if self.steady:
             require(not lab.SECOND_STACK and os.environ.get('CHECKOUT_SECOND_STACK', 'false') == 'false',
                     'Wallet ceiling requires the first isolated stack')
-        if self.auth:
+        elif self.auth:
             second_stack = arm == arms[1]
             require(lab.SECOND_STACK is second_stack
                     and os.environ.get('CHECKOUT_SECOND_STACK') == str(second_stack).lower(),
@@ -279,6 +294,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_CEILING'] = 'true'
         if self.auth:
             env.update(WALLET_AUTH=self.auth, CHECKOUT_SECOND_STACK=str(lab.SECOND_STACK).lower())
+        if self.steady:
+            env['WALLET_STEADY'] = 'true'
         return env
 
     def invoke(self, *args):
@@ -351,13 +368,20 @@ class WalletTrial(issuer.ThreadExperiment):
         before, timers, queries, _, _ = self.metrics()
         row['admission_before'] = self.admission
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
-        driver = (json.loads(self.issue_session(first, rate, seconds)) if self.ceiling
-                  else self.invoke(first, rate, seconds))
+        if self.steady:
+            driver = json.loads(self.issue_traffic(row, first, rate, seconds))
+        elif self.ceiling:
+            driver = json.loads(self.issue_session(first, rate, seconds))
+        else:
+            driver = self.invoke(first, rate, seconds)
         row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
         recipients = summarize(row, driver, first)
         if self.ceiling:
             row['client_connections'] = connection_summary(row['writes'], index)
+        if self.steady:
+            issuer.verify_client_diagnostics(row, 'array')
+            row.update(steady_profile(self.process_samples, driver, seconds, self.servers.split(',')))
         self.save()
         if row['stop'] or row['failures']:
             time.sleep(3)
@@ -392,7 +416,7 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Existing templates or direct trial default changed')
         self.launch()
         self.probe()
-        plan = CEILING_PLAN if self.ceiling else PLAN
+        plan = STEADY_PLAN if self.steady else CEILING_PLAN if self.ceiling else PLAN
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
             row = self.data['stages'][-1]
@@ -428,12 +452,13 @@ def summary(row):
 
 
 def verify_arm(data, arm):
-    auth = arm if arm in AUTH_ARMS else None
-    ceiling = arm == 'ceiling' or auth is not None
-    if arm == 'ceiling':
-        require(data['second_stack'] is False and data['client_mode'] == 'shared',
+    steady = arm == 'ceiling'
+    auth = 'plain' if steady else arm if arm in AUTH_ARMS else None
+    ceiling = steady or auth is not None
+    if steady:
+        require(data['second_stack'] is False and data['client_mode'] == 'shared' and data['auth'] == auth,
                 'Wrong stack or client mode for wallet ceiling')
-    if auth:
+    elif auth:
         require(data['auth'] == auth and data['client_mode'] == 'shared'
                 and data['second_stack'] is (auth == selected_arms()[1]), 'Wrong stack or client mode for wallet auth')
     require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
@@ -455,7 +480,7 @@ def verify_arm(data, arm):
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
             'Missing durable stack')
     rows = data['stages']
-    plan = CEILING_PLAN if ceiling else PLAN
+    plan = STEADY_PLAN if steady else CEILING_PLAN if ceiling else PLAN
     require(0 < len(rows) <= len(plan), 'Invalid number of cohorts')
     if ceiling and len(rows) < len(plan):
         require(not rows[-1]['qualified'], 'Wallet ceiling stopped before an unqualified cohort')
@@ -471,6 +496,8 @@ def verify_arm(data, arm):
         if ceiling:
             require(row['client_connections'] == connection_summary(row['writes'], index),
                     'Stored wallet session connection counts differ')
+        if steady:
+            issuer.verify_client_diagnostics(row, 'array')
         require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),
                 'Stored admission batch or wait counts differ')
     require(data['passed'] == (len(rows) == len(plan) and all(r['qualified'] for r in rows[1:])),

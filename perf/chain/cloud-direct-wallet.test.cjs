@@ -27,6 +27,20 @@ test('the direct receipt comparison changes only the await flag and keeps the sa
   assert.throws(() => cohort(['803000000', '4000', '60'], base), /invalid_wallet_ceiling/);
 });
 
+test('only the plain single-stack trial inserts a 60-second 2000 cohort before 3000', () => {
+  const env = { WALLET_CEILING: 'true', WALLET_ARM: 'direct', CHECKOUT_SECOND_STACK: 'false',
+    WALLET_AUTH: 'plain', WALLET_STEADY: 'true' };
+  const at = (index, rate, seconds) => [String(800000000 + index * 300000), String(rate), String(seconds)];
+  for (const args of [at(7, 2000, 60), at(8, 3000, 30), at(9, 3000, 60), at(11, 4000, 60)]) {
+    assert.deepEqual(cohort(args, env), args.map(Number));
+  }
+  for (const patch of [{ WALLET_AUTH: 'waiting' }, { WALLET_AUTH: undefined }, { WALLET_ARM: 'async' },
+    { CHECKOUT_SECOND_STACK: 'true' }, { WALLET_STEADY: undefined }]) {
+    assert.throws(() => cohort(at(7, 2000, 60), { ...env, ...patch }), /invalid_wallet_ceiling/);
+  }
+  assert.throws(() => cohort(at(7, 3000, 30), env), /invalid_wallet_ceiling/);
+});
+
 test('only the matching hosted stack and a bounded wallet cohort are accepted', () => {
   const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
     CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true', CHECKOUT_SCALE: 'true', JWT_SECRET: 'test',

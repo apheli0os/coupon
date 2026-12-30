@@ -1,6 +1,6 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { request, credential, setup, close, port, idleSockets } = require('./cloud-checkout.cjs');
-const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts } = require('./cloud-claims.cjs');
+const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts, clientDiagnostics } = require('./cloud-claims.cjs');
 
 const intervals = [25, 50, 100, 200, 400, 800];
 function postPath(template, env = process.env) {
@@ -10,13 +10,16 @@ function postPath(template, env = process.env) {
 
 function sessionAllowed(env) {
   if (env.WALLET_CEILING !== 'true' || env.WALLET_ARM !== 'direct') return false;
+  if (env.WALLET_STEADY !== undefined) {
+    return env.WALLET_STEADY === 'true' && env.WALLET_AUTH === 'plain' && env.CHECKOUT_SECOND_STACK === 'false';
+  }
   if (env.WALLET_AUTH === undefined) return env.CHECKOUT_SECOND_STACK === 'false';
   return ['plain', 'waiting'].includes(env.WALLET_AUTH) && ['true', 'false'].includes(env.CHECKOUT_SECOND_STACK);
 }
 const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
 
 function scope(env, listener) {
-  if ((env.WALLET_AUTH !== undefined && !sessionAllowed(env)) ||
+  if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct'].includes(env.WALLET_ARM) ||
@@ -29,14 +32,17 @@ const ceilingPlan = [
   [2000, 30], [3000, 30], [3000, 60], [4000, 30], [4000, 60]
 ];
 
+const steadyPlan = [...ceilingPlan.slice(0, 7), [2000, 60], ...ceilingPlan.slice(7)];
+
 function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   validate(first, rate, seconds, true);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_CEILING === 'true') {
+    const plan = env.WALLET_STEADY === 'true' ? steadyPlan : ceilingPlan;
     if (!sessionAllowed(env) ||
-        ceilingPlan[index]?.[0] !== rate || ceilingPlan[index]?.[1] !== seconds ||
+        plan[index]?.[0] !== rate || plan[index]?.[1] !== seconds ||
         rate * seconds >= cohortStride) throw new Error('invalid_wallet_ceiling');
     return [first, rate, seconds];
   }
@@ -108,12 +114,25 @@ async function delivered(template, key, token, written, arm, clock, send = reque
 async function measure(args, arm) {
   const [first, rate, seconds] = cohort(args);
   const { template } = await setup(first, rate * seconds, seconds, true);
-  const take = prepareBuyers(first, rate, seconds);
-  const clock = traffic(seconds);
-  const send = (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
-  const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined, true, 'tick', idleSockets);
-  if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
-  return { ...result, template, port, ...clock.counts };
+  const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics('array') : null;
+  try {
+    const preparing = performance.now();
+    const take = prepareBuyers(first, rate, seconds);
+    const prepared = performance.now() - preparing;
+    diagnostics?.prepared();
+    const clock = traffic(seconds);
+    const send = (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
+    const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
+      true, 'tick', idleSockets, diagnostics);
+    if (diagnostics) {
+      result.writes.prepared_buyers = rate * seconds;
+      result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
+    }
+    if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
+    return { ...result, template, port, ...clock.counts };
+  } finally {
+    diagnostics?.close();
+  }
 }
 
 async function probe(arm, create = setup, sign = credential, send = request, pause = wait) {

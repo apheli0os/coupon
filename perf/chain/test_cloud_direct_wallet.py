@@ -246,6 +246,8 @@ class DirectWalletTest(unittest.TestCase):
                 runner.invoke('--probe')
                 self.assertEqual('direct', launch.call_args.args[1]['WALLET_ARM'])
                 self.assertEqual('true', launch.call_args.args[1]['WALLET_CEILING'])
+                self.assertEqual('plain', launch.call_args.args[1]['WALLET_AUTH'])
+                self.assertEqual('true', launch.call_args.args[1]['WALLET_STEADY'])
 
             def measure(index, kind, rate, seconds):
                 passed = 0 < index < 7
@@ -262,9 +264,29 @@ class DirectWalletTest(unittest.TestCase):
                 setup.enter_context(patch.object(runner, 'sql', side_effect=['', '1001\t0\n1002\t0', '1']))
                 stages = setup.enter_context(patch.object(runner, 'measure', side_effect=measure))
                 runner.run()
-            self.assertEqual(list(trial.CEILING_PLAN[:8]), [call.args[1:] for call in stages.call_args_list])
+            self.assertEqual(list(trial.STEADY_PLAN[:8]), [call.args[1:] for call in stages.call_args_list])
+            self.assertEqual(('repeat', 2000, 60), trial.STEADY_PLAN[7])
+            self.assertEqual(trial.CEILING_PLAN, trial.STEADY_PLAN[:7] + trial.STEADY_PLAN[8:])
             self.assertTrue(runner.data['verified_issuance_logs'])
             self.assertFalse(runner.data['passed'])
+
+    def test_steady_profile_keeps_fractional_final_window_after_delay_stop(self):
+        epoch = 100_000
+        driver = dict(epoch=epoch, stop='scheduler', stop_at={'observed_ms': 5490.5},
+                      samples=[(800000000, 5050.25, 5200.3, '1')])
+        locks = dict.fromkeys(trial.issuer.LOCK_FIELDS, 0)
+        locks['wallet'] = 1
+        samples = [(epoch + 5001, {'locks': (locks, 0.25)}),
+                   (epoch + 5490, {'locks': (locks, 0.25)}),
+                   (epoch + 5491, {'locks': (locks, 0.25)})]
+        result = trial.steady_profile(samples, driver, 30, ['0', '1', '2'])
+        self.assertEqual(epoch, result['observation_epoch'])
+        self.assertEqual(5490.5, result['observation_duration_ms'])
+        self.assertEqual([5001, 5490], [row['at_ms'] for row in result['lock_profile']['observations']])
+        driver['stop'] = ''
+        result = trial.steady_profile(samples, driver, 30, ['0', '1', '2'])
+        self.assertEqual(30_000, result['observation_duration_ms'])
+        self.assertEqual(3, result['lock_profile']['samples'])
 
     @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
                 SUITE=trial.CEILING_SUITE, CHECKOUT_SECOND_STACK='false', RUNNER_OS='Linux')
