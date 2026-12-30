@@ -170,6 +170,22 @@ class CouponLocalDispatchTest {
     }
 
     @Test
+    void adjacentMillisecondTemplatesDoNotAllHashToTheSameQueue() {
+        var local = dispatch(4, 2, 2);
+        try {
+            long base = 700_000_000_000L << 22;
+            var slots = new java.util.HashSet<Integer>();
+            for (int i = 0; i < 4; i++) {
+                long id = base + ((long) i << 22);
+                slots.add(local.workerIndex(accepted(i + 1, id, 7, "test").issue()));
+            }
+            assertEquals(4, slots.size());
+        } finally {
+            local.close();
+        }
+    }
+
+    @Test
     void stableTemplateBucketRoutingLetsAnotherWorkerRunWithoutWaiting() throws Exception {
         when(buckets.bucketOf(anyLong())).thenAnswer(call -> Math.floorMod(call.<Long>getArgument(0), 2));
         var first = accepted(1, 44, 30, "A");

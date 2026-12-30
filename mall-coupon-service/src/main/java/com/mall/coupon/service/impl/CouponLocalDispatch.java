@@ -35,6 +35,7 @@ final class CouponLocalDispatch {
     private final CouponIssueMetrics metrics;
     private final ExecutorService workers;
     private final List<ArrayBlockingQueue<Pending>> queues;
+    private final List<Counter> assigned;
     private final int batchSize;
     private final AtomicInteger active = new AtomicInteger();
     private final DistributionSummary batchWidths;
@@ -60,8 +61,10 @@ final class CouponLocalDispatch {
         this.metrics = metrics;
         this.batchSize = batchSize;
         queues = new ArrayList<>(workerCount);
+        assigned = new ArrayList<>(workerCount);
         for (int index = 0; index < workerCount; index++) {
             queues.add(new ArrayBlockingQueue<>(capacity));
+            assigned.add(registry.counter(METER_PREFIX + "assigned", "worker", Integer.toString(index)));
         }
         var names = new AtomicInteger();
         workers = Executors.newFixedThreadPool(workerCount,
@@ -87,8 +90,9 @@ final class CouponLocalDispatch {
         Counter rejected;
         synchronized (this) {
             if (accepting) {
-                var queue = queues.get(workerIndex(decision.issue()));
-                if (queue.offer(new Pending(decision, kafka, System.nanoTime()))) {
+                int worker = workerIndex(decision.issue());
+                if (queues.get(worker).offer(new Pending(decision, kafka, System.nanoTime()))) {
+                    count(assigned.get(worker), 1);
                     return true;
                 }
                 rejected = fullFallbacks;
@@ -101,7 +105,9 @@ final class CouponLocalDispatch {
     }
 
     int workerIndex(CouponIssue row) {
-        return Math.floorMod(Long.hashCode(row.templateId()) + buckets.bucketOf(row.userId()), queues.size());
+        int hash = Long.hashCode(row.templateId());
+        int mixed = hash ^ hash >>> 22 ^ hash >>> 16;
+        return Math.floorMod((long) mixed + buckets.bucketOf(row.userId()), queues.size());
     }
 
     private int depth() {

@@ -50,7 +50,7 @@ class IssuanceProfileTest(unittest.TestCase):
                    delta=dict(accepted=count, delivered=count, retry=0, dispatch_failed=0, cleanup_failed=0,
                               recovery_error=0, admission_overflow=0, admission_timeout=0, sentinel_rejected=0,
                               conflict=0, shard_failed=0, local_batch_sum=count, kafka_fetch_sum=0,
-                              local_fallback_full=0))
+                              local_fallback_full=0, worker_0=count, worker_1=0, worker_2=0, worker_3=0))
         self.assertTrue(qualified(row, True))
         self.assertFalse(qualified(row, False))
         for patch in [dict(events_reconciled=False), dict(observer_errors=1), dict(delay_ms=101),
@@ -60,6 +60,9 @@ class IssuanceProfileTest(unittest.TestCase):
         row['past_window_writes'] = 1
         self.assertFalse(qualified(row, True))
         row['past_window_writes'] = 0
+        row['delta']['worker_0'] -= 1
+        self.assertFalse(qualified(row, True))
+        row['delta']['worker_0'] += 1
         row['delta']['local_fallback_full'] = 1
         self.assertFalse(qualified(row, True))
         row['delta']['local_fallback_full'] = 0

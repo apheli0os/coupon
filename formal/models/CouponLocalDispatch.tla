@@ -4,7 +4,10 @@ EXTENDS Naturals, FiniteSets, Sequences
 CONSTANTS Capacity, BatchSize
 Claims == 1..3
 Workers == 1..2
-Lane(c) == IF c = 3 THEN 2 ELSE 1
+Bucket(c) == IF c = 3 THEN 1 ELSE 0
+Worker(templateOffset, b) == 1 + (templateOffset + b) % Cardinality(Workers)
+Lane(c) == Worker(0, Bucket(c))
+ASSUME \A t \in 0..1 : {Worker(t, b) : b \in 0..1} = Workers
 Members(s) == {s[i] : i \in DOMAIN s}
 VARIABLES capacity, mode, accepted, handoff, queue, active, kafka, recovery, wallet, confirmed, credits
 vars == <<capacity, mode, accepted, handoff, queue, active, kafka, recovery, wallet, confirmed, credits>>

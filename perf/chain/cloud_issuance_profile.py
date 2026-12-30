@@ -89,6 +89,8 @@ def counters(payload, local):
         if local:
             values[f'local_batch_{key}'] = metric(payload, LOCAL_PREFIX + 'batch_' + key)
     if local:
+        for worker in range(4):
+            values[f'worker_{worker}'] = metric(payload, LOCAL_PREFIX + 'assigned_total', f'worker="{worker}"')
         for stage in ('decode', 'delivery', 'shutdown'):
             values['local_failure_' + stage] = metric(payload, LOCAL_PREFIX + 'failures_total', f'stage="{stage}"')
         for reason in ('full', 'stopping'):
@@ -147,7 +149,9 @@ def qualified(row, local):
     if any(stats[key] for key in stats if key.startswith(('local_failure_', 'local_fallback_'))):
         return False
     if local:
-        return stats['local_batch_sum'] == delivered and stats['kafka_fetch_sum'] == row['kafka_produced'] == 0
+        routed = [stats[f'worker_{worker}'] for worker in range(4)]
+        return (sum(routed) == stats['local_batch_sum'] == delivered
+                and stats['kafka_fetch_sum'] == row['kafka_produced'] == 0)
     return stats['kafka_fetch_sum'] >= delivered and row['kafka_produced'] >= delivered
 
 
