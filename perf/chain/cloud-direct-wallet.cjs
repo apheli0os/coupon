@@ -1,6 +1,6 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { request, credential, setup, close, port, idleSockets } = require('./cloud-checkout.cjs');
-const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride } = require('./cloud-claims.cjs');
+const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts } = require('./cloud-claims.cjs');
 
 const intervals = [25, 50, 100, 200, 400, 800];
 const postPath = template => '/api/coupon/claim/' + template + '/requests?receiptVersion=2&awaitDelivery=true';
@@ -134,10 +134,38 @@ async function probe(arm, create = setup, sign = credential, send = request, pau
   return { template, buyer, claimId, same_key: true, limit: true, replay: true, isolated: true, revocation };
 }
 
+async function runSession(lines, publish, env = process.env, run = measure) {
+  if (env.WALLET_CEILING !== 'true' || env.WALLET_ARM !== 'direct' || env.CHECKOUT_SECOND_STACK !== 'false') {
+    throw new Error('invalid_wallet_session');
+  }
+  let stopped = false;
+  await cohorts(lines, async (first, rate, seconds) => {
+    if (stopped) throw new Error('wallet_session_stopped');
+    const args = [first, rate, seconds].map(String);
+    cohort(args, env);
+    const result = await run(args, env.WALLET_ARM);
+    stopped = Boolean(result.stop) || Object.keys(result.failures).length > 0;
+    return result;
+  }, publish);
+}
+
 async function main() {
   scope(process.env, port);
   const arm = process.env.WALLET_ARM;
   const args = process.argv.slice(2);
+  if (args.length === 1 && args[0] === '--session') {
+    const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+    try {
+      await runSession(input, async result => {
+        if (!process.stdout.write(JSON.stringify(result) + '\n')) {
+          await require('node:events').once(process.stdout, 'drain');
+        }
+      });
+    } finally {
+      input.close();
+    }
+    return;
+  }
   const result = args.length === 1 && args[0] === '--probe' ? await probe(arm) : await measure(args, arm);
   process.stdout.write(JSON.stringify(result));
 }
@@ -147,4 +175,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { scope, cohort, traffic, delivered, probe };
+module.exports = { scope, cohort, traffic, delivered, probe, runSession };

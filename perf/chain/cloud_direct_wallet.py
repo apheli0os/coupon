@@ -3,6 +3,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 from contextlib import ExitStack
@@ -184,6 +185,16 @@ def admission_summary(row, collected):
                 waits_per_admission_batch=round(waits / batches, 3) if batches else None)
 
 
+def connection_summary(writes, index):
+    require(type(writes.get('cohort')) is int and writes['cohort'] == index,
+            'Unexpected wallet session cohort')
+    counts = {f'idle_{phase}': writes.get(f'idle_{phase}') for phase in ('before', 'after')}
+    counts.update({key: writes.get('connections', {}).get(key, {}).get('count') for key in ('fresh', 'reused')})
+    require(all(type(n) is int and n >= 0 for n in counts.values())
+            and counts['fresh'] + counts['reused'] == writes['observed'], 'Invalid wallet session connection evidence')
+    return counts
+
+
 class WalletTrial(issuer.ThreadExperiment):
     def __init__(self, stack, arm):
         require(arm in selected_arms(), 'Unsupported wallet arm')
@@ -205,6 +216,8 @@ class WalletTrial(issuer.ThreadExperiment):
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
                          reconcile_initial_ms=3600000, receipt_clock='client_delivered')
+        if self.ceiling:
+            self.data['client_mode'] = 'shared'
 
     def save(self):
         OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -240,14 +253,30 @@ class WalletTrial(issuer.ThreadExperiment):
                 require(metric is None, 'Direct wallet active in async control')
         return counts
 
-    def invoke(self, *args):
-        lab.check_host()
+    def client_environment(self):
         env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'],
                                                WALLET_ARM='direct' if self.direct else 'async')
         if self.ceiling:
             env['WALLET_CEILING'] = 'true'
+        return env
+
+    def invoke(self, *args):
+        lab.check_host()
         return json.loads(lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs',
-                                       *map(str, args)], env, timeout=110))
+                                       *map(str, args)], self.client_environment(), timeout=110))
+
+    def issue_session(self, first, rate, seconds):
+        require(self.ceiling, 'Wallet session requires the ceiling trial')
+        if self.generator is None:
+            lab.check_host()
+            command = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs', '--session']
+            self.generator = self.stack.enter_context(subprocess.Popen(
+                command, env=self.client_environment(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
+            self.stack.callback(issuer.stop_client, self.generator)
+        result = super().issue_session(first, rate, seconds)
+        require(self.generator.poll() is None, 'Wallet session exited after its cohort')
+        return result
 
     def verify_template(self, raw_id, total, expected, first, launched, drained=False):
         template = identity(raw_id)
@@ -299,10 +328,13 @@ class WalletTrial(issuer.ThreadExperiment):
         before, timers, queries, _, _ = self.metrics()
         row['admission_before'] = self.admission
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
-        driver = self.invoke(first, rate, seconds)
+        driver = (json.loads(self.issue_session(first, rate, seconds)) if self.ceiling
+                  else self.invoke(first, rate, seconds))
         row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
         recipients = summarize(row, driver, first)
+        if self.ceiling:
+            row['client_connections'] = connection_summary(row['writes'], index)
         self.save()
         if row['stop'] or row['failures']:
             time.sleep(3)
@@ -361,6 +393,8 @@ def summary(row):
               'wallet_inserts', 'commits_per_1000', 'tracked_sql', 'qualified')
     result = {k: row[k] for k in subset}
     result.update(admission_summary(row, False))
+    if 'client_connections' in row:
+        result['client_connections'] = row['client_connections']
     result['row_lock_ms'] = row['delta']['Innodb_row_lock_time']
     return result
 
@@ -368,7 +402,8 @@ def summary(row):
 def verify_arm(data, arm):
     ceiling = arm == 'ceiling'
     if ceiling:
-        require(data['second_stack'] is False, 'Wrong stack for wallet ceiling')
+        require(data['second_stack'] is False and data['client_mode'] == 'shared',
+                'Wrong stack or client mode for wallet ceiling')
     require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
             and data['observed_collect_first'] is (arm == 'collected')
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
@@ -396,6 +431,9 @@ def verify_arm(data, arm):
                      (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
                 'Unverified, malformed or extra measurement after pressure')
         verify_measurements(row, arm != 'async')
+        if ceiling:
+            require(row['client_connections'] == connection_summary(row['writes'], index),
+                    'Stored wallet session connection counts differ')
         require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),
                 'Stored admission batch or wait counts differ')
     require(data['passed'] == (len(rows) == len(plan) and all(r['qualified'] for r in rows[1:])),

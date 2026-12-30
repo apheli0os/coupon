@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { scope, cohort, traffic, delivered, probe } = require('./cloud-direct-wallet.cjs');
+const { scope, cohort, traffic, delivered, probe, runSession } = require('./cloud-direct-wallet.cjs');
 const { drive } = require('./cloud-claims.cjs');
 
 const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, userCouponId: id });
@@ -35,6 +35,23 @@ test('the extended direct-only schedule is bounded and binds the rate to its coh
   for (const args of ['800000000 4000 60', '803300000 4000 60', '803000000 4500 60', '802400000 3000 30']) {
     assert.throws(() => cohort(args.split(' '), env));
   }
+});
+
+test('a shared client retains independent identities and reports live pool samples per cohort', async () => {
+  const env = { WALLET_CEILING: 'true', WALLET_ARM: 'direct', CHECKOUT_SECOND_STACK: 'false' };
+  const lines = ['800000000 10 30', '800300000 200 30'];
+  const samples = [];
+  const run = async (args, arm) => ({ args, arm, writes: {}, stop: '', failures: {} });
+  await runSession(lines, result => samples.push(result), env, run);
+  assert.deepEqual(samples.map(x => x.args.join(' ')), lines);
+  assert.deepEqual(samples.map(x => x.writes.cohort), [0, 1]);
+  assert.ok(samples.every(x => x.arm === 'direct' && x.writes.idle_before >= 0 && x.writes.idle_after >= 0));
+  for (const patch of [{ WALLET_CEILING: 'false' }, { WALLET_ARM: 'async' }, { CHECKOUT_SECOND_STACK: 'true' }]) {
+    await assert.rejects(runSession(lines, noWait, { ...env, ...patch }, run), /invalid_wallet_session/);
+  }
+  await assert.rejects(runSession([lines[1]], noWait, env, run), /unexpected_cohort_order/);
+  await assert.rejects(runSession([lines[0], '800300000 4000 60'], noWait, env, run), /invalid_wallet_ceiling/);
+  await assert.rejects(runSession(lines, noWait, env, async () => ({ writes: {}, stop: 'scheduler' })), /wallet_session_stopped/);
 });
 
 test('both arms stop the buyer clock at a delivered receipt and count one POST', async () => {

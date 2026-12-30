@@ -1,6 +1,7 @@
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from io import BytesIO
+from unittest.mock import MagicMock, patch
 
 import cloud_direct_wallet as trial
 
@@ -182,6 +183,7 @@ class DirectWalletTest(unittest.TestCase):
                     trial.WalletTrial(stack, 'ceiling')
             runner = trial.WalletTrial(stack, 'ceiling')
             self.assertEqual('wallet-direct', runner.data['variant'])
+            self.assertEqual('shared', runner.data['client_mode'])
             self.assertTrue(runner.direct)
             self.assertFalse(runner.collected)
             with patch.object(runner, 'driver_environment', return_value={}), \
@@ -209,3 +211,39 @@ class DirectWalletTest(unittest.TestCase):
             self.assertEqual(list(trial.CEILING_PLAN[:8]), [call.args[1:] for call in stages.call_args_list])
             self.assertTrue(runner.data['verified_issuance_logs'])
             self.assertFalse(runner.data['passed'])
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                SUITE=trial.CEILING_SUITE, CHECKOUT_SECOND_STACK='false', RUNNER_OS='Linux')
+    @patch.object(trial.lab, 'SECOND_STACK', False)
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_ceiling_reuses_one_session_with_original_cohort_protocol(self, boot, affinity):
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+        process.stdin = BytesIO()
+        with patch.object(trial.subprocess, 'Popen', return_value=process) as launch, \
+             patch.object(trial.issuer, 'receive_cohort', side_effect=['{"cohort":0}\n', '{"cohort":1}\n']), \
+             patch.object(trial.issuer, 'stop_client') as stop, patch.object(trial.lab, 'check_host'):
+            with ExitStack() as stack:
+                runner = trial.WalletTrial(stack, 'ceiling')
+                with patch.object(runner, 'driver_environment', return_value={}):
+                    self.assertEqual('{"cohort":0}\n', runner.issue_session(800000000, 10, 30))
+                    self.assertEqual('{"cohort":1}\n', runner.issue_session(800300000, 200, 30))
+                    self.assertEqual(b'800000000 10 30\n800300000 200 30\n', process.stdin.getvalue())
+                    self.assertEqual(['perf/chain/cloud-direct-wallet.cjs', '--session'], launch.call_args.args[0][-2:])
+                    self.assertEqual(1, launch.call_count)
+                    process.poll.return_value = 0
+                    with self.assertRaisesRegex(RuntimeError, 'exited between cohorts'):
+                        runner.issue_session(800600000, 600, 30)
+            stop.assert_called_once_with(process)
+
+    def test_session_connection_summary_rejects_out_of_order_and_unreconciled_frames(self):
+        writes = dict(cohort=2, idle_before=9, idle_after=11, observed=30,
+                      connections=dict(fresh=dict(count=12), reused=dict(count=18)))
+        self.assertEqual(dict(idle_before=9, idle_after=11, fresh=12, reused=18), trial.connection_summary(writes, 2))
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected wallet session cohort'):
+            trial.connection_summary(writes, 1)
+        for invalid in (dict(idle_before=-1), dict(idle_after=True), dict(observed=29)):
+            with patch.dict(writes, invalid), self.assertRaisesRegex(RuntimeError, 'Invalid wallet session'):
+                trial.connection_summary(writes, 2)
