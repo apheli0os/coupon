@@ -409,8 +409,9 @@ def configure_target(runner, target, wait):
             runner.data['issuer_fused'] = (comparison == 'striped-fused') != lab.SECOND_STACK
         if comparison == 'striped-buffer':
             runner.data['issuer_buyer_storage'] = 'array' if lab.SECOND_STACK else 'buffer'
-        if comparison == 'striped-keepalive':
-            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK else 10000
+        narrow_fused = comparison in FUSED_CONTROLS and runner.servlet_limit == 128
+        if comparison == 'striped-keepalive' or narrow_fused:
+            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK and not narrow_fused else 10000
             runner.data['keep_alive_probe'] = dict(available=False, reason='not_sampled')
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2

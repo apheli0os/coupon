@@ -352,6 +352,8 @@ class ThreadComparisonTest(unittest.TestCase):
                     driver.configure_target(runner, 2000, 12)
                     self.assertIs(runner.data['issuer_fused'], (control == 'striped-fused') != reference)
                     self.assertEqual(runner.data['batch_wake_size'], 8)
+                    self.assertEqual(runner.data['issuer_keep_alive_requests'], 10000)
+                    self.assertFalse(runner.data['keep_alive_probe']['available'])
                     for batch, limit in ((128, 256), (64, 129)):
                         runner.direct_batch, runner.servlet_limit = batch, limit
                         with self.assertRaises(RuntimeError):

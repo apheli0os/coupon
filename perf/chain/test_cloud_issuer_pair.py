@@ -272,7 +272,14 @@ class IssuerPairTest(unittest.TestCase):
                 narrow['servlet_limit'] = 128
                 for row in narrow['stages']:
                     row['admission_before']['threads'] = row['admission_after']['threads'] = 128
-                check_arm(narrow, self.sha, 2250, 12, '64x128', second, comparison, 2)
+                narrow_args = self.sha, 2250, 12, '64x128', second, comparison, 2
+                with self.assertRaisesRegex(ValueError, 'keep-alive'):
+                    check_arm(narrow, *narrow_args)
+                narrow.update(issuer_keep_alive_requests=10000, observed_keep_alive_requests=10000,
+                              keep_alive_probe=dict(available=True, port=24181 if second else 23181, requests=10000))
+                check_arm(narrow, *narrow_args)
+                with patch.dict(narrow, observed_keep_alive_requests=100), self.assertRaisesRegex(ValueError, 'keep-alive'):
+                    check_arm(narrow, *narrow_args)
                 with self.assertRaises(ValueError):
                     check_arm(narrow, *args)
                 narrow['stages'][-1]['admission_after']['threads'] = 256

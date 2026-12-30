@@ -97,8 +97,9 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     else:
         require('issuer_buyer_storage' not in data and all('client_diagnostics' not in row.get('writes', {})
                 for row in data['stages']), 'Unexpected buyer storage experiment')
-    if comparison == 'striped-keepalive':
-        limit = 100 if reference else 10000
+    narrow_fused = comparison in issuer.FUSED_CONTROLS and profile == '64x128'
+    if comparison == 'striped-keepalive' or narrow_fused:
+        limit = 100 if reference and not narrow_fused else 10000
         require(data.get('issuer_keep_alive_requests') == data.get('observed_keep_alive_requests') == limit
                 and data.get('keep_alive_probe') == dict(available=True, port=24181 if reference else 23181, requests=limit),
                 'Missing measured Tomcat keep-alive limit')
