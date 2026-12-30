@@ -20,6 +20,9 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -46,7 +49,7 @@ class CouponReceiptDispatchTest {
     private final CouponIssueRequests requests = new CouponIssueRequests(mock(), mock(), mock(), mock(), mock(), batcher);
 
     @Test
-    void readyReceiptUsesOneSubmissionWithOrWithoutAsyncDispatch() throws Exception {
+    void readyReceiptAuthenticatesAndSubmitsOnceInBothModes() throws Exception {
         var issue = new CouponIssue(7, 41, 23, null, "action", 1, "{}", "test", 0, true);
         when(batcher.accept(eq(41L), eq(23L), eq("action"), any()))
                 .thenReturn(new CouponIssueLedger.Acceptance(issue, false));
@@ -54,7 +57,7 @@ class CouponReceiptDispatchTest {
 
         var meters = new SimpleMeterRegistry();
         try {
-            var mvc = mvc(meters);
+            var mvc = mvc(new CouponDeliverySignals(meters, 2, 5000L));
             var ordinary = mvc.perform(post(PATH).header("Idempotency-Key", "action").header(JwtUtil.HEADER, AUTHORIZATION))
                     .andExpect(request().asyncNotStarted());
             expectDelivered(ordinary);
@@ -65,18 +68,68 @@ class CouponReceiptDispatchTest {
 
             var awaiting = mvc.perform(post(PATH).header("Idempotency-Key", "action").header(JwtUtil.HEADER, AUTHORIZATION)
                             .param("awaitDelivery", "true"))
-                    .andExpect(request().asyncStarted()).andReturn();
-            assertEquals(DispatcherType.REQUEST, awaiting.getRequest().getDispatcherType());
+                    .andExpect(request().asyncNotStarted());
+            expectDelivered(awaiting);
+            assertEquals(DispatcherType.REQUEST, awaiting.andReturn().getRequest().getDispatcherType());
             verify(jwt, times(2)).parseClaims(AUTHORIZATION);
             verify(redis, times(2)).hasKey(BLACKLIST_KEY);
             verify(batcher, times(2)).accept(eq(41L), eq(23L), eq("action"), any());
+            assertEquals(1, meters.get("mall.coupon.issue.receipt").tag("outcome", "direct").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
 
+    @Test
+    void pendingReceiptAuthenticatesAgainOnDispatchWithoutResubmitting() throws Exception {
+        var pending = new CouponIssue(7, 41, 23, null, "action", 1, "{}", "test", 0, false);
+        when(batcher.accept(eq(41L), eq(23L), eq("action"), any()))
+                .thenReturn(new CouponIssueLedger.Acceptance(pending, false));
+        when(redis.hasKey(BLACKLIST_KEY)).thenReturn(false);
+
+        var meters = new SimpleMeterRegistry();
+        try {
+            var signals = new CouponDeliverySignals(meters, 2, 5000L);
+            var mvc = mvc(signals);
+            var awaiting = mvc.perform(post(PATH).header("Idempotency-Key", "action").header(JwtUtil.HEADER, AUTHORIZATION)
+                            .param("awaitDelivery", "true"))
+                    .andExpect(request().asyncStarted()).andReturn();
+            assertEquals(DispatcherType.REQUEST, awaiting.getRequest().getDispatcherType());
+            verify(jwt).parseClaims(AUTHORIZATION);
+            verify(redis).hasKey(BLACKLIST_KEY);
+            verify(batcher).accept(eq(41L), eq(23L), eq("action"), any());
+
+            signals.afterConfirmation(List.of(pending), 1);
             var dispatched = mvc.perform(asyncDispatch(awaiting));
             expectDelivered(dispatched);
             assertEquals(DispatcherType.ASYNC, dispatched.andReturn().getRequest().getDispatcherType());
-            verify(jwt, times(3)).parseClaims(AUTHORIZATION);
-            verify(redis, times(3)).hasKey(BLACKLIST_KEY);
-            verify(batcher, times(2)).accept(eq(41L), eq(23L), eq("action"), any());
+            verify(jwt, times(2)).parseClaims(AUTHORIZATION);
+            verify(redis, times(2)).hasKey(BLACKLIST_KEY);
+            verify(batcher).accept(eq(41L), eq(23L), eq("action"), any());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void readyAsynchronousAdmissionStillAuthenticatesAgainOnDispatch() throws Exception {
+        var delivered = new CouponIssue(7, 41, 23, null, "action", 1, "{}", "test", 0, true);
+        when(batcher.asynchronous()).thenReturn(true);
+        when(batcher.submit(eq(41L), eq(23L), eq("action"), any()))
+                .thenReturn(CompletableFuture.completedFuture(new CouponIssueLedger.Acceptance(delivered, false)));
+        when(redis.hasKey(BLACKLIST_KEY)).thenReturn(false);
+
+        var meters = new SimpleMeterRegistry();
+        try {
+            var mvc = mvc(new CouponDeliverySignals(meters, 2, 5000L));
+            var awaiting = mvc.perform(post(PATH).header("Idempotency-Key", "action").header(JwtUtil.HEADER, AUTHORIZATION)
+                            .param("awaitDelivery", "true"))
+                    .andExpect(request().asyncStarted()).andReturn();
+            verify(redis).hasKey(BLACKLIST_KEY);
+            expectDelivered(mvc.perform(asyncDispatch(awaiting)));
+            verify(jwt, times(2)).parseClaims(AUTHORIZATION);
+            verify(redis, times(2)).hasKey(BLACKLIST_KEY);
+            verify(batcher).submit(eq(41L), eq(23L), eq("action"), any());
         } finally {
             meters.close();
         }
@@ -87,7 +140,7 @@ class CouponReceiptDispatchTest {
         when(redis.hasKey(BLACKLIST_KEY)).thenReturn(true);
         var meters = new SimpleMeterRegistry();
         try {
-            var mvc = mvc(meters);
+            var mvc = mvc(new CouponDeliverySignals(meters, 2, 5000L));
             mvc.perform(post(PATH).header("Idempotency-Key", "action").header(JwtUtil.HEADER, AUTHORIZATION))
                     .andExpect(status().isUnauthorized())
                     .andExpect(jsonPath("$.code").value(401));
@@ -101,7 +154,7 @@ class CouponReceiptDispatchTest {
         verifyNoInteractions(batcher);
     }
 
-    private MockMvc mvc(SimpleMeterRegistry meters) {
+    private MockMvc mvc(CouponDeliverySignals signals) {
         Claims claims = mock();
         when(claims.get("userId")).thenReturn(23L);
         when(claims.getId()).thenReturn("receipt-test");
@@ -110,7 +163,7 @@ class CouponReceiptDispatchTest {
         when(provider.getIfAvailable()).thenReturn(redis);
         var internalKey = new InternalServiceKey("service-test-key", new MockEnvironment());
         return MockMvcBuilders.standaloneSetup(new CouponController(mock(CouponService.class), requests),
-                        new CouponDeliveryController(requests, new CouponDeliverySignals(meters, 2, 5000L)))
+                        new CouponDeliveryController(requests, signals))
                 .defaultRequest(post("/").accept("application/json"))
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .addInterceptors(new UserContextInterceptor(jwt, internalKey, provider))

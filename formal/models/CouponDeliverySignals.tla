@@ -18,6 +18,12 @@ AdmissionComplete ==
   /\ response' \in {"none", "refused"}
   /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
 
+InlineReceipt ==
+  /\ response = "none"
+  /\ call \in {Owner(id) : id \in confirmed}
+  /\ response' = "inline"
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
 ObserveConfirmed ==
   /\ response = "none" /\ call \in sent
   /\ response' = "delivered" /\ waiting' = {} /\ budget' = 0
@@ -69,7 +75,7 @@ LoseNotification ==
   /\ UNCHANGED <<deadline, wallet, confirmed, response, waiting, call, admission, budget>>
 
 Next ==
-  \/ AdmissionComplete \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ AdmissionComplete \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
   \/ \E available \in BOOLEAN : ObserveSignal(available)
   \/ SignalDeadline
   \/ \E id \in Items : Materialize(id)
@@ -80,6 +86,16 @@ AfterCommitOnly ==
   /\ confirmed \subseteq wallet
   /\ sent \subseteq {Owner(id) : id \in confirmed}
   /\ (response = "delivered" => call \in {Owner(id) : id \in confirmed})
+InlineReceiptSafety ==
+  response = "inline" =>
+    /\ waiting = {} /\ budget = 0
+    /\ call \in {Owner(id) : id \in confirmed \cap wallet}
+InlineDoesNotWake == [][
+  /\ (response # "inline" /\ response' = "inline" =>
+        /\ response = "none"
+        /\ UNCHANGED <<wallet, confirmed, waiting, sent, call, admission, budget>>)
+  /\ (response = "inline" => response' = "inline")
+]_vars
 ObserveAfterAdmission == [][
   /\ (response # "pending" /\ response' = "pending" => response = "none")
   /\ (response # "signal" /\ response' = "signal" => response = "readPending" /\ admission < 120)

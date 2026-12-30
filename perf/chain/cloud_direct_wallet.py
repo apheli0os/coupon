@@ -141,11 +141,11 @@ def verify_auth(delta, lo, hi):
             'Missing authentication or revocation checks')
 
 
-def verify_probe_auth(delta, auth):
-    verify_auth(delta, 28, 28 if auth == 'plain' else 32)
+def verify_probe_auth(delta, direct):
+    verify_auth(delta, 28, 28 if direct else 32)
 
 
-def verify_measurements(row, direct, auth=None):
+def verify_measurements(row, direct):
     delta = row['delta']
     n = row['wallet_rows']
     require(delta['accepted'] == delta['delivered'] == n
@@ -155,7 +155,7 @@ def verify_measurements(row, direct, auth=None):
     claims.verify_wakes(delta)
     if not row['failures']:
         posts = row['launched']
-        verify_auth(delta, 2 * posts if auth == 'waiting' else posts, posts if auth == 'plain' else 2 * posts)
+        verify_auth(delta, posts, posts if direct else 2 * posts)
         require(delta['admission_sum'] == n and 0 < delta['admission_count'] <= n <= 64 * delta['admission_count']
                 and not delta['admission_timeout'], 'Admission batches lost requests')
     if direct:
@@ -353,7 +353,7 @@ class WalletTrial(issuer.ThreadExperiment):
         tokens = self.verify_template(revoked['template'], 16, expected, issuer.REVOCATION_FIRST, 16)
         after = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
         delta = {k: v - before[k] for k, v in after.items()}
-        verify_probe_auth(delta, self.auth)
+        verify_probe_auth(delta, self.direct)
         require(tokens['wallet_rows'] == 8 and replay['wallet_rows'] == 1, 'Rejected buyers acquired vouchers')
         self.data['probe'] = dict(replay=replay, revocation=tokens, checks=delta['jwt_checks'], denied=8, denied_replays=8)
         if self.auth:
@@ -393,7 +393,7 @@ class WalletTrial(issuer.ThreadExperiment):
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(queries, final)
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
-        verify_measurements(row, self.direct, self.auth)
+        verify_measurements(row, self.direct)
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -473,7 +473,7 @@ def verify_arm(data, arm):
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
     if auth:
-        verify_probe_auth(data['probe']['auth_delta'], auth)
+        verify_probe_auth(data['probe']['auth_delta'], True)
         require(data['probe']['checks'] == data['probe']['auth_delta']['jwt_checks'], 'Stored probe checks differ')
     durability = data['durability']
     require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4) and durability['redis'] == 'AOF everysec'
@@ -490,7 +490,7 @@ def verify_arm(data, arm):
                 and (row['qualified'] or index + 1 == len(rows) or
                      (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm != 'async', auth)
+        verify_measurements(row, arm != 'async')
         if auth:
             require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
         if ceiling:

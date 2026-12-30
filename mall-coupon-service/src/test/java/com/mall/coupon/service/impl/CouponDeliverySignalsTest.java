@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.mall.common.R;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.coupon.controller.CouponAsyncAdmissionController;
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -211,9 +213,8 @@ class CouponDeliverySignalsTest {
             signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
             return pending;
         });
-        var reply = controller.request(41, "2", "fast").toCompletableFuture();
-        assertTrue(reply.isDone());
-        assertEquals(delivered, reply.getNow(null).getData());
+        var reply = assertInstanceOf(R.class, controller.request(41, "2", "fast"));
+        assertEquals(delivered, reply.getData());
         assertEquals(1, observed(meters, "early"));
         assertEquals(0, waiting());
     }

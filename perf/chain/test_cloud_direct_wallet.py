@@ -196,7 +196,7 @@ class DirectWalletTest(unittest.TestCase):
                         options.append(runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon']))
             self.assertEqual(*options)
 
-    def test_auth_modes_require_path_specific_checks_for_measurements_and_probe(self):
+    def test_each_synchronous_receipt_requires_one_check_even_with_the_wait_flag(self):
         def counters(checks):
             return dict(auth_calls=checks, auth_checks=checks, auth_keys=checks, jwt_checks=checks)
 
@@ -208,17 +208,18 @@ class DirectWalletTest(unittest.TestCase):
         deltas.update(accepted=10, delivered=10, admission_sum=10, admission_count=1, direct_rows=10, direct_batches=1)
         sql = {'mall_coupon:INSERT:user_coupon': {'count': 1}, 'mall_coupon:COMMIT:other': {'count': 1}}
         with patch.object(trial.claims, 'verify_wakes'):
-            for auth, checks, other in (('plain', 10, 20), ('waiting', 20, 10)):
-                row = dict(delta=deltas | counters(checks), launched=10, wallet_rows=10, sql=sql,
-                           pending=0, polls=0, failures={})
-                trial.verify_measurements(row, True, auth)
+            row = dict(delta=deltas | counters(10), launched=10, wallet_rows=10, sql=sql,
+                       pending=0, polls=0, failures={})
+            trial.verify_measurements(row, True)
+            for other in (20, 9, 0):
                 row['delta'].update(counters(other))
                 with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
-                    trial.verify_measurements(row, True, auth)
-        trial.verify_probe_auth(counters(28), 'plain')
-        trial.verify_probe_auth(counters(32), 'waiting')
-        with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
-            trial.verify_probe_auth(counters(29), 'plain')
+                    trial.verify_measurements(row, True)
+        trial.verify_probe_auth(counters(28), True)
+        trial.verify_probe_auth(counters(31), False)
+        for invalid in (27, 29, 31):
+            with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
+                trial.verify_probe_auth(counters(invalid), True)
 
     @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
                 SUITE=trial.CEILING_SUITE, CHECKOUT_SECOND_STACK='false', RUNNER_OS='Linux')
