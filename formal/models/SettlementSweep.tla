@@ -33,6 +33,34 @@ GuardedAtomicity ==
            /\ (result.retry => result.used = {} /\ result.evicted = {})
            /\ (outcome # "ack" => ~result.retry /\ result.evicted = {})
 ASSUME GuardedAtomicity
+
+GroupLock(keys, eligible, fresh, unchangedWallet, liveAtDb, liveAtApp, outcome) ==
+    LET inserted == IF eligible /\ keys \subseteq fresh THEN keys ELSE {}
+        current == inserted \cap unchangedWallet
+        marked == IF current = inserted THEN current \cap liveAtDb \cap liveAtApp ELSE {}
+        full == Cardinality(marked) = Cardinality(keys)
+        commit == full /\ outcome \in {"ack", "lostCommitAck", "cacheFailure"}
+    IN [ledger |-> IF commit THEN inserted ELSE {},
+        wallet |-> IF commit THEN marked ELSE {},
+        returned |-> IF commit /\ outcome = "ack" THEN keys ELSE {},
+        fallback |-> ~full /\ outcome = "ack"]
+
+GroupLockSafety ==
+    LET keys == {1, 2}
+    IN \A eligible \in BOOLEAN, fresh, stable, dbLive, appLive \in SUBSET keys,
+          outcome \in {"ack", "lostCommitAck", "rollbackError", "sqlError", "cacheFailure"} :
+        LET result == GroupLock(keys, eligible, fresh, stable, dbLive, appLive, outcome)
+            valid == eligible /\ keys \subseteq (fresh \cap stable \cap dbLive \cap appLive)
+        IN /\ result.ledger = result.wallet
+           /\ result.ledger \in {{}, keys}
+           /\ (result.wallet # {} => valid)
+           /\ (result.returned = keys <=> valid /\ outcome = "ack")
+           /\ (result.fallback <=> ~valid /\ outcome = "ack")
+           /\ (result.fallback => result.ledger = {} /\ result.returned = {})
+           /\ (outcome # "ack" => ~result.fallback /\ result.returned = {})
+           /\ (valid /\ outcome \in {"lostCommitAck", "cacheFailure"} => result.wallet = keys)
+ASSUME GroupLockSafety
+
 Init == /\ cursor = 0 /\ budget = RowsPerTick /\ handled = {}
         /\ shardAFailed = FALSE /\ shardAOutageUsed = FALSE /\ infraSplit = FALSE
 Inspect == /\ budget > 0 /\ cursor < RowCount

@@ -59,6 +59,8 @@ class WalletComparisonTest(unittest.TestCase):
                                 ('component-capture-reverse', ('batch', 'single')),
                                 ('component-bind-pair', ('bind-single', 'bind-batch')),
                                 ('component-bind-reverse', ('bind-batch', 'bind-single')),
+                                ('component-lock-pair', ('lock-single', 'lock-batch')),
+                                ('component-lock-reverse', ('lock-batch', 'lock-single')),
                                 ('component-admit-pair', ('admit-base', 'admit-prepared')),
                                 ('component-admit-reverse', ('admit-prepared', 'admit-base')),
                                 ('component-notify-pair', ('immediate', 'signal')),
@@ -108,11 +110,15 @@ class WalletComparisonTest(unittest.TestCase):
                     extra = ['--mall.order.payment.capture-batches=' + enabled,
                              '--mall.order.payment.guarded-batches=' + enabled,
                              '--mall.order.payment.capture-workers=1']
-                if job.bind_pair and service == 'order':
+                if job.measure_binding and service == 'order':
                     extra = ['--mall.order.coupon.bind-batches=' + str(job.arm == 'bind-batch').lower(),
                              '--mall.order.coupon.bind-workers=1']
-                if job.bind_pair and service == 'coupon':
+                if job.measure_binding and service == 'coupon':
                     extra = ['--mall.coupon.issue.expedite.await-pending-signal=false']
+                if job.arm == 'lock-batch' and service == 'order':
+                    extra.append('--mall.order.coupon.grouped-lock=true')
+                if job.arm == 'lock-batch' and service == 'coupon':
+                    extra.append('--mall.coupon.lock.grouped-write=true')
                 if (job.notification_pair or job.expedite_pair) and service == 'coupon':
                     extra = ['--mall.coupon.issue.await-delivery=true',
                              '--mall.coupon.issue.expedite.await-pending-signal=' + str(job.arm == 'signal').lower()]
@@ -199,6 +205,27 @@ class WalletComparisonTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'bind comparison'):
                     self.runner(suite, previous | changes)
 
+    def test_lock_trials_share_single_binding_admission_and_only_activate_both_lock_flags_together(self):
+        base = self.runner('component-bind-pair')
+        for suite in wallet.lock.PAIRS:
+            first = self.runner(suite)
+            previous = first.data | dict(phase='finished', passed=True)
+            for job in (first, self.runner(suite, previous)):
+                self.assertFalse(job.bind_pair or job.capture_trial or job.admission_pair or job.layout_balanced)
+                self.assertEqual(job.wallet_environment(), base.wallet_environment())
+                self.assertEqual((job.lanes, job.data['buckets'], job.data['bind_batches']), (1, 1, False))
+                for service, port in job.ports.items():
+                    expected = base.service_options(service, service, port)
+                    if job.arm == 'lock-batch':
+                        expected += dict(order=['--mall.order.coupon.grouped-lock=true'],
+                                         coupon=['--mall.coupon.lock.grouped-write=true']).get(service, [])
+                    self.assertEqual(job.service_options(service, service, port), expected)
+            for change in (dict(bind_batches=True), dict(grouped_lock=not first.data['grouped_lock']),
+                           dict(buckets=2), dict(partitions=8), dict(quote_context=False),
+                           dict(guarded_batches=False), dict(configured_bind_workers=2), dict(await_pending_signal=True)):
+                with self.assertRaisesRegex(RuntimeError, 'lock comparison'):
+                    self.runner(suite, previous | change)
+
     @staticmethod
     def bind_metrics(enabled):
         base = wallet.bind.PREFIX
@@ -277,12 +304,13 @@ class WalletComparisonTest(unittest.TestCase):
                 wallet.bind.coupon_controls(raw.replace(f'{key} {value}', f'{key} {1-value}'))
 
     def test_bind_summary_requires_original_short_cohorts_and_discloses_unexercised_batches(self):
-        for suite, arms in wallet.bind.PAIRS.items():
+        for suite, arms in (wallet.bind.PAIRS | wallet.lock.PAIRS).items():
             def subject(name):
                 rows = [dict(first=570400000 + i * 100000, rate=10, seconds=s, interrupted=False,
                              eligible=True, audit_passed=True, expiry_confirmed=True,
                              planned=10*s, captured=10*s, verified_payments=10*s,
                              windows=dict(checkout=dict(eligible=True)),
+                             lock_path=dict(path_exercised=name == 'lock-batch' and s == 60),
                              bind_path=dict(path_exercised=name == 'bind-batch' and s == 60))
                         for i, s in enumerate((30, 60))]
                 return dict(suite=suite, arm=name, stages=rows)

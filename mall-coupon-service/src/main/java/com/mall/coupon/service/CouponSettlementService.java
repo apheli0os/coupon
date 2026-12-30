@@ -1,5 +1,7 @@
 package com.mall.coupon.service;
 
+import com.mall.common.message.CouponLockBatchRequest;
+import com.mall.common.message.CouponLockBatchResult;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
@@ -11,6 +13,8 @@ import java.util.List;
 public interface CouponSettlementService {
 
     CouponLockResult lockCoupon(CouponLockRequest request);
+
+    CouponLockBatchResult lockBatch(CouponLockBatchRequest request);
 
     void settleByOrder(String orderId, Long userId, Long couponId);
 

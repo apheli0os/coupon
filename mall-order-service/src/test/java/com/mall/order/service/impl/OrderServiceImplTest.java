@@ -8,6 +8,8 @@ import com.mall.order.service.SeckillOrderBatchFailure;
 import com.mall.order.service.LocalPayments;
 import com.mall.order.feign.AdmissionFeignClient;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponLockBatchResult;
+import com.mall.common.message.CouponLockBatchResult.Entry;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
@@ -21,11 +23,14 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.entity.SeckillOrder;
 import com.mall.order.feign.CouponFeignClient;
+import com.mall.order.feign.CouponLockBatchReply;
 import com.mall.order.mapper.SeckillOrderMapper;
 import com.mall.order.mapper.ReleasedReservationMapper;
 import com.mall.common.seckill.ReleaseReason;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -33,6 +38,8 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.UncategorizedSQLException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.mock.env.MockEnvironment;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.TransactionStatus;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
@@ -46,7 +53,13 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -833,6 +846,99 @@ class OrderServiceImplTest {
                 "hasCharge:true",
                 "applySql:true",
                 "tx-end"), events);
+    }
+
+    @Test
+    void groupedLocksNeverSeeAnUnownedClosedChargedOrAlreadyBoundOrder() {
+        orderService.configureOptimizations(new MockEnvironment().withProperty("mall.order.coupon.grouped-lock", "true"), null);
+        var wrong = sampleOrder("wrong", 10L, 999L);
+        var closed = sampleOrder("closed", 10L, 1001L);
+        closed.setStatus(2);
+        var charged = sampleOrder("charged", 10L, 1001L);
+        var bound = sampleOrder("bound", 10L, 1001L);
+        bound.setCouponId(701L);
+        for (var row : List.of(wrong, closed, charged, bound)) {
+            when(orderMapper.findOwned(row.getOrderId(), 1001L)).thenReturn(row);
+        }
+        when(payments.hasCharge(1001L, "charged")).thenReturn(true);
+        for (String key : List.of("wrong", "closed", "charged")) {
+            assertThrows(BizException.class, () -> orderService.applyCoupon(key, 1001L, 701L));
+        }
+        assertSame(bound, orderService.applyCoupon("bound", 1001L, 701L));
+        assertThrows(BizException.class, () -> orderService.applyCoupon("bound", 1001L, 702L));
+        verifyNoInteractions(couponFeignClient);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"unknown", "price", "charged"})
+    void groupedLockKeepsLocalValidationCompensationAndReplayPerBuyer(String scenario) throws Exception {
+        var env = new MockEnvironment().withProperty("mall.order.coupon.grouped-lock", "true");
+        orderService.configureOptimizations(env, null);
+        var locks = new GroupedCouponLocks(couponFeignClient, env, null, 5000);
+        ReflectionTestUtils.setField(orderService, "groupedCouponLocks", locks);
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(3);
+        var discount = new BigDecimal("200.00");
+        var due = new BigDecimal("5799.00");
+        var blocker = sampleOrder("leader", 10, 1000);
+        var healthy = sampleOrder("healthy", 10, 1001);
+        var other = sampleOrder("other", 10, 1002);
+        for (var order : List.of(blocker, healthy, other)) {
+            when(orderMapper.findOwned(order.getOrderId(), order.getUserId())).thenReturn(order);
+            when(orderMapper.lockConfirmedOrder(order.getOrderId(), order.getUserId())).thenReturn(lockedOrder(order, true));
+        }
+        when(orderMapper.applyCoupon("leader", 1000L, 700L, discount, due)).thenReturn(1);
+        when(orderMapper.applyCoupon("healthy", 1001L, 701L, discount, due)).thenReturn(1);
+        when(payments.hasCharge(1002L, "other")).thenReturn(false, scenario.equals("charged"));
+        when(couponFeignClient.lockCoupon(any())).thenAnswer(invocation -> {
+            entered.countDown();
+            assertTrue(release.await(7, TimeUnit.SECONDS));
+            return R.ok(discountLockResult(700L, discount, due));
+        });
+        var left = new Entry(1001L, "healthy", 701L, discountLockResult(701L, discount, due));
+        var right = new Entry(1002L, "other", 702L,
+                discountLockResult(702L, discount, scenario.equals("price") ? BigDecimal.ZERO : due));
+        when(couponFeignClient.lockCouponBatch(any())).thenReturn(new CouponLockBatchReply(0, CouponLockBatchResult.locked(
+                scenario.equals("unknown") ? List.of(right, right) : List.of(right, left))));
+        try {
+            var initial = pool.submit(() -> orderService.applyCoupon("leader", 1000L, 700L));
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+            var accepted = pool.submit(() -> orderService.applyCoupon("healthy", 1001L, 701L));
+            var rejected = pool.submit(() -> orderService.applyCoupon("other", 1002L, 702L));
+            await().pollInterval(2, TimeUnit.MILLISECONDS).atMost(3, TimeUnit.SECONDS).until(() -> locks.queued() == 2);
+            release.countDown();
+            assertEquals(700L, initial.get(3, TimeUnit.SECONDS).getCouponId());
+            if (scenario.equals("unknown")) {
+                expectBindFailure(accepted, ResultCode.SYSTEM_ERROR);
+                expectBindFailure(rejected, ResultCode.SYSTEM_ERROR);
+                verify(orderMapper, never()).lockConfirmedOrder("healthy", 1001L);
+                verify(orderMapper, never()).lockConfirmedOrder("other", 1002L);
+            } else {
+                assertEquals(due, accepted.get(3, TimeUnit.SECONDS).getPayAmount());
+                assertSame(healthy, orderService.applyCoupon("healthy", 1001L, 701L));
+                expectBindFailure(rejected, scenario.equals("charged") ? ResultCode.ORDER_STATUS_INVALID : ResultCode.ORDER_AMOUNT_MISMATCH);
+                verify(orderMapper).applyCoupon("healthy", 1001L, 701L, discount, due);
+            }
+            verify(couponFeignClient).lockCoupon(any());
+            verify(couponFeignClient).lockCouponBatch(any());
+            if (scenario.equals("charged")) {
+                verify(couponFeignClient).unlockCoupon(argThat(item -> "other".equals(item.getOrderId())
+                        && item.getUserId() == 1002L && item.getUserCouponId() == 702L));
+            } else {
+                verify(couponFeignClient, never()).unlockCoupon(any());
+            }
+            assertNull(other.getCouponId());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void expectBindFailure(Future<SeckillOrder> result, ResultCode code) {
+        var error = assertThrows(ExecutionException.class, () -> result.get(3, TimeUnit.SECONDS));
+        assertEquals(code.getCode(), ((BizException) error.getCause()).getCode());
     }
 
     @Test

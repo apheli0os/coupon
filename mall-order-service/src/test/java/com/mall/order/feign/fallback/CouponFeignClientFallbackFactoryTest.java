@@ -21,6 +21,10 @@ class CouponFeignClientFallbackFactoryTest {
         R<CouponLockResult> nullLock = client.lockCoupon(null);
         assertFalse(nullLock.isSuccess());
         assertEquals(ResultCode.SYSTEM_ERROR.getCode(), nullLock.getCode());
+        var batch = client.lockCouponBatch(null);
+        assertFalse(batch.isSuccess());
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), batch.code());
+        org.junit.jupiter.api.Assertions.assertNull(batch.data());
 
         CouponLockRequest lockReq = new CouponLockRequest();
         lockReq.setOrderId("ORD-1");

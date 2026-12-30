@@ -3,6 +3,8 @@ package com.mall.coupon.service.impl;
 import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponLockBatchRequest;
+import com.mall.common.message.CouponLockBatchResult;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
@@ -30,9 +32,11 @@ import com.mall.coupon.service.impl.CouponLockMetrics.Result;
 import com.mall.coupon.service.impl.CouponLockMetrics.Stage;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.ibatis.session.SqlSessionFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -75,11 +79,24 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
     private final CouponLockMetrics lockMetrics;
     private final boolean combinedPrefetchEnabled;
     private volatile GuardedCouponRedemption guardedRedemption;
+    private volatile GroupedCouponLocks groupedLocks;
     private SweepCursor nextSweep;
 
     @Autowired
     void configureRedemption(GuardedCouponRedemption redemption) {
         guardedRedemption = redemption.supports(dataSource, transactionTemplate) ? redemption : null;
+    }
+
+    @Autowired
+    void configureGroupedLocks(ObjectProvider<SqlSessionFactory> sessions, Environment environment, MeterRegistry meters) {
+        groupedLocks = new GroupedCouponLocks(dataSource, transactionTemplate, sessions, environment, meters,
+                settlementMapper, idGenerator, couponClock, userCouponCacheService);
+    }
+
+    @Override
+    public CouponLockBatchResult lockBatch(CouponLockBatchRequest batch) {
+        var locks = groupedLocks;
+        return locks == null ? CouponLockBatchResult.retryIndividually() : locks.lock(batch);
     }
 
     private record SweepCursor(LocalDateTime deadline, LocalDateTime afterTime, Long afterId) { }
@@ -302,21 +319,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                     ruleOf(coupon), request.getOrderAmount(), request.getProductCode());
 
             LocalDateTime now = LocalDateTime.now();
-            CouponSettlement settlement = new CouponSettlement();
-            settlement.setId(idGenerator.nextId());
-            settlement.setUserId(request.getUserId());
-            settlement.setOrderId(orderId);
-            settlement.setUserCouponId(coupon.getId());
-            settlement.setTemplateId(coupon.getTemplateId());
-            settlement.setIssuerMerchantId(coupon.getMerchantId());
-            settlement.setOrderMerchantId(request.getMerchantId());
-            settlement.setStatus(CouponEnums.SETTLEMENT_LOCKED);
-            settlement.setOrderAmount(request.getOrderAmount().setScale(2, RoundingMode.HALF_UP));
-            settlement.setDiscountAmount(priced.discountAmount());
-            settlement.setPayAmount(priced.payAmount());
-            settlement.setLockTime(now);
-            settlement.setCreateTime(now);
-            settlement.setUpdateTime(now);
+            CouponSettlement settlement = newSettlement(idGenerator.nextId(), request, orderId, coupon, priced, now);
 
             boolean locked = false;
             boolean duplicateKey = false;
@@ -1085,7 +1088,27 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
         }
     }
 
-    private CouponPricingRule ruleOf(UserCoupon coupon) {
+    static CouponSettlement newSettlement(long id, CouponLockRequest request, String orderId, UserCoupon coupon,
+                                          CouponPricingResult priced, LocalDateTime now) {
+        CouponSettlement settlement = new CouponSettlement();
+        settlement.setId(id);
+        settlement.setUserId(request.getUserId());
+        settlement.setOrderId(orderId);
+        settlement.setUserCouponId(coupon.getId());
+        settlement.setTemplateId(coupon.getTemplateId());
+        settlement.setIssuerMerchantId(coupon.getMerchantId());
+        settlement.setOrderMerchantId(request.getMerchantId());
+        settlement.setStatus(CouponEnums.SETTLEMENT_LOCKED);
+        settlement.setOrderAmount(request.getOrderAmount().setScale(2, RoundingMode.HALF_UP));
+        settlement.setDiscountAmount(priced.discountAmount());
+        settlement.setPayAmount(priced.payAmount());
+        settlement.setLockTime(now);
+        settlement.setCreateTime(now);
+        settlement.setUpdateTime(now);
+        return settlement;
+    }
+
+    static CouponPricingRule ruleOf(UserCoupon coupon) {
         int target = coupon.getTarget() == null ? CouponEnums.TARGET_ALL : coupon.getTarget();
         return new CouponPricingRule(
                 coupon.getType() == null ? 0 : coupon.getType(),
@@ -1096,7 +1119,7 @@ public final class CouponSettlementServiceImpl implements CouponSettlementServic
                 coupon.getProductCode());
     }
 
-    private CouponLockResult buildLockResult(
+    static CouponLockResult buildLockResult(
             UserCoupon coupon,
             BigDecimal discountAmount,
             BigDecimal payAmount) {

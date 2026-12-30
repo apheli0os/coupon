@@ -205,6 +205,30 @@ node perf/chain/merchant-timeline.cjs mall-order-service/target/merchant-timelin
 
 用 `mall_coupon_issue_expedite_reserve_held` 和 `mall_coupon_issue_expedite_reserve_capacity` 观察占用。流量排空后检查 `reserve_attempt` 等于 `reserve_pending` 加 `reserve_released`，同时核对钱包完成量、订单远调和回执查询次数。若未触及名额上限，不能将吞吐变化归因于提前回退。若回执轮询或支付尾延迟上升，关闭开关即可恢复原流程，无需修改历史数据。
 
+## 订单服务怎样合并锁券请求
+
+每个买家先通过订单归属、状态、已绑券和已扣款检查。订单服务只把同一活动里不同买家、订单和钱包券的合格请求放在一组。已有单笔锁券接口继续处理不合批的请求。远程调用发生在订单库写事务之外。
+
+### 何时可以启用
+
+1. 先在单物理 MySQL 的券服务开启 `mall.coupon.lock.grouped-write`。确认 `mall_coupon_lock_grouped_enabled` 为 1。
+2. 再在非分片订单服务开启 `mall.order.coupon.grouped-lock`。确认 `mall_order_coupon_grouped_lock_enabled` 为 1。两侧均默认关闭。网关不对外暴露内部路径。
+3. 观察 `mall_order_coupon_grouped_lock_batch_rows_total`、`mall_order_coupon_grouped_lock_batched_total` 和 `mall_order_coupon_grouped_lock_failures_total`。分别表示尝试分组、已拿到匹配锁券回执和结果不明的行数。对照券服务提交的 `mall_coupon_lock_grouped_rows_total`，再核对真实钱包和订单。需要回退时先关订单端，等已领取的请求收尾后再关券端。
+
+每个订单实例只有一个活动队列在合并。队首在空闲时最多等 2 毫秒，最多收 16 个请求，最多允许 64 个排队者。超过 120 毫秒仍未被取走的请求可撤回，已被取走的请求必须等待原结果。没有拿到新结果的调用不能擅自再发一次。不同活动和不能分组的请求保留单笔路径。单独的订单落绑合批开关不控制锁券 RPC。
+
+### 如何避免错锁和重复执行
+
+券服务的内部 `POST /api/coupon/internal/settlement/lock-batch` 沿用服务鉴权。独立的本地写事务批量读取钱包，逐一计算优惠并插入结算单，按券主键顺序锁定和复核钱包快照。取得行锁后再按应用时间和数据库时间检查有效期，只有整组成功才能提交。事务完成后才清理可用券缓存。
+
+| 收到的结果 | 订单服务的处理 |
+|---|---|
+| 显式成功且为 `LOCKED` | 先核对所有买家、订单、钱包券三元组，再由每个订单校验自己的商家、商品和金额并尝试落绑。乱序不影响买家归属 |
+| 显式成功且为 `RETRY_INDIVIDUALLY`，条目数组为空 | 券服务已确认未写入或整批回滚。使用原订单号和券号分别执行原有路径 |
+| 超时、传输失败、响应缺项、身份冲突、提交状态不明 | 不自动重发，不据此解绑。保留原键查验、重放与既有结算补偿能力 |
+
+锁券完成后订单仍可能取消、付款或改绑。订单库继续执行原来的最终校验。只有证实需要释放本次锁定时才尝试解锁。读到已提交的同一请求则沿用原结果。
+
 ## 已支付消息怎样推进券核销
 
 付款回执显示渠道扣款成功时，商户可能仍在等待入账。订单服务在商户入账完成后投递已支付事件。券服务使用事件中的买家、订单号和钱包券号找到该订单锁定的券。正常处理必须在同一本地事务中把结算单从锁定推进到已核销，并把该订单锁住的券改为已使用。若只改了其中一张表，重放和退款都会看到矛盾的结果。

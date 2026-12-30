@@ -656,6 +656,18 @@ class CloudCheckoutTest(unittest.TestCase):
                     payload.replace('200', 'other')):
             self.assertEqual({}, profile.timer_snapshot(raw))
 
+    def test_grouped_lock_timers_allow_only_fixed_internal_routes_and_operations(self):
+        payload = ('mall_internal_http_seconds_count'
+                   '{destination="mall-coupon-service",operation="lockCouponBatch",status="200"} 11')
+        self.assertEqual({'mall_internal_http:mall-coupon-service:lockCouponBatch:200': {'count': 11}},
+                         profile.timer_snapshot(payload))
+        self.assertEqual({}, profile.timer_snapshot(payload.replace('lockCouponBatch', 'lockCouponBatch42')))
+        for suffix in ('lock', 'lock-batch'):
+            route = '/api/coupon/internal/settlement/' + suffix
+            metric = 'http_server_requests_seconds_count{method="POST",uri="' + route + '",status="200"} 2'
+            self.assertTrue(profile.timer_snapshot(metric))
+            self.assertEqual({}, profile.timer_snapshot(metric.replace(route, route + '/42')))
+
     def test_gateway_timers_keep_only_measured_route_ids(self):
         raw = ('spring_cloud_gateway_requests_seconds_{}' +
                '{routeId="order-confirmed-pay-route",httpStatusCode="200",routeUri="private"} ')
