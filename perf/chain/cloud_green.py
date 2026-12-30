@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import time
 from contextlib import ExitStack
 
 import cloud_checkout as lab
@@ -34,6 +36,26 @@ def validate_mix(row, percent):
         require(not calls and not any(delta['green_' + key] for key in EVENTS), 'Control used priority work')
 
 
+def verify_notices(sql, row):
+    template = str(row['template'])
+    require(re.fullmatch(r'[1-9][0-9]{0,18}', template), 'Invalid issued template')
+    query = f'''SELECT COUNT(*),COUNT(i.credited_event_sent_at),COUNT(n.claim_id),
+                    COUNT(i.credited_event_due_at),COUNT(i.credited_event_lease_token)
+                FROM mall_coupon.coupon_claim_issue i LEFT JOIN mall_coupon.coupon_credit_notice n
+                  ON n.claim_id=i.claim_id AND n.template_id=i.template_id AND n.user_id=i.user_id
+                WHERE i.template_id={template} AND i.delivered_at IS NOT NULL'''
+    deadline = time.monotonic() + 30
+    while True:
+        fields = sql(query).split()
+        require(len(fields) == 5 and all(v.isdecimal() for v in fields), 'Malformed delivery evidence')
+        evidence = list(map(int, fields))
+        row['credit_evidence'] = dict(zip(('confirmed', 'sent', 'notified', 'pending', 'leased'), evidence))
+        if evidence == [row['planned']] * 3 + [0, 0]:
+            return
+        require(time.monotonic() < deadline, 'Unreconciled checkout notifications')
+        time.sleep(.5)
+
+
 class GreenCheckout(cloud_paths.PathRunner):
     def __init__(self, stack):
         super().__init__(stack, 'direct')
@@ -42,6 +64,9 @@ class GreenCheckout(cloud_paths.PathRunner):
         self.data.update(await_delivery=False, order_notification=True, first_coupon_read_ms=400,
                          variant='pending-first', mix_rate=10)
         self.percent = 0
+        self.issuance = os.environ.get('SUITE') == 'component-issuance-green'
+        if self.issuance:
+            self.data.update(experiment='component-issuance-green', buckets=4)
 
     def save(self):
         lab.OUTPUT.parent.mkdir(parents=True, exist_ok=True)
@@ -56,8 +81,11 @@ class GreenCheckout(cloud_paths.PathRunner):
         unlimited = cloud_claims.UNREACHABLE_LIMIT
         flags += ['--spring.cloud.sentinel.enabled=false', '--spring.cloud.sentinel.filter.enabled=false']
         if service == 'coupon':
+            if self.issuance:
+                flags[flags.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,issuance'
             flags += [f'--mall.sentinel.coupon-claim-max-concurrent={unlimited}',
-                      f'--mall.coupon.issue.max-inflight={unlimited}', '--mall.coupon.issue.expedite.enabled=true']
+                      f'--mall.coupon.issue.max-inflight={256 if self.issuance else unlimited}',
+                      '--mall.coupon.issue.expedite.enabled=true']
         if service == 'seckill':
             flags += [f'--mall.sentinel.seckill-max-concurrent={unlimited}', '--mall.seckill.result.await-creation=true',
                       '--mall.seckill.result.extended-wait-percent=100']
@@ -83,6 +111,8 @@ class GreenCheckout(cloud_paths.PathRunner):
         self.percent = LEVELS[index - 2] if 2 <= index < 2 + len(LEVELS) else (30 if kind == 'probe' else 0)
         row = super().measure_stage(index, kind, rate, seconds)
         validate_mix(row, self.percent)
+        if self.issuance and row.get('status') == 'completed' and row.get('audit_passed'):
+            verify_notices(self.sql, row)
         probes = [x for x in self.data['stages'] if x['kind'] == 'probe' and x['rate'] == self.data['mix_rate']]
         self.data['completed_mixes'] = [x['green']['percent'] for x in probes if x['status'] == 'completed']
         self.save()
@@ -92,7 +122,8 @@ class GreenCheckout(cloud_paths.PathRunner):
 def main():
     lab.check_host()
     require(os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch' and not lab.SECOND_STACK and
-            os.getenv('MODE') == os.getenv('SUITE') == 'component-green', 'Requires explicit isolated green test')
+            os.getenv('MODE') == 'component-green' and os.getenv('SUITE') in ('component-green', 'component-issuance-green'),
+            'Requires explicit isolated green test')
     with ExitStack() as stack:
         runner = GreenCheckout(stack)
         try:
@@ -103,6 +134,16 @@ def main():
             runner.data['priority_exercised'] = (runner.data['complete_comparison']
                                                  and all(row['green']['used'] > 0 for row in probes[1:]))
             runner.save()
+            if runner.issuance:
+                for row in probes:
+                    print('issuance-green ' + json.dumps(dict(
+                        percent=row['green']['percent'], selected=row['green']['selected'], expedited=row['green']['used'],
+                        priority={k: row['delta']['green_' + k] for k in EVENTS}, planned=row['planned'],
+                        captured=row['paid'], posted=row.get('verified_payments'), notices=row.get('credit_evidence'),
+                        eligible=lab.eligible(row), audit=row['audit_passed'], http_qps=row.get('steady', {}).get('http_qps'),
+                        paid_tps=row.get('steady', {}).get('paid_tps'), capture_ms=row['latency_ms'].get('capture'),
+                        inflight=row.get('steady', {}).get('effective_inflight')), allow_nan=False), flush=True)
+                require(runner.data['complete_comparison'], 'Incomplete immediate-use comparison')
         except Exception:
             runner.data['passed'] = False
             runner.diagnostics()

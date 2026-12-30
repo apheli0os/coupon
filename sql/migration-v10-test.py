@@ -28,7 +28,8 @@ def verify_credited_schema(fresh, sharding, yaml):
     require("ALGORITHM=INSTANT" in credited and "ALGORITHM=INPLACE, LOCK=NONE" in credited,
             "Coupon credited migration requires online DDL")
     for definition in CREDITED_EVENT_DDL:
-        require(f"    {definition},\n" in fresh and definition in credited, f"Missing DDL: {definition}")
+        addition = "ADD INDEX " + definition[4:] if definition.startswith("KEY ") else "ADD COLUMN " + definition
+        require(f"    {definition},\n" in fresh and addition in credited, f"Missing DDL: {definition}")
     notice = credited[credited.index("CREATE TABLE IF NOT EXISTS coupon_credit_notice"):]
     require(notice.replace("coupon_credit_notice", "mall_coupon.coupon_credit_notice", 1) in fresh,
             "Fresh coupon credit notice schema drift")

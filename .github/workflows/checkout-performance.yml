@@ -17,7 +17,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, component-issuance, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, component-issuance, component-issuance-green, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
       issuance_rate:
@@ -134,7 +134,7 @@ jobs:
             '[{"mode":"component-wallet","lanes":1}]' ||
             (inputs.mode == 'component-create' || inputs.mode == 'component-plain' || inputs.mode == 'component-poll' || inputs.mode == 'component-poll-reverse') &&
             '[{"mode":"component-orders","lanes":1}]' ||
-            inputs.mode == 'component-green' &&
+            (inputs.mode == 'component-green' || inputs.mode == 'component-issuance-green') &&
             '[{"mode":"component-green","lanes":1}]' ||
             (inputs.mode == 'component-pay' || inputs.mode == 'component-pay-poll' || inputs.mode == 'component-pay-poll-reverse' || inputs.mode == 'component-pay-workers' || inputs.mode == 'component-pay-workers-reverse' || inputs.mode == 'component-pay-width' || inputs.mode == 'component-pay-width-reverse') &&
             '[{"mode":"component-pay","lanes":1}]' ||
@@ -239,7 +239,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
+          cache: ${{ inputs.mode != 'component-issuance-green' && 'maven' || '' }}
+      - if: inputs.mode == 'component-issuance-green'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/repository
+          key: setup-java-${{ runner.os }}-${{ runner.arch }}-maven-${{ hashFiles('**/pom.xml') }}
+          restore-keys: setup-java-${{ runner.os }}-${{ runner.arch }}-maven-
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -853,7 +859,7 @@ jobs:
           python3 -B -m unittest scripts.test_check_dashboard
           python3 -B scripts/check_dashboard.py | docker run --rm -i --network none --read-only --tmpfs /tmp:rw,size=4m,mode=1777 --entrypoint /bin/sh prom/prometheus:v2.53.0 -ec 'cat >/tmp/dashboard.yml && /bin/promtool check rules /tmp/dashboard.yml'
       - name: Publish aggregate measurements
-        if: always() && !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey'
+        if: always() && !startsWith(matrix.mode, 'claims') && matrix.mode != 'issuer-journey' && inputs.mode != 'component-issuance-green'
         uses: actions/upload-artifact@v6
         with:
           name: checkout-${{ matrix.mode }}-${{ matrix.lanes }}-${{ github.run_attempt }}
