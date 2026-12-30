@@ -296,6 +296,30 @@ test('intermediate claim probes retain non-overlapping cohort limits', () => {
   assert.throws(() => validate(first, 1601, 30));
 });
 
+test('fixed probes yield during catch-up and only avoid parking at the tail with idle sockets', async () => {
+  for (const idle of [0, 64]) {
+    let clock = 0;
+    let spins = 0;
+    const result = await drive(first, 1000, 15, '123', async (user, path, key, write) => {
+      write(true);
+      return accepted(user);
+    }, () => clock, async delay => { clock += clock === 0 ? 43 : delay; }, async (due, precise, poll, spin) => {
+      assert.ok(precise);
+      if (spin) {
+        assert.ok(!poll && clock >= 14995 && due < 15000);
+        spins++;
+      }
+      clock = due;
+    }, true, 'tick', () => idle, null, 1000);
+    assert.equal(result.writes.boundary.responseTurns, 2);
+    assert.equal(result.writes.boundary.tailSpins, spins);
+    assert.equal(spins > 0, idle > 0);
+    assert.equal(result.stop, '');
+    assert.equal(result.samples.length, 15000);
+    assert.ok(result.samples.every((sample, i) => sample[1] >= i && sample[1] < 15000));
+  }
+});
+
 test('submillisecond tail parking holds the original absolute deadline', () => {
   const parks = [];
   for (const remaining of [-2, 0, 0.1, 0.15, 0.5, 2, 3, 10]) {

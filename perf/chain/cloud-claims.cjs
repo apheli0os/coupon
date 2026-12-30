@@ -194,11 +194,11 @@ function parkBeforeDeadline(due, now, park) {
   if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
 }
 
-async function yieldAtBoundary(due, precise, poll) {
+async function yieldAtBoundary(due, precise, poll, spin = false) {
   if (precise) {
     if (poll) await yieldLoop();
     else await new Promise(resolve => process.nextTick(resolve));
-    parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
+    if (!spin) parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
   } else {
     await yieldLoop();
   }
@@ -208,6 +208,8 @@ async function yieldAtBoundary(due, precise, poll) {
 async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null) {
   validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
+  const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
+  let consecutive = 0;
   const limit = wide ? 1536 : 256;
   const ids = Array.isArray(template) ? template : [template];
   if (![1, 10].includes(ids.length) || !ids.every(id) || new Set(ids).size !== ids.length ||
@@ -238,6 +240,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
     if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
+    if (fixedProbe) Object.assign(writes.boundary, { responseTurns: 0, tailSpins: 0 });
   }
   function observedWrite(due, sent, reused) {
     const time = now();
@@ -262,7 +265,14 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const due = start + index * 1000 / rate;
     let tick = now();
+    if (fixedProbe && consecutive >= 16 && tick >= due && end - tick > 10 && tick - due <= 100 && pending.size < limit) {
+      await yieldLoop();
+      writes.boundary.responseTurns++;
+      consecutive = 0;
+      tick = now();
+    }
     while (tick < due && !stop) {
+      consecutive = 0;
       const remaining = due - tick;
       if (end - tick <= 10 && remaining < 3) {
         let poll = false;
@@ -281,7 +291,9 @@ async function drive(first, rate, seconds, template, send, now = () => performan
           if (shortage) writes.boundary.shortage++;
           if (poll) writes.boundary.polls++;
         }
-        await yieldOnce(due, pacing === 'tick', poll);
+        const spin = fixedProbe && !poll && end - tick <= 5;
+        if (spin) writes.boundary.tailSpins++;
+        await yieldOnce(due, pacing === 'tick', poll, spin);
       } else {
         await pause(Math.max(1, Math.floor(remaining)));
       }
@@ -299,6 +311,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const user = first + index;
     sends[index] = sent;
     launched++;
+    consecutive++;
     const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
