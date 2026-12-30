@@ -251,6 +251,8 @@ Both clients retain authentication, use the same request key on every observatio
 
 Use `component-wallet-fill` or `component-wallet-fill-reverse` for a second comparison limited to direct wallets. Both use the same database design. Only the collected stack lets the first synchronous arrival wait for peers. It uses the existing 12 ms deadline and 8 request early wake. Check the live setting, actual wait and wake counters, admissions per transaction, wallet inserts, P99 and final stock. The original one-bucket asynchronous stack never waits on a singleton.
 
+The `component-wallet-ceiling` diagnostic runs one isolated direct stack with first-request collection disabled. It repeats the same initial staircase and only proceeds after a successful 1,600/s short and long window. Further probes are 2,000/s for 30 seconds, then 3,000/s and 4,000/s for 30 and 60 seconds each. A failed stage stops the ramp, with the last fully reconciled result retained separately. Keep this single-stack probe distinct from paired comparisons and from checkout or payment capacity.
+
 ## Isolated issuance
 
 Select `claims` for a baseline, `claims-pair` for a consumer comparison, or `claims-reads` for a database comparison. The PR markers `[checkout-claims]` and `[checkout-claim-reads]` select the two comparisons respectively. Remove the marker after the investigation. Each job starts only the gateway, coupon service, a fresh MySQL database with synchronous commit, Redis with AOF every second, and three Kafka brokers. Only the unused seckill backlog monitor is disabled. A single active template receives one authenticated request per synthetic buyer. There are no payment calls, receipt polls or HTTP retries.

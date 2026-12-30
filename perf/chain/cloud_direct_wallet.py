@@ -17,15 +17,21 @@ from cloud_checkout import require
 
 PLAN = (('warmup', 10, 30), ('probe', 200, 30), ('probe', 600, 30), ('probe', 1000, 30),
         ('probe', 1600, 30), ('repeat', 1600, 60))
+CEILING_PLAN = (*PLAN, ('probe', 2000, 30), ('probe', 3000, 30), ('repeat', 3000, 60),
+                ('probe', 4000, 30), ('repeat', 4000, 60))
 ARMS = ('async', 'direct')
 FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
+CEILING_SUITE = 'component-wallet-ceiling'
 SAMPLE = 808000000
 OUTPUT = lab.ROOT / 'target'
 
 
 def selected_arms():
-    return FILL_ARMS if os.environ.get('SUITE') in FILL_SUITES else ARMS
+    suite = os.environ.get('SUITE')
+    if suite == CEILING_SUITE:
+        return ('ceiling',)
+    return FILL_ARMS if suite in FILL_SUITES else ARMS
 
 
 def identity(value):
@@ -181,16 +187,20 @@ def admission_summary(row, collected):
 class WalletTrial(issuer.ThreadExperiment):
     def __init__(self, stack, arm):
         require(arm in selected_arms(), 'Unsupported wallet arm')
+        self.ceiling = arm == 'ceiling'
+        if self.ceiling:
+            require(not lab.SECOND_STACK and os.environ.get('CHECKOUT_SECOND_STACK', 'false') == 'false',
+                    'Wallet ceiling requires the first isolated stack')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
         self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
-        self.data.update(arm=arm, variant='wallet-' + arm, await_delivery=True,
+        self.data.update(arm=arm, variant='wallet-' + ('direct' if self.ceiling else arm), await_delivery=True,
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=1600, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
+                         issuer_target=4000 if self.ceiling else 1600, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -234,6 +244,8 @@ class WalletTrial(issuer.ThreadExperiment):
         lab.check_host()
         env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'],
                                                WALLET_ARM='direct' if self.direct else 'async')
+        if self.ceiling:
+            env['WALLET_CEILING'] = 'true'
         return json.loads(lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs',
                                        *map(str, args)], env, timeout=110))
 
@@ -323,7 +335,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Existing templates or direct trial default changed')
         self.launch()
         self.probe()
-        for index, step in enumerate(PLAN):
+        plan = CEILING_PLAN if self.ceiling else PLAN
+        for index, step in enumerate(plan):
             passed = self.measure(index, *step)
             row = self.data['stages'][-1]
             if not passed and (index or row['stop'] or row['failures'] or row['wallet_rows'] != row['planned']):
@@ -337,7 +350,7 @@ class WalletTrial(issuer.ThreadExperiment):
             self.data['issuer_logs'] = issuer.observe_segments(self.name, 'lz4')
         self.data['verified_issuance_logs'] = True
         rows = self.data['stages']
-        self.data['passed'] = len(rows) == len(PLAN) and all(x['qualified'] for x in rows[1:])
+        self.data['passed'] = len(rows) == len(plan) and all(x['qualified'] for x in rows[1:])
         self.phase('finished')
 
 
@@ -353,6 +366,9 @@ def summary(row):
 
 
 def verify_arm(data, arm):
+    ceiling = arm == 'ceiling'
+    if ceiling:
+        require(data['second_stack'] is False, 'Wrong stack for wallet ceiling')
     require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
             and data['observed_collect_first'] is (arm == 'collected')
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
@@ -369,9 +385,12 @@ def verify_arm(data, arm):
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
             'Missing durable stack')
     rows = data['stages']
-    require(0 < len(rows) <= len(PLAN), 'Invalid number of cohorts')
+    plan = CEILING_PLAN if ceiling else PLAN
+    require(0 < len(rows) <= len(plan), 'Invalid number of cohorts')
+    if ceiling and len(rows) < len(plan):
+        require(not rows[-1]['qualified'], 'Wallet ceiling stopped before an unqualified cohort')
     for index, row in enumerate(rows):
-        require((row['kind'], row['rate'], row['seconds']) == PLAN[index] and row['audited']
+        require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (row['qualified'] or index + 1 == len(rows) or
                      (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
@@ -379,11 +398,12 @@ def verify_arm(data, arm):
         verify_measurements(row, arm != 'async')
         require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),
                 'Stored admission batch or wait counts differ')
-    require(data['passed'] == (len(rows) == len(PLAN) and all(r['qualified'] for r in rows[1:])),
+    require(data['passed'] == (len(rows) == len(plan) and all(r['qualified'] for r in rows[1:])),
             'Wrong experiment verdict')
 
 
 def compare(arms):
+    require(selected_arms() != ('ceiling',), 'Wallet ceiling is a single-stack trial')
     for arm, data in zip(selected_arms(), arms, strict=True):
         verify_arm(data, arm)
         require(data['revision'] == os.environ['GITHUB_SHA'] and data['run_id'] == os.environ['GITHUB_RUN_ID']
@@ -408,6 +428,7 @@ def compare(arms):
 def main(action):
     lab.check_host()
     if action == 'compare':
+        require(selected_arms() != ('ceiling',), 'Wallet ceiling is a single-stack trial')
         report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])
         (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
         print(json.dumps(report), flush=True)
@@ -418,6 +439,8 @@ def main(action):
         try:
             runner.run()
             verify_arm(runner.data, action)
+            if runner.ceiling:
+                require(runner.data['passed'], 'Wallet ceiling stopped at an unqualified cohort')
         except Exception as error:
             runner.data['passed'] = False
             runner.diagnostics()
@@ -428,4 +451,3 @@ def main(action):
 
 if __name__ == '__main__':
     main(sys.argv[1])
-

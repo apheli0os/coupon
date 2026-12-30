@@ -24,6 +24,19 @@ test('only the matching hosted stack and a bounded wallet cohort are accepted', 
     '800000000 1600 30 extra', '800000000 1e3 30', '800000000 10 31']) assert.throws(() => cohort(args.split(' ')));
 });
 
+test('the extended direct-only schedule is bounded and binds the rate to its cohort', () => {
+  const env = { WALLET_CEILING: 'true', WALLET_ARM: 'direct', CHECKOUT_SECOND_STACK: 'false' };
+  const high = ['803000000', '4000', '60'];
+  assert.deepEqual(cohort(high, env), [803000000, 4000, 60]);
+  assert.deepEqual(cohort(['802400000', '3000', '60'], env), [802400000, 3000, 60]);
+  for (const patch of [{ WALLET_ARM: 'async' }, { CHECKOUT_SECOND_STACK: 'true' }, { WALLET_CEILING: 'false' }]) {
+    assert.throws(() => cohort(high, { ...env, ...patch }));
+  }
+  for (const args of ['800000000 4000 60', '803300000 4000 60', '803000000 4500 60', '802400000 3000 30']) {
+    assert.throws(() => cohort(args.split(' '), env));
+  }
+});
+
 test('both arms stop the buyer clock at a delivered receipt and count one POST', async () => {
   for (const arm of ['direct', 'async']) {
     const stats = traffic(1);

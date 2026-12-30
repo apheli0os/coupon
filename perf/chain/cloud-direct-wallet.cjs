@@ -14,11 +14,22 @@ function scope(env, listener) {
       (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway')) throw new Error('invalid_wallet_scope');
 }
 
-function cohort(args) {
+const ceilingPlan = [
+  [10, 30], [200, 30], [600, 30], [1000, 30], [1600, 30], [1600, 60],
+  [2000, 30], [3000, 30], [3000, 60], [4000, 30], [4000, 60]
+];
+
+function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   validate(first, rate, seconds, true);
   const index = (first - 800000000) / cohortStride;
+  if (env.WALLET_CEILING === 'true') {
+    if (env.WALLET_ARM !== 'direct' || env.CHECKOUT_SECOND_STACK !== 'false' ||
+        ceilingPlan[index]?.[0] !== rate || ceilingPlan[index]?.[1] !== seconds ||
+        rate * seconds >= cohortStride) throw new Error('invalid_wallet_ceiling');
+    return [first, rate, seconds];
+  }
   if (!Number.isInteger(index) || index < 0 || index >= 16 || rate * seconds >= cohortStride ||
       !(rate === 10 && [15, 30].includes(seconds) || [200, 600, 1000, 1600].includes(rate) && seconds === 30 ||
         rate === 1600 && seconds === 60)) throw new Error('invalid_wallet_profile');

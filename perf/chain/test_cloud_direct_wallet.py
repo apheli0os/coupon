@@ -165,3 +165,47 @@ class DirectWalletTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'Unexpected execution order'):
                         trial.compare([direct, collected])
 
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                SUITE=trial.CEILING_SUITE, CHECKOUT_SECOND_STACK='false', RUNNER_OS='Linux')
+    @patch.object(trial.lab, 'SECOND_STACK', False)
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_ceiling_uses_first_direct_stack_and_stops_at_first_miss(self, boot, affinity):
+        with ExitStack() as stack:
+            for action in trial.ARMS + ('collected',):
+                with self.assertRaisesRegex(RuntimeError, 'Unsupported wallet arm'):
+                    trial.WalletTrial(stack, action)
+            with self.assertRaisesRegex(RuntimeError, 'single-stack'):
+                trial.compare([])
+            with patch.dict(trial.os.environ, CHECKOUT_SECOND_STACK='true'):
+                with self.assertRaisesRegex(RuntimeError, 'first isolated stack'):
+                    trial.WalletTrial(stack, 'ceiling')
+            runner = trial.WalletTrial(stack, 'ceiling')
+            self.assertEqual('wallet-direct', runner.data['variant'])
+            self.assertTrue(runner.direct)
+            self.assertFalse(runner.collected)
+            with patch.object(runner, 'driver_environment', return_value={}), \
+                 patch.object(trial.lab, 'check_host'), \
+                 patch.object(trial.lab, 'execute', return_value='{}') as launch:
+                runner.invoke('--probe')
+                self.assertEqual('direct', launch.call_args.args[1]['WALLET_ARM'])
+                self.assertEqual('true', launch.call_args.args[1]['WALLET_CEILING'])
+
+            def measure(index, kind, rate, seconds):
+                passed = 0 < index < 7
+                runner.data['stages'].append(dict(qualified=passed, stop='', failures={},
+                                                  wallet_rows=rate * seconds, planned=rate * seconds))
+                return passed
+
+            with ExitStack() as setup:
+                setup.enter_context(patch.object(trial.Path, 'read_text', return_value='32768 60999'))
+                setup.enter_context(patch.object(trial.lab, 'check_lab_ports'))
+                setup.enter_context(patch.object(trial.lab, 'execute', return_value=''))
+                for method in ('phase', 'dependencies', 'launch', 'probe'):
+                    setup.enter_context(patch.object(runner, method))
+                setup.enter_context(patch.object(runner, 'sql', side_effect=['', '1001\t0\n1002\t0', '1']))
+                stages = setup.enter_context(patch.object(runner, 'measure', side_effect=measure))
+                runner.run()
+            self.assertEqual(list(trial.CEILING_PLAN[:8]), [call.args[1:] for call in stages.call_args_list])
+            self.assertTrue(runner.data['verified_issuance_logs'])
+            self.assertFalse(runner.data['passed'])
