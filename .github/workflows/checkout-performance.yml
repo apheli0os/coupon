@@ -17,9 +17,14 @@ on:
     inputs:
       mode:
         type: choice
-        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-direct-wallet, component-direct-wallet-reverse, component-wallet-fill, component-wallet-fill-reverse, component-wallet-ceiling, component-wallet-auth, component-wallet-auth-reverse, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
+        options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-direct-wallet, component-direct-wallet-reverse, component-wallet-fill, component-wallet-fill-reverse, component-wallet-ceiling, component-wallet-burst, component-wallet-auth, component-wallet-auth-reverse, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
+      wallet_rate:
+        type: choice
+        options: ['2000', '3000', '4000', '5000', '6000', '8000', '10000']
+        default: '10000'
+        required: false
       issuer_wait_ms:
         type: choice
         options: ['0', '12']
@@ -68,7 +73,7 @@ jobs:
             '[{"mode":"claims-fast","lanes":1},{"mode":"issuer-journey","lanes":1,"order":"issued","wallet":true},{"mode":"claims-async-burst","lanes":1,"order":"async-burst"}]' ||
             (inputs.mode == 'checkout-paths' || inputs.mode == 'checkout-grace' || inputs.mode == 'checkout-intake' || inputs.mode == 'checkout-ready' || inputs.mode == 'checkout-background' || inputs.mode == 'checkout-window' || inputs.mode == 'checkout-jdbc' || inputs.mode == 'checkout-tuned' || inputs.mode == 'checkout-dispatch' || inputs.mode == 'checkout-hotspots' || inputs.mode == 'checkout-capture' || inputs.mode == 'checkout-notify' || inputs.mode == 'checkout-wallet' || inputs.mode == 'checkout-charges' || inputs.mode == 'checkout-sales' || inputs.mode == 'checkout-ledger' || inputs.mode == 'checkout-fence' || inputs.mode == 'checkout-query' || inputs.mode == 'checkout-node' || inputs.mode == 'checkout-lean' || inputs.mode == 'checkout-budget' || inputs.mode == 'checkout-bind' || inputs.mode == 'checkout-quote' || inputs.mode == 'checkout-recheck' || inputs.mode == 'checkout-signal' || inputs.mode == 'checkout-protect' || inputs.mode == 'checkout-relay') &&
             '[{"mode":"checkout-paths","lanes":1}]' ||
-            (inputs.mode == 'component-direct-wallet' || inputs.mode == 'component-direct-wallet-reverse' || inputs.mode == 'component-wallet-fill' || inputs.mode == 'component-wallet-fill-reverse' || inputs.mode == 'component-wallet-ceiling' || inputs.mode == 'component-wallet-auth' || inputs.mode == 'component-wallet-auth-reverse') &&
+            (inputs.mode == 'component-direct-wallet' || inputs.mode == 'component-direct-wallet-reverse' || inputs.mode == 'component-wallet-fill' || inputs.mode == 'component-wallet-fill-reverse' || inputs.mode == 'component-wallet-ceiling' || inputs.mode == 'component-wallet-burst' || inputs.mode == 'component-wallet-auth' || inputs.mode == 'component-wallet-auth-reverse') &&
             '[{"mode":"component-direct-wallet","lanes":1}]' ||
             (inputs.mode == 'component-issuer' || inputs.mode == 'component-pools' || inputs.mode == 'component-preload') &&
             '[{"mode":"component-issuer","lanes":1}]' ||
@@ -172,7 +177,7 @@ jobs:
             '[{"mode":"capacity","lanes":1},{"mode":"capacity","lanes":8}]' ||
             '[{"mode":"smoke","lanes":1}]') }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ matrix.mode == 'component-direct-wallet' && 40 || (startsWith(inputs.mode, 'component-capture-') || startsWith(inputs.mode, 'component-notify-') || startsWith(inputs.mode, 'component-expedite-') || startsWith(inputs.mode, 'component-bind-') || startsWith(inputs.mode, 'component-admit-') || startsWith(inputs.mode, 'component-quota-') || startsWith(inputs.mode, 'component-lanes-')) && 90 || inputs.mode == 'checkout-charges' && 85 || startsWith(inputs.issuer_control, 'striped-') && 45 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
+    timeout-minutes: ${{ inputs.mode == 'component-wallet-burst' && 16 || matrix.mode == 'component-direct-wallet' && 40 || (startsWith(inputs.mode, 'component-capture-') || startsWith(inputs.mode, 'component-notify-') || startsWith(inputs.mode, 'component-expedite-') || startsWith(inputs.mode, 'component-bind-') || startsWith(inputs.mode, 'component-admit-') || startsWith(inputs.mode, 'component-quota-') || startsWith(inputs.mode, 'component-lanes-')) && 90 || inputs.mode == 'checkout-charges' && 85 || startsWith(inputs.issuer_control, 'striped-') && 45 || (inputs.mode == 'component-green' || matrix.mode == 'component-wallet') && 50 || matrix.mode == 'checkout-paths' && 65 || (matrix.mode == 'claims-slots' || matrix.mode == 'claims-direct' || matrix.mode == 'claims-admission' || matrix.mode == 'issuer-journey' || matrix.mode == 'claims-ledger' || matrix.mode == 'claims-wallet' || matrix.mode == 'claims-replicas' || matrix.mode == 'claims-stripes' || matrix.mode == 'claims-routing' || matrix.mode == 'claims-lock' || matrix.mode == 'claims-threads' || matrix.mode == 'claims-snapshots' || matrix.mode == 'claims-preflight' || matrix.mode == 'claims-overlap' || matrix.mode == 'claims-pacing') && 55 || 25 }}
     env:
       MODE: ${{ matrix.mode }}
       SUITE: ${{ inputs.mode }}
@@ -185,7 +190,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: maven
+          cache: ${{ inputs.mode != 'component-wallet-burst' && 'maven' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -474,7 +479,9 @@ jobs:
           path: target/claims-reference-*.json
           if-no-files-found: error
           retention-days: 7
-      - name: Compare delivered coupons on two fresh isolated stacks
+      - name: Verify delivered coupons on isolated stacks
+        env:
+          WALLET_RATE: ${{ inputs.wallet_rate }}
         if: matrix.mode == 'component-direct-wallet' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
         run: |
           node --test perf/chain/cloud-direct-wallet.test.cjs
@@ -487,7 +494,7 @@ jobs:
             component-wallet-fill-reverse) arms=(collected direct) ;;
             component-wallet-auth) arms=(waiting plain) ;;
             component-wallet-auth-reverse) arms=(plain waiting) ;;
-            component-wallet-ceiling)
+            component-wallet-ceiling|component-wallet-burst)
               CHECKOUT_SECOND_STACK=false python3 -B perf/chain/cloud_direct_wallet.py ceiling
               exit 0
               ;;
@@ -497,7 +504,7 @@ jobs:
           CHECKOUT_SECOND_STACK=true python3 -B perf/chain/cloud_direct_wallet.py "${arms[1]}"
           python3 -B perf/chain/cloud_direct_wallet.py compare
       - name: Retain aggregate wallet timing and reconciliation
-        if: always() && matrix.mode == 'component-direct-wallet'
+        if: always() && matrix.mode == 'component-direct-wallet' && inputs.mode != 'component-wallet-burst'
         uses: actions/upload-artifact@v6
         with:
           name: wallet-pair-${{ github.run_attempt }}

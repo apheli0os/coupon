@@ -8,6 +8,7 @@ import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from statistics import median
 
 import cloud_checkout as lab
 import cloud_claims as claims
@@ -31,9 +32,76 @@ SAMPLE = 808000000
 OUTPUT = lab.ROOT / 'target'
 
 
+BURST_SUITE = 'component-wallet-burst'
+BURST_RATES = (2000, 3000, 4000, 5000, 6000, 8000, 10000)
+
+
+def burst_rate():
+    if os.environ.get('SUITE') != BURST_SUITE:
+        return None
+    value = os.environ.get('WALLET_RATE')
+    require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch' and value in {str(n) for n in BURST_RATES},
+            'A manual wallet rate is required')
+    return int(value)
+
+
+def wallet_plan(steady, ceiling):
+    rate = burst_rate()
+    if rate is not None:
+        require(steady and ceiling, 'Fixed rate requires the isolated direct listener')
+        return (('warmup', 600, 30), ('probe', rate, 30 if rate <= 8000 else 15))
+    return STEADY_PLAN if steady else CEILING_PLAN if ceiling else PLAN
+
+
+def backlog_profile(middle):
+    width = len(middle) // 3
+    require(width >= 3 and len(middle) == 3 * width, 'Expected three equal observation periods')
+    sent = sum(t['sent'] for t in middle)
+    diff = [t['sent'] - t['delivered'] - t['failures'] for t in middle]
+    streak = longest = 0
+    for change in diff:
+        streak = streak + 1 if change > 0 else 0
+        longest = max(longest, streak)
+    net = sum(diff)
+    levels = [t['outstanding'] for t in middle]
+    bands = [levels[i:i + width] for i in range(0, len(levels), width)]
+    typical = [median(band) for band in bands]
+    noise = median([abs(level - center) for band, center in zip(bands, typical) for level in band])
+    rising = typical[0] < typical[1] < typical[2] and typical[2] - typical[0] > max(1, noise)
+    high_tail = min(levels[-3:]) > typical[0] + max(1, 2 * noise)
+    step = typical[2] - typical[0] > max(1, 2 * noise) and high_tail
+    hard = net * 20 > sent
+    legacy = net > 0 and (longest >= 3 or hard)
+    growing = hard or rising or step or (high_tail and longest >= 3)
+    return dict(net=net, longest=longest, legacy=legacy, medians=typical, noise=noise, hard=hard,
+                rising=rising, step=step, high_tail=high_tail, growing=growing)
+
+
+def burst_report(data):
+    print('wallet-scope', json.dumps({k: data[k] for k in (
+        'run_id', 'run_attempt', 'issuer_target', 'cpus', 'cpu_set', 'durability', 'buckets', 'direct_batch',
+        'servlet_limit', 'inflight_limit', 'guards', 'verified_issuance_logs', 'passed')}), flush=True)
+    for row in data['stages']:
+        delta = row['delta']
+        writes = row['writes']
+        commits = row['commit_intervals']
+        n = sum(t['commits'] for t in commits)
+        stats = dict(summary(row), **{k: row[k] for k in (
+            'audited', 'peak', 'delay_ms', 'stop_at', 'cores', 'client_cpu_cores', 'host_tcp_delta', 'backlog',
+            'commits', 'inventory', 'redis', 'durable_without_response', 'timeline', 'sustained_growth', 'longest_growth')})
+        stats.update(elapsed_ms=row['elapsed_ms'], delivered_before_stop=row['delivered_before_stop'],
+            client=writes['client_diagnostics'], socket={k: writes[k] for k in (
+            'early', 'observed', 'past_end', 'max_delay_us', 'end_margin_us', 'connections')},
+            db_commit_ms=round(sum(t['commit_ms'] for t in commits) / n, 3) if n else None,
+            counts={k: delta[k] for k in ('accepted', 'delivered', 'direct_rows', 'direct_batches',
+                    'ledger_inserts', 'fetch_records', 'conflict', 'sentinel_rejected', 'admission_overflow',
+                    'Innodb_row_lock_waits', 'Innodb_log_waits', 'Innodb_buffer_pool_wait_free')})
+        print('wallet-window', json.dumps(stats, separators=(',', ':'), allow_nan=False), flush=True)
+
+
 def selected_arms():
     suite = os.environ.get('SUITE')
-    if suite == CEILING_SUITE:
+    if suite in (CEILING_SUITE, BURST_SUITE):
         return ('ceiling',)
     if suite in AUTH_SUITES:
         require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Wallet auth requires a manual workflow')
@@ -94,21 +162,20 @@ def summarize(row, driver, first):
         item['outstanding'] = outstanding
     require(not outstanding, 'Incomplete HTTP drain')
     middle = timeline[5:seconds - 1]
-    diff = [t['sent'] - t['delivered'] - t['failures'] for t in middle]
-    streak = longest = 0
-    for n in diff:
-        streak = streak + 1 if n > 0 else 0
-        longest = max(longest, streak)
-    net = sum(diff)
-    growth = net > 0 and (longest >= 3 or net > .05 * sum(t['sent'] for t in middle))
-    elapsed = max(seconds * 1000, max(s[2] for s in samples))
+    profile = backlog_profile(middle)
+    halted = (driver['stop_at'] or {}).get('observed_ms')
+    last = max(s[2] for s in samples)
+    row.update(elapsed_ms=round(max(last, halted or 0), 3),
+               delivered_before_stop=sum(s[3] is not None and s[2] <= halted for s in samples) if halted else None)
+    elapsed = max(seconds * 1000, last)
     complete = sent == len(recipients) == total and not driver['stop'] and not driver['failures']
     row.update(launched=sent, observed_delivered=len(actual), timeline=timeline,
                delivered_ms=claims.quantiles(actual), scheduled_ms=claims.quantiles(scheduled),
                within_500ms=sum(t <= 500 for t in actual), scheduled_within_500ms=sum(t <= 500 for t in scheduled),
                drain_ms=round(elapsed - seconds * 1000, 3) if complete else None,
-               net_backlog=net if complete else None, sustained_growth=growth if complete else None,
-               longest_growth=longest if complete else None,
+               backlog=profile if complete else None, net_backlog=profile['net'] if complete else None,
+               sustained_growth=profile['growing'] if complete else None,
+               longest_growth=profile['longest'] if complete else None,
                http_qps=round(sum(calls[5:seconds - 1]) / len(middle), 3) if complete else None,
                delivered_tps=round(sum(t['delivered'] for t in middle) / len(middle), 3) if complete else None,
                including_tail_tps=round(sent * 1000 / elapsed, 3) if complete else None)
@@ -224,6 +291,7 @@ class WalletTrial(issuer.ThreadExperiment):
         arms = selected_arms()
         require(arm in arms, 'Unsupported wallet arm')
         self.steady = arm == 'ceiling'
+        self.burst = burst_rate()
         self.auth = 'plain' if self.steady else arm if arm in AUTH_ARMS else None
         self.ceiling = self.steady or self.auth is not None
         if self.steady:
@@ -243,7 +311,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=4000 if self.ceiling else 1600, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
+                         issuer_target=self.burst or (4000 if self.ceiling else 1600), linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -296,6 +364,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env.update(WALLET_AUTH=self.auth, CHECKOUT_SECOND_STACK=str(lab.SECOND_STACK).lower())
         if self.steady:
             env['WALLET_STEADY'] = 'true'
+        if self.burst:
+            env['WALLET_BURST_RATE'] = str(self.burst)
         return env
 
     def invoke(self, *args):
@@ -307,7 +377,8 @@ class WalletTrial(issuer.ThreadExperiment):
         require(self.ceiling, 'Wallet session requires the ceiling trial')
         if self.generator is None:
             lab.check_host()
-            command = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs', '--session']
+            options = ['--expose-gc', '--max-semi-space-size=32'] if self.burst else []
+            command = ['taskset', '-c', self.client, 'node', *options, 'perf/chain/cloud-direct-wallet.cjs', '--session']
             self.generator = self.stack.enter_context(subprocess.Popen(
                 command, env=self.client_environment(), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
@@ -380,7 +451,7 @@ class WalletTrial(issuer.ThreadExperiment):
         if self.ceiling:
             row['client_connections'] = connection_summary(row['writes'], index)
         if self.steady:
-            issuer.verify_client_diagnostics(row, 'array')
+            issuer.verify_client_diagnostics(row, 'buffer' if self.burst else 'array')
             row.update(steady_profile(self.process_samples, driver, seconds, self.servers.split(',')))
         self.save()
         if row['stop'] or row['failures']:
@@ -416,11 +487,12 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Existing templates or direct trial default changed')
         self.launch()
         self.probe()
-        plan = STEADY_PLAN if self.steady else CEILING_PLAN if self.ceiling else PLAN
+        plan = wallet_plan(self.steady, self.ceiling)
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
             row = self.data['stages'][-1]
-            if not passed and (index or row['stop'] or row['failures'] or row['wallet_rows'] != row['planned']):
+            if not passed and (index or self.burst or row['stop'] or row['failures']
+                               or row['wallet_rows'] != row['planned']):
                 break
         self.phase('verify issuer logs')
         if self.direct:
@@ -480,7 +552,9 @@ def verify_arm(data, arm):
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
             'Missing durable stack')
     rows = data['stages']
-    plan = STEADY_PLAN if steady else CEILING_PLAN if ceiling else PLAN
+    plan = wallet_plan(steady, ceiling)
+    if burst_rate():
+        require(data['issuer_target'] == burst_rate(), 'Unexpected fixed wallet rate')
     require(0 < len(rows) <= len(plan), 'Invalid number of cohorts')
     if ceiling and len(rows) < len(plan):
         require(not rows[-1]['qualified'], 'Wallet ceiling stopped before an unqualified cohort')
@@ -488,7 +562,7 @@ def verify_arm(data, arm):
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (row['qualified'] or index + 1 == len(rows) or
-                     (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
+                     (index == 0 and not burst_rate() and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
                 'Unverified, malformed or extra measurement after pressure')
         verify_measurements(row, arm != 'async')
         if auth:
@@ -497,7 +571,7 @@ def verify_arm(data, arm):
             require(row['client_connections'] == connection_summary(row['writes'], index),
                     'Stored wallet session connection counts differ')
         if steady:
-            issuer.verify_client_diagnostics(row, 'array')
+            issuer.verify_client_diagnostics(row, 'buffer' if burst_rate() else 'array')
         require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),
                 'Stored admission batch or wait counts differ')
     require(data['passed'] == (len(rows) == len(plan) and all(r['qualified'] for r in rows[1:])),
@@ -543,6 +617,8 @@ def main(action):
         try:
             runner.run()
             verify_arm(runner.data, action)
+            if runner.burst:
+                burst_report(runner.data)
             if action == 'ceiling':
                 require(runner.data['passed'], 'Wallet ceiling stopped at an unqualified cohort')
         except Exception as error:

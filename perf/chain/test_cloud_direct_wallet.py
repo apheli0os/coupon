@@ -18,6 +18,33 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_backlog_uses_three_periods_and_keeps_the_previous_warning(self):
+        def profile(levels, first=8):
+            return trial.backlog_profile([dict(sent=1000, delivered=1000 + a - b, failures=0, outstanding=b)
+                                          for a, b in zip([first] + levels, levels)])
+        recovered = profile([10, 7, 6, 6, 4, 6, 7, 12, 10, 5, 12, 5, 7, 8, 10, 6, 4, 10, 16, 7, 4, 6, 5, 9])
+        self.assertTrue(recovered['legacy'])
+        self.assertFalse(recovered['growing'])
+        self.assertEqual([6.5, 7.5, 6.5], recovered['medians'])
+        self.assertFalse(profile([8, 12, 16, 20, 8, 8, 8, 8, 8])['growing'])
+        self.assertTrue(profile([8] * 8 + [500])['hard'])
+        self.assertTrue(profile([8, 9, 8, 14, 13, 14, 21, 22, 8])['rising'])
+        self.assertTrue(profile([8] * 6 + [30] * 3)['step'])
+        self.assertTrue(profile([8] * 6 + [13, 14, 15])['growing'])
+
+    @patch.dict(trial.os.environ, GITHUB_EVENT_NAME='workflow_dispatch', SUITE=trial.BURST_SUITE, WALLET_RATE='10000')
+    def test_direct_probe_is_manual_and_only_targets_the_requested_cohort(self):
+        self.assertEqual(('ceiling',), trial.selected_arms())
+        self.assertEqual((('warmup', 600, 30), ('probe', 10000, 15)), trial.wallet_plan(True, True))
+        for rate in trial.BURST_RATES:
+            with patch.dict(trial.os.environ, WALLET_RATE=str(rate)):
+                self.assertEqual(('probe', rate, 15 if rate == 10000 else 30), trial.wallet_plan(True, True)[1])
+        for change in [dict(GITHUB_EVENT_NAME='pull_request'), dict(WALLET_RATE='9999'), dict(WALLET_RATE='')]:
+            with patch.dict(trial.os.environ, **change), self.assertRaises(RuntimeError):
+                trial.wallet_plan(True, True)
+        with self.assertRaises(RuntimeError):
+            trial.wallet_plan(False, True)
+
     def test_observed_receipt_clock_counts_polls_without_inflating_credits(self):
         row, driver = frame()
         driver.update(pending=2, polls=3, http_calls=303)

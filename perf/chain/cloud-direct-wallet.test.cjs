@@ -222,3 +222,82 @@ test('the preflight checks replay, limits, isolation and revoked tokens before r
     await assert.rejects(exerciseProbe(fault), new RegExp(code));
   }
 });
+
+test('fixed wallet probes accept exactly one warmup and one matching session cohort', async () => {
+  const env = { WALLET_ARM: 'direct', WALLET_STEADY: 'true', WALLET_CEILING: 'true',
+    WALLET_BURST_RATE: '10000', CHECKOUT_SECOND_STACK: 'false', WALLET_AUTH: 'plain' };
+  const run = async () => ({ writes: {}, stop: '', failures: {} });
+  const warmup = '800000000 600 30';
+  const probe = '800300000 10000 15';
+  const received = [];
+  await runSession([warmup, probe], async r => received.push(r.writes.cohort), env, run);
+  assert.deepEqual(received, [0, 1]);
+  for (const target of [2000, 3000, 4000, 5000, 6000, 8000]) {
+    await runSession([warmup, '800300000 ' + target + ' 30'], noWait, { ...env, WALLET_BURST_RATE: String(target) }, run);
+  }
+  for (const list of [[probe], [warmup, '800300000 4000 30'], [warmup, '800300000 10000 30'],
+    [warmup, probe, '800600000 1000 30']]) {
+    await assert.rejects(runSession(list, noWait, env, run));
+  }
+  for (const change of [{ CHECKOUT_SECOND_STACK: 'true' }, { WALLET_BURST_RATE: '10001' },
+    { WALLET_AUTH: 'waiting' }, { WALLET_STEADY: undefined }]) {
+    await assert.rejects(runSession([warmup, probe], noWait, { ...env, ...change }, run));
+  }
+  await assert.rejects(runSession([warmup, probe], noWait, env,
+    async () => ({ writes: {}, stop: 'inflight' })), /wallet_session_stopped/);
+});
+
+test('buffered direct POST measures real delivery and requires the original receipt format', async () => {
+  const { directPost } = require('./cloud-direct-wallet.cjs');
+  const stat = traffic(15);
+  stat.clock();
+  const path = postPath('42', { WALLET_AUTH: 'plain' });
+  const token = 'test';
+  const reply = await directPost(token, path, 'K1', noWait, stat, async (...args) => {
+    assert.deepEqual(args, [token, path, 'POST', 'K1', null, stat.headers, noWait, { index: null, clearDeadline: true }]);
+    return receipt();
+  });
+  assert.deepEqual(reply, receipt());
+  await assert.rejects(directPost(token, path, 'K2', noWait, stat, async () => pending()), /invalid_receipt/);
+  assert.equal(stat.counts.pending, 1);
+  assert.equal(stat.counts.http_calls, 2);
+  assert.equal(stat.counts.polls, 0);
+});
+
+test('direct HTTP deadlines release their timers on close and time out even without a socket', async t => {
+  const { request } = require('./cloud-checkout.cjs');
+  const { EventEmitter } = require('node:events');
+  const http = require('node:http');
+  const timers = new Set();
+  t.mock.method(global, 'setTimeout', (fn, ms) => {
+    assert.equal(ms, 3000);
+    timers.add(fn);
+    return fn;
+  });
+  t.mock.method(global, 'clearTimeout', fn => timers.delete(fn));
+  let req;
+  let receive;
+  t.mock.method(http, 'request', (options, done) => {
+    assert.equal(options.signal, undefined);
+    receive = done;
+    req = new EventEmitter();
+    req.end = () => {};
+    req.destroy = e => { req.emit('error', e); req.emit('close'); };
+    return req;
+  });
+  const start = () => request('test', '/api/coupon/claim/42/requests?receiptVersion=2', 'POST', 'K1',
+    null, null, null, { index: null, clearDeadline: true });
+  const pending = start();
+  assert.equal(timers.size, 1);
+  const response = Object.assign(new EventEmitter(), { statusCode: 200, setEncoding: () => {} });
+  receive(response);
+  response.emit('data', '{"code":0,"data":"ok"}');
+  response.emit('end');
+  req.emit('close');
+  assert.equal(await pending, 'ok');
+  assert.equal(timers.size, 0);
+  const timeout = start();
+  [...timers][0]();
+  await assert.rejects(timeout, { message: 'timeout', phase: 'no_socket' });
+  assert.equal(timers.size, 0);
+});

@@ -74,7 +74,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
   return new Promise((resolve, reject) => {
     let responseStarted = false;
     const req = http.request({ hostname: '127.0.0.1', port: pathPort(path, process.env, port), path, method, headers, agent: trial?.agent ?? agent,
-      signal: AbortSignal.timeout(3000) }, res => {
+      signal: trial?.clearDeadline ? undefined : AbortSignal.timeout(3000) }, res => {
       responseStarted = true;
       let text = '';
       res.setEncoding('utf8');
@@ -91,6 +91,14 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
       });
     });
     req.on('error', e => reject(transportError(req, e.name === 'AbortError' ? 'timeout' : 'network', responseStarted)));
+    if (trial?.clearDeadline) {
+      const timer = setTimeout(() => {
+        const error = new Error('timeout');
+        error.name = 'AbortError';
+        req.destroy(error);
+      }, 3000);
+      req.once('close', () => clearTimeout(timer));
+    }
     if (observeWrite) req.once('finish', () => observeWrite(req.reusedSocket === true, req.socket));
     req.end(payload);
   });

@@ -8,6 +8,13 @@ function postPath(template, env = process.env) {
   return env.WALLET_AUTH === 'plain' ? path : path + '&awaitDelivery=true';
 }
 
+function fixedRate(env) {
+  if (env.WALLET_BURST_RATE === undefined) return null;
+  if (!['2000', '3000', '4000', '5000', '6000', '8000', '10000'].includes(env.WALLET_BURST_RATE)
+      || env.WALLET_STEADY !== 'true') throw new Error('invalid_wallet_rate');
+  return Number(env.WALLET_BURST_RATE);
+}
+
 function sessionAllowed(env) {
   if (env.WALLET_CEILING !== 'true' || env.WALLET_ARM !== 'direct') return false;
   if (env.WALLET_STEADY !== undefined) {
@@ -19,6 +26,7 @@ function sessionAllowed(env) {
 const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
 
 function scope(env, listener) {
+  fixedRate(env);
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
@@ -37,10 +45,12 @@ const steadyPlan = [...ceilingPlan.slice(0, 7), [2000, 60], ...ceilingPlan.slice
 function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
-  validate(first, rate, seconds, true);
+  const target = fixedRate(env);
+  validate(first, rate, seconds, true, target);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_CEILING === 'true') {
-    const plan = env.WALLET_STEADY === 'true' ? steadyPlan : ceilingPlan;
+    const plan = target ? [[600, 30], [target, target === 10000 ? 15 : 30]]
+      : env.WALLET_STEADY === 'true' ? steadyPlan : ceilingPlan;
     if (!sessionAllowed(env) ||
         plan[index]?.[0] !== rate || plan[index]?.[1] !== seconds ||
         rate * seconds >= cohortStride) throw new Error('invalid_wallet_ceiling');
@@ -111,19 +121,36 @@ async function delivered(template, key, token, written, arm, clock, send = reque
   throw new Error('timeout');
 }
 
+const directOptions = Object.freeze({ index: null, clearDeadline: true });
+
+function directPost(token, path, key, written, clock, send = request) {
+  clock.record(false);
+  return send(token, path, 'POST', key, null, clock.headers, written, directOptions).then(receipt => {
+    if (receipt?.state !== 'DELIVERED') {
+      if (receipt?.state === 'PENDING') clock.counts.pending++;
+      throw new Error('invalid_receipt');
+    }
+    return receipt;
+  });
+}
+
 async function measure(args, arm) {
   const [first, rate, seconds] = cohort(args);
   const { template } = await setup(first, rate * seconds, seconds, true);
-  const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics('array') : null;
+  const target = fixedRate(process.env);
+  const storage = target ? 'buffer' : 'array';
+  const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
   try {
     const preparing = performance.now();
-    const take = prepareBuyers(first, rate, seconds);
+    const take = prepareBuyers(first, rate, seconds, credential, storage, target);
+    if (target) global.gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);
-    const send = (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
+    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock)
+      : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
     const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
-      true, 'tick', idleSockets, diagnostics);
+      true, 'tick', idleSockets, diagnostics, target);
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
       result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
@@ -175,7 +202,7 @@ async function runSession(lines, publish, env = process.env, run = measure) {
     const result = await run(args, env.WALLET_ARM);
     stopped = Boolean(result.stop) || Object.keys(result.failures).length > 0;
     return result;
-  }, publish);
+  }, publish, fixedRate(env));
 }
 
 async function main() {
@@ -204,4 +231,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { postPath, scope, cohort, traffic, delivered, probe, runSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, directPost, probe, runSession };

@@ -5,8 +5,9 @@ const cohortStride = 300000;
 const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
-function validate(first, rate, seconds, wide = false) {
-  const allowed = rate === 10000 ? wide && seconds === 15
+function validate(first, rate, seconds, wide = false, fixedWalletRate = null) {
+  const allowed = [5000, 6000, 8000].includes(rate) ? wide && fixedWalletRate === rate && seconds === 30
+    : rate === 10000 ? wide && seconds === 15
     : rate === 4500 ? wide && [30, 60].includes(seconds)
     : (rates.has(rate) || (wide && wideRates.has(rate))) && [15, 30, 60].includes(seconds);
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
@@ -46,8 +47,8 @@ function bufferedBuyers(first, count, sign) {
   };
 }
 
-function prepareBuyers(first, rate, seconds, sign = credential, storage = 'array') {
-  validate(first, rate, seconds, true);
+function prepareBuyers(first, rate, seconds, sign = credential, storage = 'array', fixedWalletRate = null) {
+  validate(first, rate, seconds, true, fixedWalletRate);
   if (storage === 'buffer') return bufferedBuyers(first, rate * seconds, sign);
   if (storage !== 'array') throw new Error('invalid_buyer_storage');
   const tokens = Array.from({ length: rate * seconds }, (_, index) => sign(first + index));
@@ -204,8 +205,8 @@ async function yieldAtBoundary(due, precise, poll) {
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null) {
-  validate(first, rate, seconds, wide);
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null) {
+  validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const limit = wide ? 1536 : 256;
   const ids = Array.isArray(template) ? template : [template];
@@ -563,14 +564,14 @@ async function measure(first, rate, seconds) {
   return { template, templates, setup_ms: Math.round(setupMs * 1000) / 1000, port, quota_headers: quotaHeaders, ...result };
 }
 
-async function cohorts(lines, run, publish) {
+async function cohorts(lines, run, publish, fixedWalletRate = null) {
   let index = 0;
   for await (const line of lines) {
     if (index >= 16 || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) throw new Error('invalid_cohort');
     const [first, rate, seconds] = line.split(' ').map(Number);
-    validate(first, rate, seconds, true);
+    validate(first, rate, seconds, true, fixedWalletRate);
     if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
-    if (rate === 10000 && index !== 6) throw new Error('unexpected_burst_order');
+    if (rate === 10000 && index !== (fixedWalletRate === 10000 ? 1 : 6)) throw new Error('unexpected_burst_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;
