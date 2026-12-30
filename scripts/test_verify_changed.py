@@ -90,6 +90,22 @@ class ChangeVerificationTest(unittest.TestCase):
                          {c.name for c in self.checks('web/tests/cart.mjs', 'scripts/check.py',
                                                       'sql/migration-v14.sql', 'perf/chain/work.cjs')})
 
+    def test_archunit_short_name_is_bound_to_the_exact_surefire_suite(self):
+        name = 'com.mall.coupon.architecture.ArchitectureRulesTest'
+        path = self.root / ('TEST-' + name + '.xml')
+        before = {(path, name): None}
+        case = '<testcase classname="ArchitectureRulesTest" name="controllersMustNotDependOnMappers"/>'
+        path.write_text(f'<testsuite name="{name}">{case}</testsuite>')
+        vc.check_reports(before)
+        for other in ('', 'com.mall.common.architecture.ArchitectureRulesTest'):
+            path.write_text(f'<testsuite name="{other}">{case}</testsuite>')
+            with self.assertRaises(ValueError):
+                vc.check_reports(before)
+        failed = '<testcase classname="ArchitectureRulesTest"><failure/></testcase>'
+        path.write_text(f'<testsuite name="{name}">{case}{failed}</testsuite>')
+        with self.assertRaises(ValueError):
+            vc.check_reports(before)
+
     def test_no_empty_stale_skipped_or_failed_test_evidence(self):
         report = self.root / 'report.xml'
         before = {(report, 'T'): None}

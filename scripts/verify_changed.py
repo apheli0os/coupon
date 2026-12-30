@@ -138,7 +138,11 @@ def check_reports(before):
     for (path, test), previous in before.items():
         if stamp(path) in (None, previous):
             raise ValueError('Missing fresh report for ' + test)
-        cases = [c for c in ET.parse(path).iter('testcase') if c.get('classname') == test]
+        suite = ET.parse(path).getroot()
+        names = {test}
+        if test.endswith('.architecture.ArchitectureRulesTest') and suite.tag == 'testsuite' and suite.get('name') == test:
+            names.add('ArchitectureRulesTest')
+        cases = [c for c in suite.iter('testcase') if c.get('classname') in names]
         if not cases or any(c.find('error') is not None or c.find('failure') is not None for c in cases):
             raise ValueError('Test did not pass: ' + test)
         if not any(c.find('skipped') is None for c in cases):
