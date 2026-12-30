@@ -61,6 +61,18 @@ class ChangeVerificationTest(unittest.TestCase):
             self.assertNotIn('LIVE_DB', child.call_args.kwargs['env'])
             self.assertEqual('1', os.environ['LIVE_DB'])
 
+    def test_hosted_runner_can_resolve_dependencies_without_changing_test_selection(self):
+        command = ('mvn', '-B', '-o', 'test', '-Dtest=CouponTest')
+        hosted = dict(GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux')
+        with patch.dict(os.environ, hosted), patch.object(vc, 'executable', side_effect=lambda tool: tool), \
+                patch.object(vc.subprocess, 'run') as child:
+            vc.invoke(self.root, command)
+            self.assertEqual(['python', '-B', 'scripts/ci_maven.py', '-B', 'test', '-Dtest=CouponTest'], child.call_args.args[0])
+            for key in hosted:
+                with patch.dict(os.environ, {key: 'other'}):
+                    vc.invoke(self.root, command)
+                    self.assertEqual(list(command), child.call_args.args[0])
+
     def test_shared_changes_and_untracked_files_are_covered(self):
         check = self.checks('mall-common/src/main/java/Admission.java')[0]
         self.assertEqual(','.join(sorted(vc.MODULES)), check.command[check.command.index('-pl') + 1])

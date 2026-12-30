@@ -242,6 +242,24 @@ groups:
 
   - name: mall-coupon-issuance
     rules:
+      - alert: CouponDispatchQueueSlow
+        expr: max(mall_coupon_issue_local_dispatch_oldest_seconds) > 0.5
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "领券队列最老待处理任务持续超过半秒"
+      - alert: CouponCreditAuditConflict
+        expr: sum(increase(mall_coupon_credit_audit_total{result=~"invalid|unconfirmed|wallet_mismatch"}[5m])) > 0
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: "到账事件、签发凭据或钱包身份不一致"
+      - alert: CouponCreditRelayErrors
+        expr: sum(increase(mall_coupon_issue_credited_events_total{outcome=~"retry|lease_lost|poll_error"}[2m])) > 0
+        for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "到账通知投递重试或租约异常，检查代理确认与发布任务"
       - alert: CouponIssueConfirmationStalled
         expr: max(mall_coupon_issue_oldest_pending_ms) > 60000
         for: 1m

@@ -230,7 +230,11 @@ def verify(root, preview=False, fresh=False, against_main=False):
     invoke(root, ('python', '-B', 'scripts/check_project_content.py'))
     invoke(root, ('python', '-B', 'scripts/check_tla_models.py', '--repo', '.', '--base', base))
     invoke(root, ('python', '-B', '-m', 'unittest', 'scripts.test_container_boundary', 'scripts.test_verify_changed'))
-    subprocess.run(['git', 'diff', '--check', base, '--'], cwd=root, check=True)
+    try:
+        git(root, 'diff', '--check', base, '--')
+    except subprocess.CalledProcessError as failure:
+        print((failure.stdout or b'').decode('utf8', 'replace'), file=sys.stderr)
+        raise
     if any(c.name == 'web-types' for c in checks) and not (root / 'web/node_modules').is_dir():
         raise ValueError('Missing frontend dependencies. Restore the locked dependencies before local type checking.')
     for check in checks:

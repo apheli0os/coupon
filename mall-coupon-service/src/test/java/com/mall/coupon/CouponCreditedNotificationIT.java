@@ -156,6 +156,16 @@ class CouponCreditedNotificationIT {
                 .andExpect(jsonPath("$.code").value(0)).andExpect(jsonPath("$.data.state").value("DELIVERED")).andReturn();
         assertEquals(tailClaim, claimId(expedited));
 
+        http.perform(get("/api/coupon/credits").header("Authorization", tail.authorization()))
+                .andExpect(jsonPath("$.code").value(0)).andExpect(jsonPath("$.data.length()").value(1))
+                .andExpect(jsonPath("$.data[0].claimId").value(Long.toString(tailClaim)))
+                .andExpect(jsonPath("$.data[0].templateId").value(Long.toString(template)));
+        http.perform(get("/api/coupon/credits").header("Authorization", tail.authorization()).param("before", Long.toString(tailClaim)))
+                .andExpect(jsonPath("$.data.length()").value(0));
+        http.perform(get("/api/coupon/credits").header("Authorization", buyer(FIRST_BUYER + 20).authorization()))
+                .andExpect(jsonPath("$.data.length()").value(0));
+        http.perform(get("/api/coupon/credits/templates/{template}/count", template).header("Authorization", tail.authorization()))
+                .andExpect(jsonPath("$.code").value(ResultCode.FORBIDDEN.getCode()));
         var original = notice(tailClaim);
         sendDuplicate(tailClaim);
         var repeated = sendDuplicate(tailClaim);

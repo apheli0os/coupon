@@ -8,6 +8,7 @@ mall:
       batch-wake-size: 8
       max-inflight: 256
       async-admission: true
+      await-delivery: true
       admission-workers: 4
       batch-quota-read: true
       optimistic-confirm: true

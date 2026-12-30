@@ -67,6 +67,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Verify coupon queue and notification alerts
+        run: |
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/monitoring/prometheus:/rules:ro" \
+            -w /rules/tests prom/prometheus:v2.53.0 test rules coupon-issue.yml
       - name: Exercise delivery, recovery, and replay models
         run: |
           curl --retry 3 -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$RUNNER_TEMP/tla2tools.jar"
