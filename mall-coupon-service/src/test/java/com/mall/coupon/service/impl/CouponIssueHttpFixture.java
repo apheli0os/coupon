@@ -211,6 +211,7 @@ public final class CouponIssueHttpFixture {
             ledger.attachBatchStore(store);
             ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read",
                     Boolean.toString(combined)).withProperty("mall.coupon.issue.combined-preflight",
+                    Boolean.toString(preflight)).withProperty("mall.coupon.issue.single-preflight",
                     Boolean.toString(preflight)).withProperty("mall.coupon.issue.reuse-created-dispatch",
                     Boolean.toString(preflight)), registry);
             var batch = List.of(new Request(13013, "q", "first"), new Request(13013, "Q", "case"),
@@ -277,6 +278,20 @@ public final class CouponIssueHttpFixture {
             assertEquals(3, wallets.countByTemplate(template));
             assertEquals(0L, issues.pending(template));
             assertEquals(combined ? "1" : "0", redis.opsForValue().get(RedisKey.couponStock(template)));
+            if (preflight) {
+                var last = ledger.accept(template, 13015L, "last");
+                var retried = ledger.accept(template, 13015L, "last");
+                assertTrue(last.created());
+                assertFalse(retried.created());
+                assertEquals(last.issue().claimId(), retried.issue().claimId());
+                assertEquals(1, registry.get("mall.coupon.issue.single.preflight.hits").counter().count());
+                assertEquals(4, registry.get("mall.coupon.issue.preflight.requests").tag("outcome", "history").counter().count());
+                context.getBean(CouponIssueDelivery.class).recover(List.of(last.issue()));
+                assertEquals(4, totals.selectById(template).getReceived());
+                assertEquals(4, wallets.countByTemplate(template));
+                assertEquals(0L, issues.pending(template));
+                assertEquals("0", redis.opsForValue().get(RedisKey.couponStock(template)));
+            }
         } finally {
             registry.close();
             cleanup(template);

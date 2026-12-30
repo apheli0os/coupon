@@ -72,6 +72,8 @@ public class CouponIssueLedger {
     private volatile boolean fusedBucketPreflight;
     private volatile boolean reuseCreated;
     private volatile boolean combinedPreflight;
+    private volatile boolean singlePreflight;
+    private Counter singlePreflightHits;
     private Counter preflightFresh;
     private Counter preflightHistory;
     private Counter preflightFailed;
@@ -146,6 +148,10 @@ public class CouponIssueLedger {
         batchQuotaHits = registry.counter("mall.checkout.optimization.hits", "path", "batch_quota_read");
         combinedPreflight = !sharded && batchQuotaRead
                 && environment.getProperty("mall.coupon.issue.combined-preflight", Boolean.class, false);
+        singlePreflightHits = registry.counter("mall.coupon.issue.single.preflight.hits");
+        singlePreflight = combinedPreflight
+                && environment.getProperty("mall.coupon.issue.single-preflight", Boolean.class, false);
+        registry.gauge("mall.coupon.issue.single.preflight.enabled", this, ledger -> ledger.singlePreflightAvailable() ? 1 : 0);
         combinedBucketView = combinedPreflight
                 && environment.getProperty("mall.coupon.issue.combined-bucket-view", Boolean.class, false);
         fusedFresh = registry.counter("mall.coupon.issue.fused.bucket.requests", "outcome", "fresh");
@@ -702,21 +708,29 @@ public class CouponIssueLedger {
         return fusedBucketPreflight && hasStripedBuckets() && preflightAvailable() && batchStore.singleMysql();
     }
 
+    private boolean singlePreflightAvailable() {
+        return singlePreflight && !hasStripedBuckets() && preflightAvailable() && batchStore.singleMysql();
+    }
+
     private Optional<Map<Long, Long>> initialWallet(long template, Map<RequestKey, Request> missing, boolean bucket) {
         if (!preflightAvailable() || missing.size() < (bucket ? 1 : 2) || TransactionSynchronizationManager.isActualTransactionActive()
                 || !missing.keySet().stream().allMatch(key -> externalKey(key.key()))) {
             return Optional.empty();
         }
         var buyers = missing.keySet().stream().map(RequestKey::buyer).distinct().toList();
+        return readPreflight(template, buyers, missing.size());
+    }
+
+    private Optional<Map<Long, Long>> readPreflight(long template, List<Long> buyers, int requests) {
         long started = System.nanoTime();
         try {
             var result = batchStore.freshWallet(template, buyers);
-            recordPreflight(result.isPresent() ? preflightFresh : preflightHistory, missing.size());
+            recordPreflight(result.isPresent() ? preflightFresh : preflightHistory, requests);
             return result;
         } catch (DataIntegrityViolationException invalid) {
             throw invalid;
         } catch (DataAccessException unavailable) {
-            recordPreflight(preflightFailed, missing.size());
+            recordPreflight(preflightFailed, requests);
             return Optional.empty();
         } finally {
             metrics.observeWait("admission_wallet", started);
@@ -1020,11 +1034,19 @@ public class CouponIssueLedger {
     private Acceptance acceptOne(long template, Request request) {
         long buyer = request.buyer();
         String key = request.key();
-        CouponIssue previous = lookup(template, buyer, key);
-        if (previous != null) {
-            return new Acceptance(previous, false);
+        var preflight = singlePreflightAvailable() && externalKey(key) && !TransactionSynchronizationManager.isActualTransactionActive()
+                ? readPreflight(template, List.of(buyer), 1) : Optional.<Map<Long, Long>>empty();
+        long baseline;
+        if (preflight.isPresent()) {
+            baseline = preflight.get().getOrDefault(buyer, 0L);
+            recordPreflight(singlePreflightHits, 1);
+        } else {
+            CouponIssue previous = lookup(template, buyer, key);
+            if (previous != null) {
+                return new Acceptance(previous, false);
+            }
+            baseline = admissionCounts(template, List.of(buyer)).getOrDefault(buyer, 0L);
         }
-        long baseline = admissionCounts(template, List.of(buyer)).getOrDefault(buyer, 0L);
         long started = System.nanoTime();
         try {
             var result = commitAdmission(template, () -> {

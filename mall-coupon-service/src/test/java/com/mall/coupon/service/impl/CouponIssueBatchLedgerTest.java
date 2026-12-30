@@ -30,6 +30,7 @@ import org.springframework.dao.TransientDataAccessResourceException;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.TransactionSystemException;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -295,13 +296,166 @@ class CouponIssueBatchLedgerTest {
     }
 
     private CouponIssueBatchStore enablePreflight() {
+        return enablePreflight(new MockEnvironment(), new SimpleMeterRegistry());
+    }
+
+    private CouponIssueBatchStore enablePreflight(MockEnvironment environment, SimpleMeterRegistry registry) {
         var store = mock(CouponIssueBatchStore.class);
         when(store.enabled()).thenReturn(true);
         when(store.sharesWallet(wallet)).thenReturn(true);
         ledger.attachBatchStore(store);
-        ledger.configureBatchQuota(new MockEnvironment().withProperty("mall.coupon.issue.batch-quota-read", "true")
-                .withProperty("mall.coupon.issue.combined-preflight", "true"), new SimpleMeterRegistry());
+        ledger.configureBatchQuota(environment.withProperty("mall.coupon.issue.batch-quota-read", "true")
+                .withProperty("mall.coupon.issue.combined-preflight", "true"), registry);
         return store;
+    }
+
+    private CouponIssueBatchStore enableSinglePreflight(SimpleMeterRegistry registry) {
+        var environment = new MockEnvironment().withProperty("mall.coupon.issue.single-preflight", "true");
+        var store = enablePreflight(environment, registry);
+        when(store.singleMysql()).thenReturn(true);
+        return store;
+    }
+
+    @Test
+    void singleReadRetainsWalletFloorAndFallsBackToTheExactKeyAfterIssuance() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableSinglePreflight(meters);
+            when(store.freshWallet(17L, List.of(11L))).thenReturn(Optional.of(Map.of(11L, 1L)))
+                    .thenReturn(Optional.empty());
+            when(issues.quota(17L, 11L, "alpha")).thenReturn(new CouponIssueMapper.Quota(0L, 0L, null));
+            when(store.insert(anyList())).thenReturn(1);
+            var firstClaim = ledger.accept(17L, 11L, "alpha");
+            assertTrue(firstClaim.created());
+            assertEquals(2L, firstClaim.issue().userOrdinal());
+            verify(issues, never()).request(17L, 11L, "alpha");
+            when(issues.request(17L, 11L, "alpha")).thenReturn(firstClaim.issue());
+            var replay = ledger.accept(17L, 11L, "alpha");
+            assertFalse(replay.created());
+            assertSame(firstClaim.issue(), replay.issue());
+            verify(issues).request(17L, 11L, "alpha");
+            verify(templates).findForPublish(17L);
+            verify(holds).reserve(firstClaim.issue(), 2, 3L);
+            verify(store).insert(List.of(firstClaim.issue()));
+            verifyNoInteractions(wallet);
+            assertEquals(1, meters.get("mall.coupon.issue.single.preflight.enabled").gauge().value());
+            assertEquals(1, meters.get("mall.coupon.issue.single.preflight.hits").counter().count());
+            assertEquals(1, meters.get("mall.coupon.issue.preflight.requests").tag("outcome", "fresh").counter().count());
+            assertEquals(1, meters.get("mall.coupon.issue.preflight.requests").tag("outcome", "history").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void twoNegativeSingleReadsStillReserveOnlyOnceWhenTheSameKeyRaces() throws Exception {
+        var meters = new SimpleMeterRegistry();
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var store = enableSinglePreflight(meters);
+            var bothRead = new CountDownLatch(2);
+            var issued = new AtomicReference<CouponIssue>();
+            when(store.freshWallet(17L, List.of(11L))).thenAnswer(call -> {
+                bothRead.countDown();
+                assertTrue(bothRead.await(5, TimeUnit.SECONDS));
+                return Optional.of(Map.of());
+            });
+            when(issues.quota(17L, 11L, "alpha")).thenAnswer(call -> {
+                var current = issued.get();
+                return current == null ? new CouponIssueMapper.Quota(0L, 0L, null)
+                        : new CouponIssueMapper.Quota(1L, 1L, current.claimId());
+            });
+            when(issues.request(17L, 11L, "alpha")).thenAnswer(call -> issued.get());
+            when(store.insert(anyList())).thenAnswer(call -> {
+                assertTrue(issued.compareAndSet(null, call.<List<CouponIssue>>getArgument(0).get(0)));
+                return 1;
+            });
+            var a = pool.submit(() -> ledger.accept(17L, 11L, "alpha"));
+            var b = pool.submit(() -> ledger.accept(17L, 11L, "alpha"));
+            var left = a.get(10, TimeUnit.SECONDS);
+            var right = b.get(10, TimeUnit.SECONDS);
+            assertSame(issued.get(), left.issue());
+            assertSame(left.issue(), right.issue());
+            assertTrue(left.created() != right.created());
+            verify(templates, times(2)).findForPublish(17L);
+            verify(issues, times(2)).quota(17L, 11L, "alpha");
+            verify(issues).request(17L, 11L, "alpha");
+            verify(holds).reserve(issued.get(), 2, 3L);
+            verify(store).insert(anyList());
+            verifyNoInteractions(wallet);
+            assertEquals(2, meters.get("mall.coupon.issue.single.preflight.hits").counter().count());
+        } finally {
+            pool.shutdownNow();
+            meters.close();
+        }
+    }
+
+    @Test
+    void singleReadRejectsCorruptionButRechecksOtherKeysWhenHistoryOrReadFailureIsReported() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var store = enableSinglePreflight(meters);
+            when(store.freshWallet(17L, List.of(11L))).thenThrow(new DataIntegrityViolationException("bad count"))
+                    .thenThrow(new DataAccessResourceFailureException("unavailable")).thenReturn(Optional.empty());
+            assertThrows(DataIntegrityViolationException.class, () -> ledger.accept(17L, 11L, "other"));
+            verifyNoInteractions(issues, templates, wallet, holds);
+            when(wallet.counts(17L, List.of(11L))).thenReturn(Map.of(11L, 2L));
+            when(issues.quota(17L, 11L, "other")).thenReturn(new CouponIssueMapper.Quota(0L, 1L, null));
+            for (int i = 0; i < 2; i++) {
+                var refusal = assertThrows(BizException.class, () -> ledger.accept(17L, 11L, "other"));
+                assertEquals(ResultCode.COUPON_LIMIT_EXCEEDED.getCode(), refusal.getCode());
+            }
+            verify(issues, times(2)).request(17L, 11L, "other");
+            verify(wallet, times(2)).counts(17L, List.of(11L));
+            verify(issues, times(2)).quota(17L, 11L, "other");
+            verifyNoInteractions(holds);
+            assertEquals(0, meters.get("mall.coupon.issue.single.preflight.hits").counter().count());
+            assertEquals(1, meters.get("mall.coupon.issue.preflight.requests").tag("outcome", "failed").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void singleReadRequiresExplicitSelectionAnIndependentExternalKeyAndOneSharedMysql() {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var config = new MockEnvironment();
+            var store = enablePreflight(config, meters);
+            when(store.singleMysql()).thenReturn(true);
+            var gauge = meters.get("mall.coupon.issue.single.preflight.enabled").gauge();
+            var original = new CouponIssue(90, 17, 11, null, "alpha", 1, "{}", "old", 0, false);
+            when(issues.request(17L, 11L, "alpha")).thenReturn(original);
+            var internal = new CouponIssue(91, 17, 11, null, "!internal", 2, "{}", "old", 0, false);
+            when(issues.request(17L, 11L, "!internal")).thenReturn(internal);
+            assertEquals(0, gauge.value());
+            assertSame(original, ledger.accept(17L, 11L, "alpha").issue());
+            ledger.configureBatchQuota(config.withProperty("mall.coupon.issue.single-preflight", "true"), meters);
+            assertEquals(1, gauge.value());
+            assertSame(internal, ledger.accept(17L, 11L, "!internal").issue());
+            boolean active = TransactionSynchronizationManager.isActualTransactionActive();
+            try {
+                TransactionSynchronizationManager.setActualTransactionActive(true);
+                assertSame(original, ledger.accept(17L, 11L, "alpha").issue());
+            } finally {
+                TransactionSynchronizationManager.setActualTransactionActive(active);
+            }
+            when(store.sharesWallet(wallet)).thenReturn(false);
+            assertEquals(0, gauge.value());
+            assertSame(original, ledger.accept(17L, 11L, "alpha").issue());
+            when(store.sharesWallet(wallet)).thenReturn(true);
+            when(store.singleMysql()).thenReturn(false);
+            assertEquals(0, gauge.value());
+            assertSame(original, ledger.accept(17L, 11L, "alpha").issue());
+            when(store.singleMysql()).thenReturn(true);
+            twoBuckets(ledger);
+            assertEquals(0, gauge.value());
+            assertSame(original, ledger.accept(17L, 11L, "alpha").issue());
+            verify(store, never()).freshWallet(anyLong(), anyList());
+            verifyNoInteractions(wallet, holds);
+        } finally {
+            meters.close();
+        }
     }
 
     private CouponTemplateBuckets twoBuckets(CouponIssueLedger target) {

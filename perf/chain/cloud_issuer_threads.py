@@ -21,7 +21,8 @@ FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000, 4500)
 FUSED_CONTROLS = ('striped-fused', 'striped-fused-reverse')
 PACING_CONTROLS = ('striped-wake', 'striped-keepalive', 'striped-buffer')
 STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_CONTROLS)
-PAIRED_CONTROLS = ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width',
+SINGLE_CONTROLS = ('single-read', 'single-read-reverse')
+PAIRED_CONTROLS = (*SINGLE_CONTROLS, 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width',
                    'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', *STRIPED_CONTROLS)
 ISSUER_REDO_MIB = 512
 ISSUER_WAKE_SIZE = 8
@@ -393,6 +394,10 @@ def configure_target(runner, target, wait):
         lab.require(not lab.SECOND_STACK and comparison == 'none' and wait == 12 and buckets == 2
                     and runner.direct_batch == 64 and runner.servlet_limit == 256, 'Unexpected burst configuration')
         runner.data['burst_only'] = True
+    if comparison in SINGLE_CONTROLS:
+        lab.require((target, buckets, wait, runner.direct_batch, runner.servlet_limit) == (1600, 1, 12, 64, 128),
+                    'Unexpected single claim profile')
+        runner.data['single_preflight'] = (comparison == 'single-read') != lab.SECOND_STACK
     if comparison in ('first', 'first-session'):
         lab.require(buckets == 2 and wait == 12, 'First request measurement needs striped lanes and bounded waiting')
         runner.data['issuer_collect_first'] = comparison == 'first-session' or not lab.SECOND_STACK
@@ -673,6 +678,33 @@ def verify_ahead(row, batch=64):
     if used:
         timing = row['timers'].get('mall_coupon_issue_wait:admission_ahead', {})
         lab.require(timing.get('count', 0) * batch >= used, 'Missing prefetched batch timer')
+
+
+def single_measurement(payload, expected):
+    enabled = lab.value(payload, 'mall_coupon_issue_single_preflight_enabled')
+    hits = lab.value(payload, 'mall_coupon_issue_single_preflight_hits_total')
+    lab.require(enabled == int(expected) and hits is not None and hits.is_integer() and hits >= 0
+                and (expected or not hits), 'Missing or inconsistent single claim metrics')
+    return bool(enabled), int(hits)
+
+
+def single_evidence(row, enabled):
+    delta = row['delta']
+    hits = delta['single_hits']
+    batches = delta['admission_count']
+    lab.require(type(hits) is int and 0 <= hits <= batches and (enabled or not hits),
+                'Inconsistent single claim hit count')
+    if not row['failures'] and not row.get('stop'):
+        n = row['accepted']
+        fresh = delta['preflight_fresh']
+        singles = hits if enabled else n - fresh
+        lab.require(n == delta['admission_sum'] and 0 <= singles <= batches <= n
+                    and type(fresh) is int and 0 <= fresh <= n
+                    and (fresh == n if enabled else hits == 0)
+                    and 2 * (batches - singles) <= n - singles <= 64 * (batches - singles),
+                    'Single claim workload does not reconcile')
+        return dict(enabled=enabled, hits=hits, singles=int(singles), grouped=int(n - singles))
+    return dict(enabled=enabled, hits=hits, singles=None, grouped=None)
 
 
 def preflight_counters(payload, mode):
@@ -975,6 +1007,8 @@ class ThreadExperiment(claims.ClaimRunner):
             if 'issuer_local_session' in self.data:
                 local = str(self.data['issuer_local_session']).lower()
                 options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
+            if 'single_preflight' in self.data:
+                options.append('--mall.coupon.issue.single-preflight=' + str(self.data['single_preflight']).lower())
             if 'issuer_fused' in self.data:
                 options.append('--mall.coupon.issue.fused-bucket-preflight=' + str(self.data['issuer_fused']).lower())
             if 'issuer_keep_alive_requests' in self.data:
@@ -1008,6 +1042,10 @@ class ThreadExperiment(claims.ClaimRunner):
             wake = verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             if self.data.get('issuer_comparison') in STRIPED_CONTROLS:
                 self.data['observed_batch_wake_size'] = wake
+            if 'single_preflight' in self.data:
+                enabled, hits = single_measurement(coupon, self.data['single_preflight'])
+                self.data['observed_single_preflight'] = enabled
+                counters['single_hits'] = hits
             if 'issuer_fused' in self.data:
                 counters.update(fused_counters(coupon, self.data['issuer_fused']))
             if 'issuer_collect_first' in self.data:
@@ -1196,6 +1234,8 @@ class ThreadExperiment(claims.ClaimRunner):
                 lab.require(row['delta']['delivery_reads'] >= row['delivered'], 'Unverified bound claim reads')
         if passed and self.preflight_mode:
             verify_preflight(row, self.preflight_mode)
+            if 'single_preflight' in self.data:
+                row['single_evidence'] = single_evidence(row, self.data['single_preflight'])
         if passed and self.ahead_mode == 'ahead':
             verify_ahead(row, self.direct_batch)
         if passed and self.snapshot_mode:

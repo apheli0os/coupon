@@ -36,6 +36,37 @@ class IssuerPairTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_arm(arm, *args)
 
+    def test_single_reads_match_runtime_settings_and_measured_solo_buyer_counts(self):
+        for control in issuer.SINGLE_CONTROLS:
+            for second in (False, True):
+                arm = deepcopy(self.data)
+                enabled = (control == 'single-read') != second
+                arm.update(issuer_target=1600, preflight_mode='combined', ledger_arm='prepared', fetch_ms=75,
+                           issue_fetch_min_bytes=32768, issuer_control=control if second else 'none',
+                           second_stack=second, servlet_limit=128, passed=True, single_preflight=enabled,
+                           observed_single_preflight=enabled, variant='reference-1600' if second else 'fast-1600')
+                arm['stages'].append(deepcopy(arm['stages'][0]))
+                for row in arm['stages']:
+                    row.update(qualified=True, endpoint_port=24181 if second else 23181, http_boundary=dict(count=10),
+                               delta=dict(auth_keys=10, auth_checks=10, jwt_checks=10, auth_calls=8, admission_sum=10, admission_count=4, preflight_fresh=10 if enabled else 8,
+                                          single_hits=2 if enabled else 0))
+                    row['admission_before']['threads'] = row['admission_after']['threads'] = 128
+                    row['single_evidence'] = issuer.single_evidence(row, enabled)
+                    self.assertEqual(row['single_evidence']['singles'], 2)
+                row['kind'] = 'probe'
+                args = self.sha, 1600, 12, '64x128', second, control, 1
+                check_arm(arm, *args)
+                with patch.dict(arm, observed_single_preflight=not enabled), self.assertRaises(ValueError):
+                    check_arm(arm, *args)
+                with patch.dict(row['single_evidence'], singles=10), self.assertRaisesRegex(ValueError, 'evidence'):
+                    check_arm(arm, *args)
+                with patch.dict(row['delta'], single_hits=5), self.assertRaises(ValueError):
+                    check_arm(arm, *args)
+                with patch.dict(row['delta'], single_hits=0, preflight_fresh=10), \
+                        patch.dict(row, single_evidence=dict(enabled=enabled, hits=0, singles=0, grouped=10)), \
+                        self.assertRaisesRegex(ValueError, 'No measured single'):
+                    check_arm(arm, *args)
+
     def test_two_buckets_need_evidence_for_both_partitioning_arms(self):
         self.data.update(buckets=2, issuer_view=True, issuer_span=4, partitions=8, issue_workers=2, assignment=[4, 4])
         row = self.data['stages'][0]

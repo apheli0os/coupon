@@ -68,12 +68,26 @@ SeenBefore(previous) == {id \in previous : Owner(id) \in Buyers}
 EarlyMatch(previous, b) ==
     IF SeenBefore(previous) = {} THEN {}
     ELSE {id \in previous : Owner(id) = b /\ Request(id) = "same"}
+SinglePreflightSafety(previous, b) ==
+    LET history == previous \cap Owned(b)
+        early == IF history = {} THEN {} ELSE previous \cap Matching(b)
+        lockedReplay == IF early = {} THEN Matching(b) ELSE early
+        position == Bigger(wallet[b], MaxOrdinal(Owned(b)))
+    IN /\ early = previous \cap Matching(b)
+       /\ lockedReplay = Matching(b)
+       /\ (history = {} /\ Matching(b) # {} => lockedReplay # {})
+       /\ (wallet[b] >= 2 => position >= 2)
+       /\ \A remaining \in 0..1 :
+           LET result == IF lockedReplay # {} THEN "reuse" ELSE IF remaining = 0 THEN "sold" ELSE
+                         IF position >= 2 THEN "limited" ELSE "create"
+           IN result = Decision(b, Matching(b), CombinedLast(b), remaining)
 PreflightSafety ==
     locked => \A previous \in SUBSET issued :
         \A b \in Buyers :
             LET early == EarlyMatch(previous, b)
                 after == IF early # {} THEN early ELSE CombinedReplay(b)
-            IN /\ early = previous \cap Matching(b)
+            IN /\ SinglePreflightSafety(previous, b)
+               /\ early = previous \cap Matching(b)
                /\ after = Matching(b)
                /\ \A total \in Cardinality(issued)..5 :
                     Decision(b, after, CombinedLast(b), Available(total)) =

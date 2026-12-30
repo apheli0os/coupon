@@ -77,6 +77,25 @@ def check_diagnostic_plan(rows):
 
 def check_arm(data, sha, target, wait, profile, reference, comparison='wake', buckets=1):
     require(comparison in issuer.PAIRED_CONTROLS, 'Unknown paired measurement')
+    if comparison in issuer.SINGLE_CONTROLS:
+        enabled = (comparison == 'single-read') != reference
+        require((target, wait, profile, buckets) == (1600, 12, '64x128', 1)
+                and data.get('single_preflight') is data.get('observed_single_preflight') is enabled
+                and data.get('preflight_mode') == 'combined' and data.get('ledger_arm') == 'prepared'
+                and data.get('fetch_ms') == 75 and data.get('issue_fetch_min_bytes') == 32768,
+                'Unexpected single claim comparison')
+        try:
+            for row in data['stages']:
+                require(row.get('single_evidence') == issuer.single_evidence(row, enabled),
+                        'Single claim evidence mismatch')
+            if data['passed']:
+                require(any(row['kind'] != 'warmup' and row['qualified'] and (row['single_evidence']['singles'] or 0) > 0
+                            for row in data['stages']), 'No measured single claim')
+        except (RuntimeError, KeyError) as error:
+            raise ValueError('Invalid single claim evidence') from error
+    else:
+        require('single_preflight' not in data and 'observed_single_preflight' not in data,
+                'Unexpected single claim override')
     striped = comparison in issuer.STRIPED_CONTROLS
     require(target != 4500 or comparison in issuer.PACING_CONTROLS, '4500 requires a striped diagnostic for pacing')
     if comparison in issuer.FUSED_CONTROLS:
@@ -214,12 +233,12 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
             reads = sql.get('mall_coupon:SELECT:session_readonly', {}).get('count', 0)
             require(commits > 0 and (reads == 0 if data['issuer_local_session'] else reads > 0),
                     'Missing JDBC session evidence')
-        if (comparison == 'revocation' or striped) and row.get('qualified'):
+        if (comparison == 'revocation' or striped or comparison in issuer.SINGLE_CONTROLS) and row.get('qualified'):
             checks = row['delta']
             require(checks['auth_keys'] == checks['auth_checks'] == checks['jwt_checks'] == n
                     and 0 < checks['auth_calls'] <= n <= checks['auth_calls'] * (16 if data['revocation_wait_us'] else 1),
                     'Missing revocation evidence')
-        if (comparison in ('width', 'revocation') or striped) and row.get('qualified'):
+        if (comparison in ('width', 'revocation') or striped or comparison in issuer.SINGLE_CONTROLS) and row.get('qualified'):
             boundary = row.get('http_boundary') or {}
             require(boundary.get('count') == row['accepted'] > 0, 'Incomplete end-to-end timing evidence')
         timeline = row['timeline']
@@ -241,10 +260,12 @@ def compare(candidate, reference):
             require((candidate[field], reference[field]) == (128, 64), 'Incorrect measured admission widths')
         else:
             require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
-    if reference.get('issuer_control') in issuer.STRIPED_CONTROLS:
+    if reference.get('issuer_control') in issuer.SINGLE_CONTROLS:
+        require(candidate['single_preflight'] is not reference['single_preflight'], 'Missing single claim control')
+    if reference.get('issuer_control') in (*issuer.STRIPED_CONTROLS, *issuer.SINGLE_CONTROLS):
         for arm in (candidate, reference):
             require(arm.get('passed') is True and arm.get('qualified_waits', 0) > 0,
-                    'Striped issuer target not sustained by ' + arm['variant'])
+                    'Issuer target not sustained by ' + arm['variant'])
             try:
                 issuer.require_target(arm, arm['issuer_target'])
             except RuntimeError as error:

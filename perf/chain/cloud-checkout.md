@@ -437,6 +437,12 @@ An immediate checkout can finish the order request even if the coupon request fa
 
 The admission pair fixes one active order partition, two coupon buckets, native coupon routing and the same quote assignment. The prepared profile uses prepared statements, combined history and quota reads, optimistic confirmation, reusable verified snapshots and collection from the first request in a bucket. It can group up to 64 requests, wakes at eight and waits at most 12 ms for the group. Check the observed settings and actual counters. This comparison measures the combined profile and cannot attribute a gain to a single setting. A batch can shrink after wakeup when a queued caller withdraws.
 
+### Checking a single admission on a shared MySQL database
+
+Compare `single-read` with `single-read-reverse` in separate runs. Both stacks use one bucket, 64x128, a 12 ms budget and the 1,600 target. The experiment toggles only `mall.coupon.issue.single-preflight`. The ordinary combined preflight for multi-buyer batches remains enabled. Compare the same low-rate cohorts first. A fresh solo admission can replace two reads before the lock with one. History, an existing transaction, sharding or a failed preflight can require the ordinary reads. Do not count a replay as a new issuance.
+
+Check runtime enablement, single hits, grouped requests, locked quota reads, rates, both confirmation clocks and tracked SQL per delivered coupon. Report any high-rate cohort with no solo requests separately. Disable the option to restore the previous path.
+
 ### Attributing binding and redemption work
 
 The binding pair uses identical quote assignments, order creation settings, payment checks and buyer deadlines. The grouped arm can only combine requests for the same order database. Report how many rows actually used grouped commits, the three queue exit reasons, any fallback, and the resulting paid and redeemed counts. Exclude interrupted cohorts from capacity, even if they reconcile after the cutoff.

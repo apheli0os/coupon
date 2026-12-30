@@ -40,7 +40,7 @@ param(
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'single-read', 'single-read-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '4500', '10000')][string]$IssuerTarget = '2000'
@@ -151,6 +151,10 @@ if ($MerchantDrain -and (-not $BenchmarkOnly -or $IssuerControl -ne 'none' -or
 if ($IssuerTarget -eq '4500' -and (-not $BenchmarkOnly -or
         $IssuerControl -notin @('striped-wake', 'striped-keepalive', 'striped-buffer'))) {
     throw "The 4500 target is reserved for isolated striped comparisons."
+}
+if ($IssuerControl -in @('single-read', 'single-read-reverse') -and
+        ($IssuerBuckets -ne '1' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x128' -or $IssuerTarget -ne '1600')) {
+    throw "Single claim comparisons require one bucket, 64x128, a 12 ms wait and the 1600 target."
 }
 if ($IssuerControl -eq 'async' -and $IssuerTarget -ne '10000') {
     throw "Async diagnostics require the bounded direct burst."

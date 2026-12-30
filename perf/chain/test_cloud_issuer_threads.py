@@ -6,6 +6,29 @@ import cloud_issuer_threads as driver
 
 
 class ThreadComparisonTest(unittest.TestCase):
+    def test_single_preflight_is_confined_to_the_audited_one_bucket_profile(self):
+        for control in driver.SINGLE_CONTROLS:
+            for second in (False, True):
+                enabled = (control == 'single-read') != second
+                with patch.dict(driver.os.environ, ISSUER_CONTROL=control, ISSUER_BUCKETS='1'), \
+                        patch.object(driver.lab, 'SECOND_STACK', second):
+                    runner = Mock(data={}, direct_batch=64, servlet_limit=128)
+                    driver.configure_target(runner, 1600, 12)
+                    self.assertIs(runner.data['single_preflight'], enabled)
+                    for bad in (2000, 4500):
+                        with self.assertRaises(RuntimeError):
+                            driver.configure_target(runner, bad, 12)
+                    with patch.dict(driver.os.environ, ISSUER_BUCKETS='2'), self.assertRaises(RuntimeError):
+                        driver.configure_target(runner, 1600, 12)
+        prefix = 'mall_coupon_issue_single_preflight_'
+        sample = prefix + 'enabled 1\n' + prefix + 'hits_total 11'
+        self.assertEqual((True, 11), driver.single_measurement(sample, True))
+        for invalid in ('', sample.replace('11', '1.25'), sample.replace('11', '-1')):
+            with self.assertRaises(RuntimeError):
+                driver.single_measurement(invalid, True)
+        with self.assertRaises(RuntimeError):
+            driver.single_measurement(sample.replace('enabled 1', 'enabled 0'), False)
+
     def test_fused_query_requires_observed_runtime_setting_and_distinct_counts(self):
         payload = ('mall_coupon_issue_fused_bucket_enabled 1\n'
                    'mall_coupon_issue_fused_bucket_reads_total 2\n'
