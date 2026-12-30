@@ -157,6 +157,8 @@ class IssuerPairTest(unittest.TestCase):
         return dict(storage=storage, preparation=phase, window=dict(phase, elapsed_ms=seconds * 1000,
                     gc=dict(count=2, major_count=1, total_ms=3, max_ms=2, max_at_ms=2000)),
                     event_loop=dict(resolution_ms=10, samples=seconds * 95, p99_ms=12, max_ms=14),
+                    scheduler_window=dict(lead_ms=6, trail_ms=10, runtime_ms=8, runnable_ms=.05, samples=20,
+                                          read_ms=.4, max_read_ms=.04),
                     worst_delay=dict(due_ms=2000, observed_ms=2004, gc_count=1, gc_major_count=1, gc_overlap_ms=2),
                     memory_bytes={name: dict(heap_used=123456, external=234567, rss=1048576) for name in
                                   ('before_prepare', 'after_prepare', 'window_start', 'window_end')})
@@ -238,6 +240,12 @@ class IssuerPairTest(unittest.TestCase):
             evidence['worst_delay'].update(due_ms=757.75, observed_ms=870.21)
             args = self.sha, 4000, 12, '64x256', bool(reference), 'striped-buffer', 2
             check_arm(arm, *args)
+            for change in (dict(lead_ms=-1), dict(samples=1), dict(read_ms=.001), dict(runtime_ms=50),
+                           dict(trail_ms=float('inf')), dict(runnable_ms=10), dict(raw='untrusted')):
+                with patch.dict(evidence['scheduler_window'], **change), self.assertRaisesRegex(ValueError, 'scheduler window'):
+                    check_arm(arm, *args)
+            with patch.dict(evidence, scheduler_window=None), self.assertRaisesRegex(ValueError, 'Missing late'):
+                check_arm(arm, *args)
             with patch.dict(stop, observed_ms=765), self.assertRaisesRegex(ValueError, 'stopped buyer'):
                 check_arm(arm, *args)
             with self.assertRaisesRegex(ValueError, 'not sustained'):

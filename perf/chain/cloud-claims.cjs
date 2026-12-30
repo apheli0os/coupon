@@ -77,7 +77,7 @@ function buyerStorage(env, rate) {
 
 const milliseconds = n => Math.round(n * 1000) / 1000;
 
-function clientPoint() {
+function readMainSchedule() {
   let schedule = [];
   if (process.platform === 'linux') {
     try {
@@ -86,6 +86,11 @@ function clientPoint() {
       if (!['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error;
     }
   }
+  return schedule;
+}
+
+function clientPoint() {
+  const schedule = readMainSchedule();
   const { heapUsed, external, rss } = process.memoryUsage();
   return { at: performance.now(), cpu: process.cpuUsage(), schedule, memory: { heap_used: heapUsed, external, rss } };
 }
@@ -141,9 +146,36 @@ function worstDelay(start, rate, sends, stopAt, entries) {
     gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
 }
 
+function schedulerWindow(points, start, delay) {
+  const due = start + delay.due_ms;
+  const observed = start + delay.observed_ms;
+  const left = points.findLast(p => p.end <= due);
+  const right = points.find(p => p.begin >= observed);
+  if (!left || !right || left === right) return null;
+  const delta = i => right.schedule[i] - left.schedule[i];
+  if (![0, 1].every(i => Number.isFinite(delta(i)) && delta(i) >= 0)) return null;
+  return {
+    lead_ms: milliseconds(due - left.begin),
+    trail_ms: milliseconds(right.end - observed),
+    runtime_ms: milliseconds(delta(0) / 1e6),
+    runnable_ms: milliseconds(delta(1) / 1e6),
+    samples: points.length,
+    read_ms: milliseconds(points.reduce((n, p) => n + p.end - p.begin, 0)),
+    max_read_ms: milliseconds(points.reduce((n, p) => Math.max(n, p.end - p.begin), 0))
+  };
+}
+
 function clientDiagnostics(storage) {
   const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
   const batches = [];
+  const schedule = [];
+  let timer;
+  const sample = () => {
+    if (schedule.length >= 4096) return;
+    const begin = performance.now();
+    const counters = readMainSchedule();
+    schedule.push({ begin, schedule: counters, end: performance.now() });
+  };
   const observer = new PerformanceObserver(list => batches.push(list));
   const resolution = 10;
   const loop = monitorEventLoopDelay({ resolution });
@@ -155,7 +187,14 @@ function clientDiagnostics(storage) {
     prepared() { prepared = clientPoint(); },
     start() {
       opening = clientPoint();
+      sample();
+      timer = setInterval(sample, 20);
+      timer.unref();
       loop.enable();
+    },
+    emitted() {
+      clearInterval(timer);
+      sample();
     },
     async finish(start, end, rate, sends, stopAt) {
       loop.disable();
@@ -165,15 +204,17 @@ function clientDiagnostics(storage) {
       const entries = batches.flatMap(list => list.getEntries()).concat(observer.takeRecords())
         .sort((a, b) => a.startTime - b.startTime);
       const samples = loop.count;
+      const delay = worstDelay(start, rate, sends, stopAt, entries);
       return { storage, memory_bytes: { before_prepare: before.memory, after_prepare: prepared.memory,
         window_start: opening.memory, window_end: closing.memory },
         preparation: clientPhase(before, prepared, entries),
         window: clientPhase(opening, closing, entries, start, end),
         event_loop: { resolution_ms: resolution, samples, p99_ms: samples ? milliseconds(loop.percentile(99) / 1e6) : null,
           max_ms: samples ? milliseconds(loop.max / 1e6) : null },
-        worst_delay: worstDelay(start, rate, sends, stopAt, entries) };
+        worst_delay: delay, scheduler_window: schedulerWindow(schedule, start, delay) };
     },
     close() {
+      clearInterval(timer);
       observer.disconnect();
       loop.disable();
     }
@@ -326,6 +367,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
+  diagnostics?.emitted();
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
@@ -646,4 +688,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, schedulerWindow, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

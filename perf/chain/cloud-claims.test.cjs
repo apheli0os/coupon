@@ -207,6 +207,21 @@ test('GC intersections clip to the blocked buyer and never double count overlapp
     due_ms: 0.5, observed_ms: 4, gc_count: 0, gc_major_count: 0, gc_overlap_ms: 0 });
 });
 
+test('scheduler evidence encloses the worst buyer without using samples that intersect the delay', () => {
+  const { schedulerWindow } = require('./cloud-claims.cjs');
+  const point = (begin, runtime, runnable) => ({ begin, end: begin + 1, schedule: [runtime * 1e6, runnable * 1e6] });
+  const snapshots = [point(100, 0, 0), point(120, 4, 1), point(126, 7, 1), point(235, 10, 104),
+    point(240, 13, 106), point(260, 18, 110)];
+  const delay = { due_ms: 26.5, observed_ms: 135.25 };
+  assert.deepEqual(schedulerWindow(snapshots, 100, delay), {
+    lead_ms: 6.5, trail_ms: 5.75, runtime_ms: 9, runnable_ms: 105, samples: 6, read_ms: 6, max_read_ms: 1
+  });
+  assert.equal(schedulerWindow(snapshots.slice(2), 100, delay), null);
+  assert.equal(schedulerWindow(snapshots.slice(0, 4), 100, delay), null);
+  assert.equal(schedulerWindow([point(101, 1, 10), point(240, 10, 9)], 100, delay), null);
+  assert.equal(schedulerWindow([point(101, 1, 10), {begin: 240, end: 241, schedule: []}], 100, delay), null);
+});
+
 test('both instrumented clients retain diagnostics after scheduler failure without exposing identities', async () => {
   const { clientDiagnostics } = require('./cloud-claims.cjs');
   for (const storage of ['buffer', 'array']) {

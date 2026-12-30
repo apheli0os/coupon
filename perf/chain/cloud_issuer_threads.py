@@ -210,7 +210,7 @@ def verify_client_diagnostics(row, storage):
         lab.require('client_diagnostics' not in writes, 'Unexpected client diagnostics')
         return
     evidence = writes.get('client_diagnostics')
-    lab.require(storage in ('array', 'buffer') and fields(evidence, 'storage memory_bytes preparation window event_loop worst_delay')
+    lab.require(storage in ('array', 'buffer') and fields(evidence, 'storage memory_bytes preparation window event_loop worst_delay scheduler_window')
                 and evidence['storage'] == storage and writes.get('prepared_buyers') == row['planned']
                 and quantity(writes.get('preparation_ms')) and quantity(row.get('client_cpu_cores')),
                 'Missing buyer storage evidence')
@@ -248,8 +248,18 @@ def verify_client_diagnostics(row, storage):
                 and delay['gc_major_count'] <= gc['major_count'] and quantity(delay['gc_overlap_ms'])
                 and delay['gc_overlap_ms'] <= min(gc['total_ms'], row['delay_ms'] + .002)
                 and (delay['gc_count'] or not delay['gc_overlap_ms']), 'Invalid client delay correlation')
+    window = evidence['scheduler_window']
+    if window is not None:
+        lab.require(fields(window, 'lead_ms trail_ms runtime_ms runnable_ms samples read_ms max_read_ms')
+                    and count(window['samples']) and 2 <= window['samples'] <= 4096
+                    and all(quantity(v) for k, v in window.items() if k != 'samples')
+                    and window['max_read_ms'] <= window['read_ms'] + .001
+                    and window['runtime_ms'] <= evidence['window']['main_runtime_ms'] + .002
+                    and window['runnable_ms'] <= evidence['window']['main_runnable_ms'] + .002,
+                    'Invalid scheduler window')
     stop = row.get('stop_at') or {}
     if stop.get('reason') == 'late':
+        lab.require(window is not None, 'Missing late scheduler window')
         lab.require(abs(stop['due_ms'] - delay['due_ms']) <= .001 and abs(stop['observed_ms'] - delay['observed_ms']) <= .001,
                     'Missing stopped buyer delay')
 

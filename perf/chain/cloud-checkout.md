@@ -431,6 +431,8 @@ Each direct payment stage records the first second in ten 100 ms intervals and r
 
 The wallet layout pairs use identical quote assignments on both stacks. Every complete block of 16 buyers gives each order lane one signed and one ordinary quote. An interrupted cohort still needs recovery and cannot establish capacity. Each independent job runs on one standard hosted Linux machine. Keep the most recent failed rate alongside the highest qualified rate when presenting results.
 
+The isolated `striped-buffer` pair samples Linux main-thread runtime and runnable wait every 20 ms while issuing buyers. Only the two samples enclosing the worst scheduled delay contribute to the reported CPU deltas. Check lead and trail time, sample read overhead, GC overlap and connection statistics. The enclosing interval can be wider than the delay. Do not treat unclassified time as CPU contention. Missing counters cannot establish a cause. Driver timing, the 100 ms stop and the in-flight limit are unchanged.
+
 ### Following a claim under pressure
 
 An immediate checkout can finish the order request even if the coupon request fails. The client keeps aggregate 429 responses by endpoint, including HTTP 200 application responses carrying code 429. The `claim_pressure` section compares claim responses with Sentinel, queue expiration and overflow events. Acceleration calls are a separate endpoint. A client may miss an error after a connection closes. Preserve any unmatched count and reconcile the order and its eventual inventory release before making an attribution.
