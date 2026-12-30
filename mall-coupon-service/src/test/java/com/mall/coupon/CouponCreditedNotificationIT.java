@@ -13,6 +13,7 @@ import com.mall.coupon.service.impl.CouponIssueDelivery;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.job.CouponIssueRecoveryJob;
+import com.mall.coupon.mapper.CouponCreditedEventMapper;
 import com.mall.coupon.service.CouponTemplateService;
 import com.mall.coupon.service.impl.CouponIssueLedger;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -104,6 +105,9 @@ class CouponCreditedNotificationIT {
 
     @Autowired
     private CouponIssueRecoveryJob recovery;
+
+    @Autowired
+    private CouponCreditedEventMapper eventMapper;
 
     @MockBean
     private OrderFeignClient orders;
@@ -249,7 +253,27 @@ class CouponCreditedNotificationIT {
         assertEquals(1, count("SELECT COUNT(*) FROM coupon_claim_issue WHERE template_id=? AND attempts>0", template));
         assertEquals(1, count("SELECT COUNT(*) FROM user_coupon WHERE template_id=?", template));
         assertEquals(1, count("SELECT received FROM coupon_template WHERE id=?", template));
-        assertEquals(claim, notice(claim).claimId());
+        var originalNotice = notice(claim);
+        assertEquals(claim, originalNotice.claimId());
+        String expired = java.util.UUID.randomUUID().toString();
+        String current = java.util.UUID.randomUUID().toString();
+        assertEquals(1, jdbc.update("""
+                UPDATE coupon_claim_issue SET credited_event_sent_at=NULL,
+                  credited_event_due_at=TIMESTAMPADD(MINUTE,5,CURRENT_TIMESTAMP(3)),
+                  credited_event_lease_token=? WHERE claim_id=? AND delivered_at IS NOT NULL
+                """, current, claim));
+        assertEquals(0, eventMapper.markSent(expired, List.of(claim)));
+        assertEquals(0, eventMapper.retry(expired, List.of(claim)));
+        assertEquals(0, acknowledged(template));
+        assertEquals(1, jdbc.update("""
+                UPDATE coupon_claim_issue SET credited_event_due_at=TIMESTAMPADD(SECOND,-1,CURRENT_TIMESTAMP(3))
+                WHERE claim_id=? AND credited_event_lease_token=?
+                """, claim, current));
+        await().atMost(DEADLINE).untilAsserted(() -> assertEquals(1, acknowledged(template)));
+        assertEquals(0, eventMapper.markSent(current, List.of(claim)));
+        assertEquals(originalNotice, notice(claim));
+        assertEquals(1, count("SELECT COUNT(*) FROM coupon_credit_notice WHERE template_id=?", template));
+        assertEquals(1, count("SELECT received FROM coupon_template WHERE id=?", template));
         assertEquals(buyer.id(), notice(claim).userId());
         assertEquals(template, notice(claim).templateId());
     }
