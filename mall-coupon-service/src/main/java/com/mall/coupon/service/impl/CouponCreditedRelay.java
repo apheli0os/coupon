@@ -22,7 +22,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
@@ -41,7 +41,7 @@ final class CouponCreditedRelay implements AutoCloseable {
     private final Counter retried;
     private final Counter leaseLost;
     private final Counter pollErrors;
-    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(
             task -> new Thread(task, "coupon-credited-relay"));
 
     CouponCreditedRelay(CouponCreditedEventMapper events, CouponIssueTransactions transactions,
@@ -62,7 +62,17 @@ final class CouponCreditedRelay implements AutoCloseable {
 
     @EventListener(ApplicationReadyEvent.class)
     public void start() {
-        worker.scheduleWithFixedDelay(this::publishDue, 0, 250, TimeUnit.MILLISECONDS);
+        worker.execute(() -> {
+            while (!worker.isShutdown() && !Thread.currentThread().isInterrupted()) {
+                if (!publishDue()) {
+                    try {
+                        TimeUnit.MILLISECONDS.sleep(250);
+                    } catch (InterruptedException stopped) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+        });
     }
 
     @Override
@@ -71,26 +81,27 @@ final class CouponCreditedRelay implements AutoCloseable {
         worker.shutdownNow();
     }
 
-    void publishDue() {
+    boolean publishDue() {
         try {
             for (int page = 0; page < MAX_PAGES && !Thread.currentThread().isInterrupted(); page++) {
                 String token = UUID.randomUUID().toString();
                 var ids = transactions.commit(() -> lease(token));
                 if (ids.isEmpty()) {
-                    return;
+                    return false;
                 }
                 leased.increment(ids.size());
-                publish(token, ids);
-                if (ids.size() < PAGE_LIMIT) {
-                    return;
+                if (!publish(token, ids) || ids.size() < PAGE_LIMIT) {
+                    return false;
                 }
             }
+            return !Thread.currentThread().isInterrupted();
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
         } catch (RuntimeException failure) {
             pollErrors.increment();
             log.warn("Coupon credited relay poll failed", failure);
         }
+        return false;
     }
 
     private List<Long> lease(String token) {
@@ -101,7 +112,7 @@ final class CouponCreditedRelay implements AutoCloseable {
         return ids;
     }
 
-    private void publish(String token, List<Long> ids) throws InterruptedException {
+    private boolean publish(String token, List<Long> ids) throws InterruptedException {
         long deadline = System.nanoTime() + SEND_BUDGET_NANOS;
         Map<Long, CompletableFuture<Boolean>> pending = new LinkedHashMap<>();
         var retry = new ArrayList<Long>();
@@ -125,6 +136,7 @@ final class CouponCreditedRelay implements AutoCloseable {
             retried.increment(updated);
             leaseLost.increment(retry.size() - updated);
         }
+        return retry.isEmpty();
     }
 
     private static void await(Map<Long, CompletableFuture<Boolean>> pending, long deadline) throws InterruptedException {

@@ -107,6 +107,10 @@ SentOnlyAfterAck ==
 
 StableEventId == \A message \in messages : message[2] = ClaimId
 
+IssuedWorkIsRecoverable ==
+    /\ (phase = "leased" /\ ~due) => ENABLED AdvanceClock
+    /\ (phase = "retry" /\ ~due) => ENABLED AdvanceClock
+
 DueWorkIsClaimable == (due /\ lastToken < MaxLeases) => ENABLED Acquire
 
 FencedCompletion ==

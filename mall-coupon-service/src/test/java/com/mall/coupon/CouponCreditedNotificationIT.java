@@ -2,10 +2,14 @@ package com.mall.coupon;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
 import com.mall.common.message.CouponCreditedEvent;
+import com.mall.common.message.OrderQueryResult;
+import com.mall.coupon.feign.OrderFeignClient;
+import com.mall.coupon.service.impl.CouponIssueDelivery;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.job.CouponIssueRecoveryJob;
@@ -22,6 +26,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -45,6 +50,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -98,6 +104,12 @@ class CouponCreditedNotificationIT {
 
     @Autowired
     private CouponIssueRecoveryJob recovery;
+
+    @MockBean
+    private OrderFeignClient orders;
+
+    @Autowired
+    private CouponIssueDelivery delivery;
 
     @Autowired
     private KafkaListenerEndpointRegistry listeners;
@@ -176,6 +188,44 @@ class CouponCreditedNotificationIT {
         assertEquals(STOCK, count("SELECT COUNT(*) FROM coupon_credit_notice WHERE template_id=?", template));
         assertEquals(STOCK, acknowledged(template));
         assertEquals(STOCK, count("SELECT COUNT(*) FROM user_coupon WHERE template_id=?", template));
+    }
+
+    @Test
+    void pendingExpediteValidatesOrderOwnerAndLateDeliveryKeepsOneNotice() throws Exception {
+        listeners.getListenerContainers().stream().filter(listener -> NOTICE_GROUP.equals(listener.getGroupId()))
+                .findFirst().orElseThrow().start();
+        long template = publishTemplate(4);
+        var buyer = buyer(FIRST_BUYER + 30);
+        var original = ledger.acceptBucket(template, Math.floorMod(buyer.id(), 4),
+                new CouponIssueLedger.Request(buyer.id(), buyer.key(), "pending-expedite")).issue();
+        var order = new OrderQueryResult();
+        order.setOrderId("expedite-42");
+        order.setUserId(buyer.id() + 1);
+        order.setStatus(0);
+        order.setTotalAmount(BigDecimal.TEN);
+        when(orders.getOrder(order.getOrderId(), buyer.id())).thenReturn(R.ok(order));
+        http.perform(expedite(template, buyer, order.getOrderId()))
+                .andExpect(jsonPath("$.code").value(ResultCode.NOT_FOUND.getCode()));
+        assertEquals(0, count("SELECT COUNT(*) FROM user_coupon WHERE template_id=?", template));
+        order.setUserId(buyer.id());
+        var reply = http.perform(expedite(template, buyer, order.getOrderId()))
+                .andExpect(jsonPath("$.code").value(0)).andReturn();
+        assertEquals(original.claimId(), claimId(reply));
+        await().atMost(DEADLINE).untilAsserted(() -> {
+            assertEquals(1, acknowledged(template));
+            assertEquals(1, count("SELECT COUNT(*) FROM coupon_credit_notice WHERE template_id=?", template));
+        });
+        delivery.recover(List.of(original));
+        assertEquals(1, count("SELECT COUNT(*) FROM user_coupon WHERE template_id=?", template));
+        assertEquals(1, count("SELECT received FROM coupon_template WHERE id=?", template));
+        assertEquals(1, acknowledged(template));
+        assertEquals(buyer.id(), notice(original.claimId()).userId());
+    }
+
+    private MockHttpServletRequestBuilder expedite(long template, Buyer buyer, String orderId) {
+        return post(CLAIM_PATH + "/expedite", template)
+                .header("Authorization", buyer.authorization()).header("Idempotency-Key", buyer.key())
+                .param("preferReceipt", "true").param("orderId", orderId);
     }
 
     @Test

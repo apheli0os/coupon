@@ -18,6 +18,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
+import java.util.stream.LongStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -26,6 +27,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -57,11 +59,11 @@ class CouponCreditedRelayTest {
     void sendsAfterCommitAndOnlyMarksAcknowledgedEvents() {
         var ids = List.of(41L, 42L, 43L);
         var committed = new AtomicBoolean();
-        when(transactions.commit(any())).thenAnswer(call -> {
+        doAnswer(call -> {
             Object result = call.<Supplier<?>>getArgument(0).get();
             committed.set(true);
             return result;
-        });
+        }).when(transactions).commit(any());
         when(events.due(anyInt())).thenReturn(ids);
         when(events.lease(anyString(), eq(ids))).thenReturn(3);
         when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenAnswer(call -> {
@@ -87,6 +89,21 @@ class CouponCreditedRelayTest {
     }
 
     @Test
+    void aFullBurstResumesWithoutIdlePollingAndThenYields() {
+        var ids = LongStream.rangeClosed(1, 256).boxed().toList();
+        var ack = acknowledged();
+        when(events.due(256)).thenReturn(ids);
+        when(events.lease(anyString(), eq(ids))).thenReturn(256);
+        when(kafka.send(eq(TOPIC), anyString(), any(CouponCreditedEvent.class))).thenReturn(ack);
+        when(events.markSent(anyString(), eq(ids))).thenReturn(256);
+        assertTrue(relay.publishDue());
+        verify(events, times(8)).markSent(anyString(), eq(ids));
+        when(events.due(256)).thenReturn(List.of());
+        assertEquals(false, relay.publishDue());
+        assertEquals(2048, count("sent"));
+    }
+
+    @Test
     void incorrectLeaseCountPreventsSendingUntilRecovery() {
         var ids = List.of(41L);
         when(events.due(anyInt())).thenReturn(ids);
@@ -104,7 +121,7 @@ class CouponCreditedRelayTest {
         var ids = List.of(41L);
         when(events.due(anyInt())).thenReturn(ids);
         when(events.lease(anyString(), eq(ids))).thenReturn(1);
-        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenReturn(acknowledged());
+        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenAnswer(call -> acknowledged());
         when(events.markSent(anyString(), eq(ids)))
                 .thenThrow(new DataAccessResourceFailureException("connection lost"))
                 .thenReturn(1);
@@ -126,7 +143,7 @@ class CouponCreditedRelayTest {
         var ids = List.of(41L);
         when(events.due(anyInt())).thenReturn(ids);
         when(events.lease(anyString(), eq(ids))).thenReturn(1);
-        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenReturn(acknowledged());
+        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenAnswer(call -> acknowledged());
         when(events.markSent(anyString(), eq(ids))).thenReturn(0);
 
         relay.publishDue();
@@ -142,7 +159,7 @@ class CouponCreditedRelayTest {
         when(events.due(anyInt())).thenReturn(ids);
         when(events.lease(anyString(), eq(ids))).thenReturn(1);
         when(events.retry(anyString(), eq(ids))).thenReturn(1);
-        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenReturn(sendResult(false));
+        when(kafka.send(TOPIC, "41", new CouponCreditedEvent(41))).thenAnswer(call -> sendResult(false));
 
         relay.publishDue();
 
