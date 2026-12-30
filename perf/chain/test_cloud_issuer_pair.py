@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import patch
 
-from check_issuer_pair import check_arm, compare
+from check_issuer_pair import check_arm, compare, fused_costs
 import cloud_issuer_threads as issuer
 
 
@@ -267,6 +267,74 @@ class IssuerPairTest(unittest.TestCase):
                     check_arm(data, *args)
                 with self.assertRaises(ValueError):
                     check_arm(data, self.sha, 4500, 12, '64x256', second, comparison, 2)
+
+                narrow = deepcopy(data)
+                narrow['servlet_limit'] = 128
+                for row in narrow['stages']:
+                    row['admission_before']['threads'] = row['admission_after']['threads'] = 128
+                narrow_args = self.sha, 2250, 12, '64x128', second, comparison, 2
+                with self.assertRaisesRegex(ValueError, 'keep-alive'):
+                    check_arm(narrow, *narrow_args)
+                narrow.update(issuer_keep_alive_requests=10000, observed_keep_alive_requests=10000,
+                              keep_alive_probe=dict(available=True, port=24181 if second else 23181, requests=10000))
+                check_arm(narrow, *narrow_args)
+                with patch.dict(narrow, observed_keep_alive_requests=100), self.assertRaisesRegex(ValueError, 'keep-alive'):
+                    check_arm(narrow, *narrow_args)
+                with self.assertRaises(ValueError):
+                    check_arm(narrow, *args)
+                narrow['stages'][-1]['admission_after']['threads'] = 256
+                with self.assertRaises(ValueError):
+                    check_arm(narrow, self.sha, 2250, 12, '64x128', second, comparison, 2)
+
+    def test_batch_costs_require_both_arms_to_prove_fused_work_and_actual_settings(self):
+        for comparison in issuer.COST_CONTROLS:
+            arms = []
+            for second in (False, True):
+                data = self.striped_report(comparison, second, 1600)
+                wake, fetch = issuer.cost_limits(comparison, second)
+                data.update(servlet_limit=128, issuer_fused=True, observed_batch_wake_size=wake, batch_wake_size=wake,
+                            fetch_ms=fetch, observed_fetch_ms=fetch, issuer_keep_alive_requests=10000,
+                            observed_keep_alive_requests=10000,
+                            keep_alive_probe=dict(available=True, port=24181 if second else 23181, requests=10000))
+                for row in data['stages']:
+                    row['admission_before']['threads'] = row['admission_after']['threads'] = 128
+                    delta = row['delta']
+                    count = delta['admission_count']
+                    n = row['accepted']
+                    delta.update(fused_fresh=n, fused_reads=count, fused_history=0, fused_fallback=0, preflight_fresh=n,
+                                 ledger_bucket_reads=count, admission_sum=n, fetch_records=n, delivery_sum=n,
+                                 fetch_batches=n//20, delivery_count=n//20, ledger_confirmations=n//20)
+                    row.update(fused_preflight=issuer.verify_fused(row, True), send_to_confirm_ms=dict(p99=210), tail_ms=45)
+                    row['sql']['mall_coupon:COMMIT:other']['count'] = count + n//10 + 2
+                args = self.sha, 1600, 12, '64x128', second, comparison, 2
+                check_arm(data, *args)
+                costs = fused_costs(data)
+                self.assertEqual([30, 60], [x['seconds'] for x in costs])
+                self.assertEqual([(wake, fetch, 10, 20)] * 2, [(x['wake'], x['fetch_ms'], x['mean_admission'],
+                                                               x['mean_fetch']) for x in costs])
+                for change in (dict(issuer_fused=False), dict(observed_fetch_ms=None),
+                               dict(observed_batch_wake_size=32-wake), dict(fetch_ms=175-fetch)):
+                    with patch.dict(data, **change), self.assertRaises(ValueError):
+                        check_arm(data, *args)
+                with patch.dict(row['delta'], fetch_records=n-1), self.assertRaises(ValueError):
+                    fused_costs(data)
+                arms.append(data)
+            compare(*arms)
+            with patch.dict(arms[0], fetch_ms=99), self.assertRaises(ValueError):
+                compare(*arms)
+
+    def test_fused_costs_use_only_complete_target_windows(self):
+        data = self.striped_report('striped-fused', False, 2000)
+        data['issuer_fused'] = True
+        for row in data['stages'][1:]:
+            row.update(fused_preflight=dict(fresh=row['delivered']), send_to_confirm_ms=dict(p99=180), tail_ms=5)
+            row['sql']['mall_coupon:SELECT:other'] = dict(count=117)
+        costs = fused_costs(data)
+        self.assertEqual([2, 1], [r['sql_per_1000'] for r in costs])
+        self.assertEqual([0.05, 0.025], [r['commits_per_1000'] for r in costs])
+        for change in (dict(qualified=False), dict(stop='scheduler'), dict(audited=False), dict(delivered=119999)):
+            with patch.dict(data['stages'][-1], **change), self.assertRaises(ValueError):
+                fused_costs(data)
 
     def test_4500_requires_a_complete_striped_ladder_or_an_audited_stop_before_the_reference(self):
         for comparison in issuer.PACING_CONTROLS:

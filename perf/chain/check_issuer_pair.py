@@ -12,10 +12,13 @@ def require(valid, message):
         raise ValueError(message)
 
 
-def check_striped_profile(data, comparison, target, profile, wake):
-    require(data.get('issuer_comparison') == comparison and profile == '64x256' and target in issuer.FAST_TARGETS
+def check_striped_profile(data, comparison, target, profile, wake, fetch=75):
+    profiles = ('64x128', '64x256') if comparison in issuer.FUSED_CONTROLS else ('64x256',)
+    if comparison in issuer.COST_CONTROLS:
+        profiles = ('64x128',)
+    require(data.get('issuer_comparison') == comparison and profile in profiles and target in issuer.FAST_TARGETS
             and data.get('observed_batch_wake_size') == wake and data.get('inflight_limit') == 1536
-            and data.get('pacing') == 'tick' and data.get('fetch_ms') == 75 and data.get('issue_fetch_min_bytes') == 32768
+            and data.get('pacing') == 'tick' and data.get('fetch_ms') == fetch and data.get('issue_fetch_min_bytes') == 32768
             and data.get('requested_sql_cache_limit') == 8192 and data.get('preflight_mode') == 'combined'
             and data.get('snapshot_mode') == 'reuse' and data.get('ahead_mode') == 'ahead' and data.get('lock_plan') == 'both'
             and data.get('wallet_arm') == data.get('ledger_arm') == 'prepared' and data.get('admission_arm') is None
@@ -79,15 +82,23 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     require(comparison in issuer.PAIRED_CONTROLS, 'Unknown paired measurement')
     striped = comparison in issuer.STRIPED_CONTROLS
     require(target != 4500 or comparison in issuer.PACING_CONTROLS, '4500 requires a striped diagnostic for pacing')
-    if comparison in issuer.FUSED_CONTROLS:
+    if comparison in issuer.COST_CONTROLS:
+        require(data.get('issuer_fused') is True, 'Batch cost comparison requires fused preflight')
+    elif comparison in issuer.FUSED_CONTROLS:
         require(data.get('issuer_fused') is ((comparison == 'striped-fused') != reference),
                 'Inconsistent fused preflight order')
     else:
         require('issuer_fused' not in data, 'Unexpected fused SQL evidence')
     control = comparison if reference else 'none'
     wake = 24 if control == 'wake' or comparison == 'striped-buffer' or (comparison == 'striped-wake' and not reference) else 8
+    fetch = 75
+    if comparison in issuer.COST_CONTROLS:
+        wake, fetch = issuer.cost_limits(comparison, reference)
+        require(data.get('observed_fetch_ms') == fetch, 'Unverified consumer wait')
+    else:
+        require('observed_fetch_ms' not in data, 'Unexpected consumer wait comparison')
     if striped:
-        check_striped_profile(data, comparison, target, profile, wake)
+        check_striped_profile(data, comparison, target, profile, wake, fetch)
     else:
         require('issuer_comparison' not in data and 'observed_batch_wake_size' not in data,
                 'Unexpected striped issuer evidence')
@@ -96,8 +107,9 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
     else:
         require('issuer_buyer_storage' not in data and all('client_diagnostics' not in row.get('writes', {})
                 for row in data['stages']), 'Unexpected buyer storage experiment')
-    if comparison == 'striped-keepalive':
-        limit = 100 if reference else 10000
+    narrow_fused = comparison in issuer.FUSED_MEASUREMENTS and profile == '64x128'
+    if comparison == 'striped-keepalive' or narrow_fused:
+        limit = 100 if reference and not narrow_fused else 10000
         require(data.get('issuer_keep_alive_requests') == data.get('observed_keep_alive_requests') == limit
                 and data.get('keep_alive_probe') == dict(available=True, port=24181 if reference else 23181, requests=limit),
                 'Missing measured Tomcat keep-alive limit')
@@ -164,7 +176,7 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
         n = row['delivered']
         if striped:
             check_striped_stage(row, data.get('issuer_keep_alive_requests'), data.get('issuer_buyer_storage'))
-        if comparison in issuer.FUSED_CONTROLS:
+        if comparison in issuer.FUSED_MEASUREMENTS:
             try:
                 require(row.get('fused_preflight') == issuer.verify_fused(row, data['issuer_fused']),
                         'Unverified fused preflight measurements')
@@ -237,7 +249,12 @@ def compare(candidate, reference):
                   'inflight_limit', 'direct_batch', 'servlet_limit', 'coupon_pool', 'issue_workers', 'partitions', 'pacing',
                   'fetch_ms', 'issue_fetch_min_bytes', 'requested_sql_cache_limit', 'preflight_mode',
                   'snapshot_mode', 'lock_plan', 'ahead_mode', 'assignment', 'application_compilation_flags'):
-        if field == 'direct_batch' and reference.get('issuer_control') == 'width':
+        trial = reference.get('issuer_control')
+        if field == 'fetch_ms' and trial in issuer.COST_CONTROLS:
+            require(candidate.get('issuer_comparison') == reference.get('issuer_comparison') == trial
+                    and all((d['batch_wake_size'], d[field]) == issuer.cost_limits(trial, second)
+                            for second, d in [(False, candidate), (True, reference)]), 'Incorrect batch cost settings')
+        elif field == 'direct_batch' and trial == 'width':
             require((candidate[field], reference[field]) == (128, 64), 'Incorrect measured admission widths')
         else:
             require(candidate[field] == reference[field], 'Different deployment settings for ' + field)
@@ -249,6 +266,41 @@ def compare(candidate, reference):
                 issuer.require_target(arm, arm['issuer_target'])
             except RuntimeError as error:
                 raise ValueError(arm['variant'] + ' ' + str(error)) from error
+
+
+def batch_costs(row, data):
+    delta = row['delta']
+    n = row['delivered']
+    counts = {k: delta.get(k) for k in ('admission_count', 'fetch_batches', 'delivery_count', 'ledger_confirmations')}
+    require(all(type(v) in (int, float) and 0 < v <= n and v == int(v) for v in counts.values())
+            and delta['admission_sum'] == delta['fetch_records'] == delta['delivery_sum'] == n
+            and delta['admission_linger'] == delta['linger_target'] + delta['linger_deadline'] > 0
+            and delta['linger_interrupted'] == 0, 'Missing clean batch observations')
+    return dict(wake=data['observed_batch_wake_size'], fetch_ms=data['observed_fetch_ms'],
+                mean_admission=round(n / counts['admission_count'], 3),
+                mean_fetch=round(n / counts['fetch_batches'], 3), waited=delta['admission_linger'],
+                early=delta['linger_target'], **counts)
+
+
+def fused_costs(data):
+    result = []
+    for row in data['stages']:
+        if row['rate'] != data['issuer_target'] or not row['qualified']:
+            continue
+        sql = row['sql']
+        commits = sql['mall_coupon:COMMIT:other']['count']
+        statements = sum(value['count'] for value in sql.values())
+        delivered = row['delivered']
+        require(delivered == row['planned'] > 0 and row['audited'] and not row['stop']
+                and not row['failures'] and 0 < commits <= statements, 'Invalid issuer cost sample')
+        result.append(dict(fused=data['issuer_fused'], seconds=row['seconds'], delivered=delivered,
+                           fresh=row['fused_preflight']['fresh'], sql_per_1000=round(1000 * statements / delivered, 3),
+                           commits_per_1000=round(1000 * commits / delivered, 3),
+                           confirmation_p99_ms=row['send_to_confirm_ms']['p99'], tail_ms=row['tail_ms']))
+        if data.get('issuer_comparison') in issuer.COST_CONTROLS:
+            result[-1].update(batch_costs(row, data))
+    require([r['seconds'] for r in result] == [30, 60], 'Incomplete issuer cost comparison')
+    return result
 
 
 def main(phase):
@@ -267,6 +319,8 @@ def main(phase):
         reference = json.loads((root / f'claims-reference-{target}.json').read_text(encoding='utf8'))
         check_arm(reference, sha, target, wait, arm, True, control, buckets)
         compare(candidate, reference)
+        if control in issuer.FUSED_MEASUREMENTS:
+            print(json.dumps(fused_costs(candidate) + fused_costs(reference), allow_nan=False))
         print('Verified same-runner issuer comparison', control, arm)
 
 

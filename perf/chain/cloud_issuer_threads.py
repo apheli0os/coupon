@@ -20,7 +20,9 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000, 4500)
 FUSED_CONTROLS = ('striped-fused', 'striped-fused-reverse')
 PACING_CONTROLS = ('striped-wake', 'striped-keepalive', 'striped-buffer')
-STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_CONTROLS)
+COST_CONTROLS = ('striped-fill', 'striped-fill-reverse', 'striped-fetch', 'striped-fetch-reverse')
+FUSED_MEASUREMENTS = (*FUSED_CONTROLS, *COST_CONTROLS)
+STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_MEASUREMENTS)
 PAIRED_CONTROLS = ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width',
                    'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', *STRIPED_CONTROLS)
 ISSUER_REDO_MIB = 512
@@ -376,6 +378,13 @@ def enable_async_burst(runner):
     runner.admission_arm = 'async'
 
 
+def cost_limits(comparison, second):
+    lab.require(comparison in COST_CONTROLS, 'Unexpected batch cost comparison')
+    trial = comparison.endswith('-reverse') == second
+    return (24 if trial and comparison.startswith('striped-fill') else 8,
+            100 if trial and comparison.startswith('striped-fetch') else 75)
+
+
 def configure_target(runner, target, wait):
     lab.require(wait in (0, 12), 'Invalid admission coalescing budget')
     runner.direct_rates = () if target == claims.BURST_TARGET else fast_rates(target)
@@ -399,7 +408,10 @@ def configure_target(runner, target, wait):
     if comparison in ('session', 'first-session'):
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in STRIPED_CONTROLS:
-        lab.require((buckets, wait, runner.direct_batch, runner.servlet_limit) == (2, 12, 64, 256)
+        limits = (128, 256) if comparison in FUSED_CONTROLS else (256,)
+        if comparison in COST_CONTROLS:
+            limits = (128,)
+        lab.require((buckets, wait, runner.direct_batch) == (2, 12, 64) and runner.servlet_limit in limits
                     and runner.data.get('partitions') == 8 and runner.data.get('issue_workers') == 2,
                     'Unexpected striped issuer profile')
         runner.data.update(issuer_comparison=comparison, issuer_collect_first=True, issuer_local_session=True)
@@ -408,8 +420,9 @@ def configure_target(runner, target, wait):
             runner.data['issuer_fused'] = (comparison == 'striped-fused') != lab.SECOND_STACK
         if comparison == 'striped-buffer':
             runner.data['issuer_buyer_storage'] = 'array' if lab.SECOND_STACK else 'buffer'
-        if comparison == 'striped-keepalive':
-            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK else 10000
+        narrow_fused = comparison in FUSED_MEASUREMENTS and runner.servlet_limit == 128
+        if comparison == 'striped-keepalive' or narrow_fused:
+            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK and not narrow_fused else 10000
             runner.data['keep_alive_probe'] = dict(available=False, reason='not_sampled')
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2
@@ -429,6 +442,9 @@ def configure_target(runner, target, wait):
                        issuer_initial_mib=128 if control == 'heap' else 384,
                        issuer_redo_mib=100 if control == 'redo' else ISSUER_REDO_MIB, issuer_control=control,
                        batch_wake_size=REFERENCE_WAKE_SIZE if wake_24 else ISSUER_WAKE_SIZE)
+    if comparison in COST_CONTROLS:
+        wake, fetch = cost_limits(comparison, lab.SECOND_STACK)
+        runner.data.update(issuer_fused=True, batch_wake_size=wake, fetch_ms=fetch)
 
 
 def require_target(data, target):
@@ -579,11 +595,11 @@ def dispatch_counters(payload, enabled):
     return counters
 
 
-def verify_issuer_fetch(payload, wake=ISSUER_WAKE_SIZE):
+def verify_issuer_fetch(payload, wake=ISSUER_WAKE_SIZE, fetch=75):
     observed = lab.value(payload, 'mall_coupon_issue_batch_wake_size')
     lab.require(observed == wake, 'Unexpected early wake size')
     lab.require(lab.value(payload, 'mall_coupon_issue_fetch_override_bytes') == ISSUER_FETCH_MIN_BYTES
-                and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == 75,
+                and fetch in (75, 100) and lab.value(payload, 'mall_coupon_issue_fetch_override_ms') == fetch,
                 'Unexpected coupon fetch minimum or deadline')
     return int(observed)
 
@@ -1005,7 +1021,10 @@ class ThreadExperiment(claims.ClaimRunner):
     def issuer_counters(self, coupon):
         counters = super().issuer_counters(coupon)
         if self.data.get('issuer_target'):
-            wake = verify_issuer_fetch(coupon, self.data['batch_wake_size'])
+            cost = self.data.get('issuer_comparison') in COST_CONTROLS
+            wake = verify_issuer_fetch(coupon, self.data['batch_wake_size'], self.data['fetch_ms'] if cost else 75)
+            if cost:
+                self.data['observed_fetch_ms'] = int(lab.value(coupon, 'mall_coupon_issue_fetch_override_ms'))
             if self.data.get('issuer_comparison') in STRIPED_CONTROLS:
                 self.data['observed_batch_wake_size'] = wake
             if 'issuer_fused' in self.data:

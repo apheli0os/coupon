@@ -40,7 +40,7 @@ param(
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'striped-fill', 'striped-fill-reverse', 'striped-fetch', 'striped-fetch-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '4500', '10000')][string]$IssuerTarget = '2000'
@@ -162,7 +162,15 @@ if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -noti
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
 }
-if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse') -and
+if ($IssuerControl -in @('striped-fill', 'striped-fill-reverse', 'striped-fetch', 'striped-fetch-reverse') -and
+        ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x128')) {
+    throw "Batch cost comparisons require two buckets, 64x128 and a 12 ms wait."
+}
+if ($IssuerControl -in @('striped-fused', 'striped-fused-reverse') -and
+        ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -notin @('64x128', '64x256'))) {
+    throw "Fused comparisons require two buckets, 64x128 or 64x256 and a 12 ms wait."
+}
+if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer') -and
         ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256')) {
     throw "Striped comparisons require two buckets, 64x256 and a 12 ms wait."
 }
