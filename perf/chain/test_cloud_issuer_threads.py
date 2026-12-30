@@ -1,4 +1,7 @@
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import cloud_claims as claims
@@ -358,6 +361,35 @@ class ThreadComparisonTest(unittest.TestCase):
                         runner.direct_batch, runner.servlet_limit = batch, limit
                         with self.assertRaises(RuntimeError):
                             driver.configure_target(runner, 2000, 12)
+
+    def test_connector_probe_scope_matches_the_two_measured_profiles(self):
+        source = Path(__file__).with_name('IssuerConnectorProbe.java')
+        with tempfile.TemporaryDirectory() as folder:
+            test = Path(folder) / 'ProbeScope.java'
+            test.write_text("""
+class ProbeScope {
+    public static void main(String[] args) {
+        if (!IssuerConnectorProbe.supports("striped-keepalive", "64x256", "2", "12")
+                || IssuerConnectorProbe.supports("striped-keepalive", "64x128", "2", "12")
+                || IssuerConnectorProbe.supports("first-session", "64x128", "2", "12")
+                || IssuerConnectorProbe.supports(null, null, null, null)) {
+            throw new AssertionError();
+        }
+        for (String mode : args) {
+            if (!IssuerConnectorProbe.supports(mode, "64x128", "2", "12")
+                    || IssuerConnectorProbe.supports(mode, "64x256", "2", "12")
+                    || IssuerConnectorProbe.supports(mode, "64x128", "1", "12")
+                    || IssuerConnectorProbe.supports(mode, "64x128", "2", "0")) {
+                throw new AssertionError(mode);
+            }
+        }
+    }
+}
+""", encoding='utf8')
+            subprocess.run(['javac', '-proc:none', '--add-modules', 'jdk.attach', '-d', folder, str(source), str(test)],
+                           check=True, timeout=30)
+            subprocess.run(['java', '--add-modules', 'jdk.attach', '-cp', folder, 'ProbeScope', *driver.FUSED_CONTROLS],
+                           check=True, timeout=20)
 
     def test_connector_probe_never_accepts_a_different_process_listener_or_an_unavailable_measurement(self):
         process = Mock(pid=123)
