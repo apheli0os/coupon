@@ -24,6 +24,8 @@ ARMS = ('async', 'direct')
 FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
 CEILING_SUITE = 'component-wallet-ceiling'
+AUTH_ARMS = ('waiting', 'plain')
+AUTH_SUITES = ('component-wallet-auth', 'component-wallet-auth-reverse')
 SAMPLE = 808000000
 OUTPUT = lab.ROOT / 'target'
 
@@ -32,6 +34,9 @@ def selected_arms():
     suite = os.environ.get('SUITE')
     if suite == CEILING_SUITE:
         return ('ceiling',)
+    if suite in AUTH_SUITES:
+        require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Wallet auth requires a manual workflow')
+        return AUTH_ARMS if suite == AUTH_SUITES[0] else AUTH_ARMS[::-1]
     return FILL_ARMS if suite in FILL_SUITES else ARMS
 
 
@@ -135,7 +140,11 @@ def verify_auth(delta, lo, hi):
             'Missing authentication or revocation checks')
 
 
-def verify_measurements(row, direct):
+def verify_probe_auth(delta, auth):
+    verify_auth(delta, 28, 28 if auth == 'plain' else 32)
+
+
+def verify_measurements(row, direct, auth=None):
     delta = row['delta']
     n = row['wallet_rows']
     require(delta['accepted'] == delta['delivered'] == n
@@ -144,7 +153,8 @@ def verify_measurements(row, direct):
             'Invalid issuance counters or unexpected interference')
     claims.verify_wakes(delta)
     if not row['failures']:
-        verify_auth(delta, row['launched'], 2 * row['launched'])
+        posts = row['launched']
+        verify_auth(delta, 2 * posts if auth == 'waiting' else posts, posts if auth == 'plain' else 2 * posts)
         require(delta['admission_sum'] == n and 0 < delta['admission_count'] <= n <= 64 * delta['admission_count']
                 and not delta['admission_timeout'], 'Admission batches lost requests')
     if direct:
@@ -197,17 +207,24 @@ def connection_summary(writes, index):
 
 class WalletTrial(issuer.ThreadExperiment):
     def __init__(self, stack, arm):
-        require(arm in selected_arms(), 'Unsupported wallet arm')
-        self.ceiling = arm == 'ceiling'
-        if self.ceiling:
+        arms = selected_arms()
+        require(arm in arms, 'Unsupported wallet arm')
+        self.auth = arm if arm in AUTH_ARMS else None
+        self.ceiling = arm == 'ceiling' or self.auth is not None
+        if arm == 'ceiling':
             require(not lab.SECOND_STACK and os.environ.get('CHECKOUT_SECOND_STACK', 'false') == 'false',
                     'Wallet ceiling requires the first isolated stack')
+        if self.auth:
+            second_stack = arm == arms[1]
+            require(lab.SECOND_STACK is second_stack
+                    and os.environ.get('CHECKOUT_SECOND_STACK') == str(second_stack).lower(),
+                    'Wallet auth requires its assigned isolated stack')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
         self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
-        self.data.update(arm=arm, variant='wallet-' + ('direct' if self.ceiling else arm), await_delivery=True,
+        self.data.update(arm=arm, variant='wallet-' + ('direct' if arm == 'ceiling' else arm), await_delivery=True,
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
@@ -218,6 +235,8 @@ class WalletTrial(issuer.ThreadExperiment):
                          reconcile_initial_ms=3600000, receipt_clock='client_delivered')
         if self.ceiling:
             self.data['client_mode'] = 'shared'
+        if self.auth:
+            self.data['auth'] = self.auth
 
     def save(self):
         OUTPUT.mkdir(parents=True, exist_ok=True)
@@ -258,6 +277,8 @@ class WalletTrial(issuer.ThreadExperiment):
                                                WALLET_ARM='direct' if self.direct else 'async')
         if self.ceiling:
             env['WALLET_CEILING'] = 'true'
+        if self.auth:
+            env.update(WALLET_AUTH=self.auth, CHECKOUT_SECOND_STACK=str(lab.SECOND_STACK).lower())
         return env
 
     def invoke(self, *args):
@@ -315,9 +336,11 @@ class WalletTrial(issuer.ThreadExperiment):
         tokens = self.verify_template(revoked['template'], 16, expected, issuer.REVOCATION_FIRST, 16)
         after = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
         delta = {k: v - before[k] for k, v in after.items()}
-        verify_auth(delta, 28, 32)
+        verify_probe_auth(delta, self.auth)
         require(tokens['wallet_rows'] == 8 and replay['wallet_rows'] == 1, 'Rejected buyers acquired vouchers')
         self.data['probe'] = dict(replay=replay, revocation=tokens, checks=delta['jwt_checks'], denied=8, denied_replays=8)
+        if self.auth:
+            self.data['probe']['auth_delta'] = delta
 
     def measure(self, index, kind, rate, seconds):
         first = 800000000 + claims.SLOT_STRIDE * index
@@ -346,7 +369,9 @@ class WalletTrial(issuer.ThreadExperiment):
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(queries, final)
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
-        verify_measurements(row, self.direct)
+        verify_measurements(row, self.direct, self.auth)
+        if self.auth:
+            row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
         row['audited'] = True
         row['qualified'] = qualified(row)
@@ -395,15 +420,22 @@ def summary(row):
     result.update(admission_summary(row, False))
     if 'client_connections' in row:
         result['client_connections'] = row['client_connections']
+    if 'auth' in row:
+        result.update(posts=row['launched'], http_calls=row['http_calls'],
+                      **{k: row['delta'][k] for k in ('auth_checks', 'jwt_checks', 'auth_keys', 'auth_calls')})
     result['row_lock_ms'] = row['delta']['Innodb_row_lock_time']
     return result
 
 
 def verify_arm(data, arm):
-    ceiling = arm == 'ceiling'
-    if ceiling:
+    auth = arm if arm in AUTH_ARMS else None
+    ceiling = arm == 'ceiling' or auth is not None
+    if arm == 'ceiling':
         require(data['second_stack'] is False and data['client_mode'] == 'shared',
                 'Wrong stack or client mode for wallet ceiling')
+    if auth:
+        require(data['auth'] == auth and data['client_mode'] == 'shared'
+                and data['second_stack'] is (auth == selected_arms()[1]), 'Wrong stack or client mode for wallet auth')
     require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
             and data['observed_collect_first'] is (arm == 'collected')
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
@@ -415,6 +447,9 @@ def verify_arm(data, arm):
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
+    if auth:
+        verify_probe_auth(data['probe']['auth_delta'], auth)
+        require(data['probe']['checks'] == data['probe']['auth_delta']['jwt_checks'], 'Stored probe checks differ')
     durability = data['durability']
     require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4) and durability['redis'] == 'AOF everysec'
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
@@ -430,7 +465,9 @@ def verify_arm(data, arm):
                 and (row['qualified'] or index + 1 == len(rows) or
                      (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm != 'async')
+        verify_measurements(row, arm != 'async', auth)
+        if auth:
+            require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
         if ceiling:
             require(row['client_connections'] == connection_summary(row['writes'], index),
                     'Stored wallet session connection counts differ')
@@ -453,6 +490,8 @@ def compare(arms):
     if suite in FILL_SUITES:
         expected = FILL_ARMS if suite == FILL_SUITES[0] else FILL_ARMS[::-1]
         require(tuple(order) == expected, 'Unexpected execution order for wallet fill comparison')
+    if suite in AUTH_SUITES:
+        require(tuple(order) == selected_arms(), 'Unexpected execution order for wallet auth comparison')
     for field in ('single_host', 'machine', 'cpu_set', 'processors_per_service', 'java', 'application_compilation_flags',
                   'durability', 'issuer_heap', 'issuer_redo_bytes', 'issuer_codec', 'issue_fetch_min_bytes',
                   'issuer_bound_producer_ms', 'revocation_wait_us', 'reconcile_initial_ms', 'partitions',
@@ -477,7 +516,7 @@ def main(action):
         try:
             runner.run()
             verify_arm(runner.data, action)
-            if runner.ceiling:
+            if action == 'ceiling':
                 require(runner.data['passed'], 'Wallet ceiling stopped at an unqualified cohort')
         except Exception as error:
             runner.data['passed'] = False

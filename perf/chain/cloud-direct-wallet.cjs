@@ -3,11 +3,21 @@ const { request, credential, setup, close, port, idleSockets } = require('./clou
 const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts } = require('./cloud-claims.cjs');
 
 const intervals = [25, 50, 100, 200, 400, 800];
-const postPath = template => '/api/coupon/claim/' + template + '/requests?receiptVersion=2&awaitDelivery=true';
+function postPath(template, env = process.env) {
+  const path = '/api/coupon/claim/' + template + '/requests?receiptVersion=2';
+  return env.WALLET_AUTH === 'plain' ? path : path + '&awaitDelivery=true';
+}
+
+function sessionAllowed(env) {
+  if (env.WALLET_CEILING !== 'true' || env.WALLET_ARM !== 'direct') return false;
+  if (env.WALLET_AUTH === undefined) return env.CHECKOUT_SECOND_STACK === 'false';
+  return ['plain', 'waiting'].includes(env.WALLET_AUTH) && ['true', 'false'].includes(env.CHECKOUT_SECOND_STACK);
+}
 const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
 
 function scope(env, listener) {
-  if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
+  if ((env.WALLET_AUTH !== undefined && !sessionAllowed(env)) ||
+      env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct'].includes(env.WALLET_ARM) ||
       !sessionEndpoint(env.CHECKOUT_SECOND_STACK, env.CHECKOUT_GATEWAY_PORT, listener) ||
@@ -25,7 +35,7 @@ function cohort(args, env = process.env) {
   validate(first, rate, seconds, true);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_CEILING === 'true') {
-    if (env.WALLET_ARM !== 'direct' || env.CHECKOUT_SECOND_STACK !== 'false' ||
+    if (!sessionAllowed(env) ||
         ceilingPlan[index]?.[0] !== rate || ceilingPlan[index]?.[1] !== seconds ||
         rate * seconds >= cohortStride) throw new Error('invalid_wallet_ceiling');
     return [first, rate, seconds];
@@ -135,7 +145,7 @@ async function probe(arm, create = setup, sign = credential, send = request, pau
 }
 
 async function runSession(lines, publish, env = process.env, run = measure) {
-  if (env.WALLET_CEILING !== 'true' || env.WALLET_ARM !== 'direct' || env.CHECKOUT_SECOND_STACK !== 'false') {
+  if (!sessionAllowed(env)) {
     throw new Error('invalid_wallet_session');
   }
   let stopped = false;
@@ -175,4 +185,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { scope, cohort, traffic, delivered, probe, runSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, probe, runSession };

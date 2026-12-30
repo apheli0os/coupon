@@ -167,6 +167,60 @@ class DirectWalletTest(unittest.TestCase):
                         trial.compare([direct, collected])
 
     @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_OS='Linux')
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_auth_modes_assign_stack_and_share_direct_ceiling_configuration(self, boot, affinity):
+        for suite, order in zip(trial.AUTH_SUITES, (trial.AUTH_ARMS, trial.AUTH_ARMS[::-1])):
+            options = []
+            with patch.dict(trial.os.environ, SUITE=suite), ExitStack() as stack:
+                self.assertEqual(order, trial.selected_arms())
+                with patch.dict(trial.os.environ, GITHUB_EVENT_NAME='push'):
+                    with self.assertRaisesRegex(RuntimeError, 'manual workflow'):
+                        trial.selected_arms()
+                for second, arm in enumerate(order):
+                    stack_flag = str(bool(second)).lower()
+                    with patch.dict(trial.os.environ, CHECKOUT_SECOND_STACK=stack_flag), \
+                         patch.object(trial.lab, 'SECOND_STACK', bool(second)):
+                        with self.assertRaisesRegex(RuntimeError, 'assigned isolated stack'):
+                            trial.WalletTrial(stack, order[1 - second])
+                        runner = trial.WalletTrial(stack, arm)
+                        self.assertEqual('wallet-' + arm, runner.data['variant'])
+                        self.assertTrue(runner.direct and runner.ceiling and runner.data['await_delivery'])
+                        self.assertFalse(runner.collected)
+                        with patch.object(runner, 'driver_environment', return_value={}):
+                            env = runner.client_environment()
+                        self.assertEqual(('direct', 'true', arm, stack_flag),
+                                         tuple(env[k] for k in ('WALLET_ARM', 'WALLET_CEILING',
+                                                                'WALLET_AUTH', 'CHECKOUT_SECOND_STACK')))
+                        options.append(runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon']))
+            self.assertEqual(*options)
+
+    def test_auth_modes_require_path_specific_checks_for_measurements_and_probe(self):
+        def counters(checks):
+            return dict(auth_calls=checks, auth_checks=checks, auth_keys=checks, jwt_checks=checks)
+
+        deltas = dict.fromkeys(('conflict', 'dispatch_failed', 'cleanup_failed', 'shard_failed', 'reconcile_pages',
+                                'sentinel_rejected', 'admission_overflow', 'admission_timeout',
+                                'direct_eviction_failures', 'fetch_records', 'delivery_sum', 'ledger_inserts',
+                                'dispatch_created', 'dispatch_decoded', 'publisher_queued', 'publisher_inline',
+                                'snapshot_verified', 'snapshot_decoded'), 0)
+        deltas.update(accepted=10, delivered=10, admission_sum=10, admission_count=1, direct_rows=10, direct_batches=1)
+        sql = {'mall_coupon:INSERT:user_coupon': {'count': 1}, 'mall_coupon:COMMIT:other': {'count': 1}}
+        with patch.object(trial.claims, 'verify_wakes'):
+            for auth, checks, other in (('plain', 10, 20), ('waiting', 20, 10)):
+                row = dict(delta=deltas | counters(checks), launched=10, wallet_rows=10, sql=sql,
+                           pending=0, polls=0, failures={})
+                trial.verify_measurements(row, True, auth)
+                row['delta'].update(counters(other))
+                with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
+                    trial.verify_measurements(row, True, auth)
+        trial.verify_probe_auth(counters(28), 'plain')
+        trial.verify_probe_auth(counters(32), 'waiting')
+        with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
+            trial.verify_probe_auth(counters(29), 'plain')
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
                 SUITE=trial.CEILING_SUITE, CHECKOUT_SECOND_STACK='false', RUNNER_OS='Linux')
     @patch.object(trial.lab, 'SECOND_STACK', False)
     @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})

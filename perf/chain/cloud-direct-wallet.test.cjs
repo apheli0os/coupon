@@ -1,11 +1,31 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { scope, cohort, traffic, delivered, probe, runSession } = require('./cloud-direct-wallet.cjs');
+const { postPath, scope, cohort, traffic, delivered, probe, runSession } = require('./cloud-direct-wallet.cjs');
 const { drive } = require('./cloud-claims.cjs');
 
 const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, userCouponId: id });
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
+
+test('the direct receipt comparison changes only the await flag and keeps the same authenticated dispatch boundary', async () => {
+  const base = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true', CHECKOUT_SCALE: 'true', JWT_SECRET: 'test',
+    WALLET_CEILING: 'true', WALLET_ARM: 'direct', CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' };
+  for (const choice of ['plain', 'waiting']) {
+    const env = { ...base, WALLET_AUTH: choice };
+    scope(env, 24181);
+    assert.equal(postPath('42', env), '/api/coupon/claim/42/requests?receiptVersion=2' +
+      (choice === 'plain' ? '' : '&awaitDelivery=true'));
+    assert.deepEqual(cohort(['803000000', '4000', '60'], env), [803000000, 4000, 60]);
+    const run = async () => ({ writes: {}, stop: '', failures: {} });
+    await runSession(['800000000 10 30'], noWait, env, run);
+    for (const changes of [{ WALLET_AUTH: 'other' }, { WALLET_ARM: 'async' }, { WALLET_CEILING: 'false' }]) {
+      assert.throws(() => scope({ ...env, ...changes }, 24181), /invalid_wallet_scope/);
+    }
+  }
+  assert.equal(postPath('42', {}), '/api/coupon/claim/42/requests?receiptVersion=2&awaitDelivery=true');
+  assert.throws(() => cohort(['803000000', '4000', '60'], base), /invalid_wallet_ceiling/);
+});
 
 test('only the matching hosted stack and a bounded wallet cohort are accepted', () => {
   const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
