@@ -2,10 +2,12 @@ package com.mall.order.feign.fallback;
 
 import com.mall.common.R;
 import com.mall.common.ResultCode;
+import com.mall.common.message.CouponLockBatchRequest;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.CouponLockResult;
 import com.mall.common.message.CouponUnlockRequest;
 import com.mall.order.feign.CouponFeignClient;
+import com.mall.order.feign.CouponLockBatchReply;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.openfeign.FallbackFactory;
 import org.springframework.stereotype.Component;
@@ -24,6 +26,12 @@ public class CouponFeignClientFallbackFactory implements FallbackFactory<CouponF
                         request == null ? null : request.getUserCouponId(),
                         cause.getMessage());
                 return R.fail(ResultCode.SYSTEM_ERROR);
+            }
+
+            @Override
+            public CouponLockBatchReply lockCouponBatch(CouponLockBatchRequest request) {
+                log.error("Coupon batch lock unavailable: {}", cause == null ? "unknown" : cause.getClass().getSimpleName());
+                return CouponLockBatchReply.unavailable();
             }
 
             @Override

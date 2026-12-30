@@ -1,12 +1,53 @@
 ---- MODULE CouponBindBatch ----
 EXTENDS Naturals, FiniteSets, Sequences
 
-CONSTANT MaxWorkers
+CONSTANTS MaxWorkers, MaxLockRows
 Tickets == 1..3
 Orders == 1..2
 Workers == 1..MaxWorkers
 Order(i) == IF i = 3 THEN 1 ELSE i
 Keys(group) == {Order(i) : i \in group}
+
+LockDecision(expected, ok, status, entries) ==
+    LET keys == {<<entries[j][1], entries[j][2], entries[j][3]>> : j \in DOMAIN entries}
+        exact == \A j \in DOMAIN entries : entries[j][3] = entries[j][4]
+    IN IF ~ok THEN "unknown"
+       ELSE IF status = "retry" /\ entries = <<>> THEN "single"
+       ELSE IF status = "locked" /\ exact /\ Len(entries) = Cardinality(expected) /\ keys = expected
+            THEN "locked" ELSE "unknown"
+
+LockCorrelation ==
+    LET keys == {<<1, 11, 21>>, <<2, 12, 22>>}
+        a == <<1, 11, 21, 21>>
+        b == <<2, 12, 22, 22>>
+        samples == {<<>>, <<a>>, <<a,b>>, <<b,a>>, <<a,a>>, <<a,b,b>>,
+                    <<a,<<1,12,22,22>>>>, <<a,<<2,11,22,22>>>>, <<a,<<2,12,22,21>>>>}
+    IN /\ MaxLockRows = 16
+       /\ \A ok \in BOOLEAN, status \in {"locked", "retry", "invalid"}, entries \in samples :
+              LET action == LockDecision(keys, ok, status, entries)
+              IN /\ (action = "single" <=> ok /\ status = "retry" /\ entries = <<>>)
+                 /\ (action = "locked" <=> ok /\ status = "locked" /\ entries \in {<<a,b>>, <<b,a>>})
+                 /\ action \in {"single", "locked", "unknown"}
+ASSUME LockCorrelation
+
+WireDecision(expected, code, success, unique, status, arrayPresent, entries) ==
+    LET ok == code = "integerZero" /\ success \in {"absent", "true"} /\ unique /\ arrayPresent
+        kind == CASE status = "RETRY_INDIVIDUALLY" -> "retry"
+                  [] status = "LOCKED" -> "locked"
+                  [] OTHER -> "unknown"
+    IN LockDecision(expected, ok, kind, entries)
+
+StrictLockReply ==
+    LET keys == {<<1, 11, 21>>, <<2, 12, 22>>}
+        rows == <<<<1, 11, 21, 21>>, <<2, 12, 22, 22>>>>
+    IN \A code \in {"absent", "null", "string", "decimal", "integerZero", "failure"},
+          success \in {"absent", "true", "false", "invalid"}, unique, present \in BOOLEAN,
+          status \in {"LOCKED", "RETRY_INDIVIDUALLY", "numeric", "invalid"}, entries \in {<<>>, rows} :
+           LET action == WireDecision(keys, code, success, unique, status, present, entries)
+               trusted == unique /\ present /\ code = "integerZero" /\ success \in {"absent", "true"}
+           IN /\ (action = "single" <=> trusted /\ status = "RETRY_INDIVIDUALLY" /\ entries = <<>>)
+              /\ (action = "locked" <=> trusted /\ status = "LOCKED" /\ entries = rows)
+ASSUME StrictLockReply
 
 VARIABLES phase, fifo, batches, workerLimit, orderState, boundCoupon, uncertain, withdrawn, unlocked, totalMismatch
 VARIABLES couponOf
@@ -89,6 +130,20 @@ Finish(w, outcome) ==
                        /\ phase' = SetPhase(group, "unknown") /\ uncertain' = uncertain \cup group
     /\ UNCHANGED <<fifo, workerLimit, orderState, withdrawn, unlocked, totalMismatch>>
 
+GroupedLockExit(w, retry) ==
+    LET group == batches[w]
+        expected == {<<Order(i), Order(i), couponOf[i]>> : i \in group}
+        disposition == WireDecision(expected, IF retry THEN "integerZero" ELSE "absent", "true", TRUE,
+                                    "RETRY_INDIVIDUALLY", TRUE, <<>>)
+    IN /\ Cardinality(group) \in 2..MaxLockRows
+       /\ Cardinality(Keys(group)) = Cardinality(group)
+       /\ Cardinality({couponOf[i] : i \in group}) = Cardinality(group)
+       /\ \A i \in group : phase[i] = "claimed"
+       /\ phase' = SetPhase(group, disposition)
+       /\ batches' = [batches EXCEPT ![w] = {}]
+       /\ uncertain' = IF disposition = "unknown" THEN uncertain \cup group ELSE uncertain
+       /\ UNCHANGED <<fifo, workerLimit, orderState, boundCoupon, withdrawn, unlocked, totalMismatch>>
+
 MayUpdateSingle(i) ==
     LET k == Order(i) IN
         /\ orderState[k] = "open"
@@ -128,6 +183,7 @@ Single(i) ==
 
 Advance == \/ \E w \in Workers : Reserve(w)
            \/ \E w \in Workers, n \in 0..1 : Take(w, n)
+           \/ \E w \in Workers, retry \in BOOLEAN : GroupedLockExit(w, retry)
            \/ \E i \in Tickets : Withdraw(i) \/ Single(i)
            \/ \E w \in Workers, result \in {"ack", "lostAck", "rollback", "fallback"} : Finish(w, result)
 Next == (Advance \/ \E k \in Orders : AdvanceOrder(k)) /\ UNCHANGED static
@@ -156,6 +212,8 @@ NeverUnlockBoundOrUnknown ==
     \A i \in unlocked : /\ phase[i] = "rejected"
                         /\ i \notin uncertain
                         /\ boundCoupon[Order(i)] # couponOf[i]
+UnknownNotRetried ==
+    [][\A i \in uncertain : phase'[i] = "unknown" /\ i \notin unlocked']_vars
 DebitedRejectReleasesUnusedLock ==
     [][\A i \in Tickets :
         (phase[i] # "rejected" /\ phase'[i] = "rejected"

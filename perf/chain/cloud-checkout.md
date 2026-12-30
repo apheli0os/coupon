@@ -414,6 +414,7 @@ For `claims-fast`, `striped-wake` compares wake thresholds of 24 and 8 and `stri
 | Paired manual runs | Change under test | Evidence |
 | --- | --- | --- |
 | `component-admit-pair`, `component-admit-reverse` | Default coupon handling and a prepared issuer profile in the same immediate checkout | Measured batch limits, wallet and ledger execution, observed grouping, credential checks and paid receipts |
+| `component-lock-pair`, `component-lock-reverse` | Single and grouped internal lock requests, same order binding and payment policy | Actual RPCs per buyer, grouped rows, verified replies, fallback, posting and redemption |
 | `component-bind-pair`, `component-bind-reverse` | Individual and same-shard grouped order binding on the immediate coupon path | Actual grouped binds, fallbacks, verified captures, redemptions and cleared posting debt |
 | `component-redemption-pair`, `component-redemption-reverse` | Original read-first settlement and guarded exact-key updates after payment | Committed rows, rollback to the original path, wallet mutations, Kafka offsets and repeated events |
 | `component-expedite-pair`, `component-expedite-reverse` | Check for an available expedite worker before a remote order lookup on the receipt path | Reservation accounting, remote validation, pending reads, wallet replays and verified charges |
@@ -438,6 +439,8 @@ An immediate checkout can finish the order request even if the coupon request fa
 The admission pair fixes one active order partition, two coupon buckets, native coupon routing and the same quote assignment. The prepared profile uses prepared statements, combined history and quota reads, optimistic confirmation, reusable verified snapshots and collection from the first request in a bucket. It can group up to 64 requests, wakes at eight and waits at most 12 ms for the group. Check the observed settings and actual counters. This comparison measures the combined profile and cannot attribute a gain to a single setting. A batch can shrink after wakeup when a queued caller withdraws.
 
 ### Attributing binding and redemption work
+
+For the lock pair, both the order-side request collector and coupon-side local transaction must be active on the grouped arm. Compare the sum of single and batch RPCs with buyers actually launched. A retry can increase requests even when a group was attempted. Validate the confirmed identities, committed locks, order binding, charges and final wallet ownership. Keep failed and interrupted cohorts separate from matched windows.
 
 The binding pair uses identical quote assignments, order creation settings, payment checks and buyer deadlines. The grouped arm can only combine requests for the same order database. Report how many rows actually used grouped commits, the three queue exit reasons, any fallback, and the resulting paid and redeemed counts. Exclude interrupted cohorts from capacity, even if they reconcile after the cutoff.
 

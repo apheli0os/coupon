@@ -52,11 +52,7 @@ public final class GuardedCouponRedemption {
         this.source = source;
         var manager = Objects.requireNonNull(transactions.getTransactionManager());
         enabled = environment.getProperty("mall.coupon.settlement.guarded-redemption", Boolean.class, false)
-                && !environment.acceptsProfiles(Profiles.of("sharding"))
-                && !transactions.isReadOnly() && (transactions.getPropagationBehavior() == TransactionDefinition.PROPAGATION_REQUIRED
-                || transactions.getPropagationBehavior() == TransactionDefinition.PROPAGATION_REQUIRES_NEW)
-                && manager instanceof DataSourceTransactionManager localManager && localManager.getDataSource() == source
-                && singleMysql(source) && sameDatabase(sessions.getIfUnique(), source);
+                && supportsLocalTransactions(source, transactions, sessions, environment);
         local = new TransactionTemplate(manager, transactions);
         local.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         jdbc = new JdbcTemplate(source);
@@ -64,6 +60,15 @@ public final class GuardedCouponRedemption {
         rows = meters.counter(METRIC + "rows");
         fallbacks = meters.counter(METRIC + "fallbacks");
         meters.gauge(METRIC + "enabled", this, guard -> guard.enabled ? 1 : 0);
+    }
+
+    static boolean supportsLocalTransactions(DataSource source, TransactionTemplate transactions,
+                                             ObjectProvider<SqlSessionFactory> sessions, Environment environment) {
+        return !environment.acceptsProfiles(Profiles.of("sharding")) && !transactions.isReadOnly()
+                && (transactions.getPropagationBehavior() == TransactionDefinition.PROPAGATION_REQUIRED
+                    || transactions.getPropagationBehavior() == TransactionDefinition.PROPAGATION_REQUIRES_NEW)
+                && transactions.getTransactionManager() instanceof DataSourceTransactionManager manager && manager.getDataSource() == source
+                && singleMysql(source) && sameDatabase(sessions.getIfUnique(), source);
     }
 
     private static boolean singleMysql(DataSource source) {
@@ -99,8 +104,16 @@ public final class GuardedCouponRedemption {
     }
 
     boolean available() {
-        return enabled && !TransactionSynchronizationManager.isActualTransactionActive()
+        return enabled && outsideTransaction(source);
+    }
+
+    static boolean outsideTransaction(DataSource source) {
+        return !TransactionSynchronizationManager.isActualTransactionActive()
                 && !TransactionSynchronizationManager.isSynchronizationActive() && !TransactionSynchronizationManager.hasResource(source);
+    }
+
+    static boolean canonicalOrder(String order) {
+        return order != null && ORDER.matcher(order).matches();
     }
 
     private static List<SettlementKey> candidates(List<OrderPaidMessage> messages) {
@@ -114,7 +127,7 @@ public final class GuardedCouponRedemption {
                 return List.of();
             }
             String order = message.getOrderId().trim();
-            if (!ORDER.matcher(order).matches() || !orders.add(order.toLowerCase(Locale.ROOT)) || !coupons.add(message.getCouponId())) {
+            if (!canonicalOrder(order) || !orders.add(order.toLowerCase(Locale.ROOT)) || !coupons.add(message.getCouponId())) {
                 return List.of();
             }
             keys.add(new SettlementKey(message.getUserId(), order, message.getCouponId()));

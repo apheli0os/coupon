@@ -2,8 +2,11 @@ package com.mall.coupon.mapper;
 
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.mall.coupon.domain.entity.CouponSettlement;
+import com.mall.coupon.domain.entity.UserCoupon;
 import com.mall.coupon.domain.model.CouponLockPrefetch;
+import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Options;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Result;
 import org.apache.ibatis.annotations.Results;
@@ -17,6 +20,57 @@ import java.util.List;
 public interface CouponSettlementMapper extends BaseMapper<CouponSettlement> {
 
     record SettlementKey(long userId, String orderId, long couponId) { }
+
+    String GROUP_WALLETS = """
+            SELECT c.* FROM user_coupon c FORCE INDEX (PRIMARY)
+            WHERE c.id IN
+            <foreach collection="keys" item="k" open="(" separator="," close=")">#{k.couponId}</foreach>
+            AND (c.id, c.user_id) IN
+            <foreach collection="keys" item="k" open="(" separator="," close=")">(#{k.couponId},#{k.userId})</foreach>
+            """;
+
+    @Select("<script>" + GROUP_WALLETS + """
+            AND NOT EXISTS (SELECT 1 FROM coupon_settlement s
+                WHERE s.user_coupon_id=c.id AND s.user_id=c.user_id AND s.order_id=CASE c.id
+                <foreach collection="keys" item="k">WHEN #{k.couponId} THEN #{k.orderId} </foreach>
+                END)
+            ORDER BY c.id
+            </script>
+            """)
+    @Options(useCache = false)
+    List<UserCoupon> readGroupWallets(@Param("keys") List<SettlementKey> keys);
+
+    @Select("<script>" + GROUP_WALLETS + " ORDER BY c.id FOR UPDATE</script>")
+    @Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)
+    List<UserCoupon> lockGroupWallets(@Param("keys") List<SettlementKey> keys);
+
+    @Insert("""
+            <script>
+            INSERT INTO coupon_settlement (id,user_id,order_id,user_coupon_id,template_id,issuer_merchant_id,
+                order_merchant_id,status,order_amount,discount_amount,pay_amount,lock_time,create_time,update_time) VALUES
+            <foreach collection="rows" item="r" separator=",">
+                (#{r.id},#{r.userId},#{r.orderId},#{r.userCouponId},#{r.templateId},#{r.issuerMerchantId},
+                 #{r.orderMerchantId},#{r.status},#{r.orderAmount},#{r.discountAmount},#{r.payAmount},
+                 #{r.lockTime},#{r.createTime},#{r.updateTime})
+            </foreach>
+            </script>
+            """)
+    int insertGroupLocks(@Param("rows") List<CouponSettlement> rows);
+
+    @Update("""
+            <script>
+            UPDATE user_coupon FORCE INDEX (PRIMARY)
+            SET status=3, update_time=NOW(), order_id=CASE id
+                <foreach collection="keys" item="k">WHEN #{k.couponId} THEN #{k.orderId} </foreach>
+                ELSE order_id END
+            WHERE status=0 AND order_id IS NULL AND use_time IS NULL
+                AND expire_time &gt; NOW(6) AND expire_time &gt; #{cutoff}
+                AND id IN <foreach collection="keys" item="k" open="(" separator="," close=")">#{k.couponId}</foreach>
+                AND (id, user_id) IN
+                <foreach collection="keys" item="k" open="(" separator="," close=")">(#{k.couponId},#{k.userId})</foreach>
+            </script>
+            """)
+    int markGroupLocked(@Param("keys") List<SettlementKey> keys, @Param("cutoff") LocalDateTime cutoff);
 
     @Select("""
             <script>
