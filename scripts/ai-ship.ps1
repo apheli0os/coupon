@@ -40,7 +40,7 @@ param(
     [switch]$WithTransactionChecks,
     [long]$PromoteBenchmark = 0,
     [ValidateSet('1','2')][string]$IssuerBuckets = '1',
-    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
+    [ValidateSet('none', 'wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width', 'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', 'striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse', 'striped-src', 'striped-src-reverse', 'async', IgnoreCase = $false)][string]$IssuerControl = 'none',
     [ValidateSet('64x128', '64x256', '128x256', IgnoreCase = $false)][string]$IssuerProfile = '64x128',
     [ValidateSet('0', '12')][string]$IssuerWaitMs = '0',
     [ValidateSet('1600', '2000', '2250', '2500', '3000', '4000', '4500', '10000')][string]$IssuerTarget = '2000'
@@ -165,6 +165,10 @@ if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0
 if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse') -and
         ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256')) {
     throw "Striped comparisons require two buckets, 64x256 and a 12 ms wait."
+}
+if ($IssuerControl -in @('striped-src', 'striped-src-reverse') -and
+        ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256')) {
+    throw "Script source comparisons require two buckets, 64x256 and a 12 ms wait."
 }
 if ($IssuerControl -in @('first', 'first-session') -and ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12')) {
     throw "A first request comparison requires two buckets and a 12 ms wait."

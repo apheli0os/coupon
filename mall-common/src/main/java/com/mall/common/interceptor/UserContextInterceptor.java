@@ -39,7 +39,8 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
 
     @Autowired(required = false)
     void configureClaimChecks(@Value("${mall.coupon.issue.revocation-wait-us:-1}") long waitMicros,
-                              MeterRegistry registry, ObjectProvider<RedissonClient> clients) {
+                              MeterRegistry registry, ObjectProvider<RedissonClient> clients,
+                              ObjectProvider<LuaScriptExecutor> scripts) {
         if (waitMicros < 0) {
             return;
         }
@@ -47,7 +48,11 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         var client = clients.getIfUnique();
         boolean standalone = client != null && client.getConfig().isSingleConfig()
                 && redis.getConnectionFactory() instanceof RedissonConnectionFactory;
-        claimChecks = new ClaimRevocationChecks(redis, new LuaScriptExecutor(redis), registry, standalone ? waitMicros : 0);
+        var executor = scripts.getIfUnique();
+        if (executor == null || !executor.usesTemplate(redis)) {
+            executor = new LuaScriptExecutor(redis);
+        }
+        claimChecks = new ClaimRevocationChecks(redis, executor, registry, standalone ? waitMicros : 0);
     }
 
     public UserContextInterceptor(JwtUtil jwtUtil, InternalServiceKey internalKey, ObjectProvider<StringRedisTemplate> redisProvider) {

@@ -84,6 +84,14 @@ def check_arm(data, sha, target, wait, profile, reference, comparison='wake', bu
                 'Inconsistent fused preflight order')
     else:
         require('issuer_fused' not in data, 'Unexpected fused SQL evidence')
+    if comparison in issuer.SCRIPT_CONTROLS:
+        try:
+            issuer.scripts.verify_run(data, (comparison == 'striped-src') != reference)
+        except (RuntimeError, KeyError) as error:
+            raise ValueError('Invalid script comparison evidence') from error
+    else:
+        require('pin_issuer_scripts' not in data and 'pinned_script_loads' not in data,
+                'Unexpected script source override')
     control = comparison if reference else 'none'
     wake = 24 if control == 'wake' or comparison == 'striped-buffer' or (comparison == 'striped-wake' and not reference) else 8
     if striped:

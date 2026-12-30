@@ -1,6 +1,29 @@
 ---- MODULE CouponLifecycle ----
 EXTENDS Naturals
 
+IssuerScriptCall(script, enabled, packaged, pinned, readable, serverHasScript, redisReply) ==
+  LET eligible == enabled /\ packaged /\ script \in {"revocation", "hold"}
+      reuse == eligible /\ pinned
+      ready == reuse \/ readable
+  IN [pinned |-> eligible /\ ready,
+      readBody |-> ~reuse,
+      command |-> IF ~ready THEN "none" ELSE IF serverHasScript THEN "evalsha" ELSE "eval",
+      reply |-> IF ready THEN redisReply ELSE "failed"]
+
+IssuerScriptSourceIsolation ==
+  \A script \in {"revocation", "hold", "other"}, enabled, packaged, serverHasScript \in BOOLEAN :
+    LET missing == IssuerScriptCall(script, enabled, packaged, FALSE, FALSE, serverHasScript, "allowed")
+        first == IssuerScriptCall(script, enabled, packaged, missing.pinned, TRUE, serverHasScript, "allowed")
+        warm == IssuerScriptCall(script, enabled, packaged, first.pinned, TRUE, TRUE, "denied")
+        flushed == IssuerScriptCall(script, enabled, packaged, warm.pinned, ~warm.pinned, FALSE, "denied")
+    IN /\ ~missing.pinned /\ missing.command = "none" /\ missing.reply = "failed"
+       /\ first.readBody /\ first.reply = "allowed"
+       /\ first.pinned = (enabled /\ packaged /\ script # "other")
+       /\ warm.command = "evalsha" /\ warm.reply = "denied"
+       /\ flushed.command = "eval" /\ flushed.reply = "denied"
+       /\ warm.readBody = ~first.pinned /\ flushed.readBody = ~first.pinned
+ASSUME IssuerScriptSourceIsolation
+
 VARIABLES
   stock,              \* Redis coupon:{id}:stock (0..1)
   claimedRedis,       \* Redis coupon:{id}:claims[user] (0..1)

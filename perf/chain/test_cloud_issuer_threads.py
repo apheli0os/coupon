@@ -259,6 +259,8 @@ class ThreadComparisonTest(unittest.TestCase):
     def test_striped_pairs_change_one_coupon_flag_and_keep_first_request_and_local_sessions(self, affinity):
         for control, prefix, choices in (
                 ('striped-wake', '--mall.coupon.issue.batch-wake-size=', (24, 8)),
+                ('striped-src', '--mall.redis.pin-issuer-scripts=', ('true', 'false')),
+                ('striped-src-reverse', '--mall.redis.pin-issuer-scripts=', ('false', 'true')),
                 ('striped-fused', '--mall.coupon.issue.fused-bucket-preflight=', ('true', 'false')),
                 ('striped-fused-reverse', '--mall.coupon.issue.fused-bucket-preflight=', ('false', 'true')),
                 ('striped-keepalive', '--server.tomcat.max-keep-alive-requests=', (10000, 100))):

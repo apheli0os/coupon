@@ -1,12 +1,21 @@
 package com.mall.common.util;
 
-import lombok.RequiredArgsConstructor;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.lang.Nullable;
 import org.springframework.scripting.support.ResourceScriptSource;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -18,7 +27,6 @@ import java.util.concurrent.ConcurrentHashMap;
  * 避免热路径每次请求重复读资源流与重算 SHA1。
  */
 @Component
-@RequiredArgsConstructor
 public class LuaScriptExecutor {
 
     public static final String SCRIPT_COUPON_CLAIM = "lua/coupon_claim.lua";
@@ -49,9 +57,48 @@ public class LuaScriptExecutor {
     public static final String SCRIPT_SECKILL_SOLD_STATE = "lua/seckill_sold_state.lua";
     public static final String SCRIPT_TOKEN_CLAIM = "lua/token_claim.lua";
 
+    private static final String REVOCATION_BATCH = "lua/jwt_revocation_batch.lua";
+    private static final String HOLD_BATCH = "lua/coupon_issue_hold_batch.lua";
     private final StringRedisTemplate stringRedisTemplate;
+    private final boolean pinIssuerScripts;
+    private final ClassLoader issuerClassLoader;
+    private final Map<String, ScriptMeters> issuerMeters;
+    private final Map<String, ScriptEntry> scriptCache = new ConcurrentHashMap<>();
+
+    private record ScriptMeters(Counter loads, Counter calls) {
+        private ScriptMeters(MeterRegistry registry, String script) {
+            this(registry.counter("mall.redis.issuer.pinned.loads", "script", script),
+                    registry.counter("mall.redis.issuer.pinned.calls", "script", script));
+        }
+    }
+
     @SuppressWarnings("rawtypes")
-    private final Map<String, DefaultRedisScript<List>> scriptCache = new ConcurrentHashMap<>();
+    private record ScriptEntry(DefaultRedisScript<List> script, @Nullable Counter pinnedCalls) {
+    }
+
+    public LuaScriptExecutor(StringRedisTemplate stringRedisTemplate) {
+        this(stringRedisTemplate, false, null, new DefaultResourceLoader());
+    }
+
+    @Autowired
+    public LuaScriptExecutor(StringRedisTemplate stringRedisTemplate,
+                             @Value("${mall.redis.pin-issuer-scripts:false}") boolean pinIssuerScripts,
+                             @Nullable MeterRegistry registry, ResourceLoader resources) {
+        this.stringRedisTemplate = stringRedisTemplate;
+        this.pinIssuerScripts = pinIssuerScripts;
+        this.issuerClassLoader = resources.getClassLoader();
+        if (registry == null) {
+            issuerMeters = Map.of();
+        } else {
+            issuerMeters = Map.of(REVOCATION_BATCH, new ScriptMeters(registry, "revocation"),
+                    HOLD_BATCH, new ScriptMeters(registry, "hold"));
+            registry.gauge("mall.redis.issuer.pin.enabled", this, executor -> executor.pinIssuerScripts ? 1 : 0);
+        }
+    }
+
+    public boolean usesTemplate(StringRedisTemplate redis) {
+        return stringRedisTemplate == redis;
+    }
 
     /** 脚本约定返回整型数组，统一转成 List<Long> */
     public List<Long> execute(String scriptPath, List<String> keys, Object... args) {
@@ -67,22 +114,57 @@ public class LuaScriptExecutor {
         return executeRaw(scriptPath, keys, args).stream().map(String::valueOf).toList();
     }
 
-    @SuppressWarnings("rawtypes")
     private List<?> executeRaw(String scriptPath, List<String> keys, Object... args) {
-        DefaultRedisScript<List> script = getOrLoadScript(scriptPath);
+        var entry = resolve(scriptPath);
         Object[] stringArgs = Arrays.stream(args).map(String::valueOf).toArray();
-        List<?> result = stringRedisTemplate.execute(script, keys, stringArgs);
+        increment(entry.pinnedCalls());
+        List<?> result = stringRedisTemplate.execute(entry.script(), keys, stringArgs);
         return result == null ? List.of() : result;
     }
 
     @SuppressWarnings("rawtypes")
     DefaultRedisScript<List> getOrLoadScript(String scriptPath) {
-        return scriptCache.computeIfAbsent(scriptPath, path -> {
-            DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        return resolve(scriptPath).script();
+    }
+
+    private static void increment(@Nullable Counter counter) {
+        if (counter == null) {
+            return;
+        }
+        try {
+            counter.increment();
+        } catch (RuntimeException ignored) {
+            return;
+        }
+    }
+
+    private ScriptEntry resolve(String path) {
+        return scriptCache.computeIfAbsent(path, this::loadScript);
+    }
+
+    @SuppressWarnings("rawtypes")
+    private ScriptEntry loadScript(String path) {
+        var script = new DefaultRedisScript<List>();
+        script.setResultType(List.class);
+        if (pinIssuerScripts && (REVOCATION_BATCH.equals(path) || HOLD_BATCH.equals(path))) {
+            var resource = new ClassPathResource(path, issuerClassLoader);
+            try {
+                if ("jar".equals(resource.getURL().getProtocol())) {
+                    script.setScriptText(resource.getContentAsString(StandardCharsets.UTF_8));
+                    var meters = issuerMeters.get(path);
+                    if (meters != null) {
+                        increment(meters.loads());
+                    }
+                    return new ScriptEntry(script, meters == null ? null : meters.calls());
+                }
+            } catch (IOException unavailable) {
+                throw new UncheckedIOException("Cannot read issuer script " + path, unavailable);
+            }
+            script.setScriptSource(new ResourceScriptSource(resource));
+        } else {
             script.setScriptSource(new ResourceScriptSource(new ClassPathResource(path)));
-            script.setResultType(List.class);
-            return script;
-        });
+        }
+        return new ScriptEntry(script, null);
     }
 
     /** 从脚本结果中取 code 与附加值，缺省为系统错误 */

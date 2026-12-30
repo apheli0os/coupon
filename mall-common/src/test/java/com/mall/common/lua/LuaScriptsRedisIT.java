@@ -6,12 +6,15 @@ import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.seckill.SeckillReservationStore;
 import com.mall.common.seckill.ReleaseReason;
+import com.mall.common.util.IssuerScriptJar;
 import com.mall.common.util.LuaScriptExecutor;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.redisson.Redisson;
@@ -24,6 +27,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -79,6 +83,53 @@ class LuaScriptsRedisIT {
         assertEquals(List.of("0", "1", "0"), luaExecutor.executeStrings("lua/jwt_revocation_batch.lua", keys));
         redisTemplate.opsForValue().set(a, "1", Duration.ofMinutes(1));
         assertEquals(List.of("1", "1", "1"), luaExecutor.executeStrings("lua/jwt_revocation_batch.lua", keys));
+    }
+
+    @Test
+    void pinnedSourcesReloadAfterScriptFlushAndNeverReuseRedisVerdicts(@TempDir Path directory) throws Exception {
+        var registry = new SimpleMeterRegistry();
+        try (var jar = new IssuerScriptJar(directory)) {
+            var pinned = jar.executor(redisTemplate, registry);
+            String first = RedisKey.jwtBlacklist("issuer-a");
+            String second = RedisKey.jwtBlacklist("issuer-b");
+            var tokens = List.of(first, second, first);
+            redisTemplate.opsForValue().set(second, "1", Duration.ofMinutes(1));
+            assertEquals(List.of("0", "1", "0"), pinned.executeStrings(IssuerScriptJar.REVOCATION, tokens));
+
+            long template = 811L;
+            String owner = "a".repeat(64);
+            String peer = "b".repeat(64);
+            var keys = List.of(RedisKey.couponStock(template), RedisKey.couponClaimHash(template), RedisKey.couponStatus(template),
+                    RedisKey.couponClaimPayloads(template), RedisKey.couponClaimsDue(template), RedisKey.couponClaimRevision(template),
+                    RedisKey.couponClaimRequests(template),
+                    RedisKey.couponClaimToken(template, 11L), RedisKey.couponClaimTicket(template, 21L, owner),
+                    RedisKey.couponClaimToken(template, 12L), RedisKey.couponClaimTicket(template, 22L, peer));
+            redisTemplate.opsForValue().set(RedisKey.couponStatus(template), "1", Duration.ofMinutes(1));
+            redisTemplate.opsForValue().set(RedisKey.couponStock(template), "2");
+            assertEquals(List.of(0L, 0L, 2L), pinned.execute(IssuerScriptJar.HOLD, keys,
+                    "reserve", 2, 1, 2, 11, 21, owner, "", 12, 22, peer, ""));
+
+            var flush = REDIS.execInContainer("redis-cli", "SCRIPT", "FLUSH", "SYNC");
+            assertEquals(0, flush.getExitCode());
+            assertEquals("OK", flush.getStdout().trim());
+            redisTemplate.opsForValue().set(first, "1", Duration.ofMinutes(1));
+            assertEquals(List.of("1", "1", "1"), pinned.executeStrings(IssuerScriptJar.REVOCATION, tokens));
+            assertEquals(List.of(-5L, 2L, 0L), pinned.execute(IssuerScriptJar.HOLD, keys, "complete", 2, 11, 21, owner, 12, 22, owner));
+            assertEquals(2L, redisTemplate.opsForHash().size(RedisKey.couponClaimPayloads(template)));
+            for (int attempt = 0; attempt < 2; attempt++) {
+                assertEquals(List.of(1L, 2L, 0L), pinned.execute(IssuerScriptJar.HOLD, keys, "complete", 2, 11, 21, owner, 12, 22, peer));
+            }
+            assertEquals("0", redisTemplate.opsForValue().get(RedisKey.couponStock(template)));
+            assertEquals(2L, redisTemplate.opsForHash().size(RedisKey.couponClaimHash(template)));
+            assertEquals(0L, redisTemplate.opsForHash().size(RedisKey.couponClaimPayloads(template)));
+            assertEquals(0L, redisTemplate.opsForZSet().size(RedisKey.couponClaimsDue(template)));
+            assertEquals(1, jar.reads(IssuerScriptJar.REVOCATION));
+            assertEquals(1, jar.reads(IssuerScriptJar.HOLD));
+            assertEquals(2, registry.get("mall.redis.issuer.pinned.calls").tag("script", "revocation").counter().count());
+            assertEquals(4, registry.get("mall.redis.issuer.pinned.calls").tag("script", "hold").counter().count());
+        } finally {
+            registry.close();
+        }
     }
 
     @AfterAll

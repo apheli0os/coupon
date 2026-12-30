@@ -437,6 +437,10 @@ An immediate checkout can finish the order request even if the coupon request fa
 
 The admission pair fixes one active order partition, two coupon buckets, native coupon routing and the same quote assignment. The prepared profile uses prepared statements, combined history and quota reads, optimistic confirmation, reusable verified snapshots and collection from the first request in a bucket. It can group up to 64 requests, wakes at eight and waits at most 12 ms for the group. Check the observed settings and actual counters. This comparison measures the combined profile and cannot attribute a gain to a single setting. A batch can shrink after wakeup when a queued caller withdraws.
 
+### Comparing packaged issuer script sources
+
+`striped-src` and `striped-src-reverse` compare resource polling with immutable JAR text for the batch token check and coupon reservation scripts. Both use two buckets, 64x256, a 12 ms wait, wake at 8, first-request collection, and local JDBC session state. Keep fused preflight disabled. Use targets up to 4,000. Reverse order swaps which stack enables `mall.redis.pin-issuer-scripts`. Check both load counters, actual calls, and separate JFR execution sample counts and allocation weights for each target window. Attribution requires the resource frame and the Lua executor on the same stack. A missing recording gives no estimate. Check throughput, tail latency, lag and accounting before changing defaults. Disabling the option restores resource checks after restart.
+
 ### Attributing binding and redemption work
 
 The binding pair uses identical quote assignments, order creation settings, payment checks and buyer deadlines. The grouped arm can only combine requests for the same order database. Report how many rows actually used grouped commits, the three queue exit reasons, any fallback, and the resulting paid and redeemed counts. Exclude interrupted cohorts from capacity, even if they reconcile after the cutoff.

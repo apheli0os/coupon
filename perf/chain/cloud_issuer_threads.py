@@ -13,6 +13,7 @@ from pathlib import Path
 import cloud_checkout as lab
 import cloud_claims as claims
 import cloud_profile as profile
+import cloud_script_source as scripts
 
 THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 
@@ -20,7 +21,8 @@ THREAD_LIMITS = (128, 256, 512, claims.WIDE_CLIENT)
 FAST_TARGETS = (1600, 2000, 2250, 2500, 3000, 4000, 4500)
 FUSED_CONTROLS = ('striped-fused', 'striped-fused-reverse')
 PACING_CONTROLS = ('striped-wake', 'striped-keepalive', 'striped-buffer')
-STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_CONTROLS)
+SCRIPT_CONTROLS = ('striped-src', 'striped-src-reverse')
+STRIPED_CONTROLS = (*PACING_CONTROLS, *FUSED_CONTROLS, *SCRIPT_CONTROLS)
 PAIRED_CONTROLS = ('wake', 'redo', 'heap', 'compression', 'buckets', 'blocks', 'producer', 'view', 'width',
                    'revocation', 'templates', 'wallet', 'session', 'first', 'first-session', *STRIPED_CONTROLS)
 ISSUER_REDO_MIB = 512
@@ -403,6 +405,8 @@ def configure_target(runner, target, wait):
                     and runner.data.get('partitions') == 8 and runner.data.get('issue_workers') == 2,
                     'Unexpected striped issuer profile')
         runner.data.update(issuer_comparison=comparison, issuer_collect_first=True, issuer_local_session=True)
+        if comparison in SCRIPT_CONTROLS:
+            runner.data['pin_issuer_scripts'] = (comparison == 'striped-src') != lab.SECOND_STACK
         if comparison in FUSED_CONTROLS:
             lab.require(target <= 4000, 'Fused SQL comparisons require an established target')
             runner.data['issuer_fused'] = (comparison == 'striped-fused') != lab.SECOND_STACK
@@ -975,6 +979,8 @@ class ThreadExperiment(claims.ClaimRunner):
             if 'issuer_local_session' in self.data:
                 local = str(self.data['issuer_local_session']).lower()
                 options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=' + local)
+            if 'pin_issuer_scripts' in self.data:
+                options.append('--mall.redis.pin-issuer-scripts=' + str(self.data['pin_issuer_scripts']).lower())
             if 'issuer_fused' in self.data:
                 options.append('--mall.coupon.issue.fused-bucket-preflight=' + str(self.data['issuer_fused']).lower())
             if 'issuer_keep_alive_requests' in self.data:
@@ -1008,6 +1014,10 @@ class ThreadExperiment(claims.ClaimRunner):
             wake = verify_issuer_fetch(coupon, self.data['batch_wake_size'])
             if self.data.get('issuer_comparison') in STRIPED_CONTROLS:
                 self.data['observed_batch_wake_size'] = wake
+            if 'pin_issuer_scripts' in self.data:
+                values = scripts.snapshot(coupon, self.data['pin_issuer_scripts'])
+                counters.update(values)
+                self.data['pinned_script_loads'] = {k: values['lua_' + k + '_loads'] for k in scripts.SCRIPTS}
             if 'issuer_fused' in self.data:
                 counters.update(fused_counters(coupon, self.data['issuer_fused']))
             if 'issuer_collect_first' in self.data:
@@ -1100,6 +1110,9 @@ class ThreadExperiment(claims.ClaimRunner):
 
     def capture_profiles(self):
         super().capture_profiles()
+        if 'pin_issuer_scripts' in self.data:
+            for row in self.data['stages']:
+                row['script_profile'] = scripts.profile(row)
         if self.data.get('issuer_target'):
             self.data['issuer_logs'] = observe_segments(self.name, self.data['issuer_codec'])
             self.phase('verify revoked and active claims')
@@ -1167,6 +1180,8 @@ class ThreadExperiment(claims.ClaimRunner):
         if passed and self.data.get('issuer_comparison') in STRIPED_CONTROLS:
             verify_connections(row, self.data.get('issuer_keep_alive_requests'))
             verify_client_diagnostics(row, self.data.get('issuer_buyer_storage'))
+            if 'pin_issuer_scripts' in self.data:
+                row['script_access'] = scripts.verify_window(row, self.data['pin_issuer_scripts'])
             if 'issuer_fused' in self.data:
                 row['fused_preflight'] = verify_fused(row, self.data['issuer_fused'])
         if passed and row['rate'] == claims.BURST_TARGET and not row['failures']:

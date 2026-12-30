@@ -110,6 +110,7 @@ class BenchmarkProofTest(unittest.TestCase):
         for key, bad in [('stages', self.data['stages'][:1]), ('passed', False), ('issuer_target', 1600),
                          ('issuer_codec', 'none'), ('issuer_logs', dict(self.data['issuer_logs'], total_bytes=80000)),
                          ('issuer_heap', {}), ('issuer_initial_mib', 128),
+                         ('pin_issuer_scripts', True), ('pin_issuer_scripts', False), ('pinned_script_loads', {}),
                          ('issuer_fused', True), ('issuer_fused', False), ('issuer_buyer_storage', 'buffer'), ('issuer_comparison', 'striped-wake'), ('observed_batch_wake_size', 8), ('keep_alive_probe', {}),
                          ('issuer_keep_alive_requests', 10000), ('observed_keep_alive_requests', 100),
                          ('issuer_collect_first', True), ('issuer_local_session', True),

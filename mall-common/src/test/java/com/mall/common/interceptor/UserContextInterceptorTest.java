@@ -7,33 +7,45 @@ import com.mall.common.constants.RedisKey;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.util.JwtUtil;
+import com.mall.common.util.IssuerScriptJar;
+import com.mall.common.util.LuaScriptExecutor;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentMatchers;
 import org.redisson.api.RedissonClient;
 import org.redisson.config.Config;
 import org.redisson.spring.data.connection.RedissonConnectionFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.servlet.HandlerMapping;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.Base64;
 import java.util.Date;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -148,7 +160,7 @@ class UserContextInterceptorTest {
         var interceptor = new UserContextInterceptor(jwtUtil, internalKey, provider);
         var meters = new SimpleMeterRegistry();
         try {
-            interceptor.configureClaimChecks(1000, meters, clients);
+            interceptor.configureClaimChecks(1000, meters, clients, mock());
             var req = new MockHttpServletRequest("POST", "/api/coupon/claim/1/requests");
             req.setAttribute(HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE, "/api/coupon/claim/{templateId}/requests");
             var token = jwtUtil.generateToken(19L, "alice");
@@ -177,10 +189,44 @@ class UserContextInterceptorTest {
             var cluster = new Config();
             cluster.useClusterServers();
             when(client.getConfig()).thenReturn(cluster);
-            interceptor.configureClaimChecks(1000, fallback, clients);
+            interceptor.configureClaimChecks(1000, fallback, clients, mock());
             assertEquals(0, fallback.get("mall.auth.claim.wait.us").gauge().value());
         } finally {
             fallback.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @SuppressWarnings("rawtypes")
+    void claimChecksShareOnlyTheExecutorBoundToTheCurrentRedis(boolean sameSource, @TempDir Path directory) throws Exception {
+        StringRedisTemplate redis = mock();
+        StringRedisTemplate other = mock();
+        ObjectProvider<StringRedisTemplate> templates = mock();
+        ObjectProvider<RedissonClient> clients = mock();
+        ObjectProvider<LuaScriptExecutor> scripts = mock();
+        RedissonClient client = mock();
+        Config config = new Config();
+        config.useSingleServer();
+        when(client.getConfig()).thenReturn(config);
+        when(clients.getIfUnique()).thenReturn(client);
+        when(templates.getObject()).thenReturn(redis);
+        when(redis.getConnectionFactory()).thenReturn(mock(RedissonConnectionFactory.class));
+        var keys = List.of("active", "revoked");
+        when(redis.execute(ArgumentMatchers.<RedisScript<List>>any(), eq(keys), any(Object[].class)))
+                .thenReturn(List.of("0", "1"), List.of("1", "1"));
+        var registry = new SimpleMeterRegistry();
+        try (var jar = new IssuerScriptJar(directory)) {
+            when(scripts.getIfUnique()).thenReturn(jar.executor(sameSource ? redis : other, registry));
+            var guarded = new UserContextInterceptor(jwtUtil, internalKey, templates);
+            guarded.configureClaimChecks(1000, registry, clients, scripts);
+            var checks = assertInstanceOf(ClaimRevocationChecks.class, ReflectionTestUtils.getField(guarded, "claimChecks"));
+            assertEquals(List.of(false, true), checks.lookup(keys));
+            assertEquals(List.of(true, true), checks.lookup(keys));
+            assertEquals(sameSource ? 1 : 0, jar.reads(IssuerScriptJar.REVOCATION));
+            verifyNoInteractions(other);
+        } finally {
+            registry.close();
         }
     }
 

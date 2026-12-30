@@ -15,6 +15,46 @@ public final class CheckoutProfile {
 
     private final Map<String, Map<String, Long>> samples = new HashMap<>();
 
+    static final class LuaStack {
+        private static final String SCRIPT_SOURCE = "org.springframework.scripting.support.ResourceScriptSource";
+        private boolean filling;
+        private String source;
+        private String label = "remaining";
+
+        boolean visit(String type, String method) {
+            if (type.equals("com.mall.common.util.LuaScriptExecutor") && method.equals("executeRaw")) {
+                label = source != null ? source : filling ? "execute_fill" : "execute";
+                return true;
+            }
+            if (type.equals("java.lang.Throwable") && method.equals("fillInStackTrace")) {
+                filling = true;
+            } else if (type.equals(SCRIPT_SOURCE)
+                    && (method.equals("isModified") || method.equals("retrieveLastModifiedTime"))) {
+                source = filling ? "modified_fill" : "modified";
+            } else if (source == null && resourceRead(type, method)) {
+                source = filling ? "resource_fill" : "resource";
+            }
+            return false;
+        }
+
+        private static boolean resourceRead(String type, String method) {
+            return switch (type) {
+                case SCRIPT_SOURCE -> method.equals("getScriptAsString");
+                case "org.springframework.core.io.ClassPathResource" ->
+                        method.equals("getInputStream") || method.equals("getURL");
+                case "org.springframework.core.io.support.EncodedResource" ->
+                        method.equals("getReader") || method.equals("getInputStream") || method.equals("getContentAsString");
+                case "org.springframework.core.io.AbstractResource",
+                        "org.springframework.core.io.AbstractFileResolvingResource" -> method.equals("lastModified");
+                default -> false;
+            };
+        }
+
+        String label() {
+            return label;
+        }
+    }
+
     private static String method(RecordedFrame frame) {
         if (frame.getMethod() == null) return "other";
         String name = frame.getMethod().getType().getName();
@@ -82,22 +122,25 @@ public final class CheckoutProfile {
         String business = null;
         boolean queryInfo = false;
         boolean inspector = false;
+        var lua = new LuaStack();
         for (var frame : stack.getFrames()) {
-            if (frame.getMethod() == null) continue;
-            String cls = frame.getMethod().getType().getName();
-            if (first == null && !cls.startsWith("java.") && !cls.startsWith("jdk.") && !cls.startsWith("sun.")) {
-                first = method(frame);
+            var member = frame.getMethod();
+            if (member == null) continue;
+            String cls = member.getType().getName();
+            if (business == null) {
+                if (first == null && !cls.startsWith("java.") && !cls.startsWith("jdk.") && !cls.startsWith("sun.")) {
+                    first = method(frame);
+                }
+                queryInfo |= cls.equals("com.mysql.cj.QueryInfo");
+                inspector |= cls.equals("com.mysql.cj.util.StringInspector");
+                if (cls.startsWith("com.mall.")) business = method(frame);
             }
-            queryInfo |= cls.equals("com.mysql.cj.QueryInfo");
-            inspector |= cls.equals("com.mysql.cj.util.StringInspector");
-            if (cls.startsWith("com.mall.")) {
-                business = method(frame);
-                break;
-            }
+            if (lua.visit(cls, member.getName())) break;
         }
         count(measurement + "_total", "all", weight);
         count(measurement + "_area", area(first), weight);
         count(measurement + "_jdbc", queryInfo ? "query_info" : inspector ? "other_inspector" : "remaining", weight);
+        count(measurement + "_lua", lua.label(), weight);
         count(measurement + "_leaf", leaf, weight);
         count(measurement + "_caller", first == null ? "platform" : first, weight);
         count(measurement + "_application", business == null ? "framework" : business, weight);

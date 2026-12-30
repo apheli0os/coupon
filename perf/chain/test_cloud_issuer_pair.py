@@ -288,6 +288,32 @@ class IssuerPairTest(unittest.TestCase):
                     check_arm(data, self.sha, 4500, 12, '64x256', bool(reference), 'first-session', 2)
             compare(*arms)
 
+    def test_script_controls_require_matching_direction_execution_and_profile(self):
+        for comparison in issuer.SCRIPT_CONTROLS:
+            for second in (False, True):
+                enabled = (comparison == 'striped-src') != second
+                data = self.striped_report(comparison, second)
+                data.update(pin_issuer_scripts=enabled, pinned_script_loads={k: int(enabled) for k in issuer.scripts.SCRIPTS})
+                args = self.sha, 2250, 12, '64x256', second, comparison, 2
+                for row in data['stages']:
+                    delta = row['delta']
+                    delta.update(admission_sum=row['accepted'], lua_revocation_calls=delta['auth_calls'] if enabled else 0,
+                                 lua_hold_calls=delta['admission_count'] if enabled else 0)
+                    row['jfr'] = {'coupon': dict(java_total={'all': 2}, java_lua={'remaining': 2},
+                                                 allocated_total={'all': 12}, allocated_lua={'execute': 12})}
+                    row.update(script_access=issuer.scripts.verify_window(row, enabled), script_profile=issuer.scripts.profile(row))
+                check_arm(data, *args)
+                with patch.dict(data, pin_issuer_scripts=not enabled), self.assertRaises(ValueError):
+                    check_arm(data, *args)
+                with patch.dict(data['pinned_script_loads'], hold=2), self.assertRaises(ValueError):
+                    check_arm(data, *args)
+                for changes in (dict(script_access=None), dict(script_profile={}),
+                                dict(jfr={}, script_profile=dict(java=None, allocated=None))):
+                    with patch.dict(data['stages'][-1], **changes), self.assertRaises(ValueError):
+                        check_arm(data, *args)
+                with self.assertRaises(ValueError):
+                    check_arm(data, self.sha, 4500, 12, '64x256', second, comparison, 2)
+
     def test_keep_alive_cannot_be_inferred_from_startup_flags_or_mismatched_socket_totals(self):
         name = 'striped-keepalive'
         args = self.sha, 2250, 12, '64x256', True, name, 2

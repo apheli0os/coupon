@@ -13,6 +13,16 @@ InternalScanConservative ==
     /\ RouteAllowed(s, TRUE, TRUE)
     /\ RouteAllowed(s, FALSE, FALSE)
 ASSUME InternalScanConservative
+RevocationSource(requested, registered) ==
+  IF requested = registered THEN [shared |-> TRUE, client |-> registered]
+  ELSE [shared |-> FALSE, client |-> requested]
+RevocationSourceIsolation ==
+  \A requested \in {"primary", "alternate"}, registered \in {"primary", "alternate", "absent"} :
+    LET source == RevocationSource(requested, registered)
+        revokedByClient == [primary |-> {1}, alternate |-> {2}]
+    IN /\ source.shared = (requested = registered)
+       /\ revokedByClient[source.client] = revokedByClient[requested]
+ASSUME RevocationSourceIsolation
 VARIABLES revoked, waiting, reading, checked, allowed, denied, arrivals
 vars == <<revoked, waiting, reading, checked, allowed, denied, arrivals>>
 Done == allowed \cup denied
