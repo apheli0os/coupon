@@ -571,7 +571,7 @@ async function cohorts(lines, run, publish, fixedWalletRate = null) {
     const [first, rate, seconds] = line.split(' ').map(Number);
     validate(first, rate, seconds, true, fixedWalletRate);
     if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
-    if (rate === 10000 && index !== (fixedWalletRate === 10000 ? 1 : 6)) throw new Error('unexpected_burst_order');
+    if (rate === 10000 && index !== (fixedWalletRate === 10000 ? 2 : 6)) throw new Error('unexpected_burst_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;

@@ -18,6 +18,16 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_only_cold_latency_can_be_rechecked_at_the_same_rate_before_the_probe(self):
+        row, driver = frame()
+        trial.summarize(row, driver, 800000000)
+        row.update(qualified=False, within_500ms=100)
+        self.assertTrue(trial.may_continue(row))
+        for change in [dict(kind='ready'), dict(kind='probe'), dict(stop='scheduler'), dict(sustained_growth=True),
+                       dict(drain_ms=1100), dict(wallet_rows=299), dict(audited=False)]:
+            with patch.dict(row, **change):
+                self.assertFalse(trial.may_continue(row))
+
     def test_backlog_uses_three_periods_and_keeps_the_previous_warning(self):
         def profile(levels, first=8):
             return trial.backlog_profile([dict(sent=1000, delivered=1000 + a - b, failures=0, outstanding=b)
@@ -35,10 +45,10 @@ class DirectWalletTest(unittest.TestCase):
     @patch.dict(trial.os.environ, GITHUB_EVENT_NAME='workflow_dispatch', SUITE=trial.BURST_SUITE, WALLET_RATE='10000')
     def test_direct_probe_is_manual_and_only_targets_the_requested_cohort(self):
         self.assertEqual(('ceiling',), trial.selected_arms())
-        self.assertEqual((('warmup', 600, 30), ('probe', 10000, 15)), trial.wallet_plan(True, True))
+        self.assertEqual((('warmup', 600, 15), ('ready', 600, 15), ('probe', 10000, 15)), trial.wallet_plan(True, True))
         for rate in trial.BURST_RATES:
             with patch.dict(trial.os.environ, WALLET_RATE=str(rate)):
-                self.assertEqual(('probe', rate, 15 if rate == 10000 else 30), trial.wallet_plan(True, True)[1])
+                self.assertEqual(('probe', rate, 15 if rate == 10000 else 30), trial.wallet_plan(True, True)[2])
         for change in [dict(GITHUB_EVENT_NAME='pull_request'), dict(WALLET_RATE='9999'), dict(WALLET_RATE='')]:
             with patch.dict(trial.os.environ, **change), self.assertRaises(RuntimeError):
                 trial.wallet_plan(True, True)
@@ -279,8 +289,11 @@ class DirectWalletTest(unittest.TestCase):
 
             def measure(index, kind, rate, seconds):
                 passed = 0 < index < 7
-                runner.data['stages'].append(dict(qualified=passed, stop='', failures={},
-                                                  wallet_rows=rate * seconds, planned=rate * seconds))
+                total = rate * seconds
+                runner.data['stages'].append(dict(kind=kind, audited=True, qualified=passed, stop='', failures={},
+                                                  wallet_rows=total, planned=total, launched=total, observed_delivered=total,
+                                                  sustained_growth=False, drain_ms=10, delay_ms=1,
+                                                  writes=dict(observed=total, past_end=0)))
                 return passed
 
             with ExitStack() as setup:

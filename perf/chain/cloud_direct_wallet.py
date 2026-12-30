@@ -49,8 +49,17 @@ def wallet_plan(steady, ceiling):
     rate = burst_rate()
     if rate is not None:
         require(steady and ceiling, 'Fixed rate requires the isolated direct listener')
-        return (('warmup', 600, 30), ('probe', rate, 30 if rate <= 8000 else 15))
+        return (('warmup', 600, 15), ('ready', 600, 15), ('probe', rate, 30 if rate <= 8000 else 15))
     return STEADY_PLAN if steady else CEILING_PLAN if ceiling else PLAN
+
+
+def may_continue(row):
+    if row['qualified']:
+        return True
+    return (row['kind'] == 'warmup' and row['audited'] and not row['stop'] and not row['failures']
+            and row['wallet_rows'] == row['observed_delivered'] == row['launched'] == row['planned']
+            and not row['sustained_growth'] and row['drain_ms'] <= 1000 and row['delay_ms'] <= 100
+            and row['writes']['observed'] == row['planned'] and not row['writes']['past_end'])
 
 
 def backlog_profile(middle):
@@ -491,8 +500,7 @@ class WalletTrial(issuer.ThreadExperiment):
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
             row = self.data['stages'][-1]
-            if not passed and (index or self.burst or row['stop'] or row['failures']
-                               or row['wallet_rows'] != row['planned']):
+            if not passed and (index or not may_continue(row)):
                 break
         self.phase('verify issuer logs')
         if self.direct:
@@ -561,8 +569,7 @@ def verify_arm(data, arm):
     for index, row in enumerate(rows):
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
-                and (row['qualified'] or index + 1 == len(rows) or
-                     (index == 0 and not burst_rate() and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
+                and (index + 1 == len(rows) or may_continue(row)),
                 'Unverified, malformed or extra measurement after pressure')
         verify_measurements(row, arm != 'async')
         if auth:

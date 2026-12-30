@@ -49,7 +49,7 @@ function cohort(args, env = process.env) {
   validate(first, rate, seconds, true, target);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_CEILING === 'true') {
-    const plan = target ? [[600, 30], [target, target === 10000 ? 15 : 30]]
+    const plan = target ? [[600, 15], [600, 15], [target, target === 10000 ? 15 : 30]]
       : env.WALLET_STEADY === 'true' ? steadyPlan : ceilingPlan;
     if (!sessionAllowed(env) ||
         plan[index]?.[0] !== rate || plan[index]?.[1] !== seconds ||

@@ -223,27 +223,27 @@ test('the preflight checks replay, limits, isolation and revoked tokens before r
   }
 });
 
-test('fixed wallet probes accept exactly one warmup and one matching session cohort', async () => {
+test('fixed wallet probes accept a cold window, a same-rate readiness check and a single target', async () => {
   const env = { WALLET_ARM: 'direct', WALLET_STEADY: 'true', WALLET_CEILING: 'true',
     WALLET_BURST_RATE: '10000', CHECKOUT_SECOND_STACK: 'false', WALLET_AUTH: 'plain' };
   const run = async () => ({ writes: {}, stop: '', failures: {} });
-  const warmup = '800000000 600 30';
-  const probe = '800300000 10000 15';
+  const warmup = ['800000000 600 15', '800300000 600 15'];
+  const probe = '800600000 10000 15';
   const received = [];
-  await runSession([warmup, probe], async r => received.push(r.writes.cohort), env, run);
-  assert.deepEqual(received, [0, 1]);
+  await runSession([...warmup, probe], async r => received.push(r.writes.cohort), env, run);
+  assert.deepEqual(received, [0, 1, 2]);
   for (const target of [2000, 3000, 4000, 5000, 6000, 8000]) {
-    await runSession([warmup, '800300000 ' + target + ' 30'], noWait, { ...env, WALLET_BURST_RATE: String(target) }, run);
+    await runSession([...warmup, '800600000 ' + target + ' 30'], noWait, { ...env, WALLET_BURST_RATE: String(target) }, run);
   }
-  for (const list of [[probe], [warmup, '800300000 4000 30'], [warmup, '800300000 10000 30'],
-    [warmup, probe, '800600000 1000 30']]) {
+  for (const list of [[probe], [...warmup, '800600000 4000 30'], [...warmup, '800600000 10000 30'],
+    [...warmup, probe, '800900000 1000 30']]) {
     await assert.rejects(runSession(list, noWait, env, run));
   }
   for (const change of [{ CHECKOUT_SECOND_STACK: 'true' }, { WALLET_BURST_RATE: '10001' },
     { WALLET_AUTH: 'waiting' }, { WALLET_STEADY: undefined }]) {
-    await assert.rejects(runSession([warmup, probe], noWait, { ...env, ...change }, run));
+    await assert.rejects(runSession([...warmup, probe], noWait, { ...env, ...change }, run));
   }
-  await assert.rejects(runSession([warmup, probe], noWait, env,
+  await assert.rejects(runSession([...warmup, probe], noWait, env,
     async () => ({ writes: {}, stop: 'inflight' })), /wallet_session_stopped/);
 });
 
