@@ -628,6 +628,9 @@
     "consumer/CouponNoticeConsumer.java": [
       "CouponCreditProjection"
     ],
+    "service/CouponCreditService.java": [
+      "CouponCreditProjection"
+    ],
     "controller/CouponCreditController.java": [
       "CouponCreditProjection"
     ],

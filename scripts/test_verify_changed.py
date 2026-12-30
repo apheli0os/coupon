@@ -38,6 +38,16 @@ class ChangeVerificationTest(unittest.TestCase):
     def checks(self, *changes):
         return list(vc.plan(self.root, changes, sorted(self.files)))
 
+    def test_module_selection_keeps_architecture_rules_even_without_a_symbol_reference(self):
+        relative = 'mall-gateway/src/test/java/com/mall/architecture/ArchitectureRulesTest.java'
+        path = self.root / relative
+        path.parent.mkdir(parents=True)
+        self.files[relative] = 'class ArchitectureRulesTest {}'
+        path.write_text(self.files[relative], encoding='utf8')
+        check = self.checks(self.main)[0]
+        self.assertIn(('mall-gateway', 'com.mall.architecture.ArchitectureRulesTest'), check.reports)
+        self.assertEqual([], self.checks('docs/note.md'))
+
     def test_cloud_observation_changes_select_the_offline_driver_suite_once(self):
         expected = ('python', '-B', '-m', 'unittest', 'discover', '-s', 'perf/chain', '-p', 'test_cloud*.py')
         for changes in [('perf/chain/cloud_issuer_threads.py', 'perf/chain/test_cloud_issuer_threads.py'),

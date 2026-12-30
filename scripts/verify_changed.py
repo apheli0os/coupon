@@ -79,7 +79,7 @@ def java_plan(root, paths, names):
         declaration = re.search(r'\bclass\s+' + re.escape(path.stem) + r'\b', source)
         if CONTAINER.search(source) or OPT_IN.search(source[:declaration.start()] if declaration else source):
             continue
-        if (name not in paths and path.stem[:-4] not in symbols
+        if (path.name != 'ArchitectureRulesTest.java' and name not in paths and path.stem[:-4] not in symbols
                 and not symbols.intersection(re.findall(r'[A-Za-z_]\w*', source, re.ASCII))):
             continue
         qualified = relative[len('src/test/java/'):-5].replace('/', '.')
