@@ -18,8 +18,14 @@ from cloud_checkout import require
 PLAN = (('warmup', 10, 30), ('probe', 200, 30), ('probe', 600, 30), ('probe', 1000, 30),
         ('probe', 1600, 30), ('repeat', 1600, 60))
 ARMS = ('async', 'direct')
+FILL_ARMS = ('direct', 'collected')
+FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
 SAMPLE = 808000000
 OUTPUT = lab.ROOT / 'target'
+
+
+def selected_arms():
+    return FILL_ARMS if os.environ.get('SUITE') in FILL_SUITES else ARMS
 
 
 def identity(value):
@@ -158,11 +164,26 @@ def verify_measurements(row, direct):
                commits_per_1000=round(1000 * commits / n, 3) if n else None)
 
 
+def admission_summary(row, collected):
+    counts = row['delta']
+    batches, requests, waits = (counts[k] for k in ('admission_count', 'admission_sum', 'admission_linger'))
+    require(all(n >= 0 and n == int(n) for n in (batches, requests, waits))
+            and batches <= requests <= 64 * batches and waits <= batches, 'Invalid admission batch or wait counts')
+    if collected and row['kind'] == 'warmup' and not row['stop'] and not row['failures']:
+        require(waits > 0, 'Collected warmup did not wait for followers')
+    return dict(admission_batches=batches, admission_requests=requests, admission_waits=waits,
+                admission_wait_targets=counts['linger_target'], admission_wait_deadlines=counts['linger_deadline'],
+                admission_wait_interruptions=counts['linger_interrupted'],
+                requests_per_admission_batch=round(requests / batches, 3) if batches else None,
+                waits_per_admission_batch=round(waits / batches, 3) if batches else None)
+
+
 class WalletTrial(issuer.ThreadExperiment):
     def __init__(self, stack, arm):
-        require(arm in ARMS, 'Unsupported wallet arm')
+        require(arm in selected_arms(), 'Unsupported wallet arm')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
-        self.direct = arm == 'direct'
+        self.direct = arm != 'async'
+        self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
         self.data.update(arm=arm, variant='wallet-' + arm, await_delivery=True,
@@ -188,6 +209,8 @@ class WalletTrial(issuer.ThreadExperiment):
             options.append('--mall.coupon.reconcile-initial-delay-ms=3600000')
             if self.direct:
                 options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,direct-wallet-trial'
+            if self.collected:
+                options.append('--mall.coupon.issue.collect-first=true')
         return options
 
     def issuer_counters(self, coupon):
@@ -195,6 +218,9 @@ class WalletTrial(issuer.ThreadExperiment):
         require(lab.value(coupon, 'mall_coupon_issue_batch_limit') == self.direct_batch
                 and lab.value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 0,
                 'Mismatch in batch or response-wait configuration')
+        collect_first = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
+        require(collect_first == int(self.collected), 'Unexpected first request collection policy')
+        self.data['observed_collect_first'] = bool(collect_first)
         for key in ('rows', 'batches', 'eviction_failures'):
             metric = lab.value(coupon, 'mall_coupon_direct_wallet_' + key + '_total')
             if self.direct:
@@ -206,7 +232,8 @@ class WalletTrial(issuer.ThreadExperiment):
 
     def invoke(self, *args):
         lab.check_host()
-        env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'], WALLET_ARM=self.data['arm'])
+        env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'],
+                                               WALLET_ARM='direct' if self.direct else 'async')
         return json.loads(lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs',
                                        *map(str, args)], env, timeout=110))
 
@@ -276,6 +303,7 @@ class WalletTrial(issuer.ThreadExperiment):
         row['sql'] = profile.statement_delta(queries, final)
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_measurements(row, self.direct)
+        row.update(admission_summary(row, self.collected))
         row['audited'] = True
         row['qualified'] = qualified(row)
         self.save()
@@ -319,12 +347,14 @@ def summary(row):
               'scheduled_within_500ms', 'drain_ms', 'net_backlog', 'pending', 'polls', 'stop', 'failures',
               'wallet_inserts', 'commits_per_1000', 'tracked_sql', 'qualified')
     result = {k: row[k] for k in subset}
-    result.update(admission_batches=row['delta']['admission_count'], row_lock_ms=row['delta']['Innodb_row_lock_time'])
+    result.update(admission_summary(row, False))
+    result['row_lock_ms'] = row['delta']['Innodb_row_lock_time']
     return result
 
 
 def verify_arm(data, arm):
     require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
+            and data['observed_collect_first'] is (arm == 'collected')
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
             and data['assignment'] == [4, 4] and data['buckets'] == 1 and data['await_delivery']
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
@@ -346,32 +376,39 @@ def verify_arm(data, arm):
                 and (row['qualified'] or index + 1 == len(rows) or
                      (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm == 'direct')
+        verify_measurements(row, arm != 'async')
+        require(all(row.get(k) == v for k, v in admission_summary(row, arm == 'collected').items()),
+                'Stored admission batch or wait counts differ')
     require(data['passed'] == (len(rows) == len(PLAN) and all(r['qualified'] for r in rows[1:])),
             'Wrong experiment verdict')
 
 
 def compare(arms):
-    for arm, data in zip(ARMS, arms, strict=True):
+    for arm, data in zip(selected_arms(), arms, strict=True):
         verify_arm(data, arm)
         require(data['revision'] == os.environ['GITHUB_SHA'] and data['run_id'] == os.environ['GITHUB_RUN_ID']
                 and data['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT'], 'Stale wallet evidence')
     first, second = arms
     require({first['second_stack'], second['second_stack']} == {False, True}, 'Both arms used the same stack')
+    order = [a['arm'] for a in sorted(arms, key=lambda a: a['second_stack'])]
+    suite = os.environ.get('SUITE')
+    if suite in FILL_SUITES:
+        expected = FILL_ARMS if suite == FILL_SUITES[0] else FILL_ARMS[::-1]
+        require(tuple(order) == expected, 'Unexpected execution order for wallet fill comparison')
     for field in ('single_host', 'machine', 'cpu_set', 'processors_per_service', 'java', 'application_compilation_flags',
                   'durability', 'issuer_heap', 'issuer_redo_bytes', 'issuer_codec', 'issue_fetch_min_bytes',
                   'issuer_bound_producer_ms', 'revocation_wait_us', 'reconcile_initial_ms', 'partitions',
                   'issue_workers', 'coupon_pool', 'snapshot_mode', 'wallet_arm', 'ledger_arm', 'preflight_mode'):
         require(first[field] == second[field], 'Mismatched comparison field ' + field)
     return dict(revision=first['revision'], passed=all(a['passed'] for a in arms),
-                order=[a['arm'] for a in sorted(arms, key=lambda a: a['second_stack'])],
+                order=order,
                 arms={a['arm']: [summary(r) for r in a['stages']] for a in arms})
 
 
 def main(action):
     lab.check_host()
     if action == 'compare':
-        report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in ARMS])
+        report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])
         (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
         print(json.dumps(report), flush=True)
         require(report['passed'], 'Both stacks must sustain the complete target before claiming a comparison')

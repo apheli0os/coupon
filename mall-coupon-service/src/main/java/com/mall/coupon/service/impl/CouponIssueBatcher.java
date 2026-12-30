@@ -334,7 +334,7 @@ public final class CouponIssueBatcher {
 
     private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
         int size = lanes.get(key).size();
-        int minimumToCollect = collectFirst && bucketCount > 1 && leader.promise == null ? 1 : 2;
+        int minimumToCollect = collectFirst && (bucketCount > 1 || directWallet != null) && leader.promise == null ? 1 : 2;
         if (size < minimumToCollect || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
             return null;
         }

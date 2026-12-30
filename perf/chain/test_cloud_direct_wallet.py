@@ -83,7 +83,21 @@ class DirectWalletTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 trial.verify_accounts(direct, 7, expected, expected, db, [], redis[:2] + ['1'])
 
-    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+    def test_collected_warmup_requires_observed_wait_and_reports_batch_size(self):
+        row = dict(kind='warmup', stop='', failures={},
+                   delta=dict(admission_count=10, admission_sum=12, admission_linger=7,
+                              linger_target=1, linger_deadline=6, linger_interrupted=0))
+        summary = trial.admission_summary(row, True)
+        self.assertEqual(1.2, summary['requests_per_admission_batch'])
+        self.assertEqual(.7, summary['waits_per_admission_batch'])
+        with patch.dict(row['delta'], admission_linger=11), self.assertRaisesRegex(RuntimeError, 'Invalid admission'):
+            trial.admission_summary(row, True)
+        with patch.dict(row['delta'], admission_linger=0, linger_target=0, linger_deadline=0):
+            self.assertEqual(0, trial.admission_summary(row, False)['admission_waits'])
+            with self.assertRaisesRegex(RuntimeError, 'did not wait'):
+                trial.admission_summary(row, True)
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1', SUITE='',
                 RUNNER_OS='Linux', RUNNER_ENVIRONMENT='github-hosted', GITHUB_ACTIONS='true')
     @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
     @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
@@ -104,4 +118,50 @@ class DirectWalletTest(unittest.TestCase):
                 self.assertNotIn('ephemeral-test-boot', runner.data['single_host'])
                 matches.append([arg for arg in options if not arg.startswith('--spring.profiles.active=')])
         self.assertEqual(*matches)
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1', SUITE='',
+                RUNNER_OS='Linux', RUNNER_ENVIRONMENT='github-hosted', GITHUB_ACTIONS='true')
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_fill_suites_isolate_collection_flag_and_reuse_direct_driver(self, boot, affinity):
+        flag = '--mall.coupon.issue.collect-first=true'
+        with ExitStack() as stack:
+            with self.assertRaisesRegex(RuntimeError, 'Unsupported wallet arm'):
+                trial.WalletTrial(stack, 'collected')
+            for suite in trial.FILL_SUITES:
+                with patch.dict(trial.os.environ, SUITE=suite):
+                    self.assertEqual(('direct', 'collected'), trial.selected_arms())
+                    baseline, collected = [trial.WalletTrial(stack, arm) for arm in trial.selected_arms()]
+                    options = [r.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
+                               for r in (baseline, collected)]
+                    self.assertEqual(options[0], [arg for arg in options[1] if arg != flag])
+                    self.assertIn(flag, options[1])
+                    for runner in (baseline, collected):
+                        self.assertTrue(runner.direct)
+                        with patch.object(runner, 'driver_environment', return_value={}), \
+                             patch.object(trial.lab, 'check_host'), \
+                             patch.object(trial.lab, 'execute', return_value='{}') as launch:
+                            runner.invoke('--probe')
+                            self.assertEqual('direct', launch.call_args.args[1]['WALLET_ARM'])
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='revision', GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1')
+    def test_fill_compare_rejects_wrong_stack_order_in_both_directions(self):
+        common = dict.fromkeys(('machine', 'cpu_set', 'processors_per_service', 'java',
+                                'application_compilation_flags', 'durability', 'issuer_heap', 'issuer_redo_bytes',
+                                'issuer_codec', 'issue_fetch_min_bytes', 'issuer_bound_producer_ms',
+                                'revocation_wait_us', 'reconcile_initial_ms', 'partitions', 'issue_workers',
+                                'coupon_pool', 'snapshot_mode', 'wallet_arm', 'ledger_arm', 'preflight_mode'))
+        common.update(single_host='same-host', revision='revision', run_id='101', run_attempt='1',
+                      passed=False, stages=[])
+        for reverse, suite in enumerate(trial.FILL_SUITES):
+            direct = dict(common, arm='direct', second_stack=bool(reverse))
+            collected = dict(common, arm='collected', second_stack=not reverse)
+            with patch.dict(trial.os.environ, SUITE=suite), patch.object(trial, 'verify_arm') as verify:
+                result = trial.compare([direct, collected])
+                self.assertEqual(list(trial.FILL_ARMS[::(-1 if reverse else 1)]), result['order'])
+                self.assertFalse(result['passed'])
+                self.assertEqual(2, verify.call_count)
+                with patch.dict(direct, second_stack=not reverse), patch.dict(collected, second_stack=bool(reverse)):
+                    with self.assertRaisesRegex(RuntimeError, 'Unexpected execution order'):
+                        trial.compare([direct, collected])
 

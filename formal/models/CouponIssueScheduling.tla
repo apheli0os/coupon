@@ -20,6 +20,15 @@ DirectBatchIdentity ==
     IN /\ {Key(group[p]) : p \in first} = allKeys
        /\ Cardinality(first) = Cardinality(allKeys)
 ASSUME DirectBatchIdentity
+CollectionMin(enabled, striped, direct, synchronous) ==
+    IF enabled /\ synchronous /\ (striped \/ direct) THEN 1 ELSE 2
+FirstArrivalIsolation ==
+  \A enabled, striped, direct, synchronous \in BOOLEAN :
+    LET min == CollectionMin(enabled, striped, direct, synchronous)
+    IN /\ ((~enabled \/ ~synchronous \/ (~striped /\ ~direct)) => min = 2)
+       /\ (enabled /\ synchronous /\ direct => min = 1)
+       /\ (enabled /\ synchronous /\ striped => min = 1)
+ASSUME FirstArrivalIsolation
 MinimumToCollect == IF collectFirst THEN 1 ELSE 2
 WakeAt == IF limit <= threshold THEN limit ELSE threshold
 Candidate(queueAtRead, taken, finished, sameTemplate) ==

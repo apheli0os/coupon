@@ -8,6 +8,7 @@ import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import com.zaxxer.hikari.HikariDataSource;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -22,10 +23,14 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -64,6 +69,32 @@ class DirectWalletContractTest {
         verify(metrics).record("delivered", 1);
         verify(metrics).record("key_reused", 1);
         verifyNoInteractions(ledger, snapshots, kafka, readAhead, publisher);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true,true", "true,false,false", "false,true,false"})
+    void onlyOptedInDirectSinglesWaitForOtherArrivals(boolean direct, boolean collect, boolean waits) throws Exception {
+        var target = spy(batcher);
+        var meters = new SimpleMeterRegistry();
+        try {
+            target.configureFirstRequest(collect, meters);
+            target.configureLinger(12, meters);
+            doReturn(12000000L).when(target).remainingBudget(anyLong());
+            doReturn(false).when(target).awaitFill(any(), anyLong());
+            var decision = new Acceptance(issue(true), true);
+            if (direct) {
+                ReflectionTestUtils.setField(target, "directWallet", wallet);
+                when(wallet.accept(eq(42L), anyList())).thenReturn(List.of(new Outcome(decision, null)));
+            } else {
+                when(ledger.accept(42L, 7L, "request")).thenReturn(decision);
+            }
+            assertEquals(decision, target.accept(42L, 7L, "request", com.mall.common.exception.CouponClaimThrottledException::new));
+            verify(metrics, waits ? org.mockito.Mockito.times(1) : never()).observeBatchWait(eq("linger_deadline"), anyLong());
+            assertEquals(0, target.inflight());
+            assertEquals(0, target.activeLaneCount());
+        } finally {
+            meters.close();
+        }
     }
 
     @Test
