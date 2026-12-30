@@ -8,9 +8,11 @@ import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Component;
 
+import javax.sql.DataSource;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -36,6 +38,7 @@ public final class CouponIssueBatcher {
     private final Map<LaneKey, ArrayDeque<Ticket>> lanes = new HashMap<>();
     private CouponAdmissionWorkers workers;
     private CouponAdmissionReadAhead readAhead;
+    private DirectCouponWallet directWallet;
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
     private volatile boolean collectFirst;
@@ -67,6 +70,16 @@ public final class CouponIssueBatcher {
         }
         this.wakeSize = Math.min(batchWakeSize, Math.min(batchSize, maxInflight));
         this.queueTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(queueTimeoutMillis);
+    }
+
+    @Autowired(required = false)
+    void configureDirectWallet(DirectCouponWallet wallet, DataSource source, Environment environment) {
+        DirectWalletTrial.requireIsolated(source, environment);
+        directWallet = wallet;
+    }
+
+    DirectCouponWallet directWallet() {
+        return directWallet;
     }
 
     @Autowired(required = false)
@@ -330,7 +343,7 @@ public final class CouponIssueBatcher {
     }
 
     private CouponAdmissionReadAhead.Pending planNext(LaneKey laneKey, ArrayDeque<Ticket> lane) {
-        if (readAhead == null || bucketCount != 1 || workers != null || batchSize < 2 || lane.size() < batchSize) {
+        if (directWallet != null || readAhead == null || bucketCount != 1 || workers != null || batchSize < 2 || lane.size() < batchSize) {
             return null;
         }
         var head = lane.getFirst();
@@ -375,7 +388,7 @@ public final class CouponIssueBatcher {
                 metrics.duration("admission_queue", ticket.started);
             }
             metrics.admissionBatch(batch.size());
-            if (batch.size() == 1) {
+            if (directWallet == null && batch.size() == 1) {
                 var ticket = batch.get(0);
                 Acceptance decision = striped || ticket.promise != null
                         ? ledger.acceptBucket(laneKey.template(), laneKey.bucket(), ticket.request)
@@ -384,10 +397,7 @@ public final class CouponIssueBatcher {
             } else {
                 var requests = batch.stream().map(ticket -> ticket.request).toList();
                 var ahead = batch.get(0).ahead;
-                var outcomes = List.copyOf(striped
-                        ? ledger.acceptBucketBatch(laneKey.template(), laneKey.bucket(), requests)
-                        : ahead == null ? ledger.acceptBatch(laneKey.template(), requests)
-                        : ledger.acceptBatch(laneKey.template(), requests, ahead));
+                var outcomes = resolve(laneKey, striped, requests, ahead);
                 if (outcomes.size() != batch.size()) {
                     throw new IllegalStateException("Incomplete admission outcomes");
                 }
@@ -407,6 +417,18 @@ public final class CouponIssueBatcher {
                 ticket.finish(laneKey.template());
             }
         }
+    }
+
+    private List<Outcome> resolve(LaneKey lane, boolean striped, List<Request> requests,
+                                  CouponAdmissionReadAhead.Pending ahead) {
+        if (directWallet != null) {
+            return directWallet.accept(lane.template(), requests);
+        }
+        if (striped) {
+            return List.copyOf(ledger.acceptBucketBatch(lane.template(), lane.bucket(), requests));
+        }
+        return List.copyOf(ahead == null ? ledger.acceptBatch(lane.template(), requests)
+                : ledger.acceptBatch(lane.template(), requests, ahead));
     }
 
     private synchronized boolean handoff(LaneKey laneKey, int size) {

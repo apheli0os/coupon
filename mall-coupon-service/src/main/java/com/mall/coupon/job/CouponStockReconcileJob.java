@@ -88,7 +88,7 @@ public class CouponStockReconcileJob {
         this.maxAutoFixDiff = Math.max(0L, maxAutoFixDiff);
     }
 
-    @Scheduled(fixedDelayString = "${mall.coupon.reconcile-scan-ms:300000}", initialDelay = 60000)
+    @Scheduled(fixedDelayString = "${mall.coupon.reconcile-scan-ms:300000}", initialDelayString = "${mall.coupon.reconcile-initial-delay-ms:60000}")
     public void reconcileActiveTemplates() {
         RLock lock = redissonClient.getLock(RedisKey.couponReconcileJobLock());
         boolean locked = false;

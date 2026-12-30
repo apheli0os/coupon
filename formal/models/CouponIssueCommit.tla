@@ -15,6 +15,21 @@ Issued == Used(issuer)
 Receipt(k, buyer) == IF k \in Issued /\ Buyer(k) = buyer
     THEN [id |-> issuer[k], delivered |-> issuer[k] \notin pending]
     ELSE [id |-> 0, delivered |-> FALSE]
+DirectBatchValid(rows) ==
+    /\ Cardinality(rows) <= Capacity
+    /\ \A buyer \in Buyers : Cardinality({k \in rows : Buyer(k) = buyer}) <= PerBuyer
+DirectWrite(old, selected, written) ==
+    IF selected = written /\ DirectBatchValid(old \cup selected)
+    THEN [rows |-> old \cup selected, debit |-> Cardinality(selected \ old)]
+    ELSE [rows |-> old, debit |-> 0]
+DirectWriteAtomic ==
+    \A old, selected \in SUBSET Keys : \A written \in SUBSET selected :
+        LET effect == DirectWrite(old, selected, written)
+        IN /\ Cardinality(effect.rows) = Cardinality(old) + effect.debit
+           /\ (written # selected => effect.rows = old)
+           /\ (DirectBatchValid(old) => DirectBatchValid(effect.rows))
+           /\ (written = selected => DirectWrite(effect.rows, selected, selected).debit = 0)
+ASSUME DirectWriteAtomic
 Held == Used(hold)
 Occupied == Issued \cup Held
 ForBuyer(k) == {j \in Occupied : Buyer(k) = Buyer(j)}

@@ -508,6 +508,12 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "service/impl/DirectCouponWallet.java": [
+      "CouponDirectWallet"
+    ],
+    "service/impl/DirectWalletTrial.java": [
+      "CouponDirectWallet"
+    ],
     "service/impl/CouponIssueBatcher.java": [
       "CouponIssueScheduling",
       "CouponTemplateBuckets"

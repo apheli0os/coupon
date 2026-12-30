@@ -11,6 +11,15 @@ VARIABLES queue, batch, resolved, withdrawn, creators, running, failed, delivere
 VARIABLE window, limit, peak, verified, threshold, collectFirst
 work == <<queue, batch, resolved, withdrawn, creators, running, failed, delivered, result, gateOwner, confirmWaiters, prefetchState, prefetched, shardReads>>
 vars == <<work, window, limit, peak, verified, threshold, collectFirst>>
+FirstOccurrence(group, pos) ==
+  \A earlier \in 1..(pos - 1) : Key(group[earlier]) # Key(group[pos])
+DirectBatchIdentity ==
+  \A group \in [1..BatchSize -> Requests] :
+    LET first == {p \in DOMAIN group : FirstOccurrence(group, p)}
+        allKeys == Keys(Members(group))
+    IN /\ {Key(group[p]) : p \in first} = allKeys
+       /\ Cardinality(first) = Cardinality(allKeys)
+ASSUME DirectBatchIdentity
 MinimumToCollect == IF collectFirst THEN 1 ELSE 2
 WakeAt == IF limit <= threshold THEN limit ELSE threshold
 Candidate(queueAtRead, taken, finished, sameTemplate) ==

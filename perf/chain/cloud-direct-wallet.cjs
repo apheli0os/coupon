@@ -1,0 +1,139 @@
+const { setTimeout: wait } = require('node:timers/promises');
+const { request, credential, setup, close, port, idleSockets } = require('./cloud-checkout.cjs');
+const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride } = require('./cloud-claims.cjs');
+
+const intervals = [25, 50, 100, 200, 400, 800];
+const postPath = template => '/api/coupon/claim/' + template + '/requests?receiptVersion=2&awaitDelivery=true';
+const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
+
+function scope(env, listener) {
+  if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
+      env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
+      !env.JWT_SECRET || !['async', 'direct'].includes(env.WALLET_ARM) ||
+      !sessionEndpoint(env.CHECKOUT_SECOND_STACK, env.CHECKOUT_GATEWAY_PORT, listener) ||
+      (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway')) throw new Error('invalid_wallet_scope');
+}
+
+function cohort(args) {
+  if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
+  const [first, rate, seconds] = args.map(Number);
+  validate(first, rate, seconds, true);
+  const index = (first - 800000000) / cohortStride;
+  if (!Number.isInteger(index) || index < 0 || index >= 16 || rate * seconds >= cohortStride ||
+      !(rate === 10 && [15, 30].includes(seconds) || [200, 600, 1000, 1600].includes(rate) && seconds === 30 ||
+        rate === 1600 && seconds === 60)) throw new Error('invalid_wallet_profile');
+  return [first, rate, seconds];
+}
+
+function traffic(seconds, now = () => performance.now()) {
+  const post = new Array(seconds).fill(0);
+  const poll = new Array(seconds).fill(0);
+  const all = new Array(seconds).fill(0);
+  const counts = { http_bins: all, post_bins: post, poll_bins: poll, polls: 0, pending: 0, http_calls: 0, quota_headers: 0 };
+  let start;
+  return {
+    counts,
+    headers(values) {
+      if (Object.hasOwn(values, 'x-ratelimit-remaining')) counts.quota_headers++;
+    },
+    clock() {
+      const tick = now();
+      start ??= tick;
+      return tick;
+    },
+    record(query) {
+      const second = Math.floor((now() - start) / 1000);
+      if (!Number.isSafeInteger(second) || second < 0 || second >= seconds + 30) throw new Error('invalid_http_clock');
+      while (all.length <= second) {
+        all.push(0);
+        post.push(0);
+        poll.push(0);
+      }
+      all[second]++;
+      if (query) {
+        poll[second]++;
+        counts.polls++;
+      } else {
+        post[second]++;
+      }
+      counts.http_calls++;
+    }
+  };
+}
+
+async function delivered(template, key, token, written, arm, clock, send = request, pause = wait) {
+  const invoke = query => {
+    clock.record(query);
+    return query ? send(token, getPath(template), 'GET', key, null, clock.headers)
+      : send(token, postPath(template), 'POST', key, null, clock.headers, written);
+  };
+  const deadline = clock.clock() + 4500;
+  let receipt = await invoke(false);
+  const original = receiptId(receipt);
+  if (receipt.state === 'DELIVERED') return receipt;
+  clock.counts.pending++;
+  if (arm !== 'async') throw new Error('invalid_receipt');
+  for (const delay of intervals) {
+    if (clock.clock() + delay >= deadline) break;
+    await pause(delay);
+    if (clock.clock() >= deadline) break;
+    receipt = await invoke(true);
+    if (receiptId(receipt) !== original) throw new Error('invalid_receipt');
+    if (receipt.state === 'DELIVERED') return receipt;
+  }
+  throw new Error('timeout');
+}
+
+async function measure(args, arm) {
+  const [first, rate, seconds] = cohort(args);
+  const { template } = await setup(first, rate * seconds, seconds, true);
+  const take = prepareBuyers(first, rate, seconds);
+  const clock = traffic(seconds);
+  const send = (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
+  const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined, true, 'tick', idleSockets);
+  if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
+  return { ...result, template, port, ...clock.counts };
+}
+
+async function probe(arm, create = setup, sign = credential, send = request, pause = wait) {
+  const buyer = 808000000;
+  const { template } = await create(buyer, 2, 30, true);
+  const token = sign(buyer);
+  const key = 'issue-' + buyer;
+  const clock = traffic(60);
+  const submit = () => delivered(template, key, token, undefined, arm, clock, send, pause);
+  const pair = await Promise.all([submit(), submit()]);
+  const claimId = receiptId(pair[0]);
+  if (receiptId(pair[1]) !== claimId) throw new Error('duplicate_claim');
+  let rejected = false;
+  try {
+    await send(token, postPath(template), 'POST', key + '-again');
+  } catch (error) {
+    if (error.message !== 'http_200_1005') throw error;
+    rejected = true;
+  }
+  if (!rejected) throw new Error('unexpected_second_grant');
+  const replay = await send(token, postPath(template), 'POST', key);
+  const query = await send(token, getPath(template), 'GET', key);
+  if (![replay, query].every(v => receiptId(v) === claimId && v.state === 'DELIVERED')) throw new Error('wrong_replay');
+  if (await send(sign(buyer + 1), getPath(template), 'GET', key) != null) throw new Error('foreign_receipt');
+  const first = 809000000;
+  const revocationTemplate = (await create(first, 16, 30, true)).template;
+  const revocation = await checkRevocations(first, revocationTemplate, sign, send);
+  return { template, buyer, claimId, same_key: true, limit: true, replay: true, isolated: true, revocation };
+}
+
+async function main() {
+  scope(process.env, port);
+  const arm = process.env.WALLET_ARM;
+  const args = process.argv.slice(2);
+  const result = args.length === 1 && args[0] === '--probe' ? await probe(arm) : await measure(args, arm);
+  process.stdout.write(JSON.stringify(result));
+}
+
+if (require.main === module) main().catch(error => {
+  console.error(/^(http_\d{3}_(\d+|invalid)|[a-z_]{1,52})$/.test(error.message) ? error.message : 'driver_failed');
+  process.exitCode = 1;
+}).finally(close);
+
+module.exports = { scope, cohort, traffic, delivered, probe };

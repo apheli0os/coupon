@@ -64,7 +64,9 @@ public class CouponIssueRequests {
 
     public CouponClaimReceipt lookup(long template, String key) {
         validate(template, key);
-        return ledger.receipt(template, UserContext.getRequired(), key);
+        long buyer = UserContext.getRequired();
+        var direct = batcher.directWallet();
+        return direct == null ? ledger.receipt(template, buyer, key) : direct.lookup(template, buyer, key);
     }
 
     @SentinelResource(value = "couponClaim", blockHandler = "blocked")
@@ -109,10 +111,16 @@ public class CouponIssueRequests {
 
     private CouponClaimReceipt finish(CouponIssueLedger.Acceptance decision) {
         var row = decision.issue();
+        if (batcher.directWallet() != null && !row.delivered()) {
+            throw new IllegalStateException("Direct receipt must be committed");
+        }
         if (decision.created()) {
             businessMetrics.recordCouponClaim();
             log.debug("Coupon issue accepted claimId={} origin={}", row.claimId(), row.traceId());
-            if (initialPublisher != null && row.requestKey() != null && !row.requestKey().startsWith("!")) {
+            if (batcher.directWallet() != null) {
+                metrics.record("accepted", 1);
+                metrics.record("delivered", 1);
+            } else if (initialPublisher != null && row.requestKey() != null && !row.requestKey().startsWith("!")) {
                 initialPublisher.submit(() -> dispatch(decision));
             } else {
                 dispatch(decision);

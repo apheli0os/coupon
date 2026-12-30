@@ -1,0 +1,394 @@
+import hashlib
+import json
+import math
+import os
+import re
+import sys
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+import cloud_checkout as lab
+import cloud_claims as claims
+import cloud_issuer_threads as issuer
+import cloud_profile as profile
+from cloud_checkout import require
+
+
+PLAN = (('warmup', 10, 30), ('probe', 200, 30), ('probe', 600, 30), ('probe', 1000, 30),
+        ('probe', 1600, 30), ('repeat', 1600, 60))
+ARMS = ('async', 'direct')
+SAMPLE = 808000000
+OUTPUT = lab.ROOT / 'target'
+
+
+def identity(value):
+    require(isinstance(value, str) and re.fullmatch('[1-9][0-9]{0,18}', value)
+            and int(value) < 2**63, 'Invalid coupon identifier')
+    return int(value)
+
+
+def receipt_map(samples, first):
+    result = {}
+    for i, (buyer, sent, end, receipt) in enumerate(samples):
+        require(buyer == first + i and 0 <= sent <= end and math.isfinite(end), 'Invalid buyer or HTTP clock')
+        if receipt is not None:
+            result[buyer] = identity(receipt)
+    require(len(set(result.values())) == len(result), 'Duplicate coupon across buyers')
+    return result
+
+
+def summarize(row, driver, first):
+    rate, seconds = row['rate'], row['seconds']
+    samples = driver['samples']
+    recipients = receipt_map(samples, first)
+    total, sent = row['planned'], len(samples)
+    require(0 < sent <= total and len(recipients) + sum(driver['failures'].values()) == sent
+            and driver['client_limit'] == claims.WIDE_CLIENT and 0 < driver['peak'] <= claims.WIDE_CLIENT
+            and driver['port'] == lab.PORTS['coupon'] and driver['quota_headers'] == 0,
+            'Unmatched arrivals, client capacity or admission')
+    issuer.record_writes(row, driver, 'tick')
+    calls, posts, polls = (driver[key + '_bins'] for key in ('http', 'post', 'poll'))
+    require(len(calls) == len(posts) == len(polls) >= seconds
+            and all(type(v) is int and v >= 0 for bins in (calls, posts, polls) for v in bins)
+            and all(x == y + z for x, y, z in zip(calls, posts, polls))
+            and sum(calls) == driver['http_calls'] == sent + driver['polls']
+            and sum(posts) == sent and sum(polls) == driver['polls']
+            and 0 <= driver['pending'] <= sent and driver['polls'] <= driver['pending'] * 6,
+            'HTTP calls and poll counts differ')
+    actual, scheduled = [], []
+    timeline = [dict(second=i, sent=0, delivered=0, failures=0, http=calls[i]) for i in range(len(calls))]
+    for i, (_, begin, end, receipt) in enumerate(samples):
+        require(i * 1000 / rate <= begin + .001 and begin < seconds * 1000 and end < (len(calls) + 1) * 1000,
+                'Request outside schedule')
+        if int(end / 1000) == len(timeline):
+            timeline.append(dict(second=len(timeline), sent=0, delivered=0, failures=0, http=0))
+        timeline[int(begin / 1000)]['sent'] += 1
+        timeline[int(end / 1000)]['delivered' if receipt else 'failures'] += 1
+        if receipt:
+            actual.append(end - begin)
+            scheduled.append(end - i * 1000 / rate)
+    outstanding = 0
+    for item in timeline:
+        outstanding += item['sent'] - item['delivered'] - item['failures']
+        require(0 <= outstanding <= driver['peak'], 'Impossible outstanding buyers')
+        item['outstanding'] = outstanding
+    require(not outstanding, 'Incomplete HTTP drain')
+    middle = timeline[5:seconds - 1]
+    diff = [t['sent'] - t['delivered'] - t['failures'] for t in middle]
+    streak = longest = 0
+    for n in diff:
+        streak = streak + 1 if n > 0 else 0
+        longest = max(longest, streak)
+    net = sum(diff)
+    growth = net > 0 and (longest >= 3 or net > .05 * sum(t['sent'] for t in middle))
+    elapsed = max(seconds * 1000, max(s[2] for s in samples))
+    complete = sent == len(recipients) == total and not driver['stop'] and not driver['failures']
+    row.update(launched=sent, observed_delivered=len(actual), timeline=timeline,
+               delivered_ms=claims.quantiles(actual), scheduled_ms=claims.quantiles(scheduled),
+               within_500ms=sum(t <= 500 for t in actual), scheduled_within_500ms=sum(t <= 500 for t in scheduled),
+               drain_ms=round(elapsed - seconds * 1000, 3) if complete else None,
+               net_backlog=net if complete else None, sustained_growth=growth if complete else None,
+               longest_growth=longest if complete else None,
+               http_qps=round(sum(calls[5:seconds - 1]) / len(middle), 3) if complete else None,
+               delivered_tps=round(sum(t['delivered'] for t in middle) / len(middle), 3) if complete else None,
+               including_tail_tps=round(sent * 1000 / elapsed, 3) if complete else None)
+    row.update({k: driver[k] for k in ('pending', 'polls', 'http_calls', 'peak', 'delay_ms', 'stop',
+                                      'stop_at', 'failures', 'client_cpu_cores')})
+    return recipients
+
+
+def verify_accounts(direct, total, expected, actual, inventory, buckets, redis):
+    n = len(actual)
+    require(len(dict(actual)) == len(set(actual.values())) == n and n <= total
+            and all(actual.get(buyer) == claim for buyer, claim in expected.items()), 'Wrong wallet owner or receipt ID')
+    require(not buckets and inventory == [total, n, 0 if direct else n, n], 'Unbalanced template or issuance rows')
+    require(redis == ([str(total), '0', '0'] if direct else [str(total - n), str(n), '0']),
+            'Unbalanced reservations or stale holds')
+
+
+def qualified(row):
+    return (row['audited'] and row['planned'] == row['launched'] == row['observed_delivered'] == row['wallet_rows']
+            and not row['stop'] and not row['failures'] and row['delay_ms'] <= 100
+            and row['writes']['observed'] == row['planned'] and not row['writes']['past_end']
+            and min(row['within_500ms'], row['scheduled_within_500ms']) * 100 >= row['planned'] * 99
+            and row['drain_ms'] <= 1000 and not row['sustained_growth'])
+
+
+def verify_auth(delta, lo, hi):
+    checks = delta['auth_checks']
+    require(lo <= checks == delta['jwt_checks'] == delta['auth_keys'] <= hi
+            and 0 < delta['auth_calls'] <= checks <= delta['auth_calls'] * 16,
+            'Missing authentication or revocation checks')
+
+
+def verify_measurements(row, direct):
+    delta = row['delta']
+    n = row['wallet_rows']
+    require(delta['accepted'] == delta['delivered'] == n
+            and not any(delta[k] for k in ('conflict', 'dispatch_failed', 'cleanup_failed', 'shard_failed',
+                                          'reconcile_pages', 'sentinel_rejected', 'admission_overflow')),
+            'Invalid issuance counters or unexpected interference')
+    claims.verify_wakes(delta)
+    if not row['failures']:
+        verify_auth(delta, row['launched'], 2 * row['launched'])
+        require(delta['admission_sum'] == n and 0 < delta['admission_count'] <= n <= 64 * delta['admission_count']
+                and not delta['admission_timeout'], 'Admission batches lost requests')
+    if direct:
+        require(not row['pending'] and not row['polls'] and delta['direct_rows'] == n
+                and not delta['direct_eviction_failures'] and 0 <= delta['direct_batches'] <= n
+                and n <= 64 * delta['direct_batches']
+                and not any(delta[k] for k in ('fetch_records', 'delivery_sum', 'ledger_inserts', 'dispatch_created',
+                                              'dispatch_decoded', 'publisher_queued', 'publisher_inline',
+                                              'snapshot_verified', 'snapshot_decoded')),
+                'Direct path used asynchronous delivery or missed committed wallets')
+    else:
+        require(delta['ledger_inserts'] >= n and delta['wallet_bound'] >= n and delta['fetch_records'] >= n
+                and delta['delivery_sum'] >= n, 'Missing asynchronous ledger, Kafka or wallet evidence')
+        if not row['failures']:
+            issuer.verify_publisher(delta, n)
+            issuer.verify_dispatch(row, True)
+            issuer.verify_source(dict(row, delivered=n), 'reuse')
+    statements = row['sql']
+    inserts = statements.get('mall_coupon:INSERT:user_coupon', {}).get('count', 0)
+    commits = statements.get('mall_coupon:COMMIT:other', {}).get('count', 0)
+    require(not n or min(inserts, commits) > 0, 'Missing tracked wallet SQL')
+    row.update(commits=commits, wallet_inserts=inserts,
+               tracked_sql=sum(t['count'] for t in statements.values()),
+               commits_per_1000=round(1000 * commits / n, 3) if n else None)
+
+
+class WalletTrial(issuer.ThreadExperiment):
+    def __init__(self, stack, arm):
+        require(arm in ARMS, 'Unsupported wallet arm')
+        super().__init__(stack, 128, pacing='tick', fast_batch=64)
+        self.direct = arm == 'direct'
+        self.profiling = False
+        self.snapshot_mode = 'reuse'
+        self.data.update(arm=arm, variant='wallet-' + arm, await_delivery=True,
+                         run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
+                         single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
+                                                    + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
+                         issuer_target=1600, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
+                         issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
+                         issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
+                         issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
+                         reconcile_initial_ms=3600000, receipt_clock='client_delivered')
+
+    def save(self):
+        OUTPUT.mkdir(parents=True, exist_ok=True)
+        (OUTPUT / (self.data['variant'] + '.json')).write_text(json.dumps(self.data, allow_nan=False), encoding='utf8')
+
+    def service_environment(self, service):
+        return super().service_environment(service) | {k: os.environ[k] for k in ('RUNNER_OS', 'RUNNER_ENVIRONMENT', 'GITHUB_ACTIONS')}
+
+    def service_options(self, service, name, port):
+        options = super().service_options(service, name, port)
+        if service == 'coupon':
+            options.append('--mall.coupon.reconcile-initial-delay-ms=3600000')
+            if self.direct:
+                options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,direct-wallet-trial'
+        return options
+
+    def issuer_counters(self, coupon):
+        counts = super().issuer_counters(coupon)
+        require(lab.value(coupon, 'mall_coupon_issue_batch_limit') == self.direct_batch
+                and lab.value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 0,
+                'Mismatch in batch or response-wait configuration')
+        for key in ('rows', 'batches', 'eviction_failures'):
+            metric = lab.value(coupon, 'mall_coupon_direct_wallet_' + key + '_total')
+            if self.direct:
+                require(metric is not None and metric >= 0 and metric.is_integer(), 'Missing direct wallet metric')
+                counts['direct_' + key] = int(metric)
+            else:
+                require(metric is None, 'Direct wallet active in async control')
+        return counts
+
+    def invoke(self, *args):
+        lab.check_host()
+        env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'], WALLET_ARM=self.data['arm'])
+        return json.loads(lab.execute(['taskset', '-c', self.client, 'node', 'perf/chain/cloud-direct-wallet.cjs',
+                                       *map(str, args)], env, timeout=110))
+
+    def verify_template(self, raw_id, total, expected, first, launched, drained=False):
+        template = identity(raw_id)
+        if not self.direct and not drained:
+            self.drain(template, len(expected))
+        rows, inventory, buckets, redis = self.template_evidence(template)
+        if self.direct:
+            require(not rows, 'Issue ledger unexpectedly joined direct wallets')
+            require(self.sql(f'SELECT direct_wallet FROM mall_coupon.coupon_template WHERE id={template}') == '1',
+                    'Trial template was not eligible for direct issuance')
+            sql = f"""SELECT user_id,id FROM mall_coupon.user_coupon WHERE template_id={template}
+                      AND request_key=CONCAT('issue-',user_id) AND status=0 AND order_id IS NULL
+                      AND expire_time>NOW() AND discount_value=0.10 AND type=1 AND target=0"""
+            rows = [list(map(int, row.split())) for row in self.sql(sql).splitlines()]
+        actual = {r[0]: r[1] for r in rows}
+        require(len(actual) == len(rows) and all(first <= buyer < first + launched for buyer in actual),
+                'Duplicate wallet or unexpected buyer')
+        verify_accounts(self.direct, total, expected, actual, inventory, buckets, redis)
+        return dict(wallet_rows=len(actual), inventory=inventory, redis=redis, buckets=buckets,
+                    durable_without_response=len(actual) - len(expected))
+
+    def probe(self):
+        self.phase('replay, limit, ownership and token revocation')
+        before = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
+        result = self.invoke('--probe')
+        require(result['buyer'] == SAMPLE and all(result[k] is True for k in ('same_key', 'limit', 'replay', 'isolated')),
+                'Invalid receipt probe')
+        replay = self.verify_template(result['template'], 2, {SAMPLE: identity(result['claimId'])}, SAMPLE, 1)
+        revoked = result['revocation']
+        require(result['template'] != revoked['template'] and len(revoked['claims']) == 16,
+                'Invalid revocation cohort')
+        expected = {issuer.REVOCATION_FIRST + j: identity(token) for j, token in enumerate(revoked['claims'])
+                    if token is not None}
+        require(set(expected) == {issuer.REVOCATION_FIRST + j for j in range(16) if j % 4 in (0, 3)},
+                'Revoked token was accepted or active buyer was rejected')
+        tokens = self.verify_template(revoked['template'], 16, expected, issuer.REVOCATION_FIRST, 16)
+        after = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
+        delta = {k: v - before[k] for k, v in after.items()}
+        verify_auth(delta, 28, 32)
+        require(tokens['wallet_rows'] == 8 and replay['wallet_rows'] == 1, 'Rejected buyers acquired vouchers')
+        self.data['probe'] = dict(replay=replay, revocation=tokens, checks=delta['jwt_checks'], denied=8, denied_replays=8)
+
+    def measure(self, index, kind, rate, seconds):
+        first = 800000000 + claims.SLOT_STRIDE * index
+        self.phase(f'{kind} {rate}/s for {seconds}s')
+        row = dict(kind=kind, rate=rate, seconds=seconds, planned=rate * seconds, audited=False, qualified=False)
+        self.data['stages'].append(row)
+        self.save()
+        before, timers, queries, _, _ = self.metrics()
+        row['admission_before'] = self.admission
+        cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
+        driver = self.invoke(first, rate, seconds)
+        row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
+                   cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
+        recipients = summarize(row, driver, first)
+        self.save()
+        if row['stop'] or row['failures']:
+            time.sleep(3)
+        if not self.direct:
+            self.drain(identity(driver['template']), len(recipients))
+        after, finish, final, _, _ = self.metrics()
+        row.update(self.verify_template(driver['template'], row['planned'], recipients, first, row['launched'], drained=True))
+        row['admission_after'] = self.admission
+        row['timers'] = profile.timer_delta(timers, finish)
+        row['sql'] = profile.statement_delta(queries, final)
+        row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
+        verify_measurements(row, self.direct)
+        row['audited'] = True
+        row['qualified'] = qualified(row)
+        self.save()
+        print(json.dumps(summary(row)), flush=True)
+        return row['qualified']
+
+    def run(self):
+        self.phase('wallet listeners')
+        ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
+        lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
+        self.dependencies()
+        if self.direct:
+            self.sql((lab.ROOT / 'perf/chain/direct-wallet.sql').read_text(encoding='utf8'))
+            require(self.sql("SELECT id,direct_wallet FROM mall_coupon.coupon_template ORDER BY id") == '1001\t0\n1002\t0'
+                    and self.sql("SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='mall_coupon' "
+                                 "AND table_name='coupon_template' AND column_name='direct_wallet'") == '1',
+                    'Existing templates or direct trial default changed')
+        self.launch()
+        self.probe()
+        for index, step in enumerate(PLAN):
+            passed = self.measure(index, *step)
+            row = self.data['stages'][-1]
+            if not passed and (index or row['stop'] or row['failures'] or row['wallet_rows'] != row['planned']):
+                break
+        self.phase('verify issuer logs')
+        if self.direct:
+            for node in (1, 2, 3):
+                require(not lab.execute(['docker', 'exec', self.name + '-' + str(node), 'sh', '-ec', issuer.ISSUER_LOG_STATS]),
+                        'Direct grant sent Kafka issuance records')
+        else:
+            self.data['issuer_logs'] = issuer.observe_segments(self.name, 'lz4')
+        self.data['verified_issuance_logs'] = True
+        rows = self.data['stages']
+        self.data['passed'] = len(rows) == len(PLAN) and all(x['qualified'] for x in rows[1:])
+        self.phase('finished')
+
+
+def summary(row):
+    subset = ('kind', 'rate', 'seconds', 'planned', 'launched', 'observed_delivered', 'wallet_rows',
+              'http_qps', 'delivered_tps', 'including_tail_tps', 'delivered_ms', 'scheduled_ms', 'within_500ms',
+              'scheduled_within_500ms', 'drain_ms', 'net_backlog', 'pending', 'polls', 'stop', 'failures',
+              'wallet_inserts', 'commits_per_1000', 'tracked_sql', 'qualified')
+    result = {k: row[k] for k in subset}
+    result.update(admission_batches=row['delta']['admission_count'], row_lock_ms=row['delta']['Innodb_row_lock_time'])
+    return result
+
+
+def verify_arm(data, arm):
+    require(data['arm'] == arm and data['phase'] == 'finished' and data['verified_issuance_logs']
+            and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
+            and data['assignment'] == [4, 4] and data['buckets'] == 1 and data['await_delivery']
+            and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
+            and data['receipt_clock'] == 'client_delivered' and data['limit_arm'] == 'direct'
+            and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
+                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 8, 75, claims.WIDE_CLIENT),
+            'Incorrect wallet comparison profile')
+    require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
+            and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
+    durability = data['durability']
+    require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4) and durability['redis'] == 'AOF everysec'
+            and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
+            'Missing durable stack')
+    rows = data['stages']
+    require(0 < len(rows) <= len(PLAN), 'Invalid number of cohorts')
+    for index, row in enumerate(rows):
+        require((row['kind'], row['rate'], row['seconds']) == PLAN[index] and row['audited']
+                and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
+                and (row['qualified'] or index + 1 == len(rows) or
+                     (index == 0 and not row['stop'] and not row['failures'] and row['wallet_rows'] == row['planned'])),
+                'Unverified, malformed or extra measurement after pressure')
+        verify_measurements(row, arm == 'direct')
+    require(data['passed'] == (len(rows) == len(PLAN) and all(r['qualified'] for r in rows[1:])),
+            'Wrong experiment verdict')
+
+
+def compare(arms):
+    for arm, data in zip(ARMS, arms, strict=True):
+        verify_arm(data, arm)
+        require(data['revision'] == os.environ['GITHUB_SHA'] and data['run_id'] == os.environ['GITHUB_RUN_ID']
+                and data['run_attempt'] == os.environ['GITHUB_RUN_ATTEMPT'], 'Stale wallet evidence')
+    first, second = arms
+    require({first['second_stack'], second['second_stack']} == {False, True}, 'Both arms used the same stack')
+    for field in ('single_host', 'machine', 'cpu_set', 'processors_per_service', 'java', 'application_compilation_flags',
+                  'durability', 'issuer_heap', 'issuer_redo_bytes', 'issuer_codec', 'issue_fetch_min_bytes',
+                  'issuer_bound_producer_ms', 'revocation_wait_us', 'reconcile_initial_ms', 'partitions',
+                  'issue_workers', 'coupon_pool', 'snapshot_mode', 'wallet_arm', 'ledger_arm', 'preflight_mode'):
+        require(first[field] == second[field], 'Mismatched comparison field ' + field)
+    return dict(revision=first['revision'], passed=all(a['passed'] for a in arms),
+                order=[a['arm'] for a in sorted(arms, key=lambda a: a['second_stack'])],
+                arms={a['arm']: [summary(r) for r in a['stages']] for a in arms})
+
+
+def main(action):
+    lab.check_host()
+    if action == 'compare':
+        report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in ARMS])
+        (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
+        print(json.dumps(report), flush=True)
+        require(report['passed'], 'Both stacks must sustain the complete target before claiming a comparison')
+        return
+    with ExitStack() as stack:
+        runner = WalletTrial(stack, action)
+        try:
+            runner.run()
+            verify_arm(runner.data, action)
+        except Exception as error:
+            runner.data['passed'] = False
+            runner.diagnostics()
+            print('Wallet trial failed during', runner.data['phase'], type(error).__name__,
+                  str(error)[:150] if isinstance(error, RuntimeError) else '')
+            raise SystemExit(1) from None
+
+
+if __name__ == '__main__':
+    main(sys.argv[1])
+

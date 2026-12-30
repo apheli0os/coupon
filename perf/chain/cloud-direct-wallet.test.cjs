@@ -1,0 +1,160 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { scope, cohort, traffic, delivered, probe } = require('./cloud-direct-wallet.cjs');
+const { drive } = require('./cloud-claims.cjs');
+
+const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, userCouponId: id });
+const pending = () => receipt('501', 'PENDING');
+const noWait = async () => {};
+
+test('only the matching hosted stack and a bounded wallet cohort are accepted', () => {
+  const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true', CHECKOUT_SCALE: 'true', JWT_SECRET: 'test',
+    CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180', WALLET_ARM: 'async' };
+  scope(env, 23181);
+  scope({ ...env, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180', WALLET_ARM: 'direct' }, 24181);
+  for (const key of Object.keys(env)) assert.throws(() => scope({ ...env, [key]: '' }, 23181), /invalid_wallet_scope/);
+  assert.throws(() => scope(env, 24181), /invalid_wallet_scope/);
+  assert.throws(() => scope({ ...env, CHECKOUT_ROUTE: 'direct' }, 23181), /invalid_wallet_scope/);
+  for (const rate of [10, 200, 600, 1000, 1600]) {
+    assert.deepEqual(cohort(['800000000', String(rate), '30']), [800000000, rate, 30]);
+  }
+  assert.deepEqual(cohort(['800300000', '1600', '60']), [800300000, 1600, 60]);
+  for (const args of ['800000000 2000 30', '809000000 10 30', '800000001 10 30', '800000000 1000 60',
+    '800000000 1600 30 extra', '800000000 1e3 30', '800000000 10 31']) assert.throws(() => cohort(args.split(' ')));
+});
+
+test('both arms stop the buyer clock at a delivered receipt and count one POST', async () => {
+  for (const arm of ['direct', 'async']) {
+    const stats = traffic(1);
+    const flush = () => 0;
+    const call = async (...args) => {
+      assert.deepEqual(args, ['buyer', '/api/coupon/claim/42/requests?receiptVersion=2&awaitDelivery=true',
+        'POST', 'issue-1', null, stats.headers, flush]);
+      args[5]({});
+      return receipt();
+    };
+    assert.deepEqual(await delivered('42', 'issue-1', 'buyer', flush, arm, stats, call), receipt());
+    assert.deepEqual(stats.counts, { http_bins: [1], post_bins: [1], poll_bins: [0], polls: 0, pending: 0, http_calls: 1, quota_headers: 0 });
+  }
+});
+
+test('HTTP bins measure dispatch even when the response crosses a second', async () => {
+  let now = 0;
+  const meter = traffic(2, () => now);
+  await delivered('42', 'K1', 'buyer', undefined, 'direct', meter, async () => {
+    now += 1200;
+    return receipt();
+  });
+  assert.deepEqual(meter.counts.post_bins, [1, 0]);
+});
+
+test('pending observations keep the original identity and count GET attempts in the tail', async () => {
+  const calls = [];
+  let time = 30;
+  const stats = traffic(1, () => time);
+  const send = async (...args) => {
+    calls.push(args.slice(0, 4));
+    args[5](calls.length === 2 ? {} : { 'x-ratelimit-remaining': '0' });
+    if (calls.length === 1) time += 980;
+    return calls.length === 3 ? receipt() : pending();
+  };
+  const result = await delivered('42', 'issue-1', 'buyer', undefined, 'async', stats, send, async n => { time += n; });
+  assert.deepEqual(result, receipt());
+  assert.deepEqual(calls, [
+    ['buyer', '/api/coupon/claim/42/requests?receiptVersion=2&awaitDelivery=true', 'POST', 'issue-1'],
+    ['buyer', '/api/coupon/claim/42/receipt?receiptVersion=2', 'GET', 'issue-1'],
+    ['buyer', '/api/coupon/claim/42/receipt?receiptVersion=2', 'GET', 'issue-1']
+  ]);
+  assert.deepEqual(stats.counts, { http_bins: [1, 2], post_bins: [1, 0], poll_bins: [0, 2], polls: 2, pending: 1, http_calls: 3, quota_headers: 2 });
+});
+
+test('unconfirmed or inconsistent receipts never become successful completions', async () => {
+  for (const invalid of [undefined, {}, receipt('502'), receipt('501', 'UNKNOWN'), { ...receipt(), userCouponId: '9' }]) {
+    const stats = traffic(2);
+    await assert.rejects(delivered('42', 'k', 't', null, 'async', stats,
+      async (_, path, method) => method === 'POST' ? pending() : invalid, noWait), /invalid_receipt/);
+    assert.equal(stats.counts.http_calls, 2);
+  }
+  const stats = traffic(2);
+  await assert.rejects(delivered('42', 'k', 't', null, 'direct', stats, async () => pending()), /invalid_receipt/);
+  assert.equal(stats.counts.polls, 0);
+  assert.equal(stats.counts.pending, 1);
+  const slow = traffic(2);
+  await assert.rejects(delivered('42', 'k', 't', null, 'async', slow, async () => pending(), noWait), /timeout/);
+  assert.equal(slow.counts.polls, 6);
+  let time = 0;
+  const stalled = traffic(2, () => time);
+  await assert.rejects(delivered('42', 'k', 't', null, 'async', stalled,
+    async () => pending(), async () => { time += 5000; }), /timeout/);
+  assert.equal(stalled.counts.polls, 0);
+});
+
+test('failed calls preserve the original transport error and stop further arrivals', async () => {
+  let time = 1000;
+  const stats = traffic(30, () => time);
+  const send = (user, path, key, written) => delivered('42', key, 't', written, 'async', stats,
+    async (_, url, method) => {
+      if (method === 'POST') {
+        written(true);
+        return pending();
+      }
+      throw Object.assign(new Error('network'), { phase: 'flushed', reused: true });
+    }, noWait);
+  const result = await drive(800000000, 10, 30, '42', send, stats.clock,
+    async n => { time += n; await new Promise(resolve => setImmediate(resolve)); }, undefined, true, 'tick');
+  assert.equal(result.stop, 'request_failed');
+  assert.deepEqual(result.failures, { network: 1 });
+  assert.deepEqual(result.transport, { 'network.flushed.reused': 1 });
+  assert.equal(result.samples.length, 1);
+  assert.equal(result.samples[0][3], null);
+  assert.equal(result.client_limit, 1536);
+  assert.equal(stats.counts.http_calls, 2);
+  assert.equal(stats.counts.polls, 1);
+});
+
+async function exerciseProbe(fault) {
+  const loggedOut = new Set();
+  const create = async (buyer, stock, seconds, only) => {
+    assert.equal(stock, buyer === 808000000 ? 2 : 16);
+    assert.equal(seconds, 30);
+    assert.equal(only, true);
+    return { template: buyer === 808000000 ? '42' : '43' };
+  };
+  let sameKey = 0;
+  const send = async (user, path, method, key) => {
+    if (path === '/api/auth/logout') {
+      loggedOut.add(user);
+      return;
+    }
+    if (user >= 809000000) {
+      if (loggedOut.has(user) && fault !== 'revoked') throw new Error('http_401_401');
+      return receipt(String(user));
+    }
+    if (method === 'GET' && user !== 808000000) return fault === 'leak' ? receipt() : undefined;
+    if (key.endsWith('-again')) {
+      if (fault === 'limit') return receipt('502');
+      if (fault === 'unknown') throw new Error('http_500_500');
+      throw new Error('http_200_1005');
+    }
+    assert.equal(key, 'issue-808000000');
+    if (method === 'POST') sameKey++;
+    if (fault === 'duplicate' && sameKey === 2) return receipt('502');
+    if (fault === 'replay' && sameKey === 3) return pending();
+    if (fault === 'lookup' && method === 'GET') return receipt('503');
+    return receipt();
+  };
+  return probe('async', create, v => v, send, noWait);
+}
+
+test('the preflight checks replay, limits, isolation and revoked tokens before returning evidence', async () => {
+  const result = await exerciseProbe();
+  assert.deepEqual(result, { template: '42', buyer: 808000000, claimId: '501', same_key: true, limit: true,
+    replay: true, isolated: true, revocation: { template: '43', claims: Array.from({ length: 16 },
+      (_, n) => n % 4 === 0 || n % 4 === 3 ? String(809000000 + n) : null) } });
+  for (const [fault, code] of [['duplicate', 'duplicate_claim'], ['limit', 'unexpected_second_grant'],
+    ['unknown', 'http_500_500'], ['replay', 'wrong_replay'], ['lookup', 'wrong_replay'],
+    ['leak', 'foreign_receipt'], ['revoked', 'revoked_claim_accepted']]) {
+    await assert.rejects(exerciseProbe(fault), new RegExp(code));
+  }
+});
