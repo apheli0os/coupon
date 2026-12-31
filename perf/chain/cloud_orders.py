@@ -21,6 +21,18 @@ def matches(actual, receipts, first, count):
             and len({a[1] for a in rows}) == len({a[2:4] for a in rows}) == len({a[4] for a in rows}) == count)
 
 
+def lifecycle_orders_match(receipts, actual, states):
+    if len(receipts) != 3 or len(actual) != 3 or states not in ([2, 0, 1], [2, 2, 1]):
+        return False
+    for receipt, row, status in zip(receipts, actual, states):
+        expected = [str(receipt[0]), str(receipt[1]), str(status), str(int(status == 2)), '0',
+                    'RELEASED' if status == 2 else 'CREATED', str(int(status != 2))]
+        expected += ['1.00', '1.00', 'PAID'] if status == 1 else ['NULL'] * 3
+        if row != expected:
+            return False
+    return True
+
+
 def wait_for_reuse(ports, ephemeral):
     def ready():
         try:
@@ -38,7 +50,7 @@ def fetch_arms(suite):
         return ('default', 'long')
     if suite == 'component-poll-reverse':
         return ('long', 'default')
-    require(suite in ('component-create', 'component-plain'), 'Unexpected order experiment')
+    require(suite in ('component-create', 'component-plain', 'component-cancel'), 'Unexpected order experiment')
     return (None,)
 
 
@@ -78,7 +90,7 @@ def schedule():
 class Orders(lab.Runner):
     def __init__(self, stack, scope, arm=None, previous=None):
         super().__init__(stack, 1, 'target')
-        require(scope in ('plain', 'create'), 'Unknown order scope')
+        require(scope in ('plain', 'create', 'cancel'), 'Unknown order scope')
         self.ports = {k: lab.PORTS[k] for k in ('order', 'seckill')}
         self.data.update(workload='component-orders', scope=scope, services=sorted(self.ports), gateway=False,
                          completion='CAPTURED' if scope == 'plain' else 'order_visible', gateway_observation=False,
@@ -115,6 +127,7 @@ class Orders(lab.Runner):
 
     def command(self, *args, payload=None, timeout=90):
         env = self.driver_environment() | dict(CHECKOUT_SCALE='true', CHECKOUT_ROUTE='direct', MODE='component-orders',
+                                               SUITE=os.environ['SUITE'],
                                                RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux')
         cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-orders.cjs', *map(str, args)]
         return json.loads(lab.execute(cmd, env, payload, timeout=timeout))
@@ -235,11 +248,76 @@ class Orders(lab.Runner):
         self.save()
         return row['status'] == 'completed' and (seconds < 16 or steady['eligible'])
 
+    def cancel_lifecycle(self):
+        self.phase('reserve three independent buyers')
+        cohort = self.command('reserve-lifecycle')
+        act = cohort['activity']
+        first = 589000000
+        require(re.fullmatch('[1-9][0-9]{0,18}', str(act)), 'Invalid activity')
+        rows = cohort['receipts']
+        self.receipts[act] = rows
+        row = dict(activity=act, first=first, planned=3, launched=3)
+        lab.until(lambda: self.verify(row, False), 45, 'Missing original unpaid orders')
+        require([r[0] for r in rows] == [first, first + 1, first + 2], 'Unexpected buyer order')
+        require(self.command('settle', payload=json.dumps(rows[2:])) == 1, 'Failed to capture protected order')
+        self.data.update(completion='cancelled_and_credited', observations=[])
+        self.phase('release during sale')
+        require(self.command('cancel', *rows[0][:2]) is True, 'First cancellation not accepted')
+        self.observe_returns(act, rows, 1, False)
+        self.phase('reconcile returned activity stock')
+        self.observe_returns(act, rows, 1, True)
+        self.phase('release after closure')
+        require(self.command('cancel', *rows[1][:2]) is True, 'Second cancellation not accepted')
+        self.observe_returns(act, rows, 2, True)
+        self.data['passed'] = True
+        self.phase('finished')
+
+    def observe_returns(self, activity, rows, returned, closed):
+        expected = [2] * returned + [0] * (2 - returned) + [1]
+        def observed():
+            evidence = self.sql(f"""
+                SELECT o.user_id,o.order_id,o.status,o.stock_restored,o.event_flags,d.state,s.quantity,
+                       c.captured_amount,l.captured_amount,l.state
+                  FROM mall_order.seckill_order o
+                  JOIN mall_order.seckill_kafka_durable_record d ON d.order_id=o.order_id AND d.user_id=o.user_id
+                  JOIN mall_seckill.seckill_sold_contribution s ON s.order_id=o.order_id AND s.activity_id=o.activity_id
+                  LEFT JOIN mall_order.local_channel_charge c ON c.order_id=o.order_id AND c.user_id=o.user_id
+                  LEFT JOIN mall_order.order_payment_ledger l ON l.order_id=o.order_id AND l.user_id=o.user_id
+                 WHERE o.activity_id={activity} AND d.activity_id=o.activity_id
+                   AND c.refunded_at IS NULL AND l.refunded_at IS NULL ORDER BY o.user_id
+            """)
+            actual = [line.split() for line in evidence.splitlines()]
+            if not lifecycle_orders_match(rows, actual, expected):
+                return False
+            stock = self.sql(f"""
+                SELECT a.status,a.sold_count,i.total_stock,i.available,q.closed,
+                  (SELECT COUNT(*) FROM mall_seckill.seckill_admission_receipt r
+                    WHERE r.activity_id=a.id AND r.active=FALSE AND r.retry_at IS NULL),
+                  (SELECT COUNT(*) FROM mall_order.seckill_kafka_durable_quarantine WHERE activity_id=a.id)
+                  FROM mall_seckill.seckill_activity a
+                  JOIN mall_seckill.sku_activity_allocation q ON q.activity_id=a.id AND q.quantity=3
+                  JOIN mall_seckill.sku_inventory i ON BINARY i.product_code=BINARY q.product_code
+                 WHERE a.id={activity} AND BINARY a.product_code='BENCH-589000000'
+            """)
+            snapshot = list(map(int, stock.split()))
+            if snapshot != [2 if closed else 1, 3-returned, 3, returned if closed else 0, int(closed), returned-1, 0]:
+                return False
+            prefix = 'seckill:{' + str(activity) + '}:stock:'
+            buckets = lab.execute(['docker', 'exec', self.redis, 'redis-cli', '--raw', 'MGET',
+                                   *[prefix + str(i) for i in range(16)]]).splitlines()
+            if len(buckets) != 16 or sum(map(int, buckets)) != (0 if closed else 1):
+                return False
+            self.data['observations'].append(dict(closed=closed, returned=returned, sold=snapshot[1],
+                                                  available=snapshot[3], late_credits=snapshot[5], paid=1))
+            self.save()
+            return True
+        lab.until(observed, 155 if closed and returned == 1 else 45, 'Unconfirmed stock release or paid order drift')
+
     def run(self):
         lab.check_host()
         require(not lab.SECOND_STACK and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
                 and os.environ.get('MODE') == 'component-orders' and os.environ['SUITE'] in
-                ('component-create', 'component-plain', 'component-poll', 'component-poll-reverse'),
+                ('component-create', 'component-plain', 'component-cancel', 'component-poll', 'component-poll-reverse'),
                 'Explicit isolated order test required')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         if os.environ['SUITE'] in ('component-poll', 'component-poll-reverse') and 'first_arm' in self.data:
@@ -254,6 +332,9 @@ class Orders(lab.Runner):
         self.data['observed_limits'] = limits
         self.data['assignments'] = lab.assignments(lab.fetch(self.ports['seckill'], 'prometheus'),
                                                    'seckill-sold-counter-group')
+        if self.data['scope'] == 'cancel':
+            self.cancel_lifecycle()
+            return
         if self.arm:
             self.data['initial_offsets'] = background.observe_offsets(self.name)
         for i, (rate, seconds) in enumerate(fetch_schedule() if self.arm else schedule()):

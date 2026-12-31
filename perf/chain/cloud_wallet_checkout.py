@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import cloud_checkout as lab
 import cloud_claims as claims
 import cloud_direct_wallet as wallet
+import cloud_expiry
 from cloud_checkout import require
 
 
@@ -33,7 +34,18 @@ class WalletCheckout(lab.Runner):
         super().__init__(stack, lanes, mode)
         self.data.update(experiment=os.environ['SUITE'], await_delivery=True)
         if self.data['experiment'] == TRADE:
-            self.data.update(first_coupon_read_ms=400, await_posting=True, merge_merchant_poll=True)
+            self.measure_stages = True
+            self.data.update(first_coupon_read_ms=400, await_posting=True, merge_merchant_poll=True,
+                             focused_quote=True, quote_context=True, combined_binding=True, identity_reuse=True,
+                             combined_quota=True, outbox_wake_delay_ms=25)
+
+    def run(self):
+        try:
+            super().run()
+        finally:
+            stages = self.data['stages']
+            if self.data['experiment'] == TRADE and stages and all(s.get('expiry_confirmed') for s in stages):
+                cloud_expiry.observe_returns(self)
 
     def schedule(self):
         return trade_schedule() if self.data['experiment'] == TRADE else super().schedule()
@@ -56,9 +68,18 @@ class WalletCheckout(lab.Runner):
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
         if self.data['experiment'] == TRADE:
+            if service in ('coupon', 'seckill'):
+                options.append('--mall.checkout.quote-context.enabled=true')
+            if service in ('coupon', 'seckill', 'order'):
+                options.append('--spring.datasource.hikari.data-source-properties[useLocalSessionState]=true')
+            if service == 'gateway':
+                options += ['--mall.gateway.combined-quota.enabled=true', '--mall.gateway.identity-cache.enabled=true']
+            if service == 'coupon':
+                options.append('--mall.coupon.lock.combined-prefetch=true')
             if service == 'seckill':
                 options += ['--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100']
             if service == 'order':
+                options += ['--mall.order.coupon.guarded-bind=true', '--mall.order.outbox-wake-delay-ms=25']
                 options[options.index('--mall.order.payment.merchant-batch-size=8')] = '--mall.order.payment.merchant-batch-size=16'
         if service == 'coupon':
             options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,redis-wallet-trial'
@@ -67,6 +88,8 @@ class WalletCheckout(lab.Runner):
 
     def driver_environment(self):
         env = super().driver_environment()
+        if self.data['experiment'] == TRADE:
+            env['CHECKOUT_QUOTE_CONTEXT'] = 'true'
         keys = ('SUITE', 'RUNNER_OS', 'RUNNER_ENVIRONMENT', 'GITHUB_EVENT_NAME')
         return env | {k: os.environ[k] for k in keys} | dict(CHECKOUT_REDIS_ISSUANCE='true')
 

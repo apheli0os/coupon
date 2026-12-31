@@ -88,13 +88,36 @@ async function settle(receipts) {
   return receipts.length;
 }
 
+const lifecycleFirst = 589000000;
+
+async function reserveLifecycle() {
+  const { activity } = await driver.setup(lifecycleFirst, 3, 1, false, true);
+  const receipts = [];
+  for (const user of [lifecycleFirst, lifecycleFirst + 1, lifecycleFirst + 2]) {
+    const token = driver.credential(user);
+    const send = (_, ...args) => driver.request(token, ...args);
+    const row = await driver.buy(send, activity, user, 'plain-' + activity + '-' + user, true);
+    receipts.push([user, row.orderId, row.partition, String(row.offset), row.allocationToken]);
+  }
+  return { activity, receipts };
+}
+
+async function cancelLifecycle(user, order, send = driver.request) {
+  if (![lifecycleFirst, lifecycleFirst + 1].includes(user) || !driver.id(order)) throw new Error('invalid_cancel');
+  await send(driver.credential(user), '/api/orders/' + order + '/cancel', 'POST');
+  return true;
+}
+
 if (require.main === module) {
   if (process.env.MODE !== 'component-orders' || process.env.CHECKOUT_ROUTE !== 'direct' ||
     driver.pathPort('/api/seckill/activities', process.env, 0) !== 23182) throw new Error('isolated_only');
   const [mode, first, rate, seconds] = process.argv.slice(2);
-  const result = mode === 'settle' ? settle(JSON.parse(fs.readFileSync(0, 'utf8'))) :
+  const lifecycle = process.env.SUITE === 'component-cancel';
+  const result = lifecycle && mode === 'reserve-lifecycle' ? reserveLifecycle() :
+    lifecycle && mode === 'cancel' ? cancelLifecycle(Number(first), rate) :
+    mode === 'settle' ? settle(JSON.parse(fs.readFileSync(0, 'utf8'))) :
     orders(Number(first), Number(rate), Number(seconds), mode);
   result.then(r => process.stdout.write(JSON.stringify(r))).finally(() => driver.close());
 }
 
-module.exports = { validate, settle, recoverReceipt };
+module.exports = { validate, settle, recoverReceipt, cancelLifecycle };

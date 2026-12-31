@@ -27,12 +27,12 @@ public final class LocalPaymentDeliveryJob {
     private final Counter backoffFailures;
 
     public LocalPaymentDeliveryJob(LocalPaymentMapper mapper, LocalPayments payments, MeterRegistry registry) {
-        this(mapper, payments, registry, 1);
+        this(mapper, payments, registry, MAX_PAGES);
     }
 
     @Autowired
     public LocalPaymentDeliveryJob(LocalPaymentMapper mapper, LocalPayments payments, MeterRegistry registry,
-                                   @Value("${mall.local-payments.recovery-pages:1}") int pages) {
+                                   @Value("${mall.local-payments.recovery-pages:4}") int pages) {
         if (pages < 1 || pages > MAX_PAGES) {
             throw new IllegalArgumentException("Payment recovery pages must be between 1 and 4");
         }

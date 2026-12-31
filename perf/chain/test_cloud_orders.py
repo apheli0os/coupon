@@ -5,6 +5,18 @@ import cloud_orders as orders
 
 
 class DirectOrderTest(unittest.TestCase):
+    def test_cancellation_requires_applied_credit_and_preserves_paid_identity(self):
+        receipts = [[1, '11'], [2, '12'], [3, '13']]
+        actual = [['1', '11', '2', '1', '0', 'RELEASED', '0', 'NULL', 'NULL', 'NULL'],
+                  ['2', '12', '0', '0', '0', 'CREATED', '1', 'NULL', 'NULL', 'NULL'],
+                  ['3', '13', '1', '0', '0', 'CREATED', '1', '1.00', '1.00', 'PAID']]
+        self.assertTrue(orders.lifecycle_orders_match(receipts, actual, [2, 0, 1]))
+        self.assertFalse(orders.lifecycle_orders_match(receipts, actual, [2, 2, 1]))
+        for i, j, value in [(0, 3, '0'), (1, 6, '0'), (2, 1, '99'), (2, 8, '0.00')]:
+            broken = [r.copy() for r in actual]
+            broken[i][j] = value
+            self.assertFalse(orders.lifecycle_orders_match(receipts, broken, [2, 0, 1]))
+
     def test_hosted_preflight_reaches_isolated_dependencies_before_running(self):
         runner = object.__new__(orders.Orders)
         runner.dependencies = MagicMock(side_effect=RuntimeError('dependency marker'))
