@@ -617,6 +617,47 @@ test('a saturated client reports its partial opening without inventing a final w
   }
 });
 
+test('timed fixed probes report raw slow writes by planned slot in completion order', async () => {
+  for (const [fixedRate, preparationGc] of [[1000, 'auto'], [1000, null], [null, 'forced']]) {
+    let clock = 50;
+    const finishes = [];
+    const diagnostics = {
+      preparationGc,
+      start: () => ({ at: 0, cpu: { user: 0, system: 0 }, schedule: [] }),
+      finish: () => null,
+    };
+    const row = await drive(first, 1000, 15, '123', (buyer, path, key, written) => new Promise(resolve => {
+      finishes.push(reused => {
+        written(reused);
+        resolve(accepted(buyer));
+      });
+    }), () => clock, async delay => {
+      if (finishes.length < 3) {
+        clock += delay;
+        return;
+      }
+      clock = 151;
+      finishes[1](true);
+      clock = 152.00048828125;
+      finishes[2](true);
+      clock = 153.12548828125;
+      finishes[0](false);
+    }, undefined, true, 'tick', () => 0, diagnostics, fixedRate);
+
+    assert.equal(row.stop_at.reason, 'late');
+    assert.deepEqual(row.samples.map(sample => sample[1]), [0, 1, 2]);
+    assert.equal(row.writes.observed, 3);
+    assert.equal(row.writes.connections.reused.over_100ms, 1);
+    assert.equal(row.writes.connections.fresh.over_100ms, 1);
+    assert.equal(Object.hasOwn(row.writes, 'slow_writes'), false);
+    if (fixedRate && preparationGc) {
+      assert.deepEqual(row.slow_writes, [[2, 100.00048828125, true], [0, 103.12548828125, false]]);
+    } else {
+      assert.equal(Object.hasOwn(row, 'slow_writes'), false);
+    }
+  }
+});
+
 test('short final spin preserves the exact arrival grid and write deadline', async () => {
   for (const [window, spins] of [[undefined, 9], [1.5, 2]]) {
     let clock = 0;

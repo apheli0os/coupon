@@ -86,8 +86,9 @@ class DirectWalletTest(unittest.TestCase):
     def test_commit_marks_use_durable_ids_and_a_separate_conservative_clock(self):
         clock = trial.commit_clock
         row = dict(launched=3, planned=3, rate=3, seconds=1, wallet_rows=3, intake_only=True, stop='', failures={})
+        row['writes'] = dict(connections={name: dict(over_100ms=0) for name in ('fresh', 'reused')})
         driver = dict(samples=[[101, 0, 10, '11'], [102, 334, 350, '12'], [103, 667, 700, '13']],
-                      epoch=5000, wall_span_ms=1000, monotonic_span_ms=999.7)
+                      epoch=5000, wall_span_ms=1000, monotonic_span_ms=999.7, slow_writes=[])
         wallets = {101: 11, 102: 12, 103: 13}
         marks = clock.parse_marks('13 6010\n11 5040\n12 5500')
         sample = clock.summarize_commits(row, driver, wallets, marks)
@@ -126,6 +127,26 @@ class DirectWalletTest(unittest.TestCase):
         partial = clock.summarize_commits(stopped, driver, wallets, marks)
         self.assertIsNone(partial['window_tps'])
         self.assertFalse(clock.verify(stopped | dict(wallet_clock=partial)))
+
+    def test_socket_delay_is_joined_to_the_same_buyers_commit_and_receipt(self):
+        counts = dict(fresh=dict(over_100ms=1), reused=dict(over_100ms=1))
+        row = dict(writes=dict(connections=counts))
+        driver = dict(samples=[[21, 0, 700, '51'], [22, 1, 420, '52'], [23, 2, 810, '53']],
+                      slow_writes=[[1, 152, True], [0, 622, False]], epoch=1000)
+        def correlate(d):
+            return trial.commit_clock.summarize_slow_writes(row, d, {21: 51, 22: 52, 23: 53},
+                                                            {51: 1660, 52: 1250, 53: 1770}, 2)
+        self.assertEqual(dict(fresh=1, reused=1, committed=2, late_commit=1, late_receipt=1), correlate(driver))
+        for invalid in ([0, 100, False], [0, 701, False], [1, 120, False], [3, 120, False], [0, 622, True]):
+            with self.assertRaises(RuntimeError):
+                correlate(driver | dict(slow_writes=[[1, 152, True], invalid]))
+
+    def test_listener_limit_must_be_observed_on_exactly_one_listener(self):
+        line = 'LISTEN 0 1536 127.0.0.1:23181 0.0.0.0:*'
+        self.assertEqual(1536, trial.check_listener(line, 'listen2p'))
+        for raw in ('', line + '\n' + line, line.replace('1536', '100')):
+            with self.assertRaises(RuntimeError):
+                trial.check_listener(raw, 'listen2p')
 
     def test_issuer_must_finish_both_group_assignments_before_interruption(self):
         runner = object.__new__(recovery.RecoveryTrial)
@@ -243,6 +264,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-fanout-reverse', ('kafka2p', 'kafka24')),
                             ('component-wallet-intake', ('intake2p', 'kafka2p')),
                             ('component-wallet-intake-reverse', ('kafka2p', 'intake2p')),
+                            ('component-wallet-listen', ('kafka2p', 'listen2p')),
+                            ('component-wallet-listen-reverse', ('listen2p', 'kafka2p')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
                             ('component-redis-width', ('redis24', 'redis')),
                             ('component-redis-width-reverse', ('redis', 'redis24'))]:
@@ -270,11 +293,15 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual(10000, runner.data['issuer_target'])
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(arm == 'intake2p', env.get('WALLET_INTAKE_ONLY') == 'true')
-                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p', 'intake2p') else '8')
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p', 'intake2p', 'listen2p') else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
-                    self.assertEqual(arm in ('kafka24', 'kafka2p', 'intake2p'), switch in options)
-                    if arm in ('kafka24', 'kafka2p', 'intake2p'):
+                    if suite in trial.commit_clock.LISTEN:
+                        self.assertTrue(trial.observes_waits(arm))
+                        expected = 1536 if arm == 'listen2p' else 100
+                        options.remove(f'--server.tomcat.accept-count={expected}')
+                    self.assertEqual(arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p'), switch in options)
+                    if arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p'):
                         options.remove(switch)
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     profiles.append([option for option in options if option != wake])

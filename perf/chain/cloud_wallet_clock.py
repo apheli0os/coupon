@@ -6,7 +6,8 @@ import cloud_claims as claims
 from cloud_checkout import require
 
 
-SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse')
+LISTEN = ('component-wallet-listen', 'component-wallet-listen-reverse')
+SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse', *LISTEN)
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <configuration version="2.0" label="Wallet commits" description="Per-grant post-commit marks" provider="checkout">
   <event name="mall.WalletCommitted">
@@ -22,7 +23,8 @@ class CommitClock:
     def __init__(self, runner):
         lab.check_host()
         require(os.environ.get('SUITE') in SUITES and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
-                and runner.redis_wallet and runner.data['arm'] in ('intake2p', 'kafka2p'), 'Invalid wallet observation scope')
+                and runner.redis_wallet and runner.data['arm'] in ('intake2p', 'kafka2p', 'listen2p'),
+                'Invalid wallet observation scope')
         self.pid = str(runner.apps['coupon'].pid)
         self.path = runner.directory / 'wallet-observation'
         self.path.mkdir()
@@ -49,6 +51,27 @@ def parse_marks(lines):
         require(claim > 0 and observed > 0 and claim not in marks, 'Duplicate or invalid wallet commit mark')
         marks[claim] = observed
     return marks
+
+
+def summarize_slow_writes(row, driver, wallets, marks, margin):
+    evidence = dict(fresh=0, reused=0, committed=0, late_commit=0, late_receipt=0)
+    seen = set()
+    for index, elapsed, reused in driver['slow_writes']:
+        require(type(index) is int and 0 <= index < len(driver['samples']) and index not in seen
+                and type(reused) is bool and math.isfinite(elapsed) and elapsed > 100, 'Invalid slow socket handoff')
+        seen.add(index)
+        buyer, sent, finished, receipt = driver['samples'][index]
+        evidence['reused' if reused else 'fresh'] += 1
+        if receipt is not None:
+            require(sent + elapsed <= finished + .001, 'Socket write completed after receipt')
+            evidence['late_receipt'] += int(finished - sent > 500)
+        if buyer in wallets:
+            evidence['committed'] += 1
+            upper = marks[wallets[buyer]] - driver['epoch'] + margin
+            evidence['late_commit'] += int(upper - sent > 500)
+    require(all(row['writes']['connections'][k]['over_100ms'] == evidence[k] for k in ('fresh', 'reused')),
+            'Slow socket handoffs do not match transport counters')
+    return evidence
 
 
 def summarize_commits(row, driver, wallets, marks):
@@ -96,6 +119,7 @@ def summarize_commits(row, driver, wallets, marks):
     require(len(actual) == len(marks), 'Unmatched wallet commit')
     complete = row['launched'] == row['planned'] == len(actual) and not row['stop'] and not row['failures']
     return dict(count=len(actual), clock_skew_ms=round(skew, 4), margin_ms=margin,
+                slow_writes=summarize_slow_writes(row, driver, wallets, marks, margin),
                 direct_receipts=len(direct_lag), polled_receipts=len(poll_lag),
                 direct_after_commit_ms=claims.quantiles(direct_lag), polled_after_commit_ms=claims.quantiles(poll_lag),
                 late_receipts_after_timely_commit=late_receipts,
@@ -111,6 +135,12 @@ def verify(row):
     sample = row['wallet_clock']
     bins = sample['window_commits']
     count = sample['count']
+    slow = sample['slow_writes']
+    require(all(row['writes']['connections'][k]['over_100ms'] == slow[k] for k in ('fresh', 'reused'))
+            and 0 <= slow['late_commit'] <= slow['committed'] <= min(count, slow['fresh'] + slow['reused'])
+            and slow['late_commit'] <= count - sample['sent_half']
+            and 0 <= slow['late_receipt'] <= slow['fresh'] + slow['reused'] <= row['launched'],
+            'Inconsistent slow socket overlap')
     replies = 0 if row.get('intake_only') else row['observed_delivered']
     require(0 <= sample['direct_receipts'] <= replies == sample['direct_receipts'] + sample['polled_receipts']
             and 0 <= sample['read_before_callback'] <= sample['polled_receipts'] <= row.get('polls', 0)

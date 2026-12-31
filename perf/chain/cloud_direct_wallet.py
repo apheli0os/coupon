@@ -41,9 +41,12 @@ KAFKA_ARMS = {
     'component-wallet-fanout-reverse': ('kafka2p', 'kafka24'),
     'component-wallet-intake': ('intake2p', 'kafka2p'),
     'component-wallet-intake-reverse': ('kafka2p', 'intake2p'),
+    'component-wallet-listen': ('kafka2p', 'listen2p'),
+    'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'intake2p': 2}
+QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'intake2p': 2, 'listen2p': 2}
+LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
 REDIS_ARMS = ('redis', *WAKE_24)
 QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
@@ -455,8 +458,16 @@ def redispatches(coupon):
 
 
 def observes_waits(arm):
-    return (arm == 'kafka2p' and os.environ.get('SUITE') in commit_clock.SUITES
+    return (arm in LISTEN_LIMITS and os.environ.get('SUITE') in commit_clock.SUITES
             and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch')
+
+
+def check_listener(raw, arm):
+    lines = raw.splitlines()
+    fields = lines[0].split() if len(lines) == 1 else []
+    require(len(fields) >= 4 and fields[0] == 'LISTEN' and fields[2] == str(LISTEN_LIMITS[arm]),
+            'Missing or unexpected effective coupon listen backlog')
+    return int(fields[2])
 
 
 def receipt_wait_counters(coupon):
@@ -707,6 +718,8 @@ class WalletTrial(issuer.ThreadExperiment):
                 if self.data['arm'] in QUEUE_PARTITIONS:
                     options.append('--mall.coupon.redis-wallet.kafka=true')
                     options.append('--mall.coupon.redis-wallet.partitions=' + str(QUEUE_PARTITIONS[self.data['arm']]))
+                    if os.environ.get('SUITE') in commit_clock.LISTEN:
+                        options.append('--server.tomcat.accept-count=' + str(LISTEN_LIMITS[self.data['arm']]))
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -874,6 +887,7 @@ class WalletTrial(issuer.ThreadExperiment):
         threads = {name: profile.scheduler(self.pids[name]) for name in ('coupon', '1', '2', '3')
                    if name in self.pids and os.environ.get('SUITE') in KAFKA_ARMS}
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
+        tcp = issuer.observe_tcp() if self.clock is not None else None
         if self.steady:
             driver = json.loads(self.issue_traffic(row, first, rate, seconds))
         elif self.ceiling or self.redis_scale:
@@ -882,6 +896,8 @@ class WalletTrial(issuer.ThreadExperiment):
             driver = self.invoke(first, rate, seconds)
         row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
+        if tcp is not None:
+            row['host_tcp_delta'] = issuer.tcp_delta(tcp, issuer.observe_tcp())
         if threads:
             row['thread_time'] = {name: profile.schedule_delta(start, profile.scheduler(self.pids[name]))
                                   for name, start in threads.items()}
@@ -955,6 +971,9 @@ class WalletTrial(issuer.ThreadExperiment):
                                  "AND table_name='coupon_template' AND column_name='direct_wallet'") == '1',
                     'Existing templates or direct trial default changed')
         self.launch()
+        if os.environ.get('SUITE') in commit_clock.LISTEN:
+            raw = lab.execute(['ss', '-H', '-lnt', 'sport = :' + str(lab.PORTS['coupon'])])
+            self.data['listen_backlog'] = check_listener(raw, self.data['arm'])
         if os.environ.get('SUITE') in commit_clock.SUITES:
             self.clock = commit_clock.CommitClock(self)
         self.probe()
@@ -996,6 +1015,7 @@ def summary(row):
         result['observation'] = row['observation']
     if 'wallet_clock' in row:
         result['wallet_clock'] = row['wallet_clock']
+        result['host_tcp_delta'] = row['host_tcp_delta']
         result['commit_backlog'] = row['commit_backlog']
         result['startup'] = row['writes'].get('startup')
         result['client_timing'] = row['writes']['timing']
@@ -1029,6 +1049,8 @@ def summary(row):
 
 
 def verify_arm(data, arm):
+    if os.environ.get('SUITE') in commit_clock.LISTEN:
+        require(data['listen_backlog'] == LISTEN_LIMITS[arm], 'Listener observation does not match the arm')
     steady = arm == 'ceiling'
     auth = 'plain' if steady else arm if arm in AUTH_ARMS else None
     ceiling = steady or auth is not None
@@ -1082,6 +1104,9 @@ def verify_arm(data, arm):
         if 'wallet_clock' in row:
             verify_startup(row)
             verify_client_timing(row)
+            require(set(row['host_tcp_delta']) == {'ListenOverflows', 'ListenDrops', 'TCPSynRetrans', 'TCPTimeouts'}
+                    and all(type(n) is int and n >= 0 for n in row['host_tcp_delta'].values()),
+                    'Missing host TCP deltas')
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),

@@ -322,6 +322,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const end = start + seconds * 1000;
   const timing = fixedProbe && diagnostics?.preparationGc
     ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc, diagnostics.reuseFlush) : null;
+  const slowWrites = timing ? new Map() : null;
   const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
@@ -338,14 +339,17 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
     if (fixedProbe) Object.assign(writes.boundary, { responseTurns: 0, tailSpins: 0 });
   }
-  function observedWrite(due, sent, reused, startupSlot) {
+  function observedWrite(index, due, sent, reused, startupSlot) {
     const time = now();
     const write = writes.connections[reused ? 'reused' : 'fresh'];
     const elapsed = time - start - sent;
     write.count++;
     write.total_write_us += Math.round(elapsed * 1000);
     write.max_write_us = Math.max(write.max_write_us, Math.ceil(elapsed * 1000));
-    if (elapsed > 100) write.over_100ms++;
+    if (elapsed > 100) {
+      write.over_100ms++;
+      if (slowWrites && !slowWrites.has(index)) slowWrites.set(index, [index, elapsed, Boolean(reused)]);
+    }
     if (end - due <= 10) {
       writes.tail.push([Math.round((end - due) * 1000), Math.floor((end - start - sent) * 1000),
         Math.floor((end - time) * 1000), reused ? 1 : 0]);
@@ -463,7 +467,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       startup.max_launch_lag_us = Math.max(startup.max_launch_lag_us, Math.ceil(lag * 1000));
     }
     consecutive++;
-    const observeWrite = pacing ? reused => observedWrite(planned, sent, reused, startupSlot) : undefined;
+    const observeWrite = pacing ? reused => observedWrite(index, planned, sent, reused, startupSlot) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
@@ -515,7 +519,9 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   }
   const calibration = process.env.WALLET_COMMIT_CLOCK === 'true'
     ? { wall_span_ms: elapsedWall, monotonic_span_ms: finished - start } : {};
-  return { epoch, ...calibration, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  return { epoch, ...calibration, ...(slowWrites ? { slow_writes: Array.from(slowWrites.values()) } : {}),
+    samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures,
+    transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 function assignedPool(index) {
