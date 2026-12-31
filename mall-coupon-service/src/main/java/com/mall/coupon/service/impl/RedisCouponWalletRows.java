@@ -50,8 +50,12 @@ final class RedisCouponWalletRows {
     }
 
     Map<RequestKey, WalletRow> lookup(CouponTemplate template, List<RequestKey> keys) {
+        return lookup(template, keys, false);
+    }
+
+    private Map<RequestKey, WalletRow> lookup(CouponTemplate template, List<RequestKey> keys, boolean lock) {
         String sql = "SELECT id,user_id,request_key,merchant_id FROM user_coupon WHERE template_id=? "
-                + "AND (user_id,request_key) IN ((?,?)" + ",(?,?)".repeat(keys.size() - 1) + ")";
+                + "AND (user_id,request_key) IN ((?,?)" + ",(?,?)".repeat(keys.size() - 1) + ")" + (lock ? " FOR UPDATE" : "");
         var committed = jdbc.query(sql, statement -> {
             statement.setLong(1, template.getId());
             int index = 2;
@@ -68,62 +72,59 @@ final class RedisCouponWalletRows {
         return new WalletRow(result.getLong("id"), result.getObject("merchant_id", Long.class));
     }
 
-    CouponClaimReceipt confirmExpiry(CouponTemplate template, Grant grant) {
-        var snapshot = CouponIssueSnapshot.create(template, grant.buyer(), grant.id(), grant.allocatedAt());
-        return transactions.commit(() -> {
-            CouponBatchJdbc.requireTransaction(source);
-            var saved = jdbc.query("""
-                    SELECT * FROM user_coupon
-                    WHERE id=? OR (template_id=? AND user_id=? AND request_key=?)
-                    FOR UPDATE
-                    """, (result, index) -> new Persisted(WALLET.mapRow(result, index), result.getString("request_key"), null),
-                    grant.id(), template.getId(), grant.buyer(), grant.key());
-            if (!saved.isEmpty()) {
-                if (saved.size() != 1 || !grant.key().equals(saved.get(0).key())) {
-                    throw new DataIntegrityViolationException("Redis coupon expiry key conflict");
-                }
-                CouponIssueSnapshot.verify(snapshot, saved.get(0).wallet());
-                return CouponClaimReceipt.of(grant.id(), true);
-            }
-            var checkedAt = Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", LocalDateTime.class));
-            return snapshot.getExpireTime().isAfter(checkedAt)
-                    ? CouponClaimReceipt.of(grant.id(), false)
-                    : CouponClaimReceipt.expiredUndelivered(grant.id());
-        });
-    }
-
     void persist(CouponTemplate template, List<Grant> grants) {
         var writes = grants.stream().sorted(Comparator.comparingLong(Grant::id))
                 .map(grant -> new Insert(CouponIssueSnapshot.create(
                         template, grant.buyer(), grant.id(), grant.allocatedAt()), grant.key())).toList();
+        var deadline = writes.stream().map(write -> write.message().getExpireTime()).min(LocalDateTime::compareTo).orElseThrow();
         transactions.commit(() -> {
             CouponBatchJdbc.requireTransaction(source);
-            DirectCouponWallet.insertRows(jdbc, source, writes, true);
-            verify(writes);
+            DirectCouponWallet.insertRows(jdbc, source, writes);
+            if (!deadline.isAfter(databaseTime())) {
+                throw new DeadlineReached();
+            }
             return null;
         });
     }
 
-    private void verify(List<Insert> writes) {
-        String sql = "SELECT user_coupon.*, CURRENT_TIMESTAMP(6) AS checked_at FROM user_coupon WHERE id IN (?"
-                + ",?".repeat(writes.size() - 1) + ") FOR UPDATE";
-        var rows = jdbc.query(sql, statement -> {
-            CouponBatchJdbc.requireBound(source, statement);
-            for (int index = 0; index < writes.size(); index++) {
-                statement.setLong(index + 1, writes.get(index).message().getId());
+    private LocalDateTime databaseTime() {
+        return Objects.requireNonNull(jdbc.queryForObject("SELECT CURRENT_TIMESTAMP(6)", LocalDateTime.class));
+    }
+
+    CouponClaimReceipt confirmExpiry(CouponTemplate template, Grant grant) {
+        return inspect(template, List.of(grant)).receipt(template, grant);
+    }
+
+    WalletCheck inspect(CouponTemplate template, List<Grant> grants) {
+        String sql = "SELECT * FROM user_coupon WHERE id IN (?" + ",?".repeat(grants.size() - 1) + ") FOR UPDATE";
+        return transactions.commit(() -> {
+            CouponBatchJdbc.requireTransaction(source);
+            var saved = jdbc.query(sql, statement -> {
+                CouponBatchJdbc.requireBound(source, statement);
+                for (int i = 0; i < grants.size(); i++) {
+                    statement.setLong(i + 1, grants.get(i).id());
+                }
+            }, WALLET);
+            var owners = lookup(template, grants.stream().map(Grant::identity).toList(), true);
+            var byId = saved.stream().collect(Collectors.toUnmodifiableMap(UserCoupon::getId, Function.identity()));
+            return new WalletCheck(byId, owners, databaseTime());
+        });
+    }
+
+    record WalletCheck(Map<Long, UserCoupon> byId, Map<RequestKey, WalletRow> owners, LocalDateTime checkedAt) {
+        CouponClaimReceipt receipt(CouponTemplate template, Grant grant) {
+            var row = byId.get(grant.id());
+            var owner = owners.get(grant.identity());
+            var expected = CouponIssueSnapshot.create(template, grant.buyer(), grant.id(), grant.allocatedAt());
+            if (row == null && owner == null) {
+                return expected.getExpireTime().isAfter(checkedAt)
+                        ? CouponClaimReceipt.of(grant.id(), false) : CouponClaimReceipt.expiredUndelivered(grant.id());
             }
-        }, (result, index) -> new Persisted(WALLET.mapRow(result, index), result.getString("request_key"),
-                result.getObject("checked_at", LocalDateTime.class)));
-        var byId = rows.stream().collect(Collectors.toMap(row -> row.wallet().getId(), Function.identity()));
-        for (var write : writes) {
-            var row = byId.get(write.message().getId());
-            if (row == null || !write.key().equals(row.key())) {
+            if (owner == null || owner.id() != grant.id()) {
                 throw new DataIntegrityViolationException("Redis coupon wallet key conflict");
             }
-            CouponIssueSnapshot.verify(write.message(), row.wallet());
-            if (!write.message().getExpireTime().isAfter(row.checkedAt())) {
-                throw new DeadlineReached();
-            }
+            CouponIssueSnapshot.verify(expected, row);
+            return owner.receipt(template, grant);
         }
     }
 
@@ -139,6 +140,4 @@ final class RedisCouponWalletRows {
     static final class DeadlineReached extends RuntimeException {
         private static final long serialVersionUID = 1L;
     }
-
-    private record Persisted(UserCoupon wallet, String key, LocalDateTime checkedAt) { }
 }

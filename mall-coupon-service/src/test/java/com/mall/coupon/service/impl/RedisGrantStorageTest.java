@@ -155,6 +155,17 @@ class RedisGrantStorageTest {
             assertEquals(CouponClaimReceipt.of(301, true), saved.get(first.identity()).receipt(template, first));
             assertThrows(DataIntegrityViolationException.class, () -> saved.get(first.identity()).receipt(template, second));
             assertEquals(CouponClaimReceipt.of(301, true), rows.confirmExpiry(template, first));
+            var other = new Grant(4, "other", 304, now);
+            assertThrows(DataIntegrityViolationException.class, () -> rows.persist(template, List.of(other, second)));
+            var checked = rows.inspect(template, List.of(first, second, other, late));
+            assertEquals(CouponClaimReceipt.of(301, true), checked.receipt(template, first));
+            assertEquals(CouponClaimReceipt.of(302, true), checked.receipt(template, second));
+            assertEquals(CouponClaimReceipt.of(304, false), checked.receipt(template, other));
+            assertEquals(CouponClaimReceipt.expiredUndelivered(303), checked.receipt(template, late));
+            var wrongBuyer = new Grant(9, "first", 301, now);
+            var wrongNumber = new Grant(2, "first", 305, now);
+            assertThrows(DataIntegrityViolationException.class, () -> checked.receipt(template, wrongBuyer));
+            assertThrows(DataIntegrityViolationException.class, () -> checked.receipt(template, wrongNumber));
             jdbc.update("UPDATE user_coupon SET status=1 WHERE id=301");
             assertEquals(CouponClaimReceipt.of(301, true), rows.lookup(template, 2, "first"));
             assertNull(rows.lookup(template, 3, "first"));

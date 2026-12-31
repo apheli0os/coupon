@@ -212,24 +212,21 @@ final class DirectCouponWallet {
         if (updated != 1) {
             throw new DataIntegrityViolationException("Direct issuance exceeds template quota");
         }
-        int inserted = insertRows(jdbc, source, writes, false);
-        if (inserted != count) {
-            throw new DataIntegrityViolationException("Incomplete direct issuance");
-        }
+        insertRows(jdbc, source, writes);
     }
 
-    static int insertRows(JdbcTemplate jdbc, DataSource source, List<Insert> writes, boolean replayable) {
+    static void insertRows(JdbcTemplate jdbc, DataSource source, List<Insert> writes) {
         String insert = INSERT + ROW + ("," + ROW).repeat(writes.size() - 1);
-        if (replayable) {
-            insert += " ON DUPLICATE KEY UPDATE id=user_coupon.id";
-        }
-        return jdbc.update(insert, statement -> {
+        int inserted = jdbc.update(insert, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             int index = 1;
             for (var write : writes) {
                 index = write.bind(statement, index);
             }
         });
+        if (inserted != writes.size()) {
+            throw new DataIntegrityViolationException("Incomplete direct issuance");
+        }
     }
 
     record Insert(CouponClaimMessage message, String key) {

@@ -21,6 +21,7 @@ import com.mall.coupon.cache.CouponTemplateBloomFilter;
 import com.mall.coupon.cache.UserCouponCacheService;
 import com.mall.coupon.controller.CouponController;
 import com.mall.coupon.domain.dto.CouponTemplateCreateDTO;
+import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.feign.OrderFeignClient;
@@ -33,9 +34,12 @@ import com.mall.coupon.service.CouponSettlementService;
 import com.mall.coupon.service.CouponStockOperations;
 import com.mall.coupon.service.CouponTemplateAuditService;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.redisson.api.RedissonClient;
 import org.springframework.context.ApplicationContext;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
@@ -56,18 +60,25 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -116,6 +127,7 @@ public final class RedisCouponWalletFixture {
                 var wallet = wallet(grants, rows, registry);
                 templates.configureRedisWallet(wallet);
                 verifyBatches(wallet, registry);
+                verifyCompetingDelivery(wallet, registry);
                 verifyRecovery(wallet, registry);
                 verifyExpiredRecovery(wallet, registry);
             } finally {
@@ -154,9 +166,33 @@ public final class RedisCouponWalletFixture {
         redis.opsForZSet().add(RedisKey.userUnusedCouponZSet(BUYER), "-1", 9999999999999.0);
         assertEquals(1, data(second, get("/api/coupon/my").param("status", "0"), BUYER, "unused").size());
         var selected = wallet.selected(id);
-        var grantsByKey = wallet.accept(selected, List.of(request(BUYER, "case"), request(BUYER, "case"),
+        var allocator = spy(grants);
+        var writer = spy(rows);
+        var observedAllocation = new AtomicReference<List<?>>();
+        doAnswer(call -> {
+            var allocation = (List<?>) call.callRealMethod();
+            observedAllocation.set(allocation);
+            return allocation;
+        }).when(allocator).allocate(eq(selected), anyList());
+        var observedWallet = wallet(allocator, writer, registry);
+        var grantsByKey = observedWallet.accept(selected, List.of(request(BUYER, "case"), request(BUYER, "case"),
                 request(BUYER, "limit"), request(BUYER + 1, "Case"), request(BUYER + 2, "tail"), request(BUYER + 3, "empty")));
-        assertEquals(grantsByKey.get(0).result().walletReceipt(), grantsByKey.get(1).result().walletReceipt());
+        var fresh = grantsByKey.get(0).result().walletReceipt();
+        assertEquals(fresh, grantsByKey.get(1).result().walletReceipt());
+        assertEquals(CouponClaimReceipt.State.DELIVERED, fresh.state());
+        var storedGrant = redis.opsForHash().get(hash(id), "g:" + BUYER + ":case");
+        assertTrue(storedGrant instanceof String original && original.startsWith(fresh.claimId() + ":"));
+        assertEquals("NEW:" + storedGrant, observedAllocation.get().get(0));
+        assertEquals(storedGrant, observedAllocation.get().get(1));
+        verify(writer).persist(eq(selected), anyList());
+        verifyNoMoreInteractions(writer);
+
+        var replayed = observedWallet.accept(selected, List.of(request(BUYER, "case")));
+        assertEquals(fresh, replayed.get(0).result().walletReceipt());
+        assertEquals(List.of(storedGrant), observedAllocation.get());
+        verify(writer).lookup(selected, List.of(new CouponIssueMapper.RequestKey(BUYER, "case")));
+        verifyNoMoreInteractions(writer);
+
         assertNotEquals(data(first, get(path + "/receipt"), BUYER, "Case"),
                 data(first, get(path + "/receipt"), BUYER, "case"));
         assertEquals(CouponClaimReceipt.rejected(1005), grantsByKey.get(2).result().walletReceipt());
@@ -182,9 +218,51 @@ public final class RedisCouponWalletFixture {
         var settlement = context.getBean(CouponSettlementService.class);
         settlement.lockCoupon(redemption);
         settlement.settleByOrder(redemption.getOrderId(), BUYER, couponId);
+        verifyDelayedWriter(selected, couponId);
         assertEquals(CouponEnums.COUPON_USED, context.getBean(UserCouponMapper.class).selectById(couponId).getStatus());
         assertEquals(Long.toString(couponId), data(second, get(path + "/receipt"), BUYER, "Case").path("userCouponId").asText());
         assertAccounts(id, 4);
+    }
+
+    private void verifyDelayedWriter(CouponTemplate template, long couponId) {
+        var granted = grants.grant(BUYER, "Case", grants.lookup(template, BUYER, "Case"));
+        assertEquals(couponId, granted.id());
+        assertThrows(DuplicateKeyException.class, () -> rows.persist(template, List.of(granted)));
+        assertEquals(CouponClaimReceipt.of(couponId, true), rows.confirmExpiry(template, granted));
+        var ids = context.getBean(IdGenerator.class);
+        var other = new Grant(BUYER + 9, "other", ids.nextId(), granted.allocatedAt());
+        var differentId = new Grant(BUYER, "Case", ids.nextId(), granted.allocatedAt());
+        assertThrows(DataIntegrityViolationException.class, () -> rows.persist(template, List.of(other, differentId)));
+        assertNull(rows.lookup(template, other.buyer(), other.key()));
+        var differentBuyer = new Grant(BUYER + 9, "other", couponId, granted.allocatedAt());
+        assertThrows(DataIntegrityViolationException.class, () -> rows.persist(template, List.of(differentBuyer)));
+        var checked = rows.inspect(template, List.of(other, differentId, differentBuyer));
+        assertEquals(CouponClaimReceipt.of(other.id(), false), checked.receipt(template, other));
+        assertThrows(DataIntegrityViolationException.class, () -> checked.receipt(template, differentId));
+        assertThrows(DataIntegrityViolationException.class, () -> checked.receipt(template, differentBuyer));
+    }
+
+    private void verifyCompetingDelivery(RedisCouponWallet wallet, SimpleMeterRegistry registry) {
+        long id = create(3, 1);
+        templates.publish(id);
+        var template = wallet.selected(id);
+        var writer = spy(rows);
+        doAnswer(call -> {
+            List<Grant> batch = call.getArgument(1);
+            rows.persist(template, List.of(batch.get(1)));
+            return call.callRealMethod();
+        }).when(writer).persist(eq(template), argThat(batch -> batch.size() == 3));
+        var replies = wallet(grants, writer, registry).accept(template, List.of(
+                request(BUYER, "first"), request(BUYER + 1, "second"), request(BUYER + 2, "third")));
+        for (var reply : replies) {
+            assertEquals(CouponClaimReceipt.State.DELIVERED, reply.result().walletReceipt().state());
+        }
+        verify(writer).inspect(eq(template), argThat(batch -> batch.size() == 3));
+        verify(writer).persist(eq(template), argThat(batch -> batch.size() == 2 && batch.get(0).buyer() == BUYER
+                && batch.get(1).buyer() == BUYER + 2));
+        assertEquals(0L, redis.opsForZSet().zCard(hash(id) + ":pending"));
+        assertEquals("0", redis.opsForHash().get(hash(id), "remaining"));
+        assertAccounts(id, 3);
     }
 
     private void assertLegacyStockBlocked(RedisCouponWallet wallet, long id) {
@@ -228,14 +306,18 @@ public final class RedisCouponWalletFixture {
                 post(path + "/requests"), BUYER, "wallet-offline");
         assertEquals("PENDING", waiting.path("state").asText());
         assertNull(rows.lookup(wallet.selected(id), BUYER, "wallet-offline"));
-        try (var expedite = expedite(restarted, registry)) {
-            var green = http(restarted, expedite, registry);
+        var expediteRows = spy(rows);
+        var expeditedWallet = wallet(grants, expediteRows, registry);
+        try (var expedite = expedite(expeditedWallet, registry)) {
+            var green = http(expeditedWallet, expedite, registry);
             assertEquals(404, call(green, post(path + "/expedite").param("orderId", "owned-order"),
                     BUYER, "never-granted").path("code").asInt());
             assertEquals("2", redis.opsForHash().get(hash(id), "remaining"));
             var delivered = data(green, post(path + "/expedite").param("orderId", "owned-order"), BUYER, "wallet-offline");
             assertEquals("DELIVERED", delivered.path("state").asText());
             assertEquals(waiting.path("claimId"), delivered.path("userCouponId"));
+            verify(expediteRows).lookup(any(), eq(BUYER), eq("wallet-offline"));
+            verify(expediteRows, never()).lookup(any(), anyList());
         }
 
         var commitReplyLost = spy(rows);
@@ -265,7 +347,10 @@ public final class RedisCouponWalletFixture {
         var http = http(wallet, null, registry);
         var delivered = data(http, post(path(id) + "/requests"), BUYER, "delivered");
         var selected = wallet.selected(id);
-        var grant = grants.grant(BUYER, "expired", grants.allocate(selected, List.of(request(BUYER, "expired"))).get(0));
+        var allocation = grants.allocate(selected, List.of(request(BUYER, "expired"))).get(0);
+        var stored = grants.lookup(selected, BUYER, "expired");
+        assertEquals("NEW:" + stored, allocation);
+        var grant = grants.grant(BUYER, "expired", stored);
         var end = LocalDateTime.now().minusMinutes(1).withNano(0);
         long allocated = end.minusMinutes(1).atZone(ZoneId.systemDefault()).toEpochSecond();
         jdbc.update("UPDATE coupon_template SET end_time=? WHERE id=?", end, id);

@@ -23,6 +23,7 @@ import java.util.List;
 final class RedisCouponGrants {
     static final String UNKNOWN = "UNKNOWN";
     static final String ABSENT = "ABSENT";
+    static final String NEW = "NEW:";
     static final String EXPIRED = "EXPIRED:";
     private static final String OK = "OK";
     private static final String RECOVERY = "coupon:redis-wallet:recovery";

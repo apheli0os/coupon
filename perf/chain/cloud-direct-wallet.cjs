@@ -23,11 +23,19 @@ function sessionAllowed(env) {
   if (env.WALLET_AUTH === undefined) return env.CHECKOUT_SECOND_STACK === 'false';
   return ['plain', 'waiting'].includes(env.WALLET_AUTH) && ['true', 'false'].includes(env.CHECKOUT_SECOND_STACK);
 }
+function redisScaleAllowed(env) {
+  return env.WALLET_REDIS_SCALE === 'true' && env.WALLET_REDIS_PAIR === 'true'
+    && ['redis', 'direct'].includes(env.WALLET_ARM)
+    && env.GITHUB_EVENT_NAME === 'workflow_dispatch'
+    && env.WALLET_CEILING === undefined && env.WALLET_AUTH === undefined
+    && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined;
+}
 const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
 
 function scope(env, listener) {
   fixedRate(env);
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
+      (env.WALLET_REDIS_SCALE !== undefined && !redisScaleAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct', 'redis'].includes(env.WALLET_ARM) ||
@@ -42,17 +50,26 @@ const ceilingPlan = [
 ];
 
 const steadyPlan = [...ceilingPlan.slice(0, 7), [2000, 60], ...ceilingPlan.slice(7)];
+const redisPairPlan = [[10, 15], [50, 30], [100, 30]];
+const redisScalePlan = [
+  [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30],
+  [4000, 30], [6000, 30], [8000, 30], [10000, 15]
+];
 
 function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   const target = fixedRate(env);
-  validate(first, rate, seconds, true, target);
+  const scale = env.WALLET_REDIS_SCALE !== undefined;
+  if (scale && !redisScaleAllowed(env)) throw new Error('invalid_redis_wallet_cohort');
+  validate(first, rate, seconds, true, scale ? rate : target);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_REDIS_PAIR === 'true') {
-    const step = [[10, 15], [50, 30], [100, 30]][index];
+    const plan = scale ? redisScalePlan : redisPairPlan;
+    const step = plan[index];
     if (target || env.WALLET_CEILING || !['redis', 'direct'].includes(env.WALLET_ARM)
-        || step?.[0] !== rate || step?.[1] !== seconds) throw new Error('invalid_redis_wallet_cohort');
+        || !Number.isInteger(index) || step?.[0] !== rate || step?.[1] !== seconds
+        || rate * seconds >= cohortStride) throw new Error('invalid_redis_wallet_cohort');
     return [first, rate, seconds];
   }
   if (env.WALLET_CEILING === 'true') {
@@ -105,14 +122,14 @@ function traffic(seconds, now = () => performance.now()) {
   };
 }
 
-async function delivered(template, key, token, written, arm, clock, send = request, pause = wait) {
+async function delivered(template, key, token, written, arm, clock, send = request, pause = wait, env = process.env) {
   const invoke = query => {
     clock.record(query);
     return query ? send(token, getPath(template), 'GET', key, null, clock.headers)
-      : send(token, postPath(template), 'POST', key, null, clock.headers, written);
+      : send(token, postPath(template, env), 'POST', key, null, clock.headers, written);
   };
   const deadline = clock.clock() + 4500;
-  const paired = process.env.WALLET_REDIS_PAIR === 'true';
+  const paired = env.WALLET_REDIS_PAIR === 'true';
   const unknown = value => value == null || value.state === 'UNKNOWN' && value.claimId == null && value.userCouponId == null;
   let receipt = await invoke(false);
   let original = paired && unknown(receipt) ? null : receiptId(receipt);
@@ -150,29 +167,39 @@ function directPost(token, path, key, written, clock, send = request, options = 
   });
 }
 
-async function measure(args, arm) {
-  const [first, rate, seconds] = cohort(args);
-  const { template } = await setup(first, rate * seconds, seconds, true, false, arm === 'redis');
-  const target = fixedRate(process.env);
-  const storage = target ? 'buffer' : 'array';
-  const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
+async function measure(args, arm, env = process.env, deps = {}) {
+  const [first, rate, seconds] = cohort(args, env);
+  const create = deps.setup ?? setup;
+  const sign = deps.credential ?? credential;
+  const prepare = deps.prepareBuyers ?? prepareBuyers;
+  const runDrive = deps.drive ?? drive;
+  const sendRequest = deps.request ?? request;
+  const openPool = deps.preloadedPool ?? preloadedPool;
+  const pause = deps.pause ?? wait;
+  const gc = deps.gc ?? global.gc;
+  const { template } = await create(first, rate * seconds, seconds, true, false, arm === 'redis');
+  const target = fixedRate(env);
+  const scale = redisScaleAllowed(env);
+  const allowedRate = scale ? rate : target;
+  const storage = target || scale ? 'buffer' : 'array';
+  const diagnostics = env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
   let pool;
   try {
     const preparing = performance.now();
-    const take = prepareBuyers(first, rate, seconds, credential, storage, target);
+    const take = prepare(first, rate, seconds, sign, storage, allowedRate);
     if (target && target === rate) {
       close();
-      pool = await preloadedPool(1536);
+      pool = await openPool(1536);
     }
-    if (target) global.gc();
+    if (target) gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);
     const options = pool ? { ...pool.trial(), clearDeadline: true } : directOptions;
-    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, request, options)
-      : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock);
-    const result = await drive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
-      true, 'tick', pool?.free ?? idleSockets, diagnostics, target);
+    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
+      : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, sendRequest, pause, env);
+    const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
+      true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate);
     if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
@@ -256,4 +283,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { postPath, scope, cohort, traffic, delivered, directPost, probe, runSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, directPost, measure, probe, runSession };

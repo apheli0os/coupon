@@ -20,12 +20,14 @@ Allocate(state, k) ==
     THEN [state EXCEPT ![k] = 1 + Cardinality(Granted(state))]
     ELSE state
 
-Commit(a,b) ==
+Commit(a,b,affected) ==
   LET next == Allocate(Allocate(rows,a),b)
       newKeys == Granted(next) \ Granted(rows)
-  IN /\ rows' = next
-     /\ received' = received + Cardinality(newKeys)
-     /\ UNCHANGED <<used, open, replies>>
+  IN IF affected = Cardinality(newKeys)
+     THEN /\ rows' = next
+          /\ received' = received + affected
+          /\ UNCHANGED <<used, open, replies>>
+     ELSE UNCHANGED vars
 Reply(k) ==
   /\ rows[k] # 0 /\ replies' = replies \cup {<<k, rows[k]>>}
   /\ UNCHANGED <<rows, received, open, used>>
@@ -34,7 +36,7 @@ Use(k) ==
   /\ UNCHANGED <<rows, received, open, replies>>
 Close == /\ open /\ open' = FALSE /\ UNCHANGED <<rows, received, used, replies>>
 Next ==
-  \/ \E a,b \in Keys : Commit(a,b)
+  \/ \E a,b \in Keys, affected \in 0..2 : Commit(a,b,affected)
   \/ \E k \in Keys : Reply(k) \/ Use(k)
   \/ Close
 Spec == Init /\ [][Next]_vars
@@ -48,5 +50,8 @@ ReceiptIntegrity ==
   /\ \A reply \in replies : rows[reply[1]] = reply[2] /\ reply[2] # 0
   /\ \A k \in Granted(rows) : Allocate(rows,k) = rows
 Permanent == [][(\A k \in Granted(rows) : rows'[k] = rows[k]) /\ (~open => rows' = rows)]_vars
-WalletWritesMatchStockDebit == [][(rows' = rows) <=> (received' = received)]_vars
+WalletWritesMatchStockDebit == [][
+  /\ ((rows' = rows) <=> (received' = received))
+  /\ received' = received + Cardinality(Granted(rows') \ Granted(rows))
+]_vars
 ====

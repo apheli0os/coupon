@@ -28,6 +28,15 @@ FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
 REDIS_PAIR_SUITES = ('component-redis-wallet', 'component-redis-wallet-reverse')
 REDIS_PAIR_PLAN = (('warmup', 10, 15), ('probe', 50, 30), ('probe', 100, 30))
+REDIS_SCALE_ARMS = {
+    'component-redis-scale': ('redis', 'direct'),
+    'component-redis-scale-reverse': ('direct', 'redis'),
+    'component-redis-width': ('redis24', 'redis'),
+    'component-redis-width-reverse': ('redis', 'redis24'),
+}
+REDIS_SCALE_PLAN = (('warmup', 100, 15), ('probe', 600, 30), ('probe', 1000, 30), ('probe', 2000, 30),
+                    ('probe', 3000, 30), ('probe', 4000, 30), ('probe', 6000, 30), ('probe', 8000, 30),
+                    ('probe', 10000, 15))
 CEILING_SUITE = 'component-wallet-ceiling'
 AUTH_ARMS = ('waiting', 'plain')
 AUTH_SUITES = ('component-wallet-auth', 'component-wallet-auth-reverse')
@@ -49,9 +58,10 @@ def burst_rate():
 
 
 def wallet_plan(steady, ceiling):
-    if os.environ.get('SUITE') in REDIS_PAIR_SUITES:
+    suite = os.environ.get('SUITE')
+    if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
-        return REDIS_PAIR_PLAN
+        return REDIS_SCALE_PLAN if suite in REDIS_SCALE_ARMS else REDIS_PAIR_PLAN
     rate = burst_rate()
     if rate is not None:
         require(steady and ceiling, 'Fixed rate requires the isolated direct listener')
@@ -134,6 +144,9 @@ def burst_report(data):
 
 def selected_arms():
     suite = os.environ.get('SUITE')
+    if suite in REDIS_SCALE_ARMS:
+        require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Redis ceiling requires a manual workflow')
+        return REDIS_SCALE_ARMS[suite]
     if suite in REDIS_PAIR_SUITES:
         require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Redis pair requires a manual workflow')
         return ('redis', 'direct') if suite == REDIS_PAIR_SUITES[0] else ('direct', 'redis')
@@ -300,10 +313,9 @@ def verify_measurements(row, direct, redis_wallet=False):
     if redis_wallet:
         require(not any(delta[k] for k in ('fetch_records', 'delivery_sum', 'ledger_inserts', 'dispatch_created',
                                           'dispatch_decoded', 'publisher_queued', 'publisher_inline'))
-                and delta['redis_wallet_verified_rows'] >= n
-                and (not n or 0 < delta['redis_wallet_commits'] <= delta['redis_wallet_verified_rows']),
-                'Redis stage used legacy delivery or lacks verified wallet commits')
-        row['additional_verifications'] = delta['redis_wallet_verified_rows'] - n
+                and delta['redis_wallet_inserted_rows'] == n
+                and (not n or 0 < delta['redis_wallet_commits'] <= n),
+                'Redis stage used legacy delivery or wallet insert counts differ from audited rows')
     elif direct:
         require(not row['pending'] and not row['polls'] and delta['direct_rows'] == n
                 and not delta['direct_eviction_failures'] and 0 <= delta['direct_batches'] <= n
@@ -324,6 +336,8 @@ def verify_measurements(row, direct, redis_wallet=False):
     commits = statements.get('mall_coupon:COMMIT:other', {}).get('count', 0)
     require(not n or min(inserts, commits) > 0, 'Missing tracked wallet SQL')
     row.update(commits=commits, wallet_inserts=inserts,
+               wallet_selects=statements.get('mall_coupon:SELECT:user_coupon', {}).get('count', 0),
+               template_selects=statements.get('mall_coupon:SELECT:coupon_template', {}).get('count', 0),
                tracked_sql=sum(t['count'] for t in statements.values()),
                commits_per_1000=round(1000 * commits / n, 3) if n else None)
 
@@ -383,17 +397,18 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Wallet auth requires its assigned isolated stack')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
-        self.redis_wallet = arm == 'redis'
+        self.redis_wallet = arm in ('redis', 'redis24')
         self.redis_pair = 'redis' in arms
+        self.redis_scale = os.environ.get('SUITE') in REDIS_SCALE_ARMS
         self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
-        target = REDIS_PAIR_PLAN[-1][1] if self.redis_pair else self.burst or (4000 if self.ceiling else 1600)
+        target = wallet_plan(False, False)[-1][1] if self.redis_pair else self.burst or (4000 if self.ceiling else 1600)
         self.data.update(arm=arm, variant='wallet-' + ('direct' if arm == 'ceiling' else arm), await_delivery=True,
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=target, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
+                         issuer_target=target, linger_ms=12, batch_wake_size=24 if arm == 'redis24' else 8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -437,7 +452,7 @@ class WalletTrial(issuer.ThreadExperiment):
             else:
                 require(metric is None, 'Direct wallet active in async control')
         if self.redis_wallet:
-            for key in ('wallet_verified_rows', 'wallet_commits', 'commit_unconfirmed', 'allocation_unknown'):
+            for key in ('wallet_inserted_rows', 'wallet_commits', 'commit_unconfirmed', 'allocation_unknown', 'lookup_unconfirmed'):
                 counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
         return counts
 
@@ -446,6 +461,8 @@ class WalletTrial(issuer.ThreadExperiment):
                                                WALLET_ARM='redis' if self.redis_wallet else 'direct' if self.direct else 'async')
         if self.redis_pair:
             env['WALLET_REDIS_PAIR'] = 'true'
+        if self.redis_scale:
+            env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
         if self.ceiling:
             env['WALLET_CEILING'] = 'true'
         if self.auth:
@@ -645,8 +662,13 @@ def summary(row):
     subset = ('kind', 'rate', 'seconds', 'planned', 'launched', 'observed_delivered', 'wallet_rows',
               'http_qps', 'delivered_tps', 'including_tail_tps', 'delivered_ms', 'scheduled_ms', 'within_500ms',
               'scheduled_within_500ms', 'drain_ms', 'net_backlog', 'pending', 'polls', 'stop', 'failures',
-              'wallet_inserts', 'commits_per_1000', 'tracked_sql', 'qualified')
+              'wallet_inserts', 'wallet_selects', 'template_selects', 'commits_per_1000', 'tracked_sql', 'qualified')
     result = {k: row[k] for k in subset}
+    result.update(peak=row['peak'], delay_ms=row['delay_ms'], stop_at=row['stop_at'], client_cpu_cores=row['client_cpu_cores'],
+                  durable_without_response=row['durable_without_response'], elapsed_ms=row['elapsed_ms'],
+                  delivered_before_stop=row['delivered_before_stop'],
+                  cores=row['cores'], sustained_growth=row['sustained_growth'], writes_past_end=row['writes']['past_end'],
+                  db_commit_ms=row['sql'].get('mall_coupon:COMMIT:other', {}).get('mean_ms'))
     result.update(admission_summary(row, False))
     if 'client_connections' in row:
         result['client_connections'] = row['client_connections']
@@ -655,10 +677,10 @@ def summary(row):
                       **{k: row['delta'][k] for k in ('auth_checks', 'jwt_checks', 'auth_keys', 'auth_calls')})
     result['row_lock_ms'] = row['delta']['Innodb_row_lock_time']
     if 'redis_grants' in row:
-        for key in ('redis_remaining', 'redis_grants', 'pending_grants', 'durable_without_response',
-                    'recovery_drain_ms', 'additional_verifications'):
+        for key in ('redis_remaining', 'redis_grants', 'pending_grants', 'recovery_drain_ms'):
             result[key] = row[key]
-        for key in ('redis_allocation_unknown', 'redis_commit_unconfirmed'):
+        for key in ('redis_allocation_unknown', 'redis_commit_unconfirmed', 'redis_lookup_unconfirmed',
+                    'redis_wallet_inserted_rows', 'redis_wallet_commits'):
             result[key] = row['delta'][key]
     return result
 
@@ -680,7 +702,7 @@ def verify_arm(data, arm):
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
             and data['receipt_clock'] == 'client_delivered' and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
-                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 8, 75, claims.WIDE_CLIENT),
+                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm == 'redis24' else 8, 75, claims.WIDE_CLIENT),
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
@@ -690,7 +712,7 @@ def verify_arm(data, arm):
     durability = data['durability']
     redis_pair = 'redis' in selected_arms()
     if redis_pair:
-        require(data['issuer_target'] == REDIS_PAIR_PLAN[-1][1], 'Unexpected Redis comparison target')
+        require(data['issuer_target'] == wallet_plan(False, False)[-1][1], 'Unexpected Redis comparison target')
     require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4)
             and durability['redis'] == ('AOF always' if redis_pair else 'AOF everysec')
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
@@ -702,12 +724,14 @@ def verify_arm(data, arm):
     require(0 < len(rows) <= len(plan), 'Invalid number of cohorts')
     if ceiling and len(rows) < len(plan):
         require(not rows[-1]['qualified'], 'Wallet ceiling stopped before an unqualified cohort')
+    if os.environ.get('SUITE') in REDIS_SCALE_ARMS and len(rows) < len(plan):
+        require(not may_continue(rows[-1]), 'Incomplete wallet ceiling after eligible warmup')
     for index, row in enumerate(rows):
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm != 'async', arm == 'redis')
+        verify_measurements(row, arm != 'async', arm in ('redis', 'redis24'))
         if auth:
             require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
         if ceiling:
@@ -738,16 +762,20 @@ def compare(arms):
         require(tuple(order) == expected, 'Unexpected execution order for wallet fill comparison')
     if suite in AUTH_SUITES:
         require(tuple(order) == selected_arms(), 'Unexpected execution order for wallet auth comparison')
-    if suite in REDIS_PAIR_SUITES:
+    if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(tuple(order) == selected_arms(), 'Unexpected execution order for Redis issuance comparison')
     for field in ('single_host', 'machine', 'cpu_set', 'processors_per_service', 'java', 'application_compilation_flags',
                   'durability', 'issuer_heap', 'issuer_redo_bytes', 'issuer_codec', 'issue_fetch_min_bytes',
                   'issuer_bound_producer_ms', 'revocation_wait_us', 'reconcile_initial_ms', 'partitions',
                   'issue_workers', 'coupon_pool', 'snapshot_mode', 'wallet_arm', 'ledger_arm', 'preflight_mode'):
         require(first[field] == second[field], 'Mismatched comparison field ' + field)
-    return dict(revision=first['revision'], passed=all(a['passed'] for a in arms),
-                order=order,
-                arms={a['arm']: [summary(r) for r in a['stages']] for a in arms})
+    report = dict(revision=first['revision'], passed=all(a['passed'] for a in arms),
+                  order=order, arms={a['arm']: [summary(r) for r in a['stages']] for a in arms})
+    if suite in REDIS_SCALE_ARMS:
+        report['highest_qualified_rate'] = {
+            a['arm']: max((r['rate'] for r in a['stages'] if r['kind'] == 'probe' and r['qualified']), default=None)
+            for a in arms}
+    return report
 
 
 def main(action):
@@ -757,6 +785,14 @@ def main(action):
         report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])
         (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
         print(json.dumps(report), flush=True)
+        if os.environ.get('SUITE') in REDIS_SCALE_ARMS:
+            print('Highest qualified inputs', json.dumps(report['highest_qualified_rate']), flush=True)
+            require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')
+            for stages in report['arms'].values():
+                require(all(not row['failures'] and not row.get('pending_grants') and not row['durable_without_response']
+                            and row['launched'] == row['observed_delivered'] == row['wallet_rows'] for row in stages),
+                        'Ceiling measurement has unresolved delivery or request failure')
+            return
         require(report['passed'], 'Both stacks must sustain the complete target before claiming a comparison')
         return
     with ExitStack() as stack:

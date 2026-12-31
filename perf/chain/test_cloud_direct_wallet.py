@@ -29,6 +29,40 @@ class DirectWalletTest(unittest.TestCase):
             with patch.dict(trial.os.environ, SUITE=suite, GITHUB_EVENT_NAME='pull_request'), self.assertRaises(RuntimeError):
                 trial.wallet_plan(False, False)
 
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_OS='Linux', RUNNER_ENVIRONMENT='github-hosted', GITHUB_ACTIONS='true')
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_redis_ceiling_is_manual_and_compares_one_setting(self, boot, affinity):
+        for suite, arms in [('component-redis-scale', ('redis', 'direct')),
+                            ('component-redis-scale-reverse', ('direct', 'redis')),
+                            ('component-redis-width', ('redis24', 'redis')),
+                            ('component-redis-width-reverse', ('redis', 'redis24'))]:
+            with patch.dict(trial.os.environ, SUITE=suite), ExitStack() as stack:
+                self.assertEqual(arms, trial.selected_arms())
+                plan = trial.wallet_plan(False, False)
+                self.assertEqual([100, 600, 1000, 2000, 3000, 4000, 6000, 8000, 10000], [r for _, r, _ in plan])
+                self.assertEqual([15] + [30] * 7 + [15], [s for _, _, s in plan])
+                self.assertTrue(all(rate * seconds < trial.claims.SLOT_STRIDE for _, rate, seconds in plan))
+                with patch.dict(trial.os.environ, GITHUB_EVENT_NAME='pull_request'), self.assertRaises(RuntimeError):
+                    trial.wallet_plan(False, False)
+                profiles = []
+                for arm in arms:
+                    runner = trial.WalletTrial(stack, arm)
+                    with patch.object(runner, 'driver_environment', return_value={}):
+                        env = runner.client_environment()
+                    self.assertEqual('true', env['WALLET_REDIS_SCALE'])
+                    self.assertEqual('true', env['WALLET_REDIS_PAIR'])
+                    self.assertEqual('workflow_dispatch', env['GITHUB_EVENT_NAME'])
+                    self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
+                    self.assertEqual(10000, runner.data['issuer_target'])
+                    options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' else '8')
+                    self.assertIn(wake, options)
+                    profiles.append([option for option in options if option != wake])
+                if 'redis24' in arms:
+                    self.assertEqual(*profiles)
+
     def test_redis_conservation_links_grants_wallets_and_reply_ids(self):
         epoch = '1' * 40 + ':' + '2' * 40
         fields = {'epoch': epoch, 'total': '3', 'remaining': '1', 'limit': '1', 'state': 'open',
@@ -288,6 +322,18 @@ class DirectWalletTest(unittest.TestCase):
             row = dict(delta=deltas | counters(10), launched=10, wallet_rows=10, sql=sql,
                        pending=0, polls=0, failures={})
             trial.verify_measurements(row, True)
+            self.assertEqual(0, row['wallet_selects'])
+            redis = dict(row, delta=row['delta'] | dict(accepted=0, delivered=0, redis_wallet_inserted_rows=10,
+                                                         redis_wallet_commits=1))
+            trial.verify_measurements(redis, True, True)
+            self.assertEqual(0, redis['wallet_selects'])
+            redis['sql'] = sql | {'mall_coupon:SELECT:user_coupon': {'count': 2}}
+            trial.verify_measurements(redis, True, True)
+            self.assertEqual(2, redis['wallet_selects'])
+            for count in (9, 11):
+                redis['delta']['redis_wallet_inserted_rows'] = count
+                with self.assertRaisesRegex(RuntimeError, 'wallet insert counts'):
+                    trial.verify_measurements(redis, True, True)
             for other in (20, 9, 0):
                 row['delta'].update(counters(other))
                 with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):

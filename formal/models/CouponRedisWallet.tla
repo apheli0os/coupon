@@ -57,16 +57,26 @@ ReachDeadline(k) ==
   /\ state[k] \in {"fresh", "due"}
   /\ Move(k, IF state[k] = "fresh" THEN "elapsedFresh" ELSE "elapsedDue")
 
-Persist(S) ==
-  /\ \A k \in S : state[k] \in ({"fresh", "due"} \cup Committed)
-  /\ state' = [k \in Keys |-> IF k \in S /\ state[k] \notin Committed THEN "wallet" ELSE state[k]]
-  /\ UNCHANGED <<ids, remaining, phase, trusted>>
+InsertResult(writes, affected) ==
+  IF affected = Cardinality(writes) /\ (\A k \in writes : state[k] \in {"fresh", "due"})
+  THEN [k \in Keys |-> IF k \in writes THEN "wallet" ELSE state[k]]
+  ELSE state
+
+Persist(S, skipLookup) ==
+  LET existing == {k \in (S \ skipLookup) : state[k] \in Committed}
+      writes == S \ existing
+      missing == {k \in writes : state[k] \in {"fresh", "due"}}
+  IN /\ S \subseteq Funded(ids)
+     /\ \/ state' = InsertResult(writes, Cardinality(missing))
+        \/ /\ missing # writes
+           /\ state' = InsertResult(missing, Cardinality(missing))
+     /\ UNCHANGED <<ids, remaining, phase, trusted>>
 
 Recover(k) ==
-  \/ /\ state[k] = "due" /\ Persist({k})
+  \/ /\ state[k] = "due" /\ Persist({k}, {})
   \/ /\ state[k] = "elapsedDue" /\ Move(k, "exception")
 
-Expedite(k) == Persist({k})
+Expedite(k) == Persist({k}, {k})
 Use(k) == /\ state[k] = "wallet" /\ Move(k, "used")
 
 IdentityChange(kept) ==
@@ -76,7 +86,7 @@ IdentityChange(kept) ==
   /\ UNCHANGED <<ids, remaining, phase>>
 
 Next ==
-  \/ \E a,b \in Keys : Batch(a,b) \/ Persist({a,b})
+  \/ \E a,b \in Keys : Batch(a,b) \/ (\E direct \in SUBSET {a,b} : Persist({a,b}, direct))
   \/ \E k \in Keys : Schedule(k) \/ ReachDeadline(k) \/ Recover(k) \/ Expedite(k) \/ Use(k)
   \/ Publish \/ Activate \/ Close
   \/ \E kept \in SUBSET Keys : IdentityChange(kept)
@@ -96,6 +106,13 @@ Accounting ==
   /\ \A b \in 1..2 : Cardinality(Owned(ids, b)) <= Limit
   /\ Funded(ids) = {k \in Keys : state[k] # "empty"}
 
+StrictBatch ==
+  \A a,b \in Keys :
+    LET S == {a,b}
+    IN /\ InsertResult(S, Cardinality(S) - 1) = state
+       /\ ((state[a] \notin {"fresh", "due"} \/ state[b] \notin {"fresh", "due"})
+           => InsertResult(S, Cardinality(S)) = state)
+
 ReceiptIntegrity ==
   \A k \in Keys, buyer \in 1..2 :
     LET receipt == Reply(k, buyer)
@@ -107,6 +124,8 @@ CommitIsPermanent == [][
   /\ \A k \in Funded(ids) : ids'[k] = ids[k]
   /\ \A k \in Keys :
       /\ (state[k] \in Committed => state'[k] \in Committed)
+      /\ (state[k] = "used" => state'[k] = "used")
+      /\ (state'[k] = "wallet" /\ state[k] # "wallet" => state[k] \in {"fresh", "due"})
       /\ (state[k] = "exception" => state'[k] = "exception")
   /\ ((~trusted \/ phase # "open") => ids' = ids)
 ]_vars

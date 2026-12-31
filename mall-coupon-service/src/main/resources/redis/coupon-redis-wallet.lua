@@ -151,7 +151,7 @@ for index = 4, #ARGV, 3 do
             changes[#changes + 1] = grant
             pending[#pending + 1] = tonumber(now) + 2
             pending[#pending + 1] = identity
-            outcomes[#outcomes + 1] = grant
+            outcomes[#outcomes + 1] = 'NEW:' .. grant
         end
     end
 end
