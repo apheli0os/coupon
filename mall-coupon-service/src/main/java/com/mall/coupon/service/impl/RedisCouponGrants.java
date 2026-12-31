@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.mall.common.message.RedisWalletTask;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.domain.entity.CouponTemplate;
@@ -100,7 +101,19 @@ final class RedisCouponGrants {
     }
 
     List<Grant> pending(CouponTemplate template) {
-        var page = execute(template, "scan", List.of());
+        return decode(execute(template, "scan", List.of()));
+    }
+
+    List<Grant> outstanding(CouponTemplate template, List<RedisWalletTask> tasks) {
+        var args = new ArrayList<String>(tasks.size() * 2);
+        for (var task : tasks) {
+            args.add(identity(task.buyer(), task.requestKey()));
+            args.add(Long.toString(task.claimId()));
+        }
+        return decode(execute(template, "tasks", args));
+    }
+
+    private List<Grant> decode(List<String> page) {
         if (page.size() % 2 != 0) {
             throw new IllegalStateException("Redis coupon recovery scan is unconfirmed");
         }

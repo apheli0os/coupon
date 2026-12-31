@@ -3,6 +3,7 @@ package com.mall.coupon.service.impl;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponClaimMessage;
+import com.mall.common.message.RedisWalletTask;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
@@ -17,6 +18,7 @@ import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Profile;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -42,6 +44,7 @@ public final class RedisCouponWallet {
     private final RedisCouponWalletRows rows;
     private final ObjectProvider<CouponDeliverySignals> signals;
     private final MeterRegistry metrics;
+    private RedisWalletKafka kafka;
 
     RedisCouponWallet(CouponTemplateMapper templates, RedisCouponGrants grants, RedisCouponWalletRows rows,
                       ObjectProvider<CouponDeliverySignals> signals, MeterRegistry metrics) {
@@ -50,6 +53,11 @@ public final class RedisCouponWallet {
         this.rows = rows;
         this.signals = signals;
         this.metrics = metrics;
+    }
+
+    @Autowired(required = false)
+    void configureKafka(RedisWalletKafka publisher) {
+        kafka = publisher;
     }
 
     public CouponTemplate selected(long template) {
@@ -109,7 +117,7 @@ public final class RedisCouponWallet {
                 candidates.putIfAbsent(new RequestKey(request.buyer(), request.key()), decision);
             }
         }
-        var resolved = resolve(template, candidates);
+        var resolved = resolve(template, candidates, kafka);
         long unknown = candidates.values().stream().filter(candidate -> candidate.grant() == null).count();
         if (unknown > 0) {
             record("allocation_unknown", (int) unknown);
@@ -196,7 +204,8 @@ public final class RedisCouponWallet {
         return committed;
     }
 
-    private Map<RequestKey, Resolution> resolve(CouponTemplate template, Map<RequestKey, Decision> candidates) {
+    private Map<RequestKey, Resolution> resolve(CouponTemplate template, Map<RequestKey, Decision> candidates,
+                                                RedisWalletKafka publisher) {
         if (candidates.isEmpty()) {
             return Map.of();
         }
@@ -243,10 +252,35 @@ public final class RedisCouponWallet {
         if (!elapsed.isEmpty()) {
             verifyBatch(template, elapsed, resolutions, false);
         }
-        if (!unresolved.isEmpty()) {
+        if (publisher != null) {
+            var fresh = new ArrayList<Grant>();
+            for (var grant : unresolved) {
+                resolutions.put(grant.identity(), Resolution.waiting(grant));
+                if (candidates.get(grant.identity()).action() == WalletAction.INSERT) {
+                    fresh.add(grant);
+                }
+            }
+            if (!fresh.isEmpty()) {
+                publisher.publish(template, fresh);
+            }
+        } else if (!unresolved.isEmpty()) {
             persist(template, unresolved, resolutions, true);
         }
         return resolutions;
+    }
+
+    void consume(CouponTemplate template, List<RedisWalletTask> tasks) {
+        var candidates = new LinkedHashMap<RequestKey, Decision>();
+        for (var grant : grants.outstanding(template, tasks)) {
+            candidates.putIfAbsent(grant.identity(), new Decision(grant, null, WalletAction.INSERT));
+        }
+        var results = resolve(template, candidates, null);
+        record("kafka_replayed_or_stale", tasks.size() - candidates.size());
+        for (var resolution : results.values()) {
+            if (resolution.conflict() || resolution.receipt().state() == CouponClaimReceipt.State.PENDING) {
+                record("kafka_unresolved", 1);
+            }
+        }
     }
 
     private void markExpired(CouponTemplate template, Grant grant) {
@@ -315,9 +349,17 @@ public final class RedisCouponWallet {
         try {
             var template = selected(id);
             if (template != null) {
-                var candidates = new LinkedHashMap<RequestKey, Decision>();
-                grants.pending(template).forEach(grant -> candidates.put(grant.identity(), new Decision(grant, null, WalletAction.LOOKUP)));
-                resolve(template, candidates);
+                var due = grants.pending(template);
+                if (kafka != null) {
+                    if (!due.isEmpty()) {
+                        record("kafka_redrive", due.size());
+                        kafka.publish(template, due);
+                    }
+                } else {
+                    var candidates = new LinkedHashMap<RequestKey, Decision>();
+                    due.forEach(grant -> candidates.put(grant.identity(), new Decision(grant, null, WalletAction.LOOKUP)));
+                    resolve(template, candidates, null);
+                }
             }
         } catch (RuntimeException failure) {
             record("scan_unconfirmed", 1);

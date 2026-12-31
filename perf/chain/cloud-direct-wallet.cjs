@@ -96,6 +96,9 @@ function traffic(seconds, now = () => performance.now()) {
   let start;
   return {
     counts,
+    accepted() {
+      if (now() - start < seconds * 1000) counts.initial_in_window = (counts.initial_in_window || 0) + 1;
+    },
     headers(values) {
       if (Object.hasOwn(values, 'x-ratelimit-remaining')) counts.quota_headers++;
     },
@@ -135,6 +138,7 @@ async function delivered(template, key, token, written, arm, clock, send = reque
   const unknown = value => value == null || value.state === 'UNKNOWN' && value.claimId == null && value.userCouponId == null;
   let receipt = await invoke(false);
   let original = paired && unknown(receipt) ? null : receiptId(receipt);
+  if (original !== null && env.WALLET_KAFKA_PAIR === 'true') clock.accepted();
   if (receipt?.state === 'DELIVERED') return receipt;
   clock.counts.pending++;
   if (arm !== 'async' && !paired) throw new Error('invalid_receipt');
@@ -214,6 +218,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
       result.writes.preparation_ms = Math.round(prepared * 1000) / 1000;
     }
     if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
+    if (env.WALLET_KAFKA_PAIR === 'true') clock.counts.initial_in_window ??= 0;
     return { ...result, template, port, ...clock.counts };
   } finally {
     pool?.dispose();

@@ -18,6 +18,27 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_kafka_dispatch_and_redrive_require_consumption_and_audited_wallets(self):
+        counters = {'redis_' + key: 0 for key in trial.QUEUE_METRICS}
+        row = dict(delta=counters, redis_grants=4, wallet_rows=4)
+        trial.verify_queue(row, False)
+        counters.update(redis_kafka_sent=5, redis_kafka_fetched=5, redis_kafka_deferred=1, redis_kafka_redrive=2)
+        trial.verify_queue(row, True)
+        with self.assertRaises(RuntimeError):
+            trial.verify_queue(row, False)
+        for key in ('sent', 'fetched', 'deferred', 'redrive', 'invalid'):
+            field = 'redis_kafka_' + key
+            with patch.dict(counters, {field: counters[field] + 1}), self.assertRaises(RuntimeError):
+                trial.verify_queue(row, True)
+
+    def test_window_acceptance_excludes_followup_and_late_responses(self):
+        row, driver = frame()
+        driver['initial_in_window'] = 287
+        with patch.dict(trial.os.environ, SUITE='component-wallet-kafka'):
+            trial.summarize(row, driver, 800000000)
+            self.assertEqual(9.567, row['initial_tps'])
+            self.assertEqual(10, row['window_tps'])
+
     def test_both_redis_comparisons_are_manual_and_bounded(self):
         for suite, order in zip(trial.REDIS_PAIR_SUITES, [('redis', 'direct'), ('direct', 'redis')], strict=True):
             with patch.dict(trial.os.environ, SUITE=suite, GITHUB_EVENT_NAME='workflow_dispatch'):
@@ -35,6 +56,8 @@ class DirectWalletTest(unittest.TestCase):
     @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
     def test_redis_ceiling_is_manual_and_compares_one_setting(self, boot, affinity):
         for suite, arms in [('component-redis-scale', ('redis', 'direct')),
+                            ('component-wallet-kafka', ('redis24', 'kafka24')),
+                            ('component-wallet-kafka-reverse', ('kafka24', 'redis24')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
                             ('component-redis-width', ('redis24', 'redis')),
                             ('component-redis-width-reverse', ('redis', 'redis24'))]:
@@ -57,8 +80,12 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
                     self.assertEqual(10000, runner.data['issuer_target'])
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' else '8')
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24') else '8')
                     self.assertIn(wake, options)
+                    switch = '--mall.coupon.redis-wallet.kafka=true'
+                    self.assertEqual(arm == 'kafka24', switch in options)
+                    if arm == 'kafka24':
+                        options.remove(switch)
                     profiles.append([option for option in options if option != wake])
                 if 'redis24' in arms:
                     self.assertEqual(*profiles)

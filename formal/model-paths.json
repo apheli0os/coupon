@@ -142,6 +142,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "message/RedisWalletTask.java": [
+      "CouponRedisWallet"
+    ],
     "pricing/OrderQuoteContext.java": [
       "OrderQuoteContext"
     ],
@@ -325,6 +328,9 @@
       "CouponRedisWallet"
     ],
     "service/impl/RedisCouponGrants.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisWalletKafka.java": [
       "CouponRedisWallet"
     ],
     "service/impl/RedisCouponWallet.java": [

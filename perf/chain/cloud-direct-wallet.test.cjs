@@ -399,6 +399,20 @@ test('pending observations keep the original identity and count GET attempts in 
   assert.deepEqual(stats.counts, { http_bins: [1, 2], post_bins: [1, 0], poll_bins: [0, 2], polls: 2, pending: 1, http_calls: 3, quota_headers: 2 });
 });
 
+test('only first known responses inside the window count as acknowledged requests', async () => {
+  let time = 0;
+  const stats = traffic(1, () => time);
+  const env = { WALLET_KAFKA_PAIR: 'true', WALLET_REDIS_PAIR: 'true' };
+  for (const initial of [pending(), receipt(), null]) {
+    const send = async (_, path, method) => method === 'POST' ? initial : receipt();
+    await delivered('42', 'k', 't', null, 'redis', stats, send, noWait, env);
+  }
+  time = 1000;
+  await delivered('42', 'k', 't', null, 'redis', stats, async () => receipt(), noWait, env);
+  assert.equal(stats.counts.initial_in_window, 2);
+  assert.equal(stats.counts.polls, 2);
+});
+
 test('unconfirmed or inconsistent receipts never become successful completions', async () => {
   for (const invalid of [undefined, {}, receipt('502'), receipt('501', 'UNKNOWN'), { ...receipt(), userCouponId: '9' }]) {
     const stats = traffic(2);

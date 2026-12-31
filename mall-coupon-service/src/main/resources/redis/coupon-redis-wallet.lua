@@ -56,6 +56,19 @@ if action == 'lookup' then
     return {receipt(identity, redis.call('HGET', key, 'g:' .. identity))
         or (epoch == expected and 'ABSENT' or 'UNKNOWN')}
 end
+if action == 'tasks' then
+    local result = {}
+    for i = 4, #ARGV, 2 do
+        local identity = ARGV[i]
+        local grant = redis.call('HGET', key, 'g:' .. identity)
+        if grant and grant:match('^(%d+):') == ARGV[i + 1] and redis.call('ZSCORE', pendingKey, identity)
+                and redis.call('HEXISTS', key, 'x:' .. identity) == 0 then
+            result[#result + 1] = identity
+            result[#result + 1] = grant
+        end
+    end
+    return result
+end
 if action == 'scan' then
     local due = redis.call('ZRANGEBYSCORE', pendingKey, '-inf', now, 'LIMIT', 0, 64)
     local result = {}

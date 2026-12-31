@@ -13,6 +13,7 @@ import com.mall.common.exception.GlobalExceptionHandler;
 import com.mall.common.interceptor.UserContextInterceptor;
 import com.mall.common.message.CouponLockRequest;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.common.message.RedisWalletTask;
 import com.mall.common.metrics.BusinessMetrics;
 import com.mall.common.util.IdGenerator;
 import com.mall.common.util.JwtUtil;
@@ -36,7 +37,9 @@ import com.mall.coupon.service.CouponTemplateAuditService;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.common.TopicPartition;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationContext;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -44,6 +47,9 @@ import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.ConsumerFactory;
+import org.springframework.kafka.core.KafkaAdmin;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -53,6 +59,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
@@ -115,7 +122,7 @@ public final class RedisCouponWalletFixture {
                 context.getBean(CouponMerchantAccess.class), context.getBean(CouponStockOperations.class));
     }
 
-    public void exercise() throws Exception {
+    public void exercise(KafkaTemplate<String, Object> producer) throws Exception {
         jdbc.execute("ALTER TABLE coupon_template ADD COLUMN redis_issue_epoch VARCHAR(81) CHARACTER SET ascii COLLATE ascii_bin NULL");
         try {
             jdbc.execute("""
@@ -126,6 +133,7 @@ public final class RedisCouponWalletFixture {
             try {
                 var wallet = wallet(grants, rows, registry);
                 templates.configureRedisWallet(wallet);
+                verifyKafka(producer, registry);
                 verifyBatches(wallet, registry);
                 verifyCompetingDelivery(wallet, registry);
                 verifyRecovery(wallet, registry);
@@ -138,6 +146,63 @@ public final class RedisCouponWalletFixture {
         } finally {
             jdbc.execute("ALTER TABLE coupon_template DROP COLUMN redis_issue_epoch");
         }
+    }
+
+    private void verifyKafka(KafkaTemplate<String, Object> producer, SimpleMeterRegistry registry) {
+        context.getBean(KafkaAdmin.class).createOrModifyTopics(RedisWalletKafka.redisWalletTopic(1, 1));
+        long id = create(3, 3);
+        templates.publish(id);
+        var wallet = wallet(grants, rows, registry);
+        var template = wallet.selected(id);
+        ObjectProvider<RedisCouponWallet> provider = mock();
+        when(provider.getObject()).thenReturn(wallet);
+        var kafka = new RedisWalletKafka(producer, provider, registry);
+        wallet.configureKafka(mock());
+        var lost = wallet.accept(template, List.of(request(BUYER, "unsent"))).get(0).result().walletReceipt();
+        assertEquals(CouponClaimReceipt.State.PENDING, lost.state());
+        wallet.configureKafka(kafka);
+        makeRecoveryDue(id, "unsent");
+        wallet.recover();
+        var replies = wallet.accept(template, List.of(request(BUYER, "green"), request(BUYER, "regular")));
+        assertAccounts(id, 0);
+        var accelerated = wallet.expedite(template, BUYER, "green", true, message -> assertEquals(id, message.getTemplateId()));
+        assertEquals(replies.get(0).result().walletReceipt().claimId(), accelerated.claimId());
+        assertEquals(CouponClaimReceipt.State.DELIVERED, accelerated.state());
+        var regular = replies.get(1).result().walletReceipt();
+        var original = grants.grant(BUYER, "regular", grants.lookup(template, BUYER, "regular"));
+        rows.persist(template, List.of(original));
+        kafka.onTasks(List.of(new RedisWalletTask(id, BUYER, "unsent", original.id())));
+        assertAccounts(id, 2);
+        var tasks = readTasks(id);
+        kafka.onTasks(tasks);
+        assertEquals(lost.claimId(), wallet.lookup(template, BUYER, "unsent").claimId());
+        assertEquals(regular.claimId(), wallet.lookup(template, BUYER, "regular").claimId());
+        assertEquals(0L, redis.opsForZSet().zCard(hash(id) + ":pending"));
+        assertEquals("0", redis.opsForHash().get(hash(id), "remaining"));
+        new RedisWalletKafka(producer, provider, registry).onTasks(readTasks(id));
+        assertAccounts(id, 3);
+    }
+
+    private List<RedisWalletTask> readTasks(long template) {
+        ConsumerFactory<?, ?> factory = context.getBean(ConsumerFactory.class);
+        var partition = new TopicPartition(RedisWalletKafka.TOPIC, 0);
+        var tasks = new ArrayList<RedisWalletTask>();
+        try (var reader = factory.createConsumer("wallet-replay-it", "wallet-replay", "1")) {
+            reader.assign(List.of(partition));
+            reader.seekToBeginning(List.of(partition));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            while (tasks.size() < 3 && System.nanoTime() < deadline) {
+                for (var record : reader.poll(Duration.ofMillis(250))) {
+                    var task = (RedisWalletTask) record.value();
+                    if (task.templateId() == template) {
+                        assertEquals(Long.toString(BUYER), record.key());
+                        tasks.add(task);
+                    }
+                }
+            }
+        }
+        assertEquals(3, tasks.size());
+        return tasks;
     }
 
     private void verifyBatches(RedisCouponWallet wallet, SimpleMeterRegistry registry) throws Exception {

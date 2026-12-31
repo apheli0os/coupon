@@ -1,8 +1,8 @@
 ---- MODULE CouponRedisWallet ----
 EXTENDS Naturals, FiniteSets, Sequences
 
-VARIABLES ids, state, remaining, phase, trusted
-vars == <<ids, state, remaining, phase, trusted>>
+VARIABLES ids, state, remaining, phase, trusted, async, enqueued
+vars == <<ids, state, remaining, phase, trusted, async, enqueued>>
 
 Keys == 1..4
 Quota == 3
@@ -17,6 +17,7 @@ Init ==
   /\ ids = [k \in Keys |-> 0]
   /\ state = [k \in Keys |-> "empty"]
   /\ remaining = Quota /\ phase = "draft" /\ trusted = TRUE
+  /\ async \in BOOLEAN /\ enqueued = {}
 
 Allocate(sequence, k) ==
   IF phase = "open" /\ trusted /\ sequence[k] = 0
@@ -85,13 +86,34 @@ IdentityChange(kept) ==
   /\ state' = [k \in Keys |-> IF state[k] \in Queued /\ k \notin kept THEN "lost" ELSE state[k]]
   /\ UNCHANGED <<ids, remaining, phase>>
 
-Next ==
-  \/ \E a,b \in Keys : Batch(a,b) \/ (\E direct \in SUBSET {a,b} : Persist({a,b}, direct))
-  \/ \E k \in Keys : Schedule(k) \/ ReachDeadline(k) \/ Recover(k) \/ Expedite(k) \/ Use(k)
+WalletStep ==
+  \/ \E a,b \in Keys : Batch(a,b) \/ (~async /\ (\E direct \in SUBSET {a,b} : Persist({a,b}, direct)))
+  \/ \E k \in Keys : Schedule(k) \/ ReachDeadline(k) \/ Expedite(k) \/ Use(k)
   \/ Publish \/ Activate \/ Close
   \/ \E kept \in SUBSET Keys : IdentityChange(kept)
 
-Spec == Init /\ [][Next]_vars /\ (\A k \in Keys : WF_vars(Schedule(k)) /\ WF_vars(Recover(k)))
+Send(k) ==
+  /\ async /\ state[k] \in Queued
+  /\ enqueued' = enqueued \cup {k}
+  /\ UNCHANGED <<ids, state, remaining, phase, trusted, async>>
+
+Consume(S) ==
+  /\ async /\ S \subseteq enqueued
+  /\ Persist({k \in S : state[k] \in {"fresh", "due"}}, S)
+  /\ UNCHANGED <<async, enqueued>>
+
+ResolveDue(k) ==
+  /\ (~async \/ k \in enqueued)
+  /\ Recover(k)
+  /\ UNCHANGED <<async, enqueued>>
+
+Next ==
+  \/ /\ WalletStep /\ UNCHANGED <<async, enqueued>>
+  \/ \E k \in Keys : Send(k) \/ ResolveDue(k)
+  \/ \E a,b \in Keys : Consume({a,b})
+
+Spec == Init /\ [][Next]_vars
+        /\ (\A k \in Keys : WF_vars(Schedule(k)) /\ WF_vars(Send(k)) /\ WF_vars(ResolveDue(k)))
 
 Reply(k, buyer) ==
   IF buyer # Buyer(k) THEN [id |-> 0, status |-> "unknown"]
@@ -101,6 +123,8 @@ Reply(k, buyer) ==
          [] OTHER -> [id |-> 0, status |-> "unknown"]
 
 Accounting ==
+  /\ enqueued \subseteq Funded(ids)
+  /\ (~async => enqueued = {})
   /\ remaining + Cardinality(Funded(ids)) = Quota
   /\ Cardinality({ids[k] : k \in Funded(ids)}) = Cardinality(Funded(ids))
   /\ \A b \in 1..2 : Cardinality(Owned(ids, b)) <= Limit

@@ -216,7 +216,7 @@ class CouponServiceIntegrationIT {
 
     @Test
     void redisWalletPreservesOriginalGrantsAcrossAmbiguousDelivery() throws Exception {
-        new com.mall.coupon.service.impl.RedisCouponWalletFixture(context).exercise();
+        new com.mall.coupon.service.impl.RedisCouponWalletFixture(context).exercise(kafka);
     }
 
     @Test

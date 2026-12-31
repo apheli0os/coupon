@@ -3,6 +3,7 @@ package com.mall.coupon.service.impl;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.common.exception.BizException;
+import com.mall.common.message.RedisWalletTask;
 import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
@@ -14,11 +15,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.support.SendResult;
 import org.springframework.transaction.TransactionSystemException;
 
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -328,6 +332,89 @@ class RedisCouponWalletTest {
         assertEquals(CouponClaimReceipt.unknown(), replies.get(1).result().walletReceipt());
         verify(rows).lookup(template, keys);
         verifyNoMoreInteractions(rows);
+    }
+
+    @Test
+    void kafkaQueuesOriginalGrantsOnlyAndBatchesDeliveryWithoutLedgerOrWalletReads() {
+        KafkaTemplate<String, Object> producer = mock();
+        ObjectProvider<RedisCouponWallet> provider = mock();
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        when(provider.getObject()).thenReturn(wallet);
+        var kafka = new RedisWalletKafka(producer, provider, meters);
+        wallet.configureKafka(kafka);
+        var requests = List.of(new Request(1, "a", "x"), new Request(1, "a", "y"), new Request(2, "b", "z"));
+        var a = live(1, "a", 101);
+        var b = live(2, "b", 102);
+        var taskA = new RedisWalletTask(51, 1, "a", 101);
+        var taskB = new RedisWalletTask(51, 2, "b", 102);
+        var broker = new CompletableFuture<SendResult<String, Object>>();
+        when(producer.send(RedisWalletKafka.TOPIC, "1", taskA)).thenReturn(broker);
+        when(producer.send(RedisWalletKafka.TOPIC, "2", taskB)).thenReturn(broker);
+        when(grants.allocate(template, requests)).thenReturn(List.of("NEW:101:1", "101:1", "NEW:102:1"));
+        when(grants.grant(1, "a", "101:1")).thenReturn(a);
+        when(grants.grant(2, "b", "102:1")).thenReturn(b);
+        var replies = wallet.accept(template, requests);
+        assertEquals(CouponClaimReceipt.of(101, false), replies.get(0).result().walletReceipt());
+        assertEquals(CouponClaimReceipt.of(101, false), replies.get(1).result().walletReceipt());
+        verify(producer).send(RedisWalletKafka.TOPIC, "1", taskA);
+        verify(producer).send(RedisWalletKafka.TOPIC, "2", taskB);
+        verifyNoMoreInteractions(rows, producer);
+        broker.complete(null);
+        var tasks = List.of(taskA, taskB, taskA);
+        when(grants.outstanding(template, tasks)).thenReturn(List.of(a, b, a)).thenReturn(List.of());
+        kafka.onTasks(tasks);
+        kafka.onTasks(tasks);
+        var order = org.mockito.Mockito.inOrder(rows, grants);
+        order.verify(rows).persist(template, List.of(a, b));
+        order.verify(grants).acknowledge(template, List.of(a, b));
+        verifyNoMoreInteractions(rows);
+        assertEquals(2, metric("kafka_sent"));
+        assertEquals(6, metric("kafka_fetched"));
+        assertEquals(4, metric("kafka_replayed_or_stale"));
+    }
+
+    @Test
+    void kafkaUnavailableRetainsOriginalGrantAndRetryDoesNotBypassQueue() {
+        KafkaTemplate<String, Object> producer = mock();
+        var kafka = new RedisWalletKafka(producer, mock(), meters);
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        wallet.configureKafka(kafka);
+        var a = live(1, "a", 101);
+        var task = new RedisWalletTask(51, 1, "a", 101);
+        var requests = List.of(new Request(1, "a", "x"));
+        when(producer.send(RedisWalletKafka.TOPIC, "1", task)).thenThrow(new IllegalStateException())
+                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException()));
+        when(grants.allocate(template, requests)).thenReturn(List.of("NEW:101:1")).thenReturn(List.of("101:1"));
+        when(grants.grant(1, "a", "101:1")).thenReturn(a);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            assertEquals(CouponClaimReceipt.of(101, false), wallet.accept(template, requests).get(0).result().walletReceipt());
+        }
+        verify(producer).send(RedisWalletKafka.TOPIC, "1", task);
+        verify(rows).lookup(template, List.of(a.identity()));
+        verifyNoMoreInteractions(rows);
+        kafka.publish(template, List.of(a));
+        assertEquals(2, metric("kafka_deferred"));
+        verify(grants, never()).acknowledge(any(), anyList());
+    }
+
+    @Test
+    void kafkaCannotMintFromAnUnknownTemplateOrAnUnmatchedGrant() {
+        ObjectProvider<RedisCouponWallet> provider = mock();
+        var wallet = mock(RedisCouponWallet.class);
+        when(provider.getObject()).thenReturn(wallet);
+        var kafka = new RedisWalletKafka(mock(), provider, meters);
+        var valid = new RedisWalletTask(51, 1, "a", 101);
+        when(wallet.selected(51)).thenReturn(template);
+        kafka.onTasks(List.of(new RedisWalletTask(99, 2, "b", 102), new RedisWalletTask(51, 1, "", 103), valid));
+        verify(wallet).consume(template, List.of(valid));
+        assertEquals(2, metric("kafka_invalid"));
+        var topic = RedisWalletKafka.redisWalletTopic(8, 3);
+        assertEquals(8, topic.numPartitions());
+        assertEquals(3, topic.replicationFactor());
+    }
+
+    private double metric(String operation) {
+        return meters.get("mall.coupon.redis.wallet").tag("operation", operation).counter().count();
     }
 
     private static Grant live(long buyer, String key, long id) {

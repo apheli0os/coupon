@@ -33,9 +33,17 @@ SCHEDULE_ARMS = {
     'component-redis-explore-reverse': ('explore24', 'redis24'),
 }
 SCHEDULE_PLAN = (('warmup', 100, 15), ('probe', 4000, 30))
-REDIS_ARMS = ('redis', 'redis24', 'explore24')
+KAFKA_ARMS = {
+    'component-wallet-kafka': ('redis24', 'kafka24'),
+    'component-wallet-kafka-reverse': ('kafka24', 'redis24'),
+}
+REDIS_ARMS = ('redis', 'redis24', 'explore24', 'kafka24')
+WAKE_24 = ('redis24', 'explore24', 'kafka24')
+QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
+                 'kafka_replayed_or_stale', 'kafka_unresolved')
 REDIS_SCALE_ARMS = {
     **SCHEDULE_ARMS,
+    **KAFKA_ARMS,
     'component-redis-scale': ('redis', 'direct'),
     'component-redis-scale-reverse': ('direct', 'redis'),
     'component-redis-width': ('redis24', 'redis'),
@@ -69,6 +77,9 @@ def wallet_plan(steady, ceiling):
     if suite in SCHEDULE_ARMS:
         require(not steady and not ceiling and selected_arms() == SCHEDULE_ARMS[suite], 'Unexpected schedule comparison')
         return SCHEDULE_PLAN
+    if suite in KAFKA_ARMS:
+        require(not steady and not ceiling and selected_arms() == KAFKA_ARMS[suite], 'Unexpected Kafka comparison')
+        return REDIS_SCALE_PLAN
     if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
         return REDIS_SCALE_PLAN if suite in REDIS_SCALE_ARMS else REDIS_PAIR_PLAN
@@ -240,6 +251,11 @@ def summarize(row, driver, first):
                including_tail_tps=round(sent * 1000 / elapsed, 3) if complete else None)
     row.update({k: driver[k] for k in ('pending', 'polls', 'http_calls', 'peak', 'delay_ms', 'stop',
                                       'stop_at', 'failures', 'client_cpu_cores')})
+    if os.environ.get('SUITE') in KAFKA_ARMS:
+        initial = driver['initial_in_window']
+        require(type(initial) is int and 0 <= initial <= sent, 'Unexpected initial receipt count')
+        row.update(initial_in_window=initial, initial_tps=round(initial / seconds, 3) if complete else None,
+                   window_tps=round(sum(t['delivered'] for t in timeline[:seconds]) / seconds, 3) if complete else None)
     return recipients
 
 
@@ -345,6 +361,18 @@ def verify_auth(delta, lo, hi):
 
 def verify_probe_auth(delta, direct):
     verify_auth(delta, 28, 28 if direct else 32)
+
+
+def verify_queue(row, enabled):
+    counters = {key: row['delta']['redis_' + key] for key in QUEUE_METRICS}
+    require(all(v >= 0 and float(v).is_integer() for v in counters.values()), 'Invalid Kafka counters')
+    if not enabled:
+        require(not any(counters.values()), 'Synchronous control dispatched Kafka tasks')
+        return
+    require(not counters['kafka_invalid'] and counters['kafka_sent'] == counters['kafka_fetched']
+            and counters['kafka_fetched'] >= row['wallet_rows']
+            and counters['kafka_sent'] + counters['kafka_deferred'] == row['redis_grants'] + counters['kafka_redrive'],
+            'Unreconciled Kafka dispatch, replay or recovery')
 
 
 def verify_measurements(row, direct, redis_wallet=False):
@@ -459,7 +487,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=target, linger_ms=12, batch_wake_size=24 if arm in ('redis24', 'explore24') else 8, revocation_wait_us=1000,
+                         issuer_target=target, linger_ms=12, batch_wake_size=24 if arm in WAKE_24 else 8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -483,6 +511,8 @@ class WalletTrial(issuer.ThreadExperiment):
             if self.direct:
                 trial = 'redis-wallet-trial' if self.redis_wallet else 'direct-wallet-trial'
                 options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,' + trial
+                if self.data['arm'] == 'kafka24':
+                    options.append('--mall.coupon.redis-wallet.kafka=true')
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -505,6 +535,9 @@ class WalletTrial(issuer.ThreadExperiment):
         if self.redis_wallet:
             for key in ('wallet_inserted_rows', 'wallet_commits', 'commit_unconfirmed', 'allocation_unknown', 'lookup_unconfirmed'):
                 counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
+            if os.environ.get('SUITE') in KAFKA_ARMS:
+                for key in QUEUE_METRICS:
+                    counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
         return counts
 
     def client_environment(self):
@@ -512,6 +545,8 @@ class WalletTrial(issuer.ThreadExperiment):
                                                WALLET_ARM='redis' if self.redis_wallet else 'direct' if self.direct else 'async')
         if self.redis_pair:
             env['WALLET_REDIS_PAIR'] = 'true'
+        if os.environ.get('SUITE') in KAFKA_ARMS:
+            env['WALLET_KAFKA_PAIR'] = 'true'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -617,6 +652,10 @@ class WalletTrial(issuer.ThreadExperiment):
                     if token is not None}
         require(set(expected) == {issuer.REVOCATION_FIRST + j for j in range(16) if j % 4 in (0, 3)},
                 'Revoked token was accepted or active buyer was rejected')
+        if self.data['arm'] == 'kafka24':
+            self.drain_redis_wallet(identity(revoked['template']))
+            self.data['queue_assignment'] = lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'),
+                                                            'coupon-wallet-grant-v1-group')
         tokens = self.verify_template(revoked['template'], 16, expected, issuer.REVOCATION_FIRST, 16)
         after = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
         delta = {k: v - before[k] for k, v in after.items()}
@@ -665,6 +704,8 @@ class WalletTrial(issuer.ThreadExperiment):
         row['sql'] = profile.statement_delta(queries, final)
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_measurements(row, self.direct, self.redis_wallet)
+        if os.environ.get('SUITE') in KAFKA_ARMS:
+            verify_queue(row, self.data['arm'] == 'kafka24')
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -730,6 +771,9 @@ def summary(row):
     result.update(admission_summary(row, False))
     if 'observation' in row:
         result['observation'] = row['observation']
+    if 'initial_in_window' in row:
+        result.update(initial_in_window=row['initial_in_window'], initial_tps=row['initial_tps'],
+                      window_tps=row['window_tps'], queue={k: row['delta']['redis_' + k] for k in QUEUE_METRICS})
     if 'client_connections' in row:
         result['client_connections'] = row['client_connections']
     if 'client_diagnostics' in row['writes']:
@@ -770,7 +814,7 @@ def verify_arm(data, arm):
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
             and data['receipt_clock'] == 'client_delivered' and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
-                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in ('redis24', 'explore24') else 8, 75, claims.WIDE_CLIENT),
+                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in WAKE_24 else 8, 75, claims.WIDE_CLIENT),
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
@@ -800,6 +844,15 @@ def verify_arm(data, arm):
                 and (index + 1 == len(rows) or may_continue(row)),
                 'Unverified, malformed or extra measurement after pressure')
         verify_measurements(row, arm != 'async', arm in REDIS_ARMS)
+        if os.environ.get('SUITE') in KAFKA_ARMS:
+            if arm == 'kafka24':
+                require(data['queue_assignment'] == [4, 4], 'Missing Kafka delivery consumers')
+            verify_queue(row, arm == 'kafka24')
+            complete = row['planned'] == row['launched'] and not row['stop'] and not row['failures']
+            observed = sum(t['delivered'] for t in row['timeline'][:row['seconds']])
+            require(0 <= row['initial_in_window'] <= row['launched']
+                    and row['initial_tps'] == (round(row['initial_in_window'] / row['seconds'], 3) if complete else None)
+                    and row['window_tps'] == (round(observed / row['seconds'], 3) if complete else None), 'Invalid window rates')
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
         else:

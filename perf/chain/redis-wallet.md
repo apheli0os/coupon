@@ -1,5 +1,15 @@
 # Redis 裁决领券对照试验
 
+## 异步交付对照
+
+手动选择 `component-wallet-kafka` 或 `component-wallet-kafka-reverse`。两边均使用 Redis 裁决、64 张上限、24 张唤醒、同一等待回执接口和相同的持久化设置。只在 kafka24 组配置 `mall.coupon.redis-wallet.kafka=true`。redis24 仍为同步直发。原 MySQL 对照 direct 继续独立可用。上述开关仅在隔离的 redis-wallet-trial 环境生效，不修改默认配置或存量库。
+
+新请求完成 Redis 分配后，生产者按买家分区，向 `coupon-wallet-grant-v1` 异步发送原键和券号。已获配但尚未交付的业务状态为 PENDING。等待回执接口可以在短时间内收到提交信号后直接返回 DELIVERED。首次 HTTP 返回原号的窗口速度包含这段等待，不能据此推算纯 Redis 的吞吐。最终到账另按客户端收到可验证的成功结果计时，未发满的窗口不报告完整吞吐。
+
+消费者按模板分组，一次脚本读取本批仍在等待的原授权，跳过已清理、错号和无获配的请求。只在 MySQL 提交后清理等待索引。提交前重放与加急竞争沿用相同唯一键以及冲突查证。消费位点可以越过单笔未决项，原 Redis 索引保留到提交确认或确定过期。发送失败、提交结果不明、进程中断由同一索引到期后重新投递，故障恢复依赖获配记录、索引和消息服务可恢复。恢复扫描以每模板每次 64 条为限。未对持续故障下的排空速度作保证。
+
+验证时检查两个消费者各持有四个分区，计数包含正常发送、补发、消费及未决项。原发券主题、SQL 配额及签发流水应保持空闲。演练覆盖发送前中断、先行加急、提交后未清索引、重读同一分区的历史记录。回退时先停止新名额分配，待现有消息和待交付记录核平后关闭试验栈。不得清除 Redis 或将剩余额度重建到 SQL。
+
 在免费 GitHub 托管 Ubuntu 标准机上，手动选择 Checkout performance 工作流的 `component-redis-wallet`。`component-redis-wallet-reverse` 以相反次序运行。两组依次使用同一台机器和各自独立的 MySQL、Redis、Kafka 与服务进程。现有 `component-direct-wallet` 试验沿用原数据和步骤。
 
 ## 活动选择与到账
