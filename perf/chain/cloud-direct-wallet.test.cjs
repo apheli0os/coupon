@@ -67,6 +67,30 @@ test('Redis scale cohorts require manual dispatch, matching pair arm, stride ord
   }
 });
 
+test('only a manually paired Redis target can opt into exploration and warmup stays strict', async () => {
+  for (const policy of ['strict', 'explore']) {
+    const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
+      GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_SCHEDULE: policy };
+    const lines = ['800000000 100 15', '800300000 4000 30'];
+    const observed = [];
+    const run = (args, arm, scope) => measure(args, arm, scope, {
+      setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => {},
+      clientDiagnostics: () => ({ prepared() {}, close() {} }),
+      drive: async (...args) => {
+        observed.push(args.at(-1));
+        return { samples: [], writes: {}, stop: '', failures: {} };
+      }
+    });
+    await runRedisScaleSession(lines, noWait, env, run, () => 0);
+    assert.deepEqual(observed, [false, policy === 'explore']);
+    assert.throws(() => cohort(['800300000', '600', '30'], env));
+    for (const invalid of [{ WALLET_ARM: 'direct' }, { WALLET_SCHEDULE: 'other' },
+      { GITHUB_EVENT_NAME: 'push' }, { WALLET_REDIS_SCALE: undefined }]) {
+      assert.throws(() => cohort(['800300000', '4000', '30'], { ...env, ...invalid }));
+    }
+  }
+});
+
 test('Redis scale measure uses buffer storage, gc, diagnostics, directOptions, tailSpinMs and delivered without burst paths', async () => {
   const base = { GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true' };
   const cases = [

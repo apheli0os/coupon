@@ -466,6 +466,56 @@ test('queued socket handoffs get a turn before polling unrelated responses', asy
   }
 });
 
+test('a lagging exploration resets its pacing without backfilling the missed burst', async () => {
+  for (const explore of [false, true]) {
+    let clock = 0;
+    const row = await drive(first, 10, 15, '123', async (buyer, path, key, written) => {
+      written(true);
+      if (buyer === first) clock = 450;
+      return accepted(buyer);
+    }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+    true, 'tick', () => 8, null, 10, 1.5, explore);
+    assert.equal(row.delay_ms, 350);
+    if (!explore) {
+      assert.equal(row.samples.length, 1);
+      assert.equal(row.stop_at.reason, 'late');
+      assert.equal(row.writes.exploration, undefined);
+      continue;
+    }
+    assert.deepEqual(row.samples.slice(0, 4).map(s => s[1]), [0, 450, 550, 650]);
+    assert.equal(row.stop_at.reason, 'window_end');
+    assert.equal(row.stop_at.remaining, 3);
+    assert.equal(row.writes.exploration.late_resets, 1);
+    assert.equal(row.writes.exploration.offset_ms, 350);
+    assert.equal(row.writes.observed, 147);
+    assert.equal(row.writes.early + row.writes.past_end, 0);
+  }
+});
+
+test('exploration waits at the in-flight limit, resumes on completion, and stops on an error', async () => {
+  let clock = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const row = await drive(first, 200, 15, '123', async (buyer, path, key, written) => {
+    written(true);
+    if (buyer < first + 1536) {
+      if (buyer === first + 1535) setImmediate(() => { clock += 30; release(); });
+      await gate;
+    } else {
+      throw new Error('network');
+    }
+    return accepted(buyer);
+  }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+  true, 'tick', () => 8, null, 200, 1.5, true);
+  assert.equal(row.peak, 1536);
+  assert.equal(row.writes.exploration.capacity_waits, 1);
+  assert.equal(row.writes.exploration.capacity_wait_ms, 30);
+  assert.equal(row.writes.exploration.offset_ms, 30);
+  assert.equal(row.stop, 'request_failed');
+  assert.ok(row.failures.network > 0);
+  assert.ok(row.samples.length >= 1537 && row.samples.length < 3000);
+});
+
 test('an on-time call with a late socket write never qualifies', async () => {
   let clock = 0;
   const result = await drive(first, 10, 15, '123', async (buyer, path, key, flush) => {

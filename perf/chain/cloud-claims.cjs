@@ -206,10 +206,14 @@ async function yieldAtBoundary(due, precise, poll, spin = false) {
 }
 
 async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary,
-                     wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5) {
+                     wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5,
+                     explore = false) {
   validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
+  if (explore && !fixedProbe) throw new Error('invalid_exploration');
+  let shifted = 0;
+  let resume;
   let consecutive = 0;
   const limit = wide ? 1536 : 256;
   const ids = Array.isArray(template) ? template : [template];
@@ -236,6 +240,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const end = start + seconds * 1000;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
+  if (explore) writes.exploration = { late_resets: 0, capacity_waits: 0, capacity_wait_ms: 0, offset_ms: 0 };
   const connection = () => ({ count: 0, total_write_us: 0, max_write_us: 0, over_100ms: 0 });
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
@@ -264,7 +269,8 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     return micros;
   }
   for (let index = 0; index < rate * seconds && !stop; index++) {
-    const due = start + index * 1000 / rate;
+    const planned = start + index * 1000 / rate;
+    const due = Math.min(end, planned + shifted);
     let tick = now();
     if (fixedProbe && consecutive >= 16 && tick >= due && end - tick > 10 && tick - due <= 100 && pending.size < limit) {
       await yieldLoop();
@@ -301,19 +307,33 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       tick = now();
     }
     if (stop) break;
+    const blocked = explore && pending.size >= limit && now() < end;
+    if (blocked) {
+      const waiting = now();
+      writes.exploration.capacity_waits++;
+      await new Promise(resolve => { resume = resolve; });
+      writes.exploration.capacity_wait_ms += now() - waiting;
+      if (stop) break;
+    }
     const sent = now() - start;
-    delay = Math.max(delay, sent - index * 1000 / rate);
-    if (delay > 100 || pending.size >= limit || sent >= seconds * 1000) {
-      stop = pending.size >= limit ? 'inflight' : 'scheduler';
-      stopAt = { reason: stop === 'inflight' ? stop : delay > 100 ? 'late' : 'window_end',
-        due_ms: due - start, observed_ms: sent, remaining: rate * seconds - index };
+    const lag = sent - index * 1000 / rate;
+    delay = Math.max(delay, lag);
+    if ((!explore && delay > 100) || pending.size >= limit || sent >= seconds * 1000) {
+      stop = !explore && pending.size >= limit ? 'inflight' : 'scheduler';
+      stopAt = { reason: stop === 'inflight' ? stop : !explore && delay > 100 ? 'late' : 'window_end',
+        due_ms: planned - start, observed_ms: sent, remaining: rate * seconds - index };
       break;
+    }
+    if (explore && (blocked || lag - shifted > 100)) {
+      if (lag - shifted > 100) writes.exploration.late_resets++;
+      shifted = Math.max(shifted, lag);
+      writes.exploration.offset_ms = shifted;
     }
     const user = first + index;
     sends[index] = sent;
     launched++;
     consecutive++;
-    const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
+    const observeWrite = pacing ? reused => observedWrite(planned, sent, reused) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
@@ -337,7 +357,13 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     }).then(claim => {
       completions[index] = now() - start;
       receipts[index] = claim;
-    }).finally(() => pending.delete(job));
+    }).finally(() => {
+      pending.delete(job);
+      if (resume) {
+        resume();
+        resume = undefined;
+      }
+    });
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }

@@ -28,7 +28,14 @@ FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
 REDIS_PAIR_SUITES = ('component-redis-wallet', 'component-redis-wallet-reverse')
 REDIS_PAIR_PLAN = (('warmup', 10, 15), ('probe', 50, 30), ('probe', 100, 30))
+SCHEDULE_ARMS = {
+    'component-redis-explore': ('redis24', 'explore24'),
+    'component-redis-explore-reverse': ('explore24', 'redis24'),
+}
+SCHEDULE_PLAN = (('warmup', 100, 15), ('probe', 4000, 30))
+REDIS_ARMS = ('redis', 'redis24', 'explore24')
 REDIS_SCALE_ARMS = {
+    **SCHEDULE_ARMS,
     'component-redis-scale': ('redis', 'direct'),
     'component-redis-scale-reverse': ('direct', 'redis'),
     'component-redis-width': ('redis24', 'redis'),
@@ -59,6 +66,9 @@ def burst_rate():
 
 def wallet_plan(steady, ceiling):
     suite = os.environ.get('SUITE')
+    if suite in SCHEDULE_ARMS:
+        require(not steady and not ceiling and selected_arms() == SCHEDULE_ARMS[suite], 'Unexpected schedule comparison')
+        return SCHEDULE_PLAN
     if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
         return REDIS_SCALE_PLAN if suite in REDIS_SCALE_ARMS else REDIS_PAIR_PLAN
@@ -233,6 +243,46 @@ def summarize(row, driver, first):
     return recipients
 
 
+def schedule_observation(row, arm):
+    writes = row['writes']
+    explore = arm == 'explore24'
+    require(arm in SCHEDULE_ARMS['component-redis-explore'] and explore == ('exploration' in writes),
+            'Scheduling policy did not match the client')
+    window = row['seconds']
+    planned, sent, received = row['planned'], row['launched'], row['observed_delivered']
+    timeline = row['timeline']
+    require(len(timeline) >= window and 0 < sent <= planned and sum(t['sent'] for t in timeline) == sent
+            and sum(t['delivered'] for t in timeline) == received
+            and sum(t['http'] for t in timeline) == row['http_calls']
+            and writes['past_end'] <= writes['observed'] <= sent and not writes['early'],
+            'Scheduling counts differ')
+    reason = (row['stop_at'] or {}).get('reason')
+    complete = not row['stop'] and sent == planned
+    if row['stop'] == 'scheduler':
+        if reason == 'window_end':
+            complete = row['stop_at']['observed_ms'] >= window * 1000 and row['stop_at']['remaining'] == planned - sent
+        elif reason == 'late_write':
+            complete = sent == planned and writes['past_end'] > 0
+    stats = writes.get('exploration', {})
+    if explore:
+        require(all(type(stats.get(k)) is int and 0 <= stats[k] <= sent + 1 for k in ('capacity_waits', 'late_resets'))
+                and all(math.isfinite(stats[k]) and stats[k] >= 0 for k in ('capacity_wait_ms', 'offset_ms'))
+                and stats['offset_ms'] <= row['delay_ms'] + .001, 'Invalid client pacing counters')
+    result = dict(mode='explore' if explore else 'strict', full_window=complete,
+                  unsent=planned - sent, socket_writes=writes['observed'] - writes['past_end'],
+                  late_writes=writes['past_end'], pacing=stats)
+    if complete:
+        middle = timeline[5:window - 1]
+        result.update(socket_qps=round(result['socket_writes'] / window, 3),
+                      http_qps=round(sum(t['http'] for t in timeline[:window]) / window, 3),
+                      window_tps=round(sum(t['delivered'] for t in timeline[:window]) / window, 3),
+                      middle_tps=round(sum(t['delivered'] for t in middle) / len(middle), 3),
+                      including_tail_tps=round(1000 * received / max(window * 1000, row['elapsed_ms']), 3),
+                      drain_ms=round(max(0, row['elapsed_ms'] - window * 1000), 3),
+                      backlog=backlog_profile(middle))
+    return result
+
+
 def verify_accounts(direct, total, expected, actual, inventory, buckets, redis):
     n = len(actual)
     require(len(dict(actual)) == len(set(actual.values())) == n and n <= total
@@ -277,7 +327,8 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
 
 
 def qualified(row):
-    return (row['audited'] and row['planned'] == row['launched'] == row['observed_delivered'] == row['wallet_rows']
+    return ('exploration' not in row['writes'] and row['audited']
+            and row['planned'] == row['launched'] == row['observed_delivered'] == row['wallet_rows']
             and not row['stop'] and not row['failures'] and not row.get('pending_grants', 0) and row['delay_ms'] <= 100
             and row['writes']['observed'] == row['planned'] and not row['writes']['past_end']
             and min(row['within_500ms'], row['scheduled_within_500ms']) * 100 >= row['planned'] * 99
@@ -397,8 +448,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Wallet auth requires its assigned isolated stack')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
-        self.redis_wallet = arm in ('redis', 'redis24')
-        self.redis_pair = 'redis' in arms
+        self.redis_wallet = arm in REDIS_ARMS
+        self.redis_pair = any(name in REDIS_ARMS for name in arms)
         self.redis_scale = os.environ.get('SUITE') in REDIS_SCALE_ARMS
         self.collected = arm == 'collected'
         self.profiling = False
@@ -408,7 +459,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=target, linger_ms=12, batch_wake_size=24 if arm == 'redis24' else 8, revocation_wait_us=1000,
+                         issuer_target=target, linger_ms=12, batch_wake_size=24 if arm in ('redis24', 'explore24') else 8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -463,6 +514,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_REDIS_PAIR'] = 'true'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
+            if os.environ['SUITE'] in SCHEDULE_ARMS:
+                env['WALLET_SCHEDULE'] = 'explore' if self.data['arm'] == 'explore24' else 'strict'
         if self.ceiling:
             env['WALLET_CEILING'] = 'true'
         if self.auth:
@@ -616,6 +669,8 @@ class WalletTrial(issuer.ThreadExperiment):
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
         row['audited'] = True
+        if os.environ.get('SUITE') in SCHEDULE_ARMS and kind == 'probe':
+            row['observation'] = schedule_observation(row, self.data['arm'])
         row['qualified'] = qualified(row)
         self.save()
         print(json.dumps(summary(row)), flush=True)
@@ -673,6 +728,8 @@ def summary(row):
                   cores=row['cores'], sustained_growth=row['sustained_growth'], writes_past_end=row['writes']['past_end'],
                   db_commit_ms=row['sql'].get('mall_coupon:COMMIT:other', {}).get('mean_ms'))
     result.update(admission_summary(row, False))
+    if 'observation' in row:
+        result['observation'] = row['observation']
     if 'client_connections' in row:
         result['client_connections'] = row['client_connections']
     if 'client_diagnostics' in row['writes']:
@@ -713,7 +770,7 @@ def verify_arm(data, arm):
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
             and data['receipt_clock'] == 'client_delivered' and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
-                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm == 'redis24' else 8, 75, claims.WIDE_CLIENT),
+                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in ('redis24', 'explore24') else 8, 75, claims.WIDE_CLIENT),
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
@@ -721,7 +778,7 @@ def verify_arm(data, arm):
         verify_probe_auth(data['probe']['auth_delta'], True)
         require(data['probe']['checks'] == data['probe']['auth_delta']['jwt_checks'], 'Stored probe checks differ')
     durability = data['durability']
-    redis_pair = 'redis' in selected_arms()
+    redis_pair = any(name in REDIS_ARMS for name in selected_arms())
     if redis_pair:
         require(data['issuer_target'] == wallet_plan(False, False)[-1][1], 'Unexpected Redis comparison target')
     require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4)
@@ -742,7 +799,11 @@ def verify_arm(data, arm):
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm != 'async', arm in ('redis', 'redis24'))
+        verify_measurements(row, arm != 'async', arm in REDIS_ARMS)
+        if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
+            require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
+        else:
+            require('exploration' not in row['writes'] and 'observation' not in row, 'Unexpected exploration')
         if auth:
             require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
         if ceiling or scale:
@@ -784,7 +845,13 @@ def compare(arms):
         require(first[field] == second[field], 'Mismatched comparison field ' + field)
     report = dict(revision=first['revision'], passed=all(a['passed'] for a in arms),
                   order=order, arms={a['arm']: [summary(r) for r in a['stages']] for a in arms})
-    if suite in REDIS_SCALE_ARMS:
+    if suite in SCHEDULE_ARMS:
+        require(all(len(a['stages']) == len(SCHEDULE_PLAN) for a in arms), 'Incomplete scheduling comparison')
+        report['passed'] = None
+        report['strict_qualified'] = next(a['passed'] for a in arms if a['arm'] == 'redis24')
+        report['observation_complete'] = next(a['stages'][-1]['observation']['full_window']
+                                              for a in arms if a['arm'] == 'explore24')
+    elif suite in REDIS_SCALE_ARMS:
         report['highest_qualified_rate'] = {
             a['arm']: max((r['rate'] for r in a['stages'] if r['kind'] == 'probe' and r['qualified']), default=None)
             for a in arms}
@@ -799,8 +866,11 @@ def main(action):
         (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
         print(json.dumps(report), flush=True)
         if os.environ.get('SUITE') in REDIS_SCALE_ARMS:
-            print('Highest qualified inputs', json.dumps(report['highest_qualified_rate']), flush=True)
-            require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')
+            if os.environ['SUITE'] in SCHEDULE_ARMS:
+                require(report['observation_complete'], 'Exploration did not reach the end of its window')
+            else:
+                print('Highest qualified inputs', json.dumps(report['highest_qualified_rate']), flush=True)
+                require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')
             for stages in report['arms'].values():
                 require(all(not row['failures'] and not row.get('pending_grants') and not row['durable_without_response']
                             and row['launched'] == row['observed_delivered'] == row['wallet_rows'] for row in stages),

@@ -26,6 +26,7 @@ function sessionAllowed(env) {
 function redisScaleAllowed(env) {
   return env.WALLET_REDIS_SCALE === 'true' && env.WALLET_REDIS_PAIR === 'true'
     && ['redis', 'direct'].includes(env.WALLET_ARM)
+    && (env.WALLET_SCHEDULE === undefined || (env.WALLET_ARM === 'redis' && ['strict', 'explore'].includes(env.WALLET_SCHEDULE)))
     && env.GITHUB_EVENT_NAME === 'workflow_dispatch'
     && env.WALLET_CEILING === undefined && env.WALLET_AUTH === undefined
     && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined;
@@ -35,7 +36,7 @@ const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptV
 function scope(env, listener) {
   fixedRate(env);
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
-      (env.WALLET_REDIS_SCALE !== undefined && !redisScaleAllowed(env)) ||
+      ((env.WALLET_REDIS_SCALE !== undefined || env.WALLET_SCHEDULE !== undefined) && !redisScaleAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct', 'redis'].includes(env.WALLET_ARM) ||
@@ -51,6 +52,7 @@ const ceilingPlan = [
 
 const steadyPlan = [...ceilingPlan.slice(0, 7), [2000, 60], ...ceilingPlan.slice(7)];
 const redisPairPlan = [[10, 15], [50, 30], [100, 30]];
+const schedulePlan = [[100, 15], [4000, 30]];
 const redisScalePlan = [
   [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30],
   [4000, 30], [6000, 30], [8000, 30], [10000, 15]
@@ -60,12 +62,12 @@ function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   const target = fixedRate(env);
-  const scale = env.WALLET_REDIS_SCALE !== undefined;
+  const scale = env.WALLET_REDIS_SCALE !== undefined || env.WALLET_SCHEDULE !== undefined;
   if (scale && !redisScaleAllowed(env)) throw new Error('invalid_redis_wallet_cohort');
   validate(first, rate, seconds, true, scale ? rate : target);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_REDIS_PAIR === 'true') {
-    const plan = scale ? redisScalePlan : redisPairPlan;
+    const plan = env.WALLET_SCHEDULE ? schedulePlan : scale ? redisScalePlan : redisPairPlan;
     const step = plan[index];
     if (target || env.WALLET_CEILING || !['redis', 'direct'].includes(env.WALLET_ARM)
         || !Number.isInteger(index) || step?.[0] !== rate || step?.[1] !== seconds
@@ -204,7 +206,8 @@ async function measure(args, arm, env = process.env, deps = {}) {
     const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
-      true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined);
+      true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
+      env.WALLET_SCHEDULE === 'explore' && rate === 4000);
     if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
@@ -268,14 +271,15 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
   }
   let index = 0;
   let stopped = false;
+  const plan = env.WALLET_SCHEDULE ? schedulePlan : redisScalePlan;
   for await (const line of lines) {
     if (stopped) throw new Error('wallet_session_stopped');
-    if (index >= redisScalePlan.length || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) {
+    if (index >= plan.length || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) {
       throw new Error('invalid_redis_wallet_cohort');
     }
     const args = line.split(' ');
     const [first, rate, seconds] = cohort(args, env);
-    const step = redisScalePlan[index];
+    const step = plan[index];
     if (first !== 800000000 + index * cohortStride || step[0] !== rate || step[1] !== seconds
         || rate * seconds >= cohortStride) {
       throw new Error('unexpected_cohort_order');
@@ -312,6 +316,7 @@ async function main() {
     }
     return;
   }
+  if (process.env.WALLET_SCHEDULE && !(args.length === 1 && args[0] === '--probe')) throw new Error('invalid_wallet_session');
   const result = args.length === 1 && args[0] === '--probe' ? await probe(arm) : await measure(args, arm);
   process.stdout.write(JSON.stringify(result));
 }

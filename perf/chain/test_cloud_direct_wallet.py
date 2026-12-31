@@ -148,6 +148,47 @@ class DirectWalletTest(unittest.TestCase):
         with patch.dict(row, drain_ms=1001):
             self.assertFalse(trial.qualified(row))
 
+    def test_fixed_comparison_is_manual_and_only_compares_the_same_redis_configuration(self):
+        with patch.dict(trial.os.environ, SUITE='component-redis-explore', GITHUB_EVENT_NAME='workflow_dispatch'):
+            self.assertEqual(('redis24', 'explore24'), trial.selected_arms())
+            self.assertEqual((('warmup', 100, 15), ('probe', 4000, 30)), trial.wallet_plan(False, False))
+            with patch.dict(trial.os.environ, SUITE='component-redis-explore-reverse'):
+                self.assertEqual(('explore24', 'redis24'), trial.selected_arms())
+            with patch.dict(trial.os.environ, GITHUB_EVENT_NAME='push'), self.assertRaises(RuntimeError):
+                trial.wallet_plan(False, False)
+
+    def test_exploration_is_never_a_qualified_stage_even_if_there_was_no_delay(self):
+        row, driver = frame()
+        driver['writes']['exploration'] = dict(late_resets=0, capacity_waits=0, capacity_wait_ms=0, offset_ms=0)
+        trial.summarize(row, driver, 800000000)
+        self.assertFalse(trial.qualified(row))
+        self.assertTrue(trial.schedule_observation(row, 'explore24')['full_window'])
+        with self.assertRaisesRegex(RuntimeError, 'Scheduling policy'):
+            trial.schedule_observation(row, 'redis24')
+
+    def test_exploration_counts_late_writes_and_missing_arrivals_separately(self):
+        row, driver = frame()
+        driver['samples'].pop()
+        driver['samples'][-1][2] = 30100
+        driver['http_bins'][-1] -= 1
+        driver['post_bins'][-1] -= 1
+        driver.update(http_calls=299, delay_ms=200, stop='scheduler',
+                      stop_at=dict(reason='window_end', observed_ms=30100, remaining=1))
+        driver['writes'].update(observed=299, past_end=1, end_margin_us=-12,
+                                exploration=dict(late_resets=1, capacity_waits=0, capacity_wait_ms=0, offset_ms=200))
+        trial.summarize(row, driver, 800000000)
+        result = trial.schedule_observation(row, 'explore24')
+        self.assertTrue(result['full_window'])
+        self.assertEqual(298, result['socket_writes'])
+        self.assertEqual(1, result['unsent'])
+        self.assertEqual(1, result['late_writes'])
+        self.assertEqual(round(298 / 30, 3), result['window_tps'])
+        self.assertEqual(round(299 / 30.1, 3), result['including_tail_tps'])
+        self.assertEqual(100, result['drain_ms'])
+        self.assertFalse(trial.qualified(row))
+        with patch.dict(row, stop_at=dict(reason='late', observed_ms=400)):
+            self.assertNotIn('window_tps', trial.schedule_observation(row, 'explore24'))
+
     def test_aborted_driver_never_claims_stable_tps(self):
         row, driver = frame()
         driver['samples'] = driver['samples'][:100]
