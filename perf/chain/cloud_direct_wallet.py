@@ -350,9 +350,12 @@ def verify_accounts(direct, total, expected, actual, inventory, buckets, redis):
             'Unbalanced reservations or stale holds')
 
 
-def verify_redis_accounts(fields, pending_members, epoch, total, receipts, wallets, inventory, buckets, legacy, first, launched):
+def verify_redis_accounts(fields, pending_members, epoch, total, receipts, wallets, inventory, buckets, legacy, first, launched,
+                          *, checkout_template=None):
+    prefix = 'issue-' if checkout_template is None else f'checkout-{checkout_template}-'
+    expected_state = 'open' if checkout_template is None else 'closed'
     require(fields.get('epoch') == epoch and fields.get('total') == str(total)
-            and fields.get('limit') == '1' and fields.get('state') == 'open', 'Redis activity identity differs')
+            and fields.get('limit') == '1' and fields.get('state') == expected_state, 'Redis activity identity differs')
     require(legacy == ['missing', '0', '0'] and not buckets
             and inventory == [total, 0, 0, len(wallets)], 'Redis activity wrote legacy inventory or issue rows')
     owners, allocations = Counter(), {}
@@ -361,7 +364,7 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
             _, raw_buyer, key = field.split(':')
             buyer = identity(raw_buyer)
             claim, timestamp = value.split(':')
-            require(first <= buyer < first + launched and key == f'issue-{buyer}' and timestamp.isdecimal(),
+            require(first <= buyer < first + launched and key == prefix + str(buyer) and timestamp.isdecimal(),
                     'Unexpected Redis grant identity')
             allocations[buyer] = (identity(claim), int(timestamp))
             owners[buyer] += 1
@@ -369,7 +372,7 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
     for member in pending_members:
         raw_buyer, key = member.split(':')
         buyer = identity(raw_buyer)
-        require(buyer in allocations and key == f'issue-{buyer}', 'Pending index has no matching Redis grant')
+        require(buyer in allocations and key == prefix + str(buyer), 'Pending index has no matching Redis grant')
         pending.add(buyer)
     remaining = int(fields['remaining'])
     require(0 <= remaining <= total and remaining + len(allocations) == total
@@ -382,6 +385,37 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
             and all(buyer in wallets and wallets[buyer][0] == coupon for buyer, coupon in receipts.items()),
             'Redis grants, pending delivery, wallet and client receipt disagree')
     return dict(redis_remaining=remaining, redis_grants=len(allocations), pending_grants=len(pending))
+
+
+def redis_wallet_evidence(runner, evidence, template, total, expected, first, launched, *, checkout=False):
+    key = 'coupon:redis-wallet:{' + str(template) + '}'
+    cli = ['docker', 'exec', runner.redis, 'redis-cli', '--raw']
+    _, inventory, buckets, legacy = evidence
+    request = f"CONCAT('checkout-',{template},'-',w.user_id)" if checkout else "CONCAT('issue-',w.user_id)"
+    disposition = "w.status=1 AND w.order_id IS NOT NULL" if checkout else "w.status=0 AND w.order_id IS NULL"
+    sql = f"""SELECT w.user_id,w.id,CAST(UNIX_TIMESTAMP(w.create_time) AS UNSIGNED)
+              FROM mall_coupon.user_coupon w JOIN mall_coupon.coupon_template t ON t.id=w.template_id
+              WHERE w.template_id={template} AND w.request_key={request}
+                AND w.merchant_id <=> t.merchant_id AND {disposition} AND w.expire_time>NOW()
+              AND w.expire_time=LEAST(t.end_time,DATE_ADD(w.create_time, INTERVAL t.valid_days DAY))
+              AND w.discount_value=0.10 AND w.type=1 AND w.target=0"""
+    rows = [tuple(map(int, line.split())) for line in runner.sql(sql).splitlines()]
+    wallets = {buyer: (coupon, allocated_at) for buyer, coupon, allocated_at in rows}
+    require(len(rows) == len(wallets), 'Redis activity duplicated a buyer wallet')
+    epoch = runner.sql(f'SELECT redis_issue_epoch FROM mall_coupon.coupon_template WHERE id={template}')
+    require(re.fullmatch('[0-9a-f]{40}:[0-9a-f]{40}', epoch)
+            and runner.sql(f'SELECT COUNT(*) FROM mall_coupon.coupon_stock_operation WHERE template_id={template}') == '0',
+            'Unexpected Redis epoch or SQL stock operation')
+    raw = lab.execute([*cli, 'EVAL',
+                       "return {redis.call('HGETALL',KEYS[1]),'pending',redis.call('ZRANGE',KEYS[2],0,-1)}",
+                       '2', key, key + ':pending']).splitlines()
+    marker = raw.index('pending')
+    fields = dict(zip(raw[:marker:2], raw[1:marker:2], strict=True))
+    accounts = verify_redis_accounts(fields, raw[marker + 1:], epoch, total, expected, wallets,
+                                     inventory, buckets, legacy, first, launched,
+                                     checkout_template=template if checkout else None)
+    return wallets, dict(wallet_rows=len(wallets), inventory=inventory, redis=legacy, buckets=buckets,
+                         durable_without_response=len(wallets) - len(expected), **accounts)
 
 
 def qualified(row):
@@ -709,33 +743,10 @@ class WalletTrial(issuer.ThreadExperiment):
         return round(1000 * (time.monotonic() - started), 3)
 
     def verify_redis_template(self, template, total, expected, first, launched):
-        key = 'coupon:redis-wallet:{' + str(template) + '}'
-        cli = ['docker', 'exec', self.redis, 'redis-cli', '--raw']
-        _, inventory, buckets, legacy = self.template_evidence(template)
-        sql = f"""SELECT w.user_id,w.id,CAST(UNIX_TIMESTAMP(w.create_time) AS UNSIGNED)
-                  FROM mall_coupon.user_coupon w JOIN mall_coupon.coupon_template t ON t.id=w.template_id
-                  WHERE w.template_id={template} AND w.request_key=CONCAT('issue-',w.user_id)
-                    AND w.merchant_id <=> t.merchant_id AND w.status=0 AND w.order_id IS NULL AND w.expire_time>NOW()
-                  AND w.expire_time=LEAST(t.end_time,DATE_ADD(w.create_time, INTERVAL t.valid_days DAY))
-                  AND w.discount_value=0.10 AND w.type=1 AND w.target=0"""
-        rows = [tuple(map(int, line.split())) for line in self.sql(sql).splitlines()]
-        wallets = {buyer: (coupon, allocated_at) for buyer, coupon, allocated_at in rows}
-        require(len(rows) == len(wallets), 'Redis activity duplicated a buyer wallet')
-        epoch = self.sql(f'SELECT redis_issue_epoch FROM mall_coupon.coupon_template WHERE id={template}')
-        require(re.fullmatch('[0-9a-f]{40}:[0-9a-f]{40}', epoch)
-                and self.sql(f'SELECT COUNT(*) FROM mall_coupon.coupon_stock_operation WHERE template_id={template}') == '0',
-                'Unexpected Redis epoch or SQL stock operation')
-        raw = lab.execute([*cli, 'EVAL',
-                           "return {redis.call('HGETALL',KEYS[1]),'pending',redis.call('ZRANGE',KEYS[2],0,-1)}",
-                           '2', key, key + ':pending']).splitlines()
-        marker = raw.index('pending')
-        fields = dict(zip(raw[:marker:2], raw[1:marker:2], strict=True))
-        accounts = verify_redis_accounts(fields, raw[marker + 1:], epoch, total, expected, wallets,
-                                         inventory, buckets, legacy, first, launched)
+        wallets, counts = redis_wallet_evidence(self, self.template_evidence(template), template, total, expected, first, launched)
         if self.clock is not None:
             self.clock_wallets = (template, {buyer: pair[0] for buyer, pair in wallets.items()})
-        return dict(wallet_rows=len(wallets), inventory=inventory, redis=legacy, buckets=buckets,
-                    durable_without_response=len(wallets) - len(expected), **accounts)
+        return counts
 
     def probe_counters(self):
         payload = lab.fetch(lab.PORTS['coupon'], 'prometheus')

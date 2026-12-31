@@ -926,11 +926,28 @@ function validPlan(first, rate, seconds, large, step) {
         || (step === 'observe' && rate === 1 && seconds === 1)));
 }
 
+function redisIssuanceForSmoke(env, step, rate, seconds) {
+  if (env.CHECKOUT_REDIS_ISSUANCE !== 'true') return false;
+  if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_OS !== 'Linux' || env.RUNNER_ENVIRONMENT !== 'github-hosted'
+      || env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || env.SUITE !== 'component-wallet-checkout'
+      || env.CHECKOUT_GATEWAY_PORT !== '23180' || env.CHECKOUT_SECOND_STACK !== 'false'
+      || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_ROUTE !== undefined || env.CLAIM_DIRECT === 'true') {
+    throw new Error('invalid_redis_issuance_scope');
+  }
+  const single = rate === 1 && seconds === 1;
+  if (single && (step === 'recover' || step === 'observe')) return false;
+  if (step !== 'journey' || !(single || (seconds === 20 && [5, 10].includes(rate)))) {
+    throw new Error('invalid_redis_issuance_scope');
+  }
+  return true;
+}
+
 async function main() {
   const [first, rate, seconds] = process.argv.slice(2).map(Number);
   const step = process.argv[5] || 'journey';
   if (process.env.GITHUB_ACTIONS !== 'true' || !process.env.JWT_SECRET || Number(process.env.CHECKOUT_GATEWAY_PORT) !== gatewayPort
       || !validPlan(first, rate, seconds, target, step)) throw new Error('limits');
+  const redisIssuance = redisIssuanceForSmoke(process.env, step, rate, seconds);
   if (step === 'recover') {
     const rows = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
     const result = await recoverPayments(first, rows, (user, path) => request(credential(user), path));
@@ -953,7 +970,8 @@ async function main() {
   if (!['journey', 'bound-payment'].includes(step)) throw new Error('workload');
   const cohort = step === 'bound-payment' ? JSON.parse(require('node:fs').readFileSync(0, 'utf8')) : null;
   if (step === 'bound-payment' && !Array.isArray(cohort?.rows)) throw new Error('missing_orders');
-  const ids = cohort ? { template: cohort.template, activity: cohort.activity } : await setup(first, rate * seconds, seconds);
+  const ids = cohort ? { template: cohort.template, activity: cohort.activity }
+    : await setup(first, rate * seconds, seconds, false, false, redisIssuance);
   if (!id(ids.template) || !id(ids.activity)) throw new Error('cohort');
   const result = await drive(first, rate, seconds, ids, cohort?.rows ?? null);
   result.template_closed = false;
@@ -973,4 +991,4 @@ function idleSockets() {
   return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
 }
 
-module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal };
+module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };
