@@ -49,7 +49,7 @@ public class CouponDeliveryController {
         var delivery = signals.awaitSince(templateId, buyer, receipt, started).toCompletableFuture();
         if (delivery.isDone() && !delivery.isCompletedExceptionally()) {
             CouponClaimReceipt ready = delivery.getNow(null);
-            if (ready.state() == CouponClaimReceipt.State.DELIVERED) {
+            if (ready.state() != CouponClaimReceipt.State.PENDING) {
                 return R.ok(ready);
             }
         }

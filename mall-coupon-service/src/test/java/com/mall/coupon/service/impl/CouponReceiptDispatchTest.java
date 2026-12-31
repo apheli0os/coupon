@@ -8,6 +8,7 @@ import com.mall.common.util.JwtUtil;
 import com.mall.coupon.controller.CouponController;
 import com.mall.coupon.controller.CouponDeliveryController;
 import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.service.CouponService;
 import io.jsonwebtoken.Claims;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -75,6 +76,33 @@ class CouponReceiptDispatchTest {
             verify(redis, times(2)).hasKey(BLACKLIST_KEY);
             verify(batcher, times(2)).accept(eq(41L), eq(23L), eq("action"), any());
             assertEquals(1, meters.get("mall.coupon.issue.receipt").tag("outcome", "direct").counter().count());
+        } finally {
+            meters.close();
+        }
+    }
+
+    @Test
+    void immediateRedisDecisionsDoNotRedispatchOrRepeatAuthentication() throws Exception {
+        var meters = new SimpleMeterRegistry();
+        try {
+            var mvc = mvc(new CouponDeliverySignals(meters, 2, 5000L));
+            when(redis.hasKey(BLACKLIST_KEY)).thenReturn(false);
+            var results = List.of(CouponClaimReceipt.rejected(1005), CouponClaimReceipt.unknown(),
+                    CouponClaimReceipt.expiredUndelivered(7));
+            for (var result : results) {
+                var key = result.state().name();
+                var issue = new CouponIssue(result.claimId() == null ? 0 : 7, 41, 23, null, key, 0, null, "test", 0, false);
+                when(batcher.accept(eq(41L), eq(23L), eq(key), any()))
+                        .thenReturn(new CouponIssueLedger.Acceptance(issue, false, null, result));
+                mvc.perform(post(PATH).header("Idempotency-Key", key).header(JwtUtil.HEADER, AUTHORIZATION)
+                                .param("awaitDelivery", "true"))
+                        .andExpect(request().asyncNotStarted())
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.data.state").value(key));
+                verify(batcher).accept(eq(41L), eq(23L), eq(key), any());
+            }
+            verify(jwt, times(results.size())).parseClaims(AUTHORIZATION);
+            verify(redis, times(results.size())).hasKey(BLACKLIST_KEY);
         } finally {
             meters.close();
         }

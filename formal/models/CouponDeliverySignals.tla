@@ -18,6 +18,12 @@ AdmissionComplete ==
   /\ response' \in {"none", "refused"}
   /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
 
+ReadyWithoutGrant == {"refused", "unknown", "expiredUndelivered"}
+InlineDecision ==
+  /\ response = "none"
+  /\ response' \in ReadyWithoutGrant
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
 InlineReceipt ==
   /\ response = "none"
   /\ call \in {Owner(id) : id \in confirmed}
@@ -75,7 +81,7 @@ LoseNotification ==
   /\ UNCHANGED <<deadline, wallet, confirmed, response, waiting, call, admission, budget>>
 
 Next ==
-  \/ AdmissionComplete \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ AdmissionComplete \/ InlineDecision \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
   \/ \E available \in BOOLEAN : ObserveSignal(available)
   \/ SignalDeadline
   \/ \E id \in Items : Materialize(id)
@@ -108,6 +114,10 @@ CommittedWakeOnly == [][
      /\ waiting' = {} /\ budget' = 0
 ]_vars
 RefusalIsTerminal == [][response = "refused" => response' = "refused"]_vars
+InlineDecisionIsFinal == [][
+  /\ (response \in ReadyWithoutGrant => response' = response)
+  /\ (response' \in ReadyWithoutGrant => waiting' = {} /\ budget' = 0)
+]_vars
 Bounded == waiting \subseteq {call} /\ (response \in {"pending", "signal", "signalExpired"}) = (call \in waiting)
 GraceBound ==
   /\ ((waiting = {} \/ response = "signalExpired") = (budget = 0))

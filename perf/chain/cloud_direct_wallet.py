@@ -275,7 +275,8 @@ def verify_auth(delta, lo, hi):
     checks = delta['auth_checks']
     require(lo <= checks == delta['jwt_checks'] == delta['auth_keys'] <= hi
             and 0 < delta['auth_calls'] <= checks <= delta['auth_calls'] * 16,
-            'Missing authentication or revocation checks')
+            f"Missing authentication or revocation checks: expected {lo}..{hi}, observed "
+            f"checks={checks}, jwt={delta['jwt_checks']}, keys={delta['auth_keys']}, calls={delta['auth_calls']}")
 
 
 def verify_probe_auth(delta, direct):
