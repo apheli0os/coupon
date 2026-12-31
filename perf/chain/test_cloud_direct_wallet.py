@@ -19,6 +19,22 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_cold_send_requires_one_redrive_and_warm_buffer_can_arrive_once(self):
+        base = dict(inserted=1, wallet_rows=2, remaining=1, pending=0, sent=1, fetched=1,
+                    redrives=1, deferred=0, blocked=1, stale=0)
+        recovery.verify_recovery_counts(base, True)
+        queued = base | dict(blocked=0, sent=0, redrives=0)
+        racing = base | dict(blocked=0, fetched=2, stale=1)
+        for warm in (queued, racing):
+            recovery.verify_recovery_counts(warm, False)
+            with self.assertRaises(RuntimeError):
+                recovery.verify_recovery_counts(warm, True)
+        for changed in (dict(inserted=2), dict(pending=1), dict(remaining=0), dict(sent=2, redrives=2),
+                        dict(fetched=2), dict(fetched=0), dict(deferred=1)):
+            for cold in (False, True):
+                with self.assertRaises(RuntimeError):
+                    recovery.verify_recovery_counts(base | changed, cold)
+
     @patch.dict(trial.os.environ, SUITE='component-wallet-restart', GITHUB_EVENT_NAME='workflow_dispatch')
     @patch.object(trial.lab, 'check_host')
     def test_broker_interruption_is_scoped_and_always_resumes_owned_nodes(self, check):

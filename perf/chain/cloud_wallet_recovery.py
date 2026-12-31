@@ -58,6 +58,19 @@ def check_receipt(receipt, state):
     return trial.identity(receipt['claimId'])
 
 
+def verify_recovery_counts(observation, cold):
+    require(observation['inserted'] == 1 and observation['wallet_rows'] == 2
+            and observation['remaining'] == 1 and observation['pending'] == 0, 'Wallet recovery imbalance')
+    sent, fetched = observation['sent'], observation['fetched']
+    require(sent == observation['redrives'] and observation['deferred'] == 0, 'Unconfirmed recovery send')
+    if cold:
+        require(observation['blocked'] >= 1 and sent == fetched == 1 and observation['stale'] == 0,
+                'Missing send must recover with precisely one grant delivery')
+    else:
+        require(sent <= 1 and 1 <= fetched <= 2 and fetched - sent in (0, 1)
+                and observation['stale'] == fetched - 1, 'Unexpected replay after ambiguous send')
+
+
 class RecoveryTrial(trial.WalletTrial):
     def client_environment(self):
         return super().client_environment() | {'WALLET_RESTART': 'true'}
@@ -81,11 +94,33 @@ class RecoveryTrial(trial.WalletTrial):
         self.data['variant'] = 'wallet-restart'
         self.prepare_wallet()
         require(self.data['queue_assignment'] == [1, 1], 'Expected two wallet consumers')
+        self.data['cases'] = {}
+        for case in ('cold', 'warm'):
+            self.exercise_outage(case)
+        self.data['passed'] = True
+        self.phase('finished')
+
+    def start_issuer(self, name):
+        self.directory = self.directory / name
+        self.directory.mkdir()
+        self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+
+    def delivery_assigned(self):
+        return lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 'coupon-wallet-grant-v1-group') == [1, 1]
+
+    def exercise_outage(self, case):
+        cold = case == 'cold'
         self.phase('committed voucher before outage')
         template = trial.identity(self.invoke('--recovery', 'create', FIRST)['template'])
         first = check_receipt(self.submit(template, FIRST), 'PENDING')
         self.wait_for_wallet(template, 1)
         self.read(template, FIRST, first)
+        if cold:
+            self.phase('fresh issuer without cached producer metadata')
+            lab.stop_app(self.apps['coupon'])
+            self.start_issuer('cold-producer')
+            lab.until(self.delivery_assigned, 60, 'Fresh issuer not assigned')
+        submitted = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
         self.phase('brokers paused before allocation')
         with broker_outage(self.name):
             second = check_receipt(self.submit(template, FIRST + 1), 'PENDING')
@@ -93,19 +128,20 @@ class RecoveryTrial(trial.WalletTrial):
             before = self.verify_redis_template(template, 3, {FIRST: first}, FIRST, 2)
             require(before['wallet_rows'] == 1 and before['pending_grants'] == 1 and before['redis_grants'] == 2,
                     'Did not intercept a grant before its wallet transaction')
+            paused = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
+            blocked = paused['redis_kafka_deferred'] - submitted['redis_kafka_deferred']
+            require(paused['redis_kafka_sent'] == submitted['redis_kafka_sent'], 'Unexpected broker confirmation during outage')
+            print('Interrupted producer', case, 'deferred', blocked, flush=True)
             app = self.apps['coupon']
             require(app.poll() is None and app.pid == self.pids['coupon'], 'Expected the original isolated producer')
             app.kill()
             app.wait(timeout=10)
-        self.phase('restart Redis and recover the unsent grant')
+        self.phase('restart Redis and recover the outstanding grant')
         restart_redis(self.name)
-        self.directory = self.directory / 'restarted'
-        self.directory.mkdir()
         start = time.monotonic()
-        self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
+        self.start_issuer('restarted-' + case)
         healthy_ms = round((time.monotonic() - start) * 1000)
-        lab.until(lambda: lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'),
-                                          'coupon-wallet-grant-v1-group') == [1, 1], 60, 'Wallet partitions not assigned')
+        lab.until(self.delivery_assigned, 60, 'Wallet partitions not assigned')
         assigned_ms = round((time.monotonic() - start) * 1000)
         self.wait_for_wallet(template, 2)
         self.read(template, FIRST, first)
@@ -119,9 +155,16 @@ class RecoveryTrial(trial.WalletTrial):
                 and unknown.get('userCouponId') is None, 'Old activity granted stock after a process change')
         previous = self.verify_redis_template(template, 3, {FIRST: first, FIRST + 1: second}, FIRST, 2)
         counters = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
-        require(previous['wallet_rows'] == 2 and previous['redis_remaining'] == 1 and previous['pending_grants'] == 0
-                and counters['redis_kafka_redrive'] == counters['redis_kafka_fetched'] == 1
-                and counters['redis_wallet_inserted_rows'] == 1, 'Inconsistent grant recovery')
+        observation = dict(healthy_ms=healthy_ms, assigned_ms=assigned_ms, resume_ms=resumed_ms,
+                           all_ready_ms=all_ready_ms, wallet_rows=previous['wallet_rows'], remaining=previous['redis_remaining'],
+                           pending=previous['pending_grants'], inserted=counters['redis_wallet_inserted_rows'],
+                           redrives=counters['redis_kafka_redrive'], fetched=counters['redis_kafka_fetched'],
+                           sent=counters['redis_kafka_sent'], stale=counters['redis_kafka_replayed_or_stale'],
+                           deferred=counters['redis_kafka_deferred'], blocked=blocked)
+        self.data['cases'][case] = observation
+        self.save()
+        print('Recovery evidence', case, observation, flush=True)
+        verify_recovery_counts(observation, cold)
         self.phase('new activity with new Redis identity')
         fresh = trial.identity(self.invoke('--recovery', 'create', FIRST + 3)['template'])
         third = check_receipt(self.submit(fresh, FIRST + 3), 'PENDING')
@@ -130,13 +173,8 @@ class RecoveryTrial(trial.WalletTrial):
         current = self.verify_redis_template(fresh, 3, {FIRST + 3: third}, FIRST + 3, 1)
         require(current['wallet_rows'] == 1 and current['redis_remaining'] == 2 and not current['pending_grants'],
                 'Fresh allocation did not reconcile')
-        self.data.update(passed=True, recovered=1, preserved=1, frozen=1, fresh=1, pending=0, resume_ms=resumed_ms,
-                         healthy_ms=healthy_ms, assigned_ms=assigned_ms, all_ready_ms=all_ready_ms,
-                         redrives=counters['redis_kafka_redrive'])
-        self.phase('finished')
-        print('Wallet recovery verified', {k: self.data[k] for k in (
-            'preserved', 'recovered', 'redrives', 'frozen', 'fresh', 'pending', 'healthy_ms', 'assigned_ms',
-            'resume_ms', 'all_ready_ms')})
+        observation.update(recovered=1, preserved=1, frozen=1, fresh=1)
+        print('Wallet recovery verified', case, observation, flush=True)
 
 
 if __name__ == '__main__':
