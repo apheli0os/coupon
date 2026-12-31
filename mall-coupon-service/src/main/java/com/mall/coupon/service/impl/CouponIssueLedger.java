@@ -1075,14 +1075,14 @@ public class CouponIssueLedger {
         if (current == null) {
             throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
         }
-        if (current.getRedisIssueEpoch() != null) {
+        if (current.usesRedisInventory()) {
             throw new BizException(ResultCode.PARAM_ERROR, "此活动使用 Redis 裁决库存");
         }
         return current;
     }
 
     private ResultCode unavailableReason(CouponTemplate template, LocalDateTime now) {
-        if (template.getRedisIssueEpoch() != null) {
+        if (template.usesRedisInventory()) {
             return ResultCode.PARAM_ERROR;
         }
         if (template.getStatus() == CouponEnums.TEMPLATE_ENDED || !now.isBefore(template.getEndTime())) {

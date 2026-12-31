@@ -81,14 +81,12 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         t.setReceived(0);
         t.setPerUserLimit(dto.getPerUserLimit());
         t.setValidDays(dto.getValidDays());
-        t.setStartTime(dto.getStartTime());
-        t.setEndTime(dto.getEndTime());
+        t.setStartTime(dto.issuanceStart());
+        t.setEndTime(dto.issuanceEnd());
         t.setStatus(CouponEnums.TEMPLATE_DRAFT);
         t.setCreateTime(LocalDateTime.now());
         t.setUpdateTime(t.getCreateTime());
         if (dto.isRedisIssuance()) {
-            t.setStartTime(t.getStartTime().withNano(0));
-            t.setEndTime(t.getEndTime().withNano(0));
             if (!t.getEndTime().isAfter(t.getStartTime())) {
                 throw new BizException(ResultCode.PARAM_ERROR, "活动有效期不足一秒");
             }
@@ -169,7 +167,7 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
                 if (t == null) {
                     throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
                 }
-                if (t.getRedisIssueEpoch() != null) {
+                if (t.usesRedisInventory()) {
                     throw new BizException(ResultCode.PARAM_ERROR, "此活动使用 Redis 裁决库存");
                 }
                 if (Integer.valueOf(CouponEnums.TEMPLATE_ENDED).equals(t.getStatus())) {

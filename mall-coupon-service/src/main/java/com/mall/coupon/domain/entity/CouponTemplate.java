@@ -42,4 +42,8 @@ public class CouponTemplate {
     private Integer status;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
+
+    public boolean usesRedisInventory() {
+        return redisIssueEpoch != null;
+    }
 }

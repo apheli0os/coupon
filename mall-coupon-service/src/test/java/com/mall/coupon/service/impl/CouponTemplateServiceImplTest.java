@@ -48,8 +48,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -126,6 +128,23 @@ class CouponTemplateServiceImplTest {
     void clearContext() {
         registry.close();
         UserContext.clear();
+    }
+
+    @Test
+    void redisWindowHasSecondPrecisionWhileOrdinaryTemplatesKeepTheirTimes() {
+        var input = new CouponTemplateCreateDTO();
+        var time = LocalDateTime.of(2026, 1, 1, 14, 0, 0, 500000000);
+        input.setStartTime(time);
+        input.setEndTime(time.plusSeconds(2));
+        assertEquals(time, input.issuanceStart());
+        assertEquals(time.plusSeconds(2), input.issuanceEnd());
+        input.setRedisIssuance(true);
+        assertEquals(time.withNano(0), input.issuanceStart());
+        assertEquals(time.withNano(0).plusSeconds(2), input.issuanceEnd());
+        var template = new CouponTemplate();
+        assertFalse(template.usesRedisInventory());
+        template.setRedisIssueEpoch("origin");
+        assertTrue(template.usesRedisInventory());
     }
 
     @Test

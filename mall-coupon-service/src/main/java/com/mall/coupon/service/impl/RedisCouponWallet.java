@@ -52,7 +52,7 @@ public final class RedisCouponWallet {
 
     public CouponTemplate selected(long template) {
         var current = templates.findReadOnly(template);
-        return current != null && current.getRedisIssueEpoch() != null ? current : null;
+        return current != null && current.usesRedisInventory() ? current : null;
     }
 
     void pinSeedEpoch(String epoch) {
