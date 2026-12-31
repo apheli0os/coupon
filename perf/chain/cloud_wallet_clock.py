@@ -62,6 +62,12 @@ def summarize_commits(row, driver, wallets, marks):
     rate, seconds = row['rate'], row['seconds']
     bins = [0] * seconds
     actual, scheduled = [], []
+    reads = set(driver.get('read_indices', []))
+    require(len(reads) == len(driver.get('read_indices', [])) <= driver.get('pending', 0)
+            and (not reads or not row.get('intake_only'))
+            and all(type(i) is int and 0 <= i < len(driver['samples']) and driver['samples'][i][3] is not None
+                    for i in reads), 'Invalid wallet read evidence')
+    read_leads = []
     last = 0
     for index, (buyer, sent, finished, receipt) in enumerate(driver['samples']):
         claim = wallets.get(buyer)
@@ -70,8 +76,11 @@ def summarize_commits(row, driver, wallets, marks):
         if claim is None:
             continue
         upper = marks[claim] - driver['epoch'] + margin
-        require(upper >= sent and (row.get('intake_only') or receipt is None or upper <= finished + 2 * margin),
-                'Wallet confirmation falls outside its request')
+        require(upper >= sent, f'Wallet callback precedes request by {sent - upper:.3f} ms')
+        if not row.get('intake_only') and receipt is not None and upper > finished + 2 * margin:
+            lead = upper - margin - finished
+            require(index in reads, f'Direct success precedes wallet callback by {lead:.3f} ms')
+            read_leads.append(lead)
         actual.append(upper - sent)
         scheduled.append(upper - index * 1000 / rate)
         last = max(last, upper)
@@ -80,6 +89,7 @@ def summarize_commits(row, driver, wallets, marks):
     require(len(actual) == len(marks), 'Unmatched wallet commit')
     complete = row['launched'] == row['planned'] == len(actual) and not row['stop'] and not row['failures']
     return dict(count=len(actual), clock_skew_ms=round(skew, 4), margin_ms=margin,
+                read_before_callback=len(read_leads), max_read_lead_ms=round(max(read_leads, default=0), 3),
                 sent_to_commit_ms=claims.quantiles(actual), planned_to_commit_ms=claims.quantiles(scheduled),
                 sent_half=sum(v <= 500 for v in actual), planned_half=sum(v <= 500 for v in scheduled),
                 window_commits=bins, tail_count=len(actual) - sum(bins),
@@ -94,6 +104,8 @@ def verify(row):
     require(count == row['wallet_rows'] == sum(bins) + sample['tail_count']
             and len(bins) == row['seconds'] and all(type(v) is int and v >= 0 for v in bins)
             and 0 <= sample['planned_half'] <= sample['sent_half'] <= count
+            and 0 <= sample['read_before_callback'] <= min(row.get('polls', 0), count)
+            and (sample['max_read_lead_ms'] > 0 if sample['read_before_callback'] else sample['max_read_lead_ms'] == 0)
             and sample['clock_skew_ms'] >= 0 and sample['margin_ms'] >= 1 + sample['clock_skew_ms'],
             'Invalid wallet clock evidence')
     complete = row['launched'] == row['planned'] == count and not row['stop'] and not row['failures']

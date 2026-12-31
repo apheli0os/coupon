@@ -151,7 +151,10 @@ async function delivered(template, key, token, written, arm, clock, send = reque
     const observed = receiptId(receipt);
     original ??= observed;
     if (observed !== original) throw new Error('invalid_receipt');
-    if (receipt.state === 'DELIVERED') return receipt;
+    if (receipt.state === 'DELIVERED') {
+      clock.readBack?.(key);
+      return receipt;
+    }
   }
   throw new Error('timeout');
 }
@@ -216,6 +219,10 @@ async function measure(args, arm, env = process.env, deps = {}) {
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);
+    if (env.WALLET_COMMIT_CLOCK === 'true' && !intake) {
+      clock.counts.read_indices = [];
+      clock.readBack = key => clock.counts.read_indices.push(Number(key.slice('issue-'.length)) - first);
+    }
     const options = pool ? { ...pool.trial(), clearDeadline: true } : directOptions;
     const transport = scale
       ? (token, path, method, key, body, headers, written) =>

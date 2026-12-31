@@ -38,6 +38,17 @@ class DirectWalletTest(unittest.TestCase):
                 clock.summarize_commits(row, driver, wallets, invalid)
         with self.assertRaises(RuntimeError):
             clock.summarize_commits(row | dict(intake_only=False), driver, wallets, marks)
+        waiting = row | dict(intake_only=False, polls=3)
+        polled = driver | dict(read_indices=[1, 0, 2], pending=3)
+        observed = clock.summarize_commits(waiting, polled, wallets, marks)
+        self.assertEqual((3, 310, sample['sent_to_commit_ms']),
+                         (observed['read_before_callback'], observed['max_read_lead_ms'], observed['sent_to_commit_ms']))
+        self.assertTrue(clock.verify(waiting | dict(wallet_clock=observed)))
+        for invalid in ([0, 1], [0, 1, 1], [-1], [3]):
+            with self.assertRaises(RuntimeError):
+                clock.summarize_commits(waiting, polled | dict(read_indices=invalid), wallets, marks)
+        with self.assertRaises(RuntimeError):
+            clock.summarize_commits(waiting, polled, wallets, marks | {12: 5010})
         stopped = row | dict(stop='scheduler')
         partial = clock.summarize_commits(stopped, driver, wallets, marks)
         self.assertIsNone(partial['window_tps'])

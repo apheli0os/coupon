@@ -19,11 +19,13 @@ import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletCheck;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.MeterRegistry;
+import jdk.jfr.AnnotationElement;
 import jdk.jfr.Enabled;
-import jdk.jfr.Event;
-import jdk.jfr.Label;
+import jdk.jfr.EventFactory;
+import jdk.jfr.FlightRecorder;
 import jdk.jfr.Name;
 import jdk.jfr.StackTrace;
+import jdk.jfr.ValueDescriptor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -426,10 +428,13 @@ public final class RedisCouponWallet {
             verifyBatch(template, batch, resolutions, false);
             return;
         }
+        long observed = System.currentTimeMillis();
         duration("redis_wallet_commit", start);
         try {
-            CommitMark.observe(template.getId(), batch);
-        } catch (RuntimeException ignored) {
+            if (FlightRecorder.isInitialized()) {
+                CommitMark.observe(template.getId(), batch, observed);
+            }
+        } catch (RuntimeException | LinkageError ignored) {
             record("commit_trace_failure", batch.size());
         }
         record("wallet_inserted_rows", batch.size());
@@ -520,28 +525,22 @@ public final class RedisCouponWallet {
         return new BizException(409, "原请求与用户券记录不一致");
     }
 
-    @Name("mall.WalletCommitted")
-    @Enabled(false)
-    @StackTrace(false)
-    static final class CommitMark extends Event {
-        @Label("Template ID")
-        public long template;
-        @Label("Claim ID")
-        public long claim;
-        @Label("Commit observed at")
-        public long epochMillis;
+    private static final class CommitMark {
+        private static final EventFactory FACTORY = EventFactory.create(
+                List.of(new AnnotationElement(Name.class, "mall.WalletCommitted"),
+                        new AnnotationElement(Enabled.class, false), new AnnotationElement(StackTrace.class, false)),
+                List.of(new ValueDescriptor(long.class, "template"), new ValueDescriptor(long.class, "claim"),
+                        new ValueDescriptor(long.class, "epochMillis")));
 
-        static void observe(long template, List<Grant> committed) {
-            var mark = new CommitMark();
-            if (!mark.isEnabled()) {
+        static void observe(long template, List<Grant> committed, long observed) {
+            if (!FACTORY.getEventType().isEnabled()) {
                 return;
             }
-            long observed = System.currentTimeMillis();
-            for (int i = 0; i < committed.size(); i++) {
-                var event = i == 0 ? mark : new CommitMark();
-                event.template = template;
-                event.claim = committed.get(i).id();
-                event.epochMillis = observed;
+            for (var grant : committed) {
+                var event = FACTORY.newEvent();
+                event.set(0, template);
+                event.set(1, grant.id());
+                event.set(2, observed);
                 event.commit();
             }
         }

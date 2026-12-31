@@ -424,6 +424,8 @@ test('pending observations keep the original identity and count GET attempts in 
   const calls = [];
   let time = 30;
   const stats = traffic(1, () => time);
+  const reads = [];
+  stats.readBack = key => reads.push(key);
   const send = async (...args) => {
     calls.push(args.slice(0, 4));
     args[5](calls.length === 2 ? {} : { 'x-ratelimit-remaining': '0' });
@@ -431,6 +433,7 @@ test('pending observations keep the original identity and count GET attempts in 
     return calls.length === 3 ? receipt() : pending();
   };
   const result = await delivered('42', 'issue-1', 'buyer', undefined, 'async', stats, send, async n => { time += n; });
+  assert.deepEqual(reads, ['issue-1']);
   assert.deepEqual(result, receipt());
   assert.deepEqual(calls, [
     ['buyer', '/api/coupon/claim/42/requests?receiptVersion=2&awaitDelivery=true', 'POST', 'issue-1'],

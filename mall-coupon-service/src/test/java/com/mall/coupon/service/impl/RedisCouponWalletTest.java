@@ -494,7 +494,7 @@ class RedisCouponWalletTest {
         when(rows.lookup(template, List.of(first.identity()))).thenReturn(Map.of(first.identity(), new WalletRow(101L, 9L)));
         var path = directory.resolve("wallet.jfr");
         try (var recording = new Recording()) {
-            recording.enable(RedisCouponWallet.CommitMark.class);
+            recording.enable("mall.WalletCommitted");
             recording.start();
             wallet.accept(template, requests);
             wallet.accept(template, failed);

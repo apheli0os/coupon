@@ -821,12 +821,12 @@ class WalletTrial(issuer.ThreadExperiment):
                                  "AND table_name='coupon_template' AND column_name='direct_wallet'") == '1',
                     'Existing templates or direct trial default changed')
         self.launch()
+        if os.environ.get('SUITE') in commit_clock.SUITES:
+            self.clock = commit_clock.CommitClock(self)
         self.probe()
 
     def run(self):
         self.prepare_wallet()
-        if os.environ.get('SUITE') in commit_clock.SUITES:
-            self.clock = commit_clock.CommitClock(self)
         plan = wallet_plan(self.steady, self.ceiling)
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
