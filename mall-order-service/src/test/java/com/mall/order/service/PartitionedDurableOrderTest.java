@@ -104,7 +104,7 @@ class PartitionedDurableOrderTest {
             when(reservations.readBatch(eq(ACTIVITY_ID), eq(List.of("o1", "o2")))).thenReturn(new ReservationBatch(meta, List.of(
                     new ReservationSnapshot("o1", ReservationState.KAFKA_ACKED, u1, "req-o1", 3, 1L, lane + 1, 1, 1L, expectedPartition, 0L, m1),
                     new ReservationSnapshot("o2", ReservationState.KAFKA_ACKED, u2, "req-o2", 11, 1L, lane + 9, 1, 2L, expectedPartition, 1L, m2))));
-            when(recordMapper.allNewAllocations(anyList())).thenReturn(true);
+            when(recordMapper.noQuarantineOrRelease(anyList())).thenReturn(true);
             when(recordMapper.insertCreatedBatch(anyList())).thenReturn(2);
             when(orderMapper.insertBatchStrict(anyList())).thenReturn(2);
             when(reservations.completeBatch(eq(ACTIVITY_ID), anyList())).thenReturn(true);

@@ -222,12 +222,12 @@ class KafkaDurableOrderServiceTest {
         var second = batchRecord(2);
         when(recordMapper.isNewAllocation(anyInt(), anyLong(), anyString(), anyLong(), anyLong(), anyString()))
                 .thenAnswer(invocation -> !recordsByOrder.containsKey(invocation.<String>getArgument(2)));
-        when(recordMapper.allNewAllocations(any())).thenAnswer(invocation -> {
-            List<DurableRecord> rows = invocation.getArgument(0);
-            return rows.stream().noneMatch(row -> recordsByOrder.containsKey(row.orderId()));
-        });
+        when(recordMapper.noQuarantineOrRelease(any())).thenReturn(true);
         when(recordMapper.insertCreatedBatch(any())).thenAnswer(invocation -> {
             List<DurableRecord> rows = invocation.getArgument(0);
+            if (rows.stream().anyMatch(row -> recordsByOrder.containsKey(row.orderId()))) {
+                throw new DuplicateKeyException("Duplicate durable order");
+            }
             rows.forEach(row -> recordsByOrder.put(row.orderId(), row));
             return rows.size();
         });
@@ -556,7 +556,7 @@ class KafkaDurableOrderServiceTest {
             return orders.size();
         });
         assertTrue(service.tryCreateBatch(batch));
-        verify(recordMapper).allNewAllocations(any());
+        verify(recordMapper).noQuarantineOrRelease(any());
         verify(recordMapper).insertCreatedBatch(any());
         assertEquals(2L, recordsByOrder.get("batch-2").kafkaOffset());
         assertEquals(2, recordsByOrder.get("batch-2").allocationSlot());

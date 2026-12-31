@@ -22,6 +22,7 @@ FENCE_PHASES = ('redis_run_id', 'fence_pre_lock_wait', 'fence_pre_sync', 'min_se
                 'fence_arbitrate_sync', 'fence_arbitrate_decide', 'redis_mark_acked', 'lookup_redis', 'lookup_order_rpc')
 TIMERS = {
     FENCE_TIMER: ('flow', 'stage', 'outcome'),
+    'mall_order_kafka_durable_batch_phase': ('phase',),
     'mall_gateway_payment_stage': ('phase',),
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),

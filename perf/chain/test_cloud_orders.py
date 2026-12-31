@@ -15,6 +15,18 @@ class DirectOrderTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'dependency marker'):
                 runner.run()
 
+    def test_separates_buy_requests_from_committed_batch_timings(self):
+        times = {'order': {}, 'seckill': {}}
+        end = {'order': {}, 'seckill': {}}
+        for app, key in [('order', 'mall_order_kafka_durable_batch_phase:finish'),
+                         ('seckill', orders.profile.FENCE_TIMER + ':purchase:redis_reserve:ok'),
+                         ('seckill', orders.profile.FENCE_TIMER + ':recovery:redis_reserve:ok')]:
+            times[app][key] = {'count': 1, 'sum': 0.1}
+            end[app][key] = {'count': 3, 'sum': 0.11}
+        evidence = orders.transaction_phases(times, end)
+        self.assertEqual({'redis_reserve:ok'}, set(evidence['seckill']))
+        self.assertEqual(5, evidence['order']['finish']['mean_ms'])
+
     def test_exact_kafka_identity_and_unique_slots(self):
         receipts = [[1, '21', 2, '4', '1:1:1'], [2, '22', 2, '5', '1:2:1']]
         rows = [tuple(map(str, r)) for r in receipts]

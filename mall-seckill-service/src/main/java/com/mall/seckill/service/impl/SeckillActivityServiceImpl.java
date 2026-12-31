@@ -315,8 +315,8 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         if (plan == null || plan == Expiry.DEFER) {
             return false;
         }
-        boolean ended = plan.ended() || (confirmed(id, plan)
-                && Boolean.TRUE.equals(transactionTemplate.execute(tx -> finishRedisExpiry(id, plan))));
+        boolean ended = plan.ended() || confirmed(id, plan)
+                && Boolean.TRUE.equals(transactionTemplate.execute(tx -> finishRedisExpiry(id, plan)));
         if (ended && (admissionMode.redisSharded() || admissionMode.redisKafkaDurable())) {
             invalidateActivity(id);
         }

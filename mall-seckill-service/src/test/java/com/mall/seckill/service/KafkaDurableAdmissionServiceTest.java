@@ -223,6 +223,7 @@ class KafkaDurableAdmissionServiceTest {
         assertEquals(2, receipt.partition());
         assertEquals(55L, receipt.offset());
         assertEquals("1:1:1", receipt.allocationToken());
+        verify(store, never()).updateSignedPayload(anyLong(), anyString(), any());
     }
 
     @Test

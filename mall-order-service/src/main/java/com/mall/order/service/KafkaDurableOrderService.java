@@ -342,13 +342,34 @@ public class KafkaDurableOrderService {
         return true;
     }
 
+    private static boolean matchesPayload(ReservationSnapshot snapshot, SeckillOrderMessage message) {
+        var stored = snapshot.message();
+        if (stored == null || stored.getAllocationSignature() != null) {
+            return message.equals(stored);
+        }
+        if (snapshot.partition() != -1 || snapshot.offset() != -1
+                || snapshot.state() != ReservationState.RESERVED_PENDING && snapshot.state() != ReservationState.ORDER_CREATED
+                || !Objects.equals(snapshot.seq(), message.getAllocationSeq())
+                || !Objects.equals(snapshot.bucket(), message.getStockBucket())) {
+            return false;
+        }
+        var original = message.copy();
+        original.setAdmissionEpoch(null);
+        original.setAllocationSlot(null);
+        original.setAllocationVersion(null);
+        original.setAllocationSeq(null);
+        original.setStockBucket(null);
+        original.setAllocationSignature(null);
+        return original.equals(stored);
+    }
+
     private static boolean matchesBatchSnapshot(ConsumerRecord<String, SeckillOrderMessage> record,
             ReservationSnapshot snapshot, ActivityMeta meta, boolean replay) {
         var message = record.value();
         if (message.getProductCode() == null || message.getProductCode().isBlank()
                 || message.getQuantity() == null || message.getQuantity() < 1 || message.getSeckillPrice() == null
                 || snapshot == null || !message.getOrderId().equals(snapshot.orderId())
-                || !message.equals(snapshot.message()) || snapshot.seq() < 1 || snapshot.bucket() < 0
+                || !matchesPayload(snapshot, message) || snapshot.seq() < 1 || snapshot.bucket() < 0
                 || !Objects.equals(snapshot.seq(), message.getAllocationSeq())
                 || !Objects.equals(snapshot.bucket(), message.getStockBucket())
                 || reservationConflict(snapshot, meta, message) != null) {
@@ -365,7 +386,7 @@ public class KafkaDurableOrderService {
 
     private boolean insertFreshBatch(List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
         timing.opened = System.nanoTime();
-        if (!recordMapper.allNewAllocations(allocations)) {
+        if (!recordMapper.noQuarantineOrRelease(allocations)) {
             return false;
         }
         timing.checked = System.nanoTime();
@@ -521,7 +542,7 @@ public class KafkaDurableOrderService {
                     && Objects.equals(message.getAllocationSignature(), record.allocationSig())
                     && message.getProductCode() != null && !message.getProductCode().isBlank()
                     && message.getQuantity() != null && message.getQuantity() > 0 && message.getSeckillPrice() != null
-                    && (snapshot == null || message.equals(snapshot.message()));
+                    && (snapshot == null || matchesPayload(snapshot, message));
         }
     }
 

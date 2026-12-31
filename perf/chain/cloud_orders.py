@@ -46,6 +46,15 @@ def fetch_schedule():
     return [(1, 1), (5, 20), (10, 20), (20, 20), (40, 20), (80, 20), (160, 20), (320, 20), (640, 20)]
 
 
+def transaction_phases(before, after):
+    result = {}
+    for app in ('order', 'seckill'):
+        timers = profile.timer_delta(before[app], after[app])
+        prefix = 'mall_order_kafka_durable_batch_phase:' if app == 'order' else profile.FENCE_TIMER + ':purchase:'
+        result[app] = {key[len(prefix):]: values for key, values in timers.items() if key.startswith(prefix)}
+    return result
+
+
 def visibility_counters(metrics):
     readings = cloud_paths.first_signal_counters(metrics)
     return {key.removeprefix('first_signal_'): value for key, value in readings.items()
@@ -168,6 +177,7 @@ class Orders(lab.Runner):
         self.phase(f'{mode} {rate}/s over {seconds}s')
         lab.until(self.ready, 30, 'Consumers not ready')
         initial = self.order_counters(self.ports['order'])
+        before = self.read_timers()
         if self.arm:
             fetch = background.counters(lab.fetch(self.ports['order'], 'prometheus'))
             visibility = visibility_counters(lab.fetch(self.ports['seckill'], 'prometheus'))
@@ -192,6 +202,7 @@ class Orders(lab.Runner):
             row['fetches'] = background.activity({k: v-fetch[k] for k, v in end_fetch.items()})
             end_visibility = visibility_counters(lab.fetch(self.ports['seckill'], 'prometheus'))
             row['visibility_observed'] = {k: end_visibility[k] - v for k, v in visibility.items()}
+        row['transaction_phases'] = transaction_phases(before, self.read_timers())
         row['audit_passed'] = False
         self.data['stages'].append(row)
         self.save()

@@ -409,6 +409,11 @@ ReservationOnServingNode ==
         /\ seq' = seq + 1
         /\ activityPhase = "ACTIVE"]_vars
 
+PreAckAllocationMatches ==
+    \A rec \in inFlight :
+        (redisOid[rec.user] = rec.oid /\ redisState[rec.user] = "PENDING")
+        => redisSlot[rec.user] = rec.slot /\ redisVer[rec.user] = rec.ver
+
 ReservationRespectsObservedFloor ==
     [][seq' > seq => seq >= KafkaMaxSeq]_vars
 

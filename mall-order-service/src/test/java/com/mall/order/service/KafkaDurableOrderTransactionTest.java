@@ -42,6 +42,7 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -295,6 +296,48 @@ class KafkaDurableOrderTransactionTest {
         verifyRows(1);
         assertEquals(1, registry.get("mall.order.kafka_durable.consume").tag("outcome", "created").counter().count());
         assertEquals(1, registry.get("mall.order.kafka_durable.consume").tag("outcome", "idempotent_replay").counter().count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void uniquenessConflictInLastRowRollsBackBothTables(int conflict) {
+        var rows = records(2, 2);
+        var jdbc = database.jdbc();
+        if (conflict == 0) {
+            jdbc.update("INSERT INTO seckill_order(order_id, user_id, status) VALUES ('o-2', 2, 1)");
+        } else if (conflict == 1) {
+            jdbc.update("INSERT INTO seckill_kafka_durable_record(order_id) VALUES ('o-2')");
+        } else {
+            jdbc.update("INSERT INTO seckill_kafka_durable_record(order_id,activity_id,user_id,request_key) VALUES ('other',42,2,'r-2')");
+        }
+        assertFalse(service.tryCreateBatch(rows));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_order WHERE order_id='o-1'", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record WHERE order_id='o-1'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT (SELECT COUNT(*) FROM seckill_order)"
+                + " + (SELECT COUNT(*) FROM seckill_kafka_durable_record)", Integer.class));
+        verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
+    }
+
+    @Test
+    void preAckConsumptionChecksOriginalTermsWithoutASecondPayloadWrite() {
+        var rows = records(2, 2);
+        var original = rows.get(0).value().copy();
+        original.setAdmissionEpoch(null);
+        original.setAllocationSlot(null);
+        original.setAllocationVersion(null);
+        original.setAllocationSeq(null);
+        original.setStockBucket(null);
+        original.setAllocationSignature(null);
+        when(reservations.findReservation(42, "o-1")).thenReturn(new ReservationSnapshot(
+                "o-1", ReservationState.RESERVED_PENDING, 1, "r-1", 3, 1, 1, 1, 1, -1, -1, original));
+        original.setSeckillPrice(BigDecimal.ONE);
+        assertFalse(service.tryCreateBatch(rows));
+        original.setSeckillPrice(new BigDecimal("2.50"));
+        assertTrue(service.tryCreateBatch(rows));
+        verifyRows(2);
+        assertNull(original.getAllocationSignature());
+        assertNull(original.getAdmissionEpoch());
+        assertEquals(1, transactions.commits);
     }
 
     @Test

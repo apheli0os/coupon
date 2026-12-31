@@ -90,7 +90,7 @@ public class KafkaDurableAdmissionService {
             SkuSales skus,
             AdmissionBacklog backlog,
             BusinessMetrics businessMetrics,
-            @Value("${mall.seckill.kafka-durable.check-serving-node:false}") boolean checkServingNode) {
+            @Value("${mall.seckill.kafka-durable.check-serving-node:true}") boolean checkServingNode) {
         this(store, protectionGuard, fenceFollower.asArbiter(), properties, durableMetrics, kafkaTemplate,
                 internalServiceKey, orderFeignClient, soldOutGate, skus, backlog, businessMetrics, checkServingNode);
     }
@@ -254,16 +254,8 @@ public class KafkaDurableAdmissionService {
                         AdmissionFlow.PURCHASE, AdmissionStage.REDIS_SIGNED_PAYLOAD, StageOutcome.ERROR, System.nanoTime() - signStart);
                 throw failure;
             }
-            try {
-                store.updateSignedPayload(activityId, message.getOrderId(), message);
-                durableMetrics.recordStageNanos(
-                        AdmissionFlow.PURCHASE, AdmissionStage.REDIS_SIGNED_PAYLOAD, StageOutcome.OK, System.nanoTime() - signStart);
-            } catch (RuntimeException failure) {
-                durableMetrics.recordStageNanos(
-                        AdmissionFlow.PURCHASE, AdmissionStage.REDIS_SIGNED_PAYLOAD, StageOutcome.ERROR, System.nanoTime() - signStart);
-                log.warn("Unable to persist signed payload in Redis before Kafka send activityId={} orderId={}",
-                        activityId, message.getOrderId(), failure);
-            }
+            durableMetrics.recordStageNanos(
+                    AdmissionFlow.PURCHASE, AdmissionStage.REDIS_SIGNED_PAYLOAD, StageOutcome.OK, System.nanoTime() - signStart);
             return sendAndConfirm(activityId, userId, requestId, message, startNanos, "accepted", AdmissionFlow.PURCHASE);
         }
         if (outcome == ReserveOutcome.REPLAY) {

@@ -17,15 +17,27 @@ OnlyFetchedRecords ==
 FetchDoesNotCommit ==
     [][fetchedThrough' > fetchedThrough => UNCHANGED vars]_batchVars
 
+HistoryAllowsInsert(r) ==
+    /\ r.oid \notin releasedOids
+    /\ r.oid \notin quarantinedOids
+    /\ ~(\E q \in dbQuarantineLog : q.oid = r.oid)
+
+UniqueInsert(r) ==
+    /\ \A u \in USERS : dbOid[u] # r.oid
+    /\ dbState[r.user] # "CREATED"
+    /\ dbActiveSlot[r.slot] = 0
+    /\ <<r.slot, r.ver>> \notin dbUsedSlotVer
+
 Fresh(r) ==
-    /\ ~HasPriorEvidence(r)
+    /\ HistoryAllowsInsert(r) /\ UniqueInsert(r)
     /\ redisOid[r.user] = r.oid
     /\ redisSlot[r.user] = r.slot
     /\ redisVer[r.user] = r.ver
     /\ redisState[r.user] \in {"PENDING", "ACKED"}
-    /\ dbState[r.user] # "CREATED"
-    /\ dbActiveSlot[r.slot] = 0
-    /\ <<r.slot, r.ver>> \notin dbUsedSlotVer
+
+GuardedBatchRejectsHistory ==
+    \A r \in {kafkaLog[i] : i \in 1..Len(kafkaLog)} :
+        (HistoryAllowsInsert(r) /\ UniqueInsert(r)) => ~HasPriorEvidence(r)
 
 CommitPair ==
     /\ consumeCursor < Len(kafkaLog)
