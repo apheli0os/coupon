@@ -31,13 +31,23 @@ function redisScaleAllowed(env) {
     && env.WALLET_CEILING === undefined && env.WALLET_AUTH === undefined
     && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined;
 }
+function validComparison(env) {
+  if (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) return false;
+  if (env.WALLET_PRIME !== undefined &&
+      (env.WALLET_PRIME !== '1000' || env.WALLET_FIXED_TARGET !== '4000' || env.WALLET_HTTP_TRACE !== 'true')) return false;
+  if (env.WALLET_HTTP_TRACE === undefined) return true;
+  return env.WALLET_HTTP_TRACE === 'true' && env.WALLET_COMMIT_CLOCK === 'true'
+    && env.WALLET_KAFKA_PAIR === 'true' && env.WALLET_ARM === 'redis'
+    && env.WALLET_SCHEDULE === undefined && env.WALLET_PRECONNECT === undefined
+    && redisScaleAllowed(env);
+}
 const getPath = template => '/api/coupon/claim/' + template + '/receipt?receiptVersion=2';
 
 function scope(env, listener) {
   fixedRate(env);
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
       ((env.WALLET_REDIS_SCALE !== undefined || env.WALLET_SCHEDULE !== undefined) && !redisScaleAllowed(env)) ||
-      (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) ||
+      !validComparison(env) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct', 'redis'].includes(env.WALLET_ARM) ||
@@ -60,6 +70,7 @@ const redisScalePlan = [
 ];
 const clockPlan = [[10, 30], ...redisScalePlan.slice(0, 6), [4000, 60], ...redisScalePlan.slice(6)];
 const targetPlan = [[10, 30], [100, 15], [4000, 30], [4000, 60]];
+const primeTargetPlan = [...targetPlan.slice(0, 2), [1000, 30], ...targetPlan.slice(2)];
 
 function selectedPlan(env) {
   if (env.WALLET_FIXED_TARGET !== undefined &&
@@ -69,13 +80,14 @@ function selectedPlan(env) {
   if (env.WALLET_COMMIT_CLOCK === 'true') {
     if (env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_ARM !== 'redis' || env.WALLET_SCHEDULE !== undefined
         || !redisScaleAllowed(env)) throw new Error('invalid_clock_profile');
+    if (env.WALLET_PRIME === '1000') return primeTargetPlan;
     return env.WALLET_FIXED_TARGET ? targetPlan : clockPlan;
   }
   return env.WALLET_SCHEDULE ? schedulePlan : redisScalePlan;
 }
 
 function cohort(args, env = process.env) {
-  if (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) throw new Error('invalid_wallet_scope');
+  if (!validComparison(env)) throw new Error('invalid_wallet_scope');
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   const target = fixedRate(env);
@@ -123,6 +135,9 @@ function traffic(seconds, now = () => performance.now()) {
       const tick = now();
       start ??= tick;
       return tick;
+    },
+    elapsedUs() {
+      return Math.round((now() - start) * 1000);
     },
     record(query) {
       const second = Math.floor((now() - start) / 1000);
@@ -206,6 +221,13 @@ async function submitOnly(token, path, key, written, clock, send = request, opti
   return receipt;
 }
 
+function traceSlot(key, first, limit) {
+  if (typeof key !== 'string' || !/^issue-\d+$/.test(key)) throw new Error('invalid_trace_key');
+  const index = Number(key.slice('issue-'.length)) - first;
+  if (!Number.isSafeInteger(index) || index < 0 || index >= limit) throw new Error('invalid_trace_key');
+  return index;
+}
+
 async function measure(args, arm, env = process.env, deps = {}) {
   const [first, rate, seconds] = cohort(args, env);
   const create = deps.setup ?? setup;
@@ -244,7 +266,26 @@ async function measure(args, arm, env = process.env, deps = {}) {
     if ((target || scale) && !traced) gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
-    const clock = traffic(seconds);
+    const clock = traffic(seconds, deps.now);
+    const httpTrace = env.WALLET_HTTP_TRACE === 'true';
+    const traceRows = httpTrace ? [] : null;
+    const tracedRequest = httpTrace ? (token, path, method, key, body, headers, written, reqOptions = directOptions) => {
+      if (method !== 'POST') return sendRequest(token, path, method, key, body, headers, written, reqOptions);
+      const slot = traceSlot(key, first, rate * seconds);
+      const entry = [null, null, null];
+      traceRows[slot] = entry;
+      const observeWrite = written ? (reused, socket) => {
+        const elapsed = written(reused, socket);
+        if (Number.isInteger(elapsed)) entry[0] = elapsed;
+        entry[2] = Boolean(reused);
+        return elapsed;
+      } : undefined;
+      return sendRequest(token, path, method, key, body, headers, observeWrite,
+        { ...reqOptions, index: first - 800000000 + slot, clearDeadline: true }).then(value => {
+        entry[1] = clock.elapsedUs();
+        return value;
+      });
+    } : sendRequest;
     if (env.WALLET_COMMIT_CLOCK === 'true' && !intake) {
       clock.counts.read_indices = [];
       clock.readBack = key => clock.counts.read_indices.push(Number(key.slice('issue-'.length)) - first);
@@ -252,9 +293,9 @@ async function measure(args, arm, env = process.env, deps = {}) {
     const options = pool ? { ...pool.trial(), clearDeadline: true } : directOptions;
     const transport = scale
       ? (token, path, method, key, body, headers, written) =>
-          sendRequest(token, path, method, key, body, headers, written, directOptions)
-      : sendRequest;
-    const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, sendRequest, options)
+          tracedRequest(token, path, method, key, body, headers, written, directOptions)
+      : tracedRequest;
+    const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, tracedRequest, options)
       : target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
@@ -273,7 +314,10 @@ async function measure(args, arm, env = process.env, deps = {}) {
       clock.counts.initial_in_window = result.samples.reduce((total, sample) =>
         total + Number(sample[3] !== null && sample[2] < seconds * 1000), 0);
     }
-    return { ...result, template, port: listener, ...clock.counts };
+    const httpTraceField = httpTrace
+      ? { http_trace: Array.from({ length: result.samples.length }, (_, index) => traceRows[index] ?? [null, null, null]) }
+      : {};
+    return { ...result, ...httpTraceField, template, port: listener, ...clock.counts };
   } finally {
     pool?.dispose();
     diagnostics?.close();
@@ -325,7 +369,7 @@ async function runSession(lines, publish, env = process.env, run = measure) {
 }
 
 async function runRedisScaleSession(lines, publish, env = process.env, run = measure, idle = idleSockets) {
-  if (!redisScaleAllowed(env) || (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env))) {
+  if (!redisScaleAllowed(env) || !validComparison(env)) {
     throw new Error('invalid_redis_scale_session');
   }
   let index = 0;
@@ -355,7 +399,8 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
 
 async function recovery(args, env, create = setup, send = request, sign = credential) {
   if (!redisScaleAllowed(env) || env.WALLET_ARM !== 'redis' || env.CHECKOUT_SECOND_STACK !== 'false'
-      || env.WALLET_RESTART !== 'true' || env.WALLET_PRECONNECT !== undefined) throw new Error('invalid_recovery_stack');
+      || env.WALLET_RESTART !== 'true' || env.WALLET_PRECONNECT !== undefined
+      || env.WALLET_HTTP_TRACE !== undefined || env.WALLET_PRIME !== undefined) throw new Error('invalid_recovery_stack');
   const [action, user, template] = args;
   if (!/^80700000[0-3]$/.test(user)) throw new Error('invalid_recovery_buyer');
   if (action === 'create' && args.length === 2) return create(Number(user), 3, 30, true, false, true);

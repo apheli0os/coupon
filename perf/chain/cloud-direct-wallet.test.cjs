@@ -1002,3 +1002,194 @@ test('Kafka intake preconnect rejects invalid scopes and disposes resources on f
   }), /pool_boom/);
   assert.ok(openDiagClosed);
 });
+
+test('HTTP trace records reversed intake completions, preserves slot zero and stops cleanly on missing launches', async () => {
+  const env = {
+    GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true',
+    WALLET_KAFKA_PAIR: 'true', WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000',
+    WALLET_INTAKE_ONLY: 'true', WALLET_ARM: 'redis', WALLET_HTTP_TRACE: 'true',
+  };
+  let simClock = 500;
+  let resolveFirst;
+  const seen = [];
+  const result = await measure(['800000000', '10', '30'], 'redis', env, {
+    port: 23181,
+    now: () => simClock,
+    setup: async () => ({ template: '94' }),
+    prepareBuyers: () => user => 'tok-' + user,
+    clientDiagnostics: () => ({
+      prepared() {},
+      start() { return { at: 0, cpu: { user: 0, system: 0 }, schedule: [] }; },
+      async finish() { return { ok: true }; },
+      close() {},
+    }),
+    request: (token, path, method, key, body, headers, written, trial) => {
+      assert.equal(method, 'POST');
+      assert.equal(trial.clearDeadline, true);
+      seen.push([key, trial.index]);
+      headers?.({});
+      const index = seen.length - 1;
+      if (index === 0) {
+        written(false, {});
+        return new Promise(resolve => { resolveFirst = resolve; });
+      }
+      if (index === 1) {
+        simClock += 0.5;
+        written(true, {});
+        simClock += 1;
+        return Promise.resolve(receipt('800000001', 'PENDING'));
+      }
+      simClock += 2;
+      resolveFirst(receipt('800000000', 'PENDING'));
+      return Promise.reject(new Error('timeout'));
+    },
+    drive: (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace) =>
+      drive(first, rate, seconds, template, send, now, async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        if (simClock < 600) simClock = 600;
+        else if (simClock < 700) simClock = 700;
+        else simClock = 800;
+      }, undefined, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace),
+  });
+  assert.equal(result.stop, 'request_failed');
+  assert.equal(result.samples.length, 3);
+  assert.deepEqual(seen, [['issue-800000000', 0], ['issue-800000001', 1], ['issue-800000002', 2]]);
+  assert.ok(result.samples[0][2] > result.samples[1][2]);
+  assert.deepEqual(result.http_trace, [[0, 202000, false], [500, 101500, true], [null, null, null]]);
+  assert.equal(Object.hasOwn(result.writes, 'http_trace'), false);
+});
+
+test('HTTP trace keeps POST timing across waiting GET polls, leaves GET untagged and omits trace when disabled', async () => {
+  const base = {
+    GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true',
+    WALLET_KAFKA_PAIR: 'true', WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000',
+    WALLET_ARM: 'redis',
+  };
+  let simClock = 1000;
+  let releasePoll;
+  const pollGate = new Promise(resolve => { releasePoll = resolve; });
+  const calls = [];
+  const traced = await measure(['800300000', '100', '15'], 'redis', { ...base, WALLET_HTTP_TRACE: 'true' }, {
+    port: 24181,
+    now: () => simClock,
+    pause: async ms => {
+      await pollGate;
+      simClock += ms;
+    },
+    setup: async () => ({ template: '95' }),
+    prepareBuyers: () => user => 'tok-' + user,
+    clientDiagnostics: () => ({
+      prepared() {},
+      start() { return { at: 0, cpu: { user: 0, system: 0 }, schedule: [] }; },
+      async finish() { return { ok: true }; },
+      close() {},
+    }),
+    request: (token, path, method, key, body, headers, written, trial) => {
+      calls.push([method, key, trial.index, trial.clearDeadline]);
+      headers?.({});
+      if (method === 'GET') {
+        simClock += 10;
+        return Promise.resolve(receipt('800300000', 'DELIVERED'));
+      }
+      if (key === 'issue-800300000') {
+        written(false, {});
+        return Promise.resolve(receipt('800300000', 'PENDING'));
+      }
+      simClock += 0.25;
+      written(true, {});
+      return Promise.reject(new Error('http_500_500'));
+    },
+    drive: (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace) =>
+      drive(first, rate, seconds, template, send, now, async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        if (simClock < 1010) {
+          simClock = 1010;
+        } else {
+          releasePoll();
+          simClock = 1020;
+        }
+      }, undefined, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace),
+  });
+  assert.equal(traced.stop, 'request_failed');
+  assert.equal(traced.samples.length, 2);
+  assert.equal(traced.polls, 1);
+  assert.deepEqual(traced.read_indices, [0]);
+  assert.deepEqual(calls, [
+    ['POST', 'issue-800300000', 300000, true],
+    ['POST', 'issue-800300001', 300001, true],
+    ['GET', 'issue-800300000', null, true],
+  ]);
+  assert.deepEqual(traced.http_trace, [[0, 0, false], [250, null, true]]);
+  assert.equal(Object.hasOwn(traced.writes, 'http_trace'), false);
+
+  const plain = await measure(['800300000', '100', '15'], 'redis', base, {
+    port: 24181,
+    setup: async () => ({ template: '96' }),
+    prepareBuyers: () => user => 'tok-' + user,
+    clientDiagnostics: () => ({ prepared() {}, close() {} }),
+    request: async (token, path, method, key, body, headers, written, trial) => {
+      assert.equal(trial.index, null);
+      headers?.({});
+      written?.(true, {});
+      return receipt('800300000', 'DELIVERED');
+    },
+    drive: async (first, rate, seconds, template, send, now) => {
+      now();
+      const reply = await send(first, '/api/coupon/claim/96/requests?receiptVersion=2', 'issue-' + first, () => 0);
+      return { samples: [[first, 0, 1, reply.claimId]], writes: { pacing: 'tick', observed: 1 }, stop: '', failures: {} };
+    },
+  });
+  assert.equal(Object.hasOwn(plain, 'http_trace'), false);
+});
+
+test('HTTP trace and prime warmups enforce scope and select either four-step or five-step plans', async () => {
+  const { recovery } = require('./cloud-direct-wallet.cjs');
+  const base = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', JWT_SECRET: 'test', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_ARM: 'redis', WALLET_HTTP_TRACE: 'true',
+  };
+  const primed = { ...base, WALLET_PRIME: '1000' };
+  for (const env of [base, { ...base, WALLET_INTAKE_ONLY: 'true' }, primed, { ...primed, WALLET_INTAKE_ONLY: 'true' }]) {
+    scope(env, 23181);
+    scope({ ...env, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181);
+  }
+  const planA = ['800000000 10 30', '800300000 100 15', '800600000 4000 30', '800900000 4000 60'];
+  const planB = ['800000000 10 30', '800300000 100 15', '800600000 1000 30', '800900000 4000 30', '801200000 4000 60'];
+  const seenA = [];
+  const seenB = [];
+  await runRedisScaleSession(planA, noWait, base, async args => { seenA.push(args.join(' ')); return { writes: {}, failures: {} }; }, () => 0);
+  await runRedisScaleSession(planB, noWait, primed, async args => { seenB.push(args.join(' ')); return { writes: {}, failures: {} }; }, () => 0);
+  assert.deepEqual(seenA, planA);
+  assert.deepEqual(seenB, planB);
+  assert.throws(() => cohort(['800600000', '1000', '30'], base), /invalid_redis_wallet_cohort/);
+  assert.throws(() => cohort(['800600000', '4000', '30'], primed), /invalid_redis_wallet_cohort/);
+  for (const patch of [
+    { WALLET_HTTP_TRACE: 'false' }, { WALLET_COMMIT_CLOCK: undefined }, { WALLET_KAFKA_PAIR: undefined },
+    { WALLET_ARM: 'direct' }, { WALLET_SCHEDULE: 'strict' }, { WALLET_PRECONNECT: '1536' },
+    { GITHUB_EVENT_NAME: 'push' }, { WALLET_PRIME: '500' },
+  ]) {
+    const invalid = { ...base, ...patch };
+    assert.throws(() => scope(invalid, 23181), /invalid_wallet_scope/);
+    assert.throws(() => cohort(['800000000', '10', '30'], invalid), /invalid_wallet_scope/);
+    await assert.rejects(runRedisScaleSession([planA[0]], noWait, invalid, async () => ({ writes: {}, failures: {} })),
+      /invalid_redis_scale_session/);
+  }
+  for (const invalid of [
+    { ...primed, WALLET_HTTP_TRACE: undefined },
+    { ...primed, WALLET_FIXED_TARGET: undefined },
+    { ...primed, WALLET_PRECONNECT: '1536' },
+  ]) {
+    assert.throws(() => scope(invalid, 23181), /invalid_wallet_scope/);
+    assert.throws(() => cohort(['800600000', '1000', '30'], invalid), /invalid_wallet_scope/);
+    await assert.rejects(runRedisScaleSession([planB[0]], noWait, invalid, async () => ({ writes: {}, failures: {} })),
+      /invalid_redis_scale_session/);
+  }
+  assert.throws(() => scope({ ...base, WALLET_BURST_RATE: '4000' }, 23181), /invalid_wallet_rate/);
+  assert.throws(() => scope({ ...base, RUNNER_OS: 'Windows' }, 23181), /invalid_wallet_scope/);
+  assert.throws(() => scope(base, 24181), /invalid_wallet_scope/);
+  await assert.rejects(recovery(['submit', '807000001', '42'], { ...base, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
+  await assert.rejects(recovery(['submit', '807000001', '42'], { ...primed, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
+});

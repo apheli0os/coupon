@@ -16,6 +16,7 @@ import cloud_claims as claims
 import cloud_issuer_threads as issuer
 import cloud_profile as profile
 import cloud_wallet_clock as commit_clock
+import cloud_wallet_http as wallet_http
 from cloud_checkout import require
 
 
@@ -45,13 +46,15 @@ KAFKA_ARMS = {
     'component-wallet-target-reverse': ('kafka2p', 'intake2p'),
     'component-wallet-pool': ('intake2p', 'pool2p'),
     'component-wallet-pool-reverse': ('pool2p', 'intake2p'),
+    'component-wallet-prime': ('intake2p', 'prime2p'),
+    'component-wallet-prime-reverse': ('prime2p', 'intake2p'),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
     'component-wallet-listen': ('kafka2p', 'listen2p'),
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-INTAKE_ARMS = ('intake2p', 'pool2p')
+INTAKE_ARMS = ('intake2p', 'pool2p', 'prime2p')
 QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'listen2p': 2, 'grace2p': 2, **dict.fromkeys(INTAKE_ARMS, 2)}
 LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
@@ -91,7 +94,12 @@ def burst_rate():
     return int(value)
 
 
-def wallet_plan(steady, ceiling):
+def trace_http():
+    suite = os.environ.get('SUITE')
+    return suite in commit_clock.PRIME or (suite in commit_clock.INTAKE and os.getenv('WALLET_TOMCAT_TRACE') == 'true')
+
+
+def wallet_plan(steady, ceiling, arm=None):
     suite = os.environ.get('SUITE')
     if suite in SCHEDULE_ARMS:
         require(not steady and not ceiling and selected_arms() == SCHEDULE_ARMS[suite], 'Unexpected schedule comparison')
@@ -101,6 +109,8 @@ def wallet_plan(steady, ceiling):
         if suite in commit_clock.SUITES:
             startup = (('warmup', 10, 30), ('ready', 100, 15))
             target = (('probe', 4000, 30), ('steady', 4000, 60))
+            if suite in commit_clock.PRIME and arm == 'prime2p':
+                return (*startup, ('primer', 1000, 30), *target)
             if suite in commit_clock.TARGET:
                 return (*startup, *target)
             return (*startup, *REDIS_SCALE_PLAN[1:5], *target, *REDIS_SCALE_PLAN[6:])
@@ -717,12 +727,13 @@ class WalletTrial(issuer.ThreadExperiment):
         self.direct = arm != 'async'
         self.redis_wallet = arm in REDIS_ARMS
         self.clock = None
+        self.http_trace = wallet_http.WalletHttpTrace(self.directory) if trace_http() else None
         self.redis_pair = any(name in REDIS_ARMS for name in arms)
         self.redis_scale = os.environ.get('SUITE') in REDIS_SCALE_ARMS
         self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
-        target = wallet_plan(False, False)[-1][1] if self.redis_pair else self.burst or (4000 if self.ceiling else 1600)
+        target = wallet_plan(False, False, arm)[-1][1] if self.redis_pair else self.burst or (4000 if self.ceiling else 1600)
         self.data.update(arm=arm, variant='wallet-' + ('direct' if arm == 'ceiling' else arm), await_delivery=True,
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
@@ -748,6 +759,8 @@ class WalletTrial(issuer.ThreadExperiment):
         options = super().service_options(service, name, port)
         if service == 'coupon':
             options.append('--mall.coupon.reconcile-initial-delay-ms=3600000')
+            if self.http_trace:
+                options.extend(self.http_trace.options())
             if self.direct:
                 trial = 'redis-wallet-trial' if self.redis_wallet else 'direct-wallet-trial'
                 options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,' + trial
@@ -805,6 +818,10 @@ class WalletTrial(issuer.ThreadExperiment):
                 env['WALLET_INTAKE_ONLY'] = 'true'
             if self.data['arm'] == 'pool2p':
                 env['WALLET_PRECONNECT'] = str(claims.WIDE_CLIENT)
+            if self.http_trace:
+                env['WALLET_HTTP_TRACE'] = 'true'
+                if self.data['arm'] == 'prime2p':
+                    env['WALLET_PRIME'] = '1000'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -978,8 +995,13 @@ class WalletTrial(issuer.ThreadExperiment):
             clock_id, wallets = self.clock_wallets
             self.clock_wallets = None
             require(clock_id == identity(driver['template']), 'Commit template mismatch')
-            row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, self.clock.read(clock_id))
+            marks = self.clock.read(clock_id)
+            row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, marks)
             row['commit_backlog'] = commit_backlog(row)
+            if self.http_trace and not row['failures']:
+                timings = self.http_trace.read(index * claims.SLOT_STRIDE, row['launched'])
+                row['http_timing'] = wallet_http.summarize(row, driver, timings, wallets, marks)
+                wallet_http.verify(row)
         verify_measurements(row, self.direct, self.redis_wallet)
         if os.environ.get('SUITE') in KAFKA_ARMS:
             verify_queue(row, self.data['arm'] in QUEUE_PARTITIONS)
@@ -1024,7 +1046,7 @@ class WalletTrial(issuer.ThreadExperiment):
 
     def run(self):
         self.prepare_wallet()
-        plan = wallet_plan(self.steady, self.ceiling)
+        plan = wallet_plan(self.steady, self.ceiling, self.data['arm'])
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
             row = self.data['stages'][-1]
@@ -1132,13 +1154,13 @@ def verify_arm(data, arm):
     durability = data['durability']
     redis_pair = any(name in REDIS_ARMS for name in selected_arms())
     if redis_pair:
-        require(data['issuer_target'] == wallet_plan(False, False)[-1][1], 'Unexpected Redis comparison target')
+        require(data['issuer_target'] == wallet_plan(False, False, arm)[-1][1], 'Unexpected Redis comparison target')
     require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4)
             and durability['redis'] == ('AOF always' if redis_pair else 'AOF everysec')
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
             'Missing durable stack')
     rows = data['stages']
-    plan = wallet_plan(steady, ceiling)
+    plan = wallet_plan(steady, ceiling, arm)
     if burst_rate():
         require(data['issuer_target'] == burst_rate(), 'Unexpected fixed wallet rate')
     require(0 < len(rows) <= len(plan), 'Invalid number of cohorts')
@@ -1147,6 +1169,9 @@ def verify_arm(data, arm):
     if os.environ.get('SUITE') in REDIS_SCALE_ARMS and len(rows) < len(plan):
         require(not may_continue(rows[-1]), 'Incomplete wallet ceiling after eligible warmup')
     for index, row in enumerate(rows):
+        require(('http_timing' in row) == (trace_http() and not row['failures']), 'Missing or unexpected HTTP timing')
+        if 'http_timing' in row:
+            wallet_http.verify(row)
         require(('wallet_clock' in row) == (os.environ.get('SUITE') in commit_clock.SUITES),
                 'Missing or unexpected post-commit measurement')
         if 'wallet_clock' in row:

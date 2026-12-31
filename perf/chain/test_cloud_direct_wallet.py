@@ -288,6 +288,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-target-reverse', ('kafka2p', 'intake2p')),
                             ('component-wallet-pool', ('intake2p', 'pool2p')),
                             ('component-wallet-pool-reverse', ('pool2p', 'intake2p')),
+                            ('component-wallet-prime', ('intake2p', 'prime2p')),
+                            ('component-wallet-prime-reverse', ('prime2p', 'intake2p')),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-listen', ('kafka2p', 'listen2p')),
@@ -324,9 +326,16 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    self.assertEqual(arm in ('intake2p', 'pool2p'), env.get('WALLET_INTAKE_ONLY') == 'true')
+                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p'), env.get('WALLET_INTAKE_ONLY') == 'true')
+                    self.assertEqual('1000' if arm == 'prime2p' else None, env.get('WALLET_PRIME'))
+                    if suite in trial.commit_clock.PRIME:
+                        self.assertEqual('true', env['WALLET_HTTP_TRACE'])
+                        observed = trial.wallet_plan(False, False, arm)
+                        self.assertEqual((*plan[:2], ('primer', 1000, 30), *plan[2:]) if arm == 'prime2p' else plan, observed)
+                        self.assertIn('--server.tomcat.accesslog.enabled=true', options)
+                        options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
-                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p')
+                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -342,7 +351,7 @@ class DirectWalletTest(unittest.TestCase):
                         options.remove(switch)
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     profiles.append([option for option in options if option != wake])
-                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms:
+                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms or 'prime2p' in arms:
                     self.assertEqual(*profiles)
 
     def test_redis_conservation_links_grants_wallets_and_reply_ids(self):
