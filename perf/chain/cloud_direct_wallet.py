@@ -40,6 +40,7 @@ KAFKA_ARMS = {
     'component-wallet-fanout-reverse': ('kafka2p', 'kafka24'),
     'component-wallet-intake': ('intake2p', 'kafka2p'),
     'component-wallet-intake-reverse': ('kafka2p', 'intake2p'),
+    'component-wallet-restart': ('kafka2p',),
 }
 QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'intake2p': 2}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
@@ -784,7 +785,7 @@ class WalletTrial(issuer.ThreadExperiment):
         print(json.dumps(summary(row)), flush=True)
         return row['qualified']
 
-    def run(self):
+    def prepare_wallet(self):
         self.phase('wallet listeners')
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
@@ -805,6 +806,9 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Existing templates or direct trial default changed')
         self.launch()
         self.probe()
+
+    def run(self):
+        self.prepare_wallet()
         plan = wallet_plan(self.steady, self.ceiling)
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)

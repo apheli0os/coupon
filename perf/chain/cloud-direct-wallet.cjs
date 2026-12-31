@@ -319,10 +319,27 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
   }
 }
 
+async function recovery(args, env, create = setup, send = request, sign = credential) {
+  if (!redisScaleAllowed(env) || env.WALLET_ARM !== 'redis' || env.CHECKOUT_SECOND_STACK !== 'false'
+      || env.WALLET_RESTART !== 'true') throw new Error('invalid_recovery_stack');
+  const [action, user, template] = args;
+  if (!/^80700000[0-3]$/.test(user)) throw new Error('invalid_recovery_buyer');
+  if (action === 'create' && args.length === 2) return create(Number(user), 3, 30, true, false, true);
+  if (args.length !== 3 || !/^[1-9][0-9]{0,18}$/.test(template)
+      || !['submit', 'read'].includes(action)) throw new Error('invalid_recovery_operation');
+  const query = action === 'read';
+  return send(sign(Number(user)), query ? getPath(template) : postPath(template, { WALLET_AUTH: 'plain' }),
+    query ? 'GET' : 'POST', 'issue-' + user);
+}
+
 async function main() {
   scope(process.env, port);
   const arm = process.env.WALLET_ARM;
   const args = process.argv.slice(2);
+  if (args[0] === '--recovery') {
+    process.stdout.write(JSON.stringify(await recovery(args.slice(1), process.env)));
+    return;
+  }
   if (args.length === 1 && (args[0] === '--session' || args[0] === '--redis-scale-session')) {
     const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
     const publish = async result => {
@@ -351,4 +368,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { postPath, scope, cohort, traffic, delivered, directPost, submitOnly, measure, probe, runSession, runRedisScaleSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, directPost, submitOnly, measure, probe, runSession, runRedisScaleSession, recovery };

@@ -4,6 +4,7 @@ from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import cloud_direct_wallet as trial
+import cloud_wallet_recovery as recovery
 
 
 def frame(rate=10, seconds=30):
@@ -18,6 +19,27 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    @patch.dict(trial.os.environ, SUITE='component-wallet-restart', GITHUB_EVENT_NAME='workflow_dispatch')
+    @patch.object(trial.lab, 'check_host')
+    def test_broker_interruption_is_scoped_and_always_resumes_owned_nodes(self, check):
+        ids = ['a' * 64, 'b' * 64, 'c' * 64]
+        name = 'checkout-123456789abc'
+        effects = []
+        for cid in ids:
+            effects.extend([cid + ' ' + name + ' apache/kafka:3.7.2', 'paused'])
+        with patch.object(trial.lab, 'execute', side_effect=effects + ['resumed'] * 3) as execute:
+            with self.assertRaisesRegex(RuntimeError, 'test failure'), recovery.broker_outage(name):
+                raise RuntimeError('test failure')
+            self.assertEqual([call.args[0] for call in execute.call_args_list[-3:]],
+                             [['docker', 'unpause', cid] for cid in reversed(ids)])
+        with patch.object(trial.lab, 'execute', return_value=ids[0] + ' wrong-network redis:7.2-alpine'):
+            with self.assertRaises(RuntimeError):
+                recovery.private_container(name, 'redis')
+            with self.assertRaises(RuntimeError):
+                recovery.private_container('shared', 'redis')
+            with patch.dict(trial.os.environ, GITHUB_EVENT_NAME='push'), self.assertRaises(RuntimeError):
+                recovery.private_container(name, '1')
+
     def test_pending_only_counts_receipts_and_requires_independent_wallet_drain(self):
         row, driver = frame()
         driver.update(initial_in_window=300, pending=300, receipt_clock='pending_only')

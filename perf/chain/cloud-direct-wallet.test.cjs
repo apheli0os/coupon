@@ -7,6 +7,22 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
+test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
+  const { recovery } = require('./cloud-direct-wallet.cjs');
+  const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CHECKOUT_SECOND_STACK: 'false', WALLET_RESTART: 'true' };
+  const args = ['submit', '807000001', '42'];
+  const identity = buyer => String(buyer);
+  const send = async (...values) => values;
+  assert.deepEqual(await recovery(args, env, null, send, identity),
+    ['807000001', '/api/coupon/claim/42/requests?receiptVersion=2', 'POST', 'issue-807000001']);
+  assert.deepEqual(await recovery(['read', ...args.slice(1)], env, null, send, identity),
+    ['807000001', '/api/coupon/claim/42/receipt?receiptVersion=2', 'GET', 'issue-807000001']);
+  await assert.rejects(recovery(args, { ...env, CHECKOUT_SECOND_STACK: 'true' }), /invalid_recovery_stack/);
+  await assert.rejects(recovery(['submit', '807000005', '42'], env), /invalid_recovery_buyer/);
+  await assert.rejects(recovery(['submit', '807000001', '../'], env), /invalid_recovery_operation/);
+});
+
 test('calibration is restricted to the isolated intake workflow and synthetic buyer route', () => {
   const { allowed, reply } = require('./cloud-wallet-calibration.cjs');
   const env = { SUITE: 'component-wallet-intake', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
