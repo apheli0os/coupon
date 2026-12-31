@@ -393,22 +393,17 @@ public class KafkaDurableFenceFollower {
                 }
                 outcome = StageOutcome.SHARED;
             } else {
-                access.lock();
-                long acquired = System.nanoTime();
-                lockWaitNanos = acquired - waitStart;
                 try {
-                    if (read.done() != null) {
-                        synchronized (readers) {
-                            queuedRead = null;
-                        }
+                    access.lock();
+                    try {
+                        lockWaitNanos = System.nanoTime() - waitStart;
+                        syncRead(read, deadline);
+                        outcome = StageOutcome.SYNC;
+                    } finally {
+                        access.unlock();
                     }
-                    requireOpen();
-                    timeLeft(deadline);
-                    syncPartitions(null, -1L, deadline);
-                    outcome = StageOutcome.SYNC;
                 } finally {
-                    workNanos = System.nanoTime() - acquired;
-                    access.unlock();
+                    workNanos = System.nanoTime() - waitStart - lockWaitNanos;
                     if (read.done() != null) {
                         if (outcome == StageOutcome.SYNC) {
                             read.done().complete(null);
@@ -446,6 +441,17 @@ public class KafkaDurableFenceFollower {
             requested.incrementAndGet();
             return new Read(leader, queuedRead);
         }
+    }
+
+    private void syncRead(Read read, long deadline) {
+        if (read.done() != null) {
+            synchronized (readers) {
+                queuedRead = null;
+            }
+        }
+        requireOpen();
+        timeLeft(deadline);
+        syncPartitions(null, -1L, deadline);
     }
 
     private void awaitRead(CompletableFuture<Void> read, long deadline) {

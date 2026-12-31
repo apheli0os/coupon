@@ -85,15 +85,16 @@ StableReply == \A i \in Tickets : answers[i] # Watermarks => answers'[i] = answe
 NoRewriteDuringMeasurement == [][StableReply]_vars
 SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>
     /\ syncedThrough' = cutoff
+    /\ cutoff' = 0
     /\ \A p \in Partitions : observed'[p] = captured[p]]_vars
 IncompletePartitionsCannotPublish ==
     [][(\E s \in Samples : s[1] # Partitions /\ Complete(s)) =>
-        UNCHANGED <<syncedThrough, observed, answers>>]_vars
+        cutoff' = 0 /\ UNCHANGED <<syncedThrough, observed, answers>>]_vars
 OnlyCompleteMetadata ==
     \A meta \in Metadata : CompleteMap(meta) = (meta \in {<<1,2>>, <<2,1>>})
 InvalidOrExpiredCannotPublish ==
     [][(\E s \in Samples : (~CompleteMap(s[2]) \/ s[3] + s[4] >= Budget) /\ Complete(s)) =>
-        UNCHANGED <<syncedThrough, observed, answers>>]_vars
+        cutoff' = 0 /\ UNCHANGED <<syncedThrough, observed, answers>>]_vars
 SharedRepliesCoverEveryLane ==
     \A i \in Tickets : answers[i] # Watermarks =>
         \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] <= observed[p] + 1
