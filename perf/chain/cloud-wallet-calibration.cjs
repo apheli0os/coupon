@@ -7,9 +7,9 @@ const { availableParallelism } = require('node:os');
 const endpoint = '/api/coupon/claim/42/requests?receiptVersion=2';
 
 function calibrationPlan(reverse) {
-  const windows = reverse ? [10, 1.5] : [1.5, 10];
-  return [[1000, 15, 1.5], ...[4000, 6000].flatMap(rate => windows.map(spin => [rate, 30, spin])),
-    [10000, 15, 1.5]];
+  const policies = reverse ? ['paced', 'observe'] : ['observe', 'paced'];
+  return [[1000, 15, 'off'], ...[4000, 6000, 8000].flatMap(rate =>
+    policies.map(mode => [rate, rate === 4000 ? 15 : 30, mode])), [10000, 15, 'paced']];
 }
 
 function compareAtSameRate(run, rate, next) {
@@ -63,21 +63,22 @@ async function calibrate() {
   try {
     const cohorts = calibrationPlan(process.env.SUITE.endsWith('-reverse'));
     let boundaryMiss = false;
-    for (const [index, [rate, seconds, spin]] of cohorts.entries()) {
+    for (const [index, [rate, seconds, mode]] of cohorts.entries()) {
       const first = 800000000 + index * cohortStride;
       const token = prepareBuyers(first, rate, seconds, credential, 'buffer', rate);
       global.gc();
       const clock = traffic(seconds);
       const send = (user, path, key, write) => submitOnly(token(user), path, key, write, clock);
       const run = await drive(first, rate, seconds, '42', send, clock.clock, undefined, undefined,
-        true, 'tick', idleSockets, null, rate, spin);
+        true, 'tick', idleSockets, null, rate, 1.5, false, mode);
       const latencies = run.samples.map(([user, start, end, id]) => {
         if (id !== String(user)) throw new Error('wrong_synthetic_reply');
         return end - start;
       }).sort((a, b) => a - b);
       const complete = !run.stop && !run.writes.past_end && latencies.length === rate * seconds
         && run.writes.observed === latencies.length && clock.counts.pending === latencies.length;
-      console.log('Client calibration', JSON.stringify({ rate, seconds, artificial_delay_ms: 25, complete, spin_ms: spin,
+      console.log('Client calibration', JSON.stringify({ rate, seconds, artificial_delay_ms: 25, complete, spin_ms: 1.5,
+        mode, startup: run.writes.startup,
         stop_at: run.stop_at, boundary: run.writes.boundary, end_margin_us: run.writes.end_margin_us,
         sent: latencies.length, peak: run.peak, late: run.writes.past_end, scheduler_ms: run.delay_ms,
         p99_ms: latencies[Math.ceil(latencies.length * .99) - 1], stop: run.stop, cpu: run.client_cpu_cores }));

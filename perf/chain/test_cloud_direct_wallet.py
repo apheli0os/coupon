@@ -176,6 +176,10 @@ class DirectWalletTest(unittest.TestCase):
             with patch.dict(trial.os.environ, SUITE=suite), ExitStack() as stack:
                 self.assertEqual(arms, trial.selected_arms())
                 plan = trial.wallet_plan(False, False)
+                if suite in trial.commit_clock.SUITES:
+                    self.assertEqual((('warmup', 10, 30), ('ready', 100, 15)), plan[:2])
+                    self.assertEqual((('probe', 4000, 30), ('steady', 4000, 60)), plan[6:8])
+                    plan = plan[1:7] + plan[8:]
                 self.assertEqual([100, 600, 1000, 2000, 3000, 4000, 6000, 8000, 10000], [r for _, r, _ in plan])
                 self.assertEqual([15] + [30] * 7 + [15], [s for _, _, s in plan])
                 self.assertTrue(all(rate * seconds < trial.claims.SLOT_STRIDE for _, rate, seconds in plan))
@@ -256,6 +260,29 @@ class DirectWalletTest(unittest.TestCase):
         self.assertTrue(profile([8, 9, 8, 14, 13, 14, 21, 22, 8])['rising'])
         self.assertTrue(profile([8] * 6 + [30] * 3)['step'])
         self.assertTrue(profile([8] * 6 + [13, 14, 15])['growing'])
+
+    def test_startup_evidence_counts_only_the_scheduled_first_tenth_of_a_second(self):
+        startup = dict(mode='paced', slots=600, launched=600, observed=600, fresh=28,
+                       max_launch_lag_us=250, max_write_lag_us=300, turns=599)
+        row = dict(rate=6000, launched=180000, stop='', failures={},
+                   writes=dict(startup=startup, observed=180000, max_delay_us=301))
+        trial.verify_startup(row)
+        for invalid in (dict(observed=599), dict(mode='observe'), dict(slots=601), dict(fresh=601),
+                        dict(turns=-1), dict(max_write_lag_us=302)):
+            with self.assertRaises(RuntimeError):
+                trial.verify_startup(row | dict(writes=row['writes'] | dict(startup=startup | invalid)))
+
+    def test_database_backlog_is_visible_even_when_all_pending_responses_are_fast(self):
+        clock = dict(window_commits=[100] * 5 + [95] * 9 + [100], count=1500, tail_count=45, drain_ms=450)
+        row = dict(seconds=15, launched=1500, timeline=[dict(sent=100)] * 15, wallet_clock=clock)
+        profile = trial.commit_backlog(row)
+        self.assertTrue(profile['growing'])
+        self.assertEqual([10, 25, 40], profile['medians'])
+        self.assertFalse(trial.may_continue(dict(qualified=False, commit_backlog=profile)))
+        self.assertEqual({}, trial.commit_backlog(row | dict(wallet_clock=clock | dict(drain_ms=None))))
+        for invalid in (dict(tail_count=44), dict(window_commits=[101] * 15)):
+            with self.assertRaises(RuntimeError):
+                trial.commit_backlog(row | dict(wallet_clock=clock | invalid))
 
     @patch.dict(trial.os.environ, GITHUB_EVENT_NAME='workflow_dispatch', SUITE=trial.BURST_SUITE, WALLET_RATE='10000')
     def test_direct_probe_is_manual_and_only_targets_the_requested_cohort(self):

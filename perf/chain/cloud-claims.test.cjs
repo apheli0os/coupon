@@ -328,6 +328,130 @@ test('submillisecond tail parking holds the original absolute deadline', () => {
   assert.deepEqual(parks, [0.35, 1.85]);
 });
 
+test('startup observation uses planned slots and includes writes completed after the first 100 ms', async () => {
+  async function measure(mode) {
+    let clock = 40;
+    let lastStartupWrite;
+    return drive(first, 4000, 30, '123', async (user, path, key, write) => {
+      const index = user - first;
+      if (index === 399) lastStartupWrite = write;
+      else write(index !== 0 && index !== 400);
+      if (index === 400) {
+        clock += 5;
+        lastStartupWrite(false);
+        clock += 100;
+      }
+      return accepted(user);
+    }, () => clock, async delay => { clock += delay; }, undefined,
+    true, 'tick', () => 64, null, 4000, 5, false, mode);
+  }
+
+  const baseline = await measure();
+  const observed = await measure('observe');
+  const { startup, ...writes } = observed.writes;
+  assert.equal(baseline.writes.startup, undefined);
+  assert.deepEqual(writes, baseline.writes);
+  assert.deepEqual(observed.samples, baseline.samples);
+  assert.deepEqual(observed.stop_at, baseline.stop_at);
+  assert.equal(observed.samples.length, 401);
+  assert.equal(observed.samples.at(-1)[1], 100);
+  assert.deepEqual(startup, {
+    mode: 'observe', slots: 400, launched: 400, observed: 400, fresh: 2,
+    max_launch_lag_us: 750, max_write_lag_us: 5250, turns: 0,
+  });
+});
+
+test('startup pacing spaces overdue launches through a bounded transition', async () => {
+  let clock = 0;
+  const pauses = [];
+  const targets = [];
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => {
+    pauses.push(clock);
+    clock += 101 + delay;
+  }, async (target, precise, poll) => {
+    assert.ok(precise && poll);
+    assert.ok(target >= clock);
+    targets.push(target);
+    clock = target === 99.75 ? target + 2 : target;
+  }, true, 'tick', () => 64, null, 4000, 5, false, 'paced');
+
+  assert.deepEqual(result.writes.startup, {
+    mode: 'paced', slots: 400, launched: 400, observed: 400, fresh: 0,
+    max_launch_lag_us: 2000, max_write_lag_us: 2000, turns: 399,
+  });
+  assert.equal(result.writes.early, 0);
+  assert.equal(result.samples[399][1], 101.75);
+  assert.equal(targets.length, 400);
+  assert.ok(targets.at(-1) > 100 && targets.at(-1) < 102);
+  assert.equal(result.writes.boundary.responseTurns, 1);
+  assert.equal(pauses.length, 1);
+  assert.ok(pauses[0] > 100);
+  assert.equal(result.stop_at.reason, 'late');
+  assert.equal(result.stop_at.remaining, 120000 - result.samples.length);
+  assert.ok(result.samples.every(([user, sent], index) => user === first + index && sent >= index / 4));
+  assert.ok(result.samples.slice(0, 401).every(([, sent], index) =>
+    (index === 0 || sent - result.samples[index - 1][1] >= 0.224999)));
+});
+
+test('startup pacing hands overdue work back to the baseline I/O batches', async () => {
+  let clock = 0;
+  let turns = 0;
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += 101 + delay; }, async target => {
+    turns++;
+    clock = target === 99.75 ? target + 20 : target;
+  }, true, 'tick', () => 64, null, 4000, 5, false, 'paced');
+
+  assert.equal(turns, 399);
+  assert.equal(result.writes.startup.turns, 399);
+  assert.equal(result.writes.boundary.responseTurns, 5);
+  assert.equal(result.samples.length, 480);
+  assert.equal(result.writes.early, 0);
+  assert.equal(result.stop_at.reason, 'late');
+});
+
+test('startup pacing allows an injected clock to advance through the pause fallback', async () => {
+  let clock = 1e9;
+  const result = await drive(first, 8000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay + 101; }, undefined,
+  true, 'tick', () => 64, null, 8000, 5, false, 'paced');
+
+  assert.deepEqual(result.writes.startup, {
+    mode: 'paced', slots: 800, launched: 1, observed: 1, fresh: 0,
+    max_launch_lag_us: 0, max_write_lag_us: 0, turns: 1,
+  });
+  assert.equal(result.stop_at.reason, 'late');
+  assert.equal(result.stop_at.due_ms, 0.125);
+});
+
+test('startup pacing exits if neither the I/O turn nor the pause advances the clock', async () => {
+  let launched = 0;
+  await assert.rejects(drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    launched++;
+    write(true);
+    return accepted(user);
+  }, () => 0, async () => {}, async () => {}, true, 'tick', () => 64, null, 4000, 5, false, 'paced'),
+  /pacing_clock_stalled/);
+  assert.equal(launched, 1);
+});
+
+test('startup modes are restricted to strict fixed high-rate probes', async () => {
+  for (const [rate, fixedRate, explore, mode] of [
+    [2000, 2000, false, 'observe'], [4000, null, false, 'paced'],
+    [4000, 4000, true, 'paced'], [4000, 4000, false, 'invalid'],
+  ]) {
+    await assert.rejects(drive(first, rate, 30, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', () => 64, null, fixedRate, 5, explore, mode), /invalid_first_pace/);
+  }
+});
+
 test('the last fractional millisecond arrival stays within the original window', async () => {
   let clock = 0;
   let yields = 0;

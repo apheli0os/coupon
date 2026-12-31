@@ -7,10 +7,11 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
-test('client boundary controls reverse only the timing policy and stop escalation on misses', () => {
+test('client startup comparison reverses only the first pacing policy and stops escalation on misses', () => {
   const { calibrationPlan, compareAtSameRate } = require('./cloud-wallet-calibration.cjs');
-  assert.deepEqual(calibrationPlan(false).slice(1, 3), [[4000, 30, 1.5], [4000, 30, 10]]);
-  assert.deepEqual(calibrationPlan(true).slice(3, 5), [[6000, 30, 10], [6000, 30, 1.5]]);
+  assert.deepEqual(calibrationPlan(false).slice(1, 3), [[4000, 15, 'observe'], [4000, 15, 'paced']]);
+  assert.deepEqual(calibrationPlan(true).slice(3, 5), [[6000, 30, 'paced'], [6000, 30, 'observe']]);
+  assert.deepEqual(calibrationPlan(true).slice(-3), [[8000, 30, 'paced'], [8000, 30, 'observe'], [10000, 15, 'paced']]);
   const missed = { failures: {}, stop: 'scheduler', stop_at: { reason: 'late_write' }, delay_ms: 23 };
   assert.ok(compareAtSameRate(missed, 4000, 4000));
   assert.equal(compareAtSameRate(missed, 4000, 6000), false);
@@ -118,7 +119,8 @@ test('only a manually paired Redis target can opt into exploration and warmup st
       setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => {},
       clientDiagnostics: () => ({ prepared() {}, close() {} }),
       drive: async (...args) => {
-        observed.push(args.at(-1));
+        observed.push(args.at(-2));
+        assert.equal(args.at(-1), 'off');
         return { samples: [], writes: {}, stop: '', failures: {} };
       }
     });
@@ -130,6 +132,27 @@ test('only a manually paired Redis target can opt into exploration and warmup st
       assert.throws(() => cohort(['800300000', '4000', '30'], { ...env, ...invalid }));
     }
   }
+});
+
+test('only measured Kafka cohorts add a cold primer and pace starts at high rates', async () => {
+  const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_COMMIT_CLOCK: 'true', WALLET_KAFKA_PAIR: 'true' };
+  const observed = [];
+  const run = (args, arm, scope) => measure(args, arm, scope, {
+    setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => {},
+    clientDiagnostics: () => ({ prepared() {}, close() {} }),
+    drive: async (...args) => {
+      observed.push([args[1], args.at(-1)]);
+      return { samples: [], writes: {}, stop: '', failures: {} };
+    }
+  });
+  const rates = [10, 100, 600, 1000, 2000, 3000, 4000, 4000, 6000, 8000, 10000];
+  const lines = rates.map((rate, index) =>
+    [800000000 + index * 300000, rate, index === 7 ? 60 : [100, 10000].includes(rate) ? 15 : 30].join(' '));
+  await runRedisScaleSession(lines, noWait, env, run, () => 0);
+  assert.deepEqual(observed, rates.map(rate => [rate, rate < 4000 ? 'off' : 'paced']));
+  assert.throws(() => cohort(lines[0].split(' '), { ...env, WALLET_KAFKA_PAIR: undefined }), /invalid_clock_profile/);
+  assert.throws(() => cohort(['800000000', '100', '15'], env), /invalid_redis_wallet_cohort/);
 });
 
 test('Redis scale measure uses buffer storage, gc, diagnostics, directOptions, tailSpinMs and delivered without burst paths', async () => {

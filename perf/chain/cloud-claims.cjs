@@ -205,13 +205,35 @@ async function yieldAtBoundary(due, precise, poll, spin = false) {
   while (performance.now() < due) {}
 }
 
+async function yieldAtStartup(target, tick, now, pause, yieldOnce) {
+  const deadline = yieldOnce === yieldAtBoundary
+    ? performance.now() + Math.max(0, target - tick)
+    : Math.max(target, tick);
+  await yieldOnce(deadline, true, true, true);
+  const next = now();
+  if (next <= tick && next < target) {
+    await pause(Math.max(1, target - next));
+    const resumed = now();
+    if (resumed <= tick) throw new Error('pacing_clock_stalled');
+    return resumed;
+  }
+  return next;
+}
+
 async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary,
                      wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5,
-                     explore = false) {
+                     explore = false, firstPace = 'off') {
   validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
   if (explore && !fixedProbe) throw new Error('invalid_exploration');
+  if (!['off', 'observe', 'paced'].includes(firstPace) ||
+      (firstPace !== 'off' && (!fixedProbe || explore || rate < 4000))) throw new Error('invalid_first_pace');
+  let paceStartup = firstPace === 'paced';
+  const startupWindowMs = 100;
+  const startupTransitionMs = 2;
+  const startupSpacing = (1000 / rate) * 0.9;
+  const responseBatch = 16;
   let shifted = 0;
   let resume;
   let consecutive = 0;
@@ -238,8 +260,14 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const epoch = Date.now();
   const start = now();
   const end = start + seconds * 1000;
+  const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
+  const startup = firstPace === 'off' ? null : {
+    mode: firstPace, slots: Math.ceil(rate * startupWindowMs / 1000), launched: 0, observed: 0, fresh: 0,
+    max_launch_lag_us: 0, max_write_lag_us: 0, turns: 0,
+  };
+  if (startup) writes.startup = startup;
   if (explore) writes.exploration = { late_resets: 0, capacity_waits: 0, capacity_wait_ms: 0, offset_ms: 0 };
   const connection = () => ({ count: 0, total_write_us: 0, max_write_us: 0, over_100ms: 0 });
   if (pacing) {
@@ -248,7 +276,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
     if (fixedProbe) Object.assign(writes.boundary, { responseTurns: 0, tailSpins: 0 });
   }
-  function observedWrite(due, sent, reused) {
+  function observedWrite(due, sent, reused, startupSlot) {
     const time = now();
     const write = writes.connections[reused ? 'reused' : 'fresh'];
     const elapsed = time - start - sent;
@@ -265,16 +293,38 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
     writes.end_margin_us = Math.floor((end - time) * 1000);
-    writes.max_delay_us = Math.max(writes.max_delay_us, Math.ceil((time - due) * 1000));
+    const writeLag = Math.ceil((time - due) * 1000);
+    writes.max_delay_us = Math.max(writes.max_delay_us, writeLag);
+    if (startupSlot) {
+      startup.observed++;
+      if (!reused) startup.fresh++;
+      startup.max_write_lag_us = Math.max(startup.max_write_lag_us, writeLag);
+    }
     return micros;
   }
   for (let index = 0; index < rate * seconds && !stop; index++) {
     const planned = start + index * 1000 / rate;
     const due = Math.min(end, planned + shifted);
+    const startupSlot = startup !== null && index < startup.slots;
     let tick = now();
-    if (fixedProbe && consecutive >= 16 && tick >= due && end - tick > 10 && tick - due <= 100 && pending.size < limit) {
+    if (paceStartup) {
+      const target = index === 0 ? due : Math.max(due, start + sends[index - 1] + startupSpacing);
+      paceStartup = tick < startupPacingEnd && target < startupPacingEnd && index < startup.slots + responseBatch &&
+        (startupSlot || tick > due || target > due);
+      if (!paceStartup && tick > due) consecutive = responseBatch;
+      if (paceStartup && index > 0 && (tick < due || (tick - due <= 100 && pending.size < limit))) {
+        do {
+          consecutive = 0;
+          if (startupSlot) startup.turns++;
+          tick = await yieldAtStartup(target, tick, now, pause, yieldOnce);
+        } while (tick < target && !stop);
+      }
+    }
+    if (!paceStartup && fixedProbe && consecutive >= responseBatch && tick >= due && end - tick > 10 &&
+        tick - due <= 100 && pending.size < limit) {
       await yieldLoop();
       writes.boundary.responseTurns++;
+      if (startupSlot) startup.turns++;
       consecutive = 0;
       tick = now();
     }
@@ -304,7 +354,9 @@ async function drive(first, rate, seconds, template, send, now = () => performan
       } else {
         await pause(Math.max(1, Math.floor(remaining)));
       }
-      tick = now();
+      const next = now();
+      if (firstPace === 'paced' && !stop && next <= tick) throw new Error('pacing_clock_stalled');
+      tick = next;
     }
     if (stop) break;
     const blocked = explore && pending.size >= limit && now() < end;
@@ -332,8 +384,12 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const user = first + index;
     sends[index] = sent;
     launched++;
+    if (startupSlot) {
+      startup.launched++;
+      startup.max_launch_lag_us = Math.max(startup.max_launch_lag_us, Math.ceil(lag * 1000));
+    }
     consecutive++;
-    const observeWrite = pacing ? reused => observedWrite(planned, sent, reused) : undefined;
+    const observeWrite = pacing ? reused => observedWrite(planned, sent, reused, startupSlot) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)

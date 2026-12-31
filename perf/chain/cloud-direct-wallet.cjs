@@ -57,6 +57,16 @@ const redisScalePlan = [
   [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30],
   [4000, 30], [6000, 30], [8000, 30], [10000, 15]
 ];
+const clockPlan = [[10, 30], ...redisScalePlan.slice(0, 6), [4000, 60], ...redisScalePlan.slice(6)];
+
+function selectedPlan(env) {
+  if (env.WALLET_COMMIT_CLOCK === 'true') {
+    if (env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_ARM !== 'redis' || env.WALLET_SCHEDULE !== undefined
+        || !redisScaleAllowed(env)) throw new Error('invalid_clock_profile');
+    return clockPlan;
+  }
+  return env.WALLET_SCHEDULE ? schedulePlan : redisScalePlan;
+}
 
 function cohort(args, env = process.env) {
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
@@ -67,7 +77,7 @@ function cohort(args, env = process.env) {
   validate(first, rate, seconds, true, scale ? rate : target);
   const index = (first - 800000000) / cohortStride;
   if (env.WALLET_REDIS_PAIR === 'true') {
-    const plan = env.WALLET_SCHEDULE ? schedulePlan : scale ? redisScalePlan : redisPairPlan;
+    const plan = scale ? selectedPlan(env) : redisPairPlan;
     const step = plan[index];
     if (target || env.WALLET_CEILING || !['redis', 'direct'].includes(env.WALLET_ARM)
         || !Number.isInteger(index) || step?.[0] !== rate || step?.[1] !== seconds
@@ -233,7 +243,8 @@ async function measure(args, arm, env = process.env, deps = {}) {
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
       true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
-      env.WALLET_SCHEDULE === 'explore' && rate === 4000);
+      env.WALLET_SCHEDULE === 'explore' && rate === 4000,
+      env.WALLET_COMMIT_CLOCK === 'true' && rate >= 4000 ? 'paced' : 'off');
     if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
@@ -303,7 +314,7 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
   }
   let index = 0;
   let stopped = false;
-  const plan = env.WALLET_SCHEDULE ? schedulePlan : redisScalePlan;
+  const plan = selectedPlan(env);
   for await (const line of lines) {
     if (stopped) throw new Error('wallet_session_stopped');
     if (index >= plan.length || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) {

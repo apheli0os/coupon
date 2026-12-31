@@ -86,6 +86,9 @@ def wallet_plan(steady, ceiling):
         return SCHEDULE_PLAN
     if suite in KAFKA_ARMS:
         require(not steady and not ceiling and selected_arms() == KAFKA_ARMS[suite], 'Unexpected Kafka comparison')
+        if suite in commit_clock.SUITES:
+            return (('warmup', 10, 30), ('ready', 100, 15), *REDIS_SCALE_PLAN[1:6],
+                    ('steady', 4000, 60), *REDIS_SCALE_PLAN[6:])
         return REDIS_SCALE_PLAN
     if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
@@ -100,6 +103,8 @@ def wallet_plan(steady, ceiling):
 def may_continue(row):
     if row['qualified']:
         return True
+    if row.get('commit_backlog', {}).get('growing'):
+        return False
     if 'wallet_clock' in row and (row['wallet_clock']['clock_skew_ms'] > 5 or row['wallet_clock']['drain_ms'] is None
                                   or row['wallet_clock']['drain_ms'] > 1000):
         return False
@@ -134,6 +139,18 @@ def backlog_profile(middle):
     growing = hard or rising or step or (high_tail and longest >= 3)
     return dict(net=net, longest=longest, legacy=legacy, medians=typical, noise=noise, hard=hard,
                 rising=rising, step=step, high_tail=high_tail, growing=growing)
+
+
+def commit_backlog(row):
+    clock = row['wallet_clock']
+    pending = 0
+    timeline = []
+    for arrival, committed in zip(row['timeline'][:row['seconds']], clock['window_commits'], strict=True):
+        pending += arrival['sent'] - committed
+        require(pending >= 0, 'More wallet commits than sent requests')
+        timeline.append(dict(sent=arrival['sent'], delivered=committed, failures=0, outstanding=pending))
+    require(pending == clock['tail_count'] + row['launched'] - clock['count'], 'Wallet tail does not reconcile')
+    return backlog_profile(timeline[5:-1]) if clock['drain_ms'] is not None else {}
 
 
 def check_socket_counts(row):
@@ -368,8 +385,10 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
 
 
 def qualified(row):
-    if 'wallet_clock' in row and not commit_clock.verify(row):
-        return False
+    if 'wallet_clock' in row:
+        require(row['commit_backlog'] == commit_backlog(row), 'Changed wallet backlog evidence')
+        if not commit_clock.verify(row) or row['commit_backlog']['growing']:
+            return False
     if row.get('intake_only'):
         return (row['audited'] and row['planned'] == row['launched'] == row['accepted'] == row['wallet_rows']
                 and row['accepted'] == row['pending'] and not row['polls'] and not row['stop'] and not row['failures']
@@ -496,6 +515,24 @@ def connection_summary(writes, index):
     require(all(type(n) is int and n >= 0 for n in counts.values())
             and counts['fresh'] + counts['reused'] == writes['observed'], 'Invalid wallet session connection evidence')
     return counts
+
+
+def verify_startup(row):
+    writes = row['writes']
+    observed = writes.get('startup')
+    if row['rate'] < 4000:
+        require(observed is None, 'Unexpected client startup pacing')
+        return
+    slots = row['rate'] // 10
+    require(observed and observed['mode'] == 'paced' and observed['slots'] == slots
+            and all(type(observed[k]) is int and observed[k] >= 0 for k in
+                    ('launched', 'observed', 'fresh', 'max_launch_lag_us', 'max_write_lag_us', 'turns'))
+            and observed['launched'] == min(row['launched'], slots)
+            and observed['fresh'] <= observed['observed'] <= observed['launched']
+            and observed['observed'] <= writes['observed']
+            and observed['max_write_lag_us'] <= writes['max_delay_us']
+            and (row['stop'] or row['failures'] or observed['observed'] == slots),
+            'Missing or inconsistent client startup evidence')
 
 
 def steady_profile(samples, driver, seconds, servers):
@@ -783,6 +820,7 @@ class WalletTrial(issuer.ThreadExperiment):
             self.clock_wallets = None
             require(clock_id == identity(driver['template']), 'Commit template mismatch')
             row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, self.clock.read(clock_id))
+            row['commit_backlog'] = commit_backlog(row)
         row['admission_after'] = self.admission
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(queries, final)
@@ -862,6 +900,8 @@ def summary(row):
         result['observation'] = row['observation']
     if 'wallet_clock' in row:
         result['wallet_clock'] = row['wallet_clock']
+        result['commit_backlog'] = row['commit_backlog']
+        result['startup'] = row['writes'].get('startup')
     if 'initial_in_window' in row:
         if row.get('intake_only'):
             result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
@@ -940,6 +980,8 @@ def verify_arm(data, arm):
     for index, row in enumerate(rows):
         require(('wallet_clock' in row) == (os.environ.get('SUITE') in commit_clock.SUITES),
                 'Missing or unexpected post-commit measurement')
+        if 'wallet_clock' in row:
+            verify_startup(row)
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),
