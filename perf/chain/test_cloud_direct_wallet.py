@@ -409,6 +409,11 @@ class DirectWalletTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):
                     trial.verify_measurements(row, True)
         trial.verify_probe_auth(counters(28), True)
+        trial.verify_probe_auth(dict(counters(30), redispatches=2), True)
+        trial.verify_post_auth(dict(counters(20), redispatches=10), 10, 10)
+        for checks, extra in [(28, 1), (30, 1), (33, 5), (27, -1), (30, 2.0)]:
+            with self.assertRaises(RuntimeError):
+                trial.verify_probe_auth(dict(counters(checks), redispatches=extra), True)
         trial.verify_probe_auth(counters(31), False)
         for invalid in (27, 29, 31):
             with self.assertRaisesRegex(RuntimeError, 'Missing authentication'):

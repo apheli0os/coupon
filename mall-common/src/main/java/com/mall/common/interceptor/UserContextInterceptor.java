@@ -10,6 +10,7 @@ import com.mall.common.util.JwtUtil;
 import com.mall.common.util.LuaScriptExecutor;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.jsonwebtoken.Claims;
+import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.redisson.api.RedissonClient;
@@ -95,7 +96,7 @@ public class UserContextInterceptor implements AsyncHandlerInterceptor {
         long started = checks == null ? 0 : System.nanoTime();
         Claims claims = jwtUtil.parseClaims(request.getHeader(JwtUtil.HEADER));
         if (checks != null) {
-            checks.verified(started);
+            checks.verified(started, request.getDispatcherType() == DispatcherType.ASYNC);
         }
         if (claims != null) {
             Long userId = parseUserId(claims.get("userId"));

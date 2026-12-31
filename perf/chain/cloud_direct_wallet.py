@@ -359,8 +359,23 @@ def verify_auth(delta, lo, hi):
             f"checks={checks}, jwt={delta['jwt_checks']}, keys={delta['auth_keys']}, calls={delta['auth_calls']}")
 
 
+def redispatches(coupon):
+    count = lab.value(coupon, 'mall_auth_claim_async_redispatch_total')
+    require(count is not None and count >= 0 and count.is_integer(), 'Missing claim async dispatch evidence')
+    return int(count)
+
+
+def verify_post_auth(delta, posts, maximum):
+    extra = delta['redispatches']
+    require(type(extra) is int and 0 <= extra <= maximum, 'Invalid async dispatch count')
+    verify_auth(delta, posts + extra, posts + extra)
+
+
 def verify_probe_auth(delta, direct):
-    verify_auth(delta, 28, 28 if direct else 32)
+    if 'redispatches' in delta:
+        verify_post_auth(delta, 28, 4)
+    else:
+        verify_auth(delta, 28, 28 if direct else 32)
 
 
 def verify_queue(row, enabled):
@@ -386,7 +401,10 @@ def verify_measurements(row, direct, redis_wallet=False):
     claims.verify_wakes(delta)
     if not row['failures']:
         posts = row['launched']
-        verify_auth(delta, posts, posts + row['polls'] if redis_wallet else posts if direct else 2 * posts)
+        if 'redispatches' in delta:
+            verify_post_auth(delta, posts, posts)
+        else:
+            verify_auth(delta, posts, posts + row['polls'] if redis_wallet else posts if direct else 2 * posts)
         require(delta['admission_sum'] == n and 0 < delta['admission_count'] <= n <= 64 * delta['admission_count']
                 and not delta['admission_timeout'], 'Admission batches lost requests')
     if redis_wallet:
@@ -536,6 +554,7 @@ class WalletTrial(issuer.ThreadExperiment):
             for key in ('wallet_inserted_rows', 'wallet_commits', 'commit_unconfirmed', 'allocation_unknown', 'lookup_unconfirmed'):
                 counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
             if os.environ.get('SUITE') in KAFKA_ARMS:
+                counts['redispatches'] = redispatches(coupon)
                 for key in QUEUE_METRICS:
                     counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
         return counts
@@ -638,9 +657,16 @@ class WalletTrial(issuer.ThreadExperiment):
         return dict(wallet_rows=len(wallets), inventory=inventory, redis=legacy, buckets=buckets,
                     durable_without_response=len(wallets) - len(expected), **accounts)
 
+    def probe_counters(self):
+        payload = lab.fetch(lab.PORTS['coupon'], 'prometheus')
+        counters = issuer.auth_counters(payload, 1000)
+        if os.environ.get('SUITE') in KAFKA_ARMS:
+            counters['redispatches'] = redispatches(payload)
+        return counters
+
     def probe(self):
         self.phase('replay, limit, ownership and token revocation')
-        before = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
+        before = self.probe_counters()
         result = self.invoke('--probe')
         require(result['buyer'] == SAMPLE and all(result[k] is True for k in ('same_key', 'limit', 'replay', 'isolated')),
                 'Invalid receipt probe')
@@ -657,12 +683,12 @@ class WalletTrial(issuer.ThreadExperiment):
             self.data['queue_assignment'] = lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'),
                                                             'coupon-wallet-grant-v1-group')
         tokens = self.verify_template(revoked['template'], 16, expected, issuer.REVOCATION_FIRST, 16)
-        after = issuer.auth_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 1000)
+        after = self.probe_counters()
         delta = {k: v - before[k] for k, v in after.items()}
         verify_probe_auth(delta, self.direct)
         require(tokens['wallet_rows'] == 8 and replay['wallet_rows'] == 1, 'Rejected buyers acquired vouchers')
         self.data['probe'] = dict(replay=replay, revocation=tokens, checks=delta['jwt_checks'], denied=8, denied_replays=8)
-        if self.auth:
+        if self.auth or 'redispatches' in delta:
             self.data['probe']['auth_delta'] = delta
 
     def measure(self, index, kind, rate, seconds):
@@ -772,6 +798,7 @@ def summary(row):
     if 'observation' in row:
         result['observation'] = row['observation']
     if 'initial_in_window' in row:
+        result['redispatches'] = row['delta']['redispatches']
         result.update(initial_in_window=row['initial_in_window'], initial_tps=row['initial_tps'],
                       window_tps=row['window_tps'], queue={k: row['delta']['redis_' + k] for k in QUEUE_METRICS})
     if 'client_connections' in row:
@@ -818,7 +845,9 @@ def verify_arm(data, arm):
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
-    if auth:
+    if os.environ.get('SUITE') in KAFKA_ARMS:
+        require('redispatches' in data['probe']['auth_delta'], 'Missing probe async dispatch evidence')
+    if auth or os.environ.get('SUITE') in KAFKA_ARMS:
         verify_probe_auth(data['probe']['auth_delta'], True)
         require(data['probe']['checks'] == data['probe']['auth_delta']['jwt_checks'], 'Stored probe checks differ')
     durability = data['durability']
@@ -845,6 +874,7 @@ def verify_arm(data, arm):
                 'Unverified, malformed or extra measurement after pressure')
         verify_measurements(row, arm != 'async', arm in REDIS_ARMS)
         if os.environ.get('SUITE') in KAFKA_ARMS:
+            require('redispatches' in row['delta'], 'Missing cohort async dispatch evidence')
             if arm == 'kafka24':
                 require(data['queue_assignment'] == [4, 4], 'Missing Kafka delivery consumers')
             verify_queue(row, arm == 'kafka24')

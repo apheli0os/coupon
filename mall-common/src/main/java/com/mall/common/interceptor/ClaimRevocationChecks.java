@@ -1,6 +1,7 @@
 package com.mall.common.interceptor;
 
 import com.mall.common.util.LuaScriptExecutor;
+import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
@@ -20,6 +21,7 @@ final class ClaimRevocationChecks {
     private final long waitNanos;
     private final DistributionSummary calls;
     private final Timer tokens;
+    private final Counter redispatches;
     private final Timer checks;
     private Group collecting;
 
@@ -33,11 +35,15 @@ final class ClaimRevocationChecks {
         registry.gauge("mall.auth.claim.wait.us", this, x -> x.waitNanos / 1000.0);
         calls = registry.summary("mall.auth.claim.lookup.size");
         tokens = registry.timer("mall.auth.claim.verify");
+        redispatches = registry.counter("mall.auth.claim.async.redispatch");
         checks = registry.timer("mall.auth.claim.revocation");
     }
 
-    void verified(long started) {
+    void verified(long started, boolean redispatch) {
         tokens.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
+        if (redispatch) {
+            redispatches.increment();
+        }
     }
 
     boolean revoked(StringRedisTemplate redis, String key) {
