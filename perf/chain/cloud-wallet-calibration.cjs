@@ -11,14 +11,15 @@ function flushArms(reverse) {
 }
 
 function clientPolicies(suite) {
-  if (suite === 'component-wallet-clock') return ['reuse', 'inline'];
-  if (suite === 'component-wallet-clock-reverse') return ['inline', 'reuse'];
+  if (suite === 'component-wallet-clock') return ['reuse', 'serial'];
+  if (suite === 'component-wallet-clock-reverse') return ['serial', 'reuse'];
   if (suite === 'component-wallet-grace') return ['reuse', 'v8-one'];
   if (suite === 'component-wallet-grace-reverse') return ['v8-one', 'reuse'];
   return flushArms(suite.endsWith('-reverse'));
 }
 
 function threadOptions(policy) {
+  if (policy === 'serial') return ['--single-threaded'];
   return policy === 'v8-one' ? ['--v8-pool-size=1'] : [];
 }
 
@@ -75,13 +76,13 @@ async function calibrate() {
   if (port !== 23181 || availableParallelism() !== 1) throw new Error('invalid_calibration_client');
   try {
     const policy = process.argv[3];
-    const options = process.execArgv.filter(s => s.startsWith('--v8-pool-size'));
+    const options = process.execArgv.filter(s => s.startsWith('--v8-pool-size') || s.startsWith('--single-threaded'));
     if (!clientPolicies(process.env.SUITE).includes(policy) || options.join() !== threadOptions(policy).join()) {
       throw new Error('invalid_policy');
     }
     for (const [index, [rate, seconds, mode]] of calibrationPlan().entries()) {
       const first = 800000000 + index * cohortStride;
-      const diagnostics = clientDiagnostics('buffer', 'auto', policy !== 'control', policy === 'inline');
+      const diagnostics = clientDiagnostics('buffer', 'auto', policy !== 'control');
       const clock = traffic(seconds);
       let run;
       try {
@@ -97,6 +98,7 @@ async function calibrate() {
         if (id !== String(user)) throw new Error('wrong_synthetic_reply');
         return end - start;
       }).sort((a, b) => a - b);
+      if (run.writes.timing.serial_v8 !== (policy === 'serial')) throw new Error('unexpected_v8_profile');
       const complete = !run.stop && !run.writes.past_end && latencies.length === rate * seconds
         && run.writes.observed === latencies.length && clock.counts.pending === latencies.length;
       console.log('Client calibration', JSON.stringify({ rate, seconds, artificial_delay_ms: 25, complete, spin_ms: 1.5,

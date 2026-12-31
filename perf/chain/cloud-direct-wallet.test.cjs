@@ -30,7 +30,7 @@ test('grace calibration changes just the synthetic worker pool and reverses poli
   assert.deepEqual(threadOptions('v8-one'), ['--v8-pool-size=1']);
 });
 
-test('clock calibration reverses inline policy order and keeps identical runner scope and thread options', () => {
+test('clock calibration changes just V8 scheduling and reverses order on the same runner scope', () => {
   const { allowed, clientPolicies, threadOptions } = require('./cloud-wallet-calibration.cjs');
   const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
     GITHUB_EVENT_NAME: 'workflow_dispatch', RUNNER_OS: 'Linux' };
@@ -45,9 +45,10 @@ test('clock calibration reverses inline policy order and keeps identical runner 
       assert.ok(!allowed({ ...env, SUITE: suite, ...patch }));
     }
   }
-  assert.deepEqual(clientPolicies('component-wallet-clock'), ['reuse', 'inline']);
-  assert.deepEqual(clientPolicies('component-wallet-clock-reverse'), ['inline', 'reuse']);
-  assert.deepEqual(threadOptions('inline'), threadOptions('reuse'));
+  assert.deepEqual(clientPolicies('component-wallet-clock'), ['reuse', 'serial']);
+  assert.deepEqual(clientPolicies('component-wallet-clock-reverse'), ['serial', 'reuse']);
+  assert.deepEqual(threadOptions('serial'), ['--single-threaded']);
+  assert.deepEqual(threadOptions('reuse'), []);
 });
 
 test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
@@ -171,10 +172,9 @@ test('only measured Kafka cohorts use the automatic collector and observe high r
   const observed = [];
   const run = (args, arm, scope) => measure(args, arm, scope, {
     setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => assert.fail('forced collection'),
-    clientDiagnostics: (storage, mode, reuse, inlineSpin) => {
+    clientDiagnostics: (storage, mode, reuse) => {
       assert.equal(mode, 'auto');
       assert.equal(reuse, true);
-      assert.equal(inlineSpin, scope.WALLET_INLINE_SPIN === 'true');
       return { prepared() {}, close() {} };
     },
     drive: async (...args) => {
@@ -187,7 +187,6 @@ test('only measured Kafka cohorts use the automatic collector and observe high r
     [800000000 + index * 300000, rate, index === 7 ? 60 : [100, 10000].includes(rate) ? 15 : 30].join(' '));
   await runRedisScaleSession(lines, noWait, env, run, () => 0);
   assert.deepEqual(observed, rates.map(rate => [rate, rate < 4000 ? 'off' : 'observe']));
-  await run(lines[0].split(' '), 'redis', { ...env, WALLET_INLINE_SPIN: 'true' });
   assert.throws(() => cohort(lines[0].split(' '), { ...env, WALLET_KAFKA_PAIR: undefined }), /invalid_clock_profile/);
   assert.throws(() => cohort(['800000000', '100', '15'], env), /invalid_redis_wallet_cohort/);
 });

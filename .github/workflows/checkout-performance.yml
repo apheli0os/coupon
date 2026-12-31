@@ -20,8 +20,8 @@ on:
         options: [smoke, claims, claims-pair, claims-reads, claims-linger, claims-fetch, claims-wait, claims-limits, claims-slots, claims-direct, claims-admission, claims-wallet, claims-ledger, claims-lock, claims-fast, claims-pacing, claims-overlap, claims-preflight, claims-snapshots, claims-threads, claims-routing, claims-stripes, claims-replicas, claims-continuity, capacity, diagnose, paired, capture, merchant, target, replica, gateway, layout, stack, payment-pair, merchant-drain, component-pay, component-direct-wallet, component-direct-wallet-reverse, component-redis-wallet, component-redis-wallet-reverse, component-redis-scale, component-redis-scale-reverse, component-redis-width, component-redis-width-reverse, component-redis-explore, component-redis-explore-reverse, component-wallet-kafka, component-wallet-kafka-reverse, component-wallet-fanout, component-wallet-fanout-reverse, component-wallet-clock, component-wallet-clock-reverse, component-wallet-intake, component-wallet-intake-reverse, component-wallet-listen, component-wallet-listen-reverse, component-wallet-target, component-wallet-target-reverse, component-wallet-pool, component-wallet-pool-reverse, component-wallet-prime, component-wallet-prime-reverse, component-wallet-refresh, component-wallet-refresh-reverse, component-wallet-grace, component-wallet-grace-reverse, component-wallet-restart, component-wallet-checkout, component-wallet-fill, component-wallet-fill-reverse, component-wallet-ceiling, component-wallet-burst, component-wallet-auth, component-wallet-auth-reverse, component-green, component-create, component-plain, component-poll, component-poll-reverse, component-existing, component-instant, component-delivery, component-capture-pair, component-capture-reverse, component-notify-pair, component-notify-reverse, component-expedite-pair, component-expedite-reverse, component-bind-pair, component-bind-reverse, component-admit-pair, component-admit-reverse, component-quota-pair, component-quota-reverse, component-lanes-pair, component-lanes-reverse, component-pay-poll, component-pay-poll-reverse, component-pay-workers, component-pay-workers-reverse, component-pay-width, component-pay-width-reverse, component-stages, component-recovery, component-issuer, component-pools, component-preload, component-redemption, component-redemption-pair, component-redemption-reverse, wallet-checks, pages, read-paths, acceptance, priority, creation, completion, efficiency, checkout-paths, checkout-grace, checkout-intake, checkout-ready, checkout-background, checkout-window, checkout-jdbc, checkout-tuned, checkout-dispatch, checkout-hotspots, checkout-capture, checkout-notify, checkout-wallet, checkout-charges, checkout-sales, checkout-ledger, checkout-fence, checkout-query, checkout-node, checkout-lean, checkout-budget, checkout-bind, checkout-quote, checkout-recheck, checkout-signal, checkout-protect, checkout-relay]
         default: smoke
         required: true
-      wallet_inline_spin:
-        description: Reuse a completed flush for the final wallet clock spin
+      wallet_serial_v8:
+        description: Disable background V8 tasks on the one-core wallet driver
         type: boolean
         default: false
       wallet_http_trace:
@@ -82,7 +82,7 @@ jobs:
           node-version: '22'
       - name: Check the wallet clock and arrival grid
         run: node --test perf/chain/cloud-claims.test.cjs perf/chain/cloud-direct-wallet.test.cjs
-      - name: Compare the final wait against a synthetic loopback response
+      - name: Compare V8 scheduling against a synthetic loopback response
         timeout-minutes: 4
         run: taskset -c 0,1,2 node perf/chain/cloud-wallet-calibration.cjs
   measure:
@@ -511,14 +511,14 @@ jobs:
         env:
           WALLET_RATE: ${{ inputs.wallet_rate }}
           WALLET_TRACE_INPUT: ${{ inputs.wallet_http_trace }}
-          WALLET_INLINE_INPUT: ${{ inputs.wallet_inline_spin }}
+          WALLET_SERIAL_INPUT: ${{ inputs.wallet_serial_v8 }}
         if: matrix.mode == 'component-direct-wallet' && github.event_name == 'workflow_dispatch' && runner.environment == 'github-hosted'
         run: |
           node --test perf/chain/cloud-direct-wallet.test.cjs
           python3 -B -m unittest discover -s perf/chain -p test_cloud_direct_wallet.py
           python3 -B -m unittest discover -s perf/chain -p test_cloud_wallet_http.py
           export WALLET_TOMCAT_TRACE="$WALLET_TRACE_INPUT"
-          export WALLET_INLINE_SPIN="$WALLET_INLINE_INPUT"
+          export WALLET_SERIAL_V8="$WALLET_SERIAL_INPUT"
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service -am -Dskip.ut=true -Djacoco.skip=true package
           case "$SUITE" in
             component-direct-wallet) arms=(async direct) ;;

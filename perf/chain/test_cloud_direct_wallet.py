@@ -442,26 +442,31 @@ class DirectWalletTest(unittest.TestCase):
         self.assertTrue(profile([8] * 6 + [13, 14, 15])['growing'])
 
     def test_last_wait_retains_overrun_and_rejects_inconsistent_evidence(self):
-        span = dict(elapsed_ms=24.7, main_runtime_ms=13.1, main_runnable_ms=10.8, user_us=14560, system_us=2100)
+        span = dict(elapsed_ms=24.7, main_runtime_ms=13.1, main_runnable_ms=10.8, main_slices=18,
+                    user_us=14560, system_us=2100)
         wait = dict(kind='spin', due_before_end_us=500, entered_before_end_us=900,
                     elapsed_us=1100, overshoot_us=700, park_requested_us=0)
         wait.update(reused_flush=True)
         timing = dict(preparation_gc='auto', opening=span, tail=span, last_wait=wait, last_write_before_end_us=800,
-                      reuse_flush=True, reused_turns=4, inline_spin=False, inline_spins=0)
-        def check(data, inline=False):
-            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800,
-                                                       boundary=dict(flushed=4, tailSpins=2))), inline)
+                      reuse_flush=True, reused_turns=4, serial_v8=False)
+        def check(data):
+            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800, boundary=dict(flushed=4))))
         check(timing)
         check(timing | dict(last_wait=None, tail=None))
-        enabled = timing | dict(inline_spin=True, inline_spins=1)
-        check(enabled, True)
-        for change in (dict(inline_spin=False), dict(inline_spins=False), dict(inline_spins=3),
-                       dict(inline_spins=0), dict(inline_spins=-1), dict(reused_turns=1, inline_spins=2)):
+        enabled = timing | dict(serial_v8=True)
+        with patch.dict(trial.os.environ, SUITE='component-wallet-prime', GITHUB_EVENT_NAME='workflow_dispatch',
+                        WALLET_SERIAL_V8='true'):
+            check(enabled)
             with self.assertRaises(RuntimeError):
-                check(enabled | change, True)
+                check(timing)
+            for change in (dict(GITHUB_EVENT_NAME='pull_request'), dict(SUITE='component-wallet-restart'),
+                           dict(WALLET_SERIAL_V8='1')):
+                with patch.dict(trial.os.environ, **change), self.assertRaises(RuntimeError):
+                    trial.serial_v8()
         with self.assertRaises(RuntimeError):
             check(enabled)
         for change in (dict(last_wait=wait | dict(overshoot_us=0)), dict(tail=span | dict(main_runtime_ms=-1)),
+                       dict(tail=span | dict(main_slices=-1)), dict(opening=span | dict(main_slices=False)),
                        dict(reused_turns=5), dict(reused_turns=0), dict(last_wait=wait | dict(kind='poll')),
                        dict(preparation_gc='forced'), dict(last_write_before_end_us=-3)):
             with self.assertRaises(RuntimeError):
@@ -882,6 +887,7 @@ class DirectWalletTest(unittest.TestCase):
                 self.assertEqual(1, launch.call_count)
                 self.assertEqual('--redis-scale-session', launch.call_args.args[0][-1])
                 self.assertIn('--expose-gc', launch.call_args.args[0])
+                self.assertNotIn('--single-threaded', launch.call_args.args[0])
                 self.assertEqual('redis', launch.call_args.kwargs['env']['WALLET_ARM'])
             stop.assert_called_once_with(process)
 
