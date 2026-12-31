@@ -65,6 +65,12 @@ Commit(batch, changed) ==
              THEN sent \cup {Owner(id) : id \in batch} ELSE sent
   /\ UNCHANGED <<deadline, wallet, waiting, response, call, admission, budget>>
 
+ConfirmWallet(id) ==
+  /\ id \in wallet
+  /\ confirmed' = confirmed \cup {id}
+  /\ sent' = sent \cup {Owner(id)}
+  /\ UNCHANGED <<deadline, wallet, waiting, response, call, admission, budget>>
+
 Notify ==
   /\ response \in {"pending", "signal"}
   /\ call \in waiting \cap sent
@@ -84,7 +90,7 @@ Next ==
   \/ AdmissionComplete \/ InlineDecision \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
   \/ \E available \in BOOLEAN : ObserveSignal(available)
   \/ SignalDeadline
-  \/ \E id \in Items : Materialize(id)
+  \/ \E id \in Items : Materialize(id) \/ ConfirmWallet(id)
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout)

@@ -181,6 +181,8 @@ PostCommitOnly == [][
     /\ UNCHANGED walletVars
     /\ state[Watched] \in Committed
     /\ Reply(Watched, Buyer(Watched)).status = "delivered"
+    /\ Reply(Watched, Buyer(Watched)).id = ids[Watched]
+    /\ ids[Watched] # 0
     /\ (handoff' = "cleared" => handoff \in {"notified", "missed"})
 ]_vars
 

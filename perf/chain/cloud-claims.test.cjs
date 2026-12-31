@@ -562,6 +562,41 @@ test('measuring the last dispatch separates preemption, launch and finish withou
   }
 });
 
+test('a completed socket flush replaces only the redundant turn when the rest of the window has capacity', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  for (const scenario of ['control', 'ready', 'shortage', 'stalled']) {
+    const diagnostics = clientDiagnostics('buffer', 'auto', scenario !== 'control');
+    let clock = 0;
+    let pendingWrite;
+    let checked = 0;
+    diagnostics.prepared();
+    try {
+      const row = await drive(first, 1000, 15, '123', async (buyer, path, key, written) => {
+        if (clock < 14990 || clock >= 14999) written(true);
+        else if (scenario === 'stalled') pendingWrite = written;
+        else process.nextTick(written, true);
+        return accepted(buyer);
+      }, () => clock, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        assert.equal(trace.reuse, scenario === 'ready');
+        assert.equal(poll, scenario === 'shortage' || scenario === 'stalled');
+        if (pendingWrite) {
+          pendingWrite(false);
+          pendingWrite = undefined;
+        }
+        clock = due;
+      }, true, 'tick', needed => scenario === 'shortage' && ++checked % 2 === 0 ? 0 : needed,
+      diagnostics, 1000, 1.5);
+      assert.equal(row.stop, '');
+      assert.equal(row.writes.timing.reused_turns, scenario === 'ready' ? 9 : 0);
+      assert.equal(row.writes.timing.last_wait.reused_flush, scenario === 'ready');
+      assert.equal(row.writes.observed, 15000);
+      assert.equal(row.writes.past_end + row.writes.early, 0);
+    } finally {
+      diagnostics.close();
+    }
+  }
+});
+
 test('a saturated client reports its partial opening without inventing a final wait', async () => {
   const { clientDiagnostics } = require('./cloud-claims.cjs');
   const diagnostics = clientDiagnostics('buffer', 'forced');

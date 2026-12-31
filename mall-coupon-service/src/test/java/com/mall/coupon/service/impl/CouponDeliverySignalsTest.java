@@ -50,6 +50,23 @@ class CouponDeliverySignalsTest {
     }
 
     @Test
+    void committedWalletBatchPreservesIdentitiesAndReplayCannotSignalTwice() {
+        var first = new RedisCouponGrants.Grant(23, "first", 7, java.time.LocalDateTime.of(2026, 1, 1, 0, 0));
+        var other = new RedisCouponGrants.Grant(24, "second", 8, first.allocatedAt());
+        var waiter = signals.await(41, 23, pending).toCompletableFuture();
+        signals.afterWalletCommit(42, List.of(first));
+        assertFalse(waiter.isDone());
+        signals.afterWalletCommit(41, List.of(other, first));
+        assertEquals(delivered, waiter.getNow(null));
+        assertTrue(signals.confirmed(41, 23, 7, "first"));
+        assertTrue(signals.confirmed(41, 24, 8, "second"));
+        assertFalse(signals.confirmed(41, 23, 7, "second"));
+        assertFalse(signals.confirmed(41, 24, 7, "first"));
+        signals.afterWalletCommit(41, List.of(first));
+        assertEquals(1, count("notified"));
+    }
+
+    @Test
     void onlyExactBuyerClaimAndTemplateAfterCompleteCreditCanAdvanceReceipt() throws Exception {
         var first = signals.await(41, 23, pending).toCompletableFuture();
         assertEquals(pending, signals.await(41, 23, pending).toCompletableFuture().getNow(null));

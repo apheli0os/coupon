@@ -6,8 +6,8 @@ const { availableParallelism } = require('node:os');
 
 const endpoint = '/api/coupon/claim/42/requests?receiptVersion=2';
 
-function preparationArms(reverse) {
-  return reverse ? ['auto', 'forced'] : ['forced', 'auto'];
+function flushArms(reverse) {
+  return reverse ? ['reuse', 'control'] : ['control', 'reuse'];
 }
 
 function calibrationPlan() {
@@ -42,9 +42,9 @@ async function serve() {
     for (const key of ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'GITHUB_EVENT_NAME', 'SUITE']) {
       env[key] = process.env[key];
     }
-    for (const preparation of preparationArms(process.env.SUITE.endsWith('-reverse'))) {
+    for (const policy of flushArms(process.env.SUITE.endsWith('-reverse'))) {
       const child = spawn('taskset', ['-c', '3', process.execPath, '--expose-gc', '--max-semi-space-size=32',
-        __filename, 'client', preparation], { env, timeout: 116000, stdio: 'inherit' });
+        __filename, 'client', policy], { env, timeout: 116000, stdio: 'inherit' });
       const [status] = await once(child, 'exit');
       if (status !== 0) throw new Error('calibration_failed');
     }
@@ -60,16 +60,15 @@ async function calibrate() {
   const { submitOnly, traffic } = require('./cloud-direct-wallet.cjs');
   if (port !== 23181 || availableParallelism() !== 1) throw new Error('invalid_calibration_client');
   try {
-    const preparation = process.argv[3];
-    if (!preparationArms(false).includes(preparation)) throw new Error('invalid_preparation');
+    const policy = process.argv[3];
+    if (!flushArms(false).includes(policy)) throw new Error('invalid_policy');
     for (const [index, [rate, seconds, mode]] of calibrationPlan().entries()) {
       const first = 800000000 + index * cohortStride;
-      const diagnostics = clientDiagnostics('buffer', preparation);
+      const diagnostics = clientDiagnostics('buffer', 'auto', policy === 'reuse');
       const clock = traffic(seconds);
       let run;
       try {
         const token = prepareBuyers(first, rate, seconds, credential, 'buffer', rate);
-        if (preparation === 'forced') global.gc();
         diagnostics.prepared();
         const send = (user, path, key, write) => submitOnly(token(user), path, key, write, clock);
         run = await drive(first, rate, seconds, '42', send, clock.clock, undefined, undefined,
@@ -84,7 +83,7 @@ async function calibrate() {
       const complete = !run.stop && !run.writes.past_end && latencies.length === rate * seconds
         && run.writes.observed === latencies.length && clock.counts.pending === latencies.length;
       console.log('Client calibration', JSON.stringify({ rate, seconds, artificial_delay_ms: 25, complete, spin_ms: 1.5,
-        mode, preparation, timing: run.writes.timing, startup: run.writes.startup, window: run.writes.client_diagnostics.window,
+        mode, policy, timing: run.writes.timing, startup: run.writes.startup, window: run.writes.client_diagnostics.window,
         worst_delay: run.writes.client_diagnostics.worst_delay,
         stop_at: run.stop_at, boundary: run.writes.boundary, end_margin_us: run.writes.end_margin_us,
         sent: latencies.length, peak: run.peak, late: run.writes.past_end, scheduler_ms: run.delay_ms,
@@ -108,4 +107,4 @@ if (require.main === module) main().catch(() => {
   process.exitCode = 1;
 });
 
-module.exports = { allowed, reply, calibrationPlan, preparationArms };
+module.exports = { allowed, reply, calibrationPlan, flushArms };

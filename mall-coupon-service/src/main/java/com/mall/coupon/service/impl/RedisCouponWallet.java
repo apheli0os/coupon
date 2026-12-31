@@ -482,9 +482,7 @@ public final class RedisCouponWallet {
         try {
             var notifier = signals.getIfAvailable();
             if (notifier != null) {
-                var delivered = batch.stream().map(grant -> new CouponIssue(grant.id(), template.getId(), grant.buyer(),
-                        template.getMerchantId(), grant.key(), 0, null, null, 0, true)).toList();
-                notifier.afterConfirmation(delivered, delivered.size());
+                notifier.afterWalletCommit(template.getId(), batch);
             }
         } catch (RuntimeException failure) {
             record("notification_unconfirmed", 1);

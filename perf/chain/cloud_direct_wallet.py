@@ -617,7 +617,8 @@ def verify_startup(row):
 
 def verify_client_timing(row):
     evidence = row['writes']['timing']
-    require(evidence['preparation_gc'] == 'auto'
+    require(evidence['preparation_gc'] == 'auto' and evidence['reuse_flush'] is True
+            and 0 <= evidence['reused_turns'] <= row['writes']['boundary']['flushed']
             and evidence['last_write_before_end_us'] == row['writes']['end_margin_us'],
             'Wrong preparation or final write timing')
     for span in (evidence['opening'], evidence.get('tail')):
@@ -628,6 +629,7 @@ def verify_client_timing(row):
     wait = evidence['last_wait']
     if wait is not None:
         require(wait['kind'] in ('timer', 'spin', 'poll', 'park')
+                and (not wait['reused_flush'] or (wait['kind'] in ('spin', 'park') and evidence['reused_turns'] > 0))
                 and 0 <= wait['due_before_end_us'] <= wait['entered_before_end_us'] <= 25000
                 and wait['elapsed_us'] >= 0 and wait['park_requested_us'] >= 0
                 and abs(wait['elapsed_us'] - wait['entered_before_end_us']
@@ -810,6 +812,17 @@ class WalletTrial(issuer.ThreadExperiment):
             time.sleep(0.1)
         return round(1000 * (time.monotonic() - started), 3)
 
+    def measure_pending_drain(self, row, driver):
+        template = identity(driver['template'])
+        if driver['stop'] or driver['failures']:
+            time.sleep(3)
+        row['recovery_drain_ms'] = self.drain_redis_wallet(template)
+        if self.data['arm'] == 'intake2p':
+            elapsed = time.time_ns() / 1000000 - driver['epoch']
+            require(elapsed >= driver['wall_span_ms'] - 2, 'Allocation and observation clocks disagree')
+            row['wallet_drain_upper_ms'] = round(max(0, elapsed - row['seconds'] * 1000), 3)
+            row['post_client_observation_ms'] = round(max(0, elapsed - driver['wall_span_ms']), 3)
+
     def verify_redis_template(self, template, total, expected, first, launched):
         wallets, counts = redis_wallet_evidence(self, self.template_evidence(template), template, total, expected, first, launched)
         if self.clock is not None:
@@ -873,7 +886,12 @@ class WalletTrial(issuer.ThreadExperiment):
             row['thread_time'] = {name: profile.schedule_delta(start, profile.scheduler(self.pids[name]))
                                   for name, start in threads.items()}
         intake = self.data['arm'] == 'intake2p'
+        if self.redis_wallet:
+            self.measure_pending_drain(row, driver)
         recipients = summarize(row, driver, first, intake)
+        if intake:
+            require(row['wallet_drain_upper_ms'] + 2 >= row['elapsed_ms'] - seconds * 1000,
+                    'Pending drain was observed before the last client response')
         if self.ceiling or self.redis_scale:
             row['client_connections'] = connection_summary(row['writes'], index)
         if self.redis_scale:
@@ -882,16 +900,11 @@ class WalletTrial(issuer.ThreadExperiment):
             issuer.verify_client_diagnostics(row, 'buffer' if self.burst else 'array')
             row.update(steady_profile(self.process_samples, driver, seconds, self.servers.split(',')))
         self.save()
-        if row['stop'] or row['failures']:
-            time.sleep(3)
-        if self.redis_wallet:
-            row['recovery_drain_ms'] = self.drain_redis_wallet(identity(driver['template']))
-            if intake:
-                elapsed = time.time_ns() / 1000000 - driver['epoch']
-                require(elapsed >= row['elapsed_ms'] - 2, 'Allocation and observation clocks disagree')
-                row['wallet_drain_upper_ms'] = round(max(0, elapsed - seconds * 1000), 3)
-        elif not self.direct:
-            self.drain(identity(driver['template']), len(recipients))
+        if not self.redis_wallet:
+            if row['stop'] or row['failures']:
+                time.sleep(3)
+            if not self.direct:
+                self.drain(identity(driver['template']), len(recipients))
         after, finish, final, _, _ = self.metrics()
         row['admission_after'] = self.admission
         row['timers'] = profile.timer_delta(timers, finish)
@@ -992,7 +1005,7 @@ def summary(row):
         if row.get('intake_only'):
             result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
                                                'accepted_within_500ms', 'accepted_scheduled_within_500ms',
-                                               'accepted_tail_ms', 'wallet_drain_upper_ms')})
+                                               'accepted_tail_ms', 'wallet_drain_upper_ms', 'post_client_observation_ms')})
         result['redispatches'] = row['delta']['redispatches']
         result.update(initial_in_window=row['initial_in_window'], initial_tps=row['initial_tps'],
                       window_tps=row['window_tps'], queue={k: row['delta']['redis_' + k] for k in QUEUE_METRICS})

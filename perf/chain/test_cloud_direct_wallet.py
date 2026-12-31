@@ -19,6 +19,24 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_drain_includes_client_handoff_and_never_accepts_an_earlier_clock(self):
+        runner = trial.WalletTrial.__new__(trial.WalletTrial)
+        runner.data = dict(arm='intake2p')
+        runner.drain_redis_wallet = MagicMock(return_value=31.2)
+        driver = dict(template='2', epoch=1700000000000, wall_span_ms=30020, stop='', failures={})
+        row = dict(seconds=30)
+        with patch.object(trial.time, 'time_ns', return_value=(driver['epoch'] + 30180) * 1000000):
+            runner.measure_pending_drain(row, driver)
+        self.assertEqual((180, 160, 31.2), (row['wallet_drain_upper_ms'], row['post_client_observation_ms'],
+                                           row['recovery_drain_ms']))
+        runner.drain_redis_wallet.assert_called_once_with(2)
+        with patch.object(trial.time, 'time_ns', return_value=(driver['epoch'] + 30000) * 1000000), \
+                self.assertRaises(RuntimeError):
+            runner.measure_pending_drain(row, driver)
+        with patch.object(trial.time, 'sleep') as sleep:
+            runner.measure_pending_drain(row, driver | dict(stop='scheduler'))
+            sleep.assert_called_once_with(3)
+
     def test_wait_counters_use_existing_receipt_metrics(self):
         signals = dict(early=2, late_near=1, late_far=1, saturated=1, duplicate=1, cancelled=0)
         outcomes = dict(direct=4, notified=3, timeout=3)
@@ -320,12 +338,15 @@ class DirectWalletTest(unittest.TestCase):
         span = dict(elapsed_ms=24.7, main_runtime_ms=13.1, main_runnable_ms=10.8, user_us=14560, system_us=2100)
         wait = dict(kind='spin', due_before_end_us=500, entered_before_end_us=900,
                     elapsed_us=1100, overshoot_us=700, park_requested_us=0)
-        timing = dict(preparation_gc='auto', opening=span, tail=span, last_wait=wait, last_write_before_end_us=800)
+        wait.update(reused_flush=True)
+        timing = dict(preparation_gc='auto', opening=span, tail=span, last_wait=wait, last_write_before_end_us=800,
+                      reuse_flush=True, reused_turns=4)
         def check(data):
-            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800)))
+            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800, boundary=dict(flushed=4))))
         check(timing)
         check(timing | dict(last_wait=None, tail=None))
         for change in (dict(last_wait=wait | dict(overshoot_us=0)), dict(tail=span | dict(main_runtime_ms=-1)),
+                       dict(reused_turns=5), dict(reused_turns=0), dict(last_wait=wait | dict(kind='poll')),
                        dict(preparation_gc='forced'), dict(last_write_before_end_us=-3)):
             with self.assertRaises(RuntimeError):
                 check(timing | change)

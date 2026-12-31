@@ -217,7 +217,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
   const allowedRate = scale ? rate : target;
   const storage = target || scale ? 'buffer' : 'array';
   const traced = env.WALLET_COMMIT_CLOCK === 'true' && scale;
-  const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage, traced ? 'auto' : null) : null;
+  const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage, traced ? 'auto' : null, traced) : null;
   let pool;
   try {
     const preparing = performance.now();

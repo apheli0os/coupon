@@ -7,10 +7,10 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
-test('the isolated preparation comparison reverses only explicit GC and repeats the real 4k windows', () => {
-  const { calibrationPlan, preparationArms } = require('./cloud-wallet-calibration.cjs');
-  assert.deepEqual(preparationArms(false), ['forced', 'auto']);
-  assert.deepEqual(preparationArms(true), preparationArms(false).reverse());
+test('the isolated timing comparison reverses only flush reuse and repeats the real 4k windows', () => {
+  const { calibrationPlan, flushArms } = require('./cloud-wallet-calibration.cjs');
+  assert.deepEqual(flushArms(false), ['control', 'reuse']);
+  assert.deepEqual(flushArms(true), flushArms(false).reverse());
   assert.deepEqual(calibrationPlan(), [[1000, 15, 'off'], [4000, 30, 'observe'], [4000, 60, 'observe']]);
 });
 
@@ -135,8 +135,9 @@ test('only measured Kafka cohorts use the automatic collector and observe high r
   const observed = [];
   const run = (args, arm, scope) => measure(args, arm, scope, {
     setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => assert.fail('forced collection'),
-    clientDiagnostics: (storage, mode) => {
+    clientDiagnostics: (storage, mode, reuse) => {
       assert.equal(mode, 'auto');
+      assert.equal(reuse, true);
       return { prepared() {}, close() {} };
     },
     drive: async (...args) => {

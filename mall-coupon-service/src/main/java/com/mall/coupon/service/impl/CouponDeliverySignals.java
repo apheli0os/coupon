@@ -233,15 +233,24 @@ public final class CouponDeliverySignals {
             return;
         }
         for (var issue : pending) {
-            var key = new Key(issue.templateId(), issue.userId(), issue.claimId());
-            long observed = clock.getAsLong();
-            confirmedAt.put(key, new Confirmation(observed, issue.requestKey()));
-            var notify = waiting.get(key);
-            if (notify != null) {
-                notify.accept(observed);
-            }
-            observeLate(key, observed);
+            notifyCommitted(new Key(issue.templateId(), issue.userId(), issue.claimId()), issue.requestKey());
         }
+    }
+
+    void afterWalletCommit(long template, List<RedisCouponGrants.Grant> grants) {
+        for (var grant : grants) {
+            notifyCommitted(new Key(template, grant.buyer(), grant.id()), grant.key());
+        }
+    }
+
+    private void notifyCommitted(Key key, String requestKey) {
+        long observed = clock.getAsLong();
+        confirmedAt.put(key, new Confirmation(observed, requestKey));
+        var notify = waiting.get(key);
+        if (notify != null) {
+            notify.accept(observed);
+        }
+        observeLate(key, observed);
     }
 
     private void observeLate(Key key, Long observed) {

@@ -142,7 +142,7 @@ function worstDelay(start, rate, sends, stopAt, entries) {
     gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
 }
 
-function clientDiagnostics(storage, preparationGc = null) {
+function clientDiagnostics(storage, preparationGc = null, reuseFlush = false) {
   const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
   const batches = [];
   const observer = new PerformanceObserver(list => batches.push(list));
@@ -154,6 +154,7 @@ function clientDiagnostics(storage, preparationGc = null) {
   const before = clientPoint();
   return {
     preparationGc,
+    reuseFlush,
     prepared() { prepared = clientPoint(); },
     start() {
       opening = clientPoint();
@@ -199,7 +200,7 @@ function parkBeforeDeadline(due, now, park) {
 async function yieldAtBoundary(due, precise, poll, spin = false, trace) {
   if (precise) {
     if (poll) await yieldLoop();
-    else await new Promise(resolve => process.nextTick(resolve));
+    else if (!trace?.reuse) await new Promise(resolve => process.nextTick(resolve));
     if (trace) trace.resume = performance.now();
     if (!spin) parkBeforeDeadline(due, () => performance.now(), delay => {
       if (trace) trace.park = delay;
@@ -212,11 +213,12 @@ async function yieldAtBoundary(due, precise, poll, spin = false, trace) {
   while (performance.now() < due) {}
 }
 
-function timingWindow(start, end, first, point, policy) {
+function timingWindow(start, end, first, point, preparationGc, reuseFlush) {
   let opening;
   let tail;
   let closed;
   let last;
+  let reused = 0;
   const micros = ms => Math.round(ms * 1000);
   return {
     checkpoint(tick) {
@@ -231,8 +233,14 @@ function timingWindow(start, end, first, point, policy) {
       return false;
     },
     wait(tick, due) {
-      last = { tick, due, kind: 'timer', park: 0 };
+      last = { tick, due, kind: 'timer', park: 0, reuse: false };
       return last;
+    },
+    afterFlush() {
+      if (reuseFlush) {
+        last.reuse = true;
+        reused++;
+      }
     },
     close() { closed ??= point(); },
     summary(writes) {
@@ -244,13 +252,14 @@ function timingWindow(start, end, first, point, policy) {
       let edge = null;
       if (last) {
         const { tick, due, kind, park, ready, resume, wake, returned } = last;
-        edge = { kind, due_before_end_us: micros(end - due), entered_before_end_us: micros(end - tick),
+        edge = { kind, reused_flush: last.reuse, due_before_end_us: micros(end - due), entered_before_end_us: micros(end - tick),
           flush_us: ready == null ? null : micros(ready - tick),
           yield_us: resume == null ? null : micros(resume - ready),
           park_requested_us: micros(park), park_elapsed_us: wake == null ? null : micros(wake - resume),
           elapsed_us: micros(returned - tick), overshoot_us: micros(returned - due) };
       }
-      return { preparation_gc: policy, opening: span(first, opening ?? closed), tail: tail && span(tail, closed),
+      return { preparation_gc: preparationGc, reuse_flush: reuseFlush, reused_turns: reused,
+        opening: span(first, opening ?? closed), tail: tail && span(tail, closed),
         last_wait: edge, last_write_before_end_us: writes.end_margin_us };
     }
   };
@@ -312,7 +321,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const start = now();
   const end = start + seconds * 1000;
   const timing = fixedProbe && diagnostics?.preparationGc
-    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc) : null;
+    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc, diagnostics.reuseFlush) : null;
   const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
@@ -401,6 +410,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
             }
             if (writes.observed === launched) writes.boundary.flushed++;
             shortage = available(left) < left;
+            if (trace && !shortage && writes.observed === launched) timing.afterFlush();
           }
           poll = shortage || writes.observed < launched;
           writes.boundary.rounds++;
