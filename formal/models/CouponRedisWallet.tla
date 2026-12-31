@@ -186,6 +186,15 @@ PostCommitOnly == [][
     /\ (handoff' = "cleared" => handoff \in {"notified", "missed"})
 ]_vars
 
+AllocationUsesCurrentQuota == [][
+  LET added == Funded(ids') \ Funded(ids)
+  IN /\ remaining' + Cardinality(added) = remaining
+     /\ \A k \in added :
+         /\ phase = "open" /\ trusted /\ remaining > 0
+         /\ Cardinality(Owned(ids, Buyer(k))) < Limit
+         /\ state[k] = "empty" /\ state'[k] = "fresh"
+]_vars
+
 CommitIsPermanent == [][
   /\ \A k \in Funded(ids) : ids'[k] = ids[k]
   /\ \A k \in Keys :

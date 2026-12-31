@@ -294,6 +294,7 @@
     ],
     "util/LuaScriptExecutor.java": [
       "CouponLifecycle",
+      "CouponRedisWallet",
       "SeckillProtocol",
       "SeckillAdmission",
       "SeckillReservationRecovery",

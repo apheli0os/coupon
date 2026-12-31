@@ -2,11 +2,14 @@ package com.mall.common.util;
 
 import lombok.RequiredArgsConstructor;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.scripting.support.ResourceScriptSource;
 import org.springframework.stereotype.Component;
+import org.springframework.util.ResourceUtils;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -77,12 +80,22 @@ public class LuaScriptExecutor {
 
     @SuppressWarnings("rawtypes")
     DefaultRedisScript<List> getOrLoadScript(String scriptPath) {
-        return scriptCache.computeIfAbsent(scriptPath, path -> {
-            DefaultRedisScript<List> script = new DefaultRedisScript<>();
-            script.setScriptSource(new ResourceScriptSource(new ClassPathResource(path)));
-            script.setResultType(List.class);
+        return scriptCache.computeIfAbsent(scriptPath, path -> loadScript(new ClassPathResource(path)));
+    }
+
+    @SuppressWarnings("rawtypes")
+    static DefaultRedisScript<List> loadScript(Resource resource) {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setResultType(List.class);
+        script.setScriptSource(new ResourceScriptSource(resource));
+        try {
+            if (ResourceUtils.isJarURL(resource.getURL())) {
+                script.setScriptText(script.getScriptAsString());
+            }
+        } catch (IOException unavailable) {
             return script;
-        });
+        }
+        return script;
     }
 
     /** 从脚本结果中取 code 与附加值，缺省为系统错误 */
