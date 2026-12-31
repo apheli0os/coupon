@@ -63,3 +63,10 @@ class WalletHttpTest(unittest.TestCase):
         self.driver['samples'][1][3] = '7'
         with self.assertRaises(RuntimeError):
             self.summarize()
+
+    def test_clock_error_reports_the_boundary_without_recording_request_identity(self):
+        self.listener[1] = (1010, 1040)
+        with self.assertRaisesRegex(RuntimeError, 'begin_before_send'):
+            self.summarize()
+        self.assertEqual(self.row['http_clock_errors'], {'begin_before_send': dict(count=1, max_excess_ms=7)})
+        self.assertNotIn('http_timing', self.row)

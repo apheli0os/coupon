@@ -79,8 +79,25 @@ Notify ==
 
 Timeout ==
   /\ call \in waiting
-  /\ waiting' = {} /\ response' = "lookup"
+  /\ waiting' = {} /\ response' = IF response = "pending" THEN "writing" ELSE "lookup"
   /\ budget' = 0 /\ UNCHANGED <<deadline, wallet, confirmed, sent, call, admission>>
+
+NoSlot ==
+  /\ response = "none"
+  /\ response' = "writing"
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
+OriginalRequest(id) == IF id = 1 THEN "A" ELSE "B"
+RecentReceipt(owner, request) ==
+  {id \in Items : Owner(id) = owner /\ owner \in sent /\ OriginalRequest(id) = request}
+AtWrite(buyer, request, valid) ==
+  IF valid /\ buyer = call /\ RecentReceipt(buyer, request) # {} THEN "refreshed" ELSE "lookup"
+
+WritePending ==
+  /\ response = "writing"
+  /\ \E buyer \in Keys, request \in {"A", "B", "unseen"}, valid \in BOOLEAN :
+       response' = AtWrite(buyer, request, valid)
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
 
 LoseNotification ==
   /\ sent' = {}
@@ -88,15 +105,26 @@ LoseNotification ==
 
 Next ==
   \/ AdmissionComplete \/ InlineDecision \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ NoSlot \/ WritePending
   \/ \E available \in BOOLEAN : ObserveSignal(available)
   \/ SignalDeadline
   \/ \E id \in Items : Materialize(id) \/ ConfirmWallet(id)
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout)
-OriginalRequest(id) == IF id = 1 THEN "A" ELSE "B"
-RecentReceipt(owner, request) ==
-  {id \in Items : Owner(id) = owner /\ owner \in sent /\ OriginalRequest(id) = request}
+Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout) /\ WF_vars(WritePending)
+RefreshSafety ==
+  /\ (response = "refreshed" => call \in {Owner(id) : id \in confirmed \cap wallet})
+  /\ \A buyer \in Keys, request \in {"A", "B", "unseen"}, valid \in BOOLEAN :
+       AtWrite(buyer, request, valid) = "refreshed" =>
+         /\ valid /\ buyer = call /\ call \in sent
+         /\ \E id \in confirmed \cap wallet : Owner(id) = call /\ OriginalRequest(id) = request
+RefreshOnce == [][
+  /\ (response # "refreshed" /\ response' = "refreshed" =>
+        /\ response = "writing" /\ call \in sent
+        /\ UNCHANGED <<wallet, confirmed, waiting, sent, call, admission, budget>>)
+  /\ (response = "refreshed" => response' = "refreshed")
+]_vars
+PendingWritten == [](response = "writing" => <>(response \in {"lookup","refreshed"}))
 RecentReceiptSafety ==
   \A owner \in Keys, request \in {"A", "B", "unseen"} :
     LET hit == RecentReceipt(owner, request)

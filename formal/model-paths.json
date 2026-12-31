@@ -569,6 +569,9 @@
       "CouponIssueScheduling",
       "CouponDeliverySignals"
     ],
+    "controller/CouponPendingReceiptAdvice.java": [
+      "CouponDeliverySignals"
+    ],
     "service/impl/CouponDeliverySignals.java": [
       "CouponDeliverySignals"
     ],

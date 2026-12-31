@@ -2,6 +2,14 @@
 
 ## 异步交付对照
 
+### 回应前核对原券
+
+仅在 `redis-wallet-trial` 试验配置下同时开启 `mall.coupon.issue.await-delivery` 和 `mall.coupon.issue.refresh-pending-response` 才生效。两个手动对照为 `component-wallet-refresh` 和 `component-wallet-refresh-reverse`。两边使用相同的 100 ms 等待、256 个等待槽、原有身份校验与撤销检查。常规领取、只登记和查询接口均不使用该逻辑。
+
+等待到期时，业务线程准备返回 PENDING。若钱包在 Spring 输出本次响应前提交，本机已有对应通知。此时按已认证买家、模板、同一券号与请求键核对，只在全部匹配时返回原券 DELIVERED。该步骤只读原有通知缓存，不重新分配、不延长等待、不访问数据库和 Redis。缓存未命中、证据已失效或归属不吻合时按原响应处理。关闭第二个开关即可恢复原行为。
+
+核账将 `refresh_checked` 与 `refresh_delivered` 分开。完整阶段中，检查数应等于仍返回 PENDING 的笔数加上输出前已核实的笔数。超时和没有空位的请求仍保留其原始判断，不能一律当作发生过 GET。另核对客户端实际收到的券号、每次 POST 与 GET、钱包提交先后和最终库存。
+
 ### 开窗预热与请求计时
 
 手动运行 `component-wallet-prime` 和 `component-wallet-prime-reverse` 分别比较先短预热或先加长预热。两组都只返回 PENDING，按每秒 10 次预热 30 秒、每秒 100 次检查 15 秒。加长组再用独立模板和买家按每秒 1,000 次登记 30 秒。预热也执行原有延迟、排空和守恒验收。两边正式档均为每秒 4,000 次、30 秒及 60 秒。新增流量也会预热发压器、数据库、连接与缓存，不能将变化全归因于 JIT。

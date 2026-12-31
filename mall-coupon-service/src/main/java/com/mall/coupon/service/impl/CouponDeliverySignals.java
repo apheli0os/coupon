@@ -57,7 +57,7 @@ public final class CouponDeliverySignals {
         return confirmation == null ? null : confirmation.time();
     }
 
-    boolean confirmed(long template, long buyer, long claim, String requestKey) {
+    public boolean confirmed(long template, long buyer, long claim, String requestKey) {
         var confirmation = confirmedAt.getIfPresent(new Key(template, buyer, claim));
         return confirmation != null && requestKey != null && requestKey.equals(confirmation.requestKey());
     }

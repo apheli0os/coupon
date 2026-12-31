@@ -57,6 +57,7 @@ def summarize(row, driver, timings, wallets, marks):
     reads = set(driver.get('read_indices', []))
     margin = row['wallet_clock']['margin_ms']
     groups = {name: [] for name in GROUPS}
+    violations = {}
     reuse = 0
     for index, (buyer, sent, received, receipt) in enumerate(driver['samples']):
         write_us, post_us, reused = traces[index]
@@ -68,9 +69,15 @@ def summarize(row, driver, timings, wallets, marks):
         begin = start - driver['epoch']
         end = finish - driver['epoch']
         commit = marks[wallets[buyer]] - driver['epoch']
-        require(sent + write <= post + .001 and post <= received + .001 and sent <= begin + margin
-                and begin <= end and begin <= post + margin and begin <= commit + margin,
-                'Inconsistent wallet HTTP clocks')
+        for boundary, error in (('write_after_post', sent + write - (post + .001)),
+                                ('post_after_receipt', post - (received + .001)),
+                                ('begin_before_send', sent - (begin + margin)),
+                                ('finish_before_begin', begin - end),
+                                ('begin_after_post', begin - (post + margin)),
+                                ('begin_after_commit', begin - (commit + margin))):
+            if error > 0:
+                count, worst = violations.get(boundary, (0, 0))
+                violations[boundary] = (count + 1, max(worst, error))
         sample = (write, begin - sent - write, end - begin, post - end, received - post, received - sent,
                   commit - begin, commit - post, sent - index * 1000 / row['rate'])
         groups['all'].append(sample)
@@ -84,6 +91,10 @@ def summarize(row, driver, timings, wallets, marks):
             groups['late_receipt_only'].append(sample)
         if index in reads:
             groups['polled'].append(sample)
+    if violations:
+        row['http_clock_errors'] = {name: dict(count=count, max_excess_ms=round(worst, 6))
+                                    for name, (count, worst) in violations.items()}
+        raise RuntimeError('Inconsistent wallet HTTP clocks: ' + ', '.join(sorted(violations)))
     require(reuse == row['writes']['connections']['reused']['count'], 'Socket reuse trace mismatch')
     return {key: summarize_group(samples) for key, samples in groups.items()}
 

@@ -69,6 +69,27 @@ class DirectWalletTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 trial.verify_grace(row | dict(delta=row['delta'] | {k: v}), 'grace2p')
 
+    def test_refreshed_success_replaces_exactly_one_pending_reply_and_requires_a_live_counter(self):
+        metrics = 'mall_coupon_issue_receipt_refresh_checked_total 3\nmall_coupon_issue_receipt_refresh_delivered_total 2'
+        self.assertEqual({}, trial.refresh_counters('', False))
+        for text, enabled in ((metrics, False), ('', True), (metrics.replace('total 3', 'total 3.5'), True)):
+            with self.assertRaises(RuntimeError):
+                trial.refresh_counters(text, enabled)
+        counts = dict(delivery_direct=1, delivery_notified=7, delivery_timeout=2, redispatches=10, redis_kafka_redrive=0,
+                      signal_early=0, signal_late_near=2, signal_late_far=0, signal_saturated=1, signal_duplicate=0,
+                      signal_cancelled=0) | trial.refresh_counters(metrics, True)
+        row = dict(planned=10, launched=10, observed_delivered=10, pending=1, polls=1, stop='', failures={},
+                   wallet_clock=dict(direct_receipts=9, polled_receipts=1), delta=counts, sql={})
+        row['wait_evidence'] = trial.wait_evidence(row)
+        with patch.dict(trial.os.environ, SUITE='component-wallet-refresh', GITHUB_EVENT_NAME='workflow_dispatch'):
+            trial.verify_wait_evidence(row, 'refresh2p')
+            with self.assertRaises(RuntimeError):
+                trial.verify_wait_evidence(row, 'kafka2p')
+            for change in (dict(refresh_delivered=3), dict(refresh_delivered=1), dict(refresh_checked=4),
+                           dict(refresh_checked=-1), dict(refresh_checked=2)):
+                with self.assertRaises(RuntimeError):
+                    trial.verify_wait_evidence(row | dict(delta=counts | change), 'refresh2p')
+
     def test_only_complete_waiting_samples_reconcile_receipts(self):
         counts = dict(delivery_direct=4, delivery_notified=3, delivery_timeout=3, redispatches=7, redis_kafka_redrive=2,
                       signal_early=2, signal_late_near=1, signal_late_far=1, signal_saturated=1, signal_duplicate=1,
@@ -292,6 +313,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-prime-reverse', ('prime2p', 'intake2p')),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
+                            ('component-wallet-refresh', ('kafka2p', 'refresh2p')),
+                            ('component-wallet-refresh-reverse', ('refresh2p', 'kafka2p')),
                             ('component-wallet-listen', ('kafka2p', 'listen2p')),
                             ('component-wallet-listen-reverse', ('listen2p', 'kafka2p')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
@@ -332,10 +355,12 @@ class DirectWalletTest(unittest.TestCase):
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         observed = trial.wallet_plan(False, False, arm)
                         self.assertEqual((*plan[:2], ('primer', 1000, 30), *plan[2:]) if arm == 'prime2p' else plan, observed)
+                    if suite in trial.commit_clock.PRIME or suite in trial.commit_clock.REFRESH:
+                        self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         self.assertIn('--server.tomcat.accesslog.enabled=true', options)
                         options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
-                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p')
+                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p', 'refresh2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -346,6 +371,9 @@ class DirectWalletTest(unittest.TestCase):
                     if arm == 'grace2p':
                         self.assertTrue(trial.observes_waits(arm))
                         options.remove('--mall.coupon.issue.delivery-grace-percent=100')
+                    if arm == 'refresh2p':
+                        self.assertTrue(trial.observes_waits(arm))
+                        options.remove('--mall.coupon.issue.refresh-pending-response=true')
                     self.assertEqual(queued, switch in options)
                     if queued:
                         options.remove(switch)

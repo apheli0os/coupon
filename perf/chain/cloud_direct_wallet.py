@@ -50,12 +50,15 @@ KAFKA_ARMS = {
     'component-wallet-prime-reverse': ('prime2p', 'intake2p'),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
+    'component-wallet-refresh': ('kafka2p', 'refresh2p'),
+    'component-wallet-refresh-reverse': ('refresh2p', 'kafka2p'),
     'component-wallet-listen': ('kafka2p', 'listen2p'),
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
 INTAKE_ARMS = ('intake2p', 'pool2p', 'prime2p')
-QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'listen2p': 2, 'grace2p': 2, **dict.fromkeys(INTAKE_ARMS, 2)}
+WAIT_ARMS = ('kafka2p', 'listen2p', 'grace2p', 'refresh2p')
+QUEUE_PARTITIONS = {'kafka24': 8, **dict.fromkeys((*INTAKE_ARMS, *WAIT_ARMS), 2)}
 LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
 REDIS_ARMS = ('redis', *WAKE_24)
@@ -96,7 +99,8 @@ def burst_rate():
 
 def trace_http():
     suite = os.environ.get('SUITE')
-    return suite in commit_clock.PRIME or (suite in commit_clock.INTAKE and os.getenv('WALLET_TOMCAT_TRACE') == 'true')
+    return (suite in commit_clock.PRIME or suite in commit_clock.REFRESH
+            or (suite in commit_clock.INTAKE and os.getenv('WALLET_TOMCAT_TRACE') == 'true'))
 
 
 def wallet_plan(steady, ceiling, arm=None):
@@ -481,7 +485,7 @@ def redispatches(coupon):
 
 
 def observes_waits(arm):
-    return (arm in ('kafka2p', 'listen2p', 'grace2p') and os.environ.get('SUITE') in commit_clock.SUITES
+    return (arm in WAIT_ARMS and os.environ.get('SUITE') in commit_clock.SUITES
             and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch')
 
 
@@ -525,6 +529,18 @@ def verify_grace(row, arm):
                 'Wallet grace assignments do not reconcile')
 
 
+def refresh_counters(coupon, enabled):
+    counts = {}
+    for name in ('checked', 'delivered'):
+        value = lab.value(coupon, 'mall_coupon_issue_receipt_refresh_' + name + '_total')
+        if enabled:
+            require(value is not None and value >= 0 and value.is_integer(), 'Missing wallet refresh counter')
+            counts['refresh_' + name] = int(value)
+        else:
+            require(value is None, 'Unexpected receipt refresh in the control')
+    return counts
+
+
 def wait_evidence(row):
     delta = row['delta']
     return dict(default_wait_slots=256, default_timeout_ms=100, spring_async_redispatches=delta['redispatches'],
@@ -540,6 +556,12 @@ def verify_wait_evidence(row, arm):
         return
     evidence = wait_evidence(row)
     require(row['wait_evidence'] == evidence, 'Changed wallet wait evidence')
+    delta = row['delta']
+    refreshed = delta.get('refresh_delivered', 0)
+    checked = delta.get('refresh_checked', 0)
+    require(type(checked) is int and type(refreshed) is int and 0 <= refreshed <= checked <= row['launched']
+            and all((k in delta) == (arm == 'refresh2p') for k in ('refresh_checked', 'refresh_delivered')),
+            'Invalid wallet refresh counts')
     if row['stop'] or row['failures'] or row['launched'] != row['planned']:
         return
     outcomes, signals = evidence['outcomes'], evidence['signals']
@@ -548,10 +570,12 @@ def verify_wait_evidence(row, arm):
     require(all(type(n) is int and n >= 0 for n in (*outcomes.values(), *signals.values()))
             and not row.get('intake_only') and not signals['cancelled']
             and sum(outcomes.values()) == row['launched'] == row['observed_delivered']
-            and signals['early'] <= outcomes['notified'] <= clock['direct_receipts']
+            and signals['early'] <= outcomes['notified'] <= clock['direct_receipts'] - refreshed
             and fallback <= outcomes['direct']
             and signals['late_near'] + signals['late_far'] <= outcomes['timeout']
-            and outcomes['timeout'] + fallback <= row['pending'] == clock['polled_receipts'] <= row['polls']
+            and outcomes['timeout'] + fallback <= row['pending'] + refreshed
+            and (arm != 'refresh2p' or checked == row['pending'] + refreshed)
+            and row['pending'] == clock['polled_receipts'] <= row['polls']
             and clock['direct_receipts'] + clock['polled_receipts'] == row['launched'],
             'Wallet wait outcomes do not reconcile with complete receipts')
 
@@ -771,6 +795,8 @@ class WalletTrial(issuer.ThreadExperiment):
                         options.append('--server.tomcat.accept-count=' + str(LISTEN_LIMITS[self.data['arm']]))
                     if self.data['arm'] == 'grace2p':
                         options.append('--mall.coupon.issue.delivery-grace-percent=100')
+                    if self.data['arm'] == 'refresh2p':
+                        options.append('--mall.coupon.issue.refresh-pending-response=true')
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -799,6 +825,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
             if observes_waits(self.data['arm']):
                 counts.update(receipt_wait_counters(coupon))
+                if os.environ['SUITE'] in commit_clock.REFRESH:
+                    counts.update(refresh_counters(coupon, self.data['arm'] == 'refresh2p'))
                 if os.environ['SUITE'] in commit_clock.GRACE:
                     counts.update(grace_counters(coupon))
         return counts
@@ -1089,6 +1117,8 @@ def summary(row):
             result['preconnected_pool'] = row['writes']['pool']
     if 'wait_evidence' in row:
         result['wait_evidence'] = row['wait_evidence']
+        if 'refresh_checked' in row['delta']:
+            result['refresh'] = {k: row['delta']['refresh_' + k] for k in ('checked', 'delivered')}
         if 'grace_selected' in row['delta']:
             result['grace'] = {k: row['delta']['grace_' + k] for k in GRACE_COUNTERS}
     if 'initial_in_window' in row:
