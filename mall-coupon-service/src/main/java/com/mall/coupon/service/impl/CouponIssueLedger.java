@@ -266,9 +266,14 @@ public class CouponIssueLedger {
         }
     }
 
-    public record Acceptance(CouponIssue issue, boolean created, @JsonIgnore FirstDispatch first) {
+    public record Acceptance(CouponIssue issue, boolean created, @JsonIgnore FirstDispatch first,
+                             @JsonIgnore CouponClaimReceipt walletReceipt) {
         public Acceptance(CouponIssue issue, boolean created) {
             this(issue, created, null);
+        }
+
+        public Acceptance(CouponIssue issue, boolean created, FirstDispatch first) {
+            this(issue, created, first, null);
         }
 
         public Acceptance {
@@ -1070,10 +1075,16 @@ public class CouponIssueLedger {
         if (current == null) {
             throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
         }
+        if (current.getRedisIssueEpoch() != null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "此活动使用 Redis 裁决库存");
+        }
         return current;
     }
 
     private ResultCode unavailableReason(CouponTemplate template, LocalDateTime now) {
+        if (template.getRedisIssueEpoch() != null) {
+            return ResultCode.PARAM_ERROR;
+        }
         if (template.getStatus() == CouponEnums.TEMPLATE_ENDED || !now.isBefore(template.getEndTime())) {
             return ResultCode.COUPON_ENDED;
         }

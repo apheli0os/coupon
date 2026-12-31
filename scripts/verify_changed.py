@@ -79,7 +79,7 @@ def java_plan(root, paths, names):
         declaration = re.search(r'\bclass\s+' + re.escape(path.stem) + r'\b', source)
         if CONTAINER.search(source) or OPT_IN.search(source[:declaration.start()] if declaration else source):
             continue
-        if (name not in paths and path.stem[:-4] not in symbols
+        if (path.name != 'ArchitectureRulesTest.java' and name not in paths and path.stem[:-4] not in symbols
                 and not symbols.intersection(re.findall(r'[A-Za-z_]\w*', source, re.ASCII))):
             continue
         qualified = relative[len('src/test/java/'):-5].replace('/', '.')
@@ -138,7 +138,11 @@ def check_reports(before):
     for (path, test), previous in before.items():
         if stamp(path) in (None, previous):
             raise ValueError('Missing fresh report for ' + test)
-        cases = [c for c in ET.parse(path).iter('testcase') if c.get('classname') == test]
+        suite = ET.parse(path).getroot()
+        names = {test}
+        if test.endswith('.architecture.ArchitectureRulesTest') and suite.tag == 'testsuite' and suite.get('name') == test:
+            names.add('ArchitectureRulesTest')
+        cases = [c for c in suite.iter('testcase') if c.get('classname') in names]
         if not cases or any(c.find('error') is not None or c.find('failure') is not None for c in cases):
             raise ValueError('Test did not pass: ' + test)
         if not any(c.find('skipped') is None for c in cases):
@@ -161,6 +165,9 @@ def invoke(root, command):
             for path in (root / module / 'src/test/java').rglob('*Test.java'):
                 for key in OPT_IN.findall(path.read_text(encoding='utf8')):
                     env.pop(key, None)
+    if (command[0] == 'mvn' and env.get('GITHUB_ACTIONS') == 'true'
+            and env.get('RUNNER_ENVIRONMENT') == 'github-hosted' and env.get('RUNNER_OS') == 'Linux'):
+        command = ('python', '-B', 'scripts/ci_maven.py', *(arg for arg in command[1:] if arg != '-o'))
     subprocess.run([executable(command[0]), *command[1:]], check=True, cwd=root, env=env)
 
 
@@ -227,7 +234,11 @@ def verify(root, preview=False, fresh=False, against_main=False):
     invoke(root, ('python', '-B', 'scripts/check_project_content.py'))
     invoke(root, ('python', '-B', 'scripts/check_tla_models.py', '--repo', '.', '--base', base))
     invoke(root, ('python', '-B', '-m', 'unittest', 'scripts.test_container_boundary', 'scripts.test_verify_changed'))
-    git(root, 'diff', '--check', base, '--')
+    try:
+        git(root, 'diff', '--check', base, '--')
+    except subprocess.CalledProcessError as failure:
+        print((failure.stdout or b'').decode('utf8', 'replace'), file=sys.stderr)
+        raise
     if any(c.name == 'web-types' for c in checks) and not (root / 'web/node_modules').is_dir():
         raise ValueError('Missing frontend dependencies. Restore the locked dependencies before local type checking.')
     for check in checks:

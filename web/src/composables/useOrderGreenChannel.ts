@@ -140,6 +140,7 @@ export function useOrderGreenChannel(
     const address = claimStorageAddress(run.session.userId, run.templateId)
     let conflict = false
     let acceptedDelivered = false
+    let expiredUndelivered = false
     await serializedUpdate(address, run.controller.signal, () => {
       if (disposed || !matchesPurchaseSession(run.session)) return
       const saved = readIntent(address, 'claim')
@@ -152,6 +153,8 @@ export function useOrderGreenChannel(
           } else {
             acceptedDelivered = true
           }
+        } else if (saved.receipt?.state === 'EXPIRED_UNDELIVERED') {
+          expiredUndelivered = true
         }
         return
       }
@@ -159,9 +162,15 @@ export function useOrderGreenChannel(
       if (next !== saved) localStorage.setItem(address, JSON.stringify(next))
       if (next.conflict) conflict = true
       else if (next.receipt?.state === 'DELIVERED') acceptedDelivered = true
+      else if (next.receipt?.state === 'EXPIRED_UNDELIVERED') expiredUndelivered = true
     })
     reloadPending()
-    return { conflict, delivered: acceptedDelivered }
+    return { conflict, delivered: acceptedDelivered, expired: expiredUndelivered }
+  }
+
+  function showExpiredClaim() {
+    status.value = 'unavailable'
+    notice.value = '优惠券在到账前已过期。请保留本次领取记录，也可不使用券继续付款。'
   }
 
   function startRun(templateId: string): Run | null {
@@ -278,6 +287,10 @@ export function useOrderGreenChannel(
         await requoteDelivered(run, receipt.userCouponId)
         return
       }
+      if (saved.expired) {
+        showExpiredClaim()
+        return
+      }
       if (automatic) schedulePoll(run)
       else {
         status.value = 'waiting'
@@ -356,6 +369,11 @@ export function useOrderGreenChannel(
     try {
       const receipt = await expediteClaimReceipt(run.templateId, run.orderId, run.key, run.controller.signal, run.session)
       if (!isCurrent(run)) return
+      if (!receipt) {
+        busy.value = false
+        schedulePoll(run)
+        return
+      }
       const saved = await persistReceipt(run, receipt)
       if (!isCurrent(run)) return
       if (saved.conflict) {
@@ -366,6 +384,10 @@ export function useOrderGreenChannel(
       if (saved.delivered) {
         busy.value = false
         await requoteDelivered(run, receipt.userCouponId)
+        return
+      }
+      if (saved.expired) {
+        showExpiredClaim()
         return
       }
       busy.value = false

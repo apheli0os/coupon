@@ -215,6 +215,11 @@ class CouponServiceIntegrationIT {
     private UserCouponCacheService walletCache;
 
     @Test
+    void redisWalletPreservesOriginalGrantsAcrossAmbiguousDelivery() throws Exception {
+        new com.mall.coupon.service.impl.RedisCouponWalletFixture(context).exercise();
+    }
+
+    @Test
     void expiresCouponsInSingleDatabaseAndAcrossEightShards() throws Exception {
         CouponExpirationFixture.verifyMysql(MYSQL.getHost(), MYSQL.getMappedPort(3306), MYSQL.getPassword(), false);
     }

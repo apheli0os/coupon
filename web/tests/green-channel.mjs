@@ -1563,6 +1563,31 @@ test('expedite HTTP 200 code 429 stops polling after bounded pending budget', as
   assert.equal(green.status.value, 'waiting')
 })
 
+test('unknown expedite preserves the pending identity and an undelivered expiry stops polling', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const expired = { ...pendingReceipt, state: 'EXPIRED_UNDELIVERED' }
+  const h = setupHarness(t, call => {
+    if (call.path.endsWith('/expedite')) return jsonResponse({ state: 'UNKNOWN' })
+    if (call.path.endsWith('/receipt')) return jsonResponse(expired)
+    throw new Error('Unexpected mutation')
+  })
+  h.saveClaim(buyer, templateId, { key: originalKey, round: 1, receipt: pendingReceipt })
+  const green = h.scope.run(() => useOrderGreenChannel(h.auth, ref(makeOrder()), ref(false), async () => {}))
+  await green.expedite(templateId)
+  assert.equal(green.status.value, 'polling')
+  assert.deepEqual(h.readClaim(buyer, templateId).receipt, pendingReceipt)
+  t.mock.timers.tick(800)
+  await settle()
+  assert.equal(green.status.value, 'unavailable')
+  assert.deepEqual(h.readClaim(buyer, templateId).receipt, expired)
+  assert.match(green.notice.value, /到账前已过期/)
+  t.mock.timers.tick(16000)
+  await settle()
+  assert.equal(h.calls.filter(c => c.path.endsWith('/receipt')).length, 1)
+  assert.ok(h.calls.every(call => call.key === originalKey))
+  assertNoMutationCalls(h.calls, 'expired')
+})
+
 test('expedite HTTP 200 code 429 polling cancels on account switch, order switch, skip, and scope dispose', async t => {
   for (const trigger of ['account', 'order', 'skip', 'dispose']) {
     await t.test(trigger, async sub => {

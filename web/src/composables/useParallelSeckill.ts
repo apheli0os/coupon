@@ -48,7 +48,7 @@ export async function runParallelSeckill(options: {
   }
   let couponAction: ParallelCouponAction
   let couponTask: Promise<PromiseSettledResult<unknown>> | undefined
-  if (coupon.blocked.value || coupon.phase.value === 'CONFLICT') {
+  if (coupon.blocked.value || coupon.phase.value === 'CONFLICT' || coupon.phase.value === 'EXPIRED_UNDELIVERED') {
     couponAction = 'SKIPPED_BLOCKED'
   } else if (coupon.busy.value) {
     couponAction = 'SKIPPED_BUSY'

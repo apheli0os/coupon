@@ -1,12 +1,12 @@
 <template>
   <span class="claim-action">
-    <el-button v-if="!recoveryOnly || phase === 'PENDING' || phase === 'UNKNOWN'"
+    <el-button v-if="phase !== 'EXPIRED_UNDELIVERED' && (!recoveryOnly || phase === 'PENDING' || phase === 'UNKNOWN')"
       link type="primary" :loading="busy" :disabled="blocked || confirming || phase === 'CONFLICT'"
       @click="claim">{{ label }}</el-button>
     <el-button v-if="phase === 'UNKNOWN'" link :disabled="busy || blocked" @click="retry">重试本次领取</el-button>
     <span v-if="notice" class="claim-notice" role="status">{{ notice }}
       <span class="code" v-if="couponId">券号 {{ couponId }}</span>
-      <span class="code" v-else-if="phase === 'CONFLICT'">标识 {{ intent?.key }}</span>
+      <span class="code" v-else-if="phase === 'CONFLICT' || phase === 'EXPIRED_UNDELIVERED'">标识 {{ intent?.key }}</span>
     </span>
   </span>
 </template>

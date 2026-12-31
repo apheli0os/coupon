@@ -146,6 +146,9 @@ public final class CouponStockOperations {
         if (template == null || actor.merchantId() != null && !actor.merchantId().equals(template.getMerchantId())) {
             throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
         }
+        if (template.getRedisIssueEpoch() != null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "Redis 裁决活动的库存总额已固定");
+        }
         var existing = operations.byRequest(id, key);
         if (existing != null) {
             return existing;
@@ -234,7 +237,7 @@ public final class CouponStockOperations {
 
     private boolean projectLocked(Operation operation) {
         var template = templates.findForPublish(operation.templateId());
-        if (template == null || template.getTotal() < operation.afterTotal()) {
+        if (template == null || template.getRedisIssueEpoch() != null || template.getTotal() < operation.afterTotal()) {
             return false;
         }
         if (ended(template)) {

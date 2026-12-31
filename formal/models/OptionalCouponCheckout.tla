@@ -1,8 +1,8 @@
 ---- MODULE OptionalCouponCheckout ----
 EXTENDS Naturals
 
-VARIABLES order, claim, wallet, fast, choice, bound, shown, charge, commits
-vars == <<order, claim, wallet, fast, choice, bound, shown, charge, commits>>
+VARIABLES order, claim, wallet, fast, choice, bound, shown, charge, commits, redisWallet
+vars == <<order, claim, wallet, fast, choice, bound, shown, charge, commits, redisWallet>>
 Due == IF bound THEN 70 ELSE 80
 FirstClaimRead(early) == IF early /\ claim = "pending" THEN 400 ELSE 800
 SecondClaimRead(early) == IF early /\ claim = "pending" THEN 2000 ELSE 1600
@@ -12,6 +12,7 @@ ParallelReadBudget ==
         /\ (FirstClaimRead(early) = 400 => claim = "pending" /\ early)
 
 Init ==
+    /\ redisWallet \in BOOLEAN
     /\ order = "new" /\ claim = "none"
     /\ wallet = FALSE /\ fast = "idle" /\ bound = FALSE
     /\ choice = "none" /\ shown = 0 /\ charge = 0 /\ commits = 0
@@ -51,6 +52,10 @@ ExpediteThrottled ==
         \/ prefer /\ fast' \in {"readPending", "workerPending"}
     /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
 
+ExpediteUnknown ==
+    /\ redisWallet /\ fast = "active" /\ claim = "pending" /\ fast' = "lookup"
+    /\ UNCHANGED <<order, claim, wallet, choice, bound, shown, charge, commits>>
+
 WaitForSignal(enabled, available, remaining) ==
     /\ fast \in PendingReceipts /\ enabled /\ available /\ remaining
     /\ fast' = "waitSignal"
@@ -73,6 +78,10 @@ Materialize ==
     /\ claim = "pending" /\ ~wallet
     /\ wallet' = TRUE
     /\ UNCHANGED <<order, claim, fast, choice, bound, shown, charge, commits>>
+
+UndeliveredExpiry ==
+    /\ redisWallet /\ claim = "pending" /\ ~wallet /\ claim' = "expired"
+    /\ UNCHANGED <<order, wallet, fast, choice, bound, shown, charge, commits>>
 
 ConfirmDelivery ==
     /\ claim = "pending" /\ wallet
@@ -116,10 +125,11 @@ Close ==
     /\ order' = IF charge = 0 THEN "closed" ELSE "refundDue"
     /\ UNCHANGED <<claim, wallet, fast, choice, bound, shown, charge, commits>>
 
-Next == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ ExpediteThrottled \/ QueryReceipt
-        \/ Materialize \/ ConfirmDelivery \/ FinishFast \/ ChoosePlain \/ Bind
+Checkout == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ ExpediteThrottled \/ ExpediteUnknown \/ QueryReceipt
+        \/ Materialize \/ ConfirmDelivery \/ UndeliveredExpiry \/ FinishFast \/ ChoosePlain \/ Bind
         \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close \/ FinishSignal
         \/ \E enabled, available, remaining \in BOOLEAN : WaitForSignal(enabled, available, remaining)
+Next == Checkout /\ UNCHANGED redisWallet
 Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery)
         /\ WF_vars(FinishFast) /\ WF_vars(QueryReceipt) /\ WF_vars(FinishSignal)
 
@@ -132,7 +142,7 @@ ThrottledCanQuery ==
     (fast \in LookupStates /\ order = "open" /\ choice = "coupon" /\ charge = 0 /\ claim \in {"pending", "delivered"})
         => ENABLED QueryReceipt
 NoSilentBinding == [][
-    (Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ FinishFast \/ QueryReceipt
+    (Materialize \/ ConfirmDelivery \/ Expedite \/ ExpediteThrottled \/ ExpediteUnknown \/ FinishFast \/ QueryReceipt
         \/ WaitForSignal(TRUE, TRUE, TRUE) \/ FinishSignal) => UNCHANGED <<bound, choice, shown, charge>>
 ]_vars
 SignalOnlyReportsDelivery == [][
@@ -140,5 +150,7 @@ SignalOnlyReportsDelivery == [][
 ]_vars
 SignalReturns == (fast = "waitSignal") ~> (fast # "waitSignal")
 NoLatePriceChange == [][charge > 0 => UNCHANGED <<bound, charge, shown>>]_vars
-NoLostClaim == (claim = "pending") ~> (claim = "delivered")
+NoLostClaim == (claim = "pending" /\ ~redisWallet) ~> (claim = "delivered")
+RedisClaimResolves == (claim = "pending" /\ redisWallet) ~> (claim \in {"delivered", "expired"})
+ExpiredWithoutDeliveryCannotBind == claim = "expired" => redisWallet /\ ~wallet /\ ~bound /\ commits = 0
 ====

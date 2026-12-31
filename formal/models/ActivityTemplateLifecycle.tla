@@ -2,17 +2,18 @@
 \* Models CouponTemplateServiceImpl + CouponTemplateActivationJob
 \* and SeckillActivityServiceImpl + SeckillActivityActivationJob
 
-VARIABLES damaged, userQuota, issued, increaseRecorded, increaseApplied,
+VARIABLES damaged, userQuota, issued, increaseRecorded, increaseApplied, authority,
   now,            \* "before" | "during" | "after"
   dbStatus,       \* 0 (DRAFT) | 1 (ACTIVE) | 2 (ENDED)
   redisStatus,    \* "none" | "0" (PREHEATED) | "1" (ACTIVE) | "2" (ENDED)
   jobTickedAfter  \* BOOLEAN: ActivationJob executed at least once while now = "after"
 
 base == <<now, dbStatus, redisStatus, jobTickedAfter, damaged, userQuota, issued>>
-vars == <<base, increaseRecorded, increaseApplied>>
+vars == <<base, increaseRecorded, increaseApplied, authority>>
 
 Init ==
   /\ increaseRecorded = FALSE /\ increaseApplied = FALSE
+  /\ authority \in {"legacy", "redisWallet"}
   /\ damaged = FALSE
   /\ userQuota = FALSE /\ issued = FALSE
   /\ now = "before"
@@ -62,7 +63,7 @@ JobActivatePreheated ==
 \* for status=0, only end when Redis=="0" (preheated), keeping unpublished drafts (Redis=="none") at 0
 JobEndExpired ==
   /\ now = "after"
-  /\ (dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus \in {"0", "review"}))
+  /\ (dbStatus = 1 \/ (dbStatus = 0 /\ (authority = "redisWallet" \/ redisStatus \in {"0", "review"})))
   /\ dbStatus' = 2
   /\ redisStatus' = "2"
   /\ jobTickedAfter' = TRUE
@@ -71,7 +72,7 @@ JobEndExpired ==
 \* ActivationJob runs when now = "after", but neither active nor preheated matches (e.g., unpublished draft or already ended)
 JobTickIdleAfter ==
   /\ now = "after"
-  /\ ~(dbStatus = 1 \/ (dbStatus = 0 /\ redisStatus \in {"0", "review"}))
+  /\ ~(dbStatus = 1 \/ (dbStatus = 0 /\ (authority = "redisWallet" \/ redisStatus \in {"0", "review"})))
   /\ ~jobTickedAfter
   /\ jobTickedAfter' = TRUE
   /\ UNCHANGED <<now, dbStatus, redisStatus>>
@@ -82,6 +83,7 @@ Done ==
   /\ UNCHANGED vars
 
 PrepareBeforeCommit ==
+  /\ authority = "legacy"
   /\ now # "after" /\ dbStatus = 0 /\ redisStatus = "none"
   /\ redisStatus' = "0"
   /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
@@ -92,6 +94,7 @@ CommitBeforeOpening ==
   /\ UNCHANGED <<now, redisStatus, jobTickedAfter>>
 
 DetectIncompleteActiveStock ==
+  /\ authority = "legacy"
   /\ now # "after" /\ dbStatus \in {0, 1} /\ redisStatus \in {"0", "1"} /\ ~damaged
   /\ redisStatus' = "review" /\ damaged' = TRUE
   /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
@@ -120,6 +123,7 @@ RestoreAfterReconciliation ==
   /\ UNCHANGED <<now, dbStatus, jobTickedAfter>>
 
 RegisterIncrease ==
+  /\ authority = "legacy"
   /\ ~increaseRecorded /\ dbStatus # 2 /\ now # "after"
   /\ increaseRecorded' = TRUE /\ UNCHANGED <<base, increaseApplied>>
 
@@ -130,13 +134,15 @@ ConfirmIncrease ==
 
 Lifecycle == (((LifecycleStep /\ UNCHANGED damaged) \/ DetectIncompleteActiveStock \/ RestoreAfterReconciliation)
               /\ UNCHANGED <<userQuota, issued>>) \/ FirstCoupon
-Next == (Lifecycle /\ UNCHANGED <<increaseRecorded, increaseApplied>>) \/ RegisterIncrease \/ ConfirmIncrease
+Next == /\ ((Lifecycle /\ UNCHANGED <<increaseRecorded, increaseApplied>>) \/ RegisterIncrease \/ ConfirmIncrease)
+        /\ UNCHANGED authority
 
 ProjectionRequiresIncrease == increaseApplied => increaseRecorded
 IncreasePreservesPublication == [][(RegisterIncrease \/ ConfirmIncrease) => UNCHANGED base]_vars
 
 DamagedStockStaysClosed == damaged => redisStatus \in {"review", "2"}
 PublicationPreservesQuota == issued = userQuota
+RedisPublicationExcludesLegacyStock == authority = "redisWallet" => ~(damaged \/ increaseRecorded \/ increaseApplied)
 
 \* ===== Invariants =====
 

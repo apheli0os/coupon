@@ -6,10 +6,12 @@ import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
 import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
 import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.env.Environment;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
 
 import javax.sql.DataSource;
@@ -39,6 +41,7 @@ public final class CouponIssueBatcher {
     private CouponAdmissionWorkers workers;
     private CouponAdmissionReadAhead readAhead;
     private DirectCouponWallet directWallet;
+    private RedisCouponWallet redisWallet;
     private volatile int bucketCount = 1;
     private volatile long lingerNanos;
     private volatile boolean collectFirst;
@@ -80,6 +83,17 @@ public final class CouponIssueBatcher {
 
     DirectCouponWallet directWallet() {
         return directWallet;
+    }
+
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet, DataSource source, Environment environment,
+                              StringRedisTemplate redis, RedissonClient redisson) {
+        wallet.pinSeedEpoch(RedisWalletTrial.requireIsolated(source, environment, redis, redisson, batchSize));
+        redisWallet = wallet;
+    }
+
+    RedisCouponWallet redisWallet() {
+        return redisWallet;
     }
 
     @Autowired(required = false)
@@ -334,7 +348,8 @@ public final class CouponIssueBatcher {
 
     private synchronized CountDownLatch subscribe(LaneKey key, Ticket leader) {
         int size = lanes.get(key).size();
-        int minimumToCollect = collectFirst && (bucketCount > 1 || directWallet != null) && leader.promise == null ? 1 : 2;
+        int minimumToCollect = collectFirst && (bucketCount > 1 || directWallet != null || redisWallet != null)
+                && leader.promise == null ? 1 : 2;
         if (size < minimumToCollect || size >= wakeSize || inflight >= maxInflight || remainingBudget(leader.started) <= 0) {
             return null;
         }
@@ -343,7 +358,8 @@ public final class CouponIssueBatcher {
     }
 
     private CouponAdmissionReadAhead.Pending planNext(LaneKey laneKey, ArrayDeque<Ticket> lane) {
-        if (directWallet != null || readAhead == null || bucketCount != 1 || workers != null || batchSize < 2 || lane.size() < batchSize) {
+        if (directWallet != null || redisWallet != null || readAhead == null || bucketCount != 1
+                || workers != null || batchSize < 2 || lane.size() < batchSize) {
             return null;
         }
         var head = lane.getFirst();
@@ -388,7 +404,10 @@ public final class CouponIssueBatcher {
                 metrics.duration("admission_queue", ticket.started);
             }
             metrics.admissionBatch(batch.size());
-            if (directWallet == null && batch.size() == 1) {
+            var selected = redisWallet == null ? null : redisWallet.selected(laneKey.template());
+            if (selected != null) {
+                apply(batch, redisWallet.accept(selected, batch.stream().map(ticket -> ticket.request).toList()));
+            } else if (directWallet == null && batch.size() == 1) {
                 var ticket = batch.get(0);
                 Acceptance decision = striped || ticket.promise != null
                         ? ledger.acceptBucket(laneKey.template(), laneKey.bucket(), ticket.request)
@@ -398,12 +417,7 @@ public final class CouponIssueBatcher {
                 var requests = batch.stream().map(ticket -> ticket.request).toList();
                 var ahead = batch.get(0).ahead;
                 var outcomes = resolve(laneKey, striped, requests, ahead);
-                if (outcomes.size() != batch.size()) {
-                    throw new IllegalStateException("Incomplete admission outcomes");
-                }
-                for (int index = 0; index < batch.size(); index++) {
-                    batch.get(index).outcome = outcomes.get(index);
-                }
+                apply(batch, outcomes);
             }
         } catch (RuntimeException | Error failure) {
             for (var ticket : batch) {
@@ -416,6 +430,15 @@ public final class CouponIssueBatcher {
             for (var ticket : batch) {
                 ticket.finish(laneKey.template());
             }
+        }
+    }
+
+    private static void apply(List<Ticket> batch, List<Outcome> outcomes) {
+        if (outcomes.size() != batch.size()) {
+            throw new IllegalStateException("Incomplete admission outcomes");
+        }
+        for (int index = 0; index < batch.size(); index++) {
+            batch.get(index).outcome = outcomes.get(index);
         }
     }
 

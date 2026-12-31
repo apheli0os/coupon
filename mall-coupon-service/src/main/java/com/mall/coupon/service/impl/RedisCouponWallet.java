@@ -1,0 +1,400 @@
+package com.mall.coupon.service.impl;
+
+import com.mall.common.ResultCode;
+import com.mall.common.exception.BizException;
+import com.mall.common.message.CouponClaimMessage;
+import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.model.CouponIssue;
+import com.mall.coupon.domain.vo.CouponClaimReceipt;
+import com.mall.coupon.mapper.CouponTemplateMapper;
+import com.mall.coupon.mapper.CouponIssueMapper.RequestKey;
+import com.mall.coupon.service.impl.CouponIssueLedger.Acceptance;
+import com.mall.coupon.service.impl.CouponIssueLedger.Outcome;
+import com.mall.coupon.service.impl.CouponIssueLedger.Request;
+import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
+import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
+import io.micrometer.core.instrument.MeterRegistry;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.context.annotation.Profile;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+
+@Slf4j
+@Component
+@Profile("redis-wallet-trial")
+public final class RedisCouponWallet {
+    static final int MAX_BATCH = 256;
+
+    private final CouponTemplateMapper templates;
+    private final RedisCouponGrants grants;
+    private final RedisCouponWalletRows rows;
+    private final ObjectProvider<CouponDeliverySignals> signals;
+    private final MeterRegistry metrics;
+
+    RedisCouponWallet(CouponTemplateMapper templates, RedisCouponGrants grants, RedisCouponWalletRows rows,
+                      ObjectProvider<CouponDeliverySignals> signals, MeterRegistry metrics) {
+        this.templates = templates;
+        this.grants = grants;
+        this.rows = rows;
+        this.signals = signals;
+        this.metrics = metrics;
+    }
+
+    public CouponTemplate selected(long template) {
+        var current = templates.findReadOnly(template);
+        return current != null && current.getRedisIssueEpoch() != null ? current : null;
+    }
+
+    void pinSeedEpoch(String epoch) {
+        grants.pinSeedEpoch(epoch);
+    }
+
+    void seed(CouponTemplate template) {
+        template.setRedisIssueEpoch(grants.seed(template));
+    }
+
+    void open(CouponTemplate template) {
+        grants.open(template);
+    }
+
+    public void close(CouponTemplate template) {
+        grants.close(template);
+    }
+
+    public boolean published(CouponTemplate template) {
+        return grants.published(template);
+    }
+
+    List<Outcome> accept(CouponTemplate template, List<Request> requests) {
+        if (requests.stream().anyMatch(request -> request.key().startsWith("!"))) {
+            var valid = requests.stream().filter(request -> !request.key().startsWith("!")).toList();
+            var admitted = (valid.isEmpty() ? List.<Outcome>of() : acceptKeyed(template, valid)).iterator();
+            return requests.stream().map(request -> request.key().startsWith("!")
+                    ? new Outcome(null, new BizException(ResultCode.PARAM_ERROR, "此活动须使用带原请求键的领取接口"))
+                    : admitted.next()).toList();
+        }
+        return acceptKeyed(template, requests);
+    }
+
+    private List<Outcome> acceptKeyed(CouponTemplate template, List<Request> requests) {
+        List<Decision> decisions;
+        try {
+            var values = grants.allocate(template, requests);
+            decisions = new ArrayList<>(requests.size());
+            for (int index = 0; index < requests.size(); index++) {
+                var request = requests.get(index);
+                decisions.add(decision(request, values.get(index)));
+            }
+        } catch (RuntimeException failure) {
+            log.debug("Redis coupon allocation unconfirmed template={}", template.getId(), failure);
+            decisions = Collections.nCopies(requests.size(), new Decision(null, null, false));
+        }
+        var candidates = new LinkedHashMap<RequestKey, Decision>();
+        for (int index = 0; index < requests.size(); index++) {
+            var decision = decisions.get(index);
+            if (decision.refusal() == null) {
+                var request = requests.get(index);
+                candidates.putIfAbsent(new RequestKey(request.buyer(), request.key()), decision);
+            }
+        }
+        var resolved = resolve(template, candidates, false);
+        long unknown = candidates.values().stream().filter(candidate -> candidate.grant() == null).count();
+        if (unknown > 0) {
+            record("allocation_unknown", (int) unknown);
+        }
+        var outcomes = new ArrayList<Outcome>(requests.size());
+        for (int index = 0; index < requests.size(); index++) {
+            var request = requests.get(index);
+            var decision = decisions.get(index);
+            if (decision.refusal() == ResultCode.COUPON_NOT_STARTED) {
+                outcomes.add(new Outcome(null, new BizException(decision.refusal())));
+            } else if (decision.refusal() != null) {
+                outcomes.add(outcome(template, request, CouponClaimReceipt.rejected(decision.refusal().getCode())));
+            } else {
+                var resolution = resolved.get(new RequestKey(request.buyer(), request.key()));
+                outcomes.add(resolution.conflict() ? new Outcome(null, walletConflict())
+                        : outcome(template, request, resolution.receipt()));
+            }
+        }
+        return List.copyOf(outcomes);
+    }
+
+    private Decision decision(Request request, String value) {
+        return switch (value) {
+            case RedisCouponGrants.UNKNOWN -> new Decision(null, null, false);
+            case "NOT_STARTED" -> new Decision(null, ResultCode.COUPON_NOT_STARTED, false);
+            case "ENDED" -> new Decision(null, ResultCode.COUPON_ENDED, false);
+            case "SOLD_OUT" -> new Decision(null, ResultCode.COUPON_SOLD_OUT, false);
+            case "LIMIT" -> new Decision(null, ResultCode.COUPON_LIMIT_EXCEEDED, false);
+            default -> new Decision(grants.grant(request.buyer(), request.key(), value), null,
+                    value.startsWith(RedisCouponGrants.EXPIRED));
+        };
+    }
+
+    private static Outcome outcome(CouponTemplate template, Request request, CouponClaimReceipt receipt) {
+        long id = receipt.claimId() == null ? 0 : Long.parseLong(receipt.claimId());
+        var issue = new CouponIssue(id, template.getId(), request.buyer(), template.getMerchantId(), request.key(), 0,
+                null, request.traceId(), 0, receipt.state() == CouponClaimReceipt.State.DELIVERED);
+        return new Outcome(new Acceptance(issue, false, null, receipt), null);
+    }
+
+    CouponClaimReceipt lookup(CouponTemplate template, long buyer, String key) {
+        try {
+            var committed = rows.lookup(template, buyer, key);
+            if (committed != null) {
+                return committed;
+            }
+            String value = grants.lookup(template, buyer, key);
+            if (RedisCouponGrants.ABSENT.equals(value)) {
+                return null;
+            }
+            if (RedisCouponGrants.UNKNOWN.equals(value)) {
+                return CouponClaimReceipt.unknown();
+            }
+            var grant = grants.grant(buyer, key, value);
+            if (value.startsWith(RedisCouponGrants.EXPIRED)) {
+                return CouponClaimReceipt.expiredUndelivered(grant.id());
+            }
+            return expired(template, grant) ? rows.confirmExpiry(template, grant) : CouponClaimReceipt.of(grant.id(), false);
+        } catch (DataIntegrityViolationException conflict) {
+            throw walletConflict();
+        } catch (RuntimeException failure) {
+            log.debug("Redis coupon lookup unconfirmed template={}", template.getId(), failure);
+            return CouponClaimReceipt.unknown();
+        }
+    }
+
+    private Map<RequestKey, Resolution> resolve(CouponTemplate template, Map<RequestKey, Decision> candidates, boolean recover) {
+        if (candidates.isEmpty()) {
+            return Map.of();
+        }
+        var resolutions = new LinkedHashMap<RequestKey, Resolution>();
+        var unresolved = new ArrayList<Grant>();
+        Map<RequestKey, WalletRow> existing;
+        try {
+            existing = rows.lookup(template, List.copyOf(candidates.keySet()));
+        } catch (RuntimeException failure) {
+            candidates.forEach((key, decision) -> resolutions.put(key, verifyOutcome(template, key, decision.grant())));
+            return resolutions;
+        }
+        var delivered = new ArrayList<Grant>();
+        for (var candidate : candidates.entrySet()) {
+            var key = candidate.getKey();
+            var decision = candidate.getValue();
+            var grant = decision.grant();
+            var row = existing.get(key);
+            if (row != null) {
+                try {
+                    resolutions.put(key, Resolution.of(row.receipt(template, grant)));
+                    if (grant != null) {
+                        delivered.add(grant);
+                    }
+                } catch (DataIntegrityViolationException conflict) {
+                    resolutions.put(key, conflict(template));
+                }
+            } else if (grant == null) {
+                resolutions.put(key, Resolution.of(CouponClaimReceipt.unknown()));
+            } else if (decision.expired()) {
+                resolutions.put(key, Resolution.of(CouponClaimReceipt.expiredUndelivered(grant.id())));
+            } else if (expired(template, grant)) {
+                resolutions.put(key, verifyOutcome(template, key, grant));
+            } else {
+                unresolved.add(grant);
+            }
+        }
+        acknowledge(template, delivered);
+        if (!unresolved.isEmpty()) {
+            persist(template, unresolved, resolutions, recover);
+        }
+        return resolutions;
+    }
+
+    private Resolution verifyOutcome(CouponTemplate template, RequestKey key, Grant grant) {
+        try {
+            if (grant == null) {
+                var receipt = rows.lookup(template, key.buyer(), key.key());
+                return Resolution.of(receipt == null ? CouponClaimReceipt.unknown() : receipt);
+            }
+            var receipt = rows.confirmExpiry(template, grant);
+            if (receipt.state() == CouponClaimReceipt.State.DELIVERED) {
+                acknowledge(template, List.of(grant));
+            } else if (receipt.state() == CouponClaimReceipt.State.EXPIRED_UNDELIVERED) {
+                markExpired(template, grant);
+            }
+            return Resolution.of(receipt);
+        } catch (DataIntegrityViolationException conflict) {
+            return conflict(template);
+        } catch (RuntimeException failure) {
+            log.debug("Redis coupon wallet outcome unconfirmed template={}", template.getId(), failure);
+            return Resolution.of(grant == null ? CouponClaimReceipt.unknown() : CouponClaimReceipt.of(grant.id(), false));
+        }
+    }
+
+    private void markExpired(CouponTemplate template, Grant grant) {
+        try {
+            grants.expire(template, grant);
+        } catch (RuntimeException failure) {
+            record("expire_unconfirmed", 1);
+        }
+    }
+
+    private static boolean expired(CouponTemplate template, Grant grant) {
+        return !CouponIssueSnapshot.expiry(template, grant.allocatedAt()).isAfter(LocalDateTime.now());
+    }
+
+    CouponClaimReceipt expedite(CouponTemplate template, long buyer, String key, boolean enabled,
+                                Consumer<CouponClaimMessage> validate) {
+        if (!enabled) {
+            return lookup(template, buyer, key);
+        }
+        Grant grant;
+        try {
+            var committed = rows.lookup(template, buyer, key);
+            if (committed != null) {
+                return committed;
+            }
+            String value = grants.lookup(template, buyer, key);
+            if (RedisCouponGrants.ABSENT.equals(value)) {
+                return null;
+            }
+            if (RedisCouponGrants.UNKNOWN.equals(value)) {
+                return CouponClaimReceipt.unknown();
+            }
+            grant = grants.grant(buyer, key, value);
+            if (value.startsWith(RedisCouponGrants.EXPIRED)) {
+                return CouponClaimReceipt.expiredUndelivered(grant.id());
+            }
+        } catch (DataIntegrityViolationException conflict) {
+            throw walletConflict();
+        } catch (RuntimeException failure) {
+            log.debug("Redis coupon expedite lookup unconfirmed template={}", template.getId(), failure);
+            return CouponClaimReceipt.unknown();
+        }
+        if (expired(template, grant)) {
+            return verifyOutcome(template, grant.identity(), grant).checkedReceipt();
+        }
+        validate.accept(CouponIssueSnapshot.create(template, buyer, grant.id(), grant.allocatedAt()));
+        return resolve(template, Map.of(grant.identity(), new Decision(grant, null, false)), false)
+                .get(grant.identity()).checkedReceipt();
+    }
+
+    @Scheduled(fixedDelayString = "${mall.coupon.redis-wallet.recovery-ms:250}", initialDelay = 1000)
+    public void recover() {
+        try {
+            for (long id : grants.dueTemplates()) {
+                recoverTemplate(id);
+            }
+        } catch (RuntimeException failure) {
+            record("scan_unconfirmed", 1);
+            log.debug("Redis coupon recovery schedule unconfirmed", failure);
+        }
+    }
+
+    private void recoverTemplate(long id) {
+        try {
+            var template = selected(id);
+            if (template != null) {
+                var candidates = new LinkedHashMap<RequestKey, Decision>();
+                grants.pending(template).forEach(grant -> candidates.put(grant.identity(), new Decision(grant, null, false)));
+                resolve(template, candidates, true);
+            }
+        } catch (RuntimeException failure) {
+            record("scan_unconfirmed", 1);
+            log.debug("Redis coupon recovery scan unconfirmed template={}", id, failure);
+        }
+    }
+
+    private void persist(CouponTemplate template, List<Grant> batch, Map<RequestKey, Resolution> resolutions, boolean recover) {
+        try {
+            rows.persist(template, batch);
+        } catch (DataIntegrityViolationException | RedisCouponWalletRows.DeadlineReached failure) {
+            verifyBatch(template, batch, resolutions, recover);
+            return;
+        } catch (RuntimeException failure) {
+            record("commit_unconfirmed", 1);
+            log.debug("Redis coupon wallet commit unconfirmed template={}", template.getId(), failure);
+            verifyBatch(template, batch, resolutions, false);
+            return;
+        }
+        record("wallet_verified_rows", batch.size());
+        record("wallet_commits", 1);
+        batch.forEach(grant -> resolutions.put(grant.identity(), Resolution.of(CouponClaimReceipt.of(grant.id(), true))));
+        acknowledge(template, batch);
+    }
+
+    private void verifyBatch(CouponTemplate template, List<Grant> batch, Map<RequestKey, Resolution> resolutions, boolean split) {
+        for (var grant : batch) {
+            var resolved = verifyOutcome(template, grant.identity(), grant);
+            if (split && batch.size() > 1 && !resolved.conflict() && resolved.receipt().state() == CouponClaimReceipt.State.PENDING
+                    && !expired(template, grant)) {
+                persist(template, List.of(grant), resolutions, false);
+            } else {
+                resolutions.put(grant.identity(), resolved);
+            }
+        }
+    }
+
+    private void acknowledge(CouponTemplate template, List<Grant> batch) {
+        if (batch.isEmpty()) {
+            return;
+        }
+        try {
+            grants.acknowledge(template, batch);
+        } catch (RuntimeException failure) {
+            record("ack_unconfirmed", 1);
+        }
+        try {
+            var notifier = signals.getIfAvailable();
+            if (notifier != null) {
+                var delivered = batch.stream().map(grant -> new CouponIssue(grant.id(), template.getId(), grant.buyer(),
+                        template.getMerchantId(), grant.key(), 0, null, null, 0, true)).toList();
+                notifier.afterConfirmation(delivered, delivered.size());
+            }
+        } catch (RuntimeException failure) {
+            record("notification_unconfirmed", 1);
+        }
+    }
+
+    private void record(String operation, int count) {
+        try {
+            metrics.counter("mall.coupon.redis.wallet", "operation", operation).increment(count);
+        } catch (RuntimeException ignored) {
+            return;
+        }
+    }
+
+    private Resolution conflict(CouponTemplate template) {
+        record("wallet_conflict", 1);
+        log.warn("Redis coupon wallet identity or snapshot conflict template={}", template.getId());
+        return new Resolution(CouponClaimReceipt.unknown(), true);
+    }
+
+    private static BizException walletConflict() {
+        return new BizException(409, "原请求与用户券记录不一致");
+    }
+
+    private record Decision(Grant grant, ResultCode refusal, boolean expired) { }
+
+    private record Resolution(CouponClaimReceipt receipt, boolean conflict) {
+        static Resolution of(CouponClaimReceipt receipt) {
+            return new Resolution(receipt, false);
+        }
+
+        CouponClaimReceipt checkedReceipt() {
+            if (conflict) {
+                throw walletConflict();
+            }
+            return receipt;
+        }
+    }
+}

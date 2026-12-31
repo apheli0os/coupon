@@ -68,13 +68,13 @@ final class DirectCouponWallet {
         evictionFailures = registry.counter("mall.coupon.direct.wallet.eviction.failures");
     }
 
-    private static DataSource singleMysql(DataSource source) {
+    static HikariDataSource singleMysql(DataSource source) {
         if (!(source instanceof HikariDataSource pool) || !CouponBatchJdbc.supported(source)
                 || pool.getDataSourceJNDI() != null || !SINGLE_MYSQL.matcher(pool.getJdbcUrl()).matches()
                 || pool.getDriverClassName() != null && !"com.mysql.cj.jdbc.Driver".equals(pool.getDriverClassName())) {
             throw new IllegalArgumentException("Direct issuance requires a single MySQL pool");
         }
-        return source;
+        return pool;
     }
 
     CouponClaimReceipt lookup(long template, long buyer, String key) {
@@ -212,19 +212,27 @@ final class DirectCouponWallet {
         if (updated != 1) {
             throw new DataIntegrityViolationException("Direct issuance exceeds template quota");
         }
-        int inserted = jdbc.update(INSERT + ROW + ("," + ROW).repeat(count - 1), statement -> {
+        int inserted = insertRows(jdbc, source, writes, false);
+        if (inserted != count) {
+            throw new DataIntegrityViolationException("Incomplete direct issuance");
+        }
+    }
+
+    static int insertRows(JdbcTemplate jdbc, DataSource source, List<Insert> writes, boolean replayable) {
+        String insert = INSERT + ROW + ("," + ROW).repeat(writes.size() - 1);
+        if (replayable) {
+            insert += " ON DUPLICATE KEY UPDATE id=user_coupon.id";
+        }
+        return jdbc.update(insert, statement -> {
             CouponBatchJdbc.requireBound(source, statement);
             int index = 1;
             for (var write : writes) {
                 index = write.bind(statement, index);
             }
         });
-        if (inserted != count) {
-            throw new DataIntegrityViolationException("Incomplete direct issuance");
-        }
     }
 
-    private record Insert(CouponClaimMessage message, String key) {
+    record Insert(CouponClaimMessage message, String key) {
         int bind(PreparedStatement statement, int index) throws SQLException {
             statement.setLong(index++, message.getId());
             statement.setLong(index++, message.getUserId());

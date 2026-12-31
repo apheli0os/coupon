@@ -104,7 +104,7 @@ function request(token, path, method = 'GET', key, body, observeHeaders, observe
   });
 }
 
-async function setup(first, total, seconds, templateOnly = false, activityOnly = false) {
+async function setup(first, total, seconds, templateOnly = false, activityOnly = false, redisIssuance = false) {
   const token = credential(first - 1, 'ADMIN');
   const time = delta => new Date(Date.now() + (28800 + delta) * 1000).toISOString().slice(0, 19).replace('T', ' ');
   const publish = async (path, body) => {
@@ -117,7 +117,8 @@ async function setup(first, total, seconds, templateOnly = false, activityOnly =
     return value;
   };
   const template = activityOnly ? null : await publish('/api/coupon/templates', { name: 'Checkout ' + first, type: 1, discountValue: 0.1,
-    total, target: 0, perUserLimit: 1, startTime: time(-1200), endTime: time(7200) });
+    total, target: 0, perUserLimit: 1, startTime: time(-1200), endTime: time(7200),
+    ...(redisIssuance ? { redisIssuance } : {}) });
   if (templateOnly) return { template };
   const activity = await publish('/api/seckill/activities', { name: 'Checkout ' + first, productCode: 'BENCH-' + first,
     productName: 'Benchmark item', seckillPrice: 1, originalPrice: 10, totalStock: total, startTime: time(-60), endTime: time(seconds + 90) });

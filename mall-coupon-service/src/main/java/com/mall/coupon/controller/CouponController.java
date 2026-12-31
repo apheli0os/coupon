@@ -61,7 +61,13 @@ public class CouponController {
             couponService.claim(templateId);
             return R.ok();
         }
+        if (!versioned) {
+            requests.requireVersionedForRedis(templateId);
+        }
         var receipt = requests.accept(templateId, key);
+        if (!versioned && receipt != null && receipt.state() != CouponClaimReceipt.State.DELIVERED) {
+            requests.requireVersionedForRedis(templateId);
+        }
         return versioned ? R.ok(receipt) : R.ok();
     }
 

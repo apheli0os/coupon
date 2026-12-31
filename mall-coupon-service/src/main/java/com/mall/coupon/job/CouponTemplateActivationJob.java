@@ -7,10 +7,12 @@ import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.service.CouponTemplateService;
+import com.mall.coupon.service.impl.RedisCouponWallet;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -30,6 +32,12 @@ public class CouponTemplateActivationJob {
     private final MultiLevelCache multiLevelCache;
     private final RedissonClient redissonClient;
     private final CouponTemplateService templateService;
+    private RedisCouponWallet redisWallet;
+
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet) {
+        redisWallet = wallet;
+    }
 
     @Scheduled(fixedDelayString = "${mall.coupon.activate-scan-ms:10000}", initialDelay = 10000)
     public void syncTemplateStatus() {
@@ -58,7 +66,18 @@ public class CouponTemplateActivationJob {
                 .le(CouponTemplate::getStartTime, now)
                 .gt(CouponTemplate::getEndTime, now));
         for (CouponTemplate template : candidates) {
-            if (RedisKey.STATUS_PREHEATED.equals(stringRedisTemplate.opsForValue()
+            var selected = redisWallet == null ? null : redisWallet.selected(template.getId());
+            if (selected != null) {
+                try {
+                    if (selected.getStatus() == CouponEnums.TEMPLATE_DRAFT && redisWallet.published(selected)) {
+                        templateMapper.updateStatusIfMatch(
+                                selected.getId(), CouponEnums.TEMPLATE_DRAFT, CouponEnums.TEMPLATE_ACTIVE, now);
+                        multiLevelCache.invalidate(RedisKey.couponTemplateCache(selected.getId()));
+                    }
+                } catch (RuntimeException failure) {
+                    log.warn("Redis 优惠券模板激活未完成 templateId={}", selected.getId(), failure);
+                }
+            } else if (RedisKey.STATUS_PREHEATED.equals(stringRedisTemplate.opsForValue()
                     .get(RedisKey.couponStatus(template.getId())))) {
                 try {
                     templateService.publish(template.getId());
@@ -94,6 +113,17 @@ public class CouponTemplateActivationJob {
             }
             int currentStatus = latest.getStatus();
             if (currentStatus == CouponEnums.TEMPLATE_ENDED || latest.getEndTime().isAfter(now)) {
+                return true;
+            }
+            var selected = redisWallet == null ? null : redisWallet.selected(templateId);
+            if (selected != null) {
+                try {
+                    redisWallet.close(selected);
+                    templateMapper.updateStatusIfMatch(templateId, currentStatus, CouponEnums.TEMPLATE_ENDED, now);
+                    multiLevelCache.invalidate(RedisKey.couponTemplateCache(templateId));
+                } catch (RuntimeException failure) {
+                    log.warn("Redis 优惠券模板结束未确认 templateId={}", templateId, failure);
+                }
                 return true;
             }
             String statusKey = RedisKey.couponStatus(latest.getId());

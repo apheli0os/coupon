@@ -42,7 +42,7 @@ function validId(id: unknown): id is string {
 export function isClaimReceipt(data: unknown): data is CouponClaimReceipt {
   return data != null && typeof data === 'object' && 'claimId' in data && validId(data.claimId)
     && 'userCouponId' in data && validId(data.userCouponId)
-    && 'state' in data && (data.state === 'PENDING' || data.state === 'DELIVERED')
+    && 'state' in data && (data.state === 'PENDING' || data.state === 'DELIVERED' || data.state === 'EXPIRED_UNDELIVERED')
 }
 
 export function isStockReceipt(data: unknown): data is StockIncreaseReceipt {
@@ -68,7 +68,23 @@ export async function claimCoupon(
     params: awaitDelivery ? { ...operation.params, awaitDelivery: true } : operation.params,
   })
   if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
+  if (response.status === 200 && unknownClaim(response.data.data)) return null
+  const rejected = response.data.data
+  if (response.status === 200 && rejected != null && typeof rejected === 'object'
+    && 'state' in rejected && rejected.state === 'REJECTED'
+    && 'refusalCode' in rejected && typeof rejected.refusalCode === 'number'
+    && [1003, 1004, 1005].includes(rejected.refusalCode)) {
+    throw new TerminalClaimRefusal(rejected.refusalCode)
+  }
   throw new RequestFailure('领取回执格式或状态无效', response.status)
+}
+
+export class TerminalClaimRefusal extends RequestFailure {
+  constructor(code: number) { super('本次申请未获配', 200, code) }
+}
+
+function unknownClaim(data: unknown): boolean {
+  return data != null && typeof data === 'object' && 'state' in data && data.state === 'UNKNOWN'
 }
 
 export async function getClaimReceipt(templateId: string, key: string, signal: AbortSignal, session: PurchaseSession) {
@@ -76,7 +92,7 @@ export async function getClaimReceipt(templateId: string, key: string, signal: A
     url: `/api/coupon/claim/${encodeURIComponent(templateId)}/receipt`, method: 'get', ...couponOperation(key, signal, session),
   })
   if (response.status === 200) {
-    if (response.data.data == null) return null
+    if (response.data.data == null || unknownClaim(response.data.data)) return null
     if (isClaimReceipt(response.data.data)) return response.data.data
   }
   throw new RequestFailure('领取状态查询结果无效', response.status)
@@ -103,6 +119,7 @@ export async function expediteClaimReceipt(
     timeout: 5000,
   })
   if (response.status === 200 && isClaimReceipt(response.data.data)) return response.data.data
+  if (response.status === 200 && unknownClaim(response.data.data)) return null
   throw new RequestFailure('加速回执格式或状态无效', response.status)
 }
 

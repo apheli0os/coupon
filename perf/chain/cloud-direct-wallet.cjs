@@ -30,7 +30,8 @@ function scope(env, listener) {
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
-      !env.JWT_SECRET || !['async', 'direct'].includes(env.WALLET_ARM) ||
+      !env.JWT_SECRET || !['async', 'direct', 'redis'].includes(env.WALLET_ARM) ||
+      (env.WALLET_ARM === 'redis' && env.WALLET_REDIS_PAIR !== 'true') ||
       !sessionEndpoint(env.CHECKOUT_SECOND_STACK, env.CHECKOUT_GATEWAY_PORT, listener) ||
       (env.CHECKOUT_ROUTE && env.CHECKOUT_ROUTE !== 'gateway')) throw new Error('invalid_wallet_scope');
 }
@@ -48,6 +49,12 @@ function cohort(args, env = process.env) {
   const target = fixedRate(env);
   validate(first, rate, seconds, true, target);
   const index = (first - 800000000) / cohortStride;
+  if (env.WALLET_REDIS_PAIR === 'true') {
+    const step = [[10, 15], [50, 30], [100, 30]][index];
+    if (target || env.WALLET_CEILING || !['redis', 'direct'].includes(env.WALLET_ARM)
+        || step?.[0] !== rate || step?.[1] !== seconds) throw new Error('invalid_redis_wallet_cohort');
+    return [first, rate, seconds];
+  }
   if (env.WALLET_CEILING === 'true') {
     const plan = target ? [[600, 15], [600, 15], [target, target === 10000 ? 15 : 30]]
       : env.WALLET_STEADY === 'true' ? steadyPlan : ceilingPlan;
@@ -105,17 +112,22 @@ async function delivered(template, key, token, written, arm, clock, send = reque
       : send(token, postPath(template), 'POST', key, null, clock.headers, written);
   };
   const deadline = clock.clock() + 4500;
+  const paired = process.env.WALLET_REDIS_PAIR === 'true';
+  const unknown = value => value == null || value.state === 'UNKNOWN' && value.claimId == null && value.userCouponId == null;
   let receipt = await invoke(false);
-  const original = receiptId(receipt);
-  if (receipt.state === 'DELIVERED') return receipt;
+  let original = paired && unknown(receipt) ? null : receiptId(receipt);
+  if (receipt?.state === 'DELIVERED') return receipt;
   clock.counts.pending++;
-  if (arm !== 'async') throw new Error('invalid_receipt');
+  if (arm !== 'async' && !paired) throw new Error('invalid_receipt');
   for (const delay of intervals) {
     if (clock.clock() + delay >= deadline) break;
     await pause(delay);
     if (clock.clock() >= deadline) break;
     receipt = await invoke(true);
-    if (receiptId(receipt) !== original) throw new Error('invalid_receipt');
+    if (paired && unknown(receipt)) continue;
+    const observed = receiptId(receipt);
+    original ??= observed;
+    if (observed !== original) throw new Error('invalid_receipt');
     if (receipt.state === 'DELIVERED') return receipt;
   }
   throw new Error('timeout');
@@ -140,7 +152,7 @@ function directPost(token, path, key, written, clock, send = request, options = 
 
 async function measure(args, arm) {
   const [first, rate, seconds] = cohort(args);
-  const { template } = await setup(first, rate * seconds, seconds, true);
+  const { template } = await setup(first, rate * seconds, seconds, true, false, arm === 'redis');
   const target = fixedRate(process.env);
   const storage = target ? 'buffer' : 'array';
   const diagnostics = process.env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
@@ -176,7 +188,7 @@ async function measure(args, arm) {
 
 async function probe(arm, create = setup, sign = credential, send = request, pause = wait) {
   const buyer = 808000000;
-  const { template } = await create(buyer, 2, 30, true);
+  const { template } = await create(buyer, 2, 30, true, false, arm === 'redis');
   const token = sign(buyer);
   const key = 'issue-' + buyer;
   const clock = traffic(60);
@@ -186,7 +198,8 @@ async function probe(arm, create = setup, sign = credential, send = request, pau
   if (receiptId(pair[1]) !== claimId) throw new Error('duplicate_claim');
   let rejected = false;
   try {
-    await send(token, postPath(template), 'POST', key + '-again');
+    const refusal = await send(token, postPath(template), 'POST', key + '-again');
+    rejected = arm === 'redis' && refusal?.state === 'REJECTED' && refusal.refusalCode === 1005;
   } catch (error) {
     if (error.message !== 'http_200_1005') throw error;
     rejected = true;
@@ -197,7 +210,7 @@ async function probe(arm, create = setup, sign = credential, send = request, pau
   if (![replay, query].every(v => receiptId(v) === claimId && v.state === 'DELIVERED')) throw new Error('wrong_replay');
   if (await send(sign(buyer + 1), getPath(template), 'GET', key) != null) throw new Error('foreign_receipt');
   const first = 809000000;
-  const revocationTemplate = (await create(first, 16, 30, true)).template;
+  const revocationTemplate = (await create(first, 16, 30, true, false, arm === 'redis')).template;
   const revocation = await checkRevocations(first, revocationTemplate, sign, send);
   return { template, buyer, claimId, same_key: true, limit: true, replay: true, isolated: true, revocation };
 }

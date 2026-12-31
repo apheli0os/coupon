@@ -129,6 +129,30 @@ class CouponTemplateServiceImplTest {
     }
 
     @Test
+    void redisPreheatOpensOnlyRedisAndStartedDraftMustCommitItsSqlActivation() {
+        long id = 3101L;
+        var redisWallet = mock(RedisCouponWallet.class);
+        service.configureRedisWallet(redisWallet);
+        var template = new CouponTemplate();
+        template.setId(id);
+        template.setStatus(CouponEnums.TEMPLATE_DRAFT);
+        template.setStartTime(LocalDateTime.now().plusHours(1));
+        template.setEndTime(LocalDateTime.now().plusHours(2));
+        when(redisWallet.selected(id)).thenReturn(template);
+        service.publish(id);
+        verify(redisWallet).open(template);
+        verify(templateMapper, never()).updateStatusIfMatch(anyLong(), anyInt(), anyInt(), any());
+        template.setStartTime(LocalDateTime.now().minusMinutes(1));
+        when(templateMapper.updateStatusIfMatch(eq(id), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ACTIVE), any()))
+                .thenReturn(0, 1);
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class, () -> service.publish(id)).getCode());
+        service.publish(id);
+        verify(templateMapper, org.mockito.Mockito.times(2))
+                .updateStatusIfMatch(eq(id), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ACTIVE), any());
+        verify(luaExecutor, never()).execute(anyString(), anyList(), any(Object[].class));
+    }
+
+    @Test
     void create_shouldPersistCapAndProductScopeForValidTemplates() {
         when(idGenerator.nextId()).thenReturn(2001L);
         CouponTemplateCreateDTO dto = new CouponTemplateCreateDTO();

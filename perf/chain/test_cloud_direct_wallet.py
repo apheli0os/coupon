@@ -18,6 +18,36 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_both_redis_comparisons_are_manual_and_bounded(self):
+        for suite, order in zip(trial.REDIS_PAIR_SUITES, [('redis', 'direct'), ('direct', 'redis')], strict=True):
+            with patch.dict(trial.os.environ, SUITE=suite, GITHUB_EVENT_NAME='workflow_dispatch'):
+                self.assertEqual(order, trial.selected_arms())
+                self.assertEqual((('warmup', 10, 15), ('probe', 50, 30), ('probe', 100, 30)),
+                                 trial.wallet_plan(False, False))
+                with self.assertRaises(RuntimeError):
+                    trial.wallet_plan(True, True)
+            with patch.dict(trial.os.environ, SUITE=suite, GITHUB_EVENT_NAME='pull_request'), self.assertRaises(RuntimeError):
+                trial.wallet_plan(False, False)
+
+    def test_redis_conservation_links_grants_wallets_and_reply_ids(self):
+        epoch = '1' * 40 + ':' + '2' * 40
+        fields = {'epoch': epoch, 'total': '3', 'remaining': '1', 'limit': '1', 'state': 'open',
+                  'g:100:issue-100': '501:1001', 'g:101:issue-101': '502:1002', 'u:100': '1', 'u:101': '1'}
+        pending = ['101:issue-101']
+        wallet = {100: (501, 1001)}
+        inventory = [3, 0, 0, 1]
+        legacy = ['missing', '0', '0']
+        args = (epoch, 3, {100: 501}, wallet, inventory, [], legacy, 100, 2)
+        self.assertEqual(dict(redis_remaining=1, redis_grants=2, pending_grants=1),
+                         trial.verify_redis_accounts(fields, pending, *args))
+        for change in ({'remaining': '2'}, {'g:100:issue-100': '502:1001'}, {'u:100': '2'}):
+            with patch.dict(fields, change), self.assertRaises(RuntimeError):
+                trial.verify_redis_accounts(fields, pending, *args)
+        with self.assertRaises(RuntimeError):
+            trial.verify_redis_accounts(fields, [], *args)
+        with patch.dict(wallet, {100: (501, 1002)}), self.assertRaises(RuntimeError):
+            trial.verify_redis_accounts(fields, pending, *args)
+
     def test_preopened_socket_counts_include_never_used_and_expired_connections(self):
         pool = dict(requested=1536, used=500, unused=1034, expired=2, setup_ms=301.2, cold=3, reused=700, free=456)
         writes = dict(pool=pool, connections=dict(fresh=dict(count=503), reused=dict(count=700)), observed=1203)

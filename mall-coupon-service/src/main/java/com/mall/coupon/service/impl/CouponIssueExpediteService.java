@@ -68,6 +68,7 @@ public final class CouponIssueExpediteService implements AutoCloseable {
     private volatile boolean preferPendingOnFullQueue;
     private volatile boolean reserveBeforeValidation;
     private volatile CouponDeliverySignals pendingSignals;
+    private RedisCouponWallet redisWallet;
     private final long timeoutNanos;
     private final long deliveryWaitNanos;
     private final Semaphore entryPermits;
@@ -188,6 +189,11 @@ public final class CouponIssueExpediteService implements AutoCloseable {
         pendingSignals = enabled && await ? signals : null;
     }
 
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet) {
+        redisWallet = wallet;
+    }
+
     public CouponClaimReceipt expedite(Long templateId, String key, String orderId) {
         return expedite(templateId, key, orderId, false);
     }
@@ -248,6 +254,25 @@ public final class CouponIssueExpediteService implements AutoCloseable {
 
     private EntryResult enter(Long templateId, String key, String orderId, boolean preferReceipt, long buyer, long started) {
         String trimmedOrderId = validateInputs(templateId, key, orderId);
+        if (redisWallet != null) {
+            var selected = redisWallet.selected(templateId);
+            if (selected != null) {
+                if (!receiptPermits.tryAcquire()) {
+                    recordRejection("entry_permit");
+                    throw new CouponClaimThrottledException();
+                }
+                try {
+                    var receipt = redisWallet.expedite(selected, buyer, key, enabled,
+                            snapshot -> validateOrderEligibility(snapshot, loadValidatedOrder(trimmedOrderId, buyer)));
+                    if (receipt == null) {
+                        throw new BizException(ResultCode.NOT_FOUND, "未找到已获配的领券记录");
+                    }
+                    return direct(receipt);
+                } finally {
+                    receiptPermits.release();
+                }
+            }
+        }
         if (!entryPermits.tryAcquire()) {
             if (preferReceipt && receiptPermits.tryAcquire()) {
                 try {

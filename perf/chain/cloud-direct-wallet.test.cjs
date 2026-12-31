@@ -7,6 +7,20 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
+test('both Redis comparison arms use only the same low-rate cohorts in order', () => {
+  for (const arm of ['redis', 'direct']) {
+    const env = { WALLET_ARM: arm, WALLET_REDIS_PAIR: 'true' };
+    const plan = [[10, 15], [50, 30], [100, 30]];
+    for (const [index, [rate, seconds]] of plan.entries()) {
+      const args = [800000000 + index * 300000, rate, seconds];
+      assert.deepEqual(cohort(args.map(String), env), args);
+    }
+    assert.throws(() => cohort(['800300000', '100', '30'], env), /invalid_redis_wallet_cohort/);
+    assert.throws(() => cohort(['800900000', '1600', '60'], env), /invalid_redis_wallet_cohort/);
+    assert.throws(() => cohort(['800000000', '10', '15'], { ...env, WALLET_CEILING: 'true' }), /invalid_redis_wallet_cohort/);
+  }
+});
+
 test('the direct receipt comparison changes only the await flag and keeps the same authenticated dispatch boundary', async () => {
   const base = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
     CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true', CHECKOUT_SCALE: 'true', JWT_SECRET: 'test',

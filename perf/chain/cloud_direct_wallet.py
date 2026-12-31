@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from statistics import median
@@ -25,6 +26,8 @@ STEADY_PLAN = (*CEILING_PLAN[:7], ('repeat', 2000, 60), *CEILING_PLAN[7:])
 ARMS = ('async', 'direct')
 FILL_ARMS = ('direct', 'collected')
 FILL_SUITES = ('component-wallet-fill', 'component-wallet-fill-reverse')
+REDIS_PAIR_SUITES = ('component-redis-wallet', 'component-redis-wallet-reverse')
+REDIS_PAIR_PLAN = (('warmup', 10, 15), ('probe', 50, 30), ('probe', 100, 30))
 CEILING_SUITE = 'component-wallet-ceiling'
 AUTH_ARMS = ('waiting', 'plain')
 AUTH_SUITES = ('component-wallet-auth', 'component-wallet-auth-reverse')
@@ -46,6 +49,9 @@ def burst_rate():
 
 
 def wallet_plan(steady, ceiling):
+    if os.environ.get('SUITE') in REDIS_PAIR_SUITES:
+        require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
+        return REDIS_PAIR_PLAN
     rate = burst_rate()
     if rate is not None:
         require(steady and ceiling, 'Fixed rate requires the isolated direct listener')
@@ -59,7 +65,8 @@ def may_continue(row):
     return (row['kind'] == 'warmup' and row['audited'] and not row['stop'] and not row['failures']
             and row['wallet_rows'] == row['observed_delivered'] == row['launched'] == row['planned']
             and not row['sustained_growth'] and row['drain_ms'] <= 1000 and row['delay_ms'] <= 100
-            and row['writes']['observed'] == row['planned'] and not row['writes']['past_end'])
+            and row['writes']['observed'] == row['planned'] and not row['writes']['past_end']
+            and not row.get('pending_grants', 0))
 
 
 def backlog_profile(middle):
@@ -127,6 +134,9 @@ def burst_report(data):
 
 def selected_arms():
     suite = os.environ.get('SUITE')
+    if suite in REDIS_PAIR_SUITES:
+        require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch', 'Redis pair requires a manual workflow')
+        return ('redis', 'direct') if suite == REDIS_PAIR_SUITES[0] else ('direct', 'redis')
     if suite in (CEILING_SUITE, BURST_SUITE):
         return ('ceiling',)
     if suite in AUTH_SUITES:
@@ -219,9 +229,43 @@ def verify_accounts(direct, total, expected, actual, inventory, buckets, redis):
             'Unbalanced reservations or stale holds')
 
 
+def verify_redis_accounts(fields, pending_members, epoch, total, receipts, wallets, inventory, buckets, legacy, first, launched):
+    require(fields.get('epoch') == epoch and fields.get('total') == str(total)
+            and fields.get('limit') == '1' and fields.get('state') == 'open', 'Redis activity identity differs')
+    require(legacy == ['missing', '0', '0'] and not buckets
+            and inventory == [total, 0, 0, len(wallets)], 'Redis activity wrote legacy inventory or issue rows')
+    owners, allocations = Counter(), {}
+    for field, value in fields.items():
+        if field.startswith('g:'):
+            _, raw_buyer, key = field.split(':')
+            buyer = identity(raw_buyer)
+            claim, timestamp = value.split(':')
+            require(first <= buyer < first + launched and key == f'issue-{buyer}' and timestamp.isdecimal(),
+                    'Unexpected Redis grant identity')
+            allocations[buyer] = (identity(claim), int(timestamp))
+            owners[buyer] += 1
+    pending = set()
+    for member in pending_members:
+        raw_buyer, key = member.split(':')
+        buyer = identity(raw_buyer)
+        require(buyer in allocations and key == f'issue-{buyer}', 'Pending index has no matching Redis grant')
+        pending.add(buyer)
+    remaining = int(fields['remaining'])
+    require(0 <= remaining <= total and remaining + len(allocations) == total
+            and len({item[0] for item in allocations.values()}) == len(allocations)
+            and {field[2:]: value for field, value in fields.items() if field.startswith('u:')}
+                == {str(buyer): str(count) for buyer, count in owners.items()}
+            and all(count == 1 for count in owners.values()), 'Redis stock or personal quota does not balance')
+    require(all(allocations.get(buyer) == value for buyer, value in wallets.items())
+            and set(allocations).difference(wallets).issubset(pending)
+            and all(buyer in wallets and wallets[buyer][0] == coupon for buyer, coupon in receipts.items()),
+            'Redis grants, pending delivery, wallet and client receipt disagree')
+    return dict(redis_remaining=remaining, redis_grants=len(allocations), pending_grants=len(pending))
+
+
 def qualified(row):
     return (row['audited'] and row['planned'] == row['launched'] == row['observed_delivered'] == row['wallet_rows']
-            and not row['stop'] and not row['failures'] and row['delay_ms'] <= 100
+            and not row['stop'] and not row['failures'] and not row.get('pending_grants', 0) and row['delay_ms'] <= 100
             and row['writes']['observed'] == row['planned'] and not row['writes']['past_end']
             and min(row['within_500ms'], row['scheduled_within_500ms']) * 100 >= row['planned'] * 99
             and row['drain_ms'] <= 1000 and not row['sustained_growth'])
@@ -238,20 +282,28 @@ def verify_probe_auth(delta, direct):
     verify_auth(delta, 28, 28 if direct else 32)
 
 
-def verify_measurements(row, direct):
+def verify_measurements(row, direct, redis_wallet=False):
     delta = row['delta']
     n = row['wallet_rows']
-    require(delta['accepted'] == delta['delivered'] == n
+    credited = 0 if redis_wallet else n
+    require(delta['accepted'] == delta['delivered'] == credited
             and not any(delta[k] for k in ('conflict', 'dispatch_failed', 'cleanup_failed', 'shard_failed',
                                           'reconcile_pages', 'sentinel_rejected', 'admission_overflow')),
             'Invalid issuance counters or unexpected interference')
     claims.verify_wakes(delta)
     if not row['failures']:
         posts = row['launched']
-        verify_auth(delta, posts, posts if direct else 2 * posts)
+        verify_auth(delta, posts, posts + row['polls'] if redis_wallet else posts if direct else 2 * posts)
         require(delta['admission_sum'] == n and 0 < delta['admission_count'] <= n <= 64 * delta['admission_count']
                 and not delta['admission_timeout'], 'Admission batches lost requests')
-    if direct:
+    if redis_wallet:
+        require(not any(delta[k] for k in ('fetch_records', 'delivery_sum', 'ledger_inserts', 'dispatch_created',
+                                          'dispatch_decoded', 'publisher_queued', 'publisher_inline'))
+                and delta['redis_wallet_verified_rows'] >= n
+                and (not n or 0 < delta['redis_wallet_commits'] <= delta['redis_wallet_verified_rows']),
+                'Redis stage used legacy delivery or lacks verified wallet commits')
+        row['additional_verifications'] = delta['redis_wallet_verified_rows'] - n
+    elif direct:
         require(not row['pending'] and not row['polls'] and delta['direct_rows'] == n
                 and not delta['direct_eviction_failures'] and 0 <= delta['direct_batches'] <= n
                 and n <= 64 * delta['direct_batches']
@@ -330,14 +382,17 @@ class WalletTrial(issuer.ThreadExperiment):
                     'Wallet auth requires its assigned isolated stack')
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
+        self.redis_wallet = arm == 'redis'
+        self.redis_pair = 'redis' in arms
         self.collected = arm == 'collected'
         self.profiling = False
         self.snapshot_mode = 'reuse'
+        target = REDIS_PAIR_PLAN[-1][1] if self.redis_pair else self.burst or (4000 if self.ceiling else 1600)
         self.data.update(arm=arm, variant='wallet-' + ('direct' if arm == 'ceiling' else arm), await_delivery=True,
                          run_id=os.environ['GITHUB_RUN_ID'], run_attempt=os.environ['GITHUB_RUN_ATTEMPT'],
                          single_host=hashlib.sha256(Path('/proc/sys/kernel/random/boot_id').read_bytes()
                                                     + os.environ['GITHUB_RUN_ID'].encode()).hexdigest(),
-                         issuer_target=self.burst or (4000 if self.ceiling else 1600), linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
+                         issuer_target=target, linger_ms=12, batch_wake_size=8, revocation_wait_us=1000,
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
@@ -359,7 +414,8 @@ class WalletTrial(issuer.ThreadExperiment):
         if service == 'coupon':
             options.append('--mall.coupon.reconcile-initial-delay-ms=3600000')
             if self.direct:
-                options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,direct-wallet-trial'
+                trial = 'redis-wallet-trial' if self.redis_wallet else 'direct-wallet-trial'
+                options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,' + trial
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -374,16 +430,21 @@ class WalletTrial(issuer.ThreadExperiment):
         self.data['observed_collect_first'] = bool(collect_first)
         for key in ('rows', 'batches', 'eviction_failures'):
             metric = lab.value(coupon, 'mall_coupon_direct_wallet_' + key + '_total')
-            if self.direct:
+            if self.direct and not self.redis_wallet:
                 require(metric is not None and metric >= 0 and metric.is_integer(), 'Missing direct wallet metric')
                 counts['direct_' + key] = int(metric)
             else:
                 require(metric is None, 'Direct wallet active in async control')
+        if self.redis_wallet:
+            for key in ('wallet_verified_rows', 'wallet_commits', 'commit_unconfirmed', 'allocation_unknown'):
+                counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
         return counts
 
     def client_environment(self):
         env = self.driver_environment() | dict(RUNNER_OS=os.environ['RUNNER_OS'],
-                                               WALLET_ARM='direct' if self.direct else 'async')
+                                               WALLET_ARM='redis' if self.redis_wallet else 'direct' if self.direct else 'async')
+        if self.redis_pair:
+            env['WALLET_REDIS_PAIR'] = 'true'
         if self.ceiling:
             env['WALLET_CEILING'] = 'true'
         if self.auth:
@@ -415,6 +476,8 @@ class WalletTrial(issuer.ThreadExperiment):
 
     def verify_template(self, raw_id, total, expected, first, launched, drained=False):
         template = identity(raw_id)
+        if self.redis_wallet:
+            return self.verify_redis_template(template, total, expected, first, launched)
         if not self.direct and not drained:
             self.drain(template, len(expected))
         rows, inventory, buckets, redis = self.template_evidence(template)
@@ -432,6 +495,41 @@ class WalletTrial(issuer.ThreadExperiment):
         verify_accounts(self.direct, total, expected, actual, inventory, buckets, redis)
         return dict(wallet_rows=len(actual), inventory=inventory, redis=redis, buckets=buckets,
                     durable_without_response=len(actual) - len(expected))
+
+    def drain_redis_wallet(self, template):
+        key = 'coupon:redis-wallet:{' + str(template) + '}'
+        cli = ['docker', 'exec', self.redis, 'redis-cli', '--raw']
+        started = time.monotonic()
+        while int(lab.execute([*cli, 'ZCARD', key + ':pending'])) and time.monotonic() - started < 3:
+            time.sleep(0.1)
+        return round(1000 * (time.monotonic() - started), 3)
+
+    def verify_redis_template(self, template, total, expected, first, launched):
+        key = 'coupon:redis-wallet:{' + str(template) + '}'
+        cli = ['docker', 'exec', self.redis, 'redis-cli', '--raw']
+        _, inventory, buckets, legacy = self.template_evidence(template)
+        sql = f"""SELECT w.user_id,w.id,CAST(UNIX_TIMESTAMP(w.create_time) AS UNSIGNED)
+                  FROM mall_coupon.user_coupon w JOIN mall_coupon.coupon_template t ON t.id=w.template_id
+                  WHERE w.template_id={template} AND w.request_key=CONCAT('issue-',w.user_id)
+                    AND w.merchant_id <=> t.merchant_id AND w.status=0 AND w.order_id IS NULL AND w.expire_time>NOW()
+                  AND w.expire_time=LEAST(t.end_time,DATE_ADD(w.create_time, INTERVAL t.valid_days DAY))
+                  AND w.discount_value=0.10 AND w.type=1 AND w.target=0"""
+        rows = [tuple(map(int, line.split())) for line in self.sql(sql).splitlines()]
+        wallets = {buyer: (coupon, allocated_at) for buyer, coupon, allocated_at in rows}
+        require(len(rows) == len(wallets), 'Redis activity duplicated a buyer wallet')
+        epoch = self.sql(f'SELECT redis_issue_epoch FROM mall_coupon.coupon_template WHERE id={template}')
+        require(re.fullmatch('[0-9a-f]{40}:[0-9a-f]{40}', epoch)
+                and self.sql(f'SELECT COUNT(*) FROM mall_coupon.coupon_stock_operation WHERE template_id={template}') == '0',
+                'Unexpected Redis epoch or SQL stock operation')
+        raw = lab.execute([*cli, 'EVAL',
+                           "return {redis.call('HGETALL',KEYS[1]),'pending',redis.call('ZRANGE',KEYS[2],0,-1)}",
+                           '2', key, key + ':pending']).splitlines()
+        marker = raw.index('pending')
+        fields = dict(zip(raw[:marker:2], raw[1:marker:2], strict=True))
+        accounts = verify_redis_accounts(fields, raw[marker + 1:], epoch, total, expected, wallets,
+                                         inventory, buckets, legacy, first, launched)
+        return dict(wallet_rows=len(wallets), inventory=inventory, redis=legacy, buckets=buckets,
+                    durable_without_response=len(wallets) - len(expected), **accounts)
 
     def probe(self):
         self.phase('replay, limit, ownership and token revocation')
@@ -482,7 +580,9 @@ class WalletTrial(issuer.ThreadExperiment):
         self.save()
         if row['stop'] or row['failures']:
             time.sleep(3)
-        if not self.direct:
+        if self.redis_wallet:
+            row['recovery_drain_ms'] = self.drain_redis_wallet(identity(driver['template']))
+        elif not self.direct:
             self.drain(identity(driver['template']), len(recipients))
         after, finish, final, _, _ = self.metrics()
         row.update(self.verify_template(driver['template'], row['planned'], recipients, first, row['launched'], drained=True))
@@ -490,7 +590,7 @@ class WalletTrial(issuer.ThreadExperiment):
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(queries, final)
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
-        verify_measurements(row, self.direct)
+        verify_measurements(row, self.direct, self.redis_wallet)
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -505,7 +605,15 @@ class WalletTrial(issuer.ThreadExperiment):
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.dependencies()
-        if self.direct:
+        if self.redis_pair:
+            cli = ['docker', 'exec', self.redis, 'redis-cli', '--raw']
+            require(lab.execute([*cli, 'CONFIG', 'SET', 'appendfsync', 'always']) == 'OK'
+                    and lab.execute([*cli, 'CONFIG', 'GET', 'appendfsync']).splitlines() == ['appendfsync', 'always'],
+                    'Redis pair requires AOF fsync on both stacks')
+            self.data['durability']['redis'] = 'AOF always'
+        if self.redis_wallet:
+            self.sql((lab.ROOT / 'perf/chain/redis-wallet.sql').read_text(encoding='utf8'))
+        elif self.direct:
             self.sql((lab.ROOT / 'perf/chain/direct-wallet.sql').read_text(encoding='utf8'))
             require(self.sql("SELECT id,direct_wallet FROM mall_coupon.coupon_template ORDER BY id") == '1001\t0\n1002\t0'
                     and self.sql("SELECT COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema='mall_coupon' "
@@ -545,6 +653,12 @@ def summary(row):
         result.update(posts=row['launched'], http_calls=row['http_calls'],
                       **{k: row['delta'][k] for k in ('auth_checks', 'jwt_checks', 'auth_keys', 'auth_calls')})
     result['row_lock_ms'] = row['delta']['Innodb_row_lock_time']
+    if 'redis_grants' in row:
+        for key in ('redis_remaining', 'redis_grants', 'pending_grants', 'durable_without_response',
+                    'recovery_drain_ms', 'additional_verifications'):
+            result[key] = row[key]
+        for key in ('redis_allocation_unknown', 'redis_commit_unconfirmed'):
+            result[key] = row['delta'][key]
     return result
 
 
@@ -573,7 +687,11 @@ def verify_arm(data, arm):
         verify_probe_auth(data['probe']['auth_delta'], True)
         require(data['probe']['checks'] == data['probe']['auth_delta']['jwt_checks'], 'Stored probe checks differ')
     durability = data['durability']
-    require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4) and durability['redis'] == 'AOF everysec'
+    redis_pair = 'redis' in selected_arms()
+    if redis_pair:
+        require(data['issuer_target'] == REDIS_PAIR_PLAN[-1][1], 'Unexpected Redis comparison target')
+    require(durability['mysql'] in (['1', '1', '1', 'ON'], ['1'] * 4)
+            and durability['redis'] == ('AOF always' if redis_pair else 'AOF everysec')
             and durability['acks'] == 'all' and durability['replicas'] == 3 and durability['min_isr'] == 2,
             'Missing durable stack')
     rows = data['stages']
@@ -588,7 +706,7 @@ def verify_arm(data, arm):
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),
                 'Unverified, malformed or extra measurement after pressure')
-        verify_measurements(row, arm != 'async')
+        verify_measurements(row, arm != 'async', arm == 'redis')
         if auth:
             require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
         if ceiling:
@@ -619,6 +737,8 @@ def compare(arms):
         require(tuple(order) == expected, 'Unexpected execution order for wallet fill comparison')
     if suite in AUTH_SUITES:
         require(tuple(order) == selected_arms(), 'Unexpected execution order for wallet auth comparison')
+    if suite in REDIS_PAIR_SUITES:
+        require(tuple(order) == selected_arms(), 'Unexpected execution order for Redis issuance comparison')
     for field in ('single_host', 'machine', 'cpu_set', 'processors_per_service', 'java', 'application_compilation_flags',
                   'durability', 'issuer_heap', 'issuer_redo_bytes', 'issuer_codec', 'issue_fetch_min_bytes',
                   'issuer_bound_producer_ms', 'revocation_wait_us', 'reconcile_initial_ms', 'partitions',

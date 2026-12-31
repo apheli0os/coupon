@@ -14,6 +14,8 @@ import java.time.LocalDateTime;
 @Data
 public class CouponTemplateCreateDTO {
 
+    private boolean redisIssuance;
+
     @NotBlank(message = "券名称不能为空")
     private String name;
 

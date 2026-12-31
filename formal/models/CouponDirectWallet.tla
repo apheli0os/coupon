@@ -48,4 +48,5 @@ ReceiptIntegrity ==
   /\ \A reply \in replies : rows[reply[1]] = reply[2] /\ reply[2] # 0
   /\ \A k \in Granted(rows) : Allocate(rows,k) = rows
 Permanent == [][(\A k \in Granted(rows) : rows'[k] = rows[k]) /\ (~open => rows' = rows)]_vars
+WalletWritesMatchStockDebit == [][(rows' = rows) <=> (received' = received)]_vars
 ====

@@ -15,6 +15,18 @@ Issued == Used(issuer)
 Receipt(k, buyer) == IF k \in Issued /\ Buyer(k) = buyer
     THEN [id |-> issuer[k], delivered |-> issuer[k] \notin pending]
     ELSE [id |-> 0, delivered |-> FALSE]
+WalletReceipt(grant, committed, owned, finalRefusal) ==
+    IF committed /\ owned THEN "DELIVERED"
+    ELSE IF grant /\ owned THEN "PENDING"
+    ELSE IF finalRefusal /\ ~grant /\ ~committed THEN "REJECTED"
+    ELSE "UNKNOWN"
+WalletReceiptAuthority ==
+    \A grant, committed, owned, finalRefusal \in BOOLEAN :
+        LET result == WalletReceipt(grant, committed, owned, finalRefusal)
+        IN /\ (result = "DELIVERED" <=> committed /\ owned)
+           /\ (result = "PENDING" => grant /\ owned)
+           /\ (result = "REJECTED" => ~grant /\ ~committed)
+           /\ (~owned => result \notin {"DELIVERED", "PENDING"})
 DirectBatchValid(rows) ==
     /\ Cardinality(rows) <= Capacity
     /\ \A buyer \in Buyers : Cardinality({k \in rows : Buyer(k) = buyer}) <= PerBuyer

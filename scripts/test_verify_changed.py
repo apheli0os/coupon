@@ -38,6 +38,16 @@ class ChangeVerificationTest(unittest.TestCase):
     def checks(self, *changes):
         return list(vc.plan(self.root, changes, sorted(self.files)))
 
+    def test_module_selection_keeps_architecture_rules_even_without_a_symbol_reference(self):
+        relative = 'mall-gateway/src/test/java/com/mall/architecture/ArchitectureRulesTest.java'
+        path = self.root / relative
+        path.parent.mkdir(parents=True)
+        self.files[relative] = 'class ArchitectureRulesTest {}'
+        path.write_text(self.files[relative], encoding='utf8')
+        check = self.checks(self.main)[0]
+        self.assertIn(('mall-gateway', 'com.mall.architecture.ArchitectureRulesTest'), check.reports)
+        self.assertEqual([], self.checks('docs/note.md'))
+
     def test_cloud_observation_changes_select_the_offline_driver_suite_once(self):
         expected = ('python', '-B', '-m', 'unittest', 'discover', '-s', 'perf/chain', '-p', 'test_cloud*.py')
         for changes in [('perf/chain/cloud_issuer_threads.py', 'perf/chain/test_cloud_issuer_threads.py'),
@@ -61,12 +71,40 @@ class ChangeVerificationTest(unittest.TestCase):
             self.assertNotIn('LIVE_DB', child.call_args.kwargs['env'])
             self.assertEqual('1', os.environ['LIVE_DB'])
 
+    def test_hosted_runner_can_resolve_dependencies_without_changing_test_selection(self):
+        command = ('mvn', '-B', '-o', 'test', '-Dtest=CouponTest')
+        hosted = dict(GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted', RUNNER_OS='Linux')
+        with patch.dict(os.environ, hosted), patch.object(vc, 'executable', side_effect=lambda tool: tool), \
+                patch.object(vc.subprocess, 'run') as child:
+            vc.invoke(self.root, command)
+            self.assertEqual(['python', '-B', 'scripts/ci_maven.py', '-B', 'test', '-Dtest=CouponTest'], child.call_args.args[0])
+            for key in hosted:
+                with patch.dict(os.environ, {key: 'other'}):
+                    vc.invoke(self.root, command)
+                    self.assertEqual(list(command), child.call_args.args[0])
+
     def test_shared_changes_and_untracked_files_are_covered(self):
         check = self.checks('mall-common/src/main/java/Admission.java')[0]
         self.assertEqual(','.join(sorted(vc.MODULES)), check.command[check.command.index('-pl') + 1])
         self.assertEqual({'web-types', 'web', 'python', 'migration', 'benchmark'},
                          {c.name for c in self.checks('web/tests/cart.mjs', 'scripts/check.py',
                                                       'sql/migration-v14.sql', 'perf/chain/work.cjs')})
+
+    def test_archunit_short_name_is_bound_to_the_exact_surefire_suite(self):
+        name = 'com.mall.coupon.architecture.ArchitectureRulesTest'
+        path = self.root / ('TEST-' + name + '.xml')
+        before = {(path, name): None}
+        case = '<testcase classname="ArchitectureRulesTest" name="controllersMustNotDependOnMappers"/>'
+        path.write_text(f'<testsuite name="{name}">{case}</testsuite>')
+        vc.check_reports(before)
+        for other in ('', 'com.mall.common.architecture.ArchitectureRulesTest'):
+            path.write_text(f'<testsuite name="{other}">{case}</testsuite>')
+            with self.assertRaises(ValueError):
+                vc.check_reports(before)
+        failed = '<testcase classname="ArchitectureRulesTest"><failure/></testcase>'
+        path.write_text(f'<testsuite name="{name}">{case}{failed}</testsuite>')
+        with self.assertRaises(ValueError):
+            vc.check_reports(before)
 
     def test_no_empty_stale_skipped_or_failed_test_evidence(self):
         report = self.root / 'report.xml'

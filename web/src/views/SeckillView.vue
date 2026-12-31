@@ -137,13 +137,14 @@ const couponPhaseLabel = computed(() => {
   if (couponPhase.value === 'PENDING') return '等待到账'
   if (couponPhase.value === 'UNKNOWN') return '结果待确认'
   if (couponPhase.value === 'REFUSED') return '未受理'
+  if (couponPhase.value === 'EXPIRED_UNDELIVERED') return '过期未到账'
   if (couponPhase.value === 'CONFLICT') return '记录冲突'
   return '待发起'
 })
 const couponTagType = computed<'success' | 'warning' | 'danger' | 'info'>(() => {
   if (couponPhase.value === 'DELIVERED') return 'success'
   if (couponPhase.value === 'PENDING' || couponPhase.value === 'UNKNOWN') return 'warning'
-  if (couponPhase.value === 'CONFLICT' || couponPhase.value === 'REFUSED') return 'danger'
+  if (couponPhase.value === 'CONFLICT' || couponPhase.value === 'REFUSED' || couponPhase.value === 'EXPIRED_UNDELIVERED') return 'danger'
   return 'info'
 })
 const templateHint = computed(() => {
