@@ -6,6 +6,22 @@ import cloud_wallet_checkout as trial
 
 
 class WalletCheckoutTest(unittest.TestCase):
+    def test_quote_key_is_ephemeral_and_scoped_to_the_two_quote_services(self):
+        def init(runner, stack, lanes, mode):
+            runner.data = {}
+            runner.app_environment = {}
+        with patch.dict(os.environ, dict(SUITE=trial.TRADE, GITHUB_ACTIONS='true', RUNNER_ENVIRONMENT='github-hosted')), \
+                patch.object(trial, 'require_mode'), patch.object(trial.lab.Runner, '__init__', init):
+            first = trial.WalletCheckout(None, 1, 'smoke')
+            other = trial.WalletCheckout(None, 1, 'smoke')
+            key = first.service_environment('seckill')['MALL_QUOTE_CONTEXT_KEY']
+            self.assertRegex(key, r'^[0-9a-f]{64}$')
+            self.assertEqual(key, first.service_environment('coupon')['MALL_QUOTE_CONTEXT_KEY'])
+            self.assertNotEqual(key, other.service_environment('coupon')['MALL_QUOTE_CONTEXT_KEY'])
+            for service in ('gateway', 'order'):
+                self.assertNotIn('MALL_QUOTE_CONTEXT_KEY', first.service_environment(service))
+            self.assertNotIn(key, str(first.data))
+
     def test_trade_is_bounded_and_does_not_extend_smoke(self):
         runner = trial.WalletCheckout.__new__(trial.WalletCheckout)
         runner.data = dict(workload='smoke', experiment=trial.SUITE)

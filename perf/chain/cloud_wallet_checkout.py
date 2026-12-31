@@ -1,10 +1,12 @@
 import os
+import secrets
 from types import SimpleNamespace
 
 import cloud_checkout as lab
 import cloud_claims as claims
 import cloud_direct_wallet as wallet
 import cloud_expiry
+import cloud_paths
 from cloud_checkout import require
 
 
@@ -34,6 +36,7 @@ class WalletCheckout(lab.Runner):
         super().__init__(stack, lanes, mode)
         self.data.update(experiment=os.environ['SUITE'], await_delivery=True)
         if self.data['experiment'] == TRADE:
+            self.context_key = secrets.token_hex(32)
             self.measure_stages = True
             self.data.update(first_coupon_read_ms=400, await_posting=True, merge_merchant_poll=True,
                              focused_quote=True, quote_context=True, combined_binding=True, identity_reuse=True,
@@ -61,6 +64,8 @@ class WalletCheckout(lab.Runner):
 
     def service_environment(self, service):
         env = super().service_environment(service)
+        if self.data['experiment'] == TRADE and service in ('coupon', 'seckill'):
+            env = dict(env, MALL_QUOTE_CONTEXT_KEY=self.context_key)
         if service != 'coupon':
             return env
         return env | {k: os.environ[k] for k in ('GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT')} | dict(KAFKA_CONCURRENCY='2')
@@ -101,8 +106,11 @@ class WalletCheckout(lab.Runner):
         return self.data['wallet_assignment'] == [1, 1]
 
     def observed_coupon_counters(self, payload):
-        return {'redis_' + k: lab.value(payload, 'mall_coupon_redis_wallet_total', f'operation="{k}"') or 0
-                for k in wallet.QUEUE_METRICS}
+        counters = {'redis_' + k: lab.value(payload, 'mall_coupon_redis_wallet_total', f'operation="{k}"') or 0
+                    for k in wallet.QUEUE_METRICS}
+        if self.data['experiment'] == TRADE:
+            counters.update(cloud_paths.quote_counters(payload, True, ('used', 'fallback')))
+        return counters
 
     def check_wallet(self, row, receipts):
         total = row['planned']
