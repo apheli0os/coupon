@@ -7,6 +7,7 @@ import com.mall.coupon.service.impl.CouponIssueLedger.Request;
 import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -31,6 +32,13 @@ class RedisCouponWalletTest {
     private final RedisCouponWalletRows rows = mock();
     private final ObjectProvider<CouponDeliverySignals> signals = mock();
 
+    private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+
+    @AfterEach
+    void closeMeters() {
+        meters.close();
+    }
+
     RedisCouponWalletTest() {
         template.setId(51L);
         template.setMerchantId(9L);
@@ -44,13 +52,11 @@ class RedisCouponWalletTest {
         var grant = live(1, "Key", 101);
         when(grants.allocate(template, requests)).thenReturn(List.of("101:1", "101:1", "SOLD_OUT"));
         when(grants.grant(1, "Key", "101:1")).thenReturn(grant);
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            var outcomes = wallet.accept(template, requests);
-            assertEquals(CouponClaimReceipt.of(101, true), outcomes.get(0).result().walletReceipt());
-            assertEquals(outcomes.get(0).result().walletReceipt(), outcomes.get(1).result().walletReceipt());
-            assertEquals(CouponClaimReceipt.rejected(1004), outcomes.get(2).result().walletReceipt());
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        var outcomes = wallet.accept(template, requests);
+        assertEquals(CouponClaimReceipt.of(101, true), outcomes.get(0).result().walletReceipt());
+        assertEquals(outcomes.get(0).result().walletReceipt(), outcomes.get(1).result().walletReceipt());
+        assertEquals(CouponClaimReceipt.rejected(1004), outcomes.get(2).result().walletReceipt());
         var path = org.mockito.Mockito.inOrder(rows, grants);
         path.verify(rows).persist(template, List.of(grant));
         path.verify(grants).acknowledge(template, List.of(grant));
@@ -65,13 +71,11 @@ class RedisCouponWalletTest {
         doThrow(new TransactionSystemException("unconfirmed commit")).when(rows).persist(template, List.of(grant));
         when(rows.confirmExpiry(template, grant)).thenReturn(CouponClaimReceipt.of(101, true));
         when(rows.lookup(template, 1, "key")).thenReturn(CouponClaimReceipt.of(101, true));
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            assertEquals(CouponClaimReceipt.of(101, true), wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
-            assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "key"));
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        assertEquals(CouponClaimReceipt.of(101, true), wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
+        assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "key"));
         verify(grants).acknowledge(template, List.of(grant));
-        verify(grants, never()).lookup(template, 1, "key");
+        verify(grants).lookup(template, 1, "key");
     }
 
     @Test
@@ -79,13 +83,11 @@ class RedisCouponWalletTest {
         var request = new Request(1, "key", "trace");
         when(grants.allocate(template, List.of(request))).thenThrow(new IllegalStateException("missing Redis reply"));
         when(grants.lookup(template, 1, "missing")).thenReturn(RedisCouponGrants.ABSENT);
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            assertEquals(CouponClaimReceipt.unknown(), wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
-            assertNull(wallet.expedite(template, 1, "missing", true, snapshot -> {
-                throw new AssertionError("Missing grant reached order eligibility");
-            }));
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        assertEquals(CouponClaimReceipt.unknown(), wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
+        assertNull(wallet.expedite(template, 1, "missing", true, snapshot -> {
+            throw new AssertionError("Missing grant reached order eligibility");
+        }));
         verify(grants).allocate(template, List.of(request));
         verify(rows, never()).persist(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList());
     }
@@ -102,12 +104,10 @@ class RedisCouponWalletTest {
                 .thenReturn(Map.of(first.identity(), new WalletRow(101, 9L)));
         doThrow(new TransactionSystemException("second write failed")).when(rows).persist(template, List.of(second));
         when(rows.confirmExpiry(template, second)).thenReturn(CouponClaimReceipt.of(102, false));
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            var outcomes = wallet.accept(template, requests);
-            assertEquals(CouponClaimReceipt.of(101, true), outcomes.get(0).result().walletReceipt());
-            assertEquals(CouponClaimReceipt.of(102, false), outcomes.get(1).result().walletReceipt());
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        var outcomes = wallet.accept(template, requests);
+        assertEquals(CouponClaimReceipt.of(101, true), outcomes.get(0).result().walletReceipt());
+        assertEquals(CouponClaimReceipt.of(102, false), outcomes.get(1).result().walletReceipt());
         verify(rows).persist(template, List.of(second));
         verify(rows, never()).persist(template, List.of(first, second));
         verify(rows, never()).persist(template, List.of(first));
@@ -128,15 +128,24 @@ class RedisCouponWalletTest {
         when(grants.grant(3, "third", "103:3")).thenReturn(third);
         when(rows.lookup(template, List.of(first.identity(), second.identity(), third.identity())))
                 .thenReturn(Map.of(first.identity(), new WalletRow(109, 9L), second.identity(), new WalletRow(102, 99L)));
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            var outcomes = wallet.accept(template, requests);
-            assertEquals(409, assertThrows(BizException.class, outcomes.get(0)::result).getCode());
-            assertEquals(409, assertThrows(BizException.class, outcomes.get(1)::result).getCode());
-            assertEquals(CouponClaimReceipt.of(103, true), outcomes.get(2).result().walletReceipt());
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        var outcomes = wallet.accept(template, requests);
+        assertEquals(409, assertThrows(BizException.class, outcomes.get(0)::result).getCode());
+        assertEquals(409, assertThrows(BizException.class, outcomes.get(1)::result).getCode());
+        assertEquals(CouponClaimReceipt.of(103, true), outcomes.get(2).result().walletReceipt());
         verify(rows).persist(template, List.of(third));
         verify(grants).acknowledge(template, List.of(third));
+    }
+
+    @Test
+    void committedLookupChecksAnAvailableGrantIdentityAndSurvivesRedisUnavailability() {
+        var grant = live(1, "key", 101);
+        when(rows.lookup(template, 1, "key")).thenReturn(CouponClaimReceipt.of(109, true));
+        when(grants.lookup(template, 1, "key")).thenReturn("101:1").thenThrow(new IllegalStateException("unavailable"));
+        when(grants.grant(1, "key", "101:1")).thenReturn(grant);
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        assertEquals(409, assertThrows(BizException.class, () -> wallet.lookup(template, 1, "key")).getCode());
+        assertEquals(CouponClaimReceipt.of(109, true), wallet.lookup(template, 1, "key"));
     }
 
     @Test
@@ -154,15 +163,13 @@ class RedisCouponWalletTest {
         when(rows.lookup(template, 1, "first")).thenReturn(CouponClaimReceipt.of(101, true));
         when(grants.lookup(template, 2, "second")).thenReturn("EXPIRED:102:2");
         when(grants.grant(2, "second", "EXPIRED:102:2")).thenReturn(second);
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
-            wallet.recover();
-            wallet.recover();
-            assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "first"));
-            assertEquals(CouponClaimReceipt.expiredUndelivered(102), wallet.lookup(template, 2, "second"));
-            assertEquals(CouponClaimReceipt.expiredUndelivered(102), wallet.expedite(template, 2, "second", true,
-                    snapshot -> { throw new AssertionError("Expired grant reached order validation"); }));
-        }
+        var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
+        wallet.recover();
+        wallet.recover();
+        assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "first"));
+        assertEquals(CouponClaimReceipt.expiredUndelivered(102), wallet.lookup(template, 2, "second"));
+        assertEquals(CouponClaimReceipt.expiredUndelivered(102), wallet.expedite(template, 2, "second", true,
+                snapshot -> { throw new AssertionError("Expired grant reached order validation"); }));
         verify(grants).pending(template);
         verify(grants).acknowledge(template, List.of(first));
         verify(grants).expire(template, second);
@@ -177,11 +184,9 @@ class RedisCouponWalletTest {
         when(grants.grant(1, "last", "101:1")).thenReturn(grant);
         doThrow(new RedisCouponWalletRows.DeadlineReached()).when(rows).persist(template, List.of(grant));
         when(rows.confirmExpiry(template, grant)).thenReturn(CouponClaimReceipt.expiredUndelivered(101));
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            assertEquals(CouponClaimReceipt.expiredUndelivered(101),
-                    wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        assertEquals(CouponClaimReceipt.expiredUndelivered(101),
+                wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
         verify(grants).expire(template, grant);
         verify(grants, never()).acknowledge(template, List.of(grant));
     }
@@ -192,13 +197,11 @@ class RedisCouponWalletTest {
         when(grants.lookup(template, 1, "key")).thenReturn(RedisCouponGrants.UNKNOWN, "101:1");
         when(grants.grant(1, "key", "101:1")).thenReturn(grant);
         var checked = new java.util.ArrayList<Long>();
-        try (var meters = new SimpleMeterRegistry()) {
-            var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
-            assertEquals(CouponClaimReceipt.unknown(),
-                    wallet.expedite(template, 1, "key", true, snapshot -> checked.add(snapshot.getId())));
-            assertEquals(CouponClaimReceipt.of(101, true),
-                    wallet.expedite(template, 1, "key", true, snapshot -> checked.add(snapshot.getId())));
-        }
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        assertEquals(CouponClaimReceipt.unknown(),
+                wallet.expedite(template, 1, "key", true, snapshot -> checked.add(snapshot.getId())));
+        assertEquals(CouponClaimReceipt.of(101, true),
+                wallet.expedite(template, 1, "key", true, snapshot -> checked.add(snapshot.getId())));
         assertEquals(List.of(101L), checked);
         verify(rows).persist(template, List.of(grant));
         verify(grants, never()).allocate(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyList());

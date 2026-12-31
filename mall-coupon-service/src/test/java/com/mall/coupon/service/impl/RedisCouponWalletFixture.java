@@ -111,13 +111,15 @@ public final class RedisCouponWalletFixture {
                     ALTER TABLE user_coupon ADD COLUMN request_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
                     ADD UNIQUE KEY uk_wallet_request (template_id,user_id,request_key)
                     """);
-            try (var registry = new SimpleMeterRegistry()) {
+            var registry = new SimpleMeterRegistry();
+            try {
                 var wallet = wallet(grants, rows, registry);
                 templates.configureRedisWallet(wallet);
                 verifyBatches(wallet, registry);
                 verifyRecovery(wallet, registry);
                 verifyExpiredRecovery(wallet, registry);
             } finally {
+                registry.close();
                 cleanup();
                 jdbc.execute("ALTER TABLE user_coupon DROP INDEX uk_wallet_request, DROP COLUMN request_key");
             }
@@ -134,6 +136,9 @@ public final class RedisCouponWalletFixture {
         first.perform(post(path + "/requests").header("Idempotency-Key", "missing-token")).andExpect(jsonPath("$.code").value(401));
         assertEquals(1002, call(first, post(path + "/requests"), BUYER, "Case").path("code").asInt());
         assertEquals(400, call(first, post(path), BUYER, "legacy").path("code").asInt());
+        wallet.open(wallet.selected(id));
+        assertEquals(1002, call(first, post(path + "/requests"), BUYER, "Case").path("code").asInt());
+        assertEquals("4", redis.opsForHash().get(hash(id), "remaining"));
         templates.publish(id);
         var pool = Executors.newFixedThreadPool(2);
         try {

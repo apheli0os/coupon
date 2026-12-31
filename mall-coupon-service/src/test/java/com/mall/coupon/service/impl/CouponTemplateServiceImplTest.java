@@ -129,6 +129,26 @@ class CouponTemplateServiceImplTest {
     }
 
     @Test
+    void redisCreationRequiresTheProfileAndSeedsBeforeWritingTheTemplate() {
+        var input = new CouponTemplateCreateDTO();
+        input.setRedisIssuance(true);
+        input.setName("Redis wallet");
+        input.setType(CouponEnums.TYPE_FIXED);
+        input.setDiscountValue(BigDecimal.ONE);
+        input.setTotal(3);
+        input.setStartTime(LocalDateTime.now().plusHours(1));
+        input.setEndTime(LocalDateTime.now().plusHours(2));
+        when(idGenerator.nextId()).thenReturn(3102L);
+        assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class, () -> service.create(input)).getCode());
+        var redisWallet = mock(RedisCouponWallet.class);
+        service.configureRedisWallet(redisWallet);
+        assertEquals(3102L, service.create(input));
+        var order = org.mockito.Mockito.inOrder(redisWallet, templateMapper);
+        order.verify(redisWallet).seed(any(CouponTemplate.class));
+        order.verify(templateMapper).insert(any(CouponTemplate.class));
+    }
+
+    @Test
     void redisPreheatOpensOnlyRedisAndStartedDraftMustCommitItsSqlActivation() {
         long id = 3101L;
         var redisWallet = mock(RedisCouponWallet.class);

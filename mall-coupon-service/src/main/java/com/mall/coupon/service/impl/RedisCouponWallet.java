@@ -152,7 +152,7 @@ public final class RedisCouponWallet {
         try {
             var committed = rows.lookup(template, buyer, key);
             if (committed != null) {
-                return committed;
+                return checkCommittedGrant(template, buyer, key, committed);
             }
             String value = grants.lookup(template, buyer, key);
             if (RedisCouponGrants.ABSENT.equals(value)) {
@@ -172,6 +172,22 @@ public final class RedisCouponWallet {
             log.debug("Redis coupon lookup unconfirmed template={}", template.getId(), failure);
             return CouponClaimReceipt.unknown();
         }
+    }
+
+    private CouponClaimReceipt checkCommittedGrant(CouponTemplate template, long buyer, String key, CouponClaimReceipt committed) {
+        String value;
+        try {
+            value = grants.lookup(template, buyer, key);
+        } catch (RuntimeException unavailable) {
+            return committed;
+        }
+        if (value != null && !RedisCouponGrants.UNKNOWN.equals(value) && !RedisCouponGrants.ABSENT.equals(value)) {
+            var grant = grants.grant(buyer, key, value);
+            if (!Long.toString(grant.id()).equals(committed.claimId())) {
+                throw new DataIntegrityViolationException("Redis coupon wallet ID differs from original allocation");
+            }
+        }
+        return committed;
     }
 
     private Map<RequestKey, Resolution> resolve(CouponTemplate template, Map<RequestKey, Decision> candidates, boolean recover) {
@@ -261,7 +277,7 @@ public final class RedisCouponWallet {
         try {
             var committed = rows.lookup(template, buyer, key);
             if (committed != null) {
-                return committed;
+                return checkCommittedGrant(template, buyer, key, committed);
             }
             String value = grants.lookup(template, buyer, key);
             if (RedisCouponGrants.ABSENT.equals(value)) {

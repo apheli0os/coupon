@@ -16,7 +16,7 @@ Committed == {"wallet", "used"}
 Init ==
   /\ ids = [k \in Keys |-> 0]
   /\ state = [k \in Keys |-> "empty"]
-  /\ remaining = Quota /\ phase = "draft" /\ trusted
+  /\ remaining = Quota /\ phase = "draft" /\ trusted = TRUE
 
 Allocate(sequence, k) ==
   IF phase = "open" /\ trusted /\ sequence[k] = 0
