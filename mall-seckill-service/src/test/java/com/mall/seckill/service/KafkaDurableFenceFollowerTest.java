@@ -321,6 +321,38 @@ class KafkaDurableFenceFollowerTest {
     }
 
     @Test
+    void laterReadBetweenUnlockAndReturnCannotRewritePriorResult() {
+        var p = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        mock.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        mock.updateBeginningOffsets(Map.of(p, 0L));
+        mock.updateEndOffsets(Map.of(p, 0L));
+        var registry = org.mockito.Mockito.mock(io.micrometer.core.instrument.MeterRegistry.class);
+        var syncs = org.mockito.Mockito.mock(io.micrometer.core.instrument.Counter.class);
+        org.mockito.Mockito.when(registry.counter("mall.seckill.kafka_durable.fence_syncs")).thenReturn(syncs);
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(5), mock, false);
+        follower.configureReadSharing(true, registry);
+        var calls = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (calls.incrementAndGet() == 1) {
+                mock.updateEndOffsets(Map.of(p, 1L));
+                mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "41",
+                        signed(41, "a", 1, "k", 1, 1, 1, 7))));
+                assertEquals(7L, follower.syncAndGetMaxSeq(41));
+            }
+            return null;
+        }).when(syncs).increment();
+        try {
+            assertEquals(0L, follower.syncAndGetMaxSeq(41));
+            assertEquals(2, calls.get());
+            assertEquals(7L, follower.syncAndGetMaxSeq(41));
+        } finally {
+            follower.close();
+            registry.close();
+        }
+    }
+
+    @Test
     void callersQueuedBeforeTheNextMetadataReadKeepTheirPlace() throws Exception {
         var arrival = new java.util.concurrent.CopyOnWriteArrayList<String>();
         var partition = new TopicPartition(TOPIC, 0);

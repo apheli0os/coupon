@@ -222,7 +222,7 @@ public class KafkaDurableFenceFollower {
     private final LongSupplier syncClock;
     private final AtomicLong requested = new AtomicLong();
     private final Object readers = new Object();
-    private CompletableFuture<Void> queuedRead;
+    private ReadGroup queuedRead;
     private volatile boolean closed;
     private LaneTargets lastTargets;
 
@@ -379,10 +379,12 @@ public class KafkaDurableFenceFollower {
         long workNanos = 0L;
         StageOutcome outcome = StageOutcome.ERROR;
         try {
-            var read = joinRead(policy);
+            long result;
+            var read = joinRead(policy, activityId);
             if (!read.leader()) {
                 try {
-                    awaitRead(read.done(), deadline);
+                    awaitRead(read.group().done, deadline);
+                    result = read.group().snapshot.get(activityId);
                 } finally {
                     lockWaitNanos = System.nanoTime() - waitStart;
                 }
@@ -397,18 +399,18 @@ public class KafkaDurableFenceFollower {
                     access.lock();
                     try {
                         lockWaitNanos = System.nanoTime() - waitStart;
-                        syncRead(read, deadline);
+                        result = syncRead(read, activityId, deadline);
                         outcome = StageOutcome.SYNC;
                     } finally {
                         access.unlock();
                     }
                 } finally {
                     workNanos = System.nanoTime() - waitStart - lockWaitNanos;
-                    if (read.done() != null) {
+                    if (read.group() != null) {
                         if (outcome == StageOutcome.SYNC) {
-                            read.done().complete(null);
+                            read.group().done.complete(null);
                         } else {
-                            read.done().completeExceptionally(new IllegalStateException("Kafka progress unavailable"));
+                            read.group().done.completeExceptionally(new IllegalStateException("Kafka progress unavailable"));
                         }
                     }
                 }
@@ -416,8 +418,7 @@ public class KafkaDurableFenceFollower {
                     policy.syncs().increment();
                 }
             }
-            AtomicLong observed = maxSeqByActivity.get(activityId);
-            return observed == null ? 0L : observed.get();
+            return result;
         } finally {
             KafkaDurableMetrics metrics = durableMetrics;
             if (metrics != null) {
@@ -427,24 +428,30 @@ public class KafkaDurableFenceFollower {
         }
     }
 
-    private record Read(boolean leader, CompletableFuture<Void> done) { }
+    private static final class ReadGroup {
+        private final CompletableFuture<Void> done = new CompletableFuture<>();
+        private final Map<Long, Long> snapshot = new HashMap<>();
+    }
 
-    private Read joinRead(ReadSharing policy) {
+    private record Read(boolean leader, ReadGroup group) { }
+
+    private Read joinRead(ReadSharing policy, long activityId) {
         if (policy == null || !policy.enabled()) {
             return new Read(true, null);
         }
         synchronized (readers) {
             boolean leader = queuedRead == null;
             if (leader) {
-                queuedRead = new CompletableFuture<>();
+                queuedRead = new ReadGroup();
             }
+            queuedRead.snapshot.putIfAbsent(activityId, 0L);
             requested.incrementAndGet();
             return new Read(leader, queuedRead);
         }
     }
 
-    private void syncRead(Read read, long deadline) {
-        if (read.done() != null) {
+    private long syncRead(Read read, long activityId, long deadline) {
+        if (read.group() != null) {
             synchronized (readers) {
                 queuedRead = null;
             }
@@ -452,6 +459,17 @@ public class KafkaDurableFenceFollower {
         requireOpen();
         timeLeft(deadline);
         syncPartitions(null, -1L, deadline);
+        if (read.group() == null) {
+            return sequenceFor(activityId);
+        }
+        var snapshot = read.group().snapshot;
+        snapshot.replaceAll((id, ignored) -> sequenceFor(id));
+        return snapshot.get(activityId);
+    }
+
+    private long sequenceFor(long activityId) {
+        AtomicLong observed = maxSeqByActivity.get(activityId);
+        return observed == null ? 0L : observed.get();
     }
 
     private void awaitRead(CompletableFuture<Void> read, long deadline) {

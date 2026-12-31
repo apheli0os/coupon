@@ -11,7 +11,7 @@ Init ==
     /\ logEnd = Watermarks /\ issued = 0
     /\ requestedAt = [i \in Tickets |-> Watermarks]
     /\ cutoff = 0 /\ captured = Watermarks
-    /\ syncedThrough = 0 /\ observed = Watermarks
+    /\ syncedThrough = 0 /\ observed = [i \in Tickets |-> Watermarks]
     /\ answers = [i \in Tickets |-> Watermarks]
     /\ reporting = {}
 
@@ -44,13 +44,15 @@ CanPublish(sample) ==
 Complete(sample) ==
     /\ cutoff > 0 /\ cutoff' = 0
     /\ IF CanPublish(sample) THEN
-           /\ syncedThrough' = cutoff /\ observed' = captured
+           /\ syncedThrough' = cutoff
+           /\ observed' = [i \in Tickets |-> IF syncedThrough < i /\ i <= cutoff
+                                               THEN captured ELSE observed[i]]
        ELSE UNCHANGED <<syncedThrough, observed>>
     /\ UNCHANGED <<logEnd, issued, requestedAt, captured, answers, reporting>>
 
 Reply(i) ==
     /\ i <= syncedThrough /\ answers[i] = Watermarks
-    /\ answers' = [answers EXCEPT ![i] = [p \in Partitions |-> observed[p] + 1]]
+    /\ answers' = [answers EXCEPT ![i] = [p \in Partitions |-> observed[i][p] + 1]]
     /\ reporting' = reporting \cup {i}
     /\ UNCHANGED <<logEnd, issued, requestedAt, cutoff, captured, syncedThrough, observed>>
 
@@ -86,7 +88,9 @@ NoRewriteDuringMeasurement == [][StableReply]_vars
 SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>
     /\ syncedThrough' = cutoff
     /\ cutoff' = 0
-    /\ \A p \in Partitions : observed'[p] = captured[p]]_vars
+    /\ \A i \in (syncedThrough + 1)..cutoff : observed'[i] = captured]_vars
+RetainSnapshotUntilReply ==
+    [][\A i \in 1..syncedThrough : observed'[i] = observed[i]]_vars
 IncompletePartitionsCannotPublish ==
     [][(\E s \in Samples : s[1] # Partitions /\ Complete(s)) =>
         cutoff' = 0 /\ UNCHANGED <<syncedThrough, observed, answers>>]_vars
@@ -97,5 +101,5 @@ InvalidOrExpiredCannotPublish ==
         cutoff' = 0 /\ UNCHANGED <<syncedThrough, observed, answers>>]_vars
 SharedRepliesCoverEveryLane ==
     \A i \in Tickets : answers[i] # Watermarks =>
-        \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] <= observed[p] + 1
+        \A p \in Partitions : answers[i][p] > 0 /\ answers[i][p] = observed[i][p] + 1
 ====
