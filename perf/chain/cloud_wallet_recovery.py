@@ -103,11 +103,16 @@ class RecoveryTrial(trial.WalletTrial):
         self.directory.mkdir()
         start = time.monotonic()
         self.start_service('coupon', 'coupon', lab.PORTS['coupon'], [])
-        lab.until(self.ready, 60, 'Restarted issuer not ready')
+        healthy_ms = round((time.monotonic() - start) * 1000)
+        lab.until(lambda: lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'),
+                                          'coupon-wallet-grant-v1-group') == [1, 1], 60, 'Wallet partitions not assigned')
+        assigned_ms = round((time.monotonic() - start) * 1000)
         self.wait_for_wallet(template, 2)
-        resumed_ms = round((time.monotonic() - start) * 1000)
         self.read(template, FIRST, first)
         self.read(template, FIRST + 1, second)
+        resumed_ms = round((time.monotonic() - start) * 1000)
+        lab.until(self.ready, 60, 'Restarted issuer not ready')
+        all_ready_ms = round((time.monotonic() - start) * 1000)
         require(check_receipt(self.submit(template, FIRST + 1), 'DELIVERED') == second, 'Replay minted a new voucher')
         unknown = self.submit(template, FIRST + 2)
         require(unknown and unknown.get('state') == 'UNKNOWN' and unknown.get('claimId') is None
@@ -115,7 +120,7 @@ class RecoveryTrial(trial.WalletTrial):
         previous = self.verify_redis_template(template, 3, {FIRST: first, FIRST + 1: second}, FIRST, 2)
         counters = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
         require(previous['wallet_rows'] == 2 and previous['redis_remaining'] == 1 and previous['pending_grants'] == 0
-                and counters['redis_kafka_redrive'] >= 1 and counters['redis_kafka_fetched'] >= 1
+                and counters['redis_kafka_redrive'] == counters['redis_kafka_fetched'] == 1
                 and counters['redis_wallet_inserted_rows'] == 1, 'Inconsistent grant recovery')
         self.phase('new activity with new Redis identity')
         fresh = trial.identity(self.invoke('--recovery', 'create', FIRST + 3)['template'])
@@ -126,10 +131,12 @@ class RecoveryTrial(trial.WalletTrial):
         require(current['wallet_rows'] == 1 and current['redis_remaining'] == 2 and not current['pending_grants'],
                 'Fresh allocation did not reconcile')
         self.data.update(passed=True, recovered=1, preserved=1, frozen=1, fresh=1, pending=0, resume_ms=resumed_ms,
+                         healthy_ms=healthy_ms, assigned_ms=assigned_ms, all_ready_ms=all_ready_ms,
                          redrives=counters['redis_kafka_redrive'])
         self.phase('finished')
         print('Wallet recovery verified', {k: self.data[k] for k in (
-            'preserved', 'recovered', 'redrives', 'frozen', 'fresh', 'pending', 'resume_ms')})
+            'preserved', 'recovered', 'redrives', 'frozen', 'fresh', 'pending', 'healthy_ms', 'assigned_ms',
+            'resume_ms', 'all_ready_ms')})
 
 
 if __name__ == '__main__':

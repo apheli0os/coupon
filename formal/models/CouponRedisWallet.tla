@@ -1,8 +1,8 @@
 ---- MODULE CouponRedisWallet ----
 EXTENDS Naturals, FiniteSets, Sequences
 
-VARIABLES ids, state, remaining, phase, trusted, async, enqueued
-vars == <<ids, state, remaining, phase, trusted, async, enqueued>>
+VARIABLES ids, state, remaining, phase, trusted, async, enqueued, ready
+vars == <<ids, state, remaining, phase, trusted, async, enqueued, ready>>
 
 Keys == 1..4
 Quota == 3
@@ -18,6 +18,7 @@ Init ==
   /\ state = [k \in Keys |-> "empty"]
   /\ remaining = Quota /\ phase = "draft" /\ trusted = TRUE
   /\ async \in BOOLEAN /\ enqueued = {}
+  /\ ready = ~async
 
 Allocate(sequence, k) ==
   IF phase = "open" /\ trusted /\ sequence[k] = 0
@@ -53,7 +54,7 @@ Move(k, destination) ==
 Schedule(k) ==
   /\ state[k] \in {"fresh", "elapsedFresh"}
   /\ Move(k, IF state[k] = "fresh" THEN "due" ELSE "elapsedDue")
-  /\ UNCHANGED <<async, enqueued>>
+  /\ UNCHANGED <<async, enqueued, ready>>
 
 ReachDeadline(k) ==
   /\ state[k] \in {"fresh", "due"}
@@ -93,27 +94,33 @@ WalletStep ==
   \/ Publish \/ Activate \/ Close
   \/ \E kept \in SUBSET Keys : IdentityChange(kept)
 
+AssignPartitions ==
+  /\ ~ready /\ ready' = TRUE
+  /\ UNCHANGED <<ids, state, remaining, phase, trusted, async, enqueued>>
+
 Send(k) ==
   /\ async /\ state[k] \in Queued
+  /\ (ready \/ state[k] \in {"fresh", "elapsedFresh"})
   /\ enqueued' = enqueued \cup {k}
-  /\ UNCHANGED <<ids, state, remaining, phase, trusted, async>>
+  /\ UNCHANGED <<ids, state, remaining, phase, trusted, async, ready>>
 
 Consume(S) ==
-  /\ async /\ S \subseteq enqueued
+  /\ async /\ ready /\ S \subseteq enqueued
   /\ Persist({k \in S : state[k] \in {"fresh", "due"}}, S)
-  /\ UNCHANGED <<async, enqueued>>
+  /\ UNCHANGED <<async, enqueued, ready>>
 
 ResolveDue(k) ==
-  /\ (~async \/ k \in enqueued)
+  /\ ready /\ (~async \/ k \in enqueued)
   /\ Recover(k)
-  /\ UNCHANGED <<async, enqueued>>
+  /\ UNCHANGED <<async, enqueued, ready>>
 
 Next ==
-  \/ /\ WalletStep /\ UNCHANGED <<async, enqueued>>
+  \/ AssignPartitions
+  \/ /\ WalletStep /\ UNCHANGED <<async, enqueued, ready>>
   \/ \E k \in Keys : Send(k) \/ ResolveDue(k)
   \/ \E a,b \in Keys : Consume({a,b})
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(AssignPartitions)
         /\ (\A k \in Keys : WF_vars(Schedule(k)) /\ WF_vars(Send(k)) /\ WF_vars(ResolveDue(k)))
 
 Reply(k, buyer) ==
@@ -157,7 +164,8 @@ CommitIsPermanent == [][
 
 PartitionHandoff == [][
   enqueued' # enqueued =>
-    /\ UNCHANGED <<ids, state, remaining, phase, trusted>>
+    /\ UNCHANGED <<ids, state, remaining, phase, trusted, ready>>
+    /\ (~ready => \A k \in enqueued' \ enqueued : state[k] \notin {"due", "elapsedDue"})
     /\ \A k \in enqueued' \ enqueued : state[k] \in Queued /\ ids[k] # 0
 ]_vars
 

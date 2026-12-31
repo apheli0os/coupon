@@ -13,6 +13,7 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Profile;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
@@ -27,6 +28,8 @@ import java.util.concurrent.TimeUnit;
 @ConditionalOnProperty(name = "mall.coupon.redis-wallet.kafka", havingValue = "true")
 final class RedisWalletKafka {
     static final String TOPIC = "coupon-wallet-grant-v1";
+    static final String LISTENER = "redisWalletDelivery";
+    private final KafkaListenerEndpointRegistry registry;
     private final KafkaTemplate<String, Object> producer;
     private final ObjectProvider<RedisCouponWallet> wallets;
     private final Counter sent;
@@ -35,9 +38,11 @@ final class RedisWalletKafka {
     private final Counter invalid;
     private final Timer acknowledgement;
 
-    RedisWalletKafka(KafkaTemplate<String, Object> producer, ObjectProvider<RedisCouponWallet> wallets, MeterRegistry meters) {
+    RedisWalletKafka(KafkaTemplate<String, Object> producer, ObjectProvider<RedisCouponWallet> wallets,
+                     MeterRegistry meters, KafkaListenerEndpointRegistry registry) {
         this.producer = producer;
         this.wallets = wallets;
+        this.registry = registry;
         sent = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_sent");
         failed = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_deferred");
         fetched = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_fetched");
@@ -72,8 +77,18 @@ final class RedisWalletKafka {
         }
     }
 
-    @KafkaListener(topics = TOPIC, groupId = "coupon-wallet-grant-v1-group",
-            properties = {"max.poll.records=256", "fetch.min.bytes=4096", "fetch.max.wait.ms=8"})
+    boolean canRecover() {
+        var container = registry.getListenerContainer(LISTENER);
+        if (container == null || !container.isRunning() || container.isPauseRequested()) {
+            return false;
+        }
+        var assigned = container.getAssignedPartitions();
+        return assigned != null && !assigned.isEmpty();
+    }
+
+    @KafkaListener(id = LISTENER, topics = TOPIC, groupId = "coupon-wallet-grant-v1-group",
+            properties = {"max.poll.records=256", "fetch.min.bytes=4096", "fetch.max.wait.ms=8",
+                    "session.timeout.ms=12000", "heartbeat.interval.ms=3000"})
     public void onTasks(List<RedisWalletTask> tasks) {
         var grouped = new LinkedHashMap<Long, List<RedisWalletTask>>();
         for (var task : tasks) {

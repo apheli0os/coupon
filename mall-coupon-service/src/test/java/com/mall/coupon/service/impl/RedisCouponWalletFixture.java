@@ -47,9 +47,11 @@ import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaAdmin;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
@@ -157,7 +159,12 @@ public final class RedisCouponWalletFixture {
         var template = wallet.selected(id);
         ObjectProvider<RedisCouponWallet> provider = mock();
         when(provider.getObject()).thenReturn(wallet);
-        var kafka = new RedisWalletKafka(producer, provider, registry);
+        KafkaListenerEndpointRegistry listeners = mock();
+        MessageListenerContainer container = mock();
+        when(listeners.getListenerContainer(RedisWalletKafka.LISTENER)).thenReturn(container);
+        when(container.isRunning()).thenReturn(true);
+        when(container.getAssignedPartitions()).thenReturn(List.of(new TopicPartition(RedisWalletKafka.TOPIC, 0)));
+        var kafka = new RedisWalletKafka(producer, provider, registry, listeners);
         wallet.configureKafka(mock());
         var lost = wallet.accept(template, List.of(request(KAFKA_BUYER, "unsent"))).get(0).result().walletReceipt();
         assertEquals(CouponClaimReceipt.State.PENDING, lost.state());
@@ -180,7 +187,7 @@ public final class RedisCouponWalletFixture {
         assertEquals(regular.claimId(), wallet.lookup(template, KAFKA_BUYER, "regular").claimId());
         assertEquals(0L, redis.opsForZSet().zCard(hash(id) + ":pending"));
         assertEquals("0", redis.opsForHash().get(hash(id), "remaining"));
-        new RedisWalletKafka(producer, provider, registry).onTasks(readTasks(id));
+        new RedisWalletKafka(producer, provider, registry, listeners).onTasks(readTasks(id));
         assertAccounts(id, 3);
     }
 

@@ -10,12 +10,15 @@ import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletCheck;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.transaction.TransactionSystemException;
 
@@ -345,7 +348,7 @@ class RedisCouponWalletTest {
         var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
         when(signals.getIfAvailable()).thenReturn(new CouponDeliverySignals(meters));
         when(provider.getObject()).thenReturn(wallet);
-        var kafka = new RedisWalletKafka(producer, provider, meters);
+        var kafka = new RedisWalletKafka(producer, provider, meters, mock());
         wallet.configureKafka(kafka);
         var requests = List.of(new Request(1, "a", "x"), new Request(1, "a", "y"), new Request(2, "b", "z"));
         var a = live(1, "a", 101);
@@ -409,7 +412,7 @@ class RedisCouponWalletTest {
     @Test
     void kafkaUnavailableRetainsOriginalGrantAndRetryDoesNotBypassQueue() {
         KafkaTemplate<String, Object> producer = mock();
-        var kafka = new RedisWalletKafka(producer, mock(), meters);
+        var kafka = new RedisWalletKafka(producer, mock(), meters, mock());
         var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
         wallet.configureKafka(kafka);
         var a = live(1, "a", 101);
@@ -435,7 +438,7 @@ class RedisCouponWalletTest {
         ObjectProvider<RedisCouponWallet> provider = mock();
         var wallet = mock(RedisCouponWallet.class);
         when(provider.getObject()).thenReturn(wallet);
-        var kafka = new RedisWalletKafka(mock(), provider, meters);
+        var kafka = new RedisWalletKafka(mock(), provider, meters, mock());
         var valid = new RedisWalletTask(51, 1, "a", 101);
         when(wallet.forClaim(51)).thenReturn(template);
         kafka.onTasks(List.of(new RedisWalletTask(99, 2, "b", 102), new RedisWalletTask(51, 1, "", 103), valid));
@@ -444,6 +447,27 @@ class RedisCouponWalletTest {
         var topic = RedisWalletKafka.redisWalletTopic(8, 3);
         assertEquals(8, topic.numPartitions());
         assertEquals(3, topic.replicationFactor());
+    }
+
+    @Test
+    void redriveLeavesDeadlinesUntouchedUntilGrantPartitionsAreAssigned() {
+        KafkaListenerEndpointRegistry registry = mock();
+        MessageListenerContainer listener = mock();
+        var kafka = new RedisWalletKafka(mock(), mock(), meters, registry);
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        wallet.configureKafka(kafka);
+        wallet.recover();
+        when(registry.getListenerContainer(RedisWalletKafka.LISTENER)).thenReturn(listener);
+        wallet.recover();
+        when(listener.isRunning()).thenReturn(true);
+        wallet.recover();
+        when(listener.getAssignedPartitions()).thenReturn(List.of(new TopicPartition(RedisWalletKafka.TOPIC, 0)));
+        when(listener.isPauseRequested()).thenReturn(true);
+        wallet.recover();
+        verify(grants, never()).dueTemplates();
+        when(listener.isPauseRequested()).thenReturn(false);
+        wallet.recover();
+        verify(grants).dueTemplates();
     }
 
     private double metric(String operation) {

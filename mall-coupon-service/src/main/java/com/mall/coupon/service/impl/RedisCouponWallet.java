@@ -374,6 +374,9 @@ public final class RedisCouponWallet {
     @Scheduled(fixedDelayString = "${mall.coupon.redis-wallet.recovery-ms:250}", initialDelay = 1000)
     public void recover() {
         try {
+            if (kafka != null && !kafka.canRecover()) {
+                return;
+            }
             for (long id : grants.dueTemplates()) {
                 recoverTemplate(id);
             }
