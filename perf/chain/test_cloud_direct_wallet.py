@@ -38,12 +38,21 @@ class DirectWalletTest(unittest.TestCase):
                 clock.summarize_commits(row, driver, wallets, invalid)
         with self.assertRaises(RuntimeError):
             clock.summarize_commits(row | dict(intake_only=False), driver, wallets, marks)
-        waiting = row | dict(intake_only=False, polls=3)
+        self.assertEqual((0, 0), (sample['direct_receipts'], sample['polled_receipts']))
+        waiting = row | dict(intake_only=False, polls=3, observed_delivered=3)
         polled = driver | dict(read_indices=[1, 0, 2], pending=3)
         observed = clock.summarize_commits(waiting, polled, wallets, marks)
         self.assertEqual((3, 310, sample['sent_to_commit_ms']),
                          (observed['read_before_callback'], observed['max_read_lead_ms'], observed['sent_to_commit_ms']))
         self.assertTrue(clock.verify(waiting | dict(wallet_clock=observed)))
+        timed = driver | dict(samples=[[101, 0, 52, '11'], [102, 334, 905, '12'], [103, 667, 1000, '13']],
+                              read_indices=[1, 2], pending=2)
+        matched = clock.summarize_commits(waiting, timed, wallets, marks)
+        self.assertEqual((1, 2, 14, 407, 1), (matched['direct_receipts'], matched['polled_receipts'],
+                         matched['direct_after_commit_ms']['p99'], matched['polled_after_commit_ms']['p99'],
+                         matched['late_receipts_after_timely_commit']))
+        with self.assertRaises(RuntimeError):
+            clock.verify(waiting | dict(wallet_clock=matched | dict(direct_receipts=2)))
         for invalid in ([0, 1], [0, 1, 1], [-1], [3]):
             with self.assertRaises(RuntimeError):
                 clock.summarize_commits(waiting, polled | dict(read_indices=invalid), wallets, marks)
@@ -262,12 +271,12 @@ class DirectWalletTest(unittest.TestCase):
         self.assertTrue(profile([8] * 6 + [13, 14, 15])['growing'])
 
     def test_startup_evidence_counts_only_the_scheduled_first_tenth_of_a_second(self):
-        startup = dict(mode='paced', slots=600, launched=600, observed=600, fresh=28,
+        startup = dict(mode='observe', slots=600, launched=600, observed=600, fresh=28,
                        max_launch_lag_us=250, max_write_lag_us=300, turns=599)
         row = dict(rate=6000, launched=180000, stop='', failures={},
                    writes=dict(startup=startup, observed=180000, max_delay_us=301))
         trial.verify_startup(row)
-        for invalid in (dict(observed=599), dict(mode='observe'), dict(slots=601), dict(fresh=601),
+        for invalid in (dict(observed=599), dict(mode='paced'), dict(slots=601), dict(fresh=601),
                         dict(turns=-1), dict(max_write_lag_us=302)):
             with self.assertRaises(RuntimeError):
                 trial.verify_startup(row | dict(writes=row['writes'] | dict(startup=startup | invalid)))

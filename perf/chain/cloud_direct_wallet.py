@@ -524,7 +524,7 @@ def verify_startup(row):
         require(observed is None, 'Unexpected client startup pacing')
         return
     slots = row['rate'] // 10
-    require(observed and observed['mode'] == 'paced' and observed['slots'] == slots
+    require(observed and observed['mode'] == 'observe' and observed['slots'] == slots
             and all(type(observed[k]) is int and observed[k] >= 0 for k in
                     ('launched', 'observed', 'fresh', 'max_launch_lag_us', 'max_write_lag_us', 'turns'))
             and observed['launched'] == min(row['launched'], slots)

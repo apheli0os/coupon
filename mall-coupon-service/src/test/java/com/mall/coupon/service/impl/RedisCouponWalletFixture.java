@@ -182,6 +182,25 @@ public final class RedisCouponWalletFixture {
         kafka.onTasks(List.of(new RedisWalletTask(id, KAFKA_BUYER, "unsent", original.id())));
         assertAccounts(id, 2);
         var tasks = readTasks(id);
+        var blocked = spy(grants);
+        var notices = new CouponDeliverySignals(registry);
+        ObjectProvider<CouponDeliverySignals> local = mock();
+        when(local.getIfAvailable()).thenReturn(notices);
+        doAnswer(call -> {
+            List<Grant> batch = call.getArgument(1);
+            for (var grant : batch) {
+                assertTrue(notices.confirmed(id, grant.buyer(), grant.id(), grant.key()));
+                assertEquals(Long.toString(grant.id()), rows.lookup(template, grant.buyer(), grant.key()).claimId());
+            }
+            throw new IllegalStateException("pending cleanup unavailable");
+        }).when(blocked).acknowledge(any(), anyList());
+        when(provider.getObject()).thenReturn(new RedisCouponWallet(mapper, blocked, rows, local, registry));
+        kafka.onTasks(tasks);
+        assertAccounts(id, 3);
+        assertTrue(notices.confirmed(id, KAFKA_BUYER, Long.parseLong(lost.claimId()), "unsent"));
+        assertTrue(notices.confirmed(id, KAFKA_BUYER, original.id(), "regular"));
+        assertEquals(2L, redis.opsForZSet().zCard(hash(id) + ":pending"));
+        when(provider.getObject()).thenReturn(wallet);
         kafka.onTasks(tasks);
         assertEquals(lost.claimId(), wallet.lookup(template, KAFKA_BUYER, "unsent").claimId());
         assertEquals(regular.claimId(), wallet.lookup(template, KAFKA_BUYER, "regular").claimId());

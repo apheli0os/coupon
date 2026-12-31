@@ -7,16 +7,11 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
-test('client startup comparison reverses only the first pacing policy and stops escalation on misses', () => {
-  const { calibrationPlan, compareAtSameRate } = require('./cloud-wallet-calibration.cjs');
-  assert.deepEqual(calibrationPlan(false).slice(1, 3), [[4000, 15, 'observe'], [4000, 15, 'paced']]);
-  assert.deepEqual(calibrationPlan(true).slice(3, 5), [[6000, 30, 'paced'], [6000, 30, 'observe']]);
-  assert.deepEqual(calibrationPlan(true).slice(-3), [[8000, 30, 'paced'], [8000, 30, 'observe'], [10000, 15, 'paced']]);
-  const missed = { failures: {}, stop: 'scheduler', stop_at: { reason: 'late_write' }, delay_ms: 23 };
-  assert.ok(compareAtSameRate(missed, 4000, 4000));
-  assert.equal(compareAtSameRate(missed, 4000, 6000), false);
-  assert.equal(compareAtSameRate({ ...missed, delay_ms: 101 }, 4000, 4000), false);
-  assert.equal(compareAtSameRate({ ...missed, stop: 'inflight' }, 4000, 4000), false);
+test('the isolated compiler comparison reverses only the engine flag and repeats the real 4k windows', () => {
+  const { calibrationPlan, compilerArms } = require('./cloud-wallet-calibration.cjs');
+  assert.deepEqual(compilerArms(false), [[], ['--no-concurrent-recompilation']]);
+  assert.deepEqual(compilerArms(true), compilerArms(false).reverse());
+  assert.deepEqual(calibrationPlan(), [[1000, 15, 'off'], [4000, 30, 'paced'], [4000, 60, 'paced']]);
 });
 
 test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
@@ -150,7 +145,7 @@ test('only measured Kafka cohorts add a cold primer and pace starts at high rate
   const lines = rates.map((rate, index) =>
     [800000000 + index * 300000, rate, index === 7 ? 60 : [100, 10000].includes(rate) ? 15 : 30].join(' '));
   await runRedisScaleSession(lines, noWait, env, run, () => 0);
-  assert.deepEqual(observed, rates.map(rate => [rate, rate < 4000 ? 'off' : 'paced']));
+  assert.deepEqual(observed, rates.map(rate => [rate, rate < 4000 ? 'off' : 'observe']));
   assert.throws(() => cohort(lines[0].split(' '), { ...env, WALLET_KAFKA_PAIR: undefined }), /invalid_clock_profile/);
   assert.throws(() => cohort(['800000000', '100', '15'], env), /invalid_redis_wallet_cohort/);
 });

@@ -6,15 +6,14 @@ const { availableParallelism } = require('node:os');
 
 const endpoint = '/api/coupon/claim/42/requests?receiptVersion=2';
 
-function calibrationPlan(reverse) {
-  const policies = reverse ? ['paced', 'observe'] : ['observe', 'paced'];
-  return [[1000, 15, 'off'], ...[4000, 6000, 8000].flatMap(rate =>
-    policies.map(mode => [rate, rate === 4000 ? 15 : 30, mode])), [10000, 15, 'paced']];
+function compilerArms(reverse) {
+  const control = [];
+  const alternative = ['--no-concurrent-recompilation'];
+  return reverse ? [alternative, control] : [control, alternative];
 }
 
-function compareAtSameRate(run, rate, next) {
-  return rate === next && !Object.keys(run.failures).length && run.stop === 'scheduler'
-    && ['window_end', 'late_write'].includes(run.stop_at?.reason) && run.delay_ms <= 100;
+function calibrationPlan() {
+  return [[1000, 15, 'off'], [4000, 30, 'paced'], [4000, 60, 'paced']];
 }
 
 function reply(method, path, key) {
@@ -45,10 +44,12 @@ async function serve() {
     for (const key of ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'GITHUB_EVENT_NAME', 'SUITE']) {
       env[key] = process.env[key];
     }
-    const child = spawn('taskset', ['-c', '3', process.execPath, '--expose-gc', '--max-semi-space-size=32',
-      __filename, 'client'], { env, timeout: 210000, stdio: 'inherit' });
-    const [status] = await once(child, 'exit');
-    if (status !== 0) throw new Error('calibration_failed');
+    for (const flags of compilerArms(process.env.SUITE.endsWith('-reverse'))) {
+      const child = spawn('taskset', ['-c', '3', process.execPath, '--expose-gc', '--max-semi-space-size=32',
+        ...flags, __filename, 'client'], { env, timeout: 116000, stdio: 'inherit' });
+      const [status] = await once(child, 'exit');
+      if (status !== 0) throw new Error('calibration_failed');
+    }
   } finally {
     server.close();
     server.closeAllConnections();
@@ -57,20 +58,26 @@ async function serve() {
 
 async function calibrate() {
   const { close, credential, idleSockets, port } = require('./cloud-checkout.cjs');
-  const { drive, prepareBuyers, cohortStride } = require('./cloud-claims.cjs');
+  const { drive, prepareBuyers, cohortStride, clientDiagnostics } = require('./cloud-claims.cjs');
   const { submitOnly, traffic } = require('./cloud-direct-wallet.cjs');
   if (port !== 23181 || availableParallelism() !== 1) throw new Error('invalid_calibration_client');
   try {
-    const cohorts = calibrationPlan(process.env.SUITE.endsWith('-reverse'));
-    let boundaryMiss = false;
-    for (const [index, [rate, seconds, mode]] of cohorts.entries()) {
+    const compiler = process.execArgv.includes('--no-concurrent-recompilation') ? 'foreground' : 'default';
+    for (const [index, [rate, seconds, mode]] of calibrationPlan().entries()) {
       const first = 800000000 + index * cohortStride;
-      const token = prepareBuyers(first, rate, seconds, credential, 'buffer', rate);
-      global.gc();
+      const diagnostics = clientDiagnostics('buffer');
       const clock = traffic(seconds);
-      const send = (user, path, key, write) => submitOnly(token(user), path, key, write, clock);
-      const run = await drive(first, rate, seconds, '42', send, clock.clock, undefined, undefined,
-        true, 'tick', idleSockets, null, rate, 1.5, false, mode);
+      let run;
+      try {
+        const token = prepareBuyers(first, rate, seconds, credential, 'buffer', rate);
+        global.gc();
+        diagnostics.prepared();
+        const send = (user, path, key, write) => submitOnly(token(user), path, key, write, clock);
+        run = await drive(first, rate, seconds, '42', send, clock.clock, undefined, undefined,
+          true, 'tick', idleSockets, diagnostics, rate, 1.5, false, mode);
+      } finally {
+        diagnostics.close();
+      }
       const latencies = run.samples.map(([user, start, end, id]) => {
         if (id !== String(user)) throw new Error('wrong_synthetic_reply');
         return end - start;
@@ -78,15 +85,12 @@ async function calibrate() {
       const complete = !run.stop && !run.writes.past_end && latencies.length === rate * seconds
         && run.writes.observed === latencies.length && clock.counts.pending === latencies.length;
       console.log('Client calibration', JSON.stringify({ rate, seconds, artificial_delay_ms: 25, complete, spin_ms: 1.5,
-        mode, startup: run.writes.startup,
+        mode, compiler, startup: run.writes.startup, window: run.writes.client_diagnostics.window,
+        worst_delay: run.writes.client_diagnostics.worst_delay,
         stop_at: run.stop_at, boundary: run.writes.boundary, end_margin_us: run.writes.end_margin_us,
         sent: latencies.length, peak: run.peak, late: run.writes.past_end, scheduler_ms: run.delay_ms,
         p99_ms: latencies[Math.ceil(latencies.length * .99) - 1], stop: run.stop, cpu: run.client_cpu_cores }));
-      if (boundaryMiss) break;
-      if (!complete) {
-        if (!compareAtSameRate(run, rate, cohorts[index + 1]?.[0])) break;
-        boundaryMiss = true;
-      }
+      if (!complete) break;
     }
   } finally {
     close();
@@ -105,4 +109,4 @@ if (require.main === module) main().catch(() => {
   process.exitCode = 1;
 });
 
-module.exports = { allowed, reply, calibrationPlan, compareAtSameRate };
+module.exports = { allowed, reply, calibrationPlan, compilerArms };

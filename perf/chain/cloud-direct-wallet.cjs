@@ -244,7 +244,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
       true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
       env.WALLET_SCHEDULE === 'explore' && rate === 4000,
-      env.WALLET_COMMIT_CLOCK === 'true' && rate >= 4000 ? 'paced' : 'off');
+      env.WALLET_COMMIT_CLOCK === 'true' && rate >= 4000 ? 'observe' : 'off');
     if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;

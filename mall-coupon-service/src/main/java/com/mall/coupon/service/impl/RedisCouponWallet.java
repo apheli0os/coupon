@@ -480,13 +480,6 @@ public final class RedisCouponWallet {
             return;
         }
         try {
-            long start = System.nanoTime();
-            grants.acknowledge(template, batch);
-            duration("redis_remove_pending", start);
-        } catch (RuntimeException failure) {
-            record("ack_unconfirmed", 1);
-        }
-        try {
             var notifier = signals.getIfAvailable();
             if (notifier != null) {
                 var delivered = batch.stream().map(grant -> new CouponIssue(grant.id(), template.getId(), grant.buyer(),
@@ -495,6 +488,13 @@ public final class RedisCouponWallet {
             }
         } catch (RuntimeException failure) {
             record("notification_unconfirmed", 1);
+        }
+        try {
+            long start = System.nanoTime();
+            grants.acknowledge(template, batch);
+            duration("redis_remove_pending", start);
+        } catch (RuntimeException failure) {
+            record("ack_unconfirmed", 1);
         }
     }
 

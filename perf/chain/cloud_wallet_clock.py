@@ -68,6 +68,8 @@ def summarize_commits(row, driver, wallets, marks):
             and all(type(i) is int and 0 <= i < len(driver['samples']) and driver['samples'][i][3] is not None
                     for i in reads), 'Invalid wallet read evidence')
     read_leads = []
+    direct_lag, poll_lag = [], []
+    late_receipts = 0
     last = 0
     for index, (buyer, sent, finished, receipt) in enumerate(driver['samples']):
         claim = wallets.get(buyer)
@@ -77,10 +79,15 @@ def summarize_commits(row, driver, wallets, marks):
             continue
         upper = marks[claim] - driver['epoch'] + margin
         require(upper >= sent, f'Wallet callback precedes request by {sent - upper:.3f} ms')
-        if not row.get('intake_only') and receipt is not None and upper > finished + 2 * margin:
+        if not row.get('intake_only') and receipt is not None:
             lead = upper - margin - finished
-            require(index in reads, f'Direct success precedes wallet callback by {lead:.3f} ms')
-            read_leads.append(lead)
+            if lead > margin:
+                require(index in reads, f'Direct success precedes wallet callback by {lead:.3f} ms')
+                read_leads.append(lead)
+            delays = poll_lag if index in reads else direct_lag
+            delays.append(max(0, margin - lead))
+            if upper - sent <= 500 < finished - sent:
+                late_receipts += 1
         actual.append(upper - sent)
         scheduled.append(upper - index * 1000 / rate)
         last = max(last, upper)
@@ -89,6 +96,9 @@ def summarize_commits(row, driver, wallets, marks):
     require(len(actual) == len(marks), 'Unmatched wallet commit')
     complete = row['launched'] == row['planned'] == len(actual) and not row['stop'] and not row['failures']
     return dict(count=len(actual), clock_skew_ms=round(skew, 4), margin_ms=margin,
+                direct_receipts=len(direct_lag), polled_receipts=len(poll_lag),
+                direct_after_commit_ms=claims.quantiles(direct_lag), polled_after_commit_ms=claims.quantiles(poll_lag),
+                late_receipts_after_timely_commit=late_receipts,
                 read_before_callback=len(read_leads), max_read_lead_ms=round(max(read_leads, default=0), 3),
                 sent_to_commit_ms=claims.quantiles(actual), planned_to_commit_ms=claims.quantiles(scheduled),
                 sent_half=sum(v <= 500 for v in actual), planned_half=sum(v <= 500 for v in scheduled),
@@ -101,10 +111,14 @@ def verify(row):
     sample = row['wallet_clock']
     bins = sample['window_commits']
     count = sample['count']
+    replies = 0 if row.get('intake_only') else row['observed_delivered']
+    require(0 <= sample['direct_receipts'] <= replies == sample['direct_receipts'] + sample['polled_receipts']
+            and 0 <= sample['read_before_callback'] <= sample['polled_receipts'] <= row.get('polls', 0)
+            and 0 <= sample['late_receipts_after_timely_commit'] <= min(replies, sample['sent_half']),
+            'Delivery receipt counts disagree with wallet observations')
     require(count == row['wallet_rows'] == sum(bins) + sample['tail_count']
             and len(bins) == row['seconds'] and all(type(v) is int and v >= 0 for v in bins)
             and 0 <= sample['planned_half'] <= sample['sent_half'] <= count
-            and 0 <= sample['read_before_callback'] <= min(row.get('polls', 0), count)
             and (sample['max_read_lead_ms'] > 0 if sample['read_before_callback'] else sample['max_read_lead_ms'] == 0)
             and sample['clock_skew_ms'] >= 0 and sample['margin_ms'] >= 1 + sample['clock_skew_ms'],
             'Invalid wallet clock evidence')

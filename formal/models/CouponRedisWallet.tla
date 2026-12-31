@@ -1,12 +1,14 @@
 ---- MODULE CouponRedisWallet ----
 EXTENDS Naturals, FiniteSets, Sequences
 
-VARIABLES ids, state, remaining, phase, trusted, async, enqueued, ready
-vars == <<ids, state, remaining, phase, trusted, async, enqueued, ready>>
+VARIABLES ids, state, remaining, phase, trusted, async, enqueued, ready, handoff
+walletVars == <<ids, state, remaining, phase, trusted, async, enqueued, ready>>
+vars == <<ids, state, remaining, phase, trusted, async, enqueued, ready, handoff>>
 
 Keys == 1..4
 Quota == 3
 Limit == 2
+Watched == 1
 Buyer(k) == IF k < 4 THEN 1 ELSE 2
 Funded(sequence) == {k \in Keys : sequence[k] # 0}
 Owned(sequence, b) == {k \in Funded(sequence) : Buyer(k) = b}
@@ -19,6 +21,7 @@ Init ==
   /\ remaining = Quota /\ phase = "draft" /\ trusted = TRUE
   /\ async \in BOOLEAN /\ enqueued = {}
   /\ ready = ~async
+  /\ handoff = "waiting"
 
 Allocate(sequence, k) ==
   IF phase = "open" /\ trusted /\ sequence[k] = 0
@@ -114,14 +117,35 @@ ResolveDue(k) ==
   /\ Recover(k)
   /\ UNCHANGED <<async, enqueued, ready>>
 
-Next ==
+WalletNext ==
   \/ AssignPartitions
   \/ /\ WalletStep /\ UNCHANGED <<async, enqueued, ready>>
   \/ \E k \in Keys : Send(k) \/ ResolveDue(k)
   \/ \E a,b \in Keys : Consume({a,b})
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(AssignPartitions)
-        /\ (\A k \in Keys : WF_vars(Schedule(k)) /\ WF_vars(Send(k)) /\ WF_vars(ResolveDue(k)))
+NotifyWaiter ==
+  /\ state[Watched] \in Committed
+  /\ handoff = "waiting"
+  /\ handoff' \in {"notified", "missed"}
+  /\ UNCHANGED walletVars
+
+ClearPending ==
+  /\ handoff \in {"notified", "missed"}
+  /\ handoff' = "cleared"
+  /\ UNCHANGED walletVars
+
+ReplayBeforeCleanup ==
+  /\ handoff \in {"notified", "missed"}
+  /\ Persist({Watched}, {Watched})
+  /\ handoff' = "waiting"
+  /\ UNCHANGED <<async, enqueued, ready>>
+
+Next ==
+  \/ WalletNext /\ UNCHANGED handoff
+  \/ NotifyWaiter \/ ClearPending \/ ReplayBeforeCleanup
+
+Spec == Init /\ [][Next]_vars /\ WF_walletVars(AssignPartitions)
+        /\ (\A k \in Keys : WF_walletVars(Schedule(k)) /\ WF_walletVars(Send(k)) /\ WF_walletVars(ResolveDue(k)))
 
 Reply(k, buyer) ==
   IF buyer # Buyer(k) THEN [id |-> 0, status |-> "unknown"]
@@ -151,6 +175,14 @@ ReceiptIntegrity ==
     IN /\ (receipt.status = "delivered" <=> buyer = Buyer(k) /\ state[k] \in Committed)
        /\ (receipt.status = "expired" => buyer = Buyer(k) /\ state[k] = "exception")
        /\ (receipt.id # 0 => buyer = Buyer(k) /\ receipt.id = ids[k])
+
+PostCommitOnly == [][
+  handoff' # handoff =>
+    /\ UNCHANGED walletVars
+    /\ state[Watched] \in Committed
+    /\ Reply(Watched, Buyer(Watched)).status = "delivered"
+    /\ (handoff' = "cleared" => handoff \in {"notified", "missed"})
+]_vars
 
 CommitIsPermanent == [][
   /\ \A k \in Funded(ids) : ids'[k] = ids[k]

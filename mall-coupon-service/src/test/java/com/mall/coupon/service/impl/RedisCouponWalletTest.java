@@ -36,11 +36,14 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
@@ -83,7 +86,7 @@ class RedisCouponWalletTest {
     }
 
     @Test
-    void ambiguousCommitKeepsItsGrantAndResolvesFromTheWallet() {
+    void verifiedAmbiguousCommitClearsPendingEvenWhenNotificationFails() {
         var request = new Request(1, "key", "trace");
         var grant = live(1, "key", 101);
         when(grants.allocate(template, List.of(request))).thenReturn(List.of("NEW:101:1"));
@@ -93,16 +96,21 @@ class RedisCouponWalletTest {
         when(rows.inspect(template, List.of(grant))).thenReturn(check);
         when(check.receipt(template, grant)).thenReturn(CouponClaimReceipt.of(101, true));
         when(rows.lookup(template, 1, "key")).thenReturn(CouponClaimReceipt.of(101, true));
+        var notifier = mock(CouponDeliverySignals.class);
+        when(signals.getIfAvailable()).thenReturn(notifier);
+        doThrow(new IllegalStateException("notification failed")).when(notifier).afterConfirmation(anyList(), eq(1));
         var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
         assertEquals(CouponClaimReceipt.of(101, true), wallet.accept(template, List.of(request)).get(0).result().walletReceipt());
         assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "key"));
-        var writes = org.mockito.Mockito.inOrder(rows);
+        var writes = org.mockito.Mockito.inOrder(rows, notifier, grants);
         writes.verify(rows).persist(template, List.of(grant));
         writes.verify(rows).inspect(template, List.of(grant));
+        writes.verify(notifier).afterConfirmation(anyList(), eq(1));
+        writes.verify(grants).acknowledge(template, List.of(grant));
         writes.verify(rows).lookup(template, 1, "key");
         verifyNoMoreInteractions(rows);
-        verify(grants).acknowledge(template, List.of(grant));
         verify(grants).lookup(template, 1, "key");
+        assertEquals(1, metric("notification_unconfirmed"));
     }
 
     @Test
@@ -321,6 +329,7 @@ class RedisCouponWalletTest {
         var reply = wallet.accept(template, List.of(request)).get(0).result().walletReceipt();
         assertEquals(CouponClaimReceipt.of(101, false), reply);
         verify(rows).persist(template, List.of(grant));
+        verifyNoInteractions(signals);
         verify(grants, never()).acknowledge(any(), anyList());
         verify(grants, never()).expire(any(), any());
     }
@@ -350,7 +359,8 @@ class RedisCouponWalletTest {
         template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ACTIVE);
         when(templates.findReadOnly(51)).thenReturn(template);
         var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
-        when(signals.getIfAvailable()).thenReturn(new CouponDeliverySignals(meters));
+        var notifier = new CouponDeliverySignals(meters, 2, Long.MAX_VALUE, 0, () -> 1L);
+        when(signals.getIfAvailable()).thenReturn(notifier);
         when(provider.getObject()).thenReturn(wallet);
         var kafka = new RedisWalletKafka(producer, provider, meters, mock());
         wallet.configureKafka(kafka);
@@ -374,7 +384,19 @@ class RedisCouponWalletTest {
         broker.complete(null);
         var tasks = List.of(taskA, taskB, taskA);
         when(grants.outstanding(template, tasks)).thenReturn(List.of(a, b, a)).thenReturn(List.of());
-        kafka.onTasks(tasks);
+        when(grants.lookup(template, 1, "a")).thenReturn("101:1");
+        var delivered = CouponClaimReceipt.of(101, true);
+        var waiter = notifier.awaitSince(51, 1, replies.get(0).result().walletReceipt(), 0L).toCompletableFuture();
+        try {
+            doAnswer(ack -> {
+                assertEquals(delivered, waiter.getNow(null));
+                assertEquals(delivered, wallet.lookup(template, 1, "a"));
+                throw new IllegalStateException("acknowledgement reply lost");
+            }).when(grants).acknowledge(template, List.of(a, b));
+            kafka.onTasks(tasks);
+        } finally {
+            waiter.cancel(false);
+        }
         kafka.onTasks(tasks);
         var order = org.mockito.Mockito.inOrder(rows, grants);
         order.verify(rows).persist(template, List.of(a, b));
@@ -384,14 +406,17 @@ class RedisCouponWalletTest {
         assertEquals(2, meters.get("mall.coupon.redis.wallet.stage").tag("phase", "kafka_ack").timer().count());
         assertEquals(6, metric("kafka_fetched"));
         assertEquals(4, metric("kafka_replayed_or_stale"));
+        assertEquals(1, metric("ack_unconfirmed"));
         verify(templates).findReadOnly(51);
-        when(grants.lookup(template, 1, "a")).thenReturn("101:1");
-        assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "a"));
-        verifyNoMoreInteractions(rows);
+        verify(grants).lookup(template, 1, "a");
         when(grants.lookup(template, 1, "other")).thenReturn("101:1");
         when(grants.grant(1, "other", "101:1")).thenReturn(live(1, "other", 101));
         assertEquals(CouponClaimReceipt.of(101, false), wallet.lookup(template, 1, "other"));
         verify(rows).lookup(template, 1, "other");
+        when(grants.lookup(template, 2, "a")).thenReturn("101:1");
+        when(grants.grant(2, "a", "101:1")).thenReturn(live(2, "a", 101));
+        assertEquals(CouponClaimReceipt.of(101, false), wallet.lookup(template, 2, "a"));
+        verify(rows).lookup(template, 2, "a");
     }
 
     @Test
