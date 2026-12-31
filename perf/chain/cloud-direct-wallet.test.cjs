@@ -7,6 +7,17 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
+test('client boundary controls reverse only the timing policy and stop escalation on misses', () => {
+  const { calibrationPlan, compareAtSameRate } = require('./cloud-wallet-calibration.cjs');
+  assert.deepEqual(calibrationPlan(false).slice(1, 3), [[4000, 30, 1.5], [4000, 30, 10]]);
+  assert.deepEqual(calibrationPlan(true).slice(3, 5), [[6000, 30, 10], [6000, 30, 1.5]]);
+  const missed = { failures: {}, stop: 'scheduler', stop_at: { reason: 'late_write' }, delay_ms: 23 };
+  assert.ok(compareAtSameRate(missed, 4000, 4000));
+  assert.equal(compareAtSameRate(missed, 4000, 6000), false);
+  assert.equal(compareAtSameRate({ ...missed, delay_ms: 101 }, 4000, 4000), false);
+  assert.equal(compareAtSameRate({ ...missed, stop: 'inflight' }, 4000, 4000), false);
+});
+
 test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
   const { recovery } = require('./cloud-direct-wallet.cjs');
   const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',

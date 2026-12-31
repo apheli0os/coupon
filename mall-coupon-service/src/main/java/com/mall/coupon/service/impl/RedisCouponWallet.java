@@ -19,6 +19,11 @@ import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletCheck;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.MeterRegistry;
+import jdk.jfr.Enabled;
+import jdk.jfr.Event;
+import jdk.jfr.Label;
+import jdk.jfr.Name;
+import jdk.jfr.StackTrace;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -422,6 +427,11 @@ public final class RedisCouponWallet {
             return;
         }
         duration("redis_wallet_commit", start);
+        try {
+            CommitMark.observe(template.getId(), batch);
+        } catch (RuntimeException ignored) {
+            record("commit_trace_failure", batch.size());
+        }
         record("wallet_inserted_rows", batch.size());
         record("wallet_commits", 1);
         batch.forEach(grant -> resolutions.put(grant.identity(), Resolution.of(CouponClaimReceipt.of(grant.id(), true))));
@@ -508,6 +518,33 @@ public final class RedisCouponWallet {
 
     private static BizException walletConflict() {
         return new BizException(409, "原请求与用户券记录不一致");
+    }
+
+    @Name("mall.WalletCommitted")
+    @Enabled(false)
+    @StackTrace(false)
+    static final class CommitMark extends Event {
+        @Label("Template ID")
+        public long template;
+        @Label("Claim ID")
+        public long claim;
+        @Label("Commit observed at")
+        public long epochMillis;
+
+        static void observe(long template, List<Grant> committed) {
+            var mark = new CommitMark();
+            if (!mark.isEnabled()) {
+                return;
+            }
+            long observed = System.currentTimeMillis();
+            for (int i = 0; i < committed.size(); i++) {
+                var event = i == 0 ? mark : new CommitMark();
+                event.template = template;
+                event.claim = committed.get(i).id();
+                event.epochMillis = observed;
+                event.commit();
+            }
+        }
     }
 
     private enum WalletAction { INSERT, LOOKUP, EXPIRED }

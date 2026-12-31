@@ -10,9 +10,12 @@ import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletCheck;
 import com.mall.coupon.service.impl.RedisCouponWalletRows.WalletRow;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordingFile;
 import org.apache.kafka.common.TopicPartition;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -22,6 +25,7 @@ import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.transaction.TransactionSystemException;
 
+import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -468,6 +472,41 @@ class RedisCouponWalletTest {
         when(listener.isPauseRequested()).thenReturn(false);
         wallet.recover();
         verify(grants).dueTemplates();
+    }
+
+    @Test
+    void commitTraceIncludesOnlyTheSuccessfulBatchAndNoRetryOrFailedWrite(@TempDir Path directory) throws Exception {
+        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        var first = live(1, "first", 101);
+        var second = live(2, "second", 102);
+        var requests = List.of(new Request(1, "first", "a"), new Request(2, "second", "b"));
+        when(grants.allocate(template, requests)).thenReturn(List.of("NEW:101:1", "NEW:102:1"));
+        when(grants.grant(1, "first", "101:1")).thenReturn(first);
+        when(grants.grant(2, "second", "102:1")).thenReturn(second);
+        var failed = List.of(new Request(3, "lost", "c"));
+        var third = live(3, "lost", 103);
+        when(grants.allocate(template, failed)).thenReturn(List.of("NEW:103:1"));
+        when(grants.grant(3, "lost", "103:1")).thenReturn(third);
+        doThrow(new TransactionSystemException("uncertain")).when(rows).persist(template, List.of(third));
+        when(rows.inspect(template, List.of(third))).thenThrow(new IllegalStateException("unavailable"));
+        var replay = List.of(requests.get(0));
+        when(grants.allocate(template, replay)).thenReturn(List.of("101:1"));
+        when(rows.lookup(template, List.of(first.identity()))).thenReturn(Map.of(first.identity(), new WalletRow(101L, 9L)));
+        var path = directory.resolve("wallet.jfr");
+        try (var recording = new Recording()) {
+            recording.enable(RedisCouponWallet.CommitMark.class);
+            recording.start();
+            wallet.accept(template, requests);
+            wallet.accept(template, failed);
+            wallet.accept(template, replay);
+            recording.stop();
+            recording.dump(path);
+        }
+        var marks = RecordingFile.readAllEvents(path).stream()
+                .filter(event -> event.getEventType().getName().equals("mall.WalletCommitted")).toList();
+        assertEquals(List.of(101L, 102L), marks.stream().map(event -> event.getLong("claim")).sorted().toList());
+        assertEquals(51L, marks.get(0).getLong("template"));
+        assertEquals(marks.get(0).getLong("epochMillis"), marks.get(1).getLong("epochMillis"));
     }
 
     private double metric(String operation) {

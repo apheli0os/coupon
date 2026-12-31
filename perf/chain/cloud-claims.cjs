@@ -370,6 +370,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
+  const elapsedWall = Date.now() - epoch;
   const busy = (cpu.user + cpu.system) / Math.max(1, (finished - start) * 1000);
   if (diagnostics) {
     writes.client_diagnostics = await diagnostics.finish(start, finished, rate, sends.subarray(0, launched), stopAt);
@@ -380,7 +381,9 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     stop = 'scheduler';
     stopAt = { reason: 'late_write', remaining: 0, past_end: writes.past_end };
   }
-  return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  const calibration = process.env.WALLET_COMMIT_CLOCK === 'true'
+    ? { wall_span_ms: elapsedWall, monotonic_span_ms: finished - start } : {};
+  return { epoch, ...calibration, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 function assignedPool(index) {

@@ -15,6 +15,7 @@ import cloud_checkout as lab
 import cloud_claims as claims
 import cloud_issuer_threads as issuer
 import cloud_profile as profile
+import cloud_wallet_clock as commit_clock
 from cloud_checkout import require
 
 
@@ -99,6 +100,9 @@ def wallet_plan(steady, ceiling):
 def may_continue(row):
     if row['qualified']:
         return True
+    if 'wallet_clock' in row and (row['wallet_clock']['clock_skew_ms'] > 5 or row['wallet_clock']['drain_ms'] is None
+                                  or row['wallet_clock']['drain_ms'] > 1000):
+        return False
     if row.get('intake_only'):
         return False
     return (row['kind'] == 'warmup' and row['audited'] and not row['stop'] and not row['failures']
@@ -364,6 +368,8 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
 
 
 def qualified(row):
+    if 'wallet_clock' in row and not commit_clock.verify(row):
+        return False
     if row.get('intake_only'):
         return (row['audited'] and row['planned'] == row['launched'] == row['accepted'] == row['wallet_rows']
                 and row['accepted'] == row['pending'] and not row['polls'] and not row['stop'] and not row['failures']
@@ -524,6 +530,7 @@ class WalletTrial(issuer.ThreadExperiment):
         super().__init__(stack, 128, pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
         self.redis_wallet = arm in REDIS_ARMS
+        self.clock = None
         self.redis_pair = any(name in REDIS_ARMS for name in arms)
         self.redis_scale = os.environ.get('SUITE') in REDIS_SCALE_ARMS
         self.collected = arm == 'collected'
@@ -596,6 +603,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_REDIS_PAIR'] = 'true'
         if os.environ.get('SUITE') in KAFKA_ARMS:
             env['WALLET_KAFKA_PAIR'] = 'true'
+            if os.environ['SUITE'] in commit_clock.SUITES:
+                env['WALLET_COMMIT_CLOCK'] = 'true'
             if self.data['arm'] == 'intake2p':
                 env['WALLET_INTAKE_ONLY'] = 'true'
         if self.redis_scale:
@@ -686,6 +695,8 @@ class WalletTrial(issuer.ThreadExperiment):
         fields = dict(zip(raw[:marker:2], raw[1:marker:2], strict=True))
         accounts = verify_redis_accounts(fields, raw[marker + 1:], epoch, total, expected, wallets,
                                          inventory, buckets, legacy, first, launched)
+        if self.clock is not None:
+            self.clock_wallets = (template, {buyer: pair[0] for buyer, pair in wallets.items()})
         return dict(wallet_rows=len(wallets), inventory=inventory, redis=legacy, buckets=buckets,
                     durable_without_response=len(wallets) - len(expected), **accounts)
 
@@ -767,6 +778,11 @@ class WalletTrial(issuer.ThreadExperiment):
             self.drain(identity(driver['template']), len(recipients))
         after, finish, final, _, _ = self.metrics()
         row.update(self.verify_template(driver['template'], row['planned'], recipients, first, row['launched'], drained=True))
+        if self.clock is not None:
+            clock_id, wallets = self.clock_wallets
+            self.clock_wallets = None
+            require(clock_id == identity(driver['template']), 'Commit template mismatch')
+            row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, self.clock.read(clock_id))
         row['admission_after'] = self.admission
         row['timers'] = profile.timer_delta(timers, finish)
         row['sql'] = profile.statement_delta(queries, final)
@@ -809,6 +825,8 @@ class WalletTrial(issuer.ThreadExperiment):
 
     def run(self):
         self.prepare_wallet()
+        if os.environ.get('SUITE') in commit_clock.SUITES:
+            self.clock = commit_clock.CommitClock(self)
         plan = wallet_plan(self.steady, self.ceiling)
         for index, step in enumerate(plan):
             passed = self.measure(index, *step)
@@ -842,6 +860,8 @@ def summary(row):
     result.update(admission_summary(row, False))
     if 'observation' in row:
         result['observation'] = row['observation']
+    if 'wallet_clock' in row:
+        result['wallet_clock'] = row['wallet_clock']
     if 'initial_in_window' in row:
         if row.get('intake_only'):
             result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
@@ -918,6 +938,8 @@ def verify_arm(data, arm):
     if os.environ.get('SUITE') in REDIS_SCALE_ARMS and len(rows) < len(plan):
         require(not may_continue(rows[-1]), 'Incomplete wallet ceiling after eligible warmup')
     for index, row in enumerate(rows):
+        require(('wallet_clock' in row) == (os.environ.get('SUITE') in commit_clock.SUITES),
+                'Missing or unexpected post-commit measurement')
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),

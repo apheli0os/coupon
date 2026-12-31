@@ -19,6 +19,30 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_commit_marks_use_durable_ids_and_a_separate_conservative_clock(self):
+        clock = trial.commit_clock
+        row = dict(launched=3, planned=3, rate=3, seconds=1, wallet_rows=3, intake_only=True, stop='', failures={})
+        driver = dict(samples=[[101, 0, 10, '11'], [102, 334, 350, '12'], [103, 667, 700, '13']],
+                      epoch=5000, wall_span_ms=1000, monotonic_span_ms=999.7)
+        wallets = {101: 11, 102: 12, 103: 13}
+        marks = clock.parse_marks('13 6010\n11 5040\n12 5500')
+        sample = clock.summarize_commits(row, driver, wallets, marks)
+        self.assertEqual((3, 3, 2, 1, 12), (sample['count'], sample['planned_half'], sample['window_tps'],
+                                            sample['tail_count'], sample['drain_ms']))
+        self.assertTrue(clock.verify(row | dict(wallet_clock=sample)))
+        self.assertFalse(clock.verify(row | dict(wallet_clock=sample | dict(planned_half=2))))
+        with self.assertRaises(RuntimeError):
+            clock.parse_marks('11 5040\n11 5041')
+        for invalid in ({11: 5040}, {11: 5040, 12: 5500, 14: 6010}, marks | {12: 5010}):
+            with self.assertRaises(RuntimeError):
+                clock.summarize_commits(row, driver, wallets, invalid)
+        with self.assertRaises(RuntimeError):
+            clock.summarize_commits(row | dict(intake_only=False), driver, wallets, marks)
+        stopped = row | dict(stop='scheduler')
+        partial = clock.summarize_commits(stopped, driver, wallets, marks)
+        self.assertIsNone(partial['window_tps'])
+        self.assertFalse(clock.verify(stopped | dict(wallet_clock=partial)))
+
     def test_issuer_must_finish_both_group_assignments_before_interruption(self):
         runner = object.__new__(recovery.RecoveryTrial)
         runner.data = {}
