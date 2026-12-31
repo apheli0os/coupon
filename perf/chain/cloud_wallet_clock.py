@@ -7,8 +7,10 @@ from cloud_checkout import require
 
 
 LISTEN = ('component-wallet-listen', 'component-wallet-listen-reverse')
-TARGET = ('component-wallet-target', 'component-wallet-target-reverse')
-SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse', *LISTEN, *TARGET)
+POOL = ('component-wallet-pool', 'component-wallet-pool-reverse')
+GRACE = ('component-wallet-grace', 'component-wallet-grace-reverse')
+TARGET = ('component-wallet-target', 'component-wallet-target-reverse', *POOL)
+SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse', *LISTEN, *TARGET, *GRACE)
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <configuration version="2.0" label="Wallet commits" description="Per-grant post-commit marks" provider="checkout">
   <event name="mall.WalletCommitted">
@@ -24,7 +26,7 @@ class CommitClock:
     def __init__(self, runner):
         lab.check_host()
         require(os.environ.get('SUITE') in SUITES and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch'
-                and runner.redis_wallet and runner.data['arm'] in ('intake2p', 'kafka2p', 'listen2p'),
+                and runner.redis_wallet and runner.data['arm'] in ('intake2p', 'kafka2p', 'listen2p', 'pool2p', 'grace2p'),
                 'Invalid wallet observation scope')
         self.pid = str(runner.apps['coupon'].pid)
         self.path = runner.directory / 'wallet-observation'

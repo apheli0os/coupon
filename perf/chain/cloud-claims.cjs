@@ -590,13 +590,29 @@ function preloadCount(first, rate, seconds) {
   return [0, 256, 256, 0][index - 2];
 }
 
-async function preloadedPool(count) {
-  const fixed = count === 1536 && process.env.WALLET_STEADY === 'true' && process.env.WALLET_ARM === 'direct'
-    && process.env.WALLET_AUTH === 'plain' && process.env.RUNNER_OS === 'Linux'
-    && ['2000', '3000', '4000', '5000', '6000', '8000', '10000'].includes(process.env.WALLET_BURST_RATE);
-  if (port !== 23181 || process.env.CLAIM_DIRECT !== 'true' || process.env.GITHUB_ACTIONS !== 'true' ||
-      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
-      (!fixed && ![0, 256].includes(count))) throw new Error('unexpected_pool_host');
+function preconnectAllowed(env) {
+  return env.WALLET_PRECONNECT === '1536' && env.WALLET_INTAKE_ONLY === 'true'
+    && env.WALLET_FIXED_TARGET === '4000' && env.WALLET_COMMIT_CLOCK === 'true'
+    && env.WALLET_KAFKA_PAIR === 'true' && env.WALLET_REDIS_PAIR === 'true'
+    && env.WALLET_REDIS_SCALE === 'true' && env.WALLET_ARM === 'redis'
+    && env.WALLET_SCHEDULE === undefined && env.WALLET_CEILING === undefined
+    && env.WALLET_AUTH === undefined && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined
+    && env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.RUNNER_OS === 'Linux'
+    && env.CLAIM_CAPACITY_RUN === 'true' && env.CHECKOUT_SCALE === 'true'
+    && (!env.CHECKOUT_ROUTE || env.CHECKOUT_ROUTE === 'gateway');
+}
+
+async function preloadedPool(count, env = process.env, listener = port) {
+  const hosted = env.CLAIM_DIRECT === 'true' && env.GITHUB_ACTIONS === 'true'
+    && env.RUNNER_ENVIRONMENT === 'github-hosted';
+  const firstStack = listener === 23181 && env.CHECKOUT_SECOND_STACK === 'false' && env.WALLET_PRECONNECT === undefined;
+  const fixed = firstStack && count === 1536 && env.WALLET_STEADY === 'true' && env.WALLET_ARM === 'direct'
+    && env.WALLET_AUTH === 'plain' && env.RUNNER_OS === 'Linux'
+    && ['2000', '3000', '4000', '5000', '6000', '8000', '10000'].includes(env.WALLET_BURST_RATE);
+  const intakePreconnect = count === 1536 && preconnectAllowed(env)
+    && sessionEndpoint(env.CHECKOUT_SECOND_STACK, env.CHECKOUT_GATEWAY_PORT, listener);
+  const staged = fixed || intakePreconnect;
+  if (!hosted || (!staged && (!firstStack || ![0, 256].includes(count)))) throw new Error('unexpected_pool_host');
   const http = require('node:http');
   const net = require('node:net');
   const { once } = require('node:events');
@@ -621,9 +637,9 @@ async function preloadedPool(count) {
   const before = performance.now();
   try {
     for (let i = 0; i < count; i += 16) {
-      if (fixed && i > 0) await wait(2);
+      if (staged && i > 0) await wait(2);
       await Promise.all(Array.from({ length: 16 }, async () => {
-        const socket = net.createConnection({ host: '127.0.0.1', port });
+        const socket = net.createConnection({ host: '127.0.0.1', port: listener });
         reserve.push(socket);
         known.add(socket);
         socket.on('error', () => socket.destroy());
@@ -631,11 +647,23 @@ async function preloadedPool(count) {
       }));
     }
     statistics.setup_ms = performance.now() - before;
-    const free = () => Object.values(pool.freeSockets).reduce((n, sockets) =>
-      n + sockets.filter(socket => !socket.destroyed && socket.writable).length, 0);
+    const ready = socket => !socket.destroyed && socket.writable;
+    const idle = () => Object.values(pool.freeSockets).reduce((n, sockets) => n + sockets.filter(ready).length, 0);
+    const free = needed => {
+      let count = idle();
+      if (intakePreconnect) {
+        for (let i = reserve.length - 1; i >= 0 && count < needed; i--) {
+          if (ready(reserve[i])) count++;
+        }
+      }
+      return count;
+    };
     return {
       dispose, free,
-      snapshot: () => ({ ...statistics, unused: reserve.length, free: free() }),
+      snapshot() {
+        const unused = intakePreconnect ? reserve.filter(ready).length : reserve.length;
+        return { ...statistics, unused, expired: statistics.expired + reserve.length - unused, free: idle() };
+      },
       trial: () => ({ agent: pool, index: null, record(socket, reused) {
         if (reused) statistics.reused++;
         else if (known.has(socket)) statistics.used++;
@@ -832,4 +860,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { reserveForStage, preloadCount, preloadedPool, preconnectAllowed, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

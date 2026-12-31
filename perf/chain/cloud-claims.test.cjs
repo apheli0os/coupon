@@ -939,3 +939,123 @@ test('only the isolated preload ladder can opt into a new pool on sustained tier
   assert.throws(() => reserveForStage(first, 10000, 15, env));
   assert.throws(() => reserveForStage(first, 1600, 30, { ...env, CLAIM_PRELOAD_PAIR: 'true' }));
 });
+
+test('Kafka intake preconnect opens 1536 TCP sockets on either hosted stack and cleans up on failure', async t => {
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  const { EventEmitter } = require('node:events');
+  const net = require('node:net');
+  const base = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  for (const [second, gateway, listener] of [['false', '23180', 23181], ['true', '24180', 24181]]) {
+    const env = { ...base, CHECKOUT_SECOND_STACK: second, CHECKOUT_GATEWAY_PORT: gateway };
+    const sockets = [];
+    const restore = t.mock.method(net, 'createConnection', options => {
+      assert.deepEqual(options, { host: '127.0.0.1', port: listener });
+      const socket = Object.assign(new EventEmitter(), {
+        writable: true, destroyed: false,
+        destroy() { this.destroyed = true; this.writable = false; },
+      });
+      sockets.push(socket);
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    });
+    let pool;
+    try {
+      pool = await preloadedPool(1536, env, listener);
+      assert.equal(sockets.length, 1536);
+      const trial = pool.trial();
+      assert.equal(trial.index, null);
+      sockets.at(-1).destroy();
+      assert.equal(pool.free(40), 40);
+      const first = trial.agent.createConnection();
+      assert.equal(first, sockets.at(-2));
+      trial.record(first, false);
+      trial.record(first, true);
+      trial.record({}, false);
+      first.destroy();
+      const snap = pool.snapshot();
+      assert.equal(snap.requested, 1536);
+      assert.equal(snap.used, 1);
+      assert.equal(snap.reused, 1);
+      assert.equal(snap.cold, 1);
+      assert.equal(snap.unused, 1534);
+      assert.equal(snap.expired, 1);
+      sockets[0].destroy();
+      assert.equal(pool.snapshot().unused, 1533);
+      assert.equal(pool.snapshot().expired, 2);
+      assert.equal(snap.used + snap.expired + snap.unused, snap.requested);
+      assert.equal(snap.free, 0);
+      assert.equal(typeof snap.setup_ms, 'number');
+    } finally {
+      restore.mock.restore();
+      pool?.dispose();
+    }
+    assert.ok(sockets.every(s => s.destroyed));
+  }
+  const partial = [];
+  const failRestore = t.mock.method(net, 'createConnection', () => {
+    const socket = Object.assign(new EventEmitter(), {
+      writable: true, destroyed: false,
+      destroy() { this.destroyed = true; this.writable = false; },
+    });
+    partial.push(socket);
+    const index = partial.length;
+    queueMicrotask(() => socket.emit(index === 18 ? 'error' : 'connect', new Error('refused')));
+    return socket;
+  });
+  try {
+    await assert.rejects(preloadedPool(1536, { ...base, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181));
+  } finally {
+    failRestore.mock.restore();
+  }
+  assert.equal(partial.length, 32);
+  assert.ok(partial.every(s => s.destroyed));
+});
+
+test('preloadedPool rejects wrong Kafka preconnect scopes and keeps burst and 256 pools on the first stack', async () => {
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  const intake = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  for (const [patch, count, listener] of [
+    [{}, 256, 23181], [{}, 1536, 24181], [{}, 1536, 23180],
+    [{ CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 1536, 23181],
+    [{ CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '23180' }, 1536, 24181],
+    [{ WALLET_PRECONNECT: '256' }, 1536, 23181],
+    [{ WALLET_INTAKE_ONLY: undefined }, 1536, 23181],
+    [{ WALLET_FIXED_TARGET: '6000' }, 1536, 23181],
+    [{ WALLET_COMMIT_CLOCK: 'false' }, 1536, 23181],
+    [{ WALLET_KAFKA_PAIR: undefined }, 1536, 23181],
+    [{ WALLET_REDIS_PAIR: 'false' }, 1536, 23181],
+    [{ WALLET_REDIS_SCALE: 'false' }, 1536, 23181],
+    [{ WALLET_ARM: 'direct' }, 1536, 23181],
+    [{ WALLET_SCHEDULE: 'strict' }, 1536, 23181],
+    [{ GITHUB_EVENT_NAME: 'push' }, 1536, 23181],
+    [{ RUNNER_OS: 'Windows' }, 1536, 23181],
+    [{ RUNNER_ENVIRONMENT: 'self-hosted' }, 1536, 23181],
+    [{ CHECKOUT_ROUTE: 'direct' }, 1536, 23181],
+  ]) {
+    await assert.rejects(preloadedPool(count, { ...intake, ...patch }, listener), /unexpected_pool_host/);
+  }
+  const burst = {
+    CLAIM_DIRECT: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180', WALLET_STEADY: 'true',
+    WALLET_ARM: 'direct', WALLET_AUTH: 'plain', WALLET_BURST_RATE: '4000',
+  };
+  await assert.rejects(preloadedPool(1536, burst, 24181), /unexpected_pool_host/);
+  await assert.rejects(preloadedPool(256, {
+    CLAIM_DIRECT: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180',
+  }, 24181), /unexpected_pool_host/);
+});

@@ -1,6 +1,6 @@
 const { setTimeout: wait } = require('node:timers/promises');
 const { request, credential, setup, close, port, idleSockets } = require('./cloud-checkout.cjs');
-const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts, clientDiagnostics, preloadedPool } = require('./cloud-claims.cjs');
+const { drive, validate, prepareBuyers, receiptId, checkRevocations, sessionEndpoint, cohortStride, cohorts, clientDiagnostics, preloadedPool, preconnectAllowed } = require('./cloud-claims.cjs');
 
 const intervals = [25, 50, 100, 200, 400, 800];
 function postPath(template, env = process.env) {
@@ -37,6 +37,7 @@ function scope(env, listener) {
   fixedRate(env);
   if (((env.WALLET_AUTH !== undefined || env.WALLET_STEADY !== undefined) && !sessionAllowed(env)) ||
       ((env.WALLET_REDIS_SCALE !== undefined || env.WALLET_SCHEDULE !== undefined) && !redisScaleAllowed(env)) ||
+      (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) ||
       env.GITHUB_ACTIONS !== 'true' || env.RUNNER_ENVIRONMENT !== 'github-hosted' || env.RUNNER_OS !== 'Linux' ||
       env.CLAIM_DIRECT !== 'true' || env.CLAIM_CAPACITY_RUN !== 'true' || env.CHECKOUT_SCALE !== 'true' ||
       !env.JWT_SECRET || !['async', 'direct', 'redis'].includes(env.WALLET_ARM) ||
@@ -74,6 +75,7 @@ function selectedPlan(env) {
 }
 
 function cohort(args, env = process.env) {
+  if (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env)) throw new Error('invalid_wallet_scope');
   if (args.length !== 3 || args.some(n => !/^[1-9]\d*$/.test(n))) throw new Error('invalid_cohort');
   const [first, rate, seconds] = args.map(Number);
   const target = fixedRate(env);
@@ -176,13 +178,17 @@ async function delivered(template, key, token, written, arm, clock, send = reque
 
 const directOptions = Object.freeze({ index: null, clearDeadline: true });
 
-function directPost(token, path, key, written, clock, send = request, options = directOptions) {
+function sendPost(token, path, key, written, clock, send, options) {
   clock.record(false);
   const observe = options.record ? (reused, socket) => {
     options.record(socket, reused);
     written(reused);
   } : written;
-  return send(token, path, 'POST', key, null, clock.headers, observe, options).then(receipt => {
+  return send(token, path, 'POST', key, null, clock.headers, observe, options);
+}
+
+function directPost(token, path, key, written, clock, send = request, options = directOptions) {
+  return sendPost(token, path, key, written, clock, send, options).then(receipt => {
     if (receipt?.state !== 'DELIVERED') {
       if (receipt?.state === 'PENDING') clock.counts.pending++;
       throw new Error('invalid_receipt');
@@ -191,9 +197,8 @@ function directPost(token, path, key, written, clock, send = request, options = 
   });
 }
 
-async function submitOnly(token, path, key, written, clock, send = request) {
-  clock.record(false);
-  const receipt = await send(token, path, 'POST', key, null, clock.headers, written, directOptions);
+async function submitOnly(token, path, key, written, clock, send = request, options = directOptions) {
+  const receipt = await sendPost(token, path, key, written, clock, send, options);
   if (receipt?.state !== 'PENDING') throw new Error('unexpected_intake_receipt');
   receiptId(receipt);
   clock.accepted();
@@ -209,16 +214,21 @@ async function measure(args, arm, env = process.env, deps = {}) {
   const runDrive = deps.drive ?? drive;
   const sendRequest = deps.request ?? request;
   const openPool = deps.preloadedPool ?? preloadedPool;
+  const closeAgent = deps.close ?? close;
+  const listener = deps.port ?? port;
   const createDiagnostics = deps.clientDiagnostics ?? clientDiagnostics;
   const pause = deps.pause ?? wait;
   const gc = deps.gc ?? global.gc;
-  const { template } = await create(first, rate * seconds, seconds, true, false, arm === 'redis');
   const target = fixedRate(env);
   const scale = redisScaleAllowed(env);
   const intake = env.WALLET_INTAKE_ONLY === 'true';
   if (intake && (!scale || arm !== 'redis' || env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_SCHEDULE !== undefined)) {
     throw new Error('invalid_intake_mode');
   }
+  const preconnect = env.WALLET_PRECONNECT !== undefined;
+  if (preconnect) scope(env, listener);
+  const useIntakePool = preconnect && rate === 4000 && [30, 60].includes(seconds);
+  const { template } = await create(first, rate * seconds, seconds, true, false, arm === 'redis');
   const allowedRate = scale ? rate : target;
   const storage = target || scale ? 'buffer' : 'array';
   const traced = env.WALLET_COMMIT_CLOCK === 'true' && scale;
@@ -227,9 +237,9 @@ async function measure(args, arm, env = process.env, deps = {}) {
   try {
     const preparing = performance.now();
     const take = prepare(first, rate, seconds, sign, storage, allowedRate);
-    if (target && target === rate) {
-      close();
-      pool = await openPool(1536);
+    if ((target && target === rate) || useIntakePool) {
+      closeAgent();
+      pool = await openPool(1536, env, listener);
     }
     if ((target || scale) && !traced) gc();
     const prepared = performance.now() - preparing;
@@ -244,7 +254,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
       ? (token, path, method, key, body, headers, written) =>
           sendRequest(token, path, method, key, body, headers, written, directOptions)
       : sendRequest;
-    const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, sendRequest)
+    const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, sendRequest, options)
       : target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
@@ -263,7 +273,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
       clock.counts.initial_in_window = result.samples.reduce((total, sample) =>
         total + Number(sample[3] !== null && sample[2] < seconds * 1000), 0);
     }
-    return { ...result, template, port, ...clock.counts };
+    return { ...result, template, port: listener, ...clock.counts };
   } finally {
     pool?.dispose();
     diagnostics?.close();
@@ -315,7 +325,7 @@ async function runSession(lines, publish, env = process.env, run = measure) {
 }
 
 async function runRedisScaleSession(lines, publish, env = process.env, run = measure, idle = idleSockets) {
-  if (!redisScaleAllowed(env)) {
+  if (!redisScaleAllowed(env) || (env.WALLET_PRECONNECT !== undefined && !preconnectAllowed(env))) {
     throw new Error('invalid_redis_scale_session');
   }
   let index = 0;
@@ -336,8 +346,8 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
     const before = idle();
     const result = await run(args, env.WALLET_ARM, env);
     result.writes.cohort = index++;
-    result.writes.idle_before = before;
-    result.writes.idle_after = idle();
+    result.writes.idle_before = result.writes.pool ? 0 : before;
+    result.writes.idle_after = result.writes.pool?.free ?? idle();
     stopped = Boolean(result.stop) || Object.keys(result.failures ?? {}).length > 0;
     await publish(result);
   }
@@ -345,7 +355,7 @@ async function runRedisScaleSession(lines, publish, env = process.env, run = mea
 
 async function recovery(args, env, create = setup, send = request, sign = credential) {
   if (!redisScaleAllowed(env) || env.WALLET_ARM !== 'redis' || env.CHECKOUT_SECOND_STACK !== 'false'
-      || env.WALLET_RESTART !== 'true') throw new Error('invalid_recovery_stack');
+      || env.WALLET_RESTART !== 'true' || env.WALLET_PRECONNECT !== undefined) throw new Error('invalid_recovery_stack');
   const [action, user, template] = args;
   if (!/^80700000[0-3]$/.test(user)) throw new Error('invalid_recovery_buyer');
   if (action === 'create' && args.length === 2) return create(Number(user), 3, 30, true, false, true);

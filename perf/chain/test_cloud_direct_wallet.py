@@ -49,6 +49,26 @@ class DirectWalletTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Invalid coupon receipt outcome counter'):
             trial.receipt_wait_counters('\n'.join(lines[:-1]))
 
+    def test_grace_metrics_reconcile_against_all_waiting_buyers(self):
+        prefix = 'mall_coupon_issue_receipt_grace_'
+        metrics = '\n'.join(prefix + col for col in ('deadline_ms 250', 'selected_total 10',
+                                                    'extended_total 6', 'delivered_total 5'))
+        counts = trial.grace_counters(metrics)
+        self.assertEqual(counts, {'grace_selected': 10, 'grace_extended': 6, 'grace_delivered': 5})
+        for invalid in (metrics.replace('250', '350'), metrics.replace('total 5', 'total 5.5'), metrics.split('\n', 2)[0]):
+            with self.assertRaises(RuntimeError):
+                trial.grace_counters(invalid)
+        row = dict(launched=10, stop='', failures={}, delta=counts | dict(delivery_notified=5, delivery_timeout=1))
+        trial.verify_grace(row, 'grace2p')
+        trial.verify_grace(row | dict(launched=12, stop='late'), 'grace2p')
+        with self.assertRaises(RuntimeError):
+            trial.verify_grace(row, 'kafka2p')
+        trial.verify_grace(row | dict(delta=dict.fromkeys(row['delta'], 0)), 'kafka2p')
+        for k, v in (('grace_selected', 9), ('grace_extended', 4), ('grace_delivered', 6),
+                     ('delivery_timeout', 0), ('grace_extended', 6.5)):
+            with self.assertRaises(RuntimeError):
+                trial.verify_grace(row | dict(delta=row['delta'] | {k: v}), 'grace2p')
+
     def test_only_complete_waiting_samples_reconcile_receipts(self):
         counts = dict(delivery_direct=4, delivery_notified=3, delivery_timeout=3, redispatches=7, redis_kafka_redrive=2,
                       signal_early=2, signal_late_near=1, signal_late_far=1, signal_saturated=1, signal_duplicate=1,
@@ -266,6 +286,10 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-intake-reverse', ('kafka2p', 'intake2p')),
                             ('component-wallet-target', ('intake2p', 'kafka2p')),
                             ('component-wallet-target-reverse', ('kafka2p', 'intake2p')),
+                            ('component-wallet-pool', ('intake2p', 'pool2p')),
+                            ('component-wallet-pool-reverse', ('pool2p', 'intake2p')),
+                            ('component-wallet-grace', ('kafka2p', 'grace2p')),
+                            ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-listen', ('kafka2p', 'listen2p')),
                             ('component-wallet-listen-reverse', ('listen2p', 'kafka2p')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
@@ -300,20 +324,25 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    self.assertEqual(arm == 'intake2p', env.get('WALLET_INTAKE_ONLY') == 'true')
-                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p', 'intake2p', 'listen2p') else '8')
+                    self.assertEqual(arm in ('intake2p', 'pool2p'), env.get('WALLET_INTAKE_ONLY') == 'true')
+                    self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
+                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p')
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
                     if suite in trial.commit_clock.LISTEN:
                         self.assertTrue(trial.observes_waits(arm))
                         expected = 1536 if arm == 'listen2p' else 100
                         options.remove(f'--server.tomcat.accept-count={expected}')
-                    self.assertEqual(arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p'), switch in options)
-                    if arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p'):
+                    if arm == 'grace2p':
+                        self.assertTrue(trial.observes_waits(arm))
+                        options.remove('--mall.coupon.issue.delivery-grace-percent=100')
+                    self.assertEqual(queued, switch in options)
+                    if queued:
                         options.remove(switch)
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     profiles.append([option for option in options if option != wake])
-                if 'redis24' in arms or 'kafka2p' in arms:
+                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms:
                     self.assertEqual(*profiles)
 
     def test_redis_conservation_links_grants_wallets_and_reply_ids(self):
@@ -339,7 +368,13 @@ class DirectWalletTest(unittest.TestCase):
         pool = dict(requested=1536, used=500, unused=1034, expired=2, setup_ms=301.2, cold=3, reused=700, free=456)
         writes = dict(pool=pool, connections=dict(fresh=dict(count=503), reused=dict(count=700)), observed=1203)
         trial.check_socket_counts(dict(writes=writes, kind='probe'))
-        for change in [dict(used=501), dict(cold=4), dict(reused=701), dict(expired=-1), dict(setup_ms=float('nan'))]:
+        trial.check_socket_counts(dict(writes=writes, kind='steady'), steady=True)
+        with self.assertRaises(RuntimeError):
+            trial.check_socket_counts(dict(writes=writes, kind='steady'))
+        with self.assertRaises(RuntimeError):
+            trial.check_socket_counts(dict(writes={}, kind='steady'), steady=True)
+        for change in [dict(used=501), dict(cold=4), dict(reused=701), dict(expired=-1), dict(free=1025),
+                       dict(setup_ms=float('nan')), dict(setup_ms=True)]:
             with patch.dict(pool, **change), self.assertRaises(RuntimeError):
                 trial.check_socket_counts(dict(writes=writes, kind='probe'))
         with self.assertRaises(RuntimeError):

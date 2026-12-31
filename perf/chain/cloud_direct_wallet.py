@@ -43,17 +43,23 @@ KAFKA_ARMS = {
     'component-wallet-intake-reverse': ('kafka2p', 'intake2p'),
     'component-wallet-target': ('intake2p', 'kafka2p'),
     'component-wallet-target-reverse': ('kafka2p', 'intake2p'),
+    'component-wallet-pool': ('intake2p', 'pool2p'),
+    'component-wallet-pool-reverse': ('pool2p', 'intake2p'),
+    'component-wallet-grace': ('kafka2p', 'grace2p'),
+    'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
     'component-wallet-listen': ('kafka2p', 'listen2p'),
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'intake2p': 2, 'listen2p': 2}
+INTAKE_ARMS = ('intake2p', 'pool2p')
+QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'listen2p': 2, 'grace2p': 2, **dict.fromkeys(INTAKE_ARMS, 2)}
 LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
 REDIS_ARMS = ('redis', *WAKE_24)
 QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
                  'kafka_replayed_or_stale', 'kafka_unresolved')
 WAIT_OUTCOMES = ('direct', 'notified', 'timeout')
+GRACE_COUNTERS = ('selected', 'extended', 'delivered')
 REDIS_SCALE_ARMS = {
     **SCHEDULE_ARMS,
     **KAFKA_ARMS,
@@ -162,15 +168,17 @@ def commit_backlog(row):
     return backlog_profile(timeline[5:-1]) if clock['drain_ms'] is not None else {}
 
 
-def check_socket_counts(row):
+def check_socket_counts(row, steady=False):
     writes = row['writes']
     pool = writes.get('pool')
-    if row['kind'] != 'probe':
+    if row['kind'] != 'probe' and not (steady and row['kind'] == 'steady'):
         require(pool is None, 'Unexpected pool during startup')
         return
-    require(pool and pool['requested'] == claims.WIDE_CLIENT and math.isfinite(pool['setup_ms'])
+    require(pool and pool['requested'] == claims.WIDE_CLIENT and type(pool['setup_ms']) in (int, float)
+            and math.isfinite(pool['setup_ms'])
             and pool['setup_ms'] >= 0 and all(type(pool[k]) is int and pool[k] >= 0
             for k in ('used', 'unused', 'expired', 'cold', 'reused', 'free'))
+            and pool['free'] <= 1024
             and pool['used'] + pool['unused'] + pool['expired'] == pool['requested']
             and pool['used'] + pool['cold'] == writes['connections']['fresh']['count']
             and pool['reused'] == writes['connections']['reused']['count']
@@ -463,7 +471,7 @@ def redispatches(coupon):
 
 
 def observes_waits(arm):
-    return (arm in LISTEN_LIMITS and os.environ.get('SUITE') in commit_clock.SUITES
+    return (arm in ('kafka2p', 'listen2p', 'grace2p') and os.environ.get('SUITE') in commit_clock.SUITES
             and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch')
 
 
@@ -482,6 +490,29 @@ def receipt_wait_counters(coupon):
         require(count is not None and count >= 0 and count.is_integer(), 'Invalid coupon receipt outcome counter')
         counts['delivery_' + outcome] = int(count)
     return counts
+
+
+def grace_counters(coupon):
+    prefix = 'mall_coupon_issue_receipt_grace_'
+    require(lab.value(coupon, prefix + 'deadline_ms') == 250, 'Wrong wallet notification deadline')
+    counts = {}
+    for name in GRACE_COUNTERS:
+        value = lab.value(coupon, prefix + name + '_total')
+        require(value is not None and value >= 0 and value.is_integer(), 'Invalid wallet grace counter')
+        counts['grace_' + name] = int(value)
+    return counts
+
+
+def verify_grace(row, arm):
+    selected, extended, delivered = (row['delta']['grace_' + k] for k in GRACE_COUNTERS)
+    maximum = row['launched'] if arm == 'grace2p' else 0
+    require(all(type(n) is int for n in (selected, extended, delivered))
+            and 0 <= delivered <= extended <= selected <= maximum,
+            'Invalid wallet grace outcomes')
+    if not row['stop'] and not row['failures']:
+        require(selected == maximum and delivered <= row['delta']['delivery_notified']
+                and extended - delivered <= row['delta']['delivery_timeout'],
+                'Wallet grace assignments do not reconcile')
 
 
 def wait_evidence(row):
@@ -700,7 +731,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
-                         reconcile_initial_ms=3600000, receipt_clock='pending_only' if arm == 'intake2p' else 'client_delivered')
+                         reconcile_initial_ms=3600000, receipt_clock='pending_only' if arm in INTAKE_ARMS else 'client_delivered')
         if self.ceiling or self.redis_scale:
             self.data['client_mode'] = 'shared'
         if self.auth:
@@ -725,6 +756,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     options.append('--mall.coupon.redis-wallet.partitions=' + str(QUEUE_PARTITIONS[self.data['arm']]))
                     if os.environ.get('SUITE') in commit_clock.LISTEN:
                         options.append('--server.tomcat.accept-count=' + str(LISTEN_LIMITS[self.data['arm']]))
+                    if self.data['arm'] == 'grace2p':
+                        options.append('--mall.coupon.issue.delivery-grace-percent=100')
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -732,7 +765,7 @@ class WalletTrial(issuer.ThreadExperiment):
     def issuer_counters(self, coupon):
         counts = super().issuer_counters(coupon)
         require(lab.value(coupon, 'mall_coupon_issue_batch_limit') == self.direct_batch
-                and lab.value(coupon, 'mall_coupon_issue_receipt_grace_percent') == 0,
+                and lab.value(coupon, 'mall_coupon_issue_receipt_grace_percent') == (100 if self.data['arm'] == 'grace2p' else 0),
                 'Mismatch in batch or response-wait configuration')
         collect_first = lab.value(coupon, 'mall_coupon_issue_batch_collect_first')
         require(collect_first == int(self.collected), 'Unexpected first request collection policy')
@@ -753,6 +786,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
             if observes_waits(self.data['arm']):
                 counts.update(receipt_wait_counters(coupon))
+                if os.environ['SUITE'] in commit_clock.GRACE:
+                    counts.update(grace_counters(coupon))
         return counts
 
     def client_environment(self):
@@ -766,8 +801,10 @@ class WalletTrial(issuer.ThreadExperiment):
                 env['WALLET_COMMIT_CLOCK'] = 'true'
             if os.environ['SUITE'] in commit_clock.TARGET:
                 env['WALLET_FIXED_TARGET'] = '4000'
-            if self.data['arm'] == 'intake2p':
+            if self.data['arm'] in INTAKE_ARMS:
                 env['WALLET_INTAKE_ONLY'] = 'true'
+            if self.data['arm'] == 'pool2p':
+                env['WALLET_PRECONNECT'] = str(claims.WIDE_CLIENT)
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -837,7 +874,7 @@ class WalletTrial(issuer.ThreadExperiment):
         if driver['stop'] or driver['failures']:
             time.sleep(3)
         row['recovery_drain_ms'] = self.drain_redis_wallet(template)
-        if self.data['arm'] == 'intake2p':
+        if self.data['arm'] in INTAKE_ARMS:
             elapsed = time.time_ns() / 1000000 - driver['epoch']
             require(elapsed >= driver['wall_span_ms'] - 2, 'Allocation and observation clocks disagree')
             row['wallet_drain_upper_ms'] = round(max(0, elapsed - row['seconds'] * 1000), 3)
@@ -908,7 +945,7 @@ class WalletTrial(issuer.ThreadExperiment):
         if threads:
             row['thread_time'] = {name: profile.schedule_delta(start, profile.scheduler(self.pids[name]))
                                   for name, start in threads.items()}
-        intake = self.data['arm'] == 'intake2p'
+        intake = self.data['arm'] in INTAKE_ARMS
         if self.redis_wallet:
             self.measure_pending_drain(row, driver)
         recipients = summarize(row, driver, first, intake)
@@ -1026,8 +1063,12 @@ def summary(row):
         result['commit_backlog'] = row['commit_backlog']
         result['startup'] = row['writes'].get('startup')
         result['client_timing'] = row['writes']['timing']
+        if 'pool' in row['writes']:
+            result['preconnected_pool'] = row['writes']['pool']
     if 'wait_evidence' in row:
         result['wait_evidence'] = row['wait_evidence']
+        if 'grace_selected' in row['delta']:
+            result['grace'] = {k: row['delta']['grace_' + k] for k in GRACE_COUNTERS}
     if 'initial_in_window' in row:
         if row.get('intake_only'):
             result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
@@ -1076,7 +1117,7 @@ def verify_arm(data, arm):
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
             and data['assignment'] == [4, 4] and data['buckets'] == 1 and data['await_delivery']
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
-            and data['receipt_clock'] == ('pending_only' if arm == 'intake2p' else 'client_delivered')
+            and data['receipt_clock'] == ('pending_only' if arm in INTAKE_ARMS else 'client_delivered')
             and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
                  data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in WAKE_24 else 8, 75, claims.WIDE_CLIENT),
@@ -1125,7 +1166,7 @@ def verify_arm(data, arm):
                 require(data['queue_assignment'] == [QUEUE_PARTITIONS[arm] // 2] * 2, 'Unexpected delivery partition assignment')
             verify_queue(row, arm in QUEUE_PARTITIONS)
             complete = row['planned'] == row['launched'] and not row['stop'] and not row['failures']
-            intake = arm == 'intake2p'
+            intake = arm in INTAKE_ARMS
             require(row.get('intake_only', False) is intake, 'Unexpected receipt measurement')
             observed = sum(t['accepted' if intake else 'delivered'] for t in row['timeline'][:row['seconds']])
             if intake:
@@ -1138,6 +1179,8 @@ def verify_arm(data, arm):
                     and row['window_tps'] == (round(observed / row['seconds'], 3) if complete and not intake else None),
                     'Invalid window rates')
         verify_wait_evidence(row, arm)
+        if os.environ.get('SUITE') in commit_clock.GRACE:
+            verify_grace(row, arm)
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
         else:
@@ -1149,6 +1192,14 @@ def verify_arm(data, arm):
                     'Stored wallet session connection counts differ')
         if scale:
             issuer.verify_client_diagnostics(row, 'buffer')
+        if arm == 'pool2p':
+            check_socket_counts(row, steady=True)
+            if 'pool' in row['writes']:
+                require(row['client_connections']['idle_before'] == 0
+                        and row['client_connections']['idle_after'] == row['writes']['pool']['free'],
+                        'Wrong preconnected pool idle counts')
+        elif 'wallet_clock' in row:
+            require('pool' not in row['writes'], 'Unrequested wallet preconnection')
         if burst_rate():
             check_socket_counts(row)
         if steady:

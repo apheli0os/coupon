@@ -10,6 +10,16 @@ function flushArms(reverse) {
   return reverse ? ['reuse', 'control'] : ['control', 'reuse'];
 }
 
+function clientPolicies(suite) {
+  if (suite === 'component-wallet-grace') return ['reuse', 'v8-one'];
+  if (suite === 'component-wallet-grace-reverse') return ['v8-one', 'reuse'];
+  return flushArms(suite.endsWith('-reverse'));
+}
+
+function threadOptions(policy) {
+  return policy === 'v8-one' ? ['--v8-pool-size=1'] : [];
+}
+
 function calibrationPlan() {
   return [[1000, 15, 'off'], [4000, 30, 'observe'], [4000, 60, 'observe']];
 }
@@ -24,7 +34,8 @@ function reply(method, path, key) {
 function allowed(env) {
   return env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted' && env.RUNNER_OS === 'Linux'
     && env.GITHUB_EVENT_NAME === 'workflow_dispatch'
-    && ['component-wallet-intake', 'component-wallet-intake-reverse'].includes(env.SUITE);
+    && ['component-wallet-intake', 'component-wallet-intake-reverse',
+      'component-wallet-grace', 'component-wallet-grace-reverse'].includes(env.SUITE);
 }
 
 async function serve() {
@@ -42,9 +53,9 @@ async function serve() {
     for (const key of ['GITHUB_ACTIONS', 'RUNNER_ENVIRONMENT', 'RUNNER_OS', 'GITHUB_EVENT_NAME', 'SUITE']) {
       env[key] = process.env[key];
     }
-    for (const policy of flushArms(process.env.SUITE.endsWith('-reverse'))) {
+    for (const policy of clientPolicies(process.env.SUITE)) {
       const child = spawn('taskset', ['-c', '3', process.execPath, '--expose-gc', '--max-semi-space-size=32',
-        __filename, 'client', policy], { env, timeout: 116000, stdio: 'inherit' });
+        ...threadOptions(policy), __filename, 'client', policy], { env, timeout: 116000, stdio: 'inherit' });
       const [status] = await once(child, 'exit');
       if (status !== 0) throw new Error('calibration_failed');
     }
@@ -61,10 +72,13 @@ async function calibrate() {
   if (port !== 23181 || availableParallelism() !== 1) throw new Error('invalid_calibration_client');
   try {
     const policy = process.argv[3];
-    if (!flushArms(false).includes(policy)) throw new Error('invalid_policy');
+    const options = process.execArgv.filter(s => s.startsWith('--v8-pool-size'));
+    if (!clientPolicies(process.env.SUITE).includes(policy) || options.join() !== threadOptions(policy).join()) {
+      throw new Error('invalid_policy');
+    }
     for (const [index, [rate, seconds, mode]] of calibrationPlan().entries()) {
       const first = 800000000 + index * cohortStride;
-      const diagnostics = clientDiagnostics('buffer', 'auto', policy === 'reuse');
+      const diagnostics = clientDiagnostics('buffer', 'auto', policy !== 'control');
       const clock = traffic(seconds);
       let run;
       try {
@@ -107,4 +121,4 @@ if (require.main === module) main().catch(() => {
   process.exitCode = 1;
 });
 
-module.exports = { allowed, reply, calibrationPlan, flushArms };
+module.exports = { allowed, reply, calibrationPlan, flushArms, clientPolicies, threadOptions };

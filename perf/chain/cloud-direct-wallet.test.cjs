@@ -14,6 +14,22 @@ test('the isolated timing comparison reverses only flush reuse and repeats the r
   assert.deepEqual(calibrationPlan(), [[1000, 15, 'off'], [4000, 30, 'observe'], [4000, 60, 'observe']]);
 });
 
+test('grace calibration changes just the synthetic worker pool and reverses policy order', () => {
+  const { allowed, clientPolicies, threadOptions } = require('./cloud-wallet-calibration.cjs');
+  const env = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', RUNNER_OS: 'Linux' };
+  for (const suite of ['component-wallet-grace', 'component-wallet-grace-reverse']) {
+    assert.ok(allowed({ ...env, SUITE: suite }));
+    assert.ok(!allowed({ ...env, SUITE: suite, GITHUB_EVENT_NAME: 'push' }));
+  }
+  assert.ok(!allowed({ ...env, SUITE: 'component-wallet-pool' }));
+  assert.deepEqual(clientPolicies('component-wallet-grace'), ['reuse', 'v8-one']);
+  assert.deepEqual(clientPolicies('component-wallet-grace-reverse'), ['v8-one', 'reuse']);
+  assert.deepEqual(clientPolicies('component-wallet-intake'), ['control', 'reuse']);
+  assert.deepEqual(threadOptions('reuse'), []);
+  assert.deepEqual(threadOptions('v8-one'), ['--v8-pool-size=1']);
+});
+
 test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
   const { recovery } = require('./cloud-direct-wallet.cjs');
   const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
@@ -705,4 +721,284 @@ test('direct HTTP deadlines release their timers on close and time out even with
   [...timers][0]();
   await assert.rejects(timeout, { message: 'timeout', phase: 'no_socket' });
   assert.equal(timers.size, 0);
+});
+
+test('Kafka intake preconnect only preopens 1536 sockets for 4000 tiers on either stack and preserves control behavior', async () => {
+  const base = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', JWT_SECRET: 'test',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis',
+  };
+  const steps = ['800000000 10 30', '800300000 100 15', '800600000 4000 30', '800900000 4000 60'];
+  for (const [second, gateway, listener, preconnect] of [
+    ['false', '23180', 23181, undefined],
+    ['false', '23180', 23181, '1536'],
+    ['true', '24180', 24181, '1536'],
+  ]) {
+    const env = { ...base, CHECKOUT_SECOND_STACK: second, CHECKOUT_GATEWAY_PORT: gateway,
+      ...(preconnect ? { WALLET_PRECONNECT: preconnect } : {}) };
+    scope(env, listener);
+    const published = [];
+    const pools = [];
+    let sharedIdle = 12;
+    const run = (args, arm, activeEnv) => {
+      const order = [];
+      const agent = { id: pools.length };
+      const socket = { id: pools.length };
+      let disposed = false;
+      let used = 0;
+      let reused = 0;
+      let cold = 0;
+      return measure(args, arm, activeEnv, {
+        port: listener,
+        setup: async () => ({ template: '88' }),
+        credential: user => 'tok-' + user,
+        prepareBuyers: (first, rate, seconds, sign, storage, fixedWalletRate) => {
+          order.push('prepare');
+          assert.equal(storage, 'buffer');
+          assert.equal(fixedWalletRate, rate);
+          return user => sign(user);
+        },
+        close: () => order.push('close'),
+        preloadedPool: async (count, passedEnv, passedPort) => {
+          order.push('pool');
+          assert.equal(count, 1536);
+          assert.equal(passedEnv, activeEnv);
+          assert.equal(passedPort, listener);
+          const pool = {
+            disposed: () => disposed,
+            dispose: () => { disposed = true; order.push('pool_dispose'); },
+            free: () => 512,
+            snapshot: () => ({ requested: 1536, used, unused: 1536 - used, expired: 0, cold, reused, setup_ms: 42, free: 512 }),
+            trial: () => ({ agent, index: null, record(seenSocket, wasReused) {
+              if (wasReused) reused++;
+              else if (seenSocket === socket) used++;
+              else cold++;
+            } }),
+          };
+          pools.push({ args, order, pool });
+          return pool;
+        },
+        clientDiagnostics: (storage, mode, reuse) => {
+          assert.equal(storage, 'buffer');
+          assert.equal(mode, 'auto');
+          assert.equal(reuse, true);
+          return {
+            prepared: () => order.push('diag_prepared'),
+            close: () => order.push('diag_close'),
+          };
+        },
+        gc: () => assert.fail('unexpected forced gc'),
+        request: async (token, path, method, key, body, headers, written, trial) => {
+          assert.equal(method, 'POST');
+          assert.equal(path, '/api/coupon/claim/88/requests?receiptVersion=2');
+          assert.equal(trial.index, null);
+          assert.equal(trial.clearDeadline, true);
+          if (preconnect && Number(args[1]) === 4000) assert.equal(trial.agent, agent);
+          else assert.equal(trial.agent, undefined);
+          headers?.({});
+          written?.(false, socket);
+          return receipt(key.slice('issue-'.length), 'PENDING');
+        },
+        drive: async (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available) => {
+          order.push('drive');
+          now();
+          assert.equal(pacing, 'tick');
+          if (preconnect && rate === 4000) assert.equal(available(), 512);
+          const reply = await send(first, '/api/coupon/claim/88/requests?receiptVersion=2', 'issue-' + first, () => 0);
+          return { samples: [[first, 0, 1, reply.claimId]], writes: { pacing, observed: 1 }, stop: '', failures: {} };
+        },
+      });
+    };
+    await runRedisScaleSession(steps, row => published.push(row), env, run, () => ++sharedIdle);
+    assert.equal(published.length, 4);
+    assert.equal(pools.length, preconnect ? 2 : 0);
+    for (const [index, row] of published.entries()) {
+      assert.equal(row.port, listener);
+      assert.equal(row.receipt_clock, 'pending_only');
+      assert.equal(row.polls, 0);
+      assert.equal(row.pending, 1);
+      assert.equal(row.initial_in_window, 1);
+      assert.equal(row.writes.cohort, index);
+      if (preconnect && index >= 2) {
+        assert.deepEqual(row.writes.pool, {
+          requested: 1536, used: 1, unused: 1535, expired: 0, cold: 0, reused: 0, setup_ms: 42, free: 512,
+        });
+        assert.equal(row.writes.idle_before, 0);
+        assert.equal(row.writes.idle_after, 512);
+      } else {
+        assert.equal(row.writes.pool, undefined);
+        assert.ok(row.writes.idle_before > 0);
+        assert.equal(row.writes.idle_after, row.writes.idle_before + 1);
+      }
+    }
+    for (const entry of pools) {
+      assert.ok(entry.pool.disposed());
+      assert.deepEqual(entry.order, ['prepare', 'close', 'pool', 'diag_prepared', 'drive', 'pool_dispose', 'diag_close']);
+    }
+  }
+});
+
+test('preconnected intake preserves buyer keys across reversed completions and counts prepared, reused and cold writes', async () => {
+  const env = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', JWT_SECRET: 'test', CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  const preparedSocket = {};
+  const coldSocket = {};
+  let used = 0;
+  let reused = 0;
+  let cold = 0;
+  let disposed = false;
+  let simClock = 0;
+  let pauses = 0;
+  const keys = [];
+  let resolveFirst;
+  const result = await measure(['800600000', '4000', '30'], 'redis', env, {
+    port: 24181,
+    setup: async () => ({ template: '91' }),
+    credential: user => 'tok-' + user,
+    prepareBuyers: () => user => 'tok-' + user,
+    close: () => {},
+    preloadedPool: async () => ({
+      dispose: () => { disposed = true; },
+      free: () => 2,
+      snapshot: () => ({ requested: 1536, used, unused: 1536 - used, expired: 0, cold, reused, setup_ms: 10, free: 2 }),
+      trial: () => ({ agent: {}, index: null, record(socket, wasReused) {
+        if (wasReused) reused++;
+        else if (socket === preparedSocket) used++;
+        else cold++;
+      } }),
+    }),
+    clientDiagnostics: () => ({
+      prepared() {},
+      start() { return { at: 0, cpu: { user: 0, system: 0 }, schedule: [] }; },
+      async finish() { return { ok: true }; },
+      close() {},
+    }),
+    request: (token, path, method, key, body, headers, written, trial) => {
+      assert.equal(method, 'POST');
+      assert.equal(trial.index, null);
+      assert.equal(trial.clearDeadline, true);
+      keys.push([token, key]);
+      headers?.({});
+      const index = keys.length - 1;
+      if (index === 0) {
+        written(false, preparedSocket);
+        return new Promise(resolve => { resolveFirst = resolve; });
+      }
+      if (index === 1) written(true, preparedSocket);
+      else written(false, coldSocket);
+      const user = Number(key.slice('issue-'.length));
+      if (index === 2) {
+        simClock += 120;
+        resolveFirst(receipt('800600000', 'PENDING'));
+      }
+      return Promise.resolve(receipt(String(user), 'PENDING'));
+    },
+    drive: (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace) => {
+      now();
+      return drive(first, rate, seconds, template, send, () => simClock, async () => {
+        await new Promise(resolve => setImmediate(resolve));
+        simClock += ++pauses <= 2 ? 0.25 : 150;
+      }, undefined,
+        wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs, explore, firstPace);
+    },
+  });
+  assert.ok(disposed);
+  assert.equal(result.stop, 'scheduler');
+  assert.equal(result.samples.length, 3);
+  assert.deepEqual(keys, [
+    ['tok-800600000', 'issue-800600000'],
+    ['tok-800600001', 'issue-800600001'],
+    ['tok-800600002', 'issue-800600002'],
+  ]);
+  assert.equal(result.samples[0][0], 800600000);
+  assert.equal(result.samples[0][3], '800600000');
+  assert.equal(result.samples[1][0], 800600001);
+  assert.equal(result.samples[1][3], '800600001');
+  assert.equal(result.samples[2][0], 800600002);
+  assert.equal(result.samples[2][3], '800600002');
+  assert.ok(result.samples[0][2] > result.samples[1][2]);
+  assert.deepEqual(result.writes.pool, {
+    requested: 1536, used: 1, unused: 1535, expired: 0, cold: 1, reused: 1, setup_ms: 10, free: 2,
+  });
+  assert.equal(result.initial_in_window, 3);
+  assert.equal(result.http_calls, 3);
+  assert.equal(result.polls, 0);
+});
+
+test('Kafka intake preconnect rejects invalid scopes and disposes resources on failure', async () => {
+  const { recovery } = require('./cloud-direct-wallet.cjs');
+  const valid = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', JWT_SECRET: 'test', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  scope(valid, 23181);
+  scope({ ...valid, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181);
+  for (const patch of [
+    { WALLET_PRECONNECT: '256' }, { WALLET_PRECONNECT: '' },
+    { WALLET_INTAKE_ONLY: undefined }, { WALLET_INTAKE_ONLY: 'false' },
+    { WALLET_FIXED_TARGET: undefined }, { WALLET_FIXED_TARGET: '6000' },
+    { WALLET_COMMIT_CLOCK: 'false' }, { WALLET_KAFKA_PAIR: undefined },
+    { WALLET_REDIS_PAIR: 'false' }, { WALLET_REDIS_SCALE: 'false' },
+    { WALLET_ARM: 'direct' }, { WALLET_SCHEDULE: 'strict' },
+    { WALLET_CEILING: 'true' }, { WALLET_AUTH: 'plain' }, { WALLET_STEADY: 'true' },
+    { GITHUB_EVENT_NAME: 'pull_request' },
+  ]) {
+    const invalid = { ...valid, ...patch };
+    assert.throws(() => scope(invalid, 23181), /invalid_wallet_scope/);
+    assert.throws(() => cohort(['800600000', '4000', '30'], invalid), /invalid_wallet_scope/);
+    await assert.rejects(runRedisScaleSession(['800000000 10 30'], noWait, invalid, async () => ({ writes: {}, failures: {} })),
+      /invalid_redis_scale_session/);
+  }
+  for (const [patch, listener] of [
+    [{ RUNNER_OS: 'Windows' }, 23181], [{ RUNNER_ENVIRONMENT: 'self-hosted' }, 23181],
+    [{ GITHUB_ACTIONS: 'false' }, 23181], [{ CHECKOUT_ROUTE: 'direct' }, 23181],
+    [{}, 24181], [{ CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 23181],
+  ]) {
+    assert.throws(() => scope({ ...valid, ...patch }, listener), /invalid_wallet_scope/);
+  }
+  await assert.rejects(recovery(['submit', '807000001', '42'], { ...valid, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
+
+  let poolDisposed = false;
+  let diagClosed = false;
+  await assert.rejects(measure(['800600000', '4000', '30'], 'redis', valid, {
+    port: 23181,
+    setup: async () => ({ template: '92' }),
+    prepareBuyers: () => () => 'tok',
+    close: () => {},
+    preloadedPool: async () => ({
+      dispose: () => { poolDisposed = true; },
+      free: () => 0,
+      snapshot: () => ({}),
+      trial: () => ({ agent: {}, index: null, record() {} }),
+    }),
+    clientDiagnostics: () => ({ prepared() {}, close() { diagClosed = true; } }),
+    drive: async () => { throw new Error('drive_boom'); },
+  }), /drive_boom/);
+  assert.ok(poolDisposed);
+  assert.ok(diagClosed);
+
+  let openDiagClosed = false;
+  await assert.rejects(measure(['800900000', '4000', '60'], 'redis', valid, {
+    port: 23181,
+    setup: async () => ({ template: '93' }),
+    prepareBuyers: () => () => 'tok',
+    close: () => {},
+    preloadedPool: async () => { throw new Error('pool_boom'); },
+    clientDiagnostics: () => ({ prepared() {}, close() { openDiagClosed = true; } }),
+  }), /pool_boom/);
+  assert.ok(openDiagClosed);
 });
