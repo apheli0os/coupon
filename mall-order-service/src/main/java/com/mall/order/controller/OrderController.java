@@ -5,6 +5,7 @@ import com.mall.common.context.UserContext;
 import com.mall.common.idempotent.NoDuplicateSubmit;
 import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.common.message.SeckillOrderMessage;
 import com.mall.order.domain.dto.ConfirmedPayment;
 import com.mall.order.domain.dto.ConfirmedPaymentRequest;
 import com.mall.order.domain.dto.LocalPayment.Receipt;
@@ -109,6 +110,16 @@ public class OrderController {
             return R.ok(null);
         }
         return R.ok(kafkaDurableOrderService.lookupByRequest(activityId, userId, requestKey));
+    }
+
+    @GetMapping("/internal/kafka-durable/activities/{id}/close-ready")
+    public R<Boolean> readyToClose(@PathVariable long id, @RequestParam long sequence, @RequestParam long outstanding) {
+        return R.ok(kafkaDurableOrderService != null && kafkaDurableOrderService.readyToClose(id, sequence, outstanding));
+    }
+
+    @PostMapping("/internal/kafka-durable/stock-returned")
+    public R<Boolean> stockReturned(@RequestBody SeckillOrderMessage event) {
+        return R.ok(kafkaDurableOrderService != null && kafkaDurableOrderService.confirmStockReturn(event));
     }
 
     @GetMapping("/internal/kafka-durable/activities/{id}/record-count")

@@ -557,7 +557,7 @@ end
 if action == 'close' then
   local bucketCount = integer(ARGV[2])
   local ttlSeconds = integer(ARGV[3])
-  if not bucketCount or bucketCount < 1 or not ttlSeconds or ttlSeconds < 1 or #KEYS ~= bucketCount + 4 then
+  if not bucketCount or bucketCount < 1 or not ttlSeconds or ttlSeconds < 1 or #KEYS ~= bucketCount + 6 then
     return {'ERR', 'INVALID_ARGS'}
   end
   local statusKey = KEYS[bucketCount + 1]
@@ -573,11 +573,20 @@ if action == 'close' then
   end
   local phase, epoch = parseStatus(redis.call('GET', statusKey))
   if not phase or not epoch then return {'NOT_OWNED', '0'} end
-  local meta = redis.call('HMGET', metaKey, 'epoch', 'totalStock', 'closedRemaining')
+  if phase ~= '0' and phase ~= '1' and phase ~= 'CLOSING' and phase ~= '2' then return {'FROZEN', '0'} end
+  local meta = redis.call('HMGET', metaKey, 'epoch', 'totalStock', 'closedRemaining', 'runId', 'closedSeq')
+  local server = redis.pcall('INFO', 'server')
+  local live = type(server) == 'string' and string.match(server, '\r\nrun_id:([0-9a-f]+)\r\n')
+  local seq = redis.call('GET', KEYS[bucketCount + 5])
+  if not live or #live ~= 40 or live ~= meta[4] or not nonNegativeLong(seq) then
+    if phase ~= '2' then redis.call('SET', statusKey, 'K:PAUSED:' .. epoch, 'KEEPTTL') end
+    return {'FROZEN', '0'}
+  end
   if meta[1] ~= epoch or not integer(meta[2]) then return {'CORRUPT', '0'} end
   if phase == '2' then
     if not integer(meta[3]) or integer(meta[3]) > integer(meta[2]) then return {'CORRUPT', '0'} end
-    return {'ALREADY_CLOSED', meta[3]}
+    if meta[5] ~= seq then return {'FROZEN', '0'} end
+    return {'ALREADY_CLOSED', meta[3], seq}
   end
   if redis.call('ZCARD', dueKey) > 0 or redis.call('HLEN', quarantineKey) > 0 then
     redis.call('SET', statusKey, 'K:CLOSING:' .. epoch, 'EX', ttlSeconds)
@@ -589,14 +598,15 @@ if action == 'close' then
     if not stock then return {'CORRUPT', '0'} end
     remaining = remaining + stock
   end
-  if remaining > integer(meta[2]) then return {'CORRUPT', '0'} end
-  redis.call('HSET', metaKey, 'closedRemaining', tostring(remaining))
+  local occupied = redis.call('HLEN', KEYS[bucketCount + 6])
+  if remaining + occupied ~= integer(meta[2]) or occupied > tonumber(seq) then return {'CORRUPT', '0'} end
+  redis.call('HSET', metaKey, 'closedRemaining', tostring(remaining), 'closedSeq', seq)
   redis.call('EXPIRE', metaKey, ttlSeconds)
   for i = 1, bucketCount do
     redis.call('SET', KEYS[i], '0', 'EX', ttlSeconds)
   end
   redis.call('SET', statusKey, 'K:2:' .. epoch, 'EX', ttlSeconds)
-  return {'CLOSED', tostring(remaining)}
+  return {'CLOSED', tostring(remaining), seq}
 end
 
 return {'ERR', 'UNKNOWN_ACTION'}

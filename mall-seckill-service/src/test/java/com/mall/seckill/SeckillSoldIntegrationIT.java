@@ -17,6 +17,7 @@ import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.service.SeckillSoldOutGate;
 import com.mall.seckill.service.impl.SeckillActivityServiceImpl;
 import com.mall.seckill.consumer.KafkaDurableCancelConsumer;
+import com.mall.seckill.service.KafkaDurableAdmissionService;
 import com.mall.seckill.service.KafkaDurableMetrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import com.mall.seckill.consumer.SeckillSoldConsumer;
@@ -219,10 +220,14 @@ class SeckillSoldIntegrationIT {
         skus.allocate(activityMapper.findForPublish(id));
         var store = new KafkaDurableReservationStore(lua, redis, json);
         var mode = new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
+        var authority = org.mockito.Mockito.mock(KafkaDurableAdmissionService.class);
+        when(authority.coversAcceptedAllocations(id, 2)).thenReturn(true);
+        when(orders.readyToClose(id, 2, 1)).thenReturn(R.ok(true));
+        when(orders.stockReturned(org.mockito.ArgumentMatchers.any())).thenReturn(R.ok(true));
         var service = new SeckillActivityServiceImpl(activityMapper, lua, redisson, ids, cache, transactions,
-                admissionMapper, inventory, skus, mode, soldOutGate, store, null, orders);
+                admissionMapper, inventory, skus, mode, soldOutGate, store, authority, orders);
         var cancel = new KafkaDurableCancelConsumer(store, soldOutGate,
-                new KafkaDurableMetrics(new SimpleMeterRegistry()), skus);
+                new KafkaDurableMetrics(new SimpleMeterRegistry()), skus, orders);
         String run = store.currentServerRunId();
         var ttl = Duration.ofMinutes(10);
         store.publish(id, 3, 1, ttl, true, run);
@@ -257,6 +262,52 @@ class SeckillSoldIntegrationIT {
         for (int i = 0; i < RedisKey.SECKILL_STOCK_BUCKETS; i++) {
             assertEquals("0", redis.opsForValue().get(RedisKey.seckillStockBucket(id, i)));
         }
+    }
+
+    @Test
+    void rolledBackSnapshotCannotMakeTheLastPaidUnitAvailableAgain() {
+        long id = ids.nextId();
+        String code = "snapshot-" + id;
+        var expiry = LocalDateTime.now().minusMinutes(2);
+        jdbc.update("""
+                INSERT INTO seckill_activity(id,name,product_code,product_name,seckill_price,original_price,total_stock,
+                    start_time,end_time,status,create_time,update_time)
+                VALUES (?,'fixture',?,'fixture',1,2,1,?,?,1,?,?)
+                """, id, code, expiry.minusHours(1), expiry, expiry, expiry);
+        skus.allocate(activityMapper.findForPublish(id));
+        var store = new KafkaDurableReservationStore(lua, redis, json);
+        var mode = new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
+        var authority = org.mockito.Mockito.mock(KafkaDurableAdmissionService.class);
+        var service = new SeckillActivityServiceImpl(activityMapper, lua, redisson, ids, cache, transactions,
+                admissionMapper, inventory, skus, mode, soldOutGate, store, authority, orders);
+        store.publish(id, 1, 1, Duration.ofMinutes(10), true, store.currentServerRunId());
+        when(authority.coversAcceptedAllocations(id, 0)).thenReturn(false, true);
+        when(orders.readyToClose(id, 0, 0)).thenReturn(R.ok(false));
+        assertFalse(service.end(id));
+        assertFalse(service.end(id));
+        assertEquals(0, skus.get(code).available());
+        assertEquals(1, activityMapper.selectById(id).getStatus());
+        awaitHealthyAdmission();
+        assertEquals(ResultCode.SECKILL_SOLD_OUT.getCode(),
+                assertThrows(BizException.class, () -> skus.buy(code, 1, "ordinary", 42)).getCode());
+    }
+
+    @Test
+    void pausedRestartedAndInconsistentRedisCannotClose() {
+        var store = new KafkaDurableReservationStore(lua, redis, json);
+        var ttl = Duration.ofMinutes(10);
+        long id = ids.nextId();
+        String run = store.currentServerRunId();
+        store.publish(id, 1, 1, ttl, true, run);
+        store.pause(id);
+        assertEquals("FROZEN", store.close(id, ttl).status());
+        long restarted = ids.nextId();
+        store.publish(restarted, 1, 1, ttl, true, "old-run");
+        assertEquals("FROZEN", store.close(restarted, ttl).status());
+        long corrupt = ids.nextId();
+        store.publish(corrupt, 1, 1, ttl, true, run);
+        redis.opsForValue().set(RedisKey.seckillStockBucket(corrupt, 0), "0", ttl);
+        assertEquals("CORRUPT", store.close(corrupt, ttl).status());
     }
 
     private SeckillOrderMessage durableAllocation(KafkaDurableReservationStore store, long id, long user, String run,

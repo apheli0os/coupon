@@ -110,6 +110,16 @@ public interface KafkaDurableRecordMapper {
             WHERE order_id = #{orderId}
             """;
 
+    @Select("""
+            SELECT CASE WHEN COUNT(*) = #{sequence} AND COUNT(DISTINCT allocation_seq) = #{sequence}
+                       AND COALESCE(MAX(allocation_seq), 0) = #{sequence}
+                       AND COALESCE(MIN(allocation_seq), 1) >= 1
+                       AND COUNT(CASE WHEN state = 'QUARANTINED' THEN 1 END) = 0
+                   THEN 1 ELSE 0 END
+            FROM seckill_kafka_durable_record WHERE activity_id = #{id}
+            """)
+    boolean completeHistory(@Param("id") long id, @Param("sequence") long sequence);
+
     @Select(BY_ORDER_ID)
     DurableRecord findByOrderId(@Param("orderId") String orderId);
 

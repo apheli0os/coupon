@@ -301,75 +301,123 @@ public class SeckillActivityServiceImpl implements SeckillActivityService {
         return finishExpired(id, true);
     }
 
+    private record Expiry(boolean ended, int status, int total, int remaining, long sequence) {
+        static final Expiry DEFER = new Expiry(false, -1, 0, -1, -1);
+        static final Expiry DONE = new Expiry(true, -1, 0, -1, -1);
+
+        long outstanding() {
+            return (long) total - remaining;
+        }
+    }
+
     private boolean finishExpired(long id, boolean preserveDraft) {
-        boolean ended = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
-            var activity = activityMapper.findForPublish(id);
-            LocalDateTime now = LocalDateTime.now();
-            if (activity == null || activity.getStatus() == 2 || now.isBefore(activity.getEndTime())) {
-                return false;
-            }
-            var current = admissions.lock(id);
-            if (current != null) {
-                skus.close(id, current.remaining());
-            } else if (admissionMode.redisKafkaDurable() && (!preserveDraft || activity.getStatus() == 1)) {
-                return closeKafkaDurable(activity, now);
-            } else if (admissionMode.redisSharded() && (!preserveDraft || activity.getStatus() == 1)) {
-                return closeSharded(activity, now);
-            } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
-                skus.closeUnpublished(id);
-            }
-            if (current == null && preserveDraft) {
-                return false;
-            }
-            return activityMapper.changeStatus(id, activity.getStatus(), 2) == 1;
-        }));
+        Expiry plan = transactionTemplate.execute(tx -> prepareExpiry(id, preserveDraft));
+        if (plan == null || plan == Expiry.DEFER) {
+            return false;
+        }
+        boolean ended = plan.ended() || (confirmed(id, plan)
+                && Boolean.TRUE.equals(transactionTemplate.execute(tx -> finishRedisExpiry(id, plan))));
         if (ended && (admissionMode.redisSharded() || admissionMode.redisKafkaDurable())) {
             invalidateActivity(id);
         }
         return ended;
     }
 
-    private boolean closeKafkaDurable(SeckillActivity activity, LocalDateTime now) {
-        KafkaDurableReservationStore kdStore = kafkaDurableStore.get();
-        if (kdStore == null) {
+    private Expiry prepareExpiry(long id, boolean preserveDraft) {
+        var activity = activityMapper.findForPublish(id);
+        LocalDateTime now = LocalDateTime.now();
+        if (activity == null || activity.getStatus() == 2 || now.isBefore(activity.getEndTime())) {
+            return Expiry.DEFER;
+        }
+        var current = admissions.lock(id);
+        if (current != null) {
+            skus.close(id, current.remaining());
+        } else if ((admissionMode.redisKafkaDurable() || admissionMode.redisSharded())
+                && (!preserveDraft || activity.getStatus() == 1)) {
+            return freezeRedisExpiry(activity, now);
+        } else if (activity.getStatus() == 0 && activity.getSoldCount() == 0) {
+            skus.closeUnpublished(id);
+        }
+        if (current == null && preserveDraft) {
+            return Expiry.DEFER;
+        }
+        return activityMapper.changeStatus(id, activity.getStatus(), 2) == 1 ? Expiry.DONE : Expiry.DEFER;
+    }
+
+    private boolean confirmed(long id, Expiry plan) {
+        var orders = orderFeignClient.get();
+        if (orders == null) {
             return false;
         }
-        long id = activity.getId();
-        Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
-        KafkaDurableReservationStore.CloseResult result = kdStore.close(id, ttl);
-        if ("PENDING_WORK".equals(result.status()) || "NOT_OWNED".equals(result.status())) {
-            soldOutGate.clear(id);
+        if (admissionMode.redisKafkaDurable()) {
+            var admission = kafkaDurableAdmission.get();
+            if (admission == null || !admission.coversAcceptedAllocations(id, plan.sequence())) {
+                return false;
+            }
+            R<Boolean> proof = orders.readyToClose(id, plan.sequence(), plan.outstanding());
+            return proof != null && proof.isSuccess() && Boolean.TRUE.equals(proof.getData());
+        }
+        R<Long> count = orders.outstandingStockCountForCutover(id);
+        return count != null && count.isSuccess() && Long.valueOf(plan.outstanding()).equals(count.getData());
+    }
+
+    private boolean finishRedisExpiry(long id, Expiry plan) {
+        var activity = activityMapper.findForPublish(id);
+        LocalDateTime now = LocalDateTime.now();
+        if (activity == null || activity.getStatus() != plan.status() || activity.getTotalStock() != plan.total()
+                || now.isBefore(activity.getEndTime()) || admissions.lock(id) != null
+                || !plan.equals(freezeRedisExpiry(activity, now))) {
             return false;
         }
-        if (!("CLOSED".equals(result.status()) || "ALREADY_CLOSED".equals(result.status()))
-                || result.remaining() < 0 || result.remaining() > activity.getTotalStock()) {
-            throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+        if (admissionMode.redisKafkaDurable()) {
+            skus.requireNativeAllocation(activity);
         }
-        skus.requireNativeAllocation(activity);
-        if (activityMapper.changeStatus(id, activity.getStatus(), 2) != 1) {
+        if (activityMapper.changeStatus(id, plan.status(), 2) != 1) {
             return false;
         }
-        skus.closeSharded(id, result.remaining());
+        skus.closeSharded(id, plan.remaining());
         return true;
     }
 
-    private boolean closeSharded(SeckillActivity activity, LocalDateTime now) {
+    private Expiry freezeRedisExpiry(SeckillActivity activity, LocalDateTime now) {
         long id = activity.getId();
-        long ttl = RedisKey.activityKeyTtl(now, activity.getEndTime()).toSeconds();
-        long[] result = executePublish(publishKeys(id), "close", false, activity.getTotalStock(), ttl);
-        if (result[0] == 0) {
-            soldOutGate.clear(id);
-            return false;
+        Duration ttl = RedisKey.activityKeyTtl(now, activity.getEndTime());
+        int total = activity.getTotalStock();
+        int remaining;
+        long sequence = -1;
+        if (admissionMode.redisKafkaDurable()) {
+            var store = kafkaDurableStore.get();
+            if (store == null) {
+                return Expiry.DEFER;
+            }
+            var result = store.close(id, ttl);
+            if ("PENDING_WORK".equals(result.status()) || "NOT_OWNED".equals(result.status())
+                    || "FROZEN".equals(result.status())) {
+                soldOutGate.clear(id);
+                return Expiry.DEFER;
+            }
+            if (!("CLOSED".equals(result.status()) || "ALREADY_CLOSED".equals(result.status()))
+                    || result.sequence() < 0) {
+                throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+            }
+            remaining = result.remaining();
+            sequence = result.sequence();
+        } else {
+            long[] result = executePublish(publishKeys(id), "close", false, total, ttl.toSeconds());
+            if (result[0] == 0) {
+                soldOutGate.clear(id);
+                return Expiry.DEFER;
+            }
+            requirePublishSuccess(result);
+            if (result[1] < 0 || result[1] > total) {
+                throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
+            }
+            remaining = Math.toIntExact(result[1]);
         }
-        requirePublishSuccess(result);
-        if (result[1] < 0 || result[1] > activity.getTotalStock()) {
+        if (remaining < 0 || remaining > total) {
             throw new BizException(ResultCode.SECKILL_SYSTEM_BUSY);
         }
-        if (activityMapper.changeStatus(id, activity.getStatus(), 2) != 1) {
-            return false;
-        }
-        skus.closeSharded(id, Math.toIntExact(result[1]));
-        return true;
+        return new Expiry(false, activity.getStatus(), total, remaining, sequence);
     }
 
     @Override

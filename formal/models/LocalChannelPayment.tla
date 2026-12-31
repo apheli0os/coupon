@@ -238,6 +238,8 @@ DebitedHasChargeAndTask ==
     order = "debited" => (asyncV2 /\ channel # "empty" /\ nextAttempt = "due")
 SyncNeverDebited ==
     ~asyncV2 => (order # "debited" /\ nextAttempt = "none")
+ProtectedStockCannotExpire ==
+    [][order \in {"paid", "debited"} /\ channel = "charged" /\ amount = 1 => order' # "closed"]_vars
 DebitedBlocksLock ==
     order = "debited" => lockSnapshot = "idle"
 DebitedPendingClearsOnTerminal ==

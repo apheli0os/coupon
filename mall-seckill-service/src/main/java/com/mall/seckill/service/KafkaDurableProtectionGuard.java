@@ -134,7 +134,8 @@ public class KafkaDurableProtectionGuard {
             int minRf = Integer.MAX_VALUE;
             int minIsr = Integer.MAX_VALUE;
             int minConfiguredIsr = Integer.MAX_VALUE;
-            for (String topic : List.of(properties.topic(), properties.topic() + ".DLQ", properties.cancelTopic())) {
+            for (String topic : List.of(properties.topic(), properties.topic() + ".DLQ",
+                    properties.cancelTopic(), properties.cancelTopic() + ".DLQ")) {
                 Snapshot result = inspector.inspect(topic, properties, now);
                 if (result == null || !result.healthy()) {
                     last = result == null ? Snapshot.unavailable(topic + ":NULL_SNAPSHOT", now)

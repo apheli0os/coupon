@@ -4,6 +4,7 @@ import com.mall.common.R;
 import com.mall.common.ResultCode;
 import com.mall.common.message.KafkaDurableReceiptView;
 import com.mall.common.message.OrderQueryResult;
+import com.mall.common.message.SeckillOrderMessage;
 import com.mall.seckill.feign.OrderFeignClient;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cloud.openfeign.FallbackFactory;
@@ -29,6 +30,16 @@ public class OrderFeignClientFallbackFactory implements FallbackFactory<OrderFei
 
             @Override
             public R<KafkaDurableReceiptView> findKafkaDurableReceipt(Long activityId, Long userId, String requestKey) {
+                return R.fail(ResultCode.SYSTEM_ERROR);
+            }
+
+            @Override
+            public R<Boolean> readyToClose(long id, long sequence, long outstanding) {
+                return R.fail(ResultCode.SYSTEM_ERROR);
+            }
+
+            @Override
+            public R<Boolean> stockReturned(SeckillOrderMessage event) {
                 return R.fail(ResultCode.SYSTEM_ERROR);
             }
 

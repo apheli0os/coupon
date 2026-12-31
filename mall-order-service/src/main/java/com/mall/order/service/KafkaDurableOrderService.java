@@ -777,6 +777,34 @@ public class KafkaDurableOrderService {
                 record.quarantineReason());
     }
 
+    public boolean readyToClose(long activityId, long sequence, long outstanding) {
+        return sequence >= 0 && outstanding >= 0 && outstanding <= sequence
+                && recordMapper.completeHistory(activityId, sequence)
+                && recordMapper.countQuarantineLog(activityId) == 0
+                && recordMapper.countCreated(activityId) <= outstanding
+                && orderMapper.outstandingStockCountForCutover(activityId) == outstanding;
+    }
+
+    public boolean confirmStockReturn(SeckillOrderMessage event) {
+        DurableRecord record = recordMapper.findByOrderId(event.getOrderId());
+        if (record == null || !"RELEASED".equals(record.state())
+                || !Objects.equals(event.getUserId(), record.userId())
+                || !Objects.equals(event.getActivityId(), record.activityId())
+                || !Objects.equals(event.getRequestKey(), record.requestKey())
+                || !Objects.equals(event.getAdmissionEpoch(), record.admissionEpoch())
+                || !Objects.equals(event.getAllocationSlot(), record.allocationSlot())
+                || !Objects.equals(event.getAllocationVersion(), record.allocationVersion())
+                || !Objects.equals(event.getStockBucket(), record.stockBucket())) {
+            return false;
+        }
+        if (orderMapper.markStockRestored(record.orderId(), record.userId()) == 1) {
+            return true;
+        }
+        var order = orderMapper.findByReceipt(record.activityId(), record.userId(), record.orderId());
+        return order != null && Integer.valueOf(2).equals(order.getStatus())
+                && Integer.valueOf(1).equals(order.getStockRestored());
+    }
+
     public int countRecordedForActivity(long activityId) {
         long maxSeq = Math.max(recordMapper.maxSeqForActivity(activityId), recordMapper.maxQuarantineSeqForActivity(activityId));
         int count = recordMapper.countAny(activityId) + recordMapper.countQuarantineLog(activityId);

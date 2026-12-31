@@ -44,7 +44,7 @@ vars == <<
 >>
 
 Slots == 1..TOTAL_STOCK
-Failures == {"ORDER", "DLQ", "CANCEL", "PARTITION_DRIFT", "STALE"}
+Failures == {"ORDER", "DLQ", "CANCEL", "CANCEL_DLQ", "PARTITION_DRIFT", "STALE"}
 Protected == protection = "HEALTHY"
 
 KafkaMaxSeq ==
@@ -356,7 +356,8 @@ CancelAndRelease(u) ==
        IN /\ dbState' = [dbState EXCEPT ![u] = "RELEASED"]
           /\ dbActiveSlot' = [dbActiveSlot EXCEPT ![s] = 0]
           /\ releasedOids' = releasedOids \cup {oid}
-          /\ IF slotOwner[s] = u /\ redisOid[u] = oid THEN
+          /\ IF slotOwner[s] = u /\ redisOid[u] = oid
+                /\ redisSlot[u] = s /\ redisVer[u] = dbVer[u] THEN
                  /\ slotOwner' = [slotOwner EXCEPT ![s] = "NONE"]
                  /\ reclaimed' = reclaimed \cup {s}
                  /\ stock' = stock + 1

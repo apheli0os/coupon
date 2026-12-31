@@ -1,6 +1,9 @@
 package com.mall.seckill.consumer;
 
+import com.mall.common.R;
 import com.mall.common.message.SeckillOrderMessage;
+import com.mall.seckill.feign.OrderFeignClient;
+import org.junit.jupiter.api.BeforeEach;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.seckill.service.KafkaDurableMetrics;
 import com.mall.seckill.service.SeckillSoldOutGate;
@@ -10,6 +13,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -21,8 +25,34 @@ class KafkaDurableCancelConsumerTest {
     private final SeckillSoldOutGate gate = mock(SeckillSoldOutGate.class);
     private final SkuSales skus = mock(SkuSales.class);
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+    private final OrderFeignClient orders = mock();
     private final KafkaDurableCancelConsumer consumer = new KafkaDurableCancelConsumer(
-            store, gate, new KafkaDurableMetrics(registry), skus);
+            store, gate, new KafkaDurableMetrics(registry), skus, orders);
+
+    @BeforeEach
+    void setUp() {
+        when(orders.stockReturned(any())).thenReturn(R.ok(true));
+    }
+
+    @Test
+    void lostConfirmationReplaysReturnWithoutAnotherCredit() {
+        var event = cancel();
+        when(store.release(42, 3, 77, "k", "o", 1, 1, 2, "ORDER_CANCELLED"))
+                .thenReturn("RELEASED", "ALREADY_RELEASED");
+        when(orders.stockReturned(event)).thenReturn(R.ok(false), R.ok(true));
+        assertThrows(IllegalStateException.class, () -> consumer.onCancel(event));
+        consumer.onCancel(event);
+        verify(orders, times(2)).stockReturned(event);
+        verify(gate).clear(42L);
+        verifyNoInteractions(skus);
+    }
+
+    @Test
+    void unknownAllocationNeverConfirmsTheReturn() {
+        when(store.release(42, 3, 77, "k", "o", 1, 1, 2, "ORDER_CANCELLED")).thenReturn("MISSING");
+        assertThrows(IllegalStateException.class, () -> consumer.onCancel(cancel()));
+        verifyNoInteractions(orders, skus);
+    }
 
     private SeckillOrderMessage cancel() {
         var event = new SeckillOrderMessage();

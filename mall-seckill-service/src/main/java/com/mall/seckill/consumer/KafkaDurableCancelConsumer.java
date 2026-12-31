@@ -4,6 +4,7 @@ import com.mall.common.constants.CommonConstant;
 import com.mall.common.message.SeckillOrderMessage;
 import com.mall.common.seckill.KafkaDurablePartitioning;
 import com.mall.common.seckill.KafkaDurableReservationStore;
+import com.mall.seckill.feign.OrderFeignClient;
 import com.mall.seckill.service.KafkaDurableMetrics;
 import com.mall.seckill.service.SeckillSoldOutGate;
 import com.mall.seckill.service.SkuSales;
@@ -22,6 +23,7 @@ public class KafkaDurableCancelConsumer {
     private final SeckillSoldOutGate soldOutGate;
     private final KafkaDurableMetrics metrics;
     private final SkuSales skus;
+    private final OrderFeignClient orders;
     @Value("${mall.seckill.kafka-durable.activity-partitions:1}")
     private int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
 
@@ -78,6 +80,11 @@ public class KafkaDurableCancelConsumer {
         } else if (!"ALREADY_RELEASED".equals(outcome)) {
             metrics.record("release_unconfirmed");
             throw new IllegalStateException("Unconfirmed Kafka durable cancellation " + outcome);
+        }
+        var confirmed = orders.stockReturned(message);
+        if (confirmed == null || !confirmed.isSuccess() || !Boolean.TRUE.equals(confirmed.getData())) {
+            metrics.record("release_unconfirmed");
+            throw new IllegalStateException("Unconfirmed order stock return");
         }
     }
 }

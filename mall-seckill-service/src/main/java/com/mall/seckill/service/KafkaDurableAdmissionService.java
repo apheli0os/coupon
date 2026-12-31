@@ -864,6 +864,10 @@ public class KafkaDurableAdmissionService {
         maxSeenSeq.putIfAbsent(activityId, new AtomicLong(0L));
     }
 
+    public boolean coversAcceptedAllocations(long activityId, long sequence) {
+        return sequence >= 0 && sequence >= resolveAuthoritativeMinSeq(activityId);
+    }
+
     private long resolveAuthoritativeMinSeq(long activityId) {
         long kafkaSeq = Math.max(0L, fenceArbiter.syncAndGetMaxSeq(activityId));
         AtomicLong tracked = maxSeenSeq.get(activityId);

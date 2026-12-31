@@ -50,6 +50,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -103,6 +104,15 @@ class KafkaDurableAdmissionServiceTest {
         when(orderFeignClient.findKafkaDurableReceipt(anyLong(), anyLong(), anyString())).thenReturn(R.ok(null));
 
         service = createService(arbiter);
+    }
+
+    @Test
+    void closingCoversEveryAcceptedSequenceEvenAfterALocalRestart() {
+        when(orderFeignClient.kafkaDurableRecordCount(42L)).thenReturn(R.ok(2));
+        assertFalse(service.coversAcceptedAllocations(42, 1));
+        kafkaFenceSeq.set(5L);
+        assertFalse(service.coversAcceptedAllocations(42, 4));
+        assertTrue(service.coversAcceptedAllocations(42, 5));
     }
 
     private KafkaDurableAdmissionService createService(FenceArbiter customArbiter) {

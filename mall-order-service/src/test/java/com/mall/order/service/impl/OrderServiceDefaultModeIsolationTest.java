@@ -21,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.SQLException;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -39,6 +40,7 @@ class OrderServiceDefaultModeIsolationTest {
     private AdmissionFeignClient admissions;
     private KafkaDurableRecordMapper kafkaDurableRecords;
     private OrderServiceImpl service;
+    private KafkaTemplate<String, Object> publisher;
 
     @BeforeEach
     @SuppressWarnings("unchecked")
@@ -57,6 +59,7 @@ class OrderServiceDefaultModeIsolationTest {
             return cb.doInTransaction(null);
         });
 
+        publisher = mock(KafkaTemplate.class);
         service = new OrderServiceImpl(
                 orderMapper,
                 mock(StringRedisTemplate.class),
@@ -69,7 +72,22 @@ class OrderServiceDefaultModeIsolationTest {
                 admissions,
                 mock(LocalPayments.class),
                 kafkaDurableRecords,
-                mock(KafkaTemplate.class));
+                publisher);
+    }
+
+    @Test
+    void brokerAcknowledgementDoesNotConfirmStockReturn() {
+        var original = order("cancel", 42, 11, SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET);
+        original.setStatus(2);
+        var record = new KafkaDurableRecordMapper.DurableRecord("cancel", 11, 42, "key", 1, 1, 1, 1, 0,
+                "signature", "RELEASED", 0, 1L, null);
+        org.mockito.Mockito.doReturn(record).when(kafkaDurableRecords).findByOrderId("cancel");
+        org.mockito.Mockito.doReturn(0).when(kafkaDurableRecords).markReleased("cancel", 42);
+        when(publisher.send(anyString(), anyString(), any(SeckillOrderMessage.class)))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        service.restoreStockForCancelledOrder(original);
+        verify(publisher).send(anyString(), anyString(), any(SeckillOrderMessage.class));
+        verifyNoInteractions(orderMapper);
     }
 
     private static SeckillOrder order(String id, long userId, long activityId, int bucket) {

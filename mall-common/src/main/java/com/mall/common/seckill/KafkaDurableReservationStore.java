@@ -84,7 +84,7 @@ public class KafkaDurableReservationStore {
 
     public record ReservationBatch(ActivityMeta meta, List<ReservationSnapshot> snapshots) { }
 
-    public record CloseResult(String status, int remaining) { }
+    public record CloseResult(String status, int remaining, long sequence) { }
 
     private static final long DEFAULT_PENDING_MILLIS = Duration.ofSeconds(15).toMillis();
 
@@ -166,12 +166,15 @@ public class KafkaDurableReservationStore {
         keys.add(RedisKey.seckillKafkaDurableDue(activityId));
         keys.add(RedisKey.seckillKafkaDurableQuarantine(activityId));
         keys.add(RedisKey.seckillKafkaDurableMeta(activityId));
+        keys.add(RedisKey.seckillKafkaDurableSeq(activityId));
+        keys.add(RedisKey.seckillKafkaDurableSlotOwners(activityId));
         List<String> res = lua.executeStrings(LuaScriptExecutor.SCRIPT_SECKILL_KAFKA_DURABLE, keys,
                 "close", RedisKey.SECKILL_STOCK_BUCKETS, Math.max(1L, ttl.toSeconds()));
         if (res.size() < 2) {
-            return new CloseResult("ERR", 0);
+            return new CloseResult("ERR", 0, -1);
         }
-        return new CloseResult(res.get(0), Integer.parseInt(res.get(1)));
+        return new CloseResult(res.get(0), Integer.parseInt(res.get(1)),
+                res.size() == 3 ? Long.parseLong(res.get(2)) : -1);
     }
 
     public ReserveResult reserve(

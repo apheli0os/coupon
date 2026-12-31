@@ -106,6 +106,44 @@ class KafkaDurableOrderTransactionTest {
         database.close();
     }
 
+    @Test
+    void closingNeedsEveryAllocationAndTheActualOutstandingCount() {
+        assertTrue(service.readyToClose(42, 0, 0));
+        listener.accept(records(2, 2));
+        assertTrue(service.readyToClose(42, 2, 2));
+        assertFalse(service.readyToClose(42, 1, 1));
+        assertFalse(service.readyToClose(42, 3, 2));
+        assertFalse(service.readyToClose(42, 2, 1));
+        var jdbc = database.jdbc();
+        jdbc.update("UPDATE seckill_order SET status=1 WHERE user_id=1");
+        jdbc.update("UPDATE seckill_order SET status=3 WHERE user_id=2");
+        assertTrue(service.readyToClose(42, 2, 2));
+        assertFalse(service.readyToClose(42, 0, 0));
+        jdbc.update("UPDATE seckill_kafka_durable_record SET allocation_seq=2 WHERE user_id=1");
+        assertFalse(service.readyToClose(42, 2, 2));
+        jdbc.update("UPDATE seckill_kafka_durable_record SET allocation_seq=1, state='QUARANTINED' WHERE user_id=1");
+        assertFalse(service.readyToClose(42, 2, 2));
+    }
+
+    @Test
+    void returnConfirmationRequiresOriginalReleasedAllocationAndCancelledOrder() {
+        var rows = records(1, 1);
+        listener.accept(rows);
+        var event = rows.get(0).value();
+        assertFalse(service.confirmStockReturn(event));
+        service.markReleasedOnCancel("o-1", 1);
+        assertFalse(service.confirmStockReturn(event));
+        database.jdbc().update("UPDATE seckill_order SET status=2 WHERE user_id=1");
+        assertTrue(service.readyToClose(42, 1, 1));
+        var stale = event.copy();
+        stale.setAllocationVersion(2);
+        assertFalse(service.confirmStockReturn(stale));
+        assertFalse(service.readyToClose(42, 1, 0));
+        assertTrue(service.confirmStockReturn(event));
+        assertTrue(service.confirmStockReturn(event));
+        assertTrue(service.readyToClose(42, 1, 0));
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {1, 4, 16})
     void commitsOncePerContiguousActivity(int length) {

@@ -754,6 +754,7 @@
       "OrderReadinessDrain"
     ],
     "order/controller/OrderController.java": [
+      "KafkaDurableClose",
       "LocalChannelPayment",
       "OptionalCouponCheckout"
     ],
