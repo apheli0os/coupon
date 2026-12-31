@@ -5,6 +5,7 @@ import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,6 +20,7 @@ import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 @Component
 @Profile("redis-wallet-trial")
@@ -31,6 +33,7 @@ final class RedisWalletKafka {
     private final Counter failed;
     private final Counter fetched;
     private final Counter invalid;
+    private final Timer acknowledgement;
 
     RedisWalletKafka(KafkaTemplate<String, Object> producer, ObjectProvider<RedisCouponWallet> wallets, MeterRegistry meters) {
         this.producer = producer;
@@ -39,10 +42,11 @@ final class RedisWalletKafka {
         failed = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_deferred");
         fetched = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_fetched");
         invalid = meters.counter("mall.coupon.redis.wallet", "operation", "kafka_invalid");
+        acknowledgement = meters.timer("mall.coupon.redis.wallet.stage", "phase", "kafka_ack");
     }
 
     @Bean
-    static NewTopic redisWalletTopic(@Value("${mall.kafka.topic.partitions:8}") int partitions,
+    static NewTopic redisWalletTopic(@Value("${mall.coupon.redis-wallet.partitions:${mall.kafka.topic.partitions:8}}") int partitions,
                                      @Value("${mall.kafka.topic.replicas:1}") int replicas) {
         return TopicBuilder.name(TOPIC).partitions(partitions).replicas(replicas).build();
     }
@@ -51,10 +55,12 @@ final class RedisWalletKafka {
         for (int index = 0; index < grants.size(); index++) {
             var grant = grants.get(index);
             var task = new RedisWalletTask(template.getId(), grant.buyer(), grant.key(), grant.id());
+            long started = System.nanoTime();
             try {
                 producer.send(TOPIC, Long.toString(grant.buyer()), task).whenComplete((result, failure) -> {
                     if (failure == null) {
                         sent.increment();
+                        acknowledgement.record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
                     } else {
                         failed.increment();
                     }

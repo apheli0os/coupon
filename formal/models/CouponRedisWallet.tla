@@ -155,6 +155,12 @@ CommitIsPermanent == [][
   /\ ((~trusted \/ phase # "open") => ids' = ids)
 ]_vars
 
+PartitionHandoff == [][
+  enqueued' # enqueued =>
+    /\ UNCHANGED <<ids, state, remaining, phase, trusted>>
+    /\ \A k \in enqueued' \ enqueued : state[k] \in Queued /\ ids[k] # 0
+]_vars
+
 RecoveryRespectsTime == [][
   \A k \in Keys : Recover(k) => state[k] \in {"due", "elapsedDue"}
 ]_vars

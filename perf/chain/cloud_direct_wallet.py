@@ -36,9 +36,12 @@ SCHEDULE_PLAN = (('warmup', 100, 15), ('probe', 4000, 30))
 KAFKA_ARMS = {
     'component-wallet-kafka': ('redis24', 'kafka24'),
     'component-wallet-kafka-reverse': ('kafka24', 'redis24'),
+    'component-wallet-fanout': ('kafka24', 'kafka2p'),
+    'component-wallet-fanout-reverse': ('kafka2p', 'kafka24'),
 }
-REDIS_ARMS = ('redis', 'redis24', 'explore24', 'kafka24')
-WAKE_24 = ('redis24', 'explore24', 'kafka24')
+QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2}
+WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
+REDIS_ARMS = ('redis', *WAKE_24)
 QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
                  'kafka_replayed_or_stale', 'kafka_unresolved')
 REDIS_SCALE_ARMS = {
@@ -529,8 +532,9 @@ class WalletTrial(issuer.ThreadExperiment):
             if self.direct:
                 trial = 'redis-wallet-trial' if self.redis_wallet else 'direct-wallet-trial'
                 options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,' + trial
-                if self.data['arm'] == 'kafka24':
+                if self.data['arm'] in QUEUE_PARTITIONS:
                     options.append('--mall.coupon.redis-wallet.kafka=true')
+                    options.append('--mall.coupon.redis-wallet.partitions=' + str(QUEUE_PARTITIONS[self.data['arm']]))
             if self.collected:
                 options.append('--mall.coupon.issue.collect-first=true')
         return options
@@ -678,7 +682,7 @@ class WalletTrial(issuer.ThreadExperiment):
                     if token is not None}
         require(set(expected) == {issuer.REVOCATION_FIRST + j for j in range(16) if j % 4 in (0, 3)},
                 'Revoked token was accepted or active buyer was rejected')
-        if self.data['arm'] == 'kafka24':
+        if self.data['arm'] in QUEUE_PARTITIONS:
             self.drain_redis_wallet(identity(revoked['template']))
             self.data['queue_assignment'] = lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'),
                                                             'coupon-wallet-grant-v1-group')
@@ -699,6 +703,8 @@ class WalletTrial(issuer.ThreadExperiment):
         self.save()
         before, timers, queries, _, _ = self.metrics()
         row['admission_before'] = self.admission
+        threads = {name: profile.scheduler(self.pids[name]) for name in ('coupon', '1', '2', '3')
+                   if name in self.pids and os.environ.get('SUITE') in KAFKA_ARMS}
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
         if self.steady:
             driver = json.loads(self.issue_traffic(row, first, rate, seconds))
@@ -708,6 +714,9 @@ class WalletTrial(issuer.ThreadExperiment):
             driver = self.invoke(first, rate, seconds)
         row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
+        if threads:
+            row['thread_time'] = {name: profile.schedule_delta(start, profile.scheduler(self.pids[name]))
+                                  for name, start in threads.items()}
         recipients = summarize(row, driver, first)
         if self.ceiling or self.redis_scale:
             row['client_connections'] = connection_summary(row['writes'], index)
@@ -731,7 +740,7 @@ class WalletTrial(issuer.ThreadExperiment):
         row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_measurements(row, self.direct, self.redis_wallet)
         if os.environ.get('SUITE') in KAFKA_ARMS:
-            verify_queue(row, self.data['arm'] == 'kafka24')
+            verify_queue(row, self.data['arm'] in QUEUE_PARTITIONS)
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -875,9 +884,9 @@ def verify_arm(data, arm):
         verify_measurements(row, arm != 'async', arm in REDIS_ARMS)
         if os.environ.get('SUITE') in KAFKA_ARMS:
             require('redispatches' in row['delta'], 'Missing cohort async dispatch evidence')
-            if arm == 'kafka24':
-                require(data['queue_assignment'] == [4, 4], 'Missing Kafka delivery consumers')
-            verify_queue(row, arm == 'kafka24')
+            if arm in QUEUE_PARTITIONS:
+                require(data['queue_assignment'] == [QUEUE_PARTITIONS[arm] // 2] * 2, 'Unexpected delivery partition assignment')
+            verify_queue(row, arm in QUEUE_PARTITIONS)
             complete = row['planned'] == row['launched'] and not row['stop'] and not row['failures']
             observed = sum(t['delivered'] for t in row['timeline'][:row['seconds']])
             require(0 <= row['initial_in_window'] <= row['launched']

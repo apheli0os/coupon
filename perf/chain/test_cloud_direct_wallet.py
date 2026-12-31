@@ -60,6 +60,8 @@ class DirectWalletTest(unittest.TestCase):
         for suite, arms in [('component-redis-scale', ('redis', 'direct')),
                             ('component-wallet-kafka', ('redis24', 'kafka24')),
                             ('component-wallet-kafka-reverse', ('kafka24', 'redis24')),
+                            ('component-wallet-fanout', ('kafka24', 'kafka2p')),
+                            ('component-wallet-fanout-reverse', ('kafka2p', 'kafka24')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
                             ('component-redis-width', ('redis24', 'redis')),
                             ('component-redis-width-reverse', ('redis', 'redis24'))]:
@@ -82,14 +84,15 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
                     self.assertEqual(10000, runner.data['issuer_target'])
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24') else '8')
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p') else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
-                    self.assertEqual(arm == 'kafka24', switch in options)
-                    if arm == 'kafka24':
+                    self.assertEqual(arm in ('kafka24', 'kafka2p'), switch in options)
+                    if arm in ('kafka24', 'kafka2p'):
                         options.remove(switch)
+                        options.remove('--mall.coupon.redis-wallet.partitions=' + ('2' if arm == 'kafka2p' else '8'))
                     profiles.append([option for option in options if option != wake])
-                if 'redis24' in arms:
+                if 'redis24' in arms or 'kafka2p' in arms:
                     self.assertEqual(*profiles)
 
     def test_redis_conservation_links_grants_wallets_and_reply_ids(self):

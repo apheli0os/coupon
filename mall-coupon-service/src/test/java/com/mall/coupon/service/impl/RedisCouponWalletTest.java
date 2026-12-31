@@ -374,6 +374,7 @@ class RedisCouponWalletTest {
         order.verify(grants).acknowledge(template, List.of(a, b));
         verifyNoMoreInteractions(rows);
         assertEquals(2, metric("kafka_sent"));
+        assertEquals(2, meters.get("mall.coupon.redis.wallet.stage").tag("phase", "kafka_ack").timer().count());
         assertEquals(6, metric("kafka_fetched"));
         assertEquals(4, metric("kafka_replayed_or_stale"));
         verify(templates).findReadOnly(51);
