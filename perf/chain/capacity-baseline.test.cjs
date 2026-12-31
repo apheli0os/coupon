@@ -8,9 +8,9 @@ const path = require.resolve('./capacity.cjs');
 const localRequire = createRequire(path);
 const fixture = { exports: {} };
 compileFunction(readFileSync(path, 'utf8'), ['require', 'module', 'process'], { filename: path })(
-  name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture' } : localRequire(name),
+  name => name === 'node:fs' ? { readFileSync: () => 'BENCH_JWT_SECRET=fixture\nBENCH_DB_PASSWORD=fixture-password' } : localRequire(name),
   fixture, { env: {}, argv: [] });
-const { readSmokeTimingBaseline, baselineFailure, runSmoke, metricsEndpoint } = fixture.exports;
+const { readSmokeTimingBaseline, baselineFailure, runSmoke, metricsEndpoint, prepareSmokeCountQuery } = fixture.exports;
 
 test('hosted smoke selects free loopback ports while monitored runs retain the scrape target', async () => {
   const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', BENCH_METRICS_BIND: '0.0.0.0' };
@@ -141,13 +141,72 @@ test('CI rejects a missing measured stage, partial success, and reuse of the col
   }
 });
 
+const hostedCompose = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', BENCH_MYSQL_IN_COMPOSE: '1' };
+const smokeEnv = { ...hostedCompose, BENCH_CI_PORT_PREFIX: '22' };
+const serverUuid = '11111111-2222-3333-4444-555555555555';
+
 test('only hosted compose smoke uses an assigned benchmark port block', () => {
   const { chainPorts } = require('./chain-ports.cjs');
-  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', BENCH_MYSQL_IN_COMPOSE: '1' };
-  assert.deepEqual(chainPorts({}), { gateway: 33180, seckill: 33182, order: 33183 });
-  assert.deepEqual(chainPorts({ ...hosted, BENCH_CI_PORT_PREFIX: '22' }), { gateway: 22180, seckill: 22182, order: 22183 });
+  assert.deepEqual(chainPorts({}), { gateway: 33180, seckill: 33182, order: 33183, mysql: 33406 });
+  assert.deepEqual(chainPorts(smokeEnv), { gateway: 22180, seckill: 22182, order: 22183, mysql: 22406 });
+  for (const prefix of ['20', '29']) {
+    assert.equal(chainPorts({ ...hostedCompose, BENCH_CI_PORT_PREFIX: prefix }).mysql, Number(prefix) * 1000 + 406);
+  }
   assert.throws(() => chainPorts({ BENCH_CI_PORT_PREFIX: '22' }));
   for (const prefix of ['33', '11', '223', '-1', '26\n', '127.0.0.1:20']) {
-    assert.throws(() => chainPorts({ ...hosted, BENCH_CI_PORT_PREFIX: prefix }));
+    assert.throws(() => chainPorts({ ...hostedCompose, BENCH_CI_PORT_PREFIX: prefix }));
+  }
+});
+
+test('verified hosted smoke counts through the mapped TCP socket without a cutoff fallback', async () => {
+  const container = [], host = [];
+  const sql = 'SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=21';
+  let at = 1000;
+  const count = await prepareSmokeCountQuery(true, smokeEnv, async statement => {
+    container.push(statement);
+    return serverUuid;
+  }, async (command, args, options) => {
+    host.push(args.at(-1));
+    assert.equal(command, 'mysql');
+    assert.deepEqual(args.slice(0, 4), ['--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--port=22406']);
+    assert.equal(options.env.MYSQL_PWD, 'fixture-password');
+    assert.equal(args.some(arg => arg.includes('fixture-password')), false);
+    if (args.at(-1) === 'SELECT @@server_uuid') return { stdout: serverUuid + '\n' };
+    if (host.length > 2) throw new Error('private connection details');
+    at += 251;
+    return { stdout: '1\n' };
+  });
+  const { readCutoff } = require('./capacity-observation.cjs');
+  const { values } = await readCutoff(0, 1000, new AbortController().signal, () => count(sql), {}, () => at);
+  assert.equal(values.commit.rows, 1);
+  assert.equal(values.commit.sent_after_start_ms, 1000);
+  assert.equal(values.commit.returned_after_start_ms, 1251);
+  assert.equal(values.commit.within_cutoff_tolerance, false);
+  assert.deepEqual(host, ['SELECT @@server_uuid', sql]);
+  await assert.rejects(count(sql), { message: 'Hosted smoke MySQL count query failed' });
+  assert.deepEqual(host, ['SELECT @@server_uuid', sql, sql]);
+  assert.deepEqual(container, ['SELECT @@server_uuid']);
+});
+
+test('smoke requires two matching valid server identities and otherwise keeps existing routing rules', async () => {
+  const original = async () => '0';
+  for (const [smoke, env] of [[false, smokeEnv], [true, hostedCompose], [true, {}]]) {
+    assert.equal(await prepareSmokeCountQuery(smoke, env, original, assert.fail), original);
+  }
+  for (const key of Object.keys(hostedCompose)) {
+    await assert.rejects(prepareSmokeCountQuery(true, { ...smokeEnv, [key]: undefined }, assert.fail, assert.fail),
+      { message: 'Unexpected smoke port settings' });
+  }
+  for (const [containerUuid, hostUuid] of [[serverUuid, serverUuid.replace(/^1/, '2')], ['bad', 'bad'], [serverUuid, null]]) {
+    const calls = [];
+    await assert.rejects(prepareSmokeCountQuery(true, smokeEnv, async sql => {
+      calls.push(sql);
+      return containerUuid;
+    }, async (_command, args) => {
+      calls.push(args.at(-1));
+      if (hostUuid === null) throw new Error('private connection details');
+      return { stdout: hostUuid };
+    }), { message: hostUuid === null ? 'Smoke MySQL server identity probe failed' : 'Smoke MySQL server identity mismatch' });
+    assert.deepEqual(calls, ['SELECT @@server_uuid', 'SELECT @@server_uuid']);
   }
 });

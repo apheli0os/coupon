@@ -7,7 +7,8 @@ from cloud_checkout import require
 
 
 LISTEN = ('component-wallet-listen', 'component-wallet-listen-reverse')
-SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse', *LISTEN)
+TARGET = ('component-wallet-target', 'component-wallet-target-reverse')
+SUITES = ('component-wallet-intake', 'component-wallet-intake-reverse', *LISTEN, *TARGET)
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
 <configuration version="2.0" label="Wallet commits" description="Per-grant post-commit marks" provider="checkout">
   <event name="mall.WalletCommitted">

@@ -41,6 +41,8 @@ KAFKA_ARMS = {
     'component-wallet-fanout-reverse': ('kafka2p', 'kafka24'),
     'component-wallet-intake': ('intake2p', 'kafka2p'),
     'component-wallet-intake-reverse': ('kafka2p', 'intake2p'),
+    'component-wallet-target': ('intake2p', 'kafka2p'),
+    'component-wallet-target-reverse': ('kafka2p', 'intake2p'),
     'component-wallet-listen': ('kafka2p', 'listen2p'),
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
@@ -91,8 +93,11 @@ def wallet_plan(steady, ceiling):
     if suite in KAFKA_ARMS:
         require(not steady and not ceiling and selected_arms() == KAFKA_ARMS[suite], 'Unexpected Kafka comparison')
         if suite in commit_clock.SUITES:
-            return (('warmup', 10, 30), ('ready', 100, 15), *REDIS_SCALE_PLAN[1:6],
-                    ('steady', 4000, 60), *REDIS_SCALE_PLAN[6:])
+            startup = (('warmup', 10, 30), ('ready', 100, 15))
+            target = (('probe', 4000, 30), ('steady', 4000, 60))
+            if suite in commit_clock.TARGET:
+                return (*startup, *target)
+            return (*startup, *REDIS_SCALE_PLAN[1:5], *target, *REDIS_SCALE_PLAN[6:])
         return REDIS_SCALE_PLAN
     if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
@@ -759,6 +764,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_KAFKA_PAIR'] = 'true'
             if os.environ['SUITE'] in commit_clock.SUITES:
                 env['WALLET_COMMIT_CLOCK'] = 'true'
+            if os.environ['SUITE'] in commit_clock.TARGET:
+                env['WALLET_FIXED_TARGET'] = '4000'
             if self.data['arm'] == 'intake2p':
                 env['WALLET_INTAKE_ONLY'] = 'true'
         if self.redis_scale:
@@ -1188,7 +1195,10 @@ def compare(arms):
             for a in arms}
         if 'intake2p' in order:
             report['rate_clocks'] = {a['arm']: a['receipt_clock'] for a in arms}
-            report['passed'] = None
+            if suite in commit_clock.TARGET:
+                report['target_qualified'] = {a['arm']: a['passed'] for a in arms}
+            else:
+                report['passed'] = None
     return report
 
 
@@ -1204,6 +1214,9 @@ def main(action):
                 require(report['observation_complete'], 'Exploration did not reach the end of its window')
             else:
                 print('Highest qualified inputs', json.dumps(report['highest_qualified_rate']), flush=True)
+                if os.environ['SUITE'] in commit_clock.TARGET:
+                    print('Fixed 4000/s probe and steady', json.dumps(report['target_qualified']), flush=True)
+                    require(report['passed'], 'Both arms must qualify for the 30 s and 60 s target windows')
                 require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')
             for stages in report['arms'].values():
                 require(all(not row['failures'] and not row.get('pending_grants') and not row['durable_without_response']

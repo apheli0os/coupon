@@ -154,6 +154,28 @@ test('only measured Kafka cohorts use the automatic collector and observe high r
   assert.throws(() => cohort(['800000000', '100', '15'], env), /invalid_redis_wallet_cohort/);
 });
 
+test('fixed Kafka diagnosis requires the measured profile and separate complete cohorts in order', async () => {
+  const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_COMMIT_CLOCK: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_FIXED_TARGET: '4000' };
+  const steps = ['800000000 10 30', '800300000 100 15', '800600000 4000 30', '800900000 4000 60'];
+  const seen = [];
+  const run = async args => {
+    seen.push(args.join(' '));
+    return { writes: {}, failures: {} };
+  };
+  await runRedisScaleSession(steps, noWait, env, run, () => 0);
+  assert.deepEqual(seen, steps);
+  await assert.rejects(runRedisScaleSession([steps[3]], noWait, env, run, () => 0), /unexpected_cohort_order/);
+  for (const invalid of [{ WALLET_COMMIT_CLOCK: undefined }, { WALLET_FIXED_TARGET: '6000' },
+    { WALLET_KAFKA_PAIR: undefined }]) {
+    assert.throws(() => cohort(steps[2].split(' '), { ...env, ...invalid }), /invalid_clock_profile/);
+  }
+  for (const line of ['800600000 600 30', '800600000 4000 60', '801200000 6000 30']) {
+    assert.throws(() => cohort(line.split(' '), env), /invalid_redis_wallet_cohort/);
+  }
+});
+
 test('Redis scale measure uses buffer storage, gc, diagnostics, directOptions, tailSpinMs and delivered without burst paths', async () => {
   const base = { GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true' };
   const cases = [

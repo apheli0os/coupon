@@ -264,6 +264,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-fanout-reverse', ('kafka2p', 'kafka24')),
                             ('component-wallet-intake', ('intake2p', 'kafka2p')),
                             ('component-wallet-intake-reverse', ('kafka2p', 'intake2p')),
+                            ('component-wallet-target', ('intake2p', 'kafka2p')),
+                            ('component-wallet-target-reverse', ('kafka2p', 'intake2p')),
                             ('component-wallet-listen', ('kafka2p', 'listen2p')),
                             ('component-wallet-listen-reverse', ('listen2p', 'kafka2p')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
@@ -272,12 +274,17 @@ class DirectWalletTest(unittest.TestCase):
             with patch.dict(trial.os.environ, SUITE=suite), ExitStack() as stack:
                 self.assertEqual(arms, trial.selected_arms())
                 plan = trial.wallet_plan(False, False)
-                if suite in trial.commit_clock.SUITES:
+                fixed = suite in trial.commit_clock.TARGET
+                if fixed:
+                    self.assertEqual((('warmup', 10, 30), ('ready', 100, 15),
+                                      ('probe', 4000, 30), ('steady', 4000, 60)), plan)
+                elif suite in trial.commit_clock.SUITES:
                     self.assertEqual((('warmup', 10, 30), ('ready', 100, 15)), plan[:2])
                     self.assertEqual((('probe', 4000, 30), ('steady', 4000, 60)), plan[6:8])
                     plan = plan[1:7] + plan[8:]
-                self.assertEqual([100, 600, 1000, 2000, 3000, 4000, 6000, 8000, 10000], [r for _, r, _ in plan])
-                self.assertEqual([15] + [30] * 7 + [15], [s for _, _, s in plan])
+                if not fixed:
+                    self.assertEqual([100, 600, 1000, 2000, 3000, 4000, 6000, 8000, 10000], [r for _, r, _ in plan])
+                    self.assertEqual([15] + [30] * 7 + [15], [s for _, _, s in plan])
                 self.assertTrue(all(rate * seconds < trial.claims.SLOT_STRIDE for _, rate, seconds in plan))
                 with patch.dict(trial.os.environ, GITHUB_EVENT_NAME='pull_request'), self.assertRaises(RuntimeError):
                     trial.wallet_plan(False, False)
@@ -290,7 +297,8 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('true', env['WALLET_REDIS_PAIR'])
                     self.assertEqual('workflow_dispatch', env['GITHUB_EVENT_NAME'])
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
-                    self.assertEqual(10000, runner.data['issuer_target'])
+                    self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
+                    self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(arm == 'intake2p', env.get('WALLET_INTAKE_ONLY') == 'true')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p', 'intake2p', 'listen2p') else '8')

@@ -58,12 +58,17 @@ const redisScalePlan = [
   [4000, 30], [6000, 30], [8000, 30], [10000, 15]
 ];
 const clockPlan = [[10, 30], ...redisScalePlan.slice(0, 6), [4000, 60], ...redisScalePlan.slice(6)];
+const targetPlan = [[10, 30], [100, 15], [4000, 30], [4000, 60]];
 
 function selectedPlan(env) {
+  if (env.WALLET_FIXED_TARGET !== undefined &&
+      (env.WALLET_FIXED_TARGET !== '4000' || env.WALLET_COMMIT_CLOCK !== 'true')) {
+    throw new Error('invalid_clock_profile');
+  }
   if (env.WALLET_COMMIT_CLOCK === 'true') {
     if (env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_ARM !== 'redis' || env.WALLET_SCHEDULE !== undefined
         || !redisScaleAllowed(env)) throw new Error('invalid_clock_profile');
-    return clockPlan;
+    return env.WALLET_FIXED_TARGET ? targetPlan : clockPlan;
   }
   return env.WALLET_SCHEDULE ? schedulePlan : redisScalePlan;
 }
