@@ -338,7 +338,12 @@ class RedisCouponWalletTest {
     void kafkaQueuesOriginalGrantsOnlyAndBatchesDeliveryWithoutLedgerOrWalletReads() {
         KafkaTemplate<String, Object> producer = mock();
         ObjectProvider<RedisCouponWallet> provider = mock();
-        var wallet = new RedisCouponWallet(mock(), grants, rows, signals, meters);
+        var templates = mock(com.mall.coupon.mapper.CouponTemplateMapper.class);
+        template.setRedisIssueEpoch("epoch");
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ACTIVE);
+        when(templates.findReadOnly(51)).thenReturn(template);
+        var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
+        when(signals.getIfAvailable()).thenReturn(new CouponDeliverySignals(meters));
         when(provider.getObject()).thenReturn(wallet);
         var kafka = new RedisWalletKafka(producer, provider, meters);
         wallet.configureKafka(kafka);
@@ -371,6 +376,33 @@ class RedisCouponWalletTest {
         assertEquals(2, metric("kafka_sent"));
         assertEquals(6, metric("kafka_fetched"));
         assertEquals(4, metric("kafka_replayed_or_stale"));
+        verify(templates).findReadOnly(51);
+        when(grants.lookup(template, 1, "a")).thenReturn("101:1");
+        assertEquals(CouponClaimReceipt.of(101, true), wallet.lookup(template, 1, "a"));
+        verifyNoMoreInteractions(rows);
+        when(grants.lookup(template, 1, "other")).thenReturn("101:1");
+        when(grants.grant(1, "other", "101:1")).thenReturn(live(1, "other", 101));
+        assertEquals(CouponClaimReceipt.of(101, false), wallet.lookup(template, 1, "other"));
+        verify(rows).lookup(template, 1, "other");
+    }
+
+    @Test
+    void cacheOnlyActiveTrialTemplatesAndKeepClosedGrantsOnTheirOriginalPath() {
+        var templates = mock(com.mall.coupon.mapper.CouponTemplateMapper.class);
+        var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
+        when(templates.findReadOnly(51)).thenReturn(template);
+        assertNull(wallet.forClaim(51));
+        template.setRedisIssueEpoch("e");
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_DRAFT);
+        assertEquals(template, wallet.forClaim(51));
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ACTIVE);
+        assertEquals(template, wallet.forClaim(51));
+        assertEquals(template, wallet.forClaim(51));
+        verify(templates, times(3)).findReadOnly(51);
+        wallet.close(template);
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ENDED);
+        assertEquals(template, wallet.forClaim(51));
+        verify(templates, times(4)).findReadOnly(51);
     }
 
     @Test
@@ -404,7 +436,7 @@ class RedisCouponWalletTest {
         when(provider.getObject()).thenReturn(wallet);
         var kafka = new RedisWalletKafka(mock(), provider, meters);
         var valid = new RedisWalletTask(51, 1, "a", 101);
-        when(wallet.selected(51)).thenReturn(template);
+        when(wallet.forClaim(51)).thenReturn(template);
         kafka.onTasks(List.of(new RedisWalletTask(99, 2, "b", 102), new RedisWalletTask(51, 1, "", 103), valid));
         verify(wallet).consume(template, List.of(valid));
         assertEquals(2, metric("kafka_invalid"));

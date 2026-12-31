@@ -66,7 +66,7 @@ public class CouponIssueRequests {
         validate(template, key);
         long buyer = UserContext.getRequired();
         var redis = batcher.redisWallet();
-        var selected = redis == null ? null : redis.selected(template);
+        var selected = redis == null ? null : redis.forClaim(template);
         if (selected != null) {
             return redis.lookup(selected, buyer, key);
         }

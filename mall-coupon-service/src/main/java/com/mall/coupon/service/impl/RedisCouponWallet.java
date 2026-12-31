@@ -1,10 +1,13 @@
 package com.mall.coupon.service.impl;
 
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
 import com.mall.common.ResultCode;
 import com.mall.common.exception.BizException;
 import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.message.RedisWalletTask;
 import com.mall.coupon.domain.entity.CouponTemplate;
+import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.model.CouponIssue;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.mapper.CouponTemplateMapper;
@@ -25,6 +28,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -45,6 +49,8 @@ public final class RedisCouponWallet {
     private final RedisCouponWalletRows rows;
     private final ObjectProvider<CouponDeliverySignals> signals;
     private final MeterRegistry metrics;
+    private final Cache<Long, CouponTemplate> active = Caffeine.newBuilder().maximumSize(1024)
+            .expireAfterWrite(Duration.ofSeconds(30)).build();
     private RedisWalletKafka kafka;
 
     RedisCouponWallet(CouponTemplateMapper templates, RedisCouponGrants grants, RedisCouponWalletRows rows,
@@ -59,6 +65,18 @@ public final class RedisCouponWallet {
     @Autowired(required = false)
     void configureKafka(RedisWalletKafka publisher) {
         kafka = publisher;
+    }
+
+    CouponTemplate forClaim(long template) {
+        var known = active.getIfPresent(template);
+        if (known != null) {
+            return known;
+        }
+        var current = selected(template);
+        if (current != null && Integer.valueOf(CouponEnums.TEMPLATE_ACTIVE).equals(current.getStatus())) {
+            active.put(template, current);
+        }
+        return current;
     }
 
     public CouponTemplate selected(long template) {
@@ -82,6 +100,7 @@ public final class RedisCouponWallet {
 
     public void close(CouponTemplate template) {
         grants.close(template);
+        active.invalidate(template.getId());
     }
 
     public boolean published(CouponTemplate template) {
@@ -169,22 +188,28 @@ public final class RedisCouponWallet {
 
     CouponClaimReceipt lookup(CouponTemplate template, long buyer, String key) {
         try {
+            String value = readGrant(template, buyer, key);
+            var original = decodeGrant(buyer, key, value);
+            if (original != null) {
+                var receipts = signals.getIfAvailable();
+                if (receipts != null && receipts.confirmed(template.getId(), buyer, original.id(), key)) {
+                    return CouponClaimReceipt.of(original.id(), true);
+                }
+            }
             var committed = rows.lookup(template, buyer, key);
             if (committed != null) {
-                return checkCommittedGrant(template, buyer, key, committed);
+                return checkCommittedGrant(original, committed);
             }
-            String value = grants.lookup(template, buyer, key);
             if (RedisCouponGrants.ABSENT.equals(value)) {
                 return null;
             }
-            if (RedisCouponGrants.UNKNOWN.equals(value)) {
+            if (original == null) {
                 return CouponClaimReceipt.unknown();
             }
-            var grant = grants.grant(buyer, key, value);
             if (value.startsWith(RedisCouponGrants.EXPIRED)) {
-                return CouponClaimReceipt.expiredUndelivered(grant.id());
+                return CouponClaimReceipt.expiredUndelivered(original.id());
             }
-            return expired(template, grant) ? rows.confirmExpiry(template, grant) : CouponClaimReceipt.of(grant.id(), false);
+            return expired(template, original) ? rows.confirmExpiry(template, original) : CouponClaimReceipt.of(original.id(), false);
         } catch (DataIntegrityViolationException conflict) {
             throw walletConflict();
         } catch (RuntimeException failure) {
@@ -193,18 +218,22 @@ public final class RedisCouponWallet {
         }
     }
 
-    private CouponClaimReceipt checkCommittedGrant(CouponTemplate template, long buyer, String key, CouponClaimReceipt committed) {
-        String value;
+    private String readGrant(CouponTemplate template, long buyer, String key) {
         try {
-            value = grants.lookup(template, buyer, key);
+            return grants.lookup(template, buyer, key);
         } catch (RuntimeException unavailable) {
-            return committed;
+            return RedisCouponGrants.UNKNOWN;
         }
-        if (value != null && !RedisCouponGrants.UNKNOWN.equals(value) && !RedisCouponGrants.ABSENT.equals(value)) {
-            var grant = grants.grant(buyer, key, value);
-            if (!Long.toString(grant.id()).equals(committed.claimId())) {
-                throw new DataIntegrityViolationException("Redis coupon wallet ID differs from original allocation");
-            }
+    }
+
+    private Grant decodeGrant(long buyer, String key, String value) {
+        return value == null || RedisCouponGrants.UNKNOWN.equals(value) || RedisCouponGrants.ABSENT.equals(value)
+                ? null : grants.grant(buyer, key, value);
+    }
+
+    private static CouponClaimReceipt checkCommittedGrant(Grant grant, CouponClaimReceipt committed) {
+        if (grant != null && !Long.toString(grant.id()).equals(committed.claimId())) {
+            throw new DataIntegrityViolationException("Redis coupon wallet ID differs from original allocation");
         }
         return committed;
     }
@@ -313,7 +342,7 @@ public final class RedisCouponWallet {
         try {
             var committed = rows.lookup(template, buyer, key);
             if (committed != null) {
-                return checkCommittedGrant(template, buyer, key, committed);
+                return checkCommittedGrant(decodeGrant(buyer, key, readGrant(template, buyer, key)), committed);
             }
             String value = grants.lookup(template, buyer, key);
             if (RedisCouponGrants.ABSENT.equals(value)) {

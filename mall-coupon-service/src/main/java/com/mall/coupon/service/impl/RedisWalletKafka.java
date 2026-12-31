@@ -1,7 +1,5 @@
 package com.mall.coupon.service.impl;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.mall.common.message.RedisWalletTask;
 import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.service.impl.RedisCouponGrants.Grant;
@@ -29,7 +27,6 @@ final class RedisWalletKafka {
     static final String TOPIC = "coupon-wallet-grant-v1";
     private final KafkaTemplate<String, Object> producer;
     private final ObjectProvider<RedisCouponWallet> wallets;
-    private final Cache<Long, CouponTemplate> templates = Caffeine.newBuilder().maximumSize(1024).build();
     private final Counter sent;
     private final Counter failed;
     private final Counter fetched;
@@ -51,7 +48,6 @@ final class RedisWalletKafka {
     }
 
     void publish(CouponTemplate template, List<Grant> grants) {
-        templates.put(template.getId(), template);
         for (int index = 0; index < grants.size(); index++) {
             var grant = grants.get(index);
             var task = new RedisWalletTask(template.getId(), grant.buyer(), grant.key(), grant.id());
@@ -84,7 +80,7 @@ final class RedisWalletKafka {
         }
         var wallet = wallets.getObject();
         grouped.forEach((id, batch) -> {
-            var template = templates.get(id, wallet::selected);
+            var template = wallet.forClaim(id);
             if (template == null) {
                 invalid.increment(batch.size());
                 return;

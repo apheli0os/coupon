@@ -45,10 +45,22 @@ public final class CouponDeliverySignals {
     private final Counter duplicate;
     private final Counter cancelled;
     private final LongSupplier clock;
-    private final Cache<Key, Long> confirmedAt;
+    private final Cache<Key, Confirmation> confirmedAt;
     private final Cache<Key, Long> timedOutAt;
 
     private record Key(long template, long buyer, long claim) { }
+
+    private record Confirmation(long time, String requestKey) { }
+
+    private Long confirmationTime(Key key) {
+        var confirmation = confirmedAt.getIfPresent(key);
+        return confirmation == null ? null : confirmation.time();
+    }
+
+    boolean confirmed(long template, long buyer, long claim, String requestKey) {
+        var confirmation = confirmedAt.getIfPresent(new Key(template, buyer, claim));
+        return confirmation != null && requestKey != null && requestKey.equals(confirmation.requestKey());
+    }
 
     public CouponDeliverySignals(MeterRegistry meters) {
         this(meters, 0);
@@ -169,11 +181,11 @@ public final class CouponDeliverySignals {
             }
             if (!delivered) {
                 timedOutAt.asMap().putIfAbsent(key, clock.getAsLong());
-                observeLate(key, confirmedAt.getIfPresent(key));
+                observeLate(key, confirmationTime(key));
             }
             count(delivered ? notified : expired);
         });
-        Long observed = confirmedAt.getIfPresent(key);
+        Long observed = confirmationTime(key);
         if (observed != null && observed - started > 0 && result.complete(CouponClaimReceipt.of(key.claim(), true))) {
             count(early);
         }
@@ -203,7 +215,7 @@ public final class CouponDeliverySignals {
             waiting.remove(key, notify);
             available.release();
         });
-        Long observed = confirmedAt.getIfPresent(key);
+        Long observed = confirmationTime(key);
         if (observed != null) {
             notify.accept(observed);
         }
@@ -223,7 +235,7 @@ public final class CouponDeliverySignals {
         for (var issue : pending) {
             var key = new Key(issue.templateId(), issue.userId(), issue.claimId());
             long observed = clock.getAsLong();
-            confirmedAt.put(key, observed);
+            confirmedAt.put(key, new Confirmation(observed, issue.requestKey()));
             var notify = waiting.get(key);
             if (notify != null) {
                 notify.accept(observed);

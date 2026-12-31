@@ -181,7 +181,7 @@ class CouponServiceIntegrationIT {
     @Autowired
     private CouponService coupons;
 
-    @Autowired
+    @SpyBean
     private CouponClaimRecoveryJob recovery;
 
     @Autowired
@@ -356,7 +356,13 @@ class CouponServiceIntegrationIT {
 
     @Test
     void versionedClaimsReturnTheSameReceiptAcrossConcurrentRetriesAndPreserveTheSecondAllowance() throws Exception {
-        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).exercise();
+        var recoveryWindow = new Object();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            synchronized (recoveryWindow) {
+                return invocation.callRealMethod();
+            }
+        }).when(recovery).recover();
+        new com.mall.coupon.service.impl.CouponIssueHttpFixture(context).exercise(recoveryWindow);
     }
 
     @Test

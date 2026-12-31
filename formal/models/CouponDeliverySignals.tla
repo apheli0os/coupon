@@ -88,6 +88,15 @@ Next ==
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout)
+OriginalRequest(id) == IF id = 1 THEN "A" ELSE "B"
+RecentReceipt(owner, request) ==
+  {id \in Items : Owner(id) = owner /\ owner \in sent /\ OriginalRequest(id) = request}
+RecentReceiptSafety ==
+  \A owner \in Keys, request \in {"A", "B", "unseen"} :
+    LET hit == RecentReceipt(owner, request)
+    IN /\ Cardinality(hit) <= 1
+       /\ hit \subseteq (wallet \cap confirmed)
+       /\ \A id \in hit : owner = Owner(id) /\ request = OriginalRequest(id)
 AfterCommitOnly ==
   /\ confirmed \subseteq wallet
   /\ sent \subseteq {Owner(id) : id \in confirmed}

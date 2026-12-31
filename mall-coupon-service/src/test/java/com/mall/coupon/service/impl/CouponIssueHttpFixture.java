@@ -91,6 +91,10 @@ public final class CouponIssueHttpFixture {
     }
 
     public void exercise() throws Exception {
+        exercise(new Object());
+    }
+
+    public void exercise(Object recoveryWindow) throws Exception {
         var data = new CouponTemplateCreateDTO();
         data.setName("Issued receipt sample");
         data.setType(1);
@@ -114,7 +118,9 @@ public final class CouponIssueHttpFixture {
             assertFalse(call(get(claim + "/receipt"), 13013, "A", 0).hasNonNull("data"));
             call(post(claim + "/requests"), 13013, null, 400);
             call(post(claim + "/requests"), 13013, "key with blanks", 400);
-            verifyOrphanRecovery(template);
+            synchronized (recoveryWindow) {
+                verifyOrphanRecovery(template);
+            }
             String original = simultaneousRetries(claim);
             var row = issues.request(template, 13013, "A");
             assertEquals(original, Long.toString(row.claimId()));

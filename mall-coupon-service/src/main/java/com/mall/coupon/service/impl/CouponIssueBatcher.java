@@ -404,7 +404,7 @@ public final class CouponIssueBatcher {
                 metrics.duration("admission_queue", ticket.started);
             }
             metrics.admissionBatch(batch.size());
-            var selected = redisWallet == null ? null : redisWallet.selected(laneKey.template());
+            var selected = redisWallet == null ? null : redisWallet.forClaim(laneKey.template());
             if (selected != null) {
                 apply(batch, redisWallet.accept(selected, batch.stream().map(ticket -> ticket.request).toList()));
             } else if (directWallet == null && batch.size() == 1) {
