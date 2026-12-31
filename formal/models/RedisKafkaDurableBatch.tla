@@ -21,9 +21,9 @@ HistoryAllowsInsert(r) ==
     /\ r.oid \notin releasedOids
     /\ r.oid \notin quarantinedOids
     /\ ~(\E q \in dbQuarantineLog : q.oid = r.oid)
+    /\ \A u \in USERS : dbOid[u] # r.oid
 
 UniqueInsert(r) ==
-    /\ \A u \in USERS : dbOid[u] # r.oid
     /\ dbState[r.user] # "CREATED"
     /\ dbActiveSlot[r.slot] = 0
     /\ <<r.slot, r.ver>> \notin dbUsedSlotVer
@@ -70,6 +70,10 @@ PairIsAtomic ==
 
 RollbackKeepsHead ==
     [][UncommittedFailure => UNCHANGED <<consumeCursor, dbState, dbOid, dbActiveSlot, dbUsedSlotVer>>]_vars
+
+DeadlockCannotAdvanceOrConfirm ==
+    [][UncommittedFailure => UNCHANGED <<consumeCursor, creationSamples, dbOid, dbSlot, dbVer,
+                                       redisState, dbActiveSlot, dbUsedSlotVer>>]_batchVars
 
 CommittedRowsUseCurrentBindings ==
     [][consumeCursor' > consumeCursor =>

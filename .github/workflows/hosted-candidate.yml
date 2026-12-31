@@ -89,7 +89,7 @@ jobs:
             -w /rules/tests prom/prometheus:v2.53.0 test rules coupon-issue.yml
       - name: Exercise delivery, recovery, and replay models
         run: |
-          curl --retry 3 -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o "$RUNNER_TEMP/tla2tools.jar"
+          bash scripts/verified-tla.sh "$RUNNER_TEMP/tla2tools.jar"
           cd formal/models
           for model in CouponRedisWallet CouponDirectWallet CouponExpedite CouponIssueCommit CouponDeliverySignals OptionalCouponCheckout CouponClaimClient ActivityTemplateLifecycle CouponTemplateBuckets WalletEmptyRead CouponIssueScheduling KafkaDurableClose SharedSkuInventory LocalChannelPayment; do
             echo "Verifying $model"

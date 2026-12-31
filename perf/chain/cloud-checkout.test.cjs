@@ -9,6 +9,19 @@ const redisSmokeEnv = {
 };
 const redisSmokeStages = [[1, 1], [5, 20], [10, 20]];
 
+test('wallet staircase has a fixed schedule and cannot target another route or relax smoke limits', () => {
+  const env = { ...redisSmokeEnv, SUITE: 'component-wallet-trade' };
+  for (const rate of [10, 20, 40, 80, 160, 320]) {
+    assert.equal(redisIssuanceForSmoke(env, 'journey', rate, 30), true);
+    assert.throws(() => redisIssuanceForSmoke(redisSmokeEnv, 'journey', rate, 30));
+  }
+  for (const change of [{ CHECKOUT_ROUTE: 'direct' }, { GITHUB_EVENT_NAME: 'pull_request' }, { CHECKOUT_SCALE: 'true' }]) {
+    assert.throws(() => redisIssuanceForSmoke({ ...env, ...change }, 'journey', 10, 30));
+  }
+  assert.throws(() => redisIssuanceForSmoke(env, 'journey', 640, 30));
+  assert.throws(() => redisIssuanceForSmoke(env, 'journey', 40, 60));
+});
+
 test('Redis issuance requires an isolated gateway smoke journey', () => {
   for (const [rate, seconds] of redisSmokeStages) {
     assert.equal(redisIssuanceForSmoke(redisSmokeEnv, 'journey', rate, seconds), true);

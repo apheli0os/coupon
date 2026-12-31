@@ -418,12 +418,15 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
     return dict(redis_remaining=remaining, redis_grants=len(allocations), pending_grants=len(pending))
 
 
-def redis_wallet_evidence(runner, evidence, template, total, expected, first, launched, *, checkout=False):
+def redis_wallet_evidence(runner, evidence, template, total, expected, first, launched, *, checkout=False, include_unused=False):
     key = 'coupon:redis-wallet:{' + str(template) + '}'
     cli = ['docker', 'exec', runner.redis, 'redis-cli', '--raw']
     _, inventory, buckets, legacy = evidence
     request = f"CONCAT('checkout-',{template},'-',w.user_id)" if checkout else "CONCAT('issue-',w.user_id)"
     disposition = "w.status=1 AND w.order_id IS NOT NULL" if checkout else "w.status=0 AND w.order_id IS NULL"
+    if include_unused:
+        require(checkout, 'Unused checkout rows require the checkout key')
+        disposition = "((w.status IN (1,3) AND w.order_id IS NOT NULL) OR (w.status=0 AND w.order_id IS NULL))"
     sql = f"""SELECT w.user_id,w.id,CAST(UNIX_TIMESTAMP(w.create_time) AS UNSIGNED)
               FROM mall_coupon.user_coupon w JOIN mall_coupon.coupon_template t ON t.id=w.template_id
               WHERE w.template_id={template} AND w.request_key={request}

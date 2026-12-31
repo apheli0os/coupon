@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class KafkaDurableFenceFollowerTest {
 
@@ -317,6 +318,56 @@ class KafkaDurableFenceFollowerTest {
             pool.shutdownNow();
             registry.close();
         }
+    }
+
+    @Test
+    void callersQueuedBeforeTheNextMetadataReadKeepTheirPlace() throws Exception {
+        var arrival = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var partition = new TopicPartition(TOPIC, 0);
+        var reader = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                arrival.add(Thread.currentThread().getName());
+                return Map.of(partition, 0L);
+            }
+        };
+        reader.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        reader.updateBeginningOffsets(Map.of(partition, 0L));
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(5), reader, false);
+        var access = (java.util.concurrent.locks.ReentrantLock)
+                org.springframework.test.util.ReflectionTestUtils.getField(follower, "access");
+        assertNotNull(access);
+        assertTrue(access.isFair());
+        var first = Executors.newSingleThreadExecutor(task -> new Thread(task, "first"));
+        var next = Executors.newSingleThreadExecutor(task -> new Thread(task, "next"));
+        try {
+            java.util.concurrent.Future<Long> a;
+            java.util.concurrent.Future<Long> b;
+            access.lock();
+            try {
+                a = first.submit(() -> follower.syncAndGetMaxSeq(41));
+                waitForQueue(access, 1);
+                b = next.submit(() -> follower.syncAndGetMaxSeq(42));
+                waitForQueue(access, 2);
+            } finally {
+                access.unlock();
+            }
+            assertEquals(0L, a.get(5, TimeUnit.SECONDS));
+            assertEquals(0L, b.get(5, TimeUnit.SECONDS));
+            assertEquals(List.of("first", "next"), arrival);
+        } finally {
+            first.shutdownNow();
+            next.shutdownNow();
+            follower.close();
+        }
+    }
+
+    private static void waitForQueue(java.util.concurrent.locks.ReentrantLock access, int count) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (access.getQueueLength() < count && System.nanoTime() < deadline) {
+            Thread.sleep(2);
+        }
+        assertEquals(count, access.getQueueLength());
     }
 
     @Test

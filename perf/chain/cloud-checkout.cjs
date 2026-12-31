@@ -687,6 +687,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   if (creation && prepared) throw new Error('invalid_creation_setup');
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
+  const walletTrade = process.env.SUITE === 'component-wallet-trade' && process.env.CHECKOUT_REDIS_ISSUANCE === 'true';
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
   const pacing = process.env.CHECKOUT_RETRY_PACING;
   const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
@@ -795,8 +796,8 @@ async function drive(first, rate, seconds, ids, prepared = null) {
         (samples[label] ??= []).push(elapsed);
         if (t.trace && (label === 'buy' || label === 'admission' || label === 'result')) t.trace.orderHttp += elapsed;
         if (t.trace && (label === 'claim' || label === 'receipt')) t.trace.couponHttp += elapsed;
-        if ((arm || traceReady) && label === 'result') t.orderVisible = performance.now() - started;
-        if (enrollment && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
+        if ((arm || traceReady || walletTrade) && label === 'result') t.orderVisible = performance.now() - started;
+        if ((enrollment || walletTrade) && (label === 'claim' || label === 'receipt')) t.couponVisible = performance.now() - started;
         if (label === 'pay') group.requests.push(elapsed);
         if (label === 'payment_lookup') {
           t.postingRead += elapsed;
@@ -808,7 +809,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
     };
     let paid = false;
     try {
-      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
+      const row = prepared ? prepared[user - first] : await enroll(send, ids, user, key, walletTrade || greenNotify || firstSignal || delivery === 'combined' || creationMode === 'signal', t.trace, selected);
       const [, orderId, coupon] = row;
       if (coupons.has(coupon)) throw new Error('duplicate_coupon');
       if (orders.has(orderId)) throw new Error('duplicate_order');
@@ -895,7 +896,7 @@ async function drive(first, rate, seconds, ids, prepared = null) {
   result.clock_ms = [epochStart, epochStart + Math.ceil(result.per_second.window_seconds * 1000)];
   result.latency_ms = Object.fromEntries(Object.entries(samples).map(([k, v]) => [k, distribution(v)]));
   result.journey_ms = stageShares(successful);
-  if (traceReady) result.parallel_ready = readinessSplit(successful);
+  if (traceReady || walletTrade) result.parallel_ready = readinessSplit(successful);
   if (pacing) result.retry_times = retrySummary(successful, pacing === 'earlier');
   result.capture_groups = captureGroups(groups);
   if (trials) result.posting_groups = postingSummary(trials);
@@ -929,14 +930,17 @@ function validPlan(first, rate, seconds, large, step) {
 function redisIssuanceForSmoke(env, step, rate, seconds) {
   if (env.CHECKOUT_REDIS_ISSUANCE !== 'true') return false;
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_OS !== 'Linux' || env.RUNNER_ENVIRONMENT !== 'github-hosted'
-      || env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || env.SUITE !== 'component-wallet-checkout'
+      || env.GITHUB_EVENT_NAME !== 'workflow_dispatch' || !['component-wallet-checkout', 'component-wallet-trade'].includes(env.SUITE)
       || env.CHECKOUT_GATEWAY_PORT !== '23180' || env.CHECKOUT_SECOND_STACK !== 'false'
       || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_ROUTE !== undefined || env.CLAIM_DIRECT === 'true') {
     throw new Error('invalid_redis_issuance_scope');
   }
   const single = rate === 1 && seconds === 1;
   if (single && (step === 'recover' || step === 'observe')) return false;
-  if (step !== 'journey' || !(single || (seconds === 20 && [5, 10].includes(rate)))) {
+  const trade = env.SUITE === 'component-wallet-trade';
+  const allowed = trade ? (seconds === 20 && rate === 5) || (seconds === 30 && [10, 20, 40, 80, 160, 320].includes(rate))
+    : seconds === 20 && [5, 10].includes(rate);
+  if (step !== 'journey' || !(single || allowed)) {
     throw new Error('invalid_redis_issuance_scope');
   }
   return true;

@@ -66,7 +66,9 @@ Next ==
     \/ \E i \in Tickets : Reply(i)
     \/ \E i \in Tickets : FinishMeasurement(i)
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ \A i \in Tickets : WF_vars(Reply(i))
+CoveredTicketProgress ==
+    \A i \in Tickets : (i <= syncedThrough) ~> (answers[i] # Watermarks)
 FreshRead == \A i \in Tickets : answers[i] # Watermarks =>
     /\ i <= syncedThrough
     /\ \A p \in Partitions : answers[i][p] >= requestedAt[i][p] + 1

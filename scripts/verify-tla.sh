@@ -16,7 +16,11 @@ cached_jar="$cache_dir/tla2tools.jar"
 local_plugin_jar="$repo_root/.agents/plugins/pstack/.tools/tla2tools.jar"
 download_url="https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
 
-if [[ -n "${TLA2TOOLS:-}" && -f "${TLA2TOOLS}" ]]; then
+if [[ "$suite" != "all" ]]; then
+  mkdir -p "$cache_dir"
+  bash "$repo_root/scripts/verified-tla.sh" "$cached_jar"
+  tla_jar="$cached_jar"
+elif [[ -n "${TLA2TOOLS:-}" && -f "${TLA2TOOLS}" ]]; then
   tla_jar="$TLA2TOOLS"
 elif [[ -f "$local_plugin_jar" ]]; then
   tla_jar="$local_plugin_jar"

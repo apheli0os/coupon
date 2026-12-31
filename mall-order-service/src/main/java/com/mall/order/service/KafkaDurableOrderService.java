@@ -33,6 +33,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -56,6 +57,7 @@ public class KafkaDurableOrderService {
     private final KafkaDurableReservationStore reservations;
     private final TransactionTemplate transactionTemplate;
     private final InternalServiceKey internalServiceKey;
+    private final Counter deadlockRetries;
     private final Counter createdBatches;
     private final Counter batchedOrders;
     private final Counter pipelinedReads;
@@ -114,6 +116,7 @@ public class KafkaDurableOrderService {
         this.reservations = reservations;
         this.transactionTemplate = transactionTemplate;
         this.internalServiceKey = internalServiceKey;
+        deadlockRetries = registry.counter("mall.order.kafka_durable.batch_deadlock_retries");
         createdBatches = registry.counter("mall.order.kafka_durable.created_batches");
         batchedOrders = registry.counter("mall.order.kafka_durable.batched_orders");
         pipelinedReads = registry.counter("mall.order.kafka_durable.pipelined_reads");
@@ -185,7 +188,7 @@ public class KafkaDurableOrderService {
         }
         try {
             timing.prepared = System.nanoTime();
-            if (!Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)))) {
+            if (!commitFreshBatch(records, allocations, orders, timing)) {
                 return false;
             }
         } catch (DuplicateKeyException duplicate) {
@@ -384,9 +387,26 @@ public class KafkaDurableOrderService {
                 || snapshot.state() == ReservationState.KAFKA_ACKED && original;
     }
 
+    private boolean commitFreshBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records,
+                                     List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
+        try {
+            return Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)));
+        } catch (DataAccessException failure) {
+            if (!(failure.getMostSpecificCause() instanceof SQLException sql)
+                    || sql.getErrorCode() != 1213 || !"40001".equals(sql.getSQLState())) {
+                throw failure;
+            }
+            if (!eligibleBatch(records, false)) {
+                return false;
+            }
+            increment(deadlockRetries, 1);
+            return Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)));
+        }
+    }
+
     private boolean insertFreshBatch(List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
         timing.opened = System.nanoTime();
-        if (!recordMapper.noQuarantineOrRelease(allocations)) {
+        if (!recordMapper.noReplayOrBlockedAllocation(allocations)) {
             return false;
         }
         timing.checked = System.nanoTime();

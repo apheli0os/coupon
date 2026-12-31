@@ -6,6 +6,23 @@ import cloud_wallet_checkout as trial
 
 
 class WalletCheckoutTest(unittest.TestCase):
+    def test_trade_is_bounded_and_does_not_extend_smoke(self):
+        runner = trial.WalletCheckout.__new__(trial.WalletCheckout)
+        runner.data = dict(workload='smoke', experiment=trial.SUITE)
+        self.assertEqual([('single', 1, 1), ('warmup', 5, 20), ('probe', 10, 20)], runner.schedule())
+        runner.data['experiment'] = trial.TRADE
+        self.assertEqual([('probe', n, 30) for n in (10, 20, 40, 80, 160, 320)], runner.schedule()[2:])
+
+    def test_incomplete_trade_reconciles_but_cannot_count_as_passed(self):
+        runner = trial.WalletCheckout.__new__(trial.WalletCheckout)
+        runner.data = dict(workload='smoke', experiment=trial.TRADE)
+        row = dict(status='incomplete', audit_passed=False, template_closed=True, paid=2, planned=3)
+        with patch.object(trial.lab.Runner, 'measure', return_value=row):
+            self.assertFalse(runner.measure(0, 'probe', 10, 30)['audit_passed'])
+            row['template_closed'] = False
+            with self.assertRaises(RuntimeError):
+                runner.measure(0, 'probe', 10, 30)
+
     def test_only_hosted_manual_primary_stack_can_enter(self):
         env = dict(SUITE=trial.SUITE, GITHUB_EVENT_NAME='workflow_dispatch', CHECKOUT_SECOND_STACK='false')
         with patch.object(trial.lab, 'SECOND_STACK', False), patch.object(trial.lab, 'check_host') as check:

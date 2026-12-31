@@ -54,10 +54,12 @@ public interface KafkaDurableRecordMapper {
                 (<rows>(#{r.kafkaPartition},#{r.kafkaOffset})</rows>))
             AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_quarantine WHERE order_id IN
                 (<rows>#{r.orderId}</rows>))
+            AND NOT EXISTS (SELECT 1 FROM seckill_kafka_durable_record WHERE order_id IN
+                (<rows>#{r.orderId}</rows>))
             AND NOT EXISTS (SELECT 1 FROM seckill_release_receipt WHERE (user_id,activity_id,order_id) IN
                 (<rows>(#{r.userId},#{r.activityId},#{r.orderId})</rows>))
             """)
-    boolean noQuarantineOrRelease(@Param("rows") List<DurableRecord> rows);
+    boolean noReplayOrBlockedAllocation(@Param("rows") List<DurableRecord> rows);
 
     @Lang(DurableBatchLanguageDriver.class)
     @Insert("""

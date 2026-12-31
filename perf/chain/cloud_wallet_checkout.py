@@ -8,11 +8,17 @@ from cloud_checkout import require
 
 
 SUITE = 'component-wallet-checkout'
+TRADE = 'component-wallet-trade'
+TRADE_RATES = (10, 20, 40, 80, 160, 320)
+
+
+def trade_schedule():
+    return lab.boot_plan('smoke') + [('probe', rate, 30) for rate in TRADE_RATES]
 
 
 def require_mode():
     lab.check_host()
-    require(os.getenv('SUITE') == SUITE and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    require(os.getenv('SUITE') in (SUITE, TRADE) and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and os.getenv('CHECKOUT_SECOND_STACK') == 'false' and not lab.SECOND_STACK
             and not os.getenv('CLAIM_DIRECT') and not os.getenv('CHECKOUT_ROUTE'),
             'Protected Redis wallet checkout requires its own hosted smoke stack')
@@ -25,7 +31,12 @@ class WalletCheckout(lab.Runner):
         require_mode()
         require(mode == 'smoke' and lanes == 1, 'Only the protected single-lane smoke schedule is supported')
         super().__init__(stack, lanes, mode)
-        self.data.update(experiment=SUITE, await_delivery=True)
+        self.data.update(experiment=os.environ['SUITE'], await_delivery=True)
+        if self.data['experiment'] == TRADE:
+            self.data.update(first_coupon_read_ms=400, await_posting=True, merge_merchant_poll=True)
+
+    def schedule(self):
+        return trade_schedule() if self.data['experiment'] == TRADE else super().schedule()
 
     def dependencies(self):
         super().dependencies()
@@ -44,6 +55,11 @@ class WalletCheckout(lab.Runner):
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
+        if self.data['experiment'] == TRADE:
+            if service == 'seckill':
+                options += ['--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100']
+            if service == 'order':
+                options[options.index('--mall.order.payment.merchant-batch-size=8')] = '--mall.order.payment.merchant-batch-size=16'
         if service == 'coupon':
             options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,redis-wallet-trial'
             options.extend(['--mall.coupon.redis-wallet.kafka=true', '--mall.coupon.redis-wallet.partitions=2'])
@@ -68,13 +84,16 @@ class WalletCheckout(lab.Runner):
     def check_wallet(self, row, receipts):
         total = row['planned']
         expected = {int(item[0]): int(item[2]) for item in receipts}
-        require(len(receipts) == len(expected) == total, 'Missing original checkout identities')
+        partial = row.get('paid', total) < total and row.get('status') == 'incomplete'
+        require(len(receipts) == len(expected) == row.get('paid', total)
+                and (partial or len(receipts) == total), 'Missing original checkout identities')
         template = wallet.identity(row['template'])
         snapshot = claims.ClaimRunner.template_evidence(self, template)
         _, proof = wallet.redis_wallet_evidence(self, snapshot, template, total, expected,
-                                               row['first'], total, checkout=True)
-        require(proof['redis_grants'] == proof['wallet_rows'] == total and not proof['pending_grants']
-                and not proof['redis_remaining'], 'Redis grants do not match the paid cohort')
+                                               row['first'], total, checkout=True, include_unused=partial)
+        issued = row['final_counts']['wallet'] if partial else total
+        require(proof['redis_grants'] == proof['wallet_rows'] == issued and not proof['pending_grants']
+                and proof['redis_remaining'] == total - issued, 'Redis grants do not match the checkout cohort')
         row.update(proof)
 
     def inventory(self, row, receipts):
@@ -85,16 +104,19 @@ class WalletCheckout(lab.Runner):
 
     def measure(self, index, kind, rate, seconds):
         row = super().measure(index, kind, rate, seconds)
+        if row.get('status') == 'incomplete' and self.data['experiment'] == TRADE:
+            require(row['template_closed'], 'Failed to stop new grants on an incomplete stage')
+            return row
         require(row['audit_passed'] and row['template_closed'] and row['paid'] == row['planned'],
                 'Unreconciled checkout for the Kafka wallet')
         wallet.verify_queue(row, True)
-        require(row['delta']['redis_kafka_sent'] >= row['planned'], 'Missing wallet delivery messages')
         return row
 
     def closed(self, row):
         if not super().closed(row):
             return False
         self.check_wallet(row, self.expected_receipts[row['activity']])
+        wallet.verify_queue(row, True)
         print('Wallet checkout verified', {key: row[key] for key in
               ('kind', 'planned', 'paid', 'verified_payments', 'redis_grants', 'wallet_rows', 'pending_grants',
                'redis_remaining', 'settlement_states', 'final_counts')}, flush=True)

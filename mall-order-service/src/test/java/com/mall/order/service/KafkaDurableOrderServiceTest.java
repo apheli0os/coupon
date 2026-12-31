@@ -222,7 +222,10 @@ class KafkaDurableOrderServiceTest {
         var second = batchRecord(2);
         when(recordMapper.isNewAllocation(anyInt(), anyLong(), anyString(), anyLong(), anyLong(), anyString()))
                 .thenAnswer(invocation -> !recordsByOrder.containsKey(invocation.<String>getArgument(2)));
-        when(recordMapper.noQuarantineOrRelease(any())).thenReturn(true);
+        when(recordMapper.noReplayOrBlockedAllocation(any())).thenAnswer(invocation -> {
+            List<DurableRecord> rows = invocation.getArgument(0);
+            return rows.stream().noneMatch(row -> recordsByOrder.containsKey(row.orderId()));
+        });
         when(recordMapper.insertCreatedBatch(any())).thenAnswer(invocation -> {
             List<DurableRecord> rows = invocation.getArgument(0);
             if (rows.stream().anyMatch(row -> recordsByOrder.containsKey(row.orderId()))) {
@@ -556,7 +559,7 @@ class KafkaDurableOrderServiceTest {
             return orders.size();
         });
         assertTrue(service.tryCreateBatch(batch));
-        verify(recordMapper).noQuarantineOrRelease(any());
+        verify(recordMapper).noReplayOrBlockedAllocation(any());
         verify(recordMapper).insertCreatedBatch(any());
         assertEquals(2L, recordsByOrder.get("batch-2").kafkaOffset());
         assertEquals(2, recordsByOrder.get("batch-2").allocationSlot());
@@ -660,6 +663,40 @@ class KafkaDurableOrderServiceTest {
         assertThrows(DataAccessResourceFailureException.class, () -> service.tryCreateBatch(batch));
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
         assertEquals(0.0, registry.get("mall.order.kafka_durable.created_batches").counter().count());
+    }
+
+    @Test
+    void retriesOnlyOneKnownMysqlDeadlockInANewTransaction() {
+        var batch = freshBatch();
+        var deadlock = new org.springframework.dao.PessimisticLockingFailureException("retry",
+                new java.sql.SQLException("deadlock", "40001", 1213));
+        when(orderMapper.insertBatchStrict(any())).thenThrow(deadlock).thenReturn(2);
+        org.mockito.Mockito.doAnswer(invocation -> {
+            org.springframework.transaction.support.TransactionCallback<?> callback = invocation.getArgument(0);
+            try {
+                return callback.doInTransaction(null);
+            } catch (org.springframework.dao.PessimisticLockingFailureException victim) {
+                recordsByOrder.clear();
+                throw victim;
+            }
+        }).when(tx).execute(any());
+        assertTrue(service.tryCreateBatch(batch));
+        assertEquals(2, recordsByOrder.size());
+        verify(tx, times(2)).execute(any());
+        verify(recordMapper, times(2)).noReplayOrBlockedAllocation(any());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.batch_deadlock_retries").counter().count());
+        assertEquals(1.0, registry.get("mall.order.kafka_durable.created_batches").counter().count());
+    }
+
+    @Test
+    void repeatedDeadlocksCannotAdvanceTheBatchOrConfirmRedis() {
+        var batch = freshBatch();
+        org.mockito.Mockito.doThrow(new org.springframework.dao.PessimisticLockingFailureException("retry",
+                new java.sql.SQLException("deadlock", "40001", 1213))).when(tx).execute(any());
+        assertThrows(org.springframework.dao.PessimisticLockingFailureException.class, () -> service.tryCreateBatch(batch));
+        verify(tx, times(2)).execute(any());
+        verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
+        assertTrue(recordsByOrder.isEmpty());
     }
 
     @Test
