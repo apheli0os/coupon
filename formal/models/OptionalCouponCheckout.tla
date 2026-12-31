@@ -130,8 +130,12 @@ Checkout == Buy \/ Claim \/ ChooseCoupon \/ Expedite \/ ExpediteThrottled \/ Exp
         \/ ReviewDiscount \/ Capture \/ PostPayment \/ Close \/ FinishSignal
         \/ \E enabled, available, remaining \in BOOLEAN : WaitForSignal(enabled, available, remaining)
 Next == Checkout /\ UNCHANGED redisWallet
-Spec == Init /\ [][Next]_vars /\ WF_vars(Materialize) /\ WF_vars(ConfirmDelivery)
-        /\ WF_vars(FinishFast) /\ WF_vars(QueryReceipt) /\ WF_vars(FinishSignal)
+Spec == Init /\ [][Next]_vars
+        /\ WF_vars(Materialize /\ UNCHANGED redisWallet)
+        /\ WF_vars(ConfirmDelivery /\ UNCHANGED redisWallet)
+        /\ WF_vars(FinishFast /\ UNCHANGED redisWallet)
+        /\ WF_vars(QueryReceipt /\ UNCHANGED redisWallet)
+        /\ WF_vars(FinishSignal /\ UNCHANGED redisWallet)
 
 NoDoubleCredit == commits = (IF claim = "delivered" THEN 1 ELSE 0)
 PaidOnlyAsConfirmed == charge > 0 => (charge = shown /\ charge = Due /\ (bound = (choice = "coupon")))

@@ -14,6 +14,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.Statement;
 import java.util.Properties;
 
@@ -60,6 +61,9 @@ class RedisWalletTrialTest {
         when(source.getConnection()).thenReturn(jdbc);
         when(jdbc.createStatement()).thenReturn(statement);
         when(statement.executeQuery(anyString())).thenReturn(metadata);
+        var columns = mock(ResultSetMetaData.class);
+        when(columns.getColumnCount()).thenReturn(1);
+        when(metadata.getMetaData()).thenReturn(columns);
         when(metadata.next()).thenReturn(true, false);
         when(metadata.getBoolean(1)).thenReturn(true);
     }
