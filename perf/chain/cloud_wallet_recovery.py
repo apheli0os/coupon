@@ -108,6 +108,12 @@ class RecoveryTrial(trial.WalletTrial):
     def delivery_assigned(self):
         return lab.assignments(lab.fetch(lab.PORTS['coupon'], 'prometheus'), 'coupon-wallet-grant-v1-group') == [1, 1]
 
+    def wait_for_groups(self, phase):
+        try:
+            lab.until(lambda: self.ready() and self.delivery_assigned(), 60, phase + ' groups not ready')
+        finally:
+            print('Issuer readiness', phase, self.data.get('guards'), self.data.get('assignment'), flush=True)
+
     def exercise_outage(self, case):
         cold = case == 'cold'
         self.phase('committed voucher before outage')
@@ -119,7 +125,7 @@ class RecoveryTrial(trial.WalletTrial):
             self.phase('fresh issuer without cached producer metadata')
             lab.stop_app(self.apps['coupon'])
             self.start_issuer('cold-producer')
-            lab.until(self.delivery_assigned, 60, 'Fresh issuer not assigned')
+            self.wait_for_groups('fresh producer')
         submitted = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
         self.phase('brokers paused before allocation')
         with broker_outage(self.name):
@@ -147,8 +153,6 @@ class RecoveryTrial(trial.WalletTrial):
         self.read(template, FIRST, first)
         self.read(template, FIRST + 1, second)
         resumed_ms = round((time.monotonic() - start) * 1000)
-        lab.until(self.ready, 60, 'Restarted issuer not ready')
-        all_ready_ms = round((time.monotonic() - start) * 1000)
         require(check_receipt(self.submit(template, FIRST + 1), 'DELIVERED') == second, 'Replay minted a new voucher')
         unknown = self.submit(template, FIRST + 2)
         require(unknown and unknown.get('state') == 'UNKNOWN' and unknown.get('claimId') is None
@@ -156,7 +160,7 @@ class RecoveryTrial(trial.WalletTrial):
         previous = self.verify_redis_template(template, 3, {FIRST: first, FIRST + 1: second}, FIRST, 2)
         counters = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
         observation = dict(healthy_ms=healthy_ms, assigned_ms=assigned_ms, resume_ms=resumed_ms,
-                           all_ready_ms=all_ready_ms, wallet_rows=previous['wallet_rows'], remaining=previous['redis_remaining'],
+                           wallet_rows=previous['wallet_rows'], remaining=previous['redis_remaining'],
                            pending=previous['pending_grants'], inserted=counters['redis_wallet_inserted_rows'],
                            redrives=counters['redis_kafka_redrive'], fetched=counters['redis_kafka_fetched'],
                            sent=counters['redis_kafka_sent'], stale=counters['redis_kafka_replayed_or_stale'],
@@ -164,6 +168,15 @@ class RecoveryTrial(trial.WalletTrial):
         self.data['cases'][case] = observation
         self.save()
         print('Recovery evidence', case, observation, flush=True)
+        self.wait_for_groups('restarted ' + case)
+        observation['all_ready_ms'] = round((time.monotonic() - start) * 1000)
+        later = self.issuer_counters(lab.fetch(lab.PORTS['coupon'], 'prometheus'))
+        for key, counter in [('redrives', 'kafka_redrive'), ('fetched', 'kafka_fetched'), ('sent', 'kafka_sent'),
+                             ('stale', 'kafka_replayed_or_stale'), ('deferred', 'kafka_deferred'),
+                             ('inserted', 'wallet_inserted_rows')]:
+            observation[key] = later['redis_' + counter]
+        self.save()
+        print('Recovery after all groups ready', case, observation, flush=True)
         verify_recovery_counts(observation, cold)
         self.phase('new activity with new Redis identity')
         fresh = trial.identity(self.invoke('--recovery', 'create', FIRST + 3)['template'])

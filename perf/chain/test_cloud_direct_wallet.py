@@ -19,6 +19,19 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_issuer_must_finish_both_group_assignments_before_interruption(self):
+        runner = object.__new__(recovery.RecoveryTrial)
+        runner.data = {}
+        runner.ready = MagicMock(side_effect=[False, True, True])
+        runner.delivery_assigned = MagicMock(side_effect=[False, True])
+
+        def observe(check, timeout, reason):
+            self.assertEqual(60, timeout)
+            self.assertEqual([False, False, True], [check(), check(), check()])
+
+        with patch.object(trial.lab, 'until', side_effect=observe):
+            runner.wait_for_groups('test')
+
     def test_cold_send_requires_one_redrive_and_warm_buffer_can_arrive_once(self):
         base = dict(inserted=1, wallet_rows=2, remaining=1, pending=0, sent=1, fetched=1,
                     redrives=1, deferred=0, blocked=1, stale=0)
