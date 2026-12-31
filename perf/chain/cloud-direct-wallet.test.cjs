@@ -1,11 +1,25 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { postPath, scope, cohort, traffic, delivered, measure, probe, runSession, runRedisScaleSession } = require('./cloud-direct-wallet.cjs');
+const { postPath, scope, cohort, traffic, delivered, submitOnly, measure, probe, runSession, runRedisScaleSession } = require('./cloud-direct-wallet.cjs');
 const { drive, prepareBuyers, validate } = require('./cloud-claims.cjs');
 
 const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, userCouponId: id });
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
+
+test('calibration is restricted to the isolated intake workflow and synthetic buyer route', () => {
+  const { allowed, reply } = require('./cloud-wallet-calibration.cjs');
+  const env = { SUITE: 'component-wallet-intake', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', RUNNER_OS: 'Linux' };
+  assert.ok(allowed(env));
+  for (const key of Object.keys(env)) assert.equal(allowed({ ...env, [key]: '' }), false);
+  const path = '/api/coupon/claim/42/requests?receiptVersion=2';
+  const key = 'issue-800000000';
+  assert.deepEqual(JSON.parse(reply('POST', path, key)).data, receipt('800000000', 'PENDING'));
+  assert.equal(reply('GET', path, key), null);
+  assert.equal(reply('POST', path + '&awaitDelivery=true', key), null);
+  assert.equal(reply('POST', path, 'issue-1'), null);
+});
 
 test('both Redis comparison arms use only the same low-rate cohorts in order', () => {
   for (const arm of ['redis', 'direct']) {
@@ -397,6 +411,24 @@ test('pending observations keep the original identity and count GET attempts in 
     ['buyer', '/api/coupon/claim/42/receipt?receiptVersion=2', 'GET', 'issue-1']
   ]);
   assert.deepEqual(stats.counts, { http_bins: [1, 2], post_bins: [1, 0], poll_bins: [0, 2], polls: 2, pending: 1, http_calls: 3, quota_headers: 2 });
+});
+
+test('allocation measurement never polls or counts a premature success', async () => {
+  const stats = traffic(1, () => 0);
+  stats.clock();
+  const path = '/api/coupon/claim/42/requests?receiptVersion=2';
+  const result = await submitOnly('buyer', path, 'k', null, stats, async (_, route, method) => {
+    assert.equal(route, path);
+    assert.equal(method, 'POST');
+    return pending();
+  });
+  assert.equal(result.state, 'PENDING');
+  for (const reply of [receipt(), null, receipt('501', 'UNKNOWN'), { ...pending(), userCouponId: '2' }]) {
+    await assert.rejects(submitOnly('buyer', path, 'k', null, stats, async () => reply));
+  }
+  assert.equal(stats.counts.initial_in_window, 1);
+  assert.equal(stats.counts.pending, 1);
+  assert.equal(stats.counts.polls, 0);
 });
 
 test('only first known responses inside the window count as acknowledged requests', async () => {

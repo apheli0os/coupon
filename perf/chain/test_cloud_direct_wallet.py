@@ -18,6 +18,26 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_pending_only_counts_receipts_and_requires_independent_wallet_drain(self):
+        row, driver = frame()
+        driver.update(initial_in_window=300, pending=300, receipt_clock='pending_only')
+        with self.assertRaisesRegex(RuntimeError, 'Unexpected measurement clock'):
+            trial.summarize(row, driver, 800000000)
+        trial.summarize(row, driver, 800000000, True)
+        row.update(pending_grants=0, wallet_drain_upper_ms=310)
+        self.assertTrue(trial.qualified(row))
+        self.assertEqual(10, row['initial_tps'])
+        self.assertEqual(300, sum(t['accepted'] for t in row['timeline']))
+        self.assertNotIn('delivered', row['timeline'][0])
+        for field in ('delivered_tps', 'observed_delivered', 'within_500ms', 'window_tps', 'delivered_ms'):
+            self.assertIsNone(row[field])
+        for patch_values in (dict(wallet_rows=299), dict(pending_grants=1), dict(wallet_drain_upper_ms=1001),
+                             dict(accepted_within_500ms=296), dict(polls=1)):
+            self.assertFalse(trial.qualified(row | patch_values))
+            self.assertFalse(trial.may_continue(row | patch_values | dict(qualified=False)))
+        with self.assertRaisesRegex(RuntimeError, 'pending receipt'):
+            trial.summarize(row, driver | dict(pending=299), 800000000, True)
+
     def test_kafka_dispatch_and_redrive_require_consumption_and_audited_wallets(self):
         counters = {'redis_' + key: 0 for key in trial.QUEUE_METRICS}
         row = dict(delta=counters, redis_grants=4, wallet_rows=4)
@@ -62,6 +82,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-kafka-reverse', ('kafka24', 'redis24')),
                             ('component-wallet-fanout', ('kafka24', 'kafka2p')),
                             ('component-wallet-fanout-reverse', ('kafka2p', 'kafka24')),
+                            ('component-wallet-intake', ('intake2p', 'kafka2p')),
+                            ('component-wallet-intake-reverse', ('kafka2p', 'intake2p')),
                             ('component-redis-scale-reverse', ('direct', 'redis')),
                             ('component-redis-width', ('redis24', 'redis')),
                             ('component-redis-width-reverse', ('redis', 'redis24'))]:
@@ -84,13 +106,14 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
                     self.assertEqual(10000, runner.data['issuer_target'])
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p') else '8')
+                    self.assertEqual(arm == 'intake2p', env.get('WALLET_INTAKE_ONLY') == 'true')
+                    wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm in ('redis24', 'kafka24', 'kafka2p', 'intake2p') else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
-                    self.assertEqual(arm in ('kafka24', 'kafka2p'), switch in options)
-                    if arm in ('kafka24', 'kafka2p'):
+                    self.assertEqual(arm in ('kafka24', 'kafka2p', 'intake2p'), switch in options)
+                    if arm in ('kafka24', 'kafka2p', 'intake2p'):
                         options.remove(switch)
-                        options.remove('--mall.coupon.redis-wallet.partitions=' + ('2' if arm == 'kafka2p' else '8'))
+                        options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     profiles.append([option for option in options if option != wake])
                 if 'redis24' in arms or 'kafka2p' in arms:
                     self.assertEqual(*profiles)

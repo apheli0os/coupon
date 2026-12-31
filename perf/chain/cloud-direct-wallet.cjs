@@ -173,6 +173,16 @@ function directPost(token, path, key, written, clock, send = request, options = 
   });
 }
 
+async function submitOnly(token, path, key, written, clock, send = request) {
+  clock.record(false);
+  const receipt = await send(token, path, 'POST', key, null, clock.headers, written, directOptions);
+  if (receipt?.state !== 'PENDING') throw new Error('unexpected_intake_receipt');
+  receiptId(receipt);
+  clock.accepted();
+  clock.counts.pending++;
+  return receipt;
+}
+
 async function measure(args, arm, env = process.env, deps = {}) {
   const [first, rate, seconds] = cohort(args, env);
   const create = deps.setup ?? setup;
@@ -187,6 +197,10 @@ async function measure(args, arm, env = process.env, deps = {}) {
   const { template } = await create(first, rate * seconds, seconds, true, false, arm === 'redis');
   const target = fixedRate(env);
   const scale = redisScaleAllowed(env);
+  const intake = env.WALLET_INTAKE_ONLY === 'true';
+  if (intake && (!scale || arm !== 'redis' || env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_SCHEDULE !== undefined)) {
+    throw new Error('invalid_intake_mode');
+  }
   const allowedRate = scale ? rate : target;
   const storage = target || scale ? 'buffer' : 'array';
   const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage) : null;
@@ -207,7 +221,8 @@ async function measure(args, arm, env = process.env, deps = {}) {
       ? (token, path, method, key, body, headers, written) =>
           sendRequest(token, path, method, key, body, headers, written, directOptions)
       : sendRequest;
-    const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
+    const send = intake ? (user, path, key, written) => submitOnly(take(user), path, key, written, clock, sendRequest)
+      : target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
       true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
@@ -219,6 +234,11 @@ async function measure(args, arm, env = process.env, deps = {}) {
     }
     if (clock.counts.http_calls !== result.samples.length + clock.counts.polls) throw new Error('incomplete_http_counts');
     if (env.WALLET_KAFKA_PAIR === 'true') clock.counts.initial_in_window ??= 0;
+    if (intake) {
+      clock.counts.receipt_clock = 'pending_only';
+      clock.counts.initial_in_window = result.samples.reduce((total, sample) =>
+        total + Number(sample[3] !== null && sample[2] < seconds * 1000), 0);
+    }
     return { ...result, template, port, ...clock.counts };
   } finally {
     pool?.dispose();
@@ -331,4 +351,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { postPath, scope, cohort, traffic, delivered, directPost, measure, probe, runSession, runRedisScaleSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, directPost, submitOnly, measure, probe, runSession, runRedisScaleSession };

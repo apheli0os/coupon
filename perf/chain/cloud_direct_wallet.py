@@ -38,8 +38,10 @@ KAFKA_ARMS = {
     'component-wallet-kafka-reverse': ('kafka24', 'redis24'),
     'component-wallet-fanout': ('kafka24', 'kafka2p'),
     'component-wallet-fanout-reverse': ('kafka2p', 'kafka24'),
+    'component-wallet-intake': ('intake2p', 'kafka2p'),
+    'component-wallet-intake-reverse': ('kafka2p', 'intake2p'),
 }
-QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2}
+QUEUE_PARTITIONS = {'kafka24': 8, 'kafka2p': 2, 'intake2p': 2}
 WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
 REDIS_ARMS = ('redis', *WAKE_24)
 QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
@@ -96,6 +98,8 @@ def wallet_plan(steady, ceiling):
 def may_continue(row):
     if row['qualified']:
         return True
+    if row.get('intake_only'):
+        return False
     return (row['kind'] == 'warmup' and row['audited'] and not row['stop'] and not row['failures']
             and row['wallet_rows'] == row['observed_delivered'] == row['launched'] == row['planned']
             and not row['sustained_growth'] and row['drain_ms'] <= 1000 and row['delay_ms'] <= 100
@@ -198,7 +202,8 @@ def receipt_map(samples, first):
     return result
 
 
-def summarize(row, driver, first):
+def summarize(row, driver, first, intake=False):
+    require(driver.get('receipt_clock') == ('pending_only' if intake else None), 'Unexpected measurement clock')
     rate, seconds = row['rate'], row['seconds']
     samples = driver['samples']
     recipients = receipt_map(samples, first)
@@ -259,6 +264,18 @@ def summarize(row, driver, first):
         require(type(initial) is int and 0 <= initial <= sent, 'Unexpected initial receipt count')
         row.update(initial_in_window=initial, initial_tps=round(initial / seconds, 3) if complete else None,
                    window_tps=round(sum(t['delivered'] for t in timeline[:seconds]) / seconds, 3) if complete else None)
+    if intake:
+        require(driver['pending'] == len(actual) and not driver['polls']
+                and driver['initial_in_window'] == sum(t['delivered'] for t in timeline[:seconds]),
+                'Allocation clock requires one pending receipt per accepted buyer without polling')
+        for item in timeline:
+            item['accepted'] = item.pop('delivered')
+        row.update(intake_only=True, accepted=len(actual), accepted_ms=row['delivered_ms'],
+                   accepted_scheduled_ms=row['scheduled_ms'], accepted_within_500ms=row['within_500ms'],
+                   accepted_scheduled_within_500ms=row['scheduled_within_500ms'], accepted_tail_ms=row['drain_ms'])
+        for field in ('observed_delivered', 'delivered_ms', 'scheduled_ms', 'within_500ms', 'scheduled_within_500ms',
+                      'delivered_tps', 'including_tail_tps', 'delivered_before_stop', 'window_tps', 'drain_ms'):
+            row[field] = None
     return recipients
 
 
@@ -346,6 +363,14 @@ def verify_redis_accounts(fields, pending_members, epoch, total, receipts, walle
 
 
 def qualified(row):
+    if row.get('intake_only'):
+        return (row['audited'] and row['planned'] == row['launched'] == row['accepted'] == row['wallet_rows']
+                and row['accepted'] == row['pending'] and not row['polls'] and not row['stop'] and not row['failures']
+                and not row['pending_grants'] and row['delay_ms'] <= 100 and not row['sustained_growth']
+                and row['writes']['observed'] == row['planned'] and not row['writes']['past_end']
+                and 'exploration' not in row['writes'] and row['wallet_drain_upper_ms'] <= 1000
+                and row['accepted_tail_ms'] <= 1000
+                and min(row['accepted_within_500ms'], row['accepted_scheduled_within_500ms']) * 100 >= row['planned'] * 99)
     return ('exploration' not in row['writes'] and row['audited']
             and row['planned'] == row['launched'] == row['observed_delivered'] == row['wallet_rows']
             and not row['stop'] and not row['failures'] and not row.get('pending_grants', 0) and row['delay_ms'] <= 100
@@ -512,7 +537,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          issuer_initial_mib=384, issuer_redo_mib=512, issuer_codec='lz4', issuer_view=False,
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
-                         reconcile_initial_ms=3600000, receipt_clock='client_delivered')
+                         reconcile_initial_ms=3600000, receipt_clock='pending_only' if arm == 'intake2p' else 'client_delivered')
         if self.ceiling or self.redis_scale:
             self.data['client_mode'] = 'shared'
         if self.auth:
@@ -570,6 +595,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_REDIS_PAIR'] = 'true'
         if os.environ.get('SUITE') in KAFKA_ARMS:
             env['WALLET_KAFKA_PAIR'] = 'true'
+            if self.data['arm'] == 'intake2p':
+                env['WALLET_INTAKE_ONLY'] = 'true'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -717,7 +744,8 @@ class WalletTrial(issuer.ThreadExperiment):
         if threads:
             row['thread_time'] = {name: profile.schedule_delta(start, profile.scheduler(self.pids[name]))
                                   for name, start in threads.items()}
-        recipients = summarize(row, driver, first)
+        intake = self.data['arm'] == 'intake2p'
+        recipients = summarize(row, driver, first, intake)
         if self.ceiling or self.redis_scale:
             row['client_connections'] = connection_summary(row['writes'], index)
         if self.redis_scale:
@@ -730,6 +758,10 @@ class WalletTrial(issuer.ThreadExperiment):
             time.sleep(3)
         if self.redis_wallet:
             row['recovery_drain_ms'] = self.drain_redis_wallet(identity(driver['template']))
+            if intake:
+                elapsed = time.time_ns() / 1000000 - driver['epoch']
+                require(elapsed >= row['elapsed_ms'] - 2, 'Allocation and observation clocks disagree')
+                row['wallet_drain_upper_ms'] = round(max(0, elapsed - seconds * 1000), 3)
         elif not self.direct:
             self.drain(identity(driver['template']), len(recipients))
         after, finish, final, _, _ = self.metrics()
@@ -807,6 +839,10 @@ def summary(row):
     if 'observation' in row:
         result['observation'] = row['observation']
     if 'initial_in_window' in row:
+        if row.get('intake_only'):
+            result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
+                                               'accepted_within_500ms', 'accepted_scheduled_within_500ms',
+                                               'accepted_tail_ms', 'wallet_drain_upper_ms')})
         result['redispatches'] = row['delta']['redispatches']
         result.update(initial_in_window=row['initial_in_window'], initial_tps=row['initial_tps'],
                       window_tps=row['window_tps'], queue={k: row['delta']['redis_' + k] for k in QUEUE_METRICS})
@@ -848,7 +884,8 @@ def verify_arm(data, arm):
             and data['cpu_set'] == dict(client='3', services='0,1,2') and data['cpus'] == 4
             and data['assignment'] == [4, 4] and data['buckets'] == 1 and data['await_delivery']
             and data['guards'] == dict(enforced=None, concurrency=claims.UNREACHABLE_LIMIT)
-            and data['receipt_clock'] == 'client_delivered' and data['limit_arm'] == 'direct'
+            and data['receipt_clock'] == ('pending_only' if arm == 'intake2p' else 'client_delivered')
+            and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
                  data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in WAKE_24 else 8, 75, claims.WIDE_CLIENT),
             'Incorrect wallet comparison profile')
@@ -888,10 +925,18 @@ def verify_arm(data, arm):
                 require(data['queue_assignment'] == [QUEUE_PARTITIONS[arm] // 2] * 2, 'Unexpected delivery partition assignment')
             verify_queue(row, arm in QUEUE_PARTITIONS)
             complete = row['planned'] == row['launched'] and not row['stop'] and not row['failures']
-            observed = sum(t['delivered'] for t in row['timeline'][:row['seconds']])
+            intake = arm == 'intake2p'
+            require(row.get('intake_only', False) is intake, 'Unexpected receipt measurement')
+            observed = sum(t['accepted' if intake else 'delivered'] for t in row['timeline'][:row['seconds']])
+            if intake:
+                require(row['initial_in_window'] == observed and row['observed_delivered'] is None
+                        and row['accepted'] == row['pending'] == sum(t['accepted'] for t in row['timeline'])
+                        and not row['polls'] and not row['delta']['redispatches']
+                        and row['wallet_drain_upper_ms'] >= 0, 'Invalid intake reconciliation')
             require(0 <= row['initial_in_window'] <= row['launched']
                     and row['initial_tps'] == (round(row['initial_in_window'] / row['seconds'], 3) if complete else None)
-                    and row['window_tps'] == (round(observed / row['seconds'], 3) if complete else None), 'Invalid window rates')
+                    and row['window_tps'] == (round(observed / row['seconds'], 3) if complete and not intake else None),
+                    'Invalid window rates')
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
         else:
@@ -947,6 +992,9 @@ def compare(arms):
         report['highest_qualified_rate'] = {
             a['arm']: max((r['rate'] for r in a['stages'] if r['kind'] == 'probe' and r['qualified']), default=None)
             for a in arms}
+        if 'intake2p' in order:
+            report['rate_clocks'] = {a['arm']: a['receipt_clock'] for a in arms}
+            report['passed'] = None
     return report
 
 
@@ -965,7 +1013,7 @@ def main(action):
                 require(all(report['highest_qualified_rate'].values()), 'No qualifying capacity sample for one or more arms')
             for stages in report['arms'].values():
                 require(all(not row['failures'] and not row.get('pending_grants') and not row['durable_without_response']
-                            and row['launched'] == row['observed_delivered'] == row['wallet_rows'] for row in stages),
+                            and row['launched'] == row.get('accepted', row['observed_delivered']) == row['wallet_rows'] for row in stages),
                         'Ceiling measurement has unresolved delivery or request failure')
             return
         require(report['passed'], 'Both stacks must sustain the complete target before claiming a comparison')
