@@ -2,6 +2,12 @@
 
 ## 异步交付对照
 
+### 单独校准发压客户端
+
+手动选择 `component-wallet-clock` 和 `component-wallet-clock-reverse`，用同一台标准托管机先后比较两种末段等待方式。前者依次运行 reuse、inline，后者交换顺序。每次给客户端分配一核，另三核运行延迟约 25 ms 的合成回环服务。校准任务不启动数据库和交易服务。每组预热 1,000/s × 15 秒，再尝试 4,000/s × 30 秒与 60 秒。某次未发完或写出回调越窗时停止本组。工作流结束只代表取得校准结果，请检查每一组的 complete、sent、late 和 stop_at。合成结果不能作为发券吞吐。
+
+需要复验真实发券时，在带提交时钟的手动任务中选中 `wallet_inline_spin`，如 `component-wallet-prime` 或 `component-wallet-intake`。该输入默认关闭，对同次比较两侧一起生效。只对最后 1.5 毫秒内已经完成写出检查、空闲连接充足、无需轮询的等待复用现有 Promise，保留下一次调度前的微任务检查点。仍按原定计划逐笔发起，统计真实写出回调。用 `writes.timing.inline_spin` 检查设置，用 `inline_spins` 检查实际执行次数。若为 0，本档没有可归于该路径的变化。关闭输入即可恢复原等待方式。
+
 ### 回应前核对原券
 
 仅在 `redis-wallet-trial` 试验配置下同时开启 `mall.coupon.issue.await-delivery` 和 `mall.coupon.issue.refresh-pending-response` 才生效。两个手动对照为 `component-wallet-refresh` 和 `component-wallet-refresh-reverse`。两边使用相同的 100 ms 等待、256 个等待槽、原有身份校验与撤销检查。常规领取、只登记和查询接口均不使用该逻辑。

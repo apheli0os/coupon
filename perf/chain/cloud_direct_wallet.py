@@ -696,8 +696,12 @@ def verify_startup(row):
             'Missing or inconsistent client startup evidence')
 
 
-def verify_client_timing(row):
+def verify_client_timing(row, inline=False):
     evidence = row['writes']['timing']
+    spins = evidence['inline_spins']
+    require(evidence['inline_spin'] is inline and type(spins) is int
+            and 0 <= spins <= min(evidence['reused_turns'], row['writes']['boundary']['tailSpins'])
+            and (inline or spins == 0), 'Unexpected inline deadline waits')
     require(evidence['preparation_gc'] == 'auto' and evidence['reuse_flush'] is True
             and 0 <= evidence['reused_turns'] <= row['writes']['boundary']['flushed']
             and evidence['last_write_before_end_us'] == row['writes']['end_margin_us'],
@@ -711,6 +715,7 @@ def verify_client_timing(row):
     if wait is not None:
         require(wait['kind'] in ('timer', 'spin', 'poll', 'park')
                 and (not wait['reused_flush'] or (wait['kind'] in ('spin', 'park') and evidence['reused_turns'] > 0))
+                and (not inline or not wait['reused_flush'] or wait['kind'] != 'spin' or spins > 0)
                 and 0 <= wait['due_before_end_us'] <= wait['entered_before_end_us'] <= 25000
                 and wait['elapsed_us'] >= 0 and wait['park_requested_us'] >= 0
                 and abs(wait['elapsed_us'] - wait['entered_before_end_us']
@@ -840,6 +845,8 @@ class WalletTrial(issuer.ThreadExperiment):
             env['WALLET_KAFKA_PAIR'] = 'true'
             if os.environ['SUITE'] in commit_clock.SUITES:
                 env['WALLET_COMMIT_CLOCK'] = 'true'
+                if os.getenv('WALLET_INLINE_SPIN') == 'true':
+                    env['WALLET_INLINE_SPIN'] = 'true'
             if os.environ['SUITE'] in commit_clock.TARGET:
                 env['WALLET_FIXED_TARGET'] = '4000'
             if self.data['arm'] in INTAKE_ARMS:
@@ -1206,7 +1213,7 @@ def verify_arm(data, arm):
                 'Missing or unexpected post-commit measurement')
         if 'wallet_clock' in row:
             verify_startup(row)
-            verify_client_timing(row)
+            verify_client_timing(row, os.getenv('WALLET_INLINE_SPIN') == 'true')
             require(set(row['host_tcp_delta']) == {'ListenOverflows', 'ListenDrops', 'TCPSynRetrans', 'TCPTimeouts'}
                     and all(type(n) is int and n >= 0 for n in row['host_tcp_delta'].values()),
                     'Missing host TCP deltas')
@@ -1310,6 +1317,8 @@ def compare(arms):
 
 def main(action):
     lab.check_host()
+    if os.getenv('WALLET_INLINE_SPIN') == 'true':
+        require(os.environ.get('SUITE') in commit_clock.SUITES, 'Inline spin requires a measured wallet clock')
     if action == 'compare':
         require(selected_arms() != ('ceiling',), 'Wallet ceiling is a single-stack trial')
         report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])

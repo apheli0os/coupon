@@ -142,7 +142,7 @@ function worstDelay(start, rate, sends, stopAt, entries) {
     gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
 }
 
-function clientDiagnostics(storage, preparationGc = null, reuseFlush = false) {
+function clientDiagnostics(storage, preparationGc = null, reuseFlush = false, inlineSpin = false) {
   const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
   const batches = [];
   const observer = new PerformanceObserver(list => batches.push(list));
@@ -155,6 +155,7 @@ function clientDiagnostics(storage, preparationGc = null, reuseFlush = false) {
   return {
     preparationGc,
     reuseFlush,
+    inlineSpin,
     prepared() { prepared = clientPoint(); },
     start() {
       opening = clientPoint();
@@ -191,6 +192,7 @@ function receiptId(receipt) {
 }
 
 const boundaryClock = new Int32Array(new SharedArrayBuffer(4));
+const completedTurn = Promise.resolve();
 
 function parkBeforeDeadline(due, now, park) {
   const remaining = due - now();
@@ -213,12 +215,13 @@ async function yieldAtBoundary(due, precise, poll, spin = false, trace) {
   while (performance.now() < due) {}
 }
 
-function timingWindow(start, end, first, point, preparationGc, reuseFlush) {
+function timingWindow(start, end, first, point, preparationGc, reuseFlush, inlineSpin = false) {
   let opening;
   let tail;
   let closed;
   let last;
   let reused = 0;
+  let inlineSpins = 0;
   const micros = ms => Math.round(ms * 1000);
   return {
     checkpoint(tick) {
@@ -242,6 +245,12 @@ function timingWindow(start, end, first, point, preparationGc, reuseFlush) {
         reused++;
       }
     },
+    spinUntil(due, now) {
+      inlineSpins++;
+      last.resume = now();
+      last.wake = now();
+      while (now() < due) {}
+    },
     close() { closed ??= point(); },
     summary(writes) {
       closed ??= point();
@@ -259,6 +268,7 @@ function timingWindow(start, end, first, point, preparationGc, reuseFlush) {
           elapsed_us: micros(returned - tick), overshoot_us: micros(returned - due) };
       }
       return { preparation_gc: preparationGc, reuse_flush: reuseFlush, reused_turns: reused,
+        inline_spin: inlineSpin, inline_spins: inlineSpins,
         opening: span(first, opening ?? closed), tail: tail && span(tail, closed),
         last_wait: edge, last_write_before_end_us: writes.end_margin_us };
     }
@@ -321,7 +331,8 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   const start = now();
   const end = start + seconds * 1000;
   const timing = fixedProbe && diagnostics?.preparationGc
-    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc, diagnostics.reuseFlush) : null;
+    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc, diagnostics.reuseFlush,
+      diagnostics.inlineSpin) : null;
   const slowWrites = timing ? new Map() : null;
   const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
@@ -427,7 +438,12 @@ async function drive(first, rate, seconds, template, send, now = () => performan
           trace.kind = poll ? 'poll' : spin ? 'spin' : 'park';
           trace.ready = now();
         }
-        await yieldOnce(due, pacing === 'tick', poll, spin, trace);
+        if (spin && trace?.reuse && diagnostics.inlineSpin) {
+          timing.spinUntil(due, now);
+          await completedTurn;
+        } else {
+          await yieldOnce(due, pacing === 'tick', poll, spin, trace);
+        }
       } else {
         await pause(Math.max(1, Math.floor(remaining)));
       }

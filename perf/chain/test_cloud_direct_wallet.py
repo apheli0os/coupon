@@ -447,11 +447,20 @@ class DirectWalletTest(unittest.TestCase):
                     elapsed_us=1100, overshoot_us=700, park_requested_us=0)
         wait.update(reused_flush=True)
         timing = dict(preparation_gc='auto', opening=span, tail=span, last_wait=wait, last_write_before_end_us=800,
-                      reuse_flush=True, reused_turns=4)
-        def check(data):
-            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800, boundary=dict(flushed=4))))
+                      reuse_flush=True, reused_turns=4, inline_spin=False, inline_spins=0)
+        def check(data, inline=False):
+            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800,
+                                                       boundary=dict(flushed=4, tailSpins=2))), inline)
         check(timing)
         check(timing | dict(last_wait=None, tail=None))
+        enabled = timing | dict(inline_spin=True, inline_spins=1)
+        check(enabled, True)
+        for change in (dict(inline_spin=False), dict(inline_spins=False), dict(inline_spins=3),
+                       dict(inline_spins=0), dict(inline_spins=-1), dict(reused_turns=1, inline_spins=2)):
+            with self.assertRaises(RuntimeError):
+                check(enabled | change, True)
+        with self.assertRaises(RuntimeError):
+            check(enabled)
         for change in (dict(last_wait=wait | dict(overshoot_us=0)), dict(tail=span | dict(main_runtime_ms=-1)),
                        dict(reused_turns=5), dict(reused_turns=0), dict(last_wait=wait | dict(kind='poll')),
                        dict(preparation_gc='forced'), dict(last_write_before_end_us=-3)):

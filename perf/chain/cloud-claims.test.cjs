@@ -597,6 +597,52 @@ test('a completed socket flush replaces only the redundant turn when the rest of
   }
 });
 
+test('inline spin only reuses a finished flush and still rejects late dispatch and late callbacks', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  for (const scenario of ['control', 'inline', 'shortage', 'launch', 'write']) {
+    const enabled = scenario !== 'control';
+    const diagnostics = clientDiagnostics('buffer', 'auto', true, enabled);
+    let clock = 0;
+    let finalFlush = false;
+    let polls = 0;
+    const now = () => {
+      if (finalFlush && clock < 14999.5) clock = scenario === 'launch' ? 15000 : Math.min(clock + .0625, 14999.5);
+      return clock;
+    };
+    diagnostics.prepared();
+    try {
+      const row = await drive(first, 2000, 15, '123', async (buyer, path, key, written) => {
+        if (buyer === first + 29998) {
+          process.nextTick(() => {
+            written(true);
+            finalFlush = true;
+          });
+        } else {
+          if (buyer === first + 29999 && scenario === 'write') clock = 15000;
+          written(true);
+        }
+        return accepted(buyer);
+      }, now, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        if (poll) polls++;
+        if (due === 14999.5) assert.ok(poll || !enabled);
+        trace.resume = trace.wake = clock;
+        clock = due;
+      }, true, 'tick', needed => scenario === 'shortage' && finalFlush ? 0 : needed, diagnostics, 2000, 1.5);
+      const expected = enabled && scenario !== 'shortage';
+      assert.equal(row.writes.timing.inline_spin, enabled);
+      assert.equal(row.writes.timing.inline_spins, Number(expected));
+      assert.equal(polls, Number(scenario === 'shortage'));
+      assert.equal(row.stop_at?.reason, scenario === 'launch' ? 'window_end' : scenario === 'write' ? 'late_write' : undefined);
+      assert.equal(row.samples.length, scenario === 'launch' ? 29999 : 30000);
+      assert.equal(row.writes.observed, row.samples.length);
+      assert.equal(row.writes.early, 0);
+      assert.equal(row.writes.past_end, Number(scenario === 'write'));
+    } finally {
+      diagnostics.close();
+    }
+  }
+});
+
 test('a saturated client reports its partial opening without inventing a final wait', async () => {
   const { clientDiagnostics } = require('./cloud-claims.cjs');
   const diagnostics = clientDiagnostics('buffer', 'forced');

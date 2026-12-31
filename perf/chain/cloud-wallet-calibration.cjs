@@ -11,6 +11,8 @@ function flushArms(reverse) {
 }
 
 function clientPolicies(suite) {
+  if (suite === 'component-wallet-clock') return ['reuse', 'inline'];
+  if (suite === 'component-wallet-clock-reverse') return ['inline', 'reuse'];
   if (suite === 'component-wallet-grace') return ['reuse', 'v8-one'];
   if (suite === 'component-wallet-grace-reverse') return ['v8-one', 'reuse'];
   return flushArms(suite.endsWith('-reverse'));
@@ -34,7 +36,8 @@ function reply(method, path, key) {
 function allowed(env) {
   return env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted' && env.RUNNER_OS === 'Linux'
     && env.GITHUB_EVENT_NAME === 'workflow_dispatch'
-    && ['component-wallet-intake', 'component-wallet-intake-reverse',
+    && ['component-wallet-clock', 'component-wallet-clock-reverse',
+      'component-wallet-intake', 'component-wallet-intake-reverse',
       'component-wallet-grace', 'component-wallet-grace-reverse'].includes(env.SUITE);
 }
 
@@ -78,7 +81,7 @@ async function calibrate() {
     }
     for (const [index, [rate, seconds, mode]] of calibrationPlan().entries()) {
       const first = 800000000 + index * cohortStride;
-      const diagnostics = clientDiagnostics('buffer', 'auto', policy !== 'control');
+      const diagnostics = clientDiagnostics('buffer', 'auto', policy !== 'control', policy === 'inline');
       const clock = traffic(seconds);
       let run;
       try {
