@@ -1,5 +1,6 @@
 import math
 import os
+import re
 
 import cloud_checkout as lab
 import cloud_claims as claims
@@ -23,6 +24,68 @@ SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
   </event>
 </configuration>
 """
+SAMPLE_EVENT = """  <event name="jdk.ExecutionSample">
+    <setting name="enabled">true</setting>
+    <setting name="period">20 ms</setting>
+  </event>
+"""
+SAMPLE_GROUPS = ('java_total', 'java_area', 'java_jdbc', 'java_leaf', 'java_caller', 'java_application')
+
+
+def sampling():
+    value = os.getenv('WALLET_JAVA_SAMPLES', 'false')
+    require(value in ('true', 'false'), 'Invalid wallet sampling setting')
+    if value == 'true':
+        require(os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch' and os.getenv('SUITE') in SUITES,
+                'Execution sampling requires a manual measured wallet clock')
+    return value == 'true'
+
+
+def sample_span(row):
+    duration = row['seconds'] * 1000
+    observed = (row.get('stop_at') or {}).get('observed_ms', duration)
+    require(type(observed) in (int, float) and math.isfinite(observed) and observed >= 0, 'Invalid sampling duration')
+    return min(duration, math.ceil(observed))
+
+
+def verify_samples(groups):
+    if not groups:
+        require(groups == {}, 'Invalid empty execution profile')
+        return
+    require(set(groups) == set(SAMPLE_GROUPS) and set(groups['java_total']) == {'all'}, 'Missing execution groups')
+    for counts in groups.values():
+        require(0 < len(counts) <= 16 and all(re.fullmatch(r'[a-zA-Z0-9.$_<>]{1,512}', k)
+                and type(v) is int and v > 0 for k, v in counts.items()), 'Invalid execution samples')
+    total = groups['java_total']['all']
+    for group in SAMPLE_GROUPS[1:]:
+        weight = sum(groups[group].values())
+        require(weight == total or (group in SAMPLE_GROUPS[3:] and len(groups[group]) == 16 and weight < total),
+                'Unbalanced execution samples')
+
+
+def verify_execution(row):
+    require(('execution' in row) == sampling(), 'Missing or unexpected execution profile')
+    if 'execution' not in row:
+        return
+    profile = row['execution']
+    require(profile['duration_ms'] == sample_span(row), 'Wrong execution sample interval')
+    verify_samples(profile['groups'])
+    if row['qualified'] and row['rate'] >= 600:
+        require(profile['groups'], 'No Java samples in a qualified probe')
+
+
+def java_samples(text):
+    groups = {}
+    for line in text.splitlines():
+        fields = line.split('\t')
+        require(len(fields) == 4 and fields[0] == '0' and fields[1] in SAMPLE_GROUPS
+                and re.fullmatch('[1-9][0-9]{0,11}', fields[3]), 'Invalid execution sample row')
+        _, category, label, value = fields
+        counts = groups.setdefault(category, {})
+        require(label not in counts, 'Duplicate execution label')
+        counts[label] = int(value)
+    verify_samples(groups)
+    return groups
 
 
 class CommitClock:
@@ -36,17 +99,29 @@ class CommitClock:
         self.path = runner.directory / 'wallet-observation'
         self.path.mkdir()
         settings = self.path / 'commits.jfc'
-        settings.write_text(SETTINGS, encoding='utf8')
-        lab.execute(['javac', '-d', str(self.path), str(lab.ROOT / 'perf/chain/WalletCommitClock.java')])
+        self.sample = sampling()
+        config = SETTINGS
+        sources = [str(lab.ROOT / 'perf/chain/WalletCommitClock.java')]
+        if self.sample:
+            config = config.replace('</configuration>', SAMPLE_EVENT + '</configuration>')
+            sources.append(str(lab.ROOT / 'perf/chain/CheckoutProfile.java'))
+        settings.write_text(config, encoding='utf8')
+        lab.execute(['javac', '-proc:none', '-d', str(self.path), *sources])
         lab.execute(['jcmd', self.pid, 'JFR.start', 'name=commits', 'settings=' + str(settings), 'maxsize=64m'])
 
-    def read(self, template):
+    def read(self, template, row, epoch):
         recording = self.path / 'commits.jfr'
-        lab.execute(['jcmd', self.pid, 'JFR.dump', 'name=commits', 'filename=' + str(recording)])
         try:
+            lab.execute(['jcmd', self.pid, 'JFR.dump', 'name=commits', 'filename=' + str(recording)])
             lines = lab.execute(['java', '-XX:ActiveProcessorCount=1', '-Xmx96m', '-cp', str(self.path),
                                  'WalletCommitClock', str(recording), str(template)])
-            return parse_marks(lines)
+            marks = parse_marks(lines)
+            if self.sample:
+                span = sample_span(row)
+                samples = lab.execute(['java', '-XX:ActiveProcessorCount=1', '-Xmx160m', '-cp', str(self.path),
+                                       'CheckoutProfile', str(recording), str(epoch), str(epoch + span)], timeout=60)
+                row['execution'] = dict(duration_ms=span, groups=java_samples(samples))
+            return marks
         finally:
             recording.unlink(missing_ok=True)
 

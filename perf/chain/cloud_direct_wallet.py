@@ -696,18 +696,9 @@ def verify_startup(row):
             'Missing or inconsistent client startup evidence')
 
 
-def serial_v8():
-    value = os.getenv('WALLET_SERIAL_V8', 'false')
-    require(value in ('true', 'false'), 'Invalid V8 scheduling profile')
-    if value == 'true':
-        require(os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch' and os.getenv('SUITE') in commit_clock.SUITES,
-                'Serial V8 requires a manual measured wallet clock')
-    return value == 'true'
-
-
 def verify_client_timing(row):
     evidence = row['writes']['timing']
-    require(evidence['serial_v8'] is serial_v8(), 'Unexpected client V8 scheduling profile')
+    require(evidence['serial_v8'] is False, 'Unexpected client V8 scheduling profile')
     require(evidence['preparation_gc'] == 'auto' and evidence['reuse_flush'] is True
             and 0 <= evidence['reused_turns'] <= row['writes']['boundary']['flushed']
             and evidence['last_write_before_end_us'] == row['writes']['end_margin_us'],
@@ -885,8 +876,6 @@ class WalletTrial(issuer.ThreadExperiment):
         if self.generator is None:
             lab.check_host()
             options = ['--expose-gc', '--max-semi-space-size=32'] if self.burst or self.redis_scale else []
-            if serial_v8():
-                options.append('--single-threaded')
             session = '--redis-scale-session' if self.redis_scale else '--session'
             command = ['taskset', '-c', self.client, 'node', *options, 'perf/chain/cloud-direct-wallet.cjs', session]
             self.generator = self.stack.enter_context(subprocess.Popen(
@@ -1036,7 +1025,7 @@ class WalletTrial(issuer.ThreadExperiment):
             clock_id, wallets = self.clock_wallets
             self.clock_wallets = None
             require(clock_id == identity(driver['template']), 'Commit template mismatch')
-            marks = self.clock.read(clock_id)
+            marks = self.clock.read(clock_id, row, driver['epoch'])
             row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, marks)
             row['commit_backlog'] = commit_backlog(row)
             if self.http_trace and not row['failures']:
@@ -1212,6 +1201,7 @@ def verify_arm(data, arm):
     if os.environ.get('SUITE') in REDIS_SCALE_ARMS and len(rows) < len(plan):
         require(not may_continue(rows[-1]), 'Incomplete wallet ceiling after eligible warmup')
     for index, row in enumerate(rows):
+        commit_clock.verify_execution(row)
         require(('http_timing' in row) == (trace_http() and not row['failures']), 'Missing or unexpected HTTP timing')
         if 'http_timing' in row:
             wallet_http.verify(row)
@@ -1323,7 +1313,7 @@ def compare(arms):
 
 def main(action):
     lab.check_host()
-    serial_v8()
+    commit_clock.sampling()
     if action == 'compare':
         require(selected_arms() != ('ceiling',), 'Wallet ceiling is a single-stack trial')
         report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])

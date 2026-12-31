@@ -6,7 +6,13 @@
 
 手动选择 `component-wallet-clock` 和 `component-wallet-clock-reverse`，用同一台标准托管机先后比较两种 V8 调度方式。前者依次运行默认配置 reuse 和关闭 V8 后台任务的 serial，后者交换顺序。每次给客户端分配一核，另三核运行延迟约 25 ms 的合成回环服务。校准任务不启动数据库和交易服务。每组预热 1,000/s × 15 秒，再尝试 4,000/s × 30 秒与 60 秒。某次未发完或写出回调越窗时停止本组。工作流结束只代表取得校准结果，请检查每一组的 complete、sent、late 和 stop_at。合成结果不能作为发券吞吐。
 
-若要在真实发券中复验，在带提交时钟的手动任务中选中 `wallet_serial_v8`，如 `component-wallet-prime` 或 `component-wallet-intake`。输入默认关闭，开启后只对两侧发压 Node 进程传入 `--single-threaded`。该参数作用于 [Node 22 内置的 V8](https://github.com/nodejs/node/blob/v22.24.0/deps/v8/src/flags/flag-definitions.h#L2724-L2749)，进程仍可有其他线程。用 `writes.timing.serial_v8` 核对实际参数，`opening` 和 `tail` 分列开场和末段 CPU 时间、主线程就绪等待和获调度次数 `main_slices`。注意同时检查 GC 停顿和调度延迟，关闭后台任务也可能增加主线程停顿。该试验不改变到达时间、截止线、HTTP 回调判定或业务配置。关闭输入即可恢复默认。
+关闭 V8 后台任务的选项只用于回环校准。真实发券仍用默认运行时，且核对 `writes.timing.serial_v8` 为假。`opening` 和 `tail` 分列开场和末段 CPU 时间、主线程就绪等待和获调度次数 `main_slices`。
+
+### 观察发券服务的 Java 执行样本
+
+仅在带提交时钟的手动任务中勾选 `wallet_java_samples`，例如 `component-wallet-intake`。此项默认关闭。两侧都在发券服务已有的 JFR 记录中增加 20 ms 周期的执行采样。使用同一份录制文件读取钱包提交证据和采样，随后删除录制文件。比较时核对 `execution.duration_ms`。从客户端发压起点开始，到窗口截止或提前停发时刻结束，不含收尾；进程之间存在毫秒级时钟误差。
+
+工件中的 `execution.groups` 只含聚合计数。按 `java_total.all` 作分母，分别观察 `java_area`、`java_leaf`、`java_caller` 和 `java_application`。后面三组只保留各自前 16 项。一个样本会出现在多个分类中，各组占比不能相加。执行样本只覆盖采到的 Java 调用栈，无法直接推算精确 CPU 毫秒数或锁等待时长。采样可能影响吞吐，确认容量时关闭此选项复测。
 
 ### 回应前核对原券
 

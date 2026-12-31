@@ -454,15 +454,6 @@ class DirectWalletTest(unittest.TestCase):
         check(timing)
         check(timing | dict(last_wait=None, tail=None))
         enabled = timing | dict(serial_v8=True)
-        with patch.dict(trial.os.environ, SUITE='component-wallet-prime', GITHUB_EVENT_NAME='workflow_dispatch',
-                        WALLET_SERIAL_V8='true'):
-            check(enabled)
-            with self.assertRaises(RuntimeError):
-                check(timing)
-            for change in (dict(GITHUB_EVENT_NAME='pull_request'), dict(SUITE='component-wallet-restart'),
-                           dict(WALLET_SERIAL_V8='1')):
-                with patch.dict(trial.os.environ, **change), self.assertRaises(RuntimeError):
-                    trial.serial_v8()
         with self.assertRaises(RuntimeError):
             check(enabled)
         for change in (dict(last_wait=wait | dict(overshoot_us=0)), dict(tail=span | dict(main_runtime_ms=-1)),
