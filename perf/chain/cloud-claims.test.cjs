@@ -398,6 +398,23 @@ test('tight tail scheduling records the final socket handoff and preserves absol
   }
 });
 
+test('short final spin preserves the exact arrival grid and write deadline', async () => {
+  for (const [window, spins] of [[undefined, 9], [1.5, 2]]) {
+    let clock = 0;
+    const row = await drive(first, 2000, 15, '123', async (user, path, key, written) => {
+      written(true);
+      return accepted(user);
+    }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+    true, 'tick', () => 64, null, 2000, window);
+    assert.equal(row.stop, '');
+    assert.equal(row.writes.boundary.tailSpins, spins);
+    assert.equal(row.writes.observed, 30000);
+    assert.equal(row.samples.at(-1)[1], 14999.5);
+    assert.equal(row.writes.end_margin_us, 500);
+    assert.equal(row.writes.early + row.writes.past_end, 0);
+  }
+});
+
 test('new connections at the end of a window get a poll turn without moving the deadlines', async () => {
   for (const idle of [0, 30]) {
     let clock = 0;

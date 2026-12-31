@@ -175,6 +175,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
   const runDrive = deps.drive ?? drive;
   const sendRequest = deps.request ?? request;
   const openPool = deps.preloadedPool ?? preloadedPool;
+  const createDiagnostics = deps.clientDiagnostics ?? clientDiagnostics;
   const pause = deps.pause ?? wait;
   const gc = deps.gc ?? global.gc;
   const { template } = await create(first, rate * seconds, seconds, true, false, arm === 'redis');
@@ -182,7 +183,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
   const scale = redisScaleAllowed(env);
   const allowedRate = scale ? rate : target;
   const storage = target || scale ? 'buffer' : 'array';
-  const diagnostics = env.WALLET_STEADY === 'true' ? clientDiagnostics(storage) : null;
+  const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage) : null;
   let pool;
   try {
     const preparing = performance.now();
@@ -191,15 +192,19 @@ async function measure(args, arm, env = process.env, deps = {}) {
       close();
       pool = await openPool(1536);
     }
-    if (target) gc();
+    if (target || scale) gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);
     const options = pool ? { ...pool.trial(), clearDeadline: true } : directOptions;
+    const transport = scale
+      ? (token, path, method, key, body, headers, written) =>
+          sendRequest(token, path, method, key, body, headers, written, directOptions)
+      : sendRequest;
     const send = target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
-      : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, sendRequest, pause, env);
+      : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
-      true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate);
+      true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined);
     if (pool) result.writes.pool = pool.snapshot();
     if (diagnostics) {
       result.writes.prepared_buyers = rate * seconds;
@@ -257,18 +262,51 @@ async function runSession(lines, publish, env = process.env, run = measure) {
   }, publish, fixedRate(env));
 }
 
+async function runRedisScaleSession(lines, publish, env = process.env, run = measure, idle = idleSockets) {
+  if (!redisScaleAllowed(env)) {
+    throw new Error('invalid_redis_scale_session');
+  }
+  let index = 0;
+  let stopped = false;
+  for await (const line of lines) {
+    if (stopped) throw new Error('wallet_session_stopped');
+    if (index >= redisScalePlan.length || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) {
+      throw new Error('invalid_redis_wallet_cohort');
+    }
+    const args = line.split(' ');
+    const [first, rate, seconds] = cohort(args, env);
+    const step = redisScalePlan[index];
+    if (first !== 800000000 + index * cohortStride || step[0] !== rate || step[1] !== seconds
+        || rate * seconds >= cohortStride) {
+      throw new Error('unexpected_cohort_order');
+    }
+    const before = idle();
+    const result = await run(args, env.WALLET_ARM, env);
+    result.writes.cohort = index++;
+    result.writes.idle_before = before;
+    result.writes.idle_after = idle();
+    stopped = Boolean(result.stop) || Object.keys(result.failures ?? {}).length > 0;
+    await publish(result);
+  }
+}
+
 async function main() {
   scope(process.env, port);
   const arm = process.env.WALLET_ARM;
   const args = process.argv.slice(2);
-  if (args.length === 1 && args[0] === '--session') {
+  if (args.length === 1 && (args[0] === '--session' || args[0] === '--redis-scale-session')) {
     const input = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const publish = async result => {
+      if (!process.stdout.write(JSON.stringify(result) + '\n')) {
+        await require('node:events').once(process.stdout, 'drain');
+      }
+    };
     try {
-      await runSession(input, async result => {
-        if (!process.stdout.write(JSON.stringify(result) + '\n')) {
-          await require('node:events').once(process.stdout, 'drain');
-        }
-      });
+      if (args[0] === '--redis-scale-session') {
+        await runRedisScaleSession(input, publish);
+      } else {
+        await runSession(input, publish);
+      }
     } finally {
       input.close();
     }
@@ -283,4 +321,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { postPath, scope, cohort, traffic, delivered, directPost, measure, probe, runSession };
+module.exports = { postPath, scope, cohort, traffic, delivered, directPost, measure, probe, runSession, runRedisScaleSession };

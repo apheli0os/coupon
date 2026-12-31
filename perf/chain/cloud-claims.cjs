@@ -205,7 +205,8 @@ async function yieldAtBoundary(due, precise, poll, spin = false) {
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null) {
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary,
+                     wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5) {
   validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
   const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
@@ -291,7 +292,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
           if (shortage) writes.boundary.shortage++;
           if (poll) writes.boundary.polls++;
         }
-        const spin = fixedProbe && !poll && end - tick <= 5;
+        const spin = fixedProbe && !poll && end - tick <= tailSpinMs;
         if (spin) writes.boundary.tailSpins++;
         await yieldOnce(due, pacing === 'tick', poll, spin);
       } else {

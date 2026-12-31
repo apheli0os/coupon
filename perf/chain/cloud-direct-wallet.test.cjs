@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { postPath, scope, cohort, traffic, delivered, measure, probe, runSession } = require('./cloud-direct-wallet.cjs');
+const { postPath, scope, cohort, traffic, delivered, measure, probe, runSession, runRedisScaleSession } = require('./cloud-direct-wallet.cjs');
 const { drive, prepareBuyers, validate } = require('./cloud-claims.cjs');
 
 const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, userCouponId: id });
@@ -67,7 +67,7 @@ test('Redis scale cohorts require manual dispatch, matching pair arm, stride ord
   }
 });
 
-test('Redis scale measure uses buffer storage, per-stage fixedWalletRate, tick pacing and delivered without burst paths', async () => {
+test('Redis scale measure uses buffer storage, gc, diagnostics, directOptions, tailSpinMs and delivered without burst paths', async () => {
   const base = { GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true' };
   const cases = [
     { arm: 'redis', args: ['801800000', '6000', '30'], rate: 6000, seconds: 30, first: 801800000, poll: true },
@@ -76,7 +76,8 @@ test('Redis scale measure uses buffer storage, per-stage fixedWalletRate, tick p
   ];
   for (const item of cases) {
     const env = { ...base, WALLET_ARM: item.arm };
-    const seen = { storage: null, prepareRate: null, driveRate: null, calls: [] };
+    const seen = { storage: null, diagStorage: null, prepareRate: null, driveRate: null, tailSpinMs: null, calls: [], order: [] };
+    let diagObject;
     const result = await measure(item.args, item.arm, env, {
       setup: async (first, stock, seconds, only, unused, redis) => {
         assert.equal(first, item.first);
@@ -88,16 +89,26 @@ test('Redis scale measure uses buffer storage, per-stage fixedWalletRate, tick p
         return { template: '77' };
       },
       credential: user => 'tok-' + user,
+      clientDiagnostics: storage => {
+        seen.diagStorage = storage;
+        seen.order.push('diag_create');
+        diagObject = {
+          prepared: () => seen.order.push('diag_prepared'),
+          close: () => seen.order.push('diag_close')
+        };
+        return diagObject;
+      },
       prepareBuyers: (first, rate, seconds, sign, storage, fixedWalletRate) => {
         seen.storage = storage;
         seen.prepareRate = fixedWalletRate;
+        seen.order.push('prepare');
         return prepareBuyers(first, rate, seconds, sign, storage, fixedWalletRate);
       },
       preloadedPool: async () => assert.fail('unexpected preloaded pool'),
-      gc: () => assert.fail('unexpected forced gc'),
+      gc: () => seen.order.push('gc'),
       pause: noWait,
-      request: async (token, path, method, key, body, headers, written) => {
-        seen.calls.push([token, path, method, key]);
+      request: async (token, path, method, key, body, headers, written, trial) => {
+        seen.calls.push([token, path, method, key, written, trial]);
         headers?.({});
         if (method === 'POST') written?.(true);
         if (!item.poll) return receipt('501');
@@ -105,54 +116,137 @@ test('Redis scale measure uses buffer storage, per-stage fixedWalletRate, tick p
         if (seen.calls.length === 2) return pending();
         return receipt('501');
       },
-      drive: async (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate) => {
+      drive: async (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs) => {
         validate(first, rate, seconds, wide, fixedWalletRate);
+        seen.order.push('drive');
         assert.equal(template, '77');
         assert.equal(wide, true);
         assert.equal(pacing, 'tick');
         assert.equal(typeof available, 'function');
-        assert.equal(diagnostics, null);
+        assert.equal(diagnostics, diagObject);
         seen.driveRate = fixedWalletRate;
+        seen.tailSpinMs = tailSpinMs;
         const reply = await send(first, '/api/coupon/claim/77/requests?receiptVersion=2', 'issue-' + first, () => 0);
         assert.equal(reply.state, 'DELIVERED');
         return { samples: [[first, 0, 1, reply.claimId]], writes: { pacing, observed: 1 }, stop: '', failures: {} };
       }
     });
     assert.equal(seen.storage, 'buffer');
+    assert.equal(seen.diagStorage, 'buffer');
     assert.equal(seen.prepareRate, item.rate);
     assert.equal(seen.driveRate, item.rate);
+    assert.equal(seen.tailSpinMs, 1.5);
+    assert.deepEqual(seen.order, ['diag_create', 'prepare', 'gc', 'diag_prepared', 'drive', 'diag_close']);
     assert.equal(result.writes.pool, undefined);
-    assert.equal(result.writes.prepared_buyers, undefined);
+    assert.equal(result.writes.prepared_buyers, item.rate * item.seconds);
+    assert.equal(typeof result.writes.preparation_ms, 'number');
+    assert.ok(result.writes.preparation_ms >= 0);
     assert.equal(seen.calls[0][0], 'tok-' + item.first);
     assert.equal(seen.calls[0][1], '/api/coupon/claim/77/requests?receiptVersion=2&awaitDelivery=true');
     assert.equal(seen.calls[0][2], 'POST');
+    assert.equal(typeof seen.calls[0][4], 'function');
+    for (const call of seen.calls) {
+      assert.deepEqual(call[5], { index: null, clearDeadline: true });
+    }
+    if (item.poll) {
+      assert.equal(seen.calls[1][2], 'GET');
+      assert.equal(seen.calls[1][4], undefined);
+      assert.equal(seen.calls[2][2], 'GET');
+      assert.equal(seen.calls[2][4], undefined);
+    }
     assert.equal(result.polls, item.poll ? 2 : 0);
     assert.equal(result.pending, item.poll ? 1 : 0);
     assert.equal(result.http_calls, item.poll ? 3 : 1);
   }
   const lowEnv = { WALLET_ARM: 'redis', WALLET_REDIS_PAIR: 'true' };
   const lowSeen = {};
-  await measure(['800000000', '10', '15'], 'redis', lowEnv, {
+  const lowResult = await measure(['800000000', '10', '15'], 'redis', lowEnv, {
     setup: async () => ({ template: '78' }),
     credential: user => 'tok-' + user,
+    clientDiagnostics: () => assert.fail('unexpected diagnostics'),
+    gc: () => assert.fail('unexpected forced gc'),
     prepareBuyers: (first, rate, seconds, sign, storage, fixedWalletRate) => {
       lowSeen.storage = storage;
       lowSeen.prepareRate = fixedWalletRate;
       return prepareBuyers(first, rate, seconds, sign, storage, fixedWalletRate);
     },
-    request: async (_, __, ___, ____, _____, headers, written) => {
+    request: async (_, __, ___, ____, _____, headers, written, trial) => {
+      lowSeen.trial = trial;
       headers?.({});
       written?.(true);
       return receipt('501');
     },
-    drive: async (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate) => {
+    drive: async (first, rate, seconds, template, send, now, pause, yieldOnce, wide, pacing, available, diagnostics, fixedWalletRate, tailSpinMs) => {
       validate(first, rate, seconds, wide, fixedWalletRate);
       lowSeen.driveRate = fixedWalletRate;
+      lowSeen.diagnostics = diagnostics;
+      lowSeen.tailSpinMs = tailSpinMs;
       const reply = await send(first, '/api/coupon/claim/78/requests?receiptVersion=2', 'issue-' + first, () => 0);
       return { samples: [[first, 0, 1, reply.claimId]], writes: { pacing, observed: 1 }, stop: '', failures: {} };
     }
   });
-  assert.deepEqual(lowSeen, { storage: 'array', prepareRate: null, driveRate: null });
+  assert.deepEqual(lowSeen, { storage: 'array', prepareRate: null, driveRate: null, diagnostics: null, tailSpinMs: undefined, trial: undefined });
+  assert.equal(lowResult.writes.prepared_buyers, undefined);
+  assert.equal(lowResult.writes.preparation_ms, undefined);
+});
+
+test('Redis scale session runs up to nine ordered cohorts with socket counts and stops after stop or failures', async () => {
+  const plan = [
+    [100, 15], [600, 30], [1000, 30], [2000, 30], [3000, 30],
+    [4000, 30], [6000, 30], [8000, 30], [10000, 15]
+  ];
+  const lines = plan.map(([rate, seconds], index) => `${800000000 + index * 300000} ${rate} ${seconds}`);
+  for (const arm of ['redis', 'direct']) {
+    const env = { GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_ARM: arm };
+    const samples = [];
+    let sockets = 10;
+    const run = async (args, passedArm, passedEnv) => {
+      assert.equal(passedArm, arm);
+      assert.equal(passedEnv, env);
+      return { args, arm: passedArm, writes: {}, stop: '', failures: {} };
+    };
+    await runRedisScaleSession(lines, result => samples.push(result), env, run, () => sockets++);
+    assert.deepEqual(samples.map(x => x.args.join(' ')), lines);
+    assert.deepEqual(samples.map(x => x.writes.cohort), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(samples.map(x => [x.writes.idle_before, x.writes.idle_after]),
+      plan.map((_, index) => [10 + index * 2, 11 + index * 2]));
+  }
+  const env = { GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_ARM: 'redis' };
+  const okRun = async () => ({ writes: {}, stop: '', failures: {} });
+  for (const badEnv of [
+    { WALLET_ARM: 'redis', WALLET_REDIS_PAIR: 'true' },
+    { WALLET_CEILING: 'true', WALLET_ARM: 'direct', CHECKOUT_SECOND_STACK: 'false' },
+    { ...env, GITHUB_EVENT_NAME: 'pull_request' },
+    { ...env, WALLET_REDIS_SCALE: 'false' },
+    { ...env, WALLET_ARM: 'async' },
+    { ...env, WALLET_AUTH: 'plain' },
+    { ...env, WALLET_STEADY: 'true' }
+  ]) {
+    await assert.rejects(runRedisScaleSession([lines[0]], noWait, badEnv, okRun), /invalid_redis_scale_session/);
+  }
+  await assert.rejects(runRedisScaleSession([lines[1]], noWait, env, okRun), /unexpected_cohort_order/);
+  await assert.rejects(runRedisScaleSession([lines[0], lines[2]], noWait, env, okRun), /unexpected_cohort_order/);
+  await assert.rejects(runRedisScaleSession([lines[0], lines[0]], noWait, env, okRun), /unexpected_cohort_order/);
+  await assert.rejects(runRedisScaleSession(['800000000 600 30'], noWait, env, okRun), /invalid_redis_wallet_cohort/);
+  await assert.rejects(runRedisScaleSession(['800000001 100 15'], noWait, env, okRun), /invalid_redis_wallet_cohort/);
+  await assert.rejects(runRedisScaleSession(['800000000 100 15 extra'], noWait, env, okRun), /invalid_redis_wallet_cohort/);
+  await assert.rejects(runRedisScaleSession([...lines, '802700000 10000 15'], noWait, env, okRun), /invalid_redis_wallet_cohort/);
+  let calls = 0;
+  await assert.rejects(runRedisScaleSession(lines.slice(0, 2), noWait, env, async () => {
+    calls++;
+    return { writes: {}, stop: 'scheduler', failures: {} };
+  }), /wallet_session_stopped/);
+  assert.equal(calls, 1);
+  calls = 0;
+  await assert.rejects(runRedisScaleSession(lines.slice(0, 2), noWait, env, async () => {
+    calls++;
+    return { writes: {}, stop: '', failures: { timeout: 1 } };
+  }), /wallet_session_stopped/);
+  assert.equal(calls, 1);
+  const tail = [];
+  await runRedisScaleSession([lines[0]], result => tail.push(result), env, async () => ({ writes: {}, stop: 'inflight', failures: {} }), () => 0);
+  assert.equal(tail.length, 1);
+  assert.equal(tail[0].writes.cohort, 0);
 });
 
 test('the direct receipt comparison changes only the await flag and keeps the same authenticated dispatch boundary', async () => {

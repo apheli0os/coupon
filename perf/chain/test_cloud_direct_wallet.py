@@ -441,6 +441,30 @@ class DirectWalletTest(unittest.TestCase):
                         runner.issue_session(800600000, 600, 30)
             stop.assert_called_once_with(process)
 
+    @patch.dict(trial.os.environ, GITHUB_SHA='a' * 40, GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                SUITE='component-redis-width', GITHUB_EVENT_NAME='workflow_dispatch', RUNNER_OS='Linux')
+    @patch.object(trial.os, 'sched_getaffinity', create=True, return_value={0, 1, 2, 3})
+    @patch.object(trial.Path, 'read_bytes', return_value=b'ephemeral-test-boot')
+    def test_redis_scale_reuses_its_own_bounded_session(self, boot, affinity):
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.poll.return_value = None
+        process.stdin = BytesIO()
+        with patch.object(trial.subprocess, 'Popen', return_value=process) as launch, \
+             patch.object(trial.issuer, 'receive_cohort', return_value='{}\n'), \
+             patch.object(trial.issuer, 'stop_client') as stop, patch.object(trial.lab, 'check_host'):
+            with ExitStack() as stack:
+                runner = trial.WalletTrial(stack, 'redis24')
+                with patch.object(runner, 'driver_environment', return_value={}):
+                    runner.issue_session(800000000, 100, 15)
+                    runner.issue_session(800300000, 600, 30)
+                self.assertEqual(b'800000000 100 15\n800300000 600 30\n', process.stdin.getvalue())
+                self.assertEqual(1, launch.call_count)
+                self.assertEqual('--redis-scale-session', launch.call_args.args[0][-1])
+                self.assertIn('--expose-gc', launch.call_args.args[0])
+                self.assertEqual('redis', launch.call_args.kwargs['env']['WALLET_ARM'])
+            stop.assert_called_once_with(process)
+
     def test_session_connection_summary_rejects_out_of_order_and_unreconciled_frames(self):
         writes = dict(cohort=2, idle_before=9, idle_after=11, observed=30,
                       connections=dict(fresh=dict(count=12), reused=dict(count=18)))

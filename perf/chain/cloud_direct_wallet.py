@@ -413,7 +413,7 @@ class WalletTrial(issuer.ThreadExperiment):
                          issuer_span=0, issuer_producer_ms=issuer.ISSUER_PRODUCER_WAIT,
                          issue_fetch_min_bytes=issuer.ISSUER_FETCH_MIN_BYTES, snapshot_mode=self.snapshot_mode,
                          reconcile_initial_ms=3600000, receipt_clock='client_delivered')
-        if self.ceiling:
+        if self.ceiling or self.redis_scale:
             self.data['client_mode'] = 'shared'
         if self.auth:
             self.data['auth'] = self.auth
@@ -479,11 +479,12 @@ class WalletTrial(issuer.ThreadExperiment):
                                        *map(str, args)], self.client_environment(), timeout=110))
 
     def issue_session(self, first, rate, seconds):
-        require(self.ceiling, 'Wallet session requires the ceiling trial')
+        require(self.ceiling or self.redis_scale, 'Wallet session requires the ceiling trial')
         if self.generator is None:
             lab.check_host()
-            options = ['--expose-gc', '--max-semi-space-size=32'] if self.burst else []
-            command = ['taskset', '-c', self.client, 'node', *options, 'perf/chain/cloud-direct-wallet.cjs', '--session']
+            options = ['--expose-gc', '--max-semi-space-size=32'] if self.burst or self.redis_scale else []
+            session = '--redis-scale-session' if self.redis_scale else '--session'
+            command = ['taskset', '-c', self.client, 'node', *options, 'perf/chain/cloud-direct-wallet.cjs', session]
             self.generator = self.stack.enter_context(subprocess.Popen(
                 command, env=self.client_environment(), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0))
@@ -583,15 +584,17 @@ class WalletTrial(issuer.ThreadExperiment):
         cpu, processes = lab.cpu_ticks(), profile.cpu_snapshot(self.pids)
         if self.steady:
             driver = json.loads(self.issue_traffic(row, first, rate, seconds))
-        elif self.ceiling:
+        elif self.ceiling or self.redis_scale:
             driver = json.loads(self.issue_session(first, rate, seconds))
         else:
             driver = self.invoke(first, rate, seconds)
         row.update(cpu_detail=profile.cpu_breakdown(cpu, lab.cpu_ticks()),
                    cores=profile.core_delta(processes, profile.cpu_snapshot(self.pids)))
         recipients = summarize(row, driver, first)
-        if self.ceiling:
+        if self.ceiling or self.redis_scale:
             row['client_connections'] = connection_summary(row['writes'], index)
+        if self.redis_scale:
+            issuer.verify_client_diagnostics(row, 'buffer')
         if self.steady:
             issuer.verify_client_diagnostics(row, 'buffer' if self.burst else 'array')
             row.update(steady_profile(self.process_samples, driver, seconds, self.servers.split(',')))
@@ -672,6 +675,10 @@ def summary(row):
     result.update(admission_summary(row, False))
     if 'client_connections' in row:
         result['client_connections'] = row['client_connections']
+    if 'client_diagnostics' in row['writes']:
+        diag = row['writes']['client_diagnostics']
+        result.update(worst_delay=diag['worst_delay'], client_gc=diag['window']['gc'],
+                      event_loop=diag['event_loop'], client_runnable_ms=diag['window']['main_runnable_ms'])
     if 'auth' in row:
         result.update(posts=row['launched'], http_calls=row['http_calls'],
                       **{k: row['delta'][k] for k in ('auth_checks', 'jwt_checks', 'auth_keys', 'auth_calls')})
@@ -689,6 +696,10 @@ def verify_arm(data, arm):
     steady = arm == 'ceiling'
     auth = 'plain' if steady else arm if arm in AUTH_ARMS else None
     ceiling = steady or auth is not None
+    scale = os.environ.get('SUITE') in REDIS_SCALE_ARMS
+    if scale:
+        require(data['client_mode'] == 'shared' and data['second_stack'] is (arm == selected_arms()[1]),
+                'Wrong Redis scale client or stack order')
     if steady:
         require(data['second_stack'] is False and data['client_mode'] == 'shared' and data['auth'] == auth,
                 'Wrong stack or client mode for wallet ceiling')
@@ -734,9 +745,11 @@ def verify_arm(data, arm):
         verify_measurements(row, arm != 'async', arm in ('redis', 'redis24'))
         if auth:
             require(row['auth'] == auth and row['http_calls'] == row['launched'], 'Incorrect wallet auth workload')
-        if ceiling:
+        if ceiling or scale:
             require(row['client_connections'] == connection_summary(row['writes'], index),
                     'Stored wallet session connection counts differ')
+        if scale:
+            issuer.verify_client_diagnostics(row, 'buffer')
         if burst_rate():
             check_socket_counts(row)
         if steady:
