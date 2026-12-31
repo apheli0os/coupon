@@ -74,6 +74,13 @@ FreshRead == \A i \in Tickets : answers[i] # Watermarks =>
     /\ \A p \in Partitions : answers[i][p] >= requestedAt[i][p] + 1
 NoEarlyJoin == cutoff = 0 \/ (syncedThrough < cutoff /\ cutoff <= issued)
 MeasuredAfterDecision == \A i \in reporting : answers[i] # Watermarks /\ i <= syncedThrough
+GroupFailureKeepsUncovered ==
+    [][(cutoff > 0 /\ cutoff' = 0 /\ syncedThrough' = syncedThrough)
+         => \A i \in (syncedThrough + 1)..cutoff : answers'[i] = Watermarks]_vars
+JoinedBeforeCapture ==
+    [][syncedThrough' > syncedThrough =>
+        \A i \in (syncedThrough + 1)..syncedThrough' :
+            \A p \in Partitions : captured[p] >= requestedAt[i][p]]_vars
 StableReply == \A i \in Tickets : answers[i] # Watermarks => answers'[i] = answers[i]
 NoRewriteDuringMeasurement == [][StableReply]_vars
 SharedReadRequiresCompleteSync == [][syncedThrough' > syncedThrough =>

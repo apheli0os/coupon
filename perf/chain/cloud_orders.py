@@ -9,6 +9,7 @@ from pathlib import Path
 import cloud_background as background
 import cloud_checkout as lab
 import cloud_claims
+import cloud_expiry
 import cloud_paths
 import cloud_profile as profile
 from cloud_checkout import require
@@ -19,6 +20,19 @@ def matches(actual, receipts, first, count):
     return (len(actual) == len(rows) == len(receipts) == count and set(actual) == rows
             and {a[0] for a in rows} == {str(uid) for uid in range(first, first + count)}
             and len({a[1] for a in rows}) == len({a[2:4] for a in rows}) == len({a[4] for a in rows}) == count)
+
+
+def payment_bounds(row, unconfirmed):
+    launched, completed = row['launched'], row['completed']
+    cohort = set(range(row['first'], row['first'] + launched))
+    missing, lost = unconfirmed['missing'], unconfirmed['lostCaptures']
+    n = launched - completed
+    require(0 < n <= 512 and row['failures'] == {'timeout': n}
+            and len(missing) == row.get('recovered') and row['calls'].get('pay', 0) == launched - len(missing)
+            and n == len(missing) + len(lost) == len(set(missing + lost)) and set(missing + lost) <= cohort,
+            'Unresolved order or contradictory payment evidence')
+    attempted = cohort.difference(missing)
+    return attempted.difference(lost), attempted
 
 
 def lifecycle_orders_match(receipts, actual, states):
@@ -96,6 +110,7 @@ class Orders(lab.Runner):
                          completion='CAPTURED' if scope == 'plain' else 'order_visible', gateway_observation=False,
                          await_delivery=False, identity_reuse=False, combined_quota=False)
         self.receipts = {}
+        self.bounds = {}
         self.arm = arm
         if arm is not None:
             require(scope == 'plain' and arm in ('default', 'long'), 'Invalid fetch comparison')
@@ -132,28 +147,40 @@ class Orders(lab.Runner):
         cmd = ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-orders.cjs', *map(str, args)]
         return json.loads(lab.execute(cmd, env, payload, timeout=timeout))
 
-    def verify(self, row, paid):
+    def verify(self, row, paid, released=False):
         act, first, count = row['activity'], row['first'], row['launched']
-        state = """o.status=1 AND c.captured_amount=1 AND c.refunded_at IS NULL AND c.next_attempt IS NULL
+        charged = """o.status=1 AND o.stock_restored=0 AND r.state='CREATED' AND s.quantity=1
+            AND c.captured_amount=1 AND c.refunded_at IS NULL AND c.next_attempt IS NULL
             AND l.state='PAID' AND l.captured_amount=1 AND l.refunded_at IS NULL AND l.refunded_amount=0
-            AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at""" if paid else """
-            o.status=0 AND o.pay_time IS NULL AND c.order_id IS NULL AND l.order_id IS NULL"""
+            AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at"""
+        unpaid = ("o.status=2 AND o.stock_restored=1 AND r.state='RELEASED' AND s.quantity=0" if released else
+                  "o.status=0 AND o.stock_restored=0 AND r.state='CREATED' AND s.quantity=1")
+        unpaid += ' AND o.pay_time IS NULL AND c.order_id IS NULL AND l.order_id IS NULL'
+        partial = act in self.bounds
+        state = f'(({charged}) OR ({unpaid}))' if partial else charged if paid else unpaid
         facts = self.sql(f"""
             SELECT o.user_id,o.order_id,r.kafka_partition,r.kafka_offset,
-                   CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
+                   CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version),o.status
             FROM mall_order.seckill_order o
             JOIN mall_order.seckill_kafka_durable_record r ON r.order_id=o.order_id AND r.user_id=o.user_id
             JOIN mall_seckill.seckill_sold_contribution s ON s.activity_id=o.activity_id AND s.order_id=o.order_id
             LEFT JOIN mall_order.local_channel_charge c ON c.order_id=o.order_id AND c.user_id=o.user_id
             LEFT JOIN mall_order.order_payment_ledger l ON l.order_id=o.order_id AND l.user_id=o.user_id
-            WHERE o.activity_id={act} AND r.activity_id=o.activity_id AND r.state='CREATED'
+            WHERE o.activity_id={act} AND r.activity_id=o.activity_id
               AND r.request_key=CONCAT('plain-',o.activity_id,'-',o.user_id)
-              AND s.quantity=1 AND o.stock_bucket=-3 AND o.event_flags=0
+              AND o.stock_bucket=-3 AND o.event_flags=0
               AND o.coupon_id IS NULL AND o.pay_amount=1 AND o.total_amount=1 AND o.discount_amount=0 AND {state}
         """)
-        actual = [tuple(v.split('\t')) for v in facts.splitlines()]
-        if not matches(actual, self.receipts[act], first, count):
+        values = [tuple(v.split('\t')) for v in facts.splitlines()]
+        statuses = {'1', '2' if released else '0'} if partial else {'1' if paid else '0'}
+        if (any(len(v) != 6 or v[-1] not in statuses for v in values)
+                or not matches([v[:-1] for v in values], self.receipts[act], first, count)):
             return False
+        captured = {int(v[0]) for v in values if v[-1] == '1'}
+        if partial:
+            confirmed, attempted = self.bounds[act]
+            if not confirmed <= captured <= attempted:
+                return False
         cohort = f'user_id BETWEEN {first} AND {first+row["planned"]-1}'
         totals = self.sql(f"""
             SELECT total_stock, sold_count,
@@ -166,10 +193,15 @@ class Orders(lab.Runner):
             FROM mall_seckill.seckill_activity WHERE id={act}
         """)
         row['counts'] = list(map(int, totals.split()))
-        charged = count if paid else 0
-        return row['counts'] == [row['planned'], count, count, count, 0, charged, charged, 0]
+        total = len(captured)
+        if row['counts'] != [row['planned'], total if released else count, count, count, 0, total, total, 0]:
+            return False
+        if partial:
+            self.bounds[act] = (captured, captured)
+            row['verified_payments'] = total
+        return True
 
-    def closing(self, row):
+    def closing(self, row, released=False):
         act, first = row['activity'], row['first']
         require(re.fullmatch('[1-9][0-9]{0,18}', str(act)) and type(first) is int
                 and 560000000 <= first < 590000000, 'Unexpected closure identity')
@@ -181,7 +213,7 @@ class Orders(lab.Runner):
                 AND BINARY q.product_code='BENCH-{first}' AND BINARY i.product_code='BENCH-{first}'
         """)
         row['closing_inventory'] = list(map(int, facts.split()))
-        n, sold = row['planned'], row['launched']
+        n, sold = row['planned'], row['verified_payments'] if released else row['launched']
         return row['closing_inventory'] == [2, sold, n, n-sold, n, 1]
 
     def measure_order(self, index, rate, seconds):
@@ -204,6 +236,7 @@ class Orders(lab.Runner):
                 'Invalid order cohort')
         act = row['activity']
         self.receipts[act] = row.pop('receipts')
+        unconfirmed = row.pop('unconfirmed', None)
         row['cpu_busy_pct'] = lab.busy_pct(cpu, lab.cpu_ticks())
         row['statements'] = profile.statement_delta(sql, profile.statement_snapshot(self.sql))
         if self.arm:
@@ -220,9 +253,13 @@ class Orders(lab.Runner):
         self.data['stages'].append(row)
         self.save()
         recovered = row.get('recovered', 0)
-        require(row['completed'] + recovered == row['launched'] == len(self.receipts[act])
-                and (not row['failures'] or mode == 'create' and row['failures'] == {'timeout': recovered}),
-                'Incomplete orders require review')
+        require(row['launched'] == len(self.receipts[act]), 'Missing original receipts')
+        if mode == 'plain' and unconfirmed is not None:
+            self.bounds[act] = payment_bounds(row, unconfirmed)
+        else:
+            require(row['completed'] + recovered == row['launched']
+                    and (not row['failures'] or mode == 'create' and row['failures'] == {'timeout': recovered}),
+                    'Incomplete orders require review')
         if self.arm:
             row['visibility'] = visibility_delta(visibility, end_visibility, row)
         lab.until(lambda: self.verify(row, mode == 'plain'), 40, 'Order or payment records differ')
@@ -233,7 +270,8 @@ class Orders(lab.Runner):
             row['off_clock_payments'] = finished
         end = self.order_counters(self.ports['order'])
         delta = row['delta'] = {k: end[k]-initial[k] for k in initial}
-        require(delta['posted'] == row['launched'] and not any(delta[k] for k in ('invalid','quarantined','failed','split')),
+        require(delta['posted'] == row.get('verified_payments', row['launched'])
+                and not any(delta[k] for k in ('invalid','quarantined','failed','split')),
                 'Merchant anomalies')
         totals = row['per_second']['totals']
         require(sum(row['calls'].values()) == totals['total_calls'] and totals['total_paid'] == row['completed']
@@ -247,6 +285,19 @@ class Orders(lab.Runner):
         require(not steady['eligible'] or row['window']['effective_inflight'] is not None, 'Missing occupancy')
         self.save()
         return row['status'] == 'completed' and (seconds < 16 or steady['eligible'])
+
+    def observe_expiry(self, row):
+        unpaid = row['launched'] - row['verified_payments']
+        if unpaid == 0:
+            return
+        remaining = cloud_expiry.order_deadline(self, row['activity'])
+        row['unpaid_recovery'] = dict(remaining_seconds=remaining, cancelled=unpaid, complete=False)
+        self.phase('observe unpaid releases after closure')
+        time.sleep(remaining)
+        lab.until(lambda: self.closing(row, True) and self.verify(row, True, True), 150,
+                  'Unpaid order, stock release or payment evidence differs after expiry')
+        row['unpaid_recovery']['complete'] = True
+        self.save()
 
     def cancel_lifecycle(self):
         self.phase('reserve three independent buyers')
@@ -347,6 +398,8 @@ class Orders(lab.Runner):
             require(self.verify(row, True), 'Payment record changed at closure')
             row['closed'] = True
             self.save()
+            if 'verified_payments' in row:
+                self.observe_expiry(row)
         if self.arm:
             n = sum(r['launched'] for r in self.data['stages'])
             self.data['final_offsets'] = background.observe_offsets(self.name, n)

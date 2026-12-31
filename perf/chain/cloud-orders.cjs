@@ -31,6 +31,7 @@ async function orders(first, rate, seconds, mode) {
   const calls = {};
   const receipts = [];
   const times = {};
+  const lostCaptures = [];
   let awaited = 0;
   const result = await timed(first, rate, seconds, async (user, sent) => {
     const token = driver.credential(user);
@@ -51,14 +52,20 @@ async function orders(first, rate, seconds, mode) {
     calls.pay = (calls.pay || 0) + 1;
     sent();
     const before = performance.now();
-    const status = await capture(user, row.orderId);
-    (times.pay ??= []).push(performance.now() - before);
-    return status;
+    try {
+      const status = await capture(user, row.orderId);
+      (times.pay ??= []).push(performance.now() - before);
+      return status;
+    } catch (error) {
+      lostCaptures.push(user);
+      throw error;
+    }
   });
-  if (mode === 'create' && result.failures.timeout > 0 && result.failures.timeout <= 512 &&
+  if (result.failures.timeout > 0 && result.failures.timeout <= 512 &&
       Object.keys(result.failures).length === 1) {
     const seen = new Set(receipts.map(row => row[0]));
     const missing = Array.from({ length: result.launched }, (_, i) => first + i).filter(uid => !seen.has(uid));
+    if (mode === 'plain') result.unconfirmed = { missing, lostCaptures };
     result.recovered = 0;
     for (let start = 0; start < missing.length; start += 32) {
       const check = await Promise.allSettled(missing.slice(start, start + 32).map(uid => recoverReceipt(activity, uid)));

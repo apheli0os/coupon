@@ -49,6 +49,37 @@ class DirectOrderTest(unittest.TestCase):
             duplicate = [rows[0], tuple(rows[0][i] if i == pos else v for i, v in enumerate(rows[1]))]
             self.assertFalse(orders.matches(duplicate, duplicate, 1, 2))
 
+    def test_reconcile_only_known_requests_and_never_credit_a_new_capture(self):
+        row = dict(first=1, launched=3, completed=1, recovered=1, calls={'pay': 2}, failures={'timeout': 2})
+        uncertain = dict(missing=[2], lostCaptures=[3])
+        self.assertEqual(({1}, {1, 3}), orders.payment_bounds(row, uncertain))
+        for buyers in (dict(missing=[1], lostCaptures=[1]), dict(missing=[4], lostCaptures=[3])):
+            with self.assertRaises(RuntimeError):
+                orders.payment_bounds(row, buyers)
+        for error in (dict(recovered=0), dict(completed=2), dict(calls={'pay': 3}), dict(failures={'other': 2})):
+            with self.assertRaises(RuntimeError):
+                orders.payment_bounds(dict(row, **error), uncertain)
+
+    def test_timeout_reconciliation_requires_the_same_paid_orders_through_expiry(self):
+        runner = object.__new__(orders.Orders)
+        row = dict(activity='12', first=1, planned=4, launched=3, completed=1)
+        runner.receipts = {'12': [[i, str(10+i), 0, str(i), f'1:{i}:1'] for i in range(1, 4)]}
+        runner.bounds = {'12': ({1}, {1, 3})}
+        def verify(states, released=False):
+            facts = '\n'.join('\t'.join(map(str, [*rec, state]))
+                              for rec, state in zip(runner.receipts['12'], states))
+            paid = states.count(1)
+            totals = f'4 {paid if released else 3} 3 3 0 {paid} {paid} 0'
+            runner.sql = MagicMock(side_effect=[facts, totals])
+            return runner.verify(row, True, released)
+        self.assertFalse(verify([0, 0, 1]))
+        self.assertFalse(verify([1, 1, 0]))
+        self.assertTrue(verify([1, 0, 1]))
+        self.assertEqual((1, 2), (row['completed'], row['verified_payments']))
+        self.assertFalse(verify([1, 2, 2], True))
+        self.assertFalse(verify([1, 1, 2], True))
+        self.assertTrue(verify([1, 2, 1], True))
+
     def test_exact_sku_closure_across_different_table_collations(self):
         runner = object.__new__(orders.Orders)
         runner.sql = MagicMock(return_value='2 7 10 3 10 1')

@@ -32,7 +32,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.IntFunction;
@@ -217,7 +221,8 @@ public class KafkaDurableFenceFollower {
     private List<TopicPartition> assigned = List.of();
     private final LongSupplier syncClock;
     private final AtomicLong requested = new AtomicLong();
-    private long syncedThrough;
+    private final Object readers = new Object();
+    private CompletableFuture<Void> queuedRead;
     private volatile boolean closed;
     private LaneTargets lastTargets;
 
@@ -368,46 +373,89 @@ public class KafkaDurableFenceFollower {
             return syncActivityPartitionLanes(activityId);
         }
         var policy = sharing;
-        long ticket = policy != null && policy.enabled() ? requested.incrementAndGet() : 0;
         long waitStart = System.nanoTime();
         long deadline = deadline();
         long lockWaitNanos = 0L;
         long workNanos = 0L;
         StageOutcome outcome = StageOutcome.ERROR;
         try {
-            access.lock();
-            try {
+            var read = joinRead(policy);
+            if (!read.leader()) {
+                try {
+                    awaitRead(read.done(), deadline);
+                } finally {
+                    lockWaitNanos = System.nanoTime() - waitStart;
+                }
+                requireOpen();
+                timeLeft(deadline);
+                if (policy != null) {
+                    policy.shared().increment();
+                }
+                outcome = StageOutcome.SHARED;
+            } else {
+                access.lock();
                 long acquired = System.nanoTime();
                 lockWaitNanos = acquired - waitStart;
                 try {
+                    if (read.done() != null) {
+                        synchronized (readers) {
+                            queuedRead = null;
+                        }
+                    }
                     requireOpen();
                     timeLeft(deadline);
-                    if (ticket == 0 || ticket > syncedThrough) {
-                        long cutoff = requested.get();
-                        syncPartitions(null, -1L, deadline);
-                        syncedThrough = cutoff;
-                        if (policy != null) {
-                            policy.syncs().increment();
-                        }
-                        outcome = StageOutcome.SYNC;
-                    } else {
-                        policy.shared().increment();
-                        outcome = StageOutcome.SHARED;
-                    }
-                    AtomicLong observed = maxSeqByActivity.get(activityId);
-                    return observed == null ? 0L : observed.get();
+                    syncPartitions(null, -1L, deadline);
+                    outcome = StageOutcome.SYNC;
                 } finally {
                     workNanos = System.nanoTime() - acquired;
+                    access.unlock();
+                    if (read.done() != null) {
+                        if (outcome == StageOutcome.SYNC) {
+                            read.done().complete(null);
+                        } else {
+                            read.done().completeExceptionally(new IllegalStateException("Kafka progress unavailable"));
+                        }
+                    }
                 }
-            } finally {
-                access.unlock();
+                if (policy != null) {
+                    policy.syncs().increment();
+                }
             }
+            AtomicLong observed = maxSeqByActivity.get(activityId);
+            return observed == null ? 0L : observed.get();
         } finally {
             KafkaDurableMetrics metrics = durableMetrics;
             if (metrics != null) {
                 metrics.recordStageNanos(AdmissionFlow.PURCHASE, AdmissionStage.FENCE_PRE_LOCK_WAIT, outcome, lockWaitNanos);
                 metrics.recordStageNanos(AdmissionFlow.PURCHASE, AdmissionStage.FENCE_PRE_SYNC, outcome, workNanos);
             }
+        }
+    }
+
+    private record Read(boolean leader, CompletableFuture<Void> done) { }
+
+    private Read joinRead(ReadSharing policy) {
+        if (policy == null || !policy.enabled()) {
+            return new Read(true, null);
+        }
+        synchronized (readers) {
+            boolean leader = queuedRead == null;
+            if (leader) {
+                queuedRead = new CompletableFuture<>();
+            }
+            requested.incrementAndGet();
+            return new Read(leader, queuedRead);
+        }
+    }
+
+    private void awaitRead(CompletableFuture<Void> read, long deadline) {
+        try {
+            read.get(timeLeft(deadline), TimeUnit.NANOSECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted awaiting Kafka progress", interrupted);
+        } catch (ExecutionException | TimeoutException unavailable) {
+            throw new IllegalStateException("Cannot verify Kafka progress", unavailable);
         }
     }
 

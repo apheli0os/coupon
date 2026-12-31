@@ -371,6 +371,51 @@ class KafkaDurableFenceFollowerTest {
     }
 
     @Test
+    void failedSharedReadReleasesAllWaitersAndNextCallRetriesFromKafka() throws Exception {
+        var reader = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        var partition = new TopicPartition(TOPIC, 0);
+        reader.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        reader.updateBeginningOffsets(Map.of(partition, 0L));
+        var registry = new SimpleMeterRegistry();
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(6), reader, false);
+        follower.configureReadSharing(true, registry);
+        var access = (java.util.concurrent.locks.ReentrantLock)
+                org.springframework.test.util.ReflectionTestUtils.getField(follower, "access");
+        var requests = (AtomicLong) org.springframework.test.util.ReflectionTestUtils.getField(follower, "requested");
+        assertNotNull(access);
+        assertNotNull(requests);
+        var pool = Executors.newFixedThreadPool(3);
+        var calls = new java.util.ArrayList<java.util.concurrent.Future<Long>>();
+        try {
+            access.lock();
+            try {
+                for (int i = 0; i < 3; i++) {
+                    calls.add(pool.submit(() -> follower.syncAndGetMaxSeq(42)));
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (requests.get() < 3 && System.nanoTime() < deadline) {
+                    Thread.sleep(2);
+                }
+                assertEquals(3L, requests.get());
+                waitForQueue(access, 1);
+            } finally {
+                access.unlock();
+            }
+            for (var future : calls) {
+                var error = assertThrows(java.util.concurrent.ExecutionException.class, () -> future.get(3, TimeUnit.SECONDS));
+                assertTrue(error.getCause() instanceof IllegalStateException);
+            }
+            assertEquals(0, registry.get("mall.seckill.kafka_durable.fence_shared_reads").counter().count());
+            reader.updateEndOffsets(Map.of(partition, 0L));
+            assertEquals(0L, follower.syncAndGetMaxSeq(42));
+        } finally {
+            pool.shutdownNow();
+            follower.close();
+            registry.close();
+        }
+    }
+
+    @Test
     void incompleteEndOffsetsNeverAuthorizeASharedRead() {
         var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
         var node = new Node(1, "b1", 9092);

@@ -34,7 +34,11 @@ def cohort(row):
 
 
 def seconds_until_due(runner, row):
-    activity, _, _ = cohort(row)
+    return order_deadline(runner, cohort(row)[0])
+
+
+def order_deadline(runner, activity):
+    require(re.fullmatch('[1-9][0-9]{0,18}', str(activity)), 'Invalid order activity')
     remaining = int(runner.sql(f"""
         SELECT COALESCE(MAX(TIMESTAMPDIFF(SECOND,NOW(),DATE_ADD(create_time, INTERVAL 15 MINUTE))),0)
           FROM mall_order.seckill_order WHERE activity_id={activity} AND status=0
