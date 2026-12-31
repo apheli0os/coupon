@@ -7,11 +7,11 @@ const receipt = (id = '501', state = 'DELIVERED') => ({ state, claimId: id, user
 const pending = () => receipt('501', 'PENDING');
 const noWait = async () => {};
 
-test('the isolated compiler comparison reverses only the engine flag and repeats the real 4k windows', () => {
-  const { calibrationPlan, compilerArms } = require('./cloud-wallet-calibration.cjs');
-  assert.deepEqual(compilerArms(false), [[], ['--no-concurrent-recompilation']]);
-  assert.deepEqual(compilerArms(true), compilerArms(false).reverse());
-  assert.deepEqual(calibrationPlan(), [[1000, 15, 'off'], [4000, 30, 'paced'], [4000, 60, 'paced']]);
+test('the isolated preparation comparison reverses only explicit GC and repeats the real 4k windows', () => {
+  const { calibrationPlan, preparationArms } = require('./cloud-wallet-calibration.cjs');
+  assert.deepEqual(preparationArms(false), ['forced', 'auto']);
+  assert.deepEqual(preparationArms(true), preparationArms(false).reverse());
+  assert.deepEqual(calibrationPlan(), [[1000, 15, 'off'], [4000, 30, 'observe'], [4000, 60, 'observe']]);
 });
 
 test('recovery requests require a hosted isolated Redis wallet and known operations', async () => {
@@ -129,13 +129,16 @@ test('only a manually paired Redis target can opt into exploration and warmup st
   }
 });
 
-test('only measured Kafka cohorts add a cold primer and pace starts at high rates', async () => {
+test('only measured Kafka cohorts use the automatic collector and observe high rate starts', async () => {
   const env = { WALLET_REDIS_SCALE: 'true', WALLET_REDIS_PAIR: 'true', WALLET_ARM: 'redis',
     GITHUB_EVENT_NAME: 'workflow_dispatch', WALLET_COMMIT_CLOCK: 'true', WALLET_KAFKA_PAIR: 'true' };
   const observed = [];
   const run = (args, arm, scope) => measure(args, arm, scope, {
-    setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => {},
-    clientDiagnostics: () => ({ prepared() {}, close() {} }),
+    setup: async () => ({ template: '55' }), prepareBuyers: () => () => 't', gc: () => assert.fail('forced collection'),
+    clientDiagnostics: (storage, mode) => {
+      assert.equal(mode, 'auto');
+      return { prepared() {}, close() {} };
+    },
     drive: async (...args) => {
       observed.push([args[1], args.at(-1)]);
       return { samples: [], writes: {}, stop: '', failures: {} };

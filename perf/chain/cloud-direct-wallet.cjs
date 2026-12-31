@@ -216,7 +216,8 @@ async function measure(args, arm, env = process.env, deps = {}) {
   }
   const allowedRate = scale ? rate : target;
   const storage = target || scale ? 'buffer' : 'array';
-  const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage) : null;
+  const traced = env.WALLET_COMMIT_CLOCK === 'true' && scale;
+  const diagnostics = env.WALLET_STEADY === 'true' || scale ? createDiagnostics(storage, traced ? 'auto' : null) : null;
   let pool;
   try {
     const preparing = performance.now();
@@ -225,7 +226,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
       close();
       pool = await openPool(1536);
     }
-    if (target || scale) gc();
+    if ((target || scale) && !traced) gc();
     const prepared = performance.now() - preparing;
     diagnostics?.prepared();
     const clock = traffic(seconds);

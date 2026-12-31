@@ -522,6 +522,66 @@ test('tight tail scheduling records the final socket handoff and preserves absol
   }
 });
 
+test('measuring the last dispatch separates preemption, launch and finish without moving any slot', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  const run = async outcome => {
+    let clock = 0;
+    const diagnostics = clientDiagnostics('buffer', 'auto');
+    diagnostics.prepared();
+    try {
+      return await drive(first, 1000, 15, '123', async (buyer, path, key, write) => {
+        if (buyer === first + 14999 && outcome === 'write') clock = 15000;
+        write(true);
+        return accepted(buyer);
+      }, () => clock, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        assert.ok(precise && !poll);
+        trace.resume = clock + .125;
+        trace.wake = trace.resume;
+        clock = due + (due === 14999 && outcome === 'launch' ? 1.5 : 0);
+      }, true, 'tick', required => {
+        assert.ok(required > 0 && required <= 10);
+        return required;
+      }, diagnostics, 1000, 1.5);
+    } finally {
+      diagnostics.close();
+    }
+  };
+  for (const [outcome, expected, reason] of [['ok', 15000, undefined], ['launch', 14999, 'window_end'],
+    ['write', 15000, 'late_write']]) {
+    const row = await run(outcome);
+    const timing = row.writes.timing;
+    assert.equal(row.stop_at?.reason, reason);
+    assert.equal(row.samples.length, expected);
+    assert.ok(row.samples.every((sample, i) => sample[1] === i));
+    assert.equal(timing.preparation_gc, 'auto');
+    assert.equal(timing.last_wait.due_before_end_us, 1000);
+    assert.equal(timing.last_wait.yield_us, 125);
+    assert.equal(timing.last_wait.overshoot_us, outcome === 'launch' ? 1500 : 0);
+    assert.equal(timing.last_write_before_end_us, outcome === 'write' ? 0 : outcome === 'launch' ? 2000 : 1000);
+    assert.ok(timing.opening.elapsed_ms >= 0 && timing.tail.elapsed_ms >= 0);
+  }
+});
+
+test('a saturated client reports its partial opening without inventing a final wait', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  const diagnostics = clientDiagnostics('buffer', 'forced');
+  diagnostics.prepared();
+  let clock = 0;
+  try {
+    const row = await drive(first, 4000, 30, '123', async (buyer, path, key, finish) => {
+      finish(false);
+      return accepted(buyer);
+    }, () => clock, async () => { clock += 120; }, undefined, true, 'tick', () => 0, diagnostics, 4000);
+    assert.equal(row.samples.length, 1);
+    assert.equal(row.stop_at.reason, 'late');
+    assert.equal(row.writes.timing.last_wait, null);
+    assert.equal(row.writes.timing.tail, undefined);
+    assert.equal(row.writes.timing.preparation_gc, 'forced');
+  } finally {
+    diagnostics.close();
+  }
+});
+
 test('short final spin preserves the exact arrival grid and write deadline', async () => {
   for (const [window, spins] of [[undefined, 9], [1.5, 2]]) {
     let clock = 0;

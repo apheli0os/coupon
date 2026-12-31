@@ -142,7 +142,7 @@ function worstDelay(start, rate, sends, stopAt, entries) {
     gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
 }
 
-function clientDiagnostics(storage) {
+function clientDiagnostics(storage, preparationGc = null) {
   const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
   const batches = [];
   const observer = new PerformanceObserver(list => batches.push(list));
@@ -153,10 +153,12 @@ function clientDiagnostics(storage) {
   observer.observe({ entryTypes: ['gc'] });
   const before = clientPoint();
   return {
+    preparationGc,
     prepared() { prepared = clientPoint(); },
     start() {
       opening = clientPoint();
       loop.enable();
+      return opening;
     },
     async finish(start, end, rate, sends, stopAt) {
       loop.disable();
@@ -194,15 +196,64 @@ function parkBeforeDeadline(due, now, park) {
   if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
 }
 
-async function yieldAtBoundary(due, precise, poll, spin = false) {
+async function yieldAtBoundary(due, precise, poll, spin = false, trace) {
   if (precise) {
     if (poll) await yieldLoop();
     else await new Promise(resolve => process.nextTick(resolve));
-    if (!spin) parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
+    if (trace) trace.resume = performance.now();
+    if (!spin) parkBeforeDeadline(due, () => performance.now(), delay => {
+      if (trace) trace.park = delay;
+      Atomics.wait(boundaryClock, 0, 0, delay);
+    });
+    if (trace) trace.wake = performance.now();
   } else {
     await yieldLoop();
   }
   while (performance.now() < due) {}
+}
+
+function timingWindow(start, end, first, point, policy) {
+  let opening;
+  let tail;
+  let closed;
+  let last;
+  const micros = ms => Math.round(ms * 1000);
+  return {
+    checkpoint(tick) {
+      if (!opening && tick - start >= 400) {
+        opening = point();
+        return true;
+      }
+      if (!tail && tick >= end - 25 && tick < end - 10) {
+        tail = point();
+        return true;
+      }
+      return false;
+    },
+    wait(tick, due) {
+      last = { tick, due, kind: 'timer', park: 0 };
+      return last;
+    },
+    close() { closed ??= point(); },
+    summary(writes) {
+      closed ??= point();
+      const span = (a, b) => {
+        const { gc, ...phase } = clientPhase(a, b, []);
+        return phase;
+      };
+      let edge = null;
+      if (last) {
+        const { tick, due, kind, park, ready, resume, wake, returned } = last;
+        edge = { kind, due_before_end_us: micros(end - due), entered_before_end_us: micros(end - tick),
+          flush_us: ready == null ? null : micros(ready - tick),
+          yield_us: resume == null ? null : micros(resume - ready),
+          park_requested_us: micros(park), park_elapsed_us: wake == null ? null : micros(wake - resume),
+          elapsed_us: micros(returned - tick), overshoot_us: micros(returned - due) };
+      }
+      return { preparation_gc: policy, opening: span(first, opening ?? closed), tail: tail && span(tail, closed),
+        last_wait: edge, last_write_before_end_us: writes.end_margin_us };
+    }
+  };
 }
 
 async function yieldAtStartup(target, tick, now, pause, yieldOnce) {
@@ -255,11 +306,13 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   let stop = '';
   let firstError = null;
   let delay = 0;
-  diagnostics?.start();
+  const firstPoint = diagnostics?.start();
   const initialCpu = process.cpuUsage();
   const epoch = Date.now();
   const start = now();
   const end = start + seconds * 1000;
+  const timing = fixedProbe && diagnostics?.preparationGc
+    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc) : null;
   const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
@@ -293,6 +346,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
     writes.end_margin_us = Math.floor((end - time) * 1000);
+    if (timing && writes.observed === sends.length) timing.close();
     const writeLag = Math.ceil((time - due) * 1000);
     writes.max_delay_us = Math.max(writes.max_delay_us, writeLag);
     if (startupSlot) {
@@ -307,6 +361,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     const due = Math.min(end, planned + shifted);
     const startupSlot = startup !== null && index < startup.slots;
     let tick = now();
+    if (timing?.checkpoint(tick)) tick = now();
     if (paceStartup) {
       const target = index === 0 ? due : Math.max(due, start + sends[index - 1] + startupSpacing);
       paceStartup = tick < startupPacingEnd && target < startupPacingEnd && index < startup.slots + responseBatch &&
@@ -331,17 +386,21 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     while (tick < due && !stop) {
       consecutive = 0;
       const remaining = due - tick;
+      const trace = timing && end - tick <= 25 ? timing.wait(tick, due) : null;
       if (end - tick <= 10 && remaining < 3) {
         let poll = false;
         if (pacing === 'tick' && available) {
           const left = rate * seconds - index;
-          let shortage = available() < left;
+          let shortage = available(left) < left;
           if (!shortage && writes.observed < launched) {
             writes.boundary.flushTurns++;
             await new Promise(resolve => process.nextTick(resolve));
-            if (stop) break;
+            if (stop) {
+              if (trace) trace.returned = now();
+              break;
+            }
             if (writes.observed === launched) writes.boundary.flushed++;
-            shortage = available() < left;
+            shortage = available(left) < left;
           }
           poll = shortage || writes.observed < launched;
           writes.boundary.rounds++;
@@ -350,11 +409,16 @@ async function drive(first, rate, seconds, template, send, now = () => performan
         }
         const spin = fixedProbe && !poll && end - tick <= tailSpinMs;
         if (spin) writes.boundary.tailSpins++;
-        await yieldOnce(due, pacing === 'tick', poll, spin);
+        if (trace) {
+          trace.kind = poll ? 'poll' : spin ? 'spin' : 'park';
+          trace.ready = now();
+        }
+        await yieldOnce(due, pacing === 'tick', poll, spin, trace);
       } else {
         await pause(Math.max(1, Math.floor(remaining)));
       }
       const next = now();
+      if (trace) trace.returned = next;
       if (firstPace === 'paced' && !stop && next <= tick) throw new Error('pacing_clock_stalled');
       tick = next;
     }
@@ -423,11 +487,13 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
+  if (stop && timing) timing.close();
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
   const elapsedWall = Date.now() - epoch;
   const busy = (cpu.user + cpu.system) / Math.max(1, (finished - start) * 1000);
+  if (timing) writes.timing = timing.summary(writes);
   if (diagnostics) {
     writes.client_diagnostics = await diagnostics.finish(start, finished, rate, sends.subarray(0, launched), stopAt);
   }

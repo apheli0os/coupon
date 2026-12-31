@@ -987,8 +987,14 @@ if (require.main === module) main().catch(e => {
   process.exitCode = 1;
 }).finally(() => agent.destroy());
 
-function idleSockets() {
-  return Object.values(agent.freeSockets).reduce((sum, entries) => sum + entries.filter(socket => !socket.destroyed).length, 0);
+function idleSockets(required = Infinity) {
+  let idle = 0;
+  for (const sockets of Object.values(agent.freeSockets)) {
+    for (const socket of sockets) {
+      if (!socket.destroyed && ++idle >= required) return idle;
+    }
+  }
+  return idle;
 }
 
 module.exports = { enroll, greenSelection, recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, preparationPace, port, pathPort, transportError, credential, request, setup, id, idleSockets, close: () => agent.destroy(), countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, buy, claim, claimDelay, distribution, evaluateSteadyState, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, readDuringWithdrawal };

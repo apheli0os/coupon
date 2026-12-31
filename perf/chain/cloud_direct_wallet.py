@@ -48,6 +48,7 @@ WAKE_24 = ('redis24', 'explore24', *QUEUE_PARTITIONS)
 REDIS_ARMS = ('redis', *WAKE_24)
 QUEUE_METRICS = ('kafka_sent', 'kafka_fetched', 'kafka_deferred', 'kafka_invalid', 'kafka_redrive',
                  'kafka_replayed_or_stale', 'kafka_unresolved')
+WAIT_OUTCOMES = ('direct', 'notified', 'timeout')
 REDIS_SCALE_ARMS = {
     **SCHEDULE_ARMS,
     **KAFKA_ARMS,
@@ -453,6 +454,51 @@ def redispatches(coupon):
     return int(count)
 
 
+def observes_waits(arm):
+    return (arm == 'kafka2p' and os.environ.get('SUITE') in commit_clock.SUITES
+            and os.environ.get('GITHUB_EVENT_NAME') == 'workflow_dispatch')
+
+
+def receipt_wait_counters(coupon):
+    counts = lab.receipt_signal_counters(coupon)
+    for outcome in WAIT_OUTCOMES:
+        count = lab.value(coupon, 'mall_coupon_issue_receipt_total', f'outcome="{outcome}"')
+        require(count is not None and count >= 0 and count.is_integer(), 'Invalid coupon receipt outcome counter')
+        counts['delivery_' + outcome] = int(count)
+    return counts
+
+
+def wait_evidence(row):
+    delta = row['delta']
+    return dict(default_wait_slots=256, default_timeout_ms=100, spring_async_redispatches=delta['redispatches'],
+                kafka_redrives=delta['redis_kafka_redrive'], outcomes={k: delta['delivery_' + k] for k in WAIT_OUTCOMES},
+                signals={k: delta['signal_' + k] for k in lab.SIGNAL_REASONS}, receipt_gets=row['polls'],
+                wallet_selects=row['sql'].get('mall_coupon:SELECT:user_coupon', {}).get('count', 0))
+
+
+def verify_wait_evidence(row, arm):
+    enabled = observes_waits(arm)
+    require(('wait_evidence' in row) == enabled, 'Missing or unexpected wallet wait evidence')
+    if not enabled:
+        return
+    evidence = wait_evidence(row)
+    require(row['wait_evidence'] == evidence, 'Changed wallet wait evidence')
+    if row['stop'] or row['failures'] or row['launched'] != row['planned']:
+        return
+    outcomes, signals = evidence['outcomes'], evidence['signals']
+    fallback = signals['saturated'] + signals['duplicate']
+    clock = row['wallet_clock']
+    require(all(type(n) is int and n >= 0 for n in (*outcomes.values(), *signals.values()))
+            and not row.get('intake_only') and not signals['cancelled']
+            and sum(outcomes.values()) == row['launched'] == row['observed_delivered']
+            and signals['early'] <= outcomes['notified'] <= clock['direct_receipts']
+            and fallback <= outcomes['direct']
+            and signals['late_near'] + signals['late_far'] <= outcomes['timeout']
+            and outcomes['timeout'] + fallback <= row['pending'] == clock['polled_receipts'] <= row['polls']
+            and clock['direct_receipts'] + clock['polled_receipts'] == row['launched'],
+            'Wallet wait outcomes do not reconcile with complete receipts')
+
+
 def verify_post_auth(delta, posts, maximum):
     extra = delta['redispatches']
     require(type(extra) is int and 0 <= extra <= maximum, 'Invalid async dispatch count')
@@ -569,6 +615,26 @@ def verify_startup(row):
             'Missing or inconsistent client startup evidence')
 
 
+def verify_client_timing(row):
+    evidence = row['writes']['timing']
+    require(evidence['preparation_gc'] == 'auto'
+            and evidence['last_write_before_end_us'] == row['writes']['end_margin_us'],
+            'Wrong preparation or final write timing')
+    for span in (evidence['opening'], evidence.get('tail')):
+        if span is not None:
+            require(all(type(span[k]) in (float, int) and math.isfinite(span[k]) and span[k] >= 0
+                        for k in ('elapsed_ms', 'main_runtime_ms', 'main_runnable_ms', 'user_us', 'system_us')),
+                    'Missing client scheduling evidence')
+    wait = evidence['last_wait']
+    if wait is not None:
+        require(wait['kind'] in ('timer', 'spin', 'poll', 'park')
+                and 0 <= wait['due_before_end_us'] <= wait['entered_before_end_us'] <= 25000
+                and wait['elapsed_us'] >= 0 and wait['park_requested_us'] >= 0
+                and abs(wait['elapsed_us'] - wait['entered_before_end_us']
+                        + wait['due_before_end_us'] - wait['overshoot_us']) <= 2,
+                'Inconsistent final client wait')
+
+
 def steady_profile(samples, driver, seconds, servers):
     start = driver['epoch']
     elapsed = seconds * 1000
@@ -665,6 +731,8 @@ class WalletTrial(issuer.ThreadExperiment):
                 counts['redispatches'] = redispatches(coupon)
                 for key in QUEUE_METRICS:
                     counts['redis_' + key] = lab.value(coupon, 'mall_coupon_redis_wallet_total', f'operation="{key}"') or 0
+            if observes_waits(self.data['arm']):
+                counts.update(receipt_wait_counters(coupon))
         return counts
 
     def client_environment(self):
@@ -825,6 +893,13 @@ class WalletTrial(issuer.ThreadExperiment):
         elif not self.direct:
             self.drain(identity(driver['template']), len(recipients))
         after, finish, final, _, _ = self.metrics()
+        row['admission_after'] = self.admission
+        row['timers'] = profile.timer_delta(timers, finish)
+        row['sql'] = profile.statement_delta(queries, final)
+        row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
+        if observes_waits(self.data['arm']):
+            row['wait_evidence'] = wait_evidence(row)
+            self.save()
         row.update(self.verify_template(driver['template'], row['planned'], recipients, first, row['launched'], drained=True))
         if self.clock is not None:
             clock_id, wallets = self.clock_wallets
@@ -832,13 +907,10 @@ class WalletTrial(issuer.ThreadExperiment):
             require(clock_id == identity(driver['template']), 'Commit template mismatch')
             row['wallet_clock'] = commit_clock.summarize_commits(row, driver, wallets, self.clock.read(clock_id))
             row['commit_backlog'] = commit_backlog(row)
-        row['admission_after'] = self.admission
-        row['timers'] = profile.timer_delta(timers, finish)
-        row['sql'] = profile.statement_delta(queries, final)
-        row['delta'] = {k: round(after[k] - v, 3) for k, v in before.items() if v is not None and after[k] is not None}
         verify_measurements(row, self.direct, self.redis_wallet)
         if os.environ.get('SUITE') in KAFKA_ARMS:
             verify_queue(row, self.data['arm'] in QUEUE_PARTITIONS)
+        verify_wait_evidence(row, self.data['arm'])
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -913,6 +985,9 @@ def summary(row):
         result['wallet_clock'] = row['wallet_clock']
         result['commit_backlog'] = row['commit_backlog']
         result['startup'] = row['writes'].get('startup')
+        result['client_timing'] = row['writes']['timing']
+    if 'wait_evidence' in row:
+        result['wait_evidence'] = row['wait_evidence']
     if 'initial_in_window' in row:
         if row.get('intake_only'):
             result.update({k: row[k] for k in ('intake_only', 'accepted', 'accepted_ms', 'accepted_scheduled_ms',
@@ -993,6 +1068,7 @@ def verify_arm(data, arm):
                 'Missing or unexpected post-commit measurement')
         if 'wallet_clock' in row:
             verify_startup(row)
+            verify_client_timing(row)
         require((row['kind'], row['rate'], row['seconds']) == plan[index] and row['audited']
                 and row['planned'] == row['rate'] * row['seconds'] and row['qualified'] == qualified(row)
                 and (index + 1 == len(rows) or may_continue(row)),
@@ -1016,6 +1092,7 @@ def verify_arm(data, arm):
                     and row['initial_tps'] == (round(row['initial_in_window'] / row['seconds'], 3) if complete else None)
                     and row['window_tps'] == (round(observed / row['seconds'], 3) if complete and not intake else None),
                     'Invalid window rates')
+        verify_wait_evidence(row, arm)
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
         else:

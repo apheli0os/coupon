@@ -19,6 +19,52 @@ def frame(rate=10, seconds=30):
 
 
 class DirectWalletTest(unittest.TestCase):
+    def test_wait_counters_use_existing_receipt_metrics(self):
+        signals = dict(early=2, late_near=1, late_far=1, saturated=1, duplicate=1, cancelled=0)
+        outcomes = dict(direct=4, notified=3, timeout=3)
+        lines = [f'mall_coupon_issue_receipt_signal_total{{reason="{key}"}} {count}' for key, count in signals.items()]
+        lines.extend(f'mall_coupon_issue_receipt_total{{outcome="{key}"}} {count}' for key, count in outcomes.items())
+        counts = trial.receipt_wait_counters('\n'.join(lines))
+        self.assertEqual(dict(signal_early=2, signal_late_near=1, signal_late_far=1, signal_saturated=1,
+                              signal_duplicate=1, signal_cancelled=0, delivery_direct=4, delivery_notified=3,
+                              delivery_timeout=3), counts)
+        with self.assertRaisesRegex(RuntimeError, 'Invalid coupon receipt outcome counter'):
+            trial.receipt_wait_counters('\n'.join(lines[:-1]))
+
+    def test_only_complete_waiting_samples_reconcile_receipts(self):
+        counts = dict(delivery_direct=4, delivery_notified=3, delivery_timeout=3, redispatches=7, redis_kafka_redrive=2,
+                      signal_early=2, signal_late_near=1, signal_late_far=1, signal_saturated=1, signal_duplicate=1,
+                      signal_cancelled=0)
+        row = dict(planned=10, launched=10, observed_delivered=10, pending=5, polls=8, stop='', failures={},
+                   wallet_clock=dict(direct_receipts=5, polled_receipts=5), delta=counts,
+                   sql={'mall_coupon:SELECT:user_coupon': {'count': 12}})
+        row['wait_evidence'] = trial.wait_evidence(row)
+        evidence = row['wait_evidence']
+        self.assertEqual((256, 100, 7, 2, 8, 12), tuple(evidence[k] for k in (
+            'default_wait_slots', 'default_timeout_ms', 'spring_async_redispatches', 'kafka_redrives', 'receipt_gets', 'wallet_selects')))
+        for suite in trial.commit_clock.SUITES:
+            with patch.dict(trial.os.environ, SUITE=suite, GITHUB_EVENT_NAME='workflow_dispatch'):
+                trial.verify_wait_evidence(row, 'kafka2p')
+                self.assertFalse(trial.observes_waits('intake2p'))
+                trial.verify_wait_evidence({'intake_only': True}, 'intake2p')
+                with self.assertRaisesRegex(RuntimeError, 'unexpected wallet wait evidence'):
+                    trial.verify_wait_evidence(row, 'intake2p')
+                for key, count in (('delivery_direct', 5), ('signal_duplicate', 2), ('signal_early', 4),
+                                   ('signal_late_far', 3), ('signal_cancelled', 1)):
+                    changed = row | dict(delta=counts | {key: count})
+                    changed['wait_evidence'] = trial.wait_evidence(changed)
+                    with self.assertRaisesRegex(RuntimeError, 'do not reconcile'):
+                        trial.verify_wait_evidence(changed, 'kafka2p')
+                for incomplete in (dict(stop='scheduler', launched=7), dict(failures={'timeout': 1})):
+                    partial = row | incomplete | dict(delta=counts | dict(delivery_direct=1, signal_cancelled=1))
+                    partial['wait_evidence'] = trial.wait_evidence(partial)
+                    trial.verify_wait_evidence(partial, 'kafka2p')
+                    self.assertEqual(1, partial['wait_evidence']['outcomes']['direct'])
+        for env in (dict(SUITE='component-wallet-fanout', GITHUB_EVENT_NAME='workflow_dispatch'),
+                    dict(SUITE=trial.commit_clock.SUITES[0], GITHUB_EVENT_NAME='push')):
+            with patch.dict(trial.os.environ, env):
+                self.assertFalse(trial.observes_waits('kafka2p'))
+
     def test_commit_marks_use_durable_ids_and_a_separate_conservative_clock(self):
         clock = trial.commit_clock
         row = dict(launched=3, planned=3, rate=3, seconds=1, wallet_rows=3, intake_only=True, stop='', failures={})
@@ -269,6 +315,20 @@ class DirectWalletTest(unittest.TestCase):
         self.assertTrue(profile([8, 9, 8, 14, 13, 14, 21, 22, 8])['rising'])
         self.assertTrue(profile([8] * 6 + [30] * 3)['step'])
         self.assertTrue(profile([8] * 6 + [13, 14, 15])['growing'])
+
+    def test_last_wait_retains_overrun_and_rejects_inconsistent_evidence(self):
+        span = dict(elapsed_ms=24.7, main_runtime_ms=13.1, main_runnable_ms=10.8, user_us=14560, system_us=2100)
+        wait = dict(kind='spin', due_before_end_us=500, entered_before_end_us=900,
+                    elapsed_us=1100, overshoot_us=700, park_requested_us=0)
+        timing = dict(preparation_gc='auto', opening=span, tail=span, last_wait=wait, last_write_before_end_us=800)
+        def check(data):
+            trial.verify_client_timing(dict(writes=dict(timing=data, end_margin_us=800)))
+        check(timing)
+        check(timing | dict(last_wait=None, tail=None))
+        for change in (dict(last_wait=wait | dict(overshoot_us=0)), dict(tail=span | dict(main_runtime_ms=-1)),
+                       dict(preparation_gc='forced'), dict(last_write_before_end_us=-3)):
+            with self.assertRaises(RuntimeError):
+                check(timing | change)
 
     def test_startup_evidence_counts_only_the_scheduled_first_tenth_of_a_second(self):
         startup = dict(mode='observe', slots=600, launched=600, observed=600, fresh=28,
