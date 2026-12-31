@@ -251,7 +251,7 @@ def summarize(row, driver, first):
                including_tail_tps=round(sent * 1000 / elapsed, 3) if complete else None)
     row.update({k: driver[k] for k in ('pending', 'polls', 'http_calls', 'peak', 'delay_ms', 'stop',
                                       'stop_at', 'failures', 'client_cpu_cores')})
-    if os.environ.get('SUITE') in KAFKA_ARMS:
+    if 'initial_in_window' in driver:
         initial = driver['initial_in_window']
         require(type(initial) is int and 0 <= initial <= sent, 'Unexpected initial receipt count')
         row.update(initial_in_window=initial, initial_tps=round(initial / seconds, 3) if complete else None,

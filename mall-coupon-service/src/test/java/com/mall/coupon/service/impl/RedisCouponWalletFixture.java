@@ -94,6 +94,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 public final class RedisCouponWalletFixture {
     private static final long BUYER = 681001;
+    private static final long KAFKA_BUYER = 681101;
     private static final long MERCHANT = 681004;
     private final ApplicationContext context;
     private final JdbcTemplate jdbc;
@@ -158,25 +159,25 @@ public final class RedisCouponWalletFixture {
         when(provider.getObject()).thenReturn(wallet);
         var kafka = new RedisWalletKafka(producer, provider, registry);
         wallet.configureKafka(mock());
-        var lost = wallet.accept(template, List.of(request(BUYER, "unsent"))).get(0).result().walletReceipt();
+        var lost = wallet.accept(template, List.of(request(KAFKA_BUYER, "unsent"))).get(0).result().walletReceipt();
         assertEquals(CouponClaimReceipt.State.PENDING, lost.state());
         wallet.configureKafka(kafka);
-        makeRecoveryDue(id, "unsent");
+        makeRecoveryDue(id, KAFKA_BUYER, "unsent");
         wallet.recover();
-        var replies = wallet.accept(template, List.of(request(BUYER, "green"), request(BUYER, "regular")));
+        var replies = wallet.accept(template, List.of(request(KAFKA_BUYER, "green"), request(KAFKA_BUYER, "regular")));
         assertAccounts(id, 0);
-        var accelerated = wallet.expedite(template, BUYER, "green", true, message -> assertEquals(id, message.getTemplateId()));
+        var accelerated = wallet.expedite(template, KAFKA_BUYER, "green", true, message -> assertEquals(id, message.getTemplateId()));
         assertEquals(replies.get(0).result().walletReceipt().claimId(), accelerated.claimId());
         assertEquals(CouponClaimReceipt.State.DELIVERED, accelerated.state());
         var regular = replies.get(1).result().walletReceipt();
-        var original = grants.grant(BUYER, "regular", grants.lookup(template, BUYER, "regular"));
+        var original = grants.grant(KAFKA_BUYER, "regular", grants.lookup(template, KAFKA_BUYER, "regular"));
         rows.persist(template, List.of(original));
-        kafka.onTasks(List.of(new RedisWalletTask(id, BUYER, "unsent", original.id())));
+        kafka.onTasks(List.of(new RedisWalletTask(id, KAFKA_BUYER, "unsent", original.id())));
         assertAccounts(id, 2);
         var tasks = readTasks(id);
         kafka.onTasks(tasks);
-        assertEquals(lost.claimId(), wallet.lookup(template, BUYER, "unsent").claimId());
-        assertEquals(regular.claimId(), wallet.lookup(template, BUYER, "regular").claimId());
+        assertEquals(lost.claimId(), wallet.lookup(template, KAFKA_BUYER, "unsent").claimId());
+        assertEquals(regular.claimId(), wallet.lookup(template, KAFKA_BUYER, "regular").claimId());
         assertEquals(0L, redis.opsForZSet().zCard(hash(id) + ":pending"));
         assertEquals("0", redis.opsForHash().get(hash(id), "remaining"));
         new RedisWalletKafka(producer, provider, registry).onTasks(readTasks(id));
@@ -195,7 +196,7 @@ public final class RedisCouponWalletFixture {
                 for (var record : reader.poll(Duration.ofMillis(250))) {
                     var task = (RedisWalletTask) record.value();
                     if (task.templateId() == template) {
-                        assertEquals(Long.toString(BUYER), record.key());
+                        assertEquals(Long.toString(KAFKA_BUYER), record.key());
                         tasks.add(task);
                     }
                 }
@@ -433,7 +434,11 @@ public final class RedisCouponWalletFixture {
     }
 
     private void makeRecoveryDue(long id, String key) {
-        redis.opsForZSet().add(hash(id) + ":pending", BUYER + ":" + key, 0);
+        makeRecoveryDue(id, BUYER, key);
+    }
+
+    private void makeRecoveryDue(long id, long buyer, String key) {
+        redis.opsForZSet().add(hash(id) + ":pending", buyer + ":" + key, 0);
         redis.opsForZSet().add("coupon:redis-wallet:recovery", Long.toString(id), 0);
     }
 
@@ -501,6 +506,7 @@ public final class RedisCouponWalletFixture {
 
     private void cleanup() {
         redis.delete(RedisKey.userUnusedCouponZSet(BUYER));
+        redis.delete(RedisKey.userUnusedCouponZSet(KAFKA_BUYER));
         for (long id : created) {
             jdbc.update("DELETE FROM coupon_settlement WHERE template_id=?", id);
             jdbc.update("DELETE FROM user_coupon WHERE template_id=?", id);

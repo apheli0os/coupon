@@ -53,6 +53,7 @@ Move(k, destination) ==
 Schedule(k) ==
   /\ state[k] \in {"fresh", "elapsedFresh"}
   /\ Move(k, IF state[k] = "fresh" THEN "due" ELSE "elapsedDue")
+  /\ UNCHANGED <<async, enqueued>>
 
 ReachDeadline(k) ==
   /\ state[k] \in {"fresh", "due"}

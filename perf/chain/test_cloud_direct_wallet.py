@@ -33,8 +33,10 @@ class DirectWalletTest(unittest.TestCase):
 
     def test_window_acceptance_excludes_followup_and_late_responses(self):
         row, driver = frame()
-        driver['initial_in_window'] = 287
         with patch.dict(trial.os.environ, SUITE='component-wallet-kafka'):
+            trial.summarize(row, driver, 800000000)
+            self.assertNotIn('initial_tps', row)
+            driver['initial_in_window'] = 287
             trial.summarize(row, driver, 800000000)
             self.assertEqual(9.567, row['initial_tps'])
             self.assertEqual(10, row['window_tps'])

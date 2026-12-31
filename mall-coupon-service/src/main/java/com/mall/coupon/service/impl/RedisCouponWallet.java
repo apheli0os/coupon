@@ -31,6 +31,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 @Slf4j
@@ -61,7 +62,9 @@ public final class RedisCouponWallet {
     }
 
     public CouponTemplate selected(long template) {
+        long start = System.nanoTime();
         var current = templates.findReadOnly(template);
+        duration("redis_template", start);
         return current != null && current.usesRedisInventory() ? current : null;
     }
 
@@ -99,7 +102,9 @@ public final class RedisCouponWallet {
     private List<Outcome> acceptKeyed(CouponTemplate template, List<Request> requests) {
         List<Decision> decisions;
         try {
+            long start = System.nanoTime();
             var values = grants.allocate(template, requests);
+            duration("redis_allocate", start);
             decisions = new ArrayList<>(requests.size());
             for (int index = 0; index < requests.size(); index++) {
                 var request = requests.get(index);
@@ -261,7 +266,9 @@ public final class RedisCouponWallet {
                 }
             }
             if (!fresh.isEmpty()) {
+                long start = System.nanoTime();
                 publisher.publish(template, fresh);
+                duration("redis_enqueue", start);
             }
         } else if (!unresolved.isEmpty()) {
             persist(template, unresolved, resolutions, true);
@@ -271,9 +278,11 @@ public final class RedisCouponWallet {
 
     void consume(CouponTemplate template, List<RedisWalletTask> tasks) {
         var candidates = new LinkedHashMap<RequestKey, Decision>();
+        long start = System.nanoTime();
         for (var grant : grants.outstanding(template, tasks)) {
             candidates.putIfAbsent(grant.identity(), new Decision(grant, null, WalletAction.INSERT));
         }
+        duration("redis_authorize_delivery", start);
         var results = resolve(template, candidates, null);
         record("kafka_replayed_or_stale", tasks.size() - candidates.size());
         for (var resolution : results.values()) {
@@ -368,6 +377,7 @@ public final class RedisCouponWallet {
     }
 
     private void persist(CouponTemplate template, List<Grant> batch, Map<RequestKey, Resolution> resolutions, boolean retryMissing) {
+        long start = System.nanoTime();
         try {
             rows.persist(template, batch);
         } catch (DuplicateKeyException | RedisCouponWalletRows.DeadlineReached failure) {
@@ -379,6 +389,7 @@ public final class RedisCouponWallet {
             verifyBatch(template, batch, resolutions, false);
             return;
         }
+        duration("redis_wallet_commit", start);
         record("wallet_inserted_rows", batch.size());
         record("wallet_commits", 1);
         batch.forEach(grant -> resolutions.put(grant.identity(), Resolution.of(CouponClaimReceipt.of(grant.id(), true))));
@@ -422,7 +433,9 @@ public final class RedisCouponWallet {
             return;
         }
         try {
+            long start = System.nanoTime();
             grants.acknowledge(template, batch);
+            duration("redis_remove_pending", start);
         } catch (RuntimeException failure) {
             record("ack_unconfirmed", 1);
         }
@@ -435,6 +448,15 @@ public final class RedisCouponWallet {
             }
         } catch (RuntimeException failure) {
             record("notification_unconfirmed", 1);
+        }
+    }
+
+    private void duration(String phase, long start) {
+        long elapsed = System.nanoTime() - start;
+        try {
+            metrics.timer("mall.coupon.redis.wallet.stage", "phase", phase).record(elapsed, TimeUnit.NANOSECONDS);
+        } catch (RuntimeException ignored) {
+            return;
         }
     }
 
