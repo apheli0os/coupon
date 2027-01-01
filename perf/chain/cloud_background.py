@@ -41,11 +41,15 @@ def observe_offsets(name, expected_orders=None):
 
 
 def counters(payload):
+    return group_counters(payload, GROUPS, [1] * 8)
+
+
+def group_counters(payload, groups, layout):
     readings = {}
     lines = payload.splitlines()
-    for kind, group in GROUPS.items():
+    for kind, group in groups.items():
         owned = assignments(payload, group)
-        require(owned == [1] * 8, 'Unexpected order partition assignment: ' + kind)
+        require(owned == layout, 'Unexpected consumer partition assignment: ' + kind)
         client = re.compile(r'\bclient_id="consumer-' + re.escape(group) + r'-(\d+)"')
         ids = {client.search(line)[1] for line in lines
                if line.startswith('kafka_consumer_coordinator_assigned_partitions{') and client.search(line)}
@@ -65,11 +69,11 @@ def counters(payload):
     return readings
 
 
-def activity(delta):
+def activity(delta, groups=GROUPS, concurrency=8):
     totals = {}
-    for kind in GROUPS:
+    for kind in groups:
         series = [count for name, count in delta.items() if name.startswith(f'consumer_{kind}_fetch_')]
-        require(len(series) == 8 and min(series) >= 0, 'Changed consumer identities or reset counters')
+        require(len(series) == concurrency and min(series) >= 0, 'Changed consumer identities or reset counters')
         totals[kind] = dict(fetch=sum(series))
     return totals
 

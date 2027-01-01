@@ -23,6 +23,52 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_coupon_fetch_trial_changes_only_coupon_defaults_in_opposite_orders(self):
+        first, second = pair.COUPON_FETCH
+        self.assertEqual(('baseline', 'long'), pair.PROFILES[first])
+        self.assertEqual(('long', 'baseline'), pair.PROFILES[second])
+        for suite in pair.COUPON_FETCH:
+            for profile in pair.PROFILES[suite]:
+                trial = pair.EventTrial.__new__(pair.EventTrial)
+                trial.idle_pair, trial.experiment = True, suite
+                trial.data = dict(coupon_flags=pair.coupon_fetch_flags(profile == 'long'),
+                                  background_order_flags=cloud_background.settings(True), early_intake=False,
+                                  reuse_created=False)
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    flags = trial.service_options('coupon', 'coupon', 23182)
+                    self.assertEqual([], trial.service_options('seckill', 'seckill', 23181))
+                    self.assertEqual(cloud_background.settings(True), trial.service_options('order', 'order', 23183)[:-1])
+                self.assertEqual(['1', '500'] if profile == 'long' else ['16384', '30'],
+                                 [flag.split('=')[1] for flag in flags])
+
+    def test_coupon_fetch_evidence_checks_assignment_resets_and_wallet_overrides(self):
+        lines = []
+        groups = pair.COUPON_GROUPS | dict(wallet='coupon-wallet-grant-v1-group')
+        for kind, name in groups.items():
+            for i in range(2):
+                tags = '{client_id="consumer-' + name + '-' + str(i) + '"} '
+                lines.append('kafka_consumer_coordinator_assigned_partitions' + tags + ('1' if kind == 'wallet' else '4'))
+                lines.append('kafka_consumer_fetch_manager_fetch_total' + tags + '12')
+        payload = '\n'.join(lines)
+        counts = pair.coupon_polls(payload)
+        self.assertEqual({k: dict(fetch=24) for k in groups}, pair.coupon_activity(counts))
+        for bad in (payload.replace('} 4', '} 1'), '\n'.join(lines[:-1]), payload + '\n' + lines[-1]):
+            with self.assertRaises(RuntimeError):
+                pair.coupon_polls(bad)
+        with self.assertRaises(RuntimeError):
+            pair.coupon_activity(counts | dict(consumer_claim_fetch_0=-1))
+
+    def test_coupon_fetch_comparison_rejects_unobserved_reduction_or_short_observation(self):
+        baseline = sample(False)
+        baseline.update(experiment=pair.COUPON_FETCH[0], batch_profile='baseline', reuse_created=False,
+                        early_intake=False, coupon_flags=pair.coupon_fetch_flags(False), coupon_idle_seconds=4.5,
+                        idle_coupon_polls={g: dict(fetch=120) for g in (*pair.COUPON_GROUPS, 'wallet')})
+        trial = baseline | dict(batch_profile='long', coupon_flags=pair.coupon_fetch_flags(True))
+        with self.assertRaisesRegex(RuntimeError, 'idle fetch reduction'):
+            pair.validate_arms(baseline, trial)
+        with self.assertRaisesRegex(RuntimeError, 'idle coupon measurements'):
+            pair.validate_arms(baseline, trial | dict(coupon_idle_seconds=3.8))
+
     def test_cpu_sampling_records_a_single_baseline_after_reconciliation(self):
         self.assertEqual(('baseline',), pair.PROFILES[pair.CPU_SAMPLE])
         self.assertNotIn(pair.CPU_SAMPLE, pair.TRIALS)

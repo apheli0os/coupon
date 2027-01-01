@@ -19,6 +19,7 @@ CREATED_PAIR = 'component-event-created'
 INTAKE_PAIR = 'component-event-intake'
 JIT_PAIR = 'component-event-jit'
 CPU_SAMPLE = 'component-event-cpu'
+COUPON_FETCH = ('component-event-coupon-fetch', 'component-event-coupon-reverse')
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -37,7 +38,7 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered'), 'Unsupported checkout batch profile')
+    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long'), 'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
     if service == 'seckill':
@@ -49,7 +50,7 @@ def require_mode(suite=CAPACITY):
     lab.check_host()
     mode = os.getenv('MODE')
     result_read = os.getenv('CHECKOUT_RESULT_READ')
-    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE)
+    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH)
             and os.getenv('SUITE') == suite
             and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and (mode is None or mode == '' or mode == 'smoke')
@@ -356,7 +357,7 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
             self.data['measurement_valid'] = bool(completed_rates)
             self.data['passed'] = self.data['measurement_valid']
             self.save()
-            if self.experiment not in (JIT_PAIR, CPU_SAMPLE):
+            if self.experiment not in (JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH):
                 require(completed_rates, 'No verified capacity tier')
         finally:
             stages = self.data['stages']
