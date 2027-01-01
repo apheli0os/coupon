@@ -323,7 +323,10 @@ test('runCollision isolates timeout recovery per lane and keeps healthy lane uni
 
 test('runCollision stops a failing lane without interrupting its peer lane', async () => {
   let clock = 2000;
-  const pause = async ms => { clock += ms; };
+  const pause = async ms => {
+    await new Promise(resolve => setImmediate(resolve));
+    clock += ms;
+  };
   const tick = async () => { clock += 1; };
   const buy = async (send, activity, user, key) => {
     await send('buy', `/api/seckill/${activity}/buy?receiptVersion=2`, 'POST', key);

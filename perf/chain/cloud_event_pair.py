@@ -6,7 +6,7 @@ import cloud_checkout as lab
 import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
-from cloud_wallet_capacity import EVENT_PAIR, WalletCapacity, require_mode, stage_stop_reasons
+from cloud_wallet_capacity import EVENT_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
 
 
 SUITE = EVENT_PAIR
@@ -74,7 +74,7 @@ def counter(payload, name):
     return int(value)
 
 
-class EventTrial(WalletCapacity):
+class EventTrial(WalletCapacityCheckout):
     experiment = EVENT_PAIR
 
     def __init__(self, stack, profile):

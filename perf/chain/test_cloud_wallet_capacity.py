@@ -216,7 +216,7 @@ class WalletCapacityCheckoutTest(unittest.TestCase):
                 self.assertTrue(runner.data['gateway_payment_observation'])
                 self.assertTrue(runner.data['order_checkout_observation'])
                 self.assertEqual(cap.capacity_schedule(), runner.schedule())
-                self.assertEqual([], runner.batch_service_options('order'))
+                self.assertEqual(['--mall.order.outbox-combined-ack=false'], runner.batch_service_options('order'))
 
                 key = runner.service_environment('order')['MALL_QUOTE_CONTEXT_KEY']
                 self.assertRegex(key, r'^[0-9a-f]{64}$')
