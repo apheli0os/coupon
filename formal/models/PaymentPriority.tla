@@ -214,6 +214,10 @@ NoHealthyToPressureSplit ==
 RecoveryClearsDefer ==
     [][action' = "intake-healthy" /\ mode # "off" => cohort' = "allow"]_vars
 
+OnlyHealthyIntakeReplacesDefer ==
+    [][cohort \in DeferCohorts /\ cohort' = "allow" =>
+       action' = "intake-healthy" /\ ~Fresh]_vars
+
 ReserveAdmissionBound ==
     [][/\ (action' = "pay-reserve" =>
             mode = "enforce" /\ healthy /\ inflight["pay"] >= limit

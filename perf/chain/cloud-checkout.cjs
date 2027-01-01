@@ -824,6 +824,8 @@ async function drive(first, rate, seconds, ids, prepared = null, cost = null) {
   const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
   if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true') {
     if (pacing !== 'control' || firstSignal || !traceReady) throw new Error('invalid_priority_trial');
+  }
+  if (process.env.CHECKOUT_PRIORITY_TRIAL === 'true' || (walletTrade && process.env.SUITE === CAPACITY_SUITE)) {
     result.intake_decisions = { both: 0, claim_only: 0, buy_only: 0, neither: 0 };
   }
   if (firstSignal && (!pacing || creation || !traceReady)) throw new Error('invalid_initial_signal');

@@ -19,10 +19,10 @@ final class PaymentPriority {
     private static final Pattern CONFIRMED_PAY_PATH = Pattern.compile("^/api/orders/[A-Za-z0-9_-]{1,64}/pay-confirmed/?$");
 
     enum Decision {
-        ALLOW, DEFER_BASELINE, DEFER_EARLY;
+        ALLOW, ALLOW_AFTER_RECOVERY, DEFER_BASELINE, DEFER_EARLY;
 
         boolean deferred() {
-            return this != ALLOW;
+            return this == DEFER_BASELINE || this == DEFER_EARLY;
         }
     }
 
@@ -98,8 +98,8 @@ final class PaymentPriority {
         int baseline = Math.max(0, Math.min(100, baselinePercent));
         int effective = Math.max(0, Math.min(baseline, effectivePercent));
         if (effective >= 100) {
-            intake.put(id, Decision.ALLOW);
-            return Decision.ALLOW;
+            Decision previous = intake.asMap().put(id, Decision.ALLOW);
+            return previous != null && previous.deferred() ? Decision.ALLOW_AFTER_RECOVERY : Decision.ALLOW;
         }
         return intake.get(id, ignored -> {
             int draw = percentile.getAsInt();

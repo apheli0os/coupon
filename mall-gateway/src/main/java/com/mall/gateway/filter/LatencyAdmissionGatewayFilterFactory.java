@@ -48,6 +48,7 @@ public class LatencyAdmissionGatewayFilterFactory
     private final MeterRegistry metrics;
     private final Counter paymentReserveUsed;
     private final Counter paymentEarlyIntake;
+    private final Counter paymentIntakeRecovery;
     private final Map<AdaptiveConcurrencyLimiter.ReserveDenial, Counter> paymentReserveDenied;
     private volatile PaymentPriority paymentPriority;
     private ClaimPermitWait claimWait;
@@ -61,6 +62,7 @@ public class LatencyAdmissionGatewayFilterFactory
         this.backlogGuard = backlogGuard;
         this.paymentReserveUsed = Counter.builder("mall.gateway.payment.reserve.used").register(metrics);
         this.paymentEarlyIntake = Counter.builder("mall.gateway.payment.early.intake").register(metrics);
+        this.paymentIntakeRecovery = Counter.builder("mall.gateway.payment.intake.recovered").register(metrics);
         this.paymentReserveDenied = new EnumMap<>(AdaptiveConcurrencyLimiter.ReserveDenial.class);
         for (var reason : AdaptiveConcurrencyLimiter.ReserveDenial.values()) {
             this.paymentReserveDenied.put(reason, Counter.builder("mall.gateway.payment.reserve.denied")
@@ -211,6 +213,9 @@ public class LatencyAdmissionGatewayFilterFactory
                 int activePercent = enforceIntake && priority.earlyIntakeEnabled()
                         ? intakePercent(true) : basePercent;
                 var decision = priority.evaluate(exchange, activePercent, basePercent);
+                if (enforceIntake && decision == PaymentPriority.Decision.ALLOW_AFTER_RECOVERY) {
+                    paymentIntakeRecovery.increment();
+                }
                 if (decision.deferred()) {
                     if (enforceIntake) {
                         (shed != null ? shed : rejectionCounter(config, "payment_pressure")).increment();

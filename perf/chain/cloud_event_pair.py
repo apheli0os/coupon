@@ -19,7 +19,7 @@ PROFILES = {
     ACK_PAIR: ('ack', 'baseline'),
     IDLE_PAIR: ('baseline', 'idle'),
     CREATED_PAIR: ('reuse', 'baseline'),
-    INTAKE_PAIR: ('baseline', 'early'),
+    INTAKE_PAIR: ('early', 'baseline'),
     JIT_PAIR: ('baseline', 'tiered'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items()}
@@ -258,6 +258,7 @@ class EventTrial(WalletCapacityCheckout):
             require(lab.value(payload, 'mall_gateway_payment_early_intake_enabled') == int(self.data['early_intake']),
                     'Unexpected early intake setting')
             values['early_intake'] = counter(payload, 'mall_gateway_payment_early_intake')
+            values['recovered_intake'] = counter(payload, 'mall_gateway_payment_intake_recovered')
             for reason in DENIAL_REASONS:
                 values['denial_' + reason] = counter(payload, 'mall_gateway_payment_reserve_denied',
                                                     f'reason="{reason}"')
@@ -273,17 +274,21 @@ class EventTrial(WalletCapacityCheckout):
 
     def run(self):
         super().run()
+        qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
             row['sales_links'] = cloud_paths.verify_sales_links(
                 self.sql, row, row['final_counts']['orders'], row['verified_payments'])
             if self.experiment in OBSERVED_PAIRS:
                 row['delivery_evidence'] = reconcile_delivery(row, self.data['reuse_created'], self.data['early_intake'])
+                row['intake_impact'] = cloud_paths.intake_impact(row, True)
+                row['intake_impact']['defer_to_allow'] = row['delta']['recovered_intake']
         if self.idle_pair:
             self.phase('order topic isolation check')
             self.data['end_offsets'] = cloud_background.observe_offsets(
                 self.name, sum(row['final_counts']['orders'] for row in self.data['stages']))
-        self.data['passed'] = True
+        self.data['reconciled'] = True
+        self.data['passed'] = qualified
 
     def measure(self, index, kind, rate, seconds):
         if self.idle_pair:
@@ -313,7 +318,7 @@ def main():
                 result['arms'][profile] = runner.data
                 try:
                     runner.run()
-                    require(runner.data['passed'], 'No verified checkout tier for ' + profile)
+                    require(runner.data['reconciled'], 'Checkout arm did not reconcile: ' + profile)
                 except Exception:
                     runner.diagnostics()
                     raise

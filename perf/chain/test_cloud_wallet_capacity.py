@@ -526,6 +526,19 @@ class WalletCapacityCheckoutTest(unittest.TestCase):
         self.assertFalse(runner4.data['measurement_valid'])
         observe4.assert_called_once_with(runner4)
 
+        diagnostic, activity = make_runner(overload_at_10)
+        diagnostic.experiment = cap.JIT_PAIR
+        with patch.object(cap.lab, 'Path') as resource, patch.object(cap.lab, 'check_lab_ports'), \
+                patch.object(cap.cloud_expiry, 'observe_returns') as recovery, \
+                patch.object(cap.cloud_paths, 'buyer_outcomes', return_value=dict(paid=1)), \
+                patch.object(cap.wallet_checkout, 'arrival_evidence', return_value=dict(paid=1)):
+            resource.return_value.read_text.return_value = '32768 60999'
+            diagnostic.run()
+        self.assertEqual(10, activity[-1][1])
+        self.assertFalse(diagnostic.data['measurement_valid'])
+        self.assertFalse(diagnostic.data['passed'])
+        recovery.assert_called_once_with(diagnostic)
+
         def unreconciled_full_cohort(kind, rate, seconds):
             if kind in ('single', 'warmup'):
                 return probe_row(rate, seconds=seconds, kind=kind, cost_complete=False, committed_complete=False, expiry_confirmed=False)

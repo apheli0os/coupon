@@ -122,6 +122,8 @@ class EventComparisonTest(unittest.TestCase):
 
     def test_common_paid_rates_only(self):
         a, b = sample(False), sample(True)
+        with self.assertRaisesRegex(RuntimeError, 'Both arms must reconcile'):
+            pair.paired_rates(a | dict(reconciled=True, passed=False), b)
         a['stages'].append(dict(a['stages'][1], rate=20))
         self.assertEqual([10], pair.paired_rates(a, b))
         b['stages'][1]['steady']['eligible'] = False
@@ -195,9 +197,11 @@ class EventComparisonTest(unittest.TestCase):
             t.launch()
             obs.assert_called_once_with(t.name)
             self.assertEqual((empty, 24), (t.data['empty_offsets'], t.data['idle_consumers']['activity']['legacy']['fetch']))
+        t.data['passed'] = True
         t.data['stages'] = [dict(final_counts=dict(orders=300), verified_payments=300)]
         with patch.object(pair.WalletCapacityCheckout, 'run'), patch.object(pair.cloud_paths, 'verify_sales_links', return_value={}), \
                 patch.object(pair.cloud_background, 'observe_offsets', return_value=end) as end_obs:
             t.run()
             end_obs.assert_called_once_with(t.name, 300)
             self.assertEqual((end, True), (t.data['end_offsets'], t.data['passed']))
+            self.assertTrue(t.data['reconciled'])

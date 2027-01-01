@@ -58,6 +58,22 @@ class PaymentPriorityTest {
     }
 
     @Test
+    void onlyTheFirstHealthyRequestWithALiveDeferralObservesRecovery() {
+        var clock = new MockClock();
+        var policy = new PaymentPriority("enforce", true, clock::monotonicTime, () -> 95);
+        var claim = post("/api/coupon/claim/1/requests", "18");
+        var buy = post("/api/seckill/3/buy", "18");
+        assertEquals(PaymentPriority.Decision.DEFER_EARLY, policy.evaluate(claim, 75, 100));
+        assertEquals(PaymentPriority.Decision.ALLOW_AFTER_RECOVERY, policy.evaluate(buy, 100, 100));
+        assertFalse(PaymentPriority.Decision.ALLOW_AFTER_RECOVERY.deferred());
+        assertEquals(PaymentPriority.Decision.ALLOW, policy.evaluate(claim, 100, 100));
+        clock.add(Duration.ofSeconds(2));
+        assertTrue(policy.defer(buy, 50));
+        clock.add(Duration.ofSeconds(2));
+        assertEquals(PaymentPriority.Decision.ALLOW, policy.evaluate(claim, 100, 100));
+    }
+
+    @Test
     void parallelEntryRequestsShareTheDecisionForOneSecondAndIgnoreFakeKeys() {
         var clock = new MockClock();
         var drawn = new AtomicInteger(75);

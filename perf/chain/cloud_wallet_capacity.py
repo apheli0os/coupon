@@ -355,7 +355,8 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
             self.data['measurement_valid'] = bool(completed_rates)
             self.data['passed'] = self.data['measurement_valid']
             self.save()
-            require(completed_rates, 'No verified capacity tier')
+            if self.experiment != JIT_PAIR:
+                require(completed_rates, 'No verified capacity tier')
         finally:
             stages = self.data['stages']
             if stages:

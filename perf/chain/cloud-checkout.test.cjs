@@ -1349,6 +1349,7 @@ test('component-wallet-capacity drives live checkout with committed resultVersio
   assert.equal(liveResult.paid, 1);
   assert.deepEqual(liveResult.receipts, [[510000000, '3000', '9001', 2, '7', '1:1:1']]);
   assert.equal(liveResult.parallel_ready.count, 1);
+  assert.deepEqual(liveResult.intake_decisions, { both: 0, claim_only: 0, buy_only: 0, neither: 1 });
   assert.equal(liveResult.per_second.schema, 'per_second_v1');
   assert.equal(liveResult.requests.claim, 1);
   assert.equal(liveResult.requests.buy, 1);
