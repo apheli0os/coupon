@@ -147,6 +147,62 @@ class PaymentPriorityTest {
     }
 
     @Test
+    void pressureCountersUseDecisionTimeOccupancyAndKeepPaymentCapacity() {
+        for (boolean hold : new boolean[]{true, false}) {
+            var clock = new MockClock();
+            try (var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock)) {
+                var factory = factory(registry);
+                factory.configureRecoveryHold(hold);
+                factory.installPriority(new PaymentPriority("enforce", clock::monotonicTime, () -> 60));
+                var payConfig = config(PAY, "enforce");
+                payConfig.setInitial(32);
+                payConfig.setMaximum(128);
+                var pay = factory.apply(payConfig);
+                var buy = factory.apply(config("seckill-buy", "enforce"));
+                var claim = factory.apply(config("coupon-claim", "enforce"));
+                var share = registry.get("mall.gateway.payment.intake.percent").gauge();
+                for (int expected : new int[]{25, 20, 16}) {
+                    for (int n = 0; n < 100; n++) {
+                        pay.filter(confirmedPayment("/api/orders/8/pay-confirmed", "8"), exchange -> {
+                            exchange.getResponse().setStatusCode(HttpStatus.SERVICE_UNAVAILABLE);
+                            return Mono.empty();
+                        }).block();
+                    }
+                    clock.add(Duration.ofSeconds(2));
+                    assertEquals(expected, registry.get("mall.gateway.adaptive.limit").tag("route", PAY).gauge().value());
+                }
+                assertEquals(3.0, registry.get("mall.gateway.payment.urgent.cuts").tag("trigger", "failures")
+                        .functionCounter().count());
+                var running = new ArrayList<Disposable>();
+                try {
+                    for (int n = 0; n < 16; n++) {
+                        running.add(pay.filter(confirmedPayment("/api/orders/1/pay-confirmed", "9" + n),
+                                exchange -> Mono.never()).subscribe());
+                    }
+                    clock.add(Duration.ofMillis(3690));
+                    assertEquals(50.0, share.value());
+                    assertEquals(HttpStatus.TOO_MANY_REQUESTS, send(buy, "/api/seckill/1/buy", "70").getResponse().getStatusCode());
+                    running.remove(0).dispose();
+                    assertEquals(hold ? 50.0 : 71.0, share.value());
+                    var first = send(buy, "/api/seckill/1/buy", "71");
+                    var second = send(claim, "/api/coupon/claim/1/requests", "71");
+                    assertEquals(hold ? HttpStatus.TOO_MANY_REQUESTS : null, first.getResponse().getStatusCode());
+                    assertEquals(first.getResponse().getStatusCode(), second.getResponse().getStatusCode());
+                    assertEquals(1, registry.get("mall.gateway.payment.intake.at.capacity").counter().count());
+                    assertEquals(0, registry.get("mall.gateway.payment.intake.above.half.at.capacity").counter().count());
+                    assertEquals(2, registry.get("mall.gateway.payment.intake.recovery.pressure").counter().count());
+                    assertEquals(hold ? 2 : 0, registry.get("mall.gateway.payment.intake.recovery.held").counter().count());
+                    var existing = confirmedPayment("/api/orders/9/pay-confirmed", "77");
+                    pay.filter(existing, unused -> Mono.empty()).block();
+                    assertNull(existing.getResponse().getStatusCode());
+                } finally {
+                    running.forEach(Disposable::dispose);
+                }
+            }
+        }
+    }
+
+    @Test
     void approachingSoftLimitOrSlowPaymentsShrinkNewWorkBeforePaymentRejects() {
         var clock = new MockClock();
         var registry = new SimpleMeterRegistry(SimpleConfig.DEFAULT, clock);

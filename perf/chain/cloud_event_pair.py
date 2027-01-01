@@ -10,7 +10,7 @@ from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
-    IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, WALLET_FETCH,
+    HOLD_PAIRS, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -29,18 +29,22 @@ PROFILES = {
     WALLET_FETCH[1]: ('long', 'baseline'),
     DEBIT_PAIRS[0]: ('baseline', 'guarded'),
     DEBIT_PAIRS[1]: ('guarded', 'baseline'),
+    HOLD_PAIRS[0]: ('baseline', 'hold'),
+    HOLD_PAIRS[1]: ('hold', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
 JIT_CONDITIONING = (('primer', 5, 20),) * 4 + (('primer', 10, 30),)
-OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS, *DEBIT_PAIRS)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS, *PAYMENT_PAIRS)
+HOLD_METRICS = ('at_capacity', 'above_half_at_capacity', 'recovery_pressure', 'recovery_held')
+CUT_TRIGGERS = ('failures', 'severe', 'tail')
 COUPON_GROUPS = dict(claim='coupon-claim-consumer-group', issue='coupon-issue-v2-group', paid='coupon-order-paid-group')
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
 
 
 def probe_rates(suite):
-    if suite in DEBIT_PAIRS:
+    if suite in PAYMENT_PAIRS:
         return (*PROBES, 40, 80)
     return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS) else PROBES
 
@@ -62,6 +66,16 @@ def coupon_polls(payload):
 
 def coupon_activity(delta):
     return cloud_background.activity(delta, (*COUPON_GROUPS, 'wallet'), 2)
+
+
+def recovery_observation(delta, enabled):
+    decisions = {key: delta['decision_' + key] for key in HOLD_METRICS}
+    cuts = {key: delta['cuts_' + key] for key in CUT_TRIGGERS}
+    require(min(decisions.values()) >= 0 and min(cuts.values()) >= 0, 'Payment recovery counter reset')
+    require(decisions['above_half_at_capacity'] == 0, 'Intake share exceeded half at payment capacity')
+    require(decisions['recovery_held'] == (decisions['recovery_pressure'] if enabled else 0),
+            'Unverified payment recovery hold')
+    return dict(intake=decisions, urgent=cuts)
 
 
 def debit_evidence(row, guarded):
@@ -121,10 +135,12 @@ def validate_arms(control, trial):
         for arm in (control, trial):
             require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
                     and arm.get('reuse_created') == (arm['batch_profile'] == 'reuse'), 'Unexpected checkout treatment')
-    if suite in DEBIT_PAIRS:
-        for arm, percent in ((control, 0), (trial, 100)):
+    if suite in PAYMENT_PAIRS:
+        for arm, percent in ((control, 0), (trial, 100 if suite in DEBIT_PAIRS else 0)):
             require(arm.get('guarded_capture_percent') == percent and arm.get('coupon_flags') == coupon_fetch_flags(True),
                     'Changed debit or coupon settings')
+            if suite in HOLD_PAIRS:
+                require(arm.get('hold_recovery') == (arm['batch_profile'] == 'hold'), 'Changed payment recovery mode')
     if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
@@ -193,6 +209,9 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in HOLD_PAIRS:
+                require(row.get('payment_recovery') == recovery_observation(row['delta'], data['hold_recovery']),
+                        'Payment recovery evidence mismatch')
             if data['experiment'] in DEBIT_PAIRS:
                 evidence = debit_evidence(row, data['batch_profile'] == 'guarded')
                 require(row.get('debit_path') == evidence and (evidence['order_selects'] or 0) >= row['paid'],
@@ -271,9 +290,11 @@ class EventTrial(WalletCapacityCheckout):
             self.data.update(sample_scope='middle-probe-window', recording_complete=False)
         if suite in FETCH_PAIRS:
             self.data['coupon_flags'] = coupon_fetch_flags(profile == 'long', suite in WALLET_FETCH)
-        if suite in DEBIT_PAIRS:
+        if suite in PAYMENT_PAIRS:
             self.data.update(coupon_flags=coupon_fetch_flags(True),
                              guarded_capture_percent=100 if profile == 'guarded' else 0)
+        if suite in HOLD_PAIRS:
+            self.data['hold_recovery'] = profile == 'hold'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -301,8 +322,10 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
-        if self.experiment in (*FETCH_PAIRS, *DEBIT_PAIRS) and service == 'coupon':
+        if self.experiment in (*FETCH_PAIRS, *PAYMENT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
+        if self.experiment in HOLD_PAIRS and service == 'gateway':
+            options.append('--mall.gateway.payment-priority.hold-recovery=' + str(self.data['hold_recovery']).lower())
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
                 options.append('--mall.order.outbox-reuse-created-ack=' + str(self.data['reuse_created']).lower())
@@ -357,6 +380,13 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
+        if self.experiment in HOLD_PAIRS:
+            require(lab.value(payload, 'mall_gateway_payment_recovery_hold_enabled') == int(self.data['hold_recovery']),
+                    'Unexpected payment recovery switch')
+            for key in HOLD_METRICS:
+                values['decision_' + key] = counter(payload, 'mall_gateway_payment_intake_' + key)
+            for key in CUT_TRIGGERS:
+                values['cuts_' + key] = counter(payload, 'mall_gateway_payment_urgent_cuts', f'trigger="{key}"')
         if self.experiment in OBSERVED_PAIRS:
             require(lab.value(payload, 'mall_gateway_payment_early_intake_enabled') == int(self.data['early_intake']),
                     'Unexpected early intake setting')
@@ -380,6 +410,8 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
+            if self.experiment in HOLD_PAIRS:
+                row['payment_recovery'] = recovery_observation(row['delta'], self.data['hold_recovery'])
             if self.experiment in FETCH_PAIRS:
                 row['coupon_fetches'] = coupon_activity(row['delta'])
             if self.experiment in DEBIT_PAIRS:

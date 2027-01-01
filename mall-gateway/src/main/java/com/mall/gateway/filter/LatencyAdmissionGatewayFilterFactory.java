@@ -49,6 +49,11 @@ public class LatencyAdmissionGatewayFilterFactory
     private final Counter paymentReserveUsed;
     private final Counter paymentEarlyIntake;
     private final Counter paymentIntakeRecovery;
+    private final Counter paymentAtCapacity;
+    private final Counter paymentAboveHalf;
+    private final Counter recoveryPressure;
+    private final Counter recoveryHeld;
+    private boolean holdRecovery;
     private final Map<AdaptiveConcurrencyLimiter.ReserveDenial, Counter> paymentReserveDenied;
     private volatile PaymentPriority paymentPriority;
     private ClaimPermitWait claimWait;
@@ -63,6 +68,12 @@ public class LatencyAdmissionGatewayFilterFactory
         this.paymentReserveUsed = Counter.builder("mall.gateway.payment.reserve.used").register(metrics);
         this.paymentEarlyIntake = Counter.builder("mall.gateway.payment.early.intake").register(metrics);
         this.paymentIntakeRecovery = Counter.builder("mall.gateway.payment.intake.recovered").register(metrics);
+        this.paymentAtCapacity = metrics.counter("mall.gateway.payment.intake.at.capacity");
+        this.paymentAboveHalf = metrics.counter("mall.gateway.payment.intake.above.half.at.capacity");
+        this.recoveryPressure = metrics.counter("mall.gateway.payment.intake.recovery.pressure");
+        this.recoveryHeld = metrics.counter("mall.gateway.payment.intake.recovery.held");
+        Gauge.builder("mall.gateway.payment.recovery.hold.enabled", this,
+                factory -> factory.holdRecovery ? 1 : 0).register(metrics);
         this.paymentReserveDenied = new EnumMap<>(AdaptiveConcurrencyLimiter.ReserveDenial.class);
         for (var reason : AdaptiveConcurrencyLimiter.ReserveDenial.values()) {
             this.paymentReserveDenied.put(reason, Counter.builder("mall.gateway.payment.reserve.denied")
@@ -70,6 +81,11 @@ public class LatencyAdmissionGatewayFilterFactory
         }
         Gauge.builder("mall.gateway.payment.early.intake.enabled", this,
                 factory -> factory.earlyIntakeActive() ? 1 : 0).register(metrics);
+    }
+
+    @Autowired
+    void configureRecoveryHold(@Value("${mall.gateway.payment-priority.hold-recovery:false}") boolean enabled) {
+        holdRecovery = enabled;
     }
 
     @Autowired
@@ -107,20 +123,32 @@ public class LatencyAdmissionGatewayFilterFactory
     }
 
     private int intakePercent() {
-        return intakePercent(earlyIntakeActive() && paymentEnforcing());
+        var priority = paymentPriority;
+        return intake(priority != null && priority.enforcing() && paymentEnforcing()).percent();
     }
 
-    private int baselineIntakePercent() {
-        return intakePercent(false);
-    }
-
-    private int intakePercent(boolean early) {
+    private AdaptiveConcurrencyLimiter.Intake intake(boolean enforce) {
         var state = enforcement.get(PAYMENT);
         var payment = routes.get(PAYMENT);
         if (paymentPriority == null || state == null || state.get() == 0 || payment == null) {
-            return 100;
+            return AdaptiveConcurrencyLimiter.Intake.OPEN;
         }
-        return payment.admission().intakePercent(early);
+        return payment.admission().intake(enforce && earlyIntakeActive(), enforce && holdRecovery);
+    }
+
+    private void observeIntake(AdaptiveConcurrencyLimiter.Intake snapshot) {
+        if (snapshot.inFlight() >= snapshot.limit()) {
+            paymentAtCapacity.increment();
+            if (snapshot.percent() > 50) {
+                paymentAboveHalf.increment();
+            }
+        }
+        if (snapshot.recoveryPressure()) {
+            recoveryPressure.increment();
+            if (holdRecovery) {
+                recoveryHeld.increment();
+            }
+        }
     }
 
     @Override
@@ -180,6 +208,15 @@ public class LatencyAdmissionGatewayFilterFactory
         Counter backlogRejected = rejectionCounter(config, "backlog");
         boolean intakeRoute = PaymentPriority.isIntake(config.metricTag);
         boolean paymentRoute = PaymentPriority.isPayment(config.metricTag);
+        if (paymentRoute) {
+            String cuts = "mall.gateway.payment.urgent.cuts";
+            FunctionCounter.builder(cuts, limiter, AdaptiveConcurrencyLimiter::errorCuts)
+                    .tag("trigger", "failures").register(metrics);
+            FunctionCounter.builder(cuts, limiter, AdaptiveConcurrencyLimiter::severeCuts)
+                    .tag("trigger", "severe").register(metrics);
+            FunctionCounter.builder(cuts, limiter, AdaptiveConcurrencyLimiter::tailCuts)
+                    .tag("trigger", "tail").register(metrics);
+        }
         PaymentPriority configuredPriority = intakeRoute ? paymentPriority : null;
         Counter shed = configuredPriority == null ? null : rejectionCounter(config, "payment_pressure");
         Counter wouldShed = configuredPriority == null ? null : observationCounter(config, "payment_pressure");
@@ -209,10 +246,11 @@ public class LatencyAdmissionGatewayFilterFactory
             PaymentPriority priority = intakeRoute ? activePriority : null;
             if (priority != null) {
                 boolean enforceIntake = !shadow && priority.enforcing() && paymentEnforcing();
-                int basePercent = baselineIntakePercent();
-                int activePercent = enforceIntake && priority.earlyIntakeEnabled()
-                        ? intakePercent(true) : basePercent;
-                var decision = priority.evaluate(exchange, activePercent, basePercent);
+                var snapshot = intake(enforceIntake);
+                if (enforceIntake) {
+                    observeIntake(snapshot);
+                }
+                var decision = priority.evaluate(exchange, snapshot.percent(), snapshot.baseline());
                 if (enforceIntake && decision == PaymentPriority.Decision.ALLOW_AFTER_RECOVERY) {
                     paymentIntakeRecovery.increment();
                 }

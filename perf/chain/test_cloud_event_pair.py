@@ -23,6 +23,19 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_payment_recovery_rejects_unpaired_or_reset_metrics(self):
+        delta = dict(decision_at_capacity=6, decision_above_half_at_capacity=0,
+                     decision_recovery_pressure=9, decision_recovery_held=9,
+                     cuts_failures=1, cuts_severe=2, cuts_tail=3)
+        self.assertEqual(2, pair.recovery_observation(delta, True)['urgent']['severe'])
+        baseline = delta | dict(decision_recovery_held=0)
+        self.assertEqual(6, pair.recovery_observation(baseline, False)['intake']['at_capacity'])
+        for bad in (baseline, delta | dict(decision_above_half_at_capacity=1), delta | dict(cuts_tail=-1)):
+            with self.assertRaises(RuntimeError):
+                pair.recovery_observation(bad, True)
+        with self.assertRaises(RuntimeError):
+            pair.recovery_observation(delta, False)
+
     def test_wallet_fetch_pair_modifies_only_the_active_wallet_consumer(self):
         self.assertEqual(('baseline', 'long'), pair.PROFILES[pair.WALLET_FETCH[0]])
         self.assertEqual(('long', 'baseline'), pair.PROFILES[pair.WALLET_FETCH[1]])
@@ -162,16 +175,19 @@ class EventComparisonTest(unittest.TestCase):
             for arm in pair.PROFILES[suite]:
                 t = pair.EventTrial.__new__(pair.EventTrial)
                 t.experiment, t.idle_pair = suite, True
-                t.data = dict(background_order_flags=cloud_background.settings(True),
+                t.data = dict(background_order_flags=cloud_background.settings(True), hold_recovery=arm == 'hold',
                               early_intake=arm == 'early', reuse_created=arm == 'reuse')
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
                 self.assertEqual(cloud_background.settings(True), order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
-                self.assertEqual(['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()], gateway)
+                expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
+                if suite in pair.HOLD_PAIRS:
+                    expected_flags.insert(0, '--mall.gateway.payment-priority.hold-recovery=' + str(arm == 'hold').lower())
+                self.assertEqual(expected_flags, gateway)
                 expected = (10, 20) if suite == pair.CREATED_PAIR else (10, 20, 40)
-                if suite in pair.DEBIT_PAIRS:
+                if suite in pair.PAYMENT_PAIRS:
                     expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
 

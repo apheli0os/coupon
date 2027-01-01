@@ -23,6 +23,8 @@ COUPON_FETCH = ('component-event-coupon-fetch', 'component-event-coupon-reverse'
 WALLET_FETCH = ('component-event-wallet-fetch', 'component-event-wallet-reverse')
 FETCH_PAIRS = (*COUPON_FETCH, *WALLET_FETCH)
 DEBIT_PAIRS = ('component-event-debit', 'component-event-debit-reverse')
+HOLD_PAIRS = ('component-event-hold', 'component-event-hold-reverse')
+PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -41,7 +43,7 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded'),
+    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
@@ -55,7 +57,7 @@ def require_mode(suite=CAPACITY):
     mode = os.getenv('MODE')
     result_read = os.getenv('CHECKOUT_RESULT_READ')
     require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR,
-                      CPU_SAMPLE, *FETCH_PAIRS, *DEBIT_PAIRS)
+                      CPU_SAMPLE, *FETCH_PAIRS, *PAYMENT_PAIRS)
             and os.getenv('SUITE') == suite
             and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and (mode is None or mode == '' or mode == 'smoke')
@@ -362,7 +364,7 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
             self.data['measurement_valid'] = bool(completed_rates)
             self.data['passed'] = self.data['measurement_valid']
             self.save()
-            if self.experiment not in (JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS, *DEBIT_PAIRS):
+            if self.experiment not in (JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS, *PAYMENT_PAIRS):
                 require(completed_rates, 'No verified capacity tier')
         finally:
             stages = self.data['stages']

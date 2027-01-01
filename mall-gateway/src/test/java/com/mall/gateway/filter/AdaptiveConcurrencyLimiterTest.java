@@ -579,6 +579,65 @@ class AdaptiveConcurrencyLimiterTest {
     }
 
     @Test
+    void holdsOnlyTimeRestorationWhenUrgentPaymentsStillUseMostSlots() {
+        var policy = new AdaptiveConcurrencyLimiter.Policy(4, 32, 128, WINDOW, 100, Duration.ofMillis(250));
+        var payment = new AdaptiveConcurrencyLimiter(policy, time::get);
+        for (int target : new int[]{25, 20, 16}) {
+            record(payment, 100, 600, SUCCESS);
+            time.addAndGet(WINDOW.toNanos());
+            assertEquals(target, payment.limit());
+        }
+        assertEquals(3, payment.severeCuts());
+        assertEquals(0, payment.errorCuts());
+        assertEquals(0, payment.tailCuts());
+        for (int i = 0; i < 16; i++) {
+            assertTrue(payment.tryAcquire());
+        }
+        time.addAndGet(WINDOW.toNanos() * 184 / 100);
+        var full = payment.intake(false, true);
+        assertEquals(16, full.inFlight());
+        assertEquals(full.inFlight(), full.limit());
+        assertEquals(50, full.percent());
+        assertFalse(full.recoveryPressure());
+        payment.complete(0, NEUTRAL);
+        var normal = payment.intake(false, false);
+        assertEquals(15, normal.inFlight());
+        assertEquals(71, normal.percent());
+        assertTrue(normal.recoveryPressure());
+        var held = payment.intake(false, true);
+        assertEquals(50, held.baseline());
+        assertEquals(50, held.percent());
+        assertEquals(16, payment.protectedPaymentLimit());
+        assertEquals(16, full.inFlight());
+        for (int i = 0; i < 3; i++) {
+            payment.complete(0, NEUTRAL);
+        }
+        assertEquals(71, payment.intake(false, true).percent());
+        assertFalse(payment.intake(false, true).recoveryPressure());
+        time.addAndGet(4 * WINDOW.toNanos());
+        assertEquals(100, payment.intake(false, true).percent());
+        assertEquals(20, payment.protectedPaymentLimit());
+    }
+
+    @Test
+    void emergencyCountsIdentifyTheTriggerAndIgnoreNormalRecovery() {
+        record(limiter, 100, 10, FAILURE);
+        assertEquals(8, endWindow());
+        assertEquals(1, limiter.errorCuts());
+        for (int i = 0; i < 2; i++) {
+            record(limiter, 94, 10, SUCCESS);
+            record(limiter, 6, 220, SUCCESS);
+            endWindow();
+        }
+        assertEquals(1, limiter.tailCuts());
+        assertEquals(0, limiter.severeCuts());
+        record(limiter, 100, 10, SUCCESS);
+        endWindow();
+        assertEquals(1, limiter.errorCuts());
+        assertEquals(1, limiter.tailCuts());
+    }
+
+    @Test
     void earlyIntakeLowersShareOnSevereOrHalfCapacitySlownessAndRecoversSmoothlyWithoutChangingLimits() {
         var window = Duration.ofSeconds(2);
         var payment = new AdaptiveConcurrencyLimiter(

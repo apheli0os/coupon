@@ -1,7 +1,7 @@
 ---- MODULE PaymentPriority ----
 EXTENDS Naturals
 
-VARIABLES limit, age, cohort, mode, early, healthy, slow, severe, inflight, action
+VARIABLES limit, age, cohort, mode, early, hold, healthy, slow, severe, inflight, action
 
 InitialPay == 4
 MaxPay == 5
@@ -23,7 +23,7 @@ DeniedEarly == {DeferredEarly(r) : r \in NewWork}
 Denied == DeniedBase \cup DeniedEarly
 DeferCohorts == {"defer-base", "defer-early"}
 Routes == NewWork \cup Existing
-vars == <<limit, age, cohort, mode, early, healthy, slow, severe, inflight, action>>
+vars == <<limit, age, cohort, mode, early, hold, healthy, slow, severe, inflight, action>>
 Min2(a, b) == IF a <= b THEN a ELSE b
 Recovery(t) == IF t > 1 THEN (t - 1) * 25 ELSE 0
 CutShare(n, t) ==
@@ -48,10 +48,16 @@ EarlyShare(m, e, t, h, sev) ==
     IF m = "enforce" /\ e
     THEN Min2(EarlyUrgentShare(h, t), EarlySevereShare(sev))
     ELSE 100
-Share(m, e, n, t, f, h, s, sev) ==
-    Min2(BaseShare(m, n, t, f, s), EarlyShare(m, e, t, h, sev))
-CurrentBaseShare == BaseShare(mode, limit, age, inflight["pay"], slow)
-CurrentShare == Share(mode, early, limit, age, inflight["pay"], healthy, slow, severe)
+AdjustedBase(m, e, n, t, f, h, s, sev, enabled) ==
+    LET ordinary == BaseShare(m, n, t, f, s)
+        held == CutShare(n, 0)
+    IN IF enabled /\ m = "enforce" /\ ~h /\ f * 5 >= n * 4
+          /\ Min2(ordinary, EarlyShare(m, e, t, h, sev)) > held
+       THEN held ELSE ordinary
+Share(m, e, n, t, f, h, s, sev, enabled) ==
+    Min2(AdjustedBase(m, e, n, t, f, h, s, sev, enabled), EarlyShare(m, e, t, h, sev))
+CurrentBaseShare == AdjustedBase(mode, early, limit, age, inflight["pay"], healthy, slow, severe, hold)
+CurrentShare == Share(mode, early, limit, age, inflight["pay"], healthy, slow, severe, hold)
 BaseFresh == CurrentBaseShare < 100
 Fresh == CurrentShare < 100
 EarlyOnlyFresh == EarlyActive /\ CurrentShare < CurrentBaseShare
@@ -67,40 +73,41 @@ Busy == [r \in Routes |-> 0]
 
 Init ==
     /\ limit = InitialPay /\ age = 4 /\ cohort = "absent" /\ mode \in Modes /\ early \in BOOLEAN
+    /\ hold \in BOOLEAN /\ (hold => mode = "enforce")
     /\ healthy = TRUE /\ slow = FALSE /\ severe = FALSE /\ inflight = Busy /\ action = "other"
 
 Reduce ==
     /\ limit' = IF limit > 1 THEN limit - 1 ELSE 1
     /\ age' = 0 /\ healthy' = FALSE /\ slow' = FALSE /\ severe' = FALSE /\ action' = "other"
-    /\ UNCHANGED <<cohort, mode, early, inflight>>
+    /\ UNCHANGED <<cohort, mode, early, hold, inflight>>
 
 ErrorSignal ==
     /\ healthy
     /\ healthy' = FALSE /\ action' = "other"
-    /\ UNCHANGED <<limit, age, cohort, mode, early, slow, severe, inflight>>
+    /\ UNCHANGED <<limit, age, cohort, mode, early, hold, slow, severe, inflight>>
 
 SlowSignal ==
     /\ ~slow
     /\ slow' = TRUE /\ action' = "other"
-    /\ UNCHANGED <<limit, age, cohort, mode, early, healthy, severe, inflight>>
+    /\ UNCHANGED <<limit, age, cohort, mode, early, hold, healthy, severe, inflight>>
 
 SevereSignal ==
     /\ ~severe
     /\ severe' = TRUE /\ healthy' = FALSE /\ action' = "other"
-    /\ UNCHANGED <<limit, age, cohort, mode, early, slow, inflight>>
+    /\ UNCHANGED <<limit, age, cohort, mode, early, hold, slow, inflight>>
 
 Restore ==
     /\ limit < MaxPay \/ ~healthy \/ slow \/ severe
     /\ limit' = IF limit < MaxPay THEN limit + 1 ELSE limit
     /\ healthy' = TRUE /\ slow' = FALSE /\ severe' = FALSE /\ action' = "other"
-    /\ UNCHANGED <<age, cohort, mode, early, inflight>>
+    /\ UNCHANGED <<age, cohort, mode, early, hold, inflight>>
 
 Tick ==
     /\ age' = IF age < 4 THEN age + 1 ELSE 4
     /\ cohort' = "absent" /\ slow' = FALSE /\ severe' = FALSE
     /\ healthy' = IF age >= 2 THEN TRUE ELSE healthy
     /\ action' = "tick"
-    /\ UNCHANGED <<limit, mode, early, inflight>>
+    /\ UNCHANGED <<limit, mode, early, hold, inflight>>
 
 AdmitPay(auth) ==
     /\ inflight["pay"] < PayCap(auth)
@@ -108,7 +115,7 @@ AdmitPay(auth) ==
     /\ action' = IF ~auth THEN "pay-unauth"
                  ELSE IF inflight["pay"] >= limit THEN "pay-reserve"
                  ELSE "pay-auth"
-    /\ UNCHANGED <<limit, age, cohort, mode, early, healthy, slow, severe>>
+    /\ UNCHANGED <<limit, age, cohort, mode, early, hold, healthy, slow, severe>>
 
 AdmitOther(r) ==
     /\ r \in Routes \ {"pay"}
@@ -123,23 +130,23 @@ AdmitOther(r) ==
                  ELSE UNCHANGED cohort
        ELSE UNCHANGED cohort
     /\ action' = IF r \in NewWork /\ ~Fresh THEN "intake-healthy" ELSE "other"
-    /\ UNCHANGED <<limit, age, mode, early, healthy, slow, severe>>
+    /\ UNCHANGED <<limit, age, mode, early, hold, healthy, slow, severe>>
 
 RejectBase(r) ==
     /\ r \in NewWork /\ RejectableBase
     /\ cohort' = "defer-base" /\ action' = Deferred(r)
-    /\ UNCHANGED <<limit, age, mode, early, healthy, slow, severe, inflight>>
+    /\ UNCHANGED <<limit, age, mode, early, hold, healthy, slow, severe, inflight>>
 
 RejectEarly(r) ==
     /\ r \in NewWork /\ RejectableEarly
     /\ cohort' = "defer-early" /\ action' = DeferredEarly(r)
-    /\ UNCHANGED <<limit, age, mode, early, healthy, slow, severe, inflight>>
+    /\ UNCHANGED <<limit, age, mode, early, hold, healthy, slow, severe, inflight>>
 
 Finish(r) ==
     /\ inflight[r] > 0
     /\ inflight' = [inflight EXCEPT ![r] = @ - 1]
     /\ action' = "complete"
-    /\ UNCHANGED <<limit, age, cohort, mode, early, healthy, slow, severe>>
+    /\ UNCHANGED <<limit, age, cohort, mode, early, hold, healthy, slow, severe>>
 
 Next ==
     \/ Reduce \/ ErrorSignal \/ SlowSignal \/ SevereSignal \/ Restore \/ Tick
@@ -151,6 +158,7 @@ Next ==
 
 Bounds ==
     /\ limit \in 1..MaxPay /\ age \in 0..4 /\ mode \in Modes /\ early \in BOOLEAN
+    /\ hold \in BOOLEAN /\ (hold => mode = "enforce")
     /\ healthy \in BOOLEAN /\ slow \in BOOLEAN /\ severe \in BOOLEAN
     /\ cohort \in {"absent", "allow", "defer-base", "defer-early"}
     /\ inflight["pay"] \in 0..MaxPay
@@ -183,13 +191,20 @@ ProactivePressure ==
     /\ ((EarlyActive /\ severe) => CurrentShare <= 75)
     /\ ((EarlyActive /\ ~healthy /\ age <= 1) => CurrentShare <= 50)
 
+RecoveryHoldBounds ==
+    LET ordinary == Share(mode, early, limit, age, inflight["pay"], healthy, slow, severe, FALSE)
+    IN /\ CurrentShare <= ordinary
+       /\ (CurrentShare < ordinary =>
+             (hold /\ ~healthy /\ mode = "enforce" /\ inflight["pay"] * 5 >= limit * 4
+              /\ CurrentShare = CutShare(limit, 0)))
+
 NoStaleDenials ==
     (mode # "enforce" \/ ~Fresh) => \A r \in NewWork : inflight[r] = 0 => ENABLED AdmitOther(r)
 
 TimeRecovery ==
     [][action' = "tick" => (
-        Share(mode', early', limit', age', inflight'["pay"], healthy', slow', severe') >= CurrentShare
-        /\ Share(mode', early', limit', age', inflight'["pay"], healthy', slow', severe') <= CurrentShare + 25
+        Share(mode', early', limit', age', inflight'["pay"], healthy', slow', severe', hold') >= CurrentShare
+        /\ Share(mode', early', limit', age', inflight'["pay"], healthy', slow', severe', hold') <= CurrentShare + 25
         /\ UNCHANGED inflight)]_vars
 
 IntakeOnly ==

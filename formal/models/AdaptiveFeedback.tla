@@ -95,6 +95,18 @@ PaymentReserveBounds ==
 CutIntakePercent(current, ref, fresh) ==
     IF ~fresh \/ current >= ref THEN 100
     ELSE LET pct == (100 * current) \div ref IN IF pct < 25 THEN 25 ELSE pct
+PressureRecovery(current, held, urgent, ordinary) ==
+    LET base == CutIntakePercent(current, Initial, TRUE)
+    IN IF urgent /\ held * 5 >= current * 4 /\ ordinary > base THEN base ELSE ordinary
+
+HoldPreservesCapacity ==
+    /\ \A active \in {0, limit - 1, limit, limit + 1}, urgent \in BOOLEAN, pct \in {25, 50, 75, 100} :
+         LET result == PressureRecovery(limit, active, urgent, pct)
+         IN /\ result \in 25..pct
+            /\ (result < pct => (urgent /\ active * 5 >= limit * 4 /\ limit < Initial))
+    /\ PressureRecovery(5, 4, TRUE, 71) = 50
+    /\ PressureRecovery(5, 3, TRUE, 71) = 71
+
 CutIntakeBounds ==
     \A ref \in Initial..Ceiling :
         /\ CutIntakePercent(limit, ref, FALSE) = 100
