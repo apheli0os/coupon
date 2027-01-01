@@ -3,6 +3,7 @@ const { request, credential, setup, id, idleSockets, close, port } = require('./
 
 const cohortStride = 300000;
 const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
+const boundedCatchupRates = new Set([4000, 6000, 8000, 10000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
 function validate(first, rate, seconds, wide = false, fixedWalletRate = null) {
@@ -293,7 +294,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   if (!['off', 'observe', 'paced'].includes(firstPace) ||
       (firstPace !== 'off' && (!fixedProbe || explore || rate < 4000))) throw new Error('invalid_first_pace');
   if (!['legacy', 'bounded'].includes(catchupPolicy) ||
-      (catchupPolicy === 'bounded' && (!fixedProbe || explore || rate !== 4000))) throw new Error('invalid_catchup');
+      (catchupPolicy === 'bounded' && (!fixedProbe || explore || !boundedCatchupRates.has(rate)))) throw new Error('invalid_catchup');
   let paceStartup = firstPace === 'paced';
   const startupWindowMs = 100;
   const startupTransitionMs = 2;
@@ -340,7 +341,7 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     max_launch_lag_us: 0, max_write_lag_us: 0, turns: 0,
   };
   if (startup) writes.startup = startup;
-  const catchup = rate === 4000 && fixedProbe && !explore
+  const catchup = (rate === 4000 || boundedCatchup) && fixedProbe && !explore
     ? { policy: catchupPolicy, max_batch: catchupMaxBatch, max_run_ms: catchupMaxRunMs, max_turn_ms: 0, yields: 0 }
     : null;
   if (catchup) writes.catchup = catchup;
@@ -634,7 +635,7 @@ function preconnectAllowed(env) {
     && env.WALLET_REDIS_SCALE === 'true' && env.WALLET_ARM === 'redis'
     && env.WALLET_SCHEDULE === undefined && env.WALLET_CEILING === undefined
     && env.WALLET_AUTH === undefined && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined
-    && env.WALLET_CATCHUP === undefined
+    && env.WALLET_CATCHUP === undefined && env.WALLET_LADDER === undefined
     && env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.RUNNER_OS === 'Linux'
     && env.CLAIM_CAPACITY_RUN === 'true' && env.CHECKOUT_SCALE === 'true'
     && (!env.CHECKOUT_ROUTE || env.CHECKOUT_ROUTE === 'gateway');

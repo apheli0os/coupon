@@ -315,6 +315,7 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-catchup-reverse', ('catchup2p', 'prime2p')),
                             ('component-wallet-servlet', ('catchup2p', 'wide2p')),
                             ('component-wallet-servlet-reverse', ('wide2p', 'catchup2p')),
+                            ('component-wallet-ladder', ('catchup2p',)),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-refresh', ('kafka2p', 'refresh2p')),
@@ -328,10 +329,15 @@ class DirectWalletTest(unittest.TestCase):
                 self.assertEqual(arms, trial.selected_arms())
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
+                ladder = suite == 'component-wallet-ladder'
                 if fixed:
                     primer = (('primer', 1000, 30),) if suite in trial.commit_clock.PRIMED else ()
                     expected_fixed = (('warmup', 10, 30), ('ready', 100, 15), *primer,
                                       ('probe', 4000, 30), ('steady', 4000, 60))
+                    if ladder:
+                        expected_fixed += (('probe', 6000, 30), ('probe', 8000, 30), ('probe', 10000, 15))
+                        with self.assertRaisesRegex(RuntimeError, 'requires two arms'):
+                            trial.compare([])
                     self.assertEqual(expected_fixed, plan)
                 elif suite in trial.commit_clock.SUITES:
                     self.assertEqual((('warmup', 10, 30), ('ready', 100, 15)), plan[:2])
@@ -352,7 +358,8 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('true', env['WALLET_REDIS_PAIR'])
                     self.assertEqual('workflow_dispatch', env['GITHUB_EVENT_NAME'])
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
-                    self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
+                    self.assertEqual(4000 if fixed and not ladder else 10000, runner.data['issuer_target'])
+                    self.assertEqual('bounded' if ladder else None, env.get('WALLET_LADDER'))
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(256 if arm == 'wide2p' else 128, runner.servlet_limit)
@@ -394,6 +401,20 @@ class DirectWalletTest(unittest.TestCase):
                     profiles.append([option for option in options if option != wake])
                 if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms or 'prime2p' in arms or 'wide2p' in arms:
                     self.assertEqual(*profiles)
+
+    @patch.dict(trial.os.environ, SUITE='component-wallet-ladder', GITHUB_EVENT_NAME='workflow_dispatch')
+    def test_ladder_bounds_apply_only_to_the_selected_stages_and_stack(self):
+        with ExitStack() as stack, patch.object(trial.lab, 'SECOND_STACK', True), self.assertRaises(RuntimeError):
+            trial.WalletTrial(stack, 'catchup2p')
+        for rate, limit in ((6000, 188), (8000, 250), (10000, 313)):
+            sample = dict(policy='bounded', max_batch=limit, max_run_ms=4, max_turn_ms=3.5, yields=7)
+            row = dict(rate=rate, writes=dict(boundary=dict(responseTurns=7), catchup=sample))
+            trial.verify_catchup(row, 'catchup2p')
+            with patch.dict(trial.os.environ, SUITE='component-wallet-catchup'), self.assertRaises(RuntimeError):
+                trial.verify_catchup(row, 'catchup2p')
+            sample['max_batch'] = 125
+            with self.assertRaises(RuntimeError):
+                trial.verify_catchup(row, 'catchup2p')
 
     def test_servlet_comparison_checks_live_workers_and_fixed_jdbc_pool_on_both_boundaries(self):
         for arm, workers in (('catchup2p', 128), ('wide2p', 256)):
