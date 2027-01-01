@@ -256,15 +256,23 @@ def stop_reasons(row, workers_trial=False):
     return reasons
 
 
-def poll_evidence(row):
+def poll_evidence(row, merchant_limit=None):
     delta, timers, steady = row['delta'], row['timers'], row['steady']
     calls, records = delta['poll_calls'], delta['poll_records']
     require(0 <= delta['poll_merged'] <= calls <= records and (calls > 0) == (records > 0)
             and records >= row['posted'], 'Invalid merchant poll measurements')
     commits = {phase: timers.get(f'mall_order_db_payment_commit:{phase}:ok') for phase in
                ('capture', 'capture_batch', 'apply')}
+    if merchant_limit is None:
+        minimum = (row['posted'] + 15) // 16
+    else:
+        evidence = merchant_evidence(row, merchant_limit)
+        minimum = evidence['batches'] + row['posted'] - evidence['orders']
+        listener = timers.get('mall_order_payment_merchant_transaction', {}).get('count', 0)
+        require(listener >= minimum, 'Missing merchant transaction observations')
+        minimum = listener
     for phase, count in (('capture', delta['capture_singles']), ('capture_batch', delta['capture_batches']),
-                         ('apply', (row['posted'] + 15) // 16)):
+                         ('apply', minimum)):
         observed = commits[phase]
         require(count >= 0 and (count == 0 or observed and observed['count'] >= count), 'Missing payment commit evidence')
     mysql = [v['count'] for k, v in row['statements'].items() if ':COMMIT:' in k]
@@ -477,7 +485,8 @@ class DirectPayment(merchant.MerchantDrain):
         row['steady'] = json.loads(lab.execute(['node', DRIVER, 'evaluate'], data=json.dumps(row)))
         row['stop_reasons'] = stop_reasons(row, capture_trial)
         if self.data['fetch_arm']:
-            row['poll_evidence'] = poll_evidence(row)
+            merchant_limit = self.data['batch_limit'] if self.data['experiment'] in MERCHANT_ARMS else None
+            row['poll_evidence'] = poll_evidence(row, merchant_limit)
             if self.data['experiment'] in MERCHANT_ARMS:
                 row['poll_evidence']['posting'] = merchant_evidence(row, self.data['batch_limit'])
             if self.data['experiment'] in ASSIST_TRIALS:

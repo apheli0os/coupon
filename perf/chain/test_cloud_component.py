@@ -239,6 +239,23 @@ class CaptureTest(unittest.TestCase):
         self.assertFalse(evidence['clean'])
         self.assertEqual((48, 49, 52), (evidence['captured'], evidence['merchant']['posted'], evidence['merchant']['records']))
         self.assertEqual((3, 9), (evidence['commits']['capture_batch']['count'], evidence['mysql_commits']))
+        actual = delta | dict(bulk_batches=2, bulk_orders=48, merchant_large_batches=1, merchant_large_rows=32)
+        ledger = 'mall_order_db_payment_commit:apply:ok'
+        timer = 'mall_order_payment_merchant_transaction'
+        observed = timers | {ledger: dict(count=3), timer: dict(count=3)}
+        batch = row | dict(delta=actual, timers=observed)
+        self.assertEqual(3, module.poll_evidence(batch, 32)['commits']['apply']['count'])
+        with self.assertRaises(RuntimeError):
+            module.poll_evidence(batch, 16)
+        for changed in ({ledger: dict(count=2)}, {timer: dict(count=2)}, {timer: dict(count=4)}):
+            with self.assertRaises(RuntimeError):
+                module.poll_evidence(batch | dict(timers=observed | changed), 32)
+        overloaded = row | dict(posted=1945, delta=delta | dict(poll_records=1945, bulk_batches=96, bulk_orders=1934,
+                                                               merchant_large_batches=57, merchant_large_rows=1671),
+                                timers=timers | {ledger: dict(count=107), timer: dict(count=107)})
+        self.assertEqual(107, module.poll_evidence(overloaded, 32)['commits']['apply']['count'])
+        with self.assertRaises(RuntimeError):
+            module.poll_evidence(overloaded | dict(timers=overloaded['timers'] | {ledger: dict(count=106)}), 32)
         for bad in [dict(row, delta=dict(delta, poll_records=48)), dict(row, delta=dict(delta, poll_merged=5)),
                     dict(row, timers={}), dict(row, delta=dict(delta, capture_batches=4))]:
             with self.assertRaises(RuntimeError):

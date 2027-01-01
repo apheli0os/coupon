@@ -42,10 +42,11 @@ MerchantCommitCanAccount(size, rows, posted, accepted, acknowledged) ==
 MerchantCommitSafety ==
     \A size \in {16, 32}, singleDatabase, bulk, asynchronous \in BOOLEAN :
         LET cap == MerchantCommitWidth(size, singleDatabase, bulk, asynchronous)
-        IN \A rows \in 1..33, posted \in {rows, rows - 1}, inserted \in {rows, rows - 1}, ack \in {rows, rows - 1} :
-            MerchantCommitCanAccount(cap, rows, posted, inserted, ack)
-              <=> (rows <= 16 \/ (rows <= 32 /\ size = 32 /\ singleDatabase /\ bulk /\ asynchronous))
-                  /\ posted = rows /\ inserted = rows /\ ack = rows
+        IN \A rows \in 1..33 :
+             \A posted, inserted, ack \in {rows, rows - 1} :
+                 MerchantCommitCanAccount(cap, rows, posted, inserted, ack)
+                   <=> (rows <= 16 \/ (rows <= 32 /\ size = 32 /\ singleDatabase /\ bulk /\ asynchronous))
+                       /\ posted = rows /\ inserted = rows /\ ack = rows
 ASSUME MerchantCommitSafety
 
 Tickets == 1..3
