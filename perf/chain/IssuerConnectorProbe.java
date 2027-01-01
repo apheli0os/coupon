@@ -27,13 +27,25 @@ public final class IssuerConnectorProbe {
                 && args.contains("--server.address=127.0.0.1") && args.contains("--server.port=" + port);
     }
 
+    static boolean supports(String control, String profile, String buckets, String wait) {
+        if (!"2".equals(buckets) || !"12".equals(wait)) {
+            return false;
+        }
+        if ("striped-keepalive".equals(control)) {
+            return "64x256".equals(profile);
+        }
+        return "64x128".equals(profile)
+                && ("striped-fused".equals(control) || "striped-fused-reverse".equals(control));
+    }
+
     public static void main(String[] args) {
         String step = "scope";
         try {
             if (args.length != 0 || !"true".equals(System.getenv("GITHUB_ACTIONS"))
                     || !"Linux".equals(System.getenv("RUNNER_OS"))
                     || !"github-hosted".equals(System.getenv("RUNNER_ENVIRONMENT"))
-                    || !"striped-keepalive".equals(System.getenv("ISSUER_CONTROL"))) {
+                    || !supports(System.getenv("ISSUER_CONTROL"), System.getenv("ISSUER_PROFILE"),
+                            System.getenv("ISSUER_BUCKETS"), System.getenv("ISSUER_WAIT_MS"))) {
                 throw new IllegalStateException();
             }
             int port = switch (System.getenv("CHECKOUT_SECOND_STACK")) {

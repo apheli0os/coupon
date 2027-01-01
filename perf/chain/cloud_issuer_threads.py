@@ -399,7 +399,8 @@ def configure_target(runner, target, wait):
     if comparison in ('session', 'first-session'):
         runner.data['issuer_local_session'] = not lab.SECOND_STACK
     if comparison in STRIPED_CONTROLS:
-        lab.require((buckets, wait, runner.direct_batch, runner.servlet_limit) == (2, 12, 64, 256)
+        limits = (128, 256) if comparison in FUSED_CONTROLS else (256,)
+        lab.require((buckets, wait, runner.direct_batch) == (2, 12, 64) and runner.servlet_limit in limits
                     and runner.data.get('partitions') == 8 and runner.data.get('issue_workers') == 2,
                     'Unexpected striped issuer profile')
         runner.data.update(issuer_comparison=comparison, issuer_collect_first=True, issuer_local_session=True)
@@ -408,8 +409,9 @@ def configure_target(runner, target, wait):
             runner.data['issuer_fused'] = (comparison == 'striped-fused') != lab.SECOND_STACK
         if comparison == 'striped-buffer':
             runner.data['issuer_buyer_storage'] = 'array' if lab.SECOND_STACK else 'buffer'
-        if comparison == 'striped-keepalive':
-            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK else 10000
+        narrow_fused = comparison in FUSED_CONTROLS and runner.servlet_limit == 128
+        if comparison == 'striped-keepalive' or narrow_fused:
+            runner.data['issuer_keep_alive_requests'] = 100 if lab.SECOND_STACK and not narrow_fused else 10000
             runner.data['keep_alive_probe'] = dict(available=False, reason='not_sampled')
     if comparison in ('templates', 'wallet'):
         lab.require(target == 1600 and wait == 12 and buckets == 2

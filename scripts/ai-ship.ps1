@@ -164,7 +164,11 @@ if ($IssuerTarget -eq '10000' -and (-not $BenchmarkOnly -or $IssuerControl -noti
 if ($IssuerControl -ne 'none' -and (-not $BenchmarkOnly -or $IssuerWaitMs -eq '0')) {
     throw "A paired comparison needs a direct benchmark with a positive wait budget."
 }
-if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer', 'striped-fused', 'striped-fused-reverse') -and
+if ($IssuerControl -in @('striped-fused', 'striped-fused-reverse') -and
+        ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -notin @('64x128', '64x256'))) {
+    throw "Fused comparisons require two buckets, 64x128 or 64x256 and a 12 ms wait."
+}
+if ($IssuerControl -in @('striped-wake', 'striped-keepalive', 'striped-buffer') -and
         ($IssuerBuckets -ne '2' -or $IssuerWaitMs -ne '12' -or $IssuerProfile -ne '64x256')) {
     throw "Striped comparisons require two buckets, 64x256 and a 12 ms wait."
 }
