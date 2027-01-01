@@ -316,6 +316,7 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-servlet', ('catchup2p', 'wide2p')),
                             ('component-wallet-servlet-reverse', ('wide2p', 'catchup2p')),
                             ('component-wallet-ladder', ('catchup2p',)),
+                            ('component-wallet-ramp', ('catchup2p',)),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-refresh', ('kafka2p', 'refresh2p')),
@@ -329,9 +330,11 @@ class DirectWalletTest(unittest.TestCase):
                 self.assertEqual(arms, trial.selected_arms())
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
-                ladder = suite == 'component-wallet-ladder'
+                ladder = {'component-wallet-ladder': 'bounded', 'component-wallet-ramp': 'ramp'}.get(suite)
                 if fixed:
                     primer = (('primer', 1000, 30),) if suite in trial.commit_clock.PRIMED else ()
+                    if ladder == 'ramp':
+                        primer = tuple(('probe', rate, 30) for rate in (600, 1000, 2000, 3000))
                     expected_fixed = (('warmup', 10, 30), ('ready', 100, 15), *primer,
                                       ('probe', 4000, 30), ('steady', 4000, 60))
                     if ladder:
@@ -359,7 +362,7 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual('workflow_dispatch', env['GITHUB_EVENT_NAME'])
                     self.assertEqual('direct' if arm == 'direct' else 'redis', env['WALLET_ARM'])
                     self.assertEqual(4000 if fixed and not ladder else 10000, runner.data['issuer_target'])
-                    self.assertEqual('bounded' if ladder else None, env.get('WALLET_LADDER'))
+                    self.assertEqual(ladder, env.get('WALLET_LADDER'))
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
                     self.assertEqual(256 if arm == 'wide2p' else 128, runner.servlet_limit)

@@ -52,7 +52,7 @@ KAFKA_ARMS = {
     'component-wallet-catchup-reverse': ('catchup2p', 'prime2p'),
     'component-wallet-servlet': ('catchup2p', 'wide2p'),
     'component-wallet-servlet-reverse': ('wide2p', 'catchup2p'),
-    commit_clock.LADDER: ('catchup2p',),
+    **dict.fromkeys(commit_clock.LADDERS, ('catchup2p',)),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
     'component-wallet-refresh': ('kafka2p', 'refresh2p'),
@@ -120,12 +120,12 @@ def wallet_plan(steady, ceiling, arm=None):
         if suite in commit_clock.SUITES:
             startup = (('warmup', 10, 30), ('ready', 100, 15))
             target = (('probe', 4000, 30), ('steady', 4000, 60))
+            if suite not in commit_clock.TARGET or commit_clock.LADDERS.get(suite) == 'ramp':
+                return (*startup, *REDIS_SCALE_PLAN[1:5], *target, *REDIS_SCALE_PLAN[6:])
             if suite in commit_clock.PRIMED or (suite in commit_clock.PRIME and arm == 'prime2p'):
-                extension = REDIS_SCALE_PLAN[6:] if suite == commit_clock.LADDER else ()
+                extension = REDIS_SCALE_PLAN[6:] if suite in commit_clock.LADDERS else ()
                 return (*startup, ('primer', 1000, 30), *target, *extension)
-            if suite in commit_clock.TARGET:
-                return (*startup, *target)
-            return (*startup, *REDIS_SCALE_PLAN[1:5], *target, *REDIS_SCALE_PLAN[6:])
+            return (*startup, *target)
         return REDIS_SCALE_PLAN
     if suite in REDIS_PAIR_SUITES or suite in REDIS_SCALE_ARMS:
         require(not steady and not ceiling and 'redis' in selected_arms(), 'Redis pair requires the bounded plan')
@@ -703,7 +703,7 @@ def verify_servlet_budget(row, arm):
 def verify_catchup(row, arm):
     writes = row['writes']
     observed = writes.get('catchup')
-    extension = os.environ.get('SUITE') == commit_clock.LADDER and row['rate'] in (6000, 8000, 10000)
+    extension = os.environ.get('SUITE') in commit_clock.LADDERS and row['rate'] in (6000, 8000, 10000)
     if row['rate'] != 4000 and not extension:
         require(observed is None, 'Unexpected client catchup pacing')
         return
@@ -793,7 +793,7 @@ class WalletTrial(issuer.ThreadExperiment):
         self.burst = burst_rate()
         self.auth = 'plain' if self.steady else arm if arm in AUTH_ARMS else None
         self.ceiling = self.steady or self.auth is not None
-        if self.steady or os.environ.get('SUITE') == commit_clock.LADDER:
+        if self.steady or os.environ.get('SUITE') in commit_clock.LADDERS:
             require(not lab.SECOND_STACK and os.environ.get('CHECKOUT_SECOND_STACK', 'false') == 'false',
                     'Wallet ceiling requires the first isolated stack')
         elif self.auth:
@@ -906,8 +906,8 @@ class WalletTrial(issuer.ThreadExperiment):
                     env['WALLET_PRIME'] = '1000'
             if self.data['arm'] in BOUNDED_ARMS:
                 env['WALLET_CATCHUP'] = 'bounded'
-            if os.environ['SUITE'] == commit_clock.LADDER:
-                env['WALLET_LADDER'] = 'bounded'
+            if os.environ['SUITE'] in commit_clock.LADDERS:
+                env['WALLET_LADDER'] = commit_clock.LADDERS[os.environ['SUITE']]
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -1410,7 +1410,7 @@ def main(action):
             verify_arm(runner.data, action)
             if runner.burst:
                 burst_report(runner.data)
-            if action == 'ceiling' or os.environ.get('SUITE') == commit_clock.LADDER:
+            if action == 'ceiling' or os.environ.get('SUITE') in commit_clock.LADDERS:
                 require(runner.data['passed'], 'Wallet ceiling stopped at an unqualified cohort')
         except Exception as error:
             runner.data['passed'] = False

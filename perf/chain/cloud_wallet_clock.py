@@ -15,8 +15,8 @@ REFRESH = ('component-wallet-refresh', 'component-wallet-refresh-reverse')
 PRIME = ('component-wallet-prime', 'component-wallet-prime-reverse')
 CATCHUP = ('component-wallet-catchup', 'component-wallet-catchup-reverse')
 SERVLET = ('component-wallet-servlet', 'component-wallet-servlet-reverse')
-LADDER = 'component-wallet-ladder'
-PRIMED = (*CATCHUP, *SERVLET, LADDER)
+LADDERS = {'component-wallet-ladder': 'bounded', 'component-wallet-ramp': 'ramp'}
+PRIMED = (*CATCHUP, *SERVLET, *LADDERS)
 TARGET = ('component-wallet-target', 'component-wallet-target-reverse', *POOL, *PRIME, *PRIMED)
 SUITES = (*INTAKE, *LISTEN, *TARGET, *GRACE, *REFRESH)
 SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>

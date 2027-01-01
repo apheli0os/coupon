@@ -38,7 +38,7 @@ function validComparison(env) {
   if (env.WALLET_CATCHUP !== undefined &&
       (env.WALLET_CATCHUP !== 'bounded' || env.WALLET_PRIME !== '1000' || env.WALLET_INTAKE_ONLY !== 'true')) return false;
   if (env.WALLET_LADDER !== undefined &&
-      (env.WALLET_LADDER !== 'bounded' || env.WALLET_CATCHUP !== 'bounded'
+      (!['bounded', 'ramp'].includes(env.WALLET_LADDER) || env.WALLET_CATCHUP !== 'bounded'
         || env.CHECKOUT_SECOND_STACK === 'true')) return false;
   if (env.WALLET_HTTP_TRACE === undefined) return true;
   return env.WALLET_HTTP_TRACE === 'true' && env.WALLET_COMMIT_CLOCK === 'true'
@@ -88,6 +88,7 @@ function selectedPlan(env) {
     if (env.WALLET_KAFKA_PAIR !== 'true' || env.WALLET_ARM !== 'redis' || env.WALLET_SCHEDULE !== undefined
         || !redisScaleAllowed(env)) throw new Error('invalid_clock_profile');
     if (env.WALLET_LADDER === 'bounded') return ladderPlan;
+    if (env.WALLET_LADDER === 'ramp') return clockPlan;
     if (env.WALLET_PRIME === '1000') return primeTargetPlan;
     return env.WALLET_FIXED_TARGET ? targetPlan : clockPlan;
   }
@@ -307,7 +308,7 @@ async function measure(args, arm, env = process.env, deps = {}) {
       : target ? (user, path, key, written) => directPost(take(user), path, key, written, clock, sendRequest, options)
       : (user, path, key, written) => delivered(template, key, take(user), written, arm, clock, transport, pause, env);
     const boundedCatchup = env.WALLET_CATCHUP === 'bounded'
-      && (rate === 4000 || (env.WALLET_LADDER === 'bounded' && ladderCatchupRates.has(rate)));
+      && (rate === 4000 || (['bounded', 'ramp'].includes(env.WALLET_LADDER) && ladderCatchupRates.has(rate)));
     const catchupArgs = boundedCatchup ? ['bounded'] : [];
     const result = await runDrive(first, rate, seconds, template, send, clock.clock, undefined, undefined,
       true, 'tick', pool?.free ?? idleSockets, diagnostics, allowedRate, scale ? 1.5 : undefined,
