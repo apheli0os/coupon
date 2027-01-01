@@ -249,6 +249,33 @@ class EventComparisonTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             pair.expected_affinity(dict(services='0,1,2', client='2'), True)
 
+    def test_only_broker_compilation_changes_and_all_three_processes_are_verified(self):
+        flags = pair.lab.compilation_flags('smoke')
+        processes = dict(zip(pair.BROKERS, (10, 11, 12)))
+        config = pair.lab.broker_settings('test', 1, 'test')
+        for suite in pair.BROKER_PAIRS:
+            self.assertEqual((10, 20, 40, 80), pair.probe_rates(suite))
+            for arm in pair.PROFILES[suite]:
+                trial = pair.EventTrial.__new__(pair.EventTrial)
+                trial.experiment, trial.arm = suite, arm
+                expected = flags if arm == 'broker-c1' else []
+                opts = ' '.join([config['KAFKA_HEAP_OPTS'], *expected])
+                with patch.object(pair.WalletCapacityCheckout, 'start') as start:
+                    trial.start('1', 'kafka', 'port', config)
+                    start.assert_called_once_with('1', 'kafka', 'port', config | dict(KAFKA_HEAP_OPTS=opts))
+                    trial.start('redis', 'redis', 'port', {}, 'redis-server')
+                    start.assert_called_with('redis', 'redis', 'port', {}, 'redis-server')
+                command = ('java ' + opts + ' kafka.Kafka broker.properties').replace(' ', chr(0)).encode()
+                with patch.object(pair.lab.Path, 'read_bytes', return_value=command) as read:
+                    self.assertEqual(dict.fromkeys(pair.BROKERS, expected),
+                                     pair.live_broker_flags(processes, not expected))
+                    self.assertEqual(3, read.call_count)
+                    with self.assertRaises(RuntimeError):
+                        pair.live_broker_flags(processes, bool(expected))
+                    read.side_effect = [command, command, b'java']
+                    with self.assertRaisesRegex(RuntimeError, 'Missing Kafka JVM'):
+                        pair.live_broker_flags(processes, not expected)
+
     def test_omission_requires_direct_reads_and_measured_lock_cleanup(self):
         for suite in pair.INDEX_PAIRS:
             for arm in pair.PROFILES[suite]:

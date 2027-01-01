@@ -1337,7 +1337,7 @@ def verify_arm(data, arm):
 
 
 def compare(arms):
-    require(len(selected_arms()) == 2, 'Wallet comparison requires two arms')
+    require(len(selected_arms()) == 2, 'Wallet comparison requires two arms, got a single-stack trial')
     for arm, data in zip(selected_arms(), arms, strict=True):
         verify_arm(data, arm)
         require(data['revision'] == os.environ['GITHUB_SHA'] and data['run_id'] == os.environ['GITHUB_RUN_ID']
@@ -1383,7 +1383,7 @@ def main(action):
     lab.check_host()
     commit_clock.sampling()
     if action == 'compare':
-        require(len(selected_arms()) == 2, 'Wallet comparison requires two arms')
+        require(len(selected_arms()) == 2, 'Wallet comparison requires two arms, got a single-stack trial')
         report = compare([json.loads((OUTPUT / f'wallet-{arm}.json').read_text(encoding='utf8')) for arm in selected_arms()])
         (OUTPUT / 'wallet-comparison.json').write_text(json.dumps(report, allow_nan=False), encoding='utf8')
         print(json.dumps(report), flush=True)

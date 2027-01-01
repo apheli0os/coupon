@@ -182,7 +182,25 @@ def timer_delta(before, after):
     return result
 
 
-def scheduler(pid):
+def _kafka_group(name):
+    if 'Compiler' in name:
+        return 'compiler'
+    if any(x in name for x in ('GC Thread', 'G1 ', 'VM Thread')):
+        return 'gc'
+    if name.startswith(('kafka-request-', 'request-handler')):
+        return 'request'
+    if name.startswith(('kafka-network-', 'kafka-socket-')):
+        return 'network'
+    if name.startswith(('ReplicaFetcher', 'ReplicaAlterLog')):
+        return 'replica'
+    if (name.startswith(('quorum-', 'raft-', 'kafka-raft-'))
+            or re.match(r'(?:kafka|kraft)-\d+-raft-', name)
+            or re.match(r'controller-\d+-', name)):
+        return 'quorum'
+    return 'other'
+
+
+def scheduler(pid, kafka_node=False):
     groups = {}
     for file in Path(f'/proc/{pid}/task').glob('*/schedstat'):
         try:
@@ -192,16 +210,19 @@ def scheduler(pid):
             continue
         if len(ticks) < 2:
             continue
-        group = next((k for k, parts in [
-            ('compiler', ('Compiler',)),
-            ('admission', ('coupon-admiss',)),
-            ('http', ('http-nio', 'reactor-', 'parallel-')),
-            ('broker', ('Kafka', 'kafka-')),
-            ('redis', ('lettuce', 'redisson')),
-            ('database', ('Hikari', 'jdbc')),
-            ('background', ('scheduling-', 'pool-', 'order-event')),
-            ('gc', ('GC Thread', 'G1 ', 'VM Thread')),
-        ] if any(x in name for x in parts)), 'other')
+        if kafka_node:
+            group = _kafka_group(name)
+        else:
+            group = next((k for k, parts in [
+                ('compiler', ('Compiler',)),
+                ('admission', ('coupon-admiss',)),
+                ('http', ('http-nio', 'reactor-', 'parallel-')),
+                ('broker', ('Kafka', 'kafka-')),
+                ('redis', ('lettuce', 'redisson')),
+                ('database', ('Hikari', 'jdbc')),
+                ('background', ('scheduling-', 'pool-', 'order-event')),
+                ('gc', ('GC Thread', 'G1 ', 'VM Thread')),
+            ] if any(x in name for x in parts)), 'other')
         groups[file.parent.name] = group, ticks[:2]
     return groups
 

@@ -1,5 +1,8 @@
 import copy
+from pathlib import Path
+import tempfile
 import unittest
+from unittest import mock
 
 import cloud_profile as profile
 
@@ -308,6 +311,52 @@ class CloudProfileTest(unittest.TestCase):
         self.assertIsNone(ev['http']['internal'])
         self.assertIsNone(ev['sql'])
         self.assertFalse(ev['phases']['bind']['closed'])
+
+    def test_kafka_node_scheduler_classifies_truncated_comm_and_preserves_default_mode(self):
+        threads = [
+            ('101', 'kafka-request-h', 1000000, 100000, 'request'),
+            ('102', 'kafka-network-t', 2000000, 200000, 'network'),
+            ('103', 'kafka-socket-ac', 1000000, 0, 'network'),
+            ('104', 'ReplicaFetcherT', 4000000, 300000, 'replica'),
+            ('105', 'ReplicaAlterLog', 1000000, 100000, 'replica'),
+            ('106', 'kafka-1-raft-io', 3000000, 200000, 'quorum'),
+            ('107', 'quorum-controll', 1000000, 100000, 'quorum'),
+            ('108', 'controller-1-ev', 500000, 50000, 'quorum'),
+            ('109', 'C2 CompilerThre', 2000000, 0, 'compiler'),
+            ('110', 'G1 Conc#0', 1500000, 50000, 'gc'),
+            ('111', 'data-plane-kafk', 2000000, 100000, 'other'),
+            ('112', 'controller-kafk', 1000000, 0, 'other'),
+            ('113', 'kafka-scheduler', 1000000, 0, 'other'),
+            ('114', 'kafka-log-clean', 500000, 0, 'other'),
+            ('115', 'ExpirationReape', 500000, 0, 'other'),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for tid, comm, _, _, _ in threads:
+                self.assertLessEqual(len(comm.encode('ascii')), 15)
+                task = root / tid
+                task.mkdir()
+                (task / 'comm').write_text(comm + '\n', encoding='ascii')
+                (task / 'schedstat').write_text('1000000 500000 1\n', encoding='ascii')
+            with mock.patch.object(profile, 'Path', return_value=root):
+                before = profile.scheduler(42, kafka_node=True)
+                default_snap = profile.scheduler(42)
+                for tid, _, run_ns, wait_ns, _ in threads:
+                    (root / tid / 'schedstat').write_text(f'{1000000 + run_ns} {500000 + wait_ns} 2\n', encoding='ascii')
+                after = profile.scheduler(42, kafka_node=True)
+        for tid, _, _, _, expected in threads:
+            self.assertEqual(expected, before[tid][0])
+        self.assertEqual(('broker', 'broker', 'compiler', 'gc'),
+                         tuple(default_snap[tid][0] for tid in ('113', '101', '109', '110')))
+        self.assertEqual(dict(
+            request=dict(runtime_ms=1.0, runnable_ms=0.1),
+            network=dict(runtime_ms=3.0, runnable_ms=0.2),
+            replica=dict(runtime_ms=5.0, runnable_ms=0.4),
+            quorum=dict(runtime_ms=4.5, runnable_ms=0.35),
+            compiler=dict(runtime_ms=2.0, runnable_ms=0.0),
+            gc=dict(runtime_ms=1.5, runnable_ms=0.05),
+            other=dict(runtime_ms=5.0, runnable_ms=0.1),
+        ), profile.schedule_delta(before, after))
 
 
 if __name__ == '__main__':

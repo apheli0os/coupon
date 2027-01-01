@@ -73,6 +73,12 @@ Use the lock cleanup timer and the wallet eviction counters together. Omitted us
 
 `component-event-compat` and `component-event-compat-reverse` keep the three service CPUs fixed. The compact arm sets `mall.order.kafka.compatibility-workers=1` for each of the two older order topics. The default follows the usual listener concurrency. The live order group must keep all eight consumers and each older group must cover all eight partitions. Check the empty compatibility offsets, group fetch rates and the live order and merchant outcomes. The forward workflow also reassigns each compatibility listener over a real, single-partition test backlog and checks committed offsets. This does not prove mixed traffic capacity. Restore normal listener concurrency before routing regular traffic to the older topics.
 
+## Kafka broker compiler cost
+
+Run `component-event-broker` and `component-event-broker-reverse` to compare normal Kafka compilation with C1 on all three brokers. Each run uses one hosted machine with isolated stacks in opposite orders across the two runs. Only the broker JVM compiler flags change. Replication, acknowledgements, protected live checkout, application compiler flags and reconciliation stay fixed. Omit these experimental overrides to restore the normal Kafka configuration.
+
+Check `broker_compilers` against all three running processes. Read `broker_scheduler` as CPU time and runnable wait in milliseconds from surviving threads around the client run. Linux truncates thread names. Unclassified threads stay in `other`, and threads that leave between snapshots contribute no samples. Use per-process core counts for total cost. Compare CPU per paid order, payment and merchant completion rates, checkout P99 and drain at matched qualified tiers. A lower compilation cost during startup alone does not establish a sustained throughput gain.
+
 ## Capture under live checkout
 
 `component-event-assist` and `component-event-assist-reverse` run guarded V2 debit for all buyers. The control uses single transactions. The other arm enables 16-row guarded capture batches with a second leader available when a full deferred prefix waits. Both retain the gateway, Redis submission guard, confirmed coupon and amount, 16-row asynchronous merchant posting, posting read and reconciliation. Neither the wallet nor order is prebuilt.

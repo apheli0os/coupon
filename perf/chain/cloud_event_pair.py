@@ -11,7 +11,8 @@ import cloud_profile
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, ASSIST_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
+    ACK_PAIR, ASSIST_PAIRS, BROKER_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS,
+    EVENT_PAIR, FETCH_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
@@ -43,6 +44,8 @@ PROFILES = {
     COMPAT_PAIRS[1]: ('compact', 'baseline'),
     ASSIST_PAIRS[0]: ('baseline', 'assist'),
     ASSIST_PAIRS[1]: ('assist', 'baseline'),
+    BROKER_PAIRS[0]: ('baseline', 'broker-c1'),
+    BROKER_PAIRS[1]: ('broker-c1', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -189,6 +192,18 @@ def valid_offsets(offsets, empty, expected=0):
 BROKERS = ('1', '2', '3')
 
 
+def live_broker_flags(pids, tiered):
+    results = {}
+    for name in BROKERS:
+        command = lab.Path(f'/proc/{pids[name]}/cmdline').read_bytes().split(b'\0')
+        require(b'kafka.Kafka' in command, 'Missing Kafka JVM')
+        flags = [arg.decode('ascii') for arg in command[:command.index(b'kafka.Kafka')]
+                 if arg.startswith((b'-XX:TieredStopAtLevel=', b'-XX:CICompilerCount=', b'-XX:-TieredCompilation'))]
+        assert_compilation_profile(flags, tiered)
+        results[name] = flags
+    return results
+
+
 def expected_affinity(cpu_set, shared):
     servers = sorted(map(int, cpu_set['services'].split(',')))
     client = int(cpu_set['client'])
@@ -231,6 +246,16 @@ def validate_arms(control, trial):
     if suite in COMPAT_PAIRS:
         for arm, workers in ((control, 8), (trial, 1)):
             require(arm.get('compatibility_workers') == workers, 'Unexpected compatibility consumer count')
+    if suite in BROKER_PAIRS:
+        for arm, expected in ((control, []), (trial, lab.compilation_flags('smoke'))):
+            assert_compilation_profile(arm['application_compilation_flags'], False)
+            require(arm.get('broker_compilers') == dict.fromkeys(BROKERS, expected), 'Broker JVM flags differ')
+            for row in arm['stages']:
+                if row['kind'] == 'probe':
+                    observed = row.get('broker_scheduler', {})
+                    require(set(observed) == set(BROKERS)
+                            and all(sum(g['runtime_ms'] for g in stats.values()) > 0 for stats in observed.values()),
+                            'Missing Kafka scheduler sample')
     if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
@@ -403,6 +428,12 @@ class EventTrial(WalletCapacityCheckout):
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
 
+    def start(self, suffix, image, port, config, *args):
+        if self.experiment in BROKER_PAIRS and self.arm == 'broker-c1' and suffix in BROKERS:
+            opts = ' '.join([config['KAFKA_HEAP_OPTS'], *lab.compilation_flags('smoke')])
+            config = config | dict(KAFKA_HEAP_OPTS=opts)
+        return super().start(suffix, image, port, config, *args)
+
     def container_cpus(self, suffix):
         if self.experiment in SHARE_PAIRS and self.arm == 'shared' and suffix in BROKERS:
             return self.servers + ',' + self.client
@@ -458,6 +489,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def launch(self):
         super().launch()
+        if self.experiment in BROKER_PAIRS:
+            self.data['broker_compilers'] = live_broker_flags(self.pids, self.arm == 'baseline')
         if self.experiment in SHARE_PAIRS:
             self.check_affinity()
         if self.experiment == JIT_PAIR:
@@ -590,6 +623,16 @@ class EventTrial(WalletCapacityCheckout):
         for row in probes:
             row['sample_totals'] = cloud_paths.sample_totals(row, self.ports)
         self.data['recording_complete'] = True
+
+    def run_driver(self, first, rate, seconds, prepared=None, setup_payload=None):
+        if self.experiment not in BROKER_PAIRS:
+            return super().run_driver(first, rate, seconds, prepared, setup_payload)
+        before = {node: cloud_profile.scheduler(self.pids[node], kafka_node=True) for node in BROKERS}
+        row = super().run_driver(first, rate, seconds, prepared, setup_payload)
+        row['broker_scheduler'] = {
+            node: cloud_profile.schedule_delta(before[node], cloud_profile.scheduler(self.pids[node], kafka_node=True))
+            for node in BROKERS}
+        return row
 
     def measure(self, index, kind, rate, seconds):
         if self.idle_pair:
