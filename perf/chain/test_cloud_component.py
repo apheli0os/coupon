@@ -67,6 +67,32 @@ class CaptureTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     runner.service_options('order', 'order', port)
 
+    def test_payment_submit_modes_change_only_guard_on_identically_observed_orders(self):
+        for suite, expected in module.SUBMIT_ARMS.items():
+            for second in (False, True):
+                runner = object.__new__(module.DirectPayment)
+                runner.lanes = 1
+                port = module.lab.listener_ports(second)[0]['order']
+                base = dict(workload='component-pay', batch_limit=16, buckets=1)
+                control = 'component-pay-poll' if second else 'component-pay-poll-reverse'
+                with patch.object(module.lab, 'PORTS', module.lab.listener_ports(second)[0]):
+                    runner.data = base | module.payment_arm(control, second)
+                    fixed = runner.service_options('order', 'order', port)
+                    runner.data = base | module.payment_arm(suite, second)
+                    actual = runner.service_options('order', 'order', port)
+                self.assertCountEqual(fixed + ['--mall.order.checkout-observation.enabled=true',
+                                              '--mall.submit.local-inflight=' + str(expected[second] == 'local').lower()], actual)
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            self.assertEqual(tuple(second['comparison']), expected)
+            last = first['stages'][-1]
+            with self.assertRaises(RuntimeError):
+                module.submit_evidence(last, expected[1])
+            with self.assertRaises(RuntimeError):
+                module.submit_evidence(last | dict(timers={}), expected[0])
+            with self.assertRaises(RuntimeError):
+                module.verify_reference(first | dict(submit_scope=expected[1]), second)
+
     def test_both_poll_orders_change_only_compatibility_settings(self):
         for suite, arms in [('component-pay-poll', ('default', 'long')),
                             ('component-pay-poll-reverse', ('long', 'default')),
@@ -284,6 +310,14 @@ class CaptureTest(unittest.TestCase):
                                         capture_batched=size, capture_large_batches=int(size > 0), capture_large_rows=size)
                 row['capture_evidence'] = module.capture_evidence(row, workers, width)
                 row['poll_evidence']['capture'] = row['capture_evidence']
+                if suite in module.SUBMIT_ARMS:
+                    scope = runner.data['submit_scope']
+                    row['delta'].update(submit_local=0, submit_redis=0)
+                    row['delta']['submit_' + scope] = row['launched']
+                    row['timers'] = {'mall_checkout_phase:' + k: dict(count=row['launched'], total_ms=1)
+                                     for k in module.profile.PAY_PHASES}
+                    row['timers']['mall_checkout_phase:pay_total'] = dict(count=row['launched'], total_ms=len(module.profile.PAY_PHASES))
+                    row['poll_evidence']['submit'] = module.submit_evidence(row, scope)
             runner.data['stages'].append(row)
             return not stop
 
