@@ -313,6 +313,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-prime-reverse', ('prime2p', 'intake2p')),
                             ('component-wallet-catchup', ('prime2p', 'catchup2p')),
                             ('component-wallet-catchup-reverse', ('catchup2p', 'prime2p')),
+                            ('component-wallet-servlet', ('catchup2p', 'wide2p')),
+                            ('component-wallet-servlet-reverse', ('wide2p', 'catchup2p')),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-refresh', ('kafka2p', 'refresh2p')),
@@ -327,7 +329,7 @@ class DirectWalletTest(unittest.TestCase):
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
                 if fixed:
-                    primer = (('primer', 1000, 30),) if suite in trial.commit_clock.CATCHUP else ()
+                    primer = (('primer', 1000, 30),) if suite in trial.commit_clock.PRIMED else ()
                     expected_fixed = (('warmup', 10, 30), ('ready', 100, 15), *primer,
                                       ('probe', 4000, 30), ('steady', 4000, 60))
                     self.assertEqual(expected_fixed, plan)
@@ -353,24 +355,25 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p'),
+                    self.assertEqual(256 if arm == 'wide2p' else 128, runner.servlet_limit)
+                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p', 'wide2p'),
                                      env.get('WALLET_INTAKE_ONLY') == 'true')
-                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p') else None, env.get('WALLET_PRIME'))
-                    self.assertEqual('bounded' if arm == 'catchup2p' else None, env.get('WALLET_CATCHUP'))
+                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p', 'wide2p') else None, env.get('WALLET_PRIME'))
+                    self.assertEqual('bounded' if arm in ('catchup2p', 'wide2p') else None, env.get('WALLET_CATCHUP'))
                     if suite in trial.commit_clock.PRIME:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         observed = trial.wallet_plan(False, False, arm)
                         self.assertEqual((*plan[:2], ('primer', 1000, 30), *plan[2:]) if arm == 'prime2p' else plan, observed)
-                    if suite in trial.commit_clock.CATCHUP:
+                    if suite in trial.commit_clock.PRIMED:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         self.assertEqual(plan, trial.wallet_plan(False, False, arm))
-                    if suite in trial.commit_clock.PRIME or suite in trial.commit_clock.CATCHUP or suite in trial.commit_clock.REFRESH:
+                    if suite in trial.commit_clock.PRIME or suite in trial.commit_clock.PRIMED or suite in trial.commit_clock.REFRESH:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         self.assertIn('--server.tomcat.accesslog.enabled=true', options)
                         options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
                     queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p',
-                                     'prime2p', 'refresh2p', 'catchup2p')
+                                     'prime2p', 'refresh2p', 'catchup2p', 'wide2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -389,8 +392,18 @@ class DirectWalletTest(unittest.TestCase):
                         options.remove(switch)
                         options.remove('--mall.coupon.redis-wallet.partitions=' + ('8' if arm == 'kafka24' else '2'))
                     profiles.append([option for option in options if option != wake])
-                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms or 'prime2p' in arms:
+                if 'redis24' in arms or 'kafka2p' in arms or 'pool2p' in arms or 'prime2p' in arms or 'wide2p' in arms:
                     self.assertEqual(*profiles)
+
+    def test_servlet_comparison_checks_live_workers_and_fixed_jdbc_pool_on_both_boundaries(self):
+        for arm, workers in (('catchup2p', 128), ('wide2p', 256)):
+            observed = dict(threads=workers, pool=16)
+            row = dict(admission_before=observed, admission_after=observed)
+            trial.verify_servlet_budget(row, arm)
+            for key in row:
+                for bad in ({}, observed | dict(threads=384 - workers), observed | dict(pool=32)):
+                    with self.assertRaisesRegex(RuntimeError, 'Servlet concurrency'):
+                        trial.verify_servlet_budget(row | {key: bad}, arm)
 
     def test_redis_conservation_links_grants_wallets_and_reply_ids(self):
         epoch = '1' * 40 + ':' + '2' * 40

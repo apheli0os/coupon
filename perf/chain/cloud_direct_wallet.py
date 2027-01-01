@@ -50,6 +50,8 @@ KAFKA_ARMS = {
     'component-wallet-prime-reverse': ('prime2p', 'intake2p'),
     'component-wallet-catchup': ('prime2p', 'catchup2p'),
     'component-wallet-catchup-reverse': ('catchup2p', 'prime2p'),
+    'component-wallet-servlet': ('catchup2p', 'wide2p'),
+    'component-wallet-servlet-reverse': ('wide2p', 'catchup2p'),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
     'component-wallet-refresh': ('kafka2p', 'refresh2p'),
@@ -58,8 +60,9 @@ KAFKA_ARMS = {
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-INTAKE_ARMS = ('intake2p', 'pool2p', 'prime2p', 'catchup2p')
-PRIME_ARMS = ('prime2p', 'catchup2p')
+BOUNDED_ARMS = ('catchup2p', 'wide2p')
+PRIME_ARMS = ('prime2p', *BOUNDED_ARMS)
+INTAKE_ARMS = ('intake2p', 'pool2p', *PRIME_ARMS)
 WAIT_ARMS = ('kafka2p', 'listen2p', 'grace2p', 'refresh2p')
 QUEUE_PARTITIONS = {'kafka24': 8, **dict.fromkeys((*INTAKE_ARMS, *WAIT_ARMS), 2)}
 LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
@@ -102,7 +105,7 @@ def burst_rate():
 
 def trace_http():
     suite = os.environ.get('SUITE')
-    return (suite in commit_clock.PRIME or suite in commit_clock.CATCHUP or suite in commit_clock.REFRESH
+    return (suite in commit_clock.PRIME or suite in commit_clock.PRIMED or suite in commit_clock.REFRESH
             or (suite in commit_clock.INTAKE and os.getenv('WALLET_TOMCAT_TRACE') == 'true'))
 
 
@@ -116,7 +119,7 @@ def wallet_plan(steady, ceiling, arm=None):
         if suite in commit_clock.SUITES:
             startup = (('warmup', 10, 30), ('ready', 100, 15))
             target = (('probe', 4000, 30), ('steady', 4000, 60))
-            if suite in commit_clock.CATCHUP or (suite in commit_clock.PRIME and arm == 'prime2p'):
+            if suite in commit_clock.PRIMED or (suite in commit_clock.PRIME and arm == 'prime2p'):
                 return (*startup, ('primer', 1000, 30), *target)
             if suite in commit_clock.TARGET:
                 return (*startup, *target)
@@ -684,13 +687,24 @@ def connection_summary(writes, index):
     return counts
 
 
+def servlet_budget(arm):
+    return 256 if arm == 'wide2p' else 128
+
+
+def verify_servlet_budget(row, arm):
+    for boundary in ('admission_before', 'admission_after'):
+        counters = row.get(boundary) or {}
+        require(counters.get('threads') == servlet_budget(arm) and counters.get('pool') == 16,
+                'Servlet concurrency or JDBC pool changed')
+
+
 def verify_catchup(row, arm):
     writes = row['writes']
     observed = writes.get('catchup')
     if row['rate'] != 4000:
         require(observed is None, 'Unexpected client catchup pacing')
         return
-    bounded = arm == 'catchup2p'
+    bounded = arm in BOUNDED_ARMS
     boundary = writes.get('boundary')
     require(isinstance(observed, dict) and 'exploration' not in writes
             and observed.get('policy') == ('bounded' if bounded else 'legacy')
@@ -783,7 +797,7 @@ class WalletTrial(issuer.ThreadExperiment):
             require(lab.SECOND_STACK is second_stack
                     and os.environ.get('CHECKOUT_SECOND_STACK') == str(second_stack).lower(),
                     'Wallet auth requires its assigned isolated stack')
-        super().__init__(stack, 128, pacing='tick', fast_batch=64)
+        super().__init__(stack, servlet_budget(arm), pacing='tick', fast_batch=64)
         self.direct = arm != 'async'
         self.redis_wallet = arm in REDIS_ARMS
         self.clock = None
@@ -886,7 +900,7 @@ class WalletTrial(issuer.ThreadExperiment):
                 env['WALLET_HTTP_TRACE'] = 'true'
                 if self.data['arm'] in PRIME_ARMS:
                     env['WALLET_PRIME'] = '1000'
-            if self.data['arm'] == 'catchup2p':
+            if self.data['arm'] in BOUNDED_ARMS:
                 env['WALLET_CATCHUP'] = 'bounded'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
@@ -1072,7 +1086,9 @@ class WalletTrial(issuer.ThreadExperiment):
         if os.environ.get('SUITE') in KAFKA_ARMS:
             verify_queue(row, self.data['arm'] in QUEUE_PARTITIONS)
         verify_wait_evidence(row, self.data['arm'])
-        if os.environ.get('SUITE') in commit_clock.CATCHUP:
+        if os.environ.get('SUITE') in commit_clock.SERVLET:
+            verify_servlet_budget(row, self.data['arm'])
+        if os.environ.get('SUITE') in commit_clock.PRIMED:
             verify_catchup(row, self.data['arm'])
         if self.auth:
             row['auth'] = self.auth
@@ -1214,7 +1230,8 @@ def verify_arm(data, arm):
             and data['receipt_clock'] == ('pending_only' if arm in INTAKE_ARMS else 'client_delivered')
             and data['limit_arm'] == 'direct'
             and (data['direct_batch'], data['servlet_limit'], data['linger_ms'], data['batch_wake_size'],
-                 data['fetch_ms'], data['inflight_limit']) == (64, 128, 12, 24 if arm in WAKE_24 else 8, 75, claims.WIDE_CLIENT),
+                 data['fetch_ms'], data['inflight_limit']) == (64, servlet_budget(arm), 12, 24 if arm in WAKE_24 else 8,
+                                                            75, claims.WIDE_CLIENT),
             'Incorrect wallet comparison profile')
     require(data['probe']['replay']['wallet_rows'] == 1 and data['probe']['revocation']['wallet_rows'] == 8
             and data['probe']['denied'] == data['probe']['denied_replays'] == 8, 'Missing correctness probes')
@@ -1279,7 +1296,9 @@ def verify_arm(data, arm):
         verify_wait_evidence(row, arm)
         if os.environ.get('SUITE') in commit_clock.GRACE:
             verify_grace(row, arm)
-        if os.environ.get('SUITE') in commit_clock.CATCHUP:
+        if os.environ.get('SUITE') in commit_clock.SERVLET:
+            verify_servlet_budget(row, arm)
+        if os.environ.get('SUITE') in commit_clock.PRIMED:
             verify_catchup(row, arm)
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')

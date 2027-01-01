@@ -114,10 +114,11 @@ class CloudWalletSamplesTest(unittest.TestCase):
 
     def test_catchup_suites_and_arm_are_allowed_by_commit_clock_and_sampling(self):
         self.assertEqual(("component-wallet-catchup", "component-wallet-catchup-reverse"), clock.CATCHUP)
-        for suite in clock.CATCHUP:
+        self.assertEqual(("component-wallet-servlet", "component-wallet-servlet-reverse"), clock.SERVLET)
+        for suite in clock.PRIMED:
             self.assertIn(suite, clock.TARGET)
             self.assertIn(suite, clock.SUITES)
-            for arm in ("prime2p", "catchup2p"):
+            for arm in (("catchup2p", "wide2p") if suite in clock.SERVLET else ("prime2p", "catchup2p")):
                 with TemporaryDirectory() as directory, patch.object(clock.lab, "check_host"), \
                         patch.dict(clock.os.environ, SUITE=suite, GITHUB_EVENT_NAME="workflow_dispatch",
                                    WALLET_JAVA_SAMPLES="true"), \
