@@ -14,14 +14,14 @@ Register ==
     /\ phase \in {"start", "recheck"}
     /\ phase' \in IF notified THEN {"lookup"} ELSE {"waiting", "lookup"}
     /\ extended' \in IF phase' = "waiting" THEN BOOLEAN ELSE {FALSE}
-    /\ UNCHANGED <<captured, committed, notified, released, current, answer, reads, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, committed, notified, released, current, answer, reads, rechecked>>
 Commit ==
     /\ ~committed /\ committed' = TRUE
     /\ notified' \in IF ownerRead THEN BOOLEAN ELSE {FALSE}
     /\ IF notified' /\ phase \in {"waiting", "extended"}
        THEN /\ phase' = "lookup" /\ extended' = FALSE
        ELSE UNCHANGED <<phase, extended>>
-    /\ UNCHANGED <<captured, released, current, answer, reads, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, released, current, answer, reads, rechecked>>
 Wake(key) ==
     /\ ~ownerRead
     /\ committed \/ key # captured
@@ -29,21 +29,21 @@ Wake(key) ==
     /\ IF phase \in {"waiting", "extended"} /\ key = captured
        THEN /\ phase' = "lookup" /\ extended' = FALSE
        ELSE /\ phase' = phase /\ extended' = extended
-    /\ UNCHANGED <<captured, committed, released, current, answer, reads, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, committed, released, current, answer, reads, rechecked>>
 Timeout ==
     /\ phase \in {"waiting", "extended"}
     /\ IF phase = "waiting" /\ extended
        THEN /\ phase' = "extended" /\ extended' = TRUE
        ELSE /\ phase' = "lookup" /\ extended' = FALSE
-    /\ UNCHANGED <<captured, committed, notified, released, current, answer, reads, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, committed, notified, released, current, answer, reads, rechecked>>
 Release ==
     /\ ~released /\ released' = TRUE
-    /\ UNCHANGED <<phase, captured, committed, notified, current, answer, reads, extended, rechecked>>
+    /\ UNCHANGED <<ownerRead, phase, captured, committed, notified, current, answer, reads, extended, rechecked>>
 ChangeSession ==
     /\ current = captured[2] /\ current' \in Buyers \ {current}
     /\ answer' = Empty
     /\ phase' = IF phase = "recheck" THEN "done" ELSE phase
-    /\ UNCHANGED <<captured, committed, notified, released, reads, extended, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, committed, notified, released, reads, extended, rechecked>>
 Read ==
     /\ phase = "lookup"
     /\ reads' = reads + 1
@@ -54,13 +54,12 @@ Read ==
             /\ IF reads = 0 /\ ~rechecked /\ ~released /\ current = captured[2]
                THEN /\ phase' \in {"recheck", "done"} /\ rechecked' = (phase' = "recheck")
                ELSE /\ phase' = "done" /\ rechecked' = rechecked
-    /\ UNCHANGED <<captured, committed, notified, released, current>>
+    /\ UNCHANGED <<ownerRead, captured, committed, notified, released, current>>
 Cancel ==
     /\ phase \in {"waiting", "extended", "lookup", "recheck"} /\ phase' = "done" /\ extended' = FALSE
-    /\ UNCHANGED <<captured, committed, notified, released, current, answer, reads, rechecked>>
+    /\ UNCHANGED <<ownerRead, captured, committed, notified, released, current, answer, reads, rechecked>>
 Next ==
-    /\ UNCHANGED ownerRead
-    /\ (Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k)))
+    (Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k)))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Register) /\ WF_vars(Timeout) /\ WF_vars(Read)
 ExtensionBound ==
     /\ (extended => phase \in {"waiting", "extended"})
