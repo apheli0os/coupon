@@ -23,6 +23,33 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_measure_attaches_writer_mode_before_interpreting_live_counts(self):
+        for enabled, idle in [(False, True), (False, False), (True, False)]:
+            with self.subTest(enabled=enabled, idle=idle):
+                trial = pair.EventTrial.__new__(pair.EventTrial)
+                trial.idle_pair = idle
+                trial.enabled = enabled
+                trial.fetch_times = [1.0, 3.0]
+
+                def stage(*args):
+                    trial.fetch_times.extend([10.0, 40.5])
+                    delta = dict(ack_batches=1, ack_rows=2, sales_entry_batches=1, sales_entry_messages=2,
+                                 mixed_ack_rounds=int(enabled), mixed_ack_groups=2 * int(enabled),
+                                 mixed_ack_rows=2 * int(enabled), sales_batches=0, sales_rows=0, sales_rereads=0)
+                    if idle:
+                        delta.update({f'consumer_{k}_fetch_{n}': 1 for k in cloud_background.GROUPS for n in range(8)})
+                    return dict(delta=delta, timers={'order': {}}, sql_statements={}, kind='probe')
+
+                with patch.object(pair.WalletCapacityCheckout, 'measure', side_effect=stage):
+                    measured = trial.measure(2, 'probe', 10, 30)
+                self.assertEqual(enabled, measured['batch_enabled'])
+                self.assertEqual(int(enabled), measured['event_counts']['mixed_ack']['rounds'])
+                self.assertEqual(2, measured['event_counts']['ack_rows'])
+                self.assertEqual(idle, 'consumer_activity' in measured)
+                if idle:
+                    self.assertEqual(30.5, measured['consumer_seconds'])
+                    self.assertEqual(8, measured['consumer_activity']['legacy']['fetch'])
+
     def test_acknowledgment_only_runs_first_without_fast_sales_or_extra_delay(self):
         a, b = sample(False), sample(True)
         self.assertEqual(('ack', 'baseline'), pair.PROFILES[pair.ACK_PAIR])

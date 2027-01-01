@@ -176,10 +176,12 @@ class EventTrial(WalletCapacityCheckout):
         if self.idle_pair:
             self.fetch_times.clear()
         row = super().measure(index, kind, rate, seconds)
-        row.update(batch_enabled=self.enabled, event_counts=event_counts(row))
+        row['batch_enabled'] = self.enabled
+        row['event_counts'] = event_counts(row)
         if self.idle_pair:
             require(len(self.fetch_times) == 2 and self.fetch_times[1] > self.fetch_times[0], 'Incomplete consumer interval')
-            row.update(consumer_seconds=round(self.fetch_times[1] - self.fetch_times[0], 3), consumer_activity=cloud_background.stage(row))
+            row['consumer_seconds'] = round(self.fetch_times[1] - self.fetch_times[0], 3)
+            row['consumer_activity'] = cloud_background.stage(row)
         return row
 
 
