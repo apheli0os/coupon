@@ -48,8 +48,8 @@ Gap ==
   /\ previous' = 0 /\ cutAt' = 0 /\ raisedAt' = 0 /\ UNCHANGED limit
 
 PaymentStages ==
-    [start |-> "verified", verified |-> "authorized", authorized |-> "admission",
-     admission |-> "headers", headers |-> "complete", complete |-> "start"]
+    [start |-> "verified", verified |-> "decision", decision |-> "authorized", authorized |-> "admission",
+     admission |-> "routing", routing |-> "headers", headers |-> "complete", complete |-> "start"]
 ObservePayment ==
     /\ phase' \in {PaymentStages[phase], "start"}
     /\ UNCHANGED control

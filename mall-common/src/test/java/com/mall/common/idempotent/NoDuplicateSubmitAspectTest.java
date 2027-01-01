@@ -6,6 +6,7 @@ import com.mall.common.constants.CommonConstant;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.aspectj.lang.ProceedingJoinPoint;
 import org.aspectj.lang.Signature;
 import org.junit.jupiter.api.AfterEach;
@@ -22,9 +23,13 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -34,6 +39,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class NoDuplicateSubmitAspectTest {
@@ -45,6 +51,11 @@ class NoDuplicateSubmitAspectTest {
     }
 
     static class TargetBean {
+
+        @NoDuplicateSubmit(unlockOnFinish = true, allowLocalInFlight = true)
+        public String receive(String arg) {
+            return arg;
+        }
 
         @NoDuplicateSubmit(lockSeconds = 3)
         public String lockedWindowMethod(String arg) {
@@ -62,6 +73,89 @@ class NoDuplicateSubmitAspectTest {
         ObjectProvider<T> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(instance);
         return provider;
+    }
+
+    @Test
+    void localGuardReleasesAfterFailureAndDoesNotBlockIndependentBuyersOrReplicas() throws Throwable {
+        var registry = new SimpleMeterRegistry();
+        var redis = mock(StringRedisTemplate.class);
+        var first = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(null), providerOf(null));
+        var peer = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(null), providerOf(null));
+        first.configureInFlight(true, providerOf(registry));
+        peer.configureInFlight(true, providerOf(registry));
+        var annotation = TargetBean.class.getDeclaredMethod("receive", String.class).getAnnotation(NoDuplicateSubmit.class);
+        var held = submission("same");
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        when(held.proceed()).thenAnswer(call -> {
+            entered.countDown();
+            assertTrue(resume.await(5, TimeUnit.SECONDS));
+            throw new IllegalStateException("rollback");
+        });
+        var executor = Executors.newSingleThreadExecutor();
+        try {
+            var pending = executor.submit(() -> {
+                UserContext.set(21L, "USER");
+                try {
+                    assertThrows(IllegalStateException.class, () -> first.around(held, annotation));
+                } finally {
+                    UserContext.clear();
+                }
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            UserContext.set(21L, "USER");
+            var duplicate = assertThrows(BizException.class, () -> first.around(submission("same"), annotation));
+            assertEquals(ResultCode.DUPLICATE_SUBMIT.getCode(), duplicate.getCode());
+            assertEquals("other", first.around(submission("other"), annotation));
+            assertEquals("same", peer.around(submission("same"), annotation));
+            UserContext.set(22L, "USER");
+            assertEquals("same", first.around(submission("same"), annotation));
+            resume.countDown();
+            pending.get(5, TimeUnit.SECONDS);
+            UserContext.set(21L, "USER");
+            assertEquals("same", first.around(submission("same"), annotation));
+            assertEquals("same", first.around(submission("same"), annotation));
+            assertEquals(6.0, registry.get("mall.submit.inflight.admitted").tag("scope", "local").counter().count());
+            verifyNoInteractions(redis);
+        } finally {
+            resume.countDown();
+            executor.shutdownNow();
+            first.close();
+            peer.close();
+            registry.close();
+        }
+    }
+
+    private ProceedingJoinPoint submission(String id) throws Throwable {
+        var joinPoint = mock(ProceedingJoinPoint.class);
+        var signature = mock(Signature.class);
+        when(signature.toLongString()).thenReturn("TargetBean.receive");
+        when(joinPoint.getSignature()).thenReturn(signature);
+        when(joinPoint.getArgs()).thenReturn(new Object[]{id});
+        when(joinPoint.proceed()).thenReturn(id);
+        return joinPoint;
+    }
+
+    @Test
+    void requiresBothExplicitOptIns() {
+        var redis = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> ops = mock();
+        when(redis.opsForValue()).thenReturn(ops);
+        when(ops.setIfAbsent(anyString(), anyString(), any(Duration.class))).thenReturn(false);
+        var aspect = new NoDuplicateSubmitAspect(providerOf(redis), providerOf(null), providerOf(null));
+        var factory = new AspectJProxyFactory(new TargetBean());
+        factory.addAspect(aspect);
+        TargetBean target = factory.getProxy();
+        try {
+            assertThrows(BizException.class, () -> target.receive("one"));
+            aspect.configureInFlight(true, providerOf(null));
+            assertThrows(BizException.class, () -> target.lockedWindowMethod("one"));
+            assertThrows(BizException.class, () -> target.unlockAfterMethod("one"));
+            assertEquals("one", target.receive("one"));
+            verify(ops, times(3)).setIfAbsent(anyString(), anyString(), any(Duration.class));
+        } finally {
+            aspect.close();
+        }
     }
 
     @Test

@@ -6,6 +6,8 @@ import com.mall.common.ResultCode;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.common.metrics.BusinessMetrics;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.ServletRequest;
 import jakarta.servlet.ServletResponse;
@@ -16,6 +18,7 @@ import org.aspectj.lang.annotation.Around;
 import org.aspectj.lang.annotation.Aspect;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -32,8 +35,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -59,6 +64,10 @@ public class NoDuplicateSubmitAspect {
     private final ObjectProvider<StringRedisTemplate> redisTemplateProvider;
     private final ObjectProvider<BusinessMetrics> metricsProvider;
     private final ObjectProvider<ObjectMapper> objectMapperProvider;
+    private final Set<String> inFlight = ConcurrentHashMap.newKeySet();
+    private boolean localInFlight;
+    private Counter localAdmitted;
+    private Counter redisAdmitted;
 
     @Autowired
     public NoDuplicateSubmitAspect(
@@ -71,8 +80,33 @@ public class NoDuplicateSubmitAspect {
         this.objectMapperProvider = objectMapperProvider;
     }
 
+    @Autowired
+    void configureInFlight(@Value("${mall.submit.local-inflight:false}") boolean enabled, ObjectProvider<MeterRegistry> registries) {
+        localInFlight = enabled;
+        MeterRegistry registry = registries.getIfAvailable();
+        if (registry != null) {
+            localAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "local");
+            redisAdmitted = registry.counter("mall.submit.inflight.admitted", "scope", "redis");
+        }
+    }
+
     @Around("@annotation(noDuplicateSubmit)")
     public Object around(ProceedingJoinPoint joinPoint, NoDuplicateSubmit noDuplicateSubmit) throws Throwable {
+        boolean eligible = noDuplicateSubmit.allowLocalInFlight() && noDuplicateSubmit.unlockOnFinish();
+        if (eligible && localInFlight) {
+            String key = buildKey(joinPoint);
+            if (!inFlight.add(key)) {
+                throw duplicate(noDuplicateSubmit);
+            }
+            try {
+                if (localAdmitted != null) {
+                    localAdmitted.increment();
+                }
+                return joinPoint.proceed();
+            } finally {
+                inFlight.remove(key);
+            }
+        }
         StringRedisTemplate redisTemplate = resolveRedisTemplate();
         if (redisTemplate == null) {
             return joinPoint.proceed();
@@ -88,14 +122,13 @@ public class NoDuplicateSubmitAspect {
             return joinPoint.proceed();
         }
         if (Boolean.FALSE.equals(acquired)) {
-            BusinessMetrics metrics = resolveMetrics();
-            if (metrics != null) {
-                metrics.recordDuplicateSubmitRejected();
-            }
-            throw new BizException(ResultCode.DUPLICATE_SUBMIT, noDuplicateSubmit.message());
+            throw duplicate(noDuplicateSubmit);
         }
         boolean release = noDuplicateSubmit.unlockOnFinish();
         try {
+            if (eligible && Boolean.TRUE.equals(acquired) && redisAdmitted != null) {
+                redisAdmitted.increment();
+            }
             return joinPoint.proceed();
         } catch (Throwable ex) {
             release = true;
@@ -105,6 +138,14 @@ public class NoDuplicateSubmitAspect {
                 releaseQuietly(redisTemplate, key, token);
             }
         }
+    }
+
+    private BizException duplicate(NoDuplicateSubmit rule) {
+        BusinessMetrics metrics = resolveMetrics();
+        if (metrics != null) {
+            metrics.recordDuplicateSubmitRejected();
+        }
+        return new BizException(ResultCode.DUPLICATE_SUBMIT, rule.message());
     }
 
     private StringRedisTemplate resolveRedisTemplate() {

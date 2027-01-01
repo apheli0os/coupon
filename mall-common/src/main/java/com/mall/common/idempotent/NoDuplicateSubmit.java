@@ -15,5 +15,7 @@ public @interface NoDuplicateSubmit {
 
     boolean unlockOnFinish() default false;
 
+    boolean allowLocalInFlight() default false;
+
     String message() default "请勿重复提交，请稍后再试";
 }

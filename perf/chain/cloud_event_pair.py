@@ -6,11 +6,12 @@ from contextlib import ExitStack
 import cloud_background
 import cloud_checkout as lab
 import cloud_paths
+import cloud_profile
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
     ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
-    HOLD_PAIRS, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, WALLET_FETCH,
+    HOLD_PAIRS, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -31,6 +32,8 @@ PROFILES = {
     DEBIT_PAIRS[1]: ('guarded', 'baseline'),
     HOLD_PAIRS[0]: ('baseline', 'hold'),
     HOLD_PAIRS[1]: ('hold', 'baseline'),
+    SUBMIT_PAIRS[0]: ('baseline', 'local'),
+    SUBMIT_PAIRS[1]: ('local', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -76,6 +79,25 @@ def recovery_observation(delta, enabled):
     require(decisions['recovery_held'] == (decisions['recovery_pressure'] if enabled else 0),
             'Unverified payment recovery hold')
     return dict(intake=decisions, urgent=cuts)
+
+
+def submit_evidence(row, local):
+    delta = row['delta']
+    selected, other = ('local', 'redis') if local else ('redis', 'local')
+    calls = delta['submit_' + selected]
+    attested = delta['attested']
+    require(calls >= 0 and attested >= 0 and delta['submit_' + other] == 0, 'Mixed submit guards or reset')
+    timers = row['timers']['gateway']
+    result = dict(scope=selected, admitted=calls, attested=attested)
+    if row['kind'] == 'probe' and row['verified_payments'] == row['planned']:
+        require(calls == attested == row['verified_payments'], 'Submit or signed payment coverage mismatch')
+        for parent, parts in cloud_profile.PAYMENT_DETAILS.items():
+            stages = [timers.get('mall_gateway_payment_stage:' + parent)]
+            stages.extend(timers.get('mall_gateway_payment_detail:' + phase) for phase in parts)
+            require(all(t and t['count'] == attested for t in stages)
+                    and abs(stages[0]['total_ms'] - sum(t['total_ms'] for t in stages[1:]))
+                    <= cloud_profile.PHASE_CLOSURE_TOLERANCE_MS, 'Incomplete gateway payment detail')
+    return result
 
 
 def debit_evidence(row, guarded):
@@ -141,6 +163,8 @@ def validate_arms(control, trial):
                     'Changed debit or coupon settings')
             if suite in HOLD_PAIRS:
                 require(arm.get('hold_recovery') == (arm['batch_profile'] == 'hold'), 'Changed payment recovery mode')
+            if suite in SUBMIT_PAIRS:
+                require(arm.get('local_submit') == (arm['batch_profile'] == 'local'), 'Changed submit guard')
     if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
@@ -209,6 +233,8 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in SUBMIT_PAIRS:
+                require(row.get('submit_guard') == submit_evidence(row, data['local_submit']), 'Invalid submit evidence')
             if data['experiment'] in HOLD_PAIRS:
                 require(row.get('payment_recovery') == recovery_observation(row['delta'], data['hold_recovery']),
                         'Payment recovery evidence mismatch')
@@ -295,6 +321,8 @@ class EventTrial(WalletCapacityCheckout):
                              guarded_capture_percent=100 if profile == 'guarded' else 0)
         if suite in HOLD_PAIRS:
             self.data['hold_recovery'] = profile == 'hold'
+        if suite in SUBMIT_PAIRS:
+            self.data['local_submit'] = profile == 'local'
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -329,6 +357,8 @@ class EventTrial(WalletCapacityCheckout):
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
                 options.append('--mall.order.outbox-reuse-created-ack=' + str(self.data['reuse_created']).lower())
+                if self.experiment in SUBMIT_PAIRS:
+                    options.append('--mall.submit.local-inflight=' + str(self.data['local_submit']).lower())
             if service == 'gateway':
                 options.append('--mall.gateway.payment-priority.early-intake=' + str(self.data['early_intake']).lower())
         return options
@@ -365,6 +395,9 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
+        if self.experiment in SUBMIT_PAIRS:
+            for scope in ('redis', 'local'):
+                values['submit_' + scope] = counter(payload, 'mall_submit_inflight_admitted', f'scope="{scope}"')
         values.update(cloud_paths.mixed_ack_counts(payload, self.enabled))
         values.update(ack_batches=counter(payload, 'mall_order_outbox_ack_batches'),
                       ack_rows=counter(payload, 'mall_order_outbox_ack_rows'))
@@ -380,6 +413,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_gateway_counters(self, payload):
         values = super().observed_gateway_counters(payload)
+        if self.experiment in SUBMIT_PAIRS:
+            values['attested'] = counter(payload, 'mall_gateway_payment_attested')
         if self.experiment in HOLD_PAIRS:
             require(lab.value(payload, 'mall_gateway_payment_recovery_hold_enabled') == int(self.data['hold_recovery']),
                     'Unexpected payment recovery switch')
@@ -410,6 +445,8 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
+            if self.experiment in SUBMIT_PAIRS:
+                row['submit_guard'] = submit_evidence(row, self.data['local_submit'])
             if self.experiment in HOLD_PAIRS:
                 row['payment_recovery'] = recovery_observation(row['delta'], self.data['hold_recovery'])
             if self.experiment in FETCH_PAIRS:

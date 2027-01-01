@@ -24,7 +24,8 @@ WALLET_FETCH = ('component-event-wallet-fetch', 'component-event-wallet-reverse'
 FETCH_PAIRS = (*COUPON_FETCH, *WALLET_FETCH)
 DEBIT_PAIRS = ('component-event-debit', 'component-event-debit-reverse')
 HOLD_PAIRS = ('component-event-hold', 'component-event-hold-reverse')
-PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS)
+SUBMIT_PAIRS = ('component-event-submit', 'component-event-submit-reverse')
+PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -43,7 +44,7 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold'),
+    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold', 'local'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]

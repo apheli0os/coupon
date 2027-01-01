@@ -155,7 +155,7 @@ public class OrderController {
 
     @Operation(summary = "确认扣款并查询本次商户入账进度")
     @PostMapping(value = "/{orderId}/pay-confirmed", params = "receiptVersion=2")
-    @NoDuplicateSubmit(unlockOnFinish = true)
+    @NoDuplicateSubmit(unlockOnFinish = true, allowLocalInFlight = true)
     public R<Receipt> payWithReceipt(@PathVariable String orderId, @RequestBody ConfirmedPaymentRequest request) {
         long userId = UserContext.getRequired();
         ConfirmedPayment confirmed = ConfirmedPayment.parse(

@@ -217,6 +217,11 @@ RetryAfterSubmitLockExpiry ==
         /\ ~CombinedCaptureDecision("owner", "open", order, channel)
         /\ ~InsertIgnoreCaptureDecision("owner", "open", order, channel)
 
+PeerCannotRecapture ==
+    \A buyer \in Buyers, snapshot \in {"open", "idle"} :
+        (asyncV2 /\ (buyer # "owner" \/ captured > 0 \/ order # "open")) =>
+            /\ ~SplitCaptureDecision(buyer, snapshot, order, channel)
+            /\ ~InsertIgnoreCaptureDecision(buyer, snapshot, order, channel)
 UserCaptureMatchesOrderAndAmount ==
     captureSource = "user" => (channel # "empty" /\ amount = 1 /\ orderIdentity = "owned")
 CouponUnchangedAfterCharge ==

@@ -175,11 +175,13 @@ class EventComparisonTest(unittest.TestCase):
             for arm in pair.PROFILES[suite]:
                 t = pair.EventTrial.__new__(pair.EventTrial)
                 t.experiment, t.idle_pair = suite, True
-                t.data = dict(background_order_flags=cloud_background.settings(True), hold_recovery=arm == 'hold',
+                t.data = dict(background_order_flags=cloud_background.settings(True), hold_recovery=arm == 'hold', local_submit=arm == 'local',
                               early_intake=arm == 'early', reuse_created=arm == 'reuse')
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
+                if suite in pair.SUBMIT_PAIRS:
+                    self.assertEqual('--mall.submit.local-inflight=' + str(arm == 'local').lower(), order.pop())
                 self.assertEqual(cloud_background.settings(True), order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
@@ -190,6 +192,26 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.PAYMENT_PAIRS:
                     expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
+
+    def test_submit_comparison_requires_one_guard_and_signed_detail_per_completed_payment(self):
+        timers = {}
+        for stage, phases in pair.cloud_profile.PAYMENT_DETAILS.items():
+            timers['mall_gateway_payment_stage:' + stage] = dict(count=2, total_ms=3)
+            for phase in phases:
+                timers['mall_gateway_payment_detail:' + phase] = dict(count=2, total_ms=1.5)
+        delta = dict(submit_local=2, submit_redis=0, attested=2)
+        row = dict(kind='probe', planned=2, verified_payments=2, timers=dict(gateway=timers), delta=delta)
+        self.assertEqual('local', pair.submit_evidence(row, True)['scope'])
+        with self.assertRaises(RuntimeError):
+            pair.submit_evidence(row, False)
+        for changed in (dict(attested=1), dict(submit_local=1), dict(submit_redis=1)):
+            with self.assertRaises(RuntimeError):
+                pair.submit_evidence(row | dict(delta=delta | changed), True)
+        for altered in (dict(count=1), dict(total_ms=2)):
+            copy_row = copy.deepcopy(row)
+            copy_row['timers']['gateway']['mall_gateway_payment_detail:route'].update(altered)
+            with self.assertRaises(RuntimeError):
+                pair.submit_evidence(copy_row, True)
 
     def test_jit_uses_matching_conditioning_and_reads_actual_application_arguments(self):
         t = pair.EventTrial.__new__(pair.EventTrial)

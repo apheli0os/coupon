@@ -1722,6 +1722,42 @@ class OrderServiceIntegrationIT {
     }
 
     @Test
+    void concurrentReceiptCapturesWithoutSharedSubmitLockKeepOneChargeAndOnePublish() throws Exception {
+        var row = new Delivery(910906L, "posting-it-peer");
+        var due = new BigDecimal("12.30");
+        var confirmed = new ConfirmedPayment(due, null);
+        var start = new java.util.concurrent.CyclicBarrier(2);
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            insertBatchPaymentOrder(row, 94906L, due, due);
+            java.util.concurrent.Callable<LocalPaymentTransactions.PostingAction> attempt = () -> {
+                start.await(5, TimeUnit.SECONDS);
+                return channel.captureForDelivery(row.userId(), row.orderId(), confirmed);
+            };
+            var first = workers.submit(attempt);
+            var second = workers.submit(attempt);
+            var outcomes = List.of(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+            assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.PUBLISH));
+            assertTrue(outcomes.contains(LocalPaymentTransactions.PostingAction.ALREADY_PENDING));
+            assertEquals(ResultCode.ORDER_AMOUNT_MISMATCH.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId(), row.orderId(), new ConfirmedPayment(BigDecimal.ONE, null))).getCode());
+            assertEquals(ResultCode.ORDER_NOT_FOUND.getCode(), assertThrows(BizException.class,
+                    () -> channel.captureForDelivery(row.userId() + 1, row.orderId(), confirmed)).getCode());
+            assertEquals(LocalPaymentTransactions.PostingAction.ALREADY_PENDING,
+                    channel.captureForDelivery(row.userId(), row.orderId(), confirmed));
+            assertEquals(3, orderMapper.paymentStatus(row.orderId(), row.userId()));
+            assertEquals(1, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM local_channel_charge WHERE user_id=? AND order_id=?",
+                    Integer.class, row.userId(), row.orderId()));
+            assertEquals(due, paymentMapper.charge(row.userId(), row.orderId()).capturedAmount());
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+            deleteBatchPaymentOrders(row);
+        }
+    }
+
+    @Test
     void versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed(
             @Autowired MeterRegistry meters,
             @Autowired com.mall.order.controller.PostingReadController reads) throws Exception {

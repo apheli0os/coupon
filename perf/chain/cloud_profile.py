@@ -16,6 +16,7 @@ TABLES = {
 SCHEMAS = {'mall_coupon', 'mall_order', 'mall_seckill'}
 SESSION_READS = {'session_readonly', 'session_isolation', 'session_autocommit'}
 PAYMENT_PHASES = ('verify', 'revocation_sign', 'quota_filters', 'admission_headers', 'write')
+PAYMENT_DETAILS = {'revocation_sign': ('redis_decision', 'sign'), 'admission_headers': ('route', 'upstream')}
 CHECKOUT_PHASE_TIMER = 'mall_checkout_phase'
 PAY_PHASES = ('pay_dispatch', 'pay_entry', 'pay_capture', 'pay_publish', 'pay_unlock', 'pay_write')
 BIND_PHASES = ('bind_dispatch', 'bind_entry', 'bind_precheck', 'bind_lock_rpc', 'bind_commit', 'bind_unlock', 'bind_write')
@@ -42,6 +43,7 @@ TIMERS = {
     'mall_order_kafka_durable_batch_phase': ('phase',),
     CHECKOUT_PHASE_TIMER: ('phase',),
     'mall_gateway_payment_stage': ('phase',),
+    'mall_gateway_payment_detail': ('phase',),
     'mall_order_db_connection_acquire': ('category', 'outcome'),
     'mall_order_db_connection_hold': ('category', 'outcome'),
     'mall_order_db_connection_commit': ('category', 'outcome'),
@@ -120,6 +122,9 @@ def timer_snapshot(payload):
         ):
             continue
         if match[1] == 'mall_gateway_payment_stage' and labels.get('phase') not in (*PAYMENT_PHASES, 'total'):
+            continue
+        if match[1] == 'mall_gateway_payment_detail' and not any(
+                labels.get('phase') in phases for phases in PAYMENT_DETAILS.values()):
             continue
         if match[1] == 'spring_cloud_gateway_requests' and labels.get('routeId') not in GATEWAY_ROUTES:
             continue

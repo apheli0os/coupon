@@ -49,6 +49,8 @@ UnavailableCannotForward ==
 VerifiedOnly == parsed \subseteq Cacheable /\ (~enabled => parsed = {})
 QuotaFailureCannotForward == reply = "quotaDenied" => forwarded = 0 /\ op = "denied"
 BoundIdentity == resolved # 0 => token \in Cacheable /\ resolved = Principal(token)
+AttestationObservation ==
+  op = "sent" => resolved = forwarded /\ resolved # 0 /\ reply = "active" /\ Current(moment)
 NoCachedAuthority ==
   /\ (forwarded # 0) = (op = "sent")
   /\ op = "sent" => reply = "active" /\ Current(moment) /\ forwarded = Principal(token)
