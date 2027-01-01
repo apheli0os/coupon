@@ -317,6 +317,7 @@ class CaptureTest(unittest.TestCase):
                     row['timers'] = {'mall_checkout_phase:' + k: dict(count=row['launched'], total_ms=1)
                                      for k in module.profile.PAY_PHASES}
                     row['timers']['mall_checkout_phase:pay_total'] = dict(count=row['launched'], total_ms=len(module.profile.PAY_PHASES))
+                    row['timers']['mall_order_payment_capture_queue'] = dict(count=row['delta']['capture_queued'])
                     row['poll_evidence']['submit'] = module.submit_evidence(row, scope)
             runner.data['stages'].append(row)
             return not stop
