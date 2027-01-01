@@ -9,7 +9,7 @@ import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
+    ACK_PAIR, CPU_SAMPLE, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -21,17 +21,18 @@ PROFILES = {
     CREATED_PAIR: ('reuse', 'baseline'),
     INTAKE_PAIR: ('early', 'baseline'),
     JIT_PAIR: ('baseline', 'tiered'),
+    CPU_SAMPLE: ('baseline',),
 }
-TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items()}
+TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
 JIT_CONDITIONING = (('primer', 5, 20),) * 4 + (('primer', 10, 30),)
-OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE)
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
 
 
 def probe_rates(suite):
-    return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR) else PROBES
+    return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE) else PROBES
 
 
 def assert_compilation_profile(flags, tiered):
@@ -189,6 +190,9 @@ class EventTrial(WalletCapacityCheckout):
             self.fetch_times = []
         if suite in OBSERVED_PAIRS:
             self.data.update(early_intake=profile == 'early', reuse_created=profile == 'reuse')
+        if suite == CPU_SAMPLE:
+            self.profiling = True
+            self.data.update(sample_scope='middle-probe-window', recording_complete=False)
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -288,7 +292,22 @@ class EventTrial(WalletCapacityCheckout):
             self.data['end_offsets'] = cloud_background.observe_offsets(
                 self.name, sum(row['final_counts']['orders'] for row in self.data['stages']))
         self.data['reconciled'] = True
+        if self.experiment == CPU_SAMPLE:
+            self.sample_checkout()
         self.data['passed'] = qualified
+
+    def sample_checkout(self):
+        rows = self.data['stages']
+        require(len(rows) == len(self.sample_windows), 'Unmatched sampling windows')
+        require(set(self.ports) == {'order', 'coupon', 'gateway', 'seckill'}, 'Unexpected checkout services')
+        probes = [row for row in rows if row['kind'] == 'probe']
+        require(probes, 'No checkout probes to profile')
+        self.sample_windows = [cloud_paths.sample_interval(row, bounds)
+                               for row, bounds in zip(rows, self.sample_windows)]
+        self.capture_profiles()
+        for row in probes:
+            row['sample_totals'] = cloud_paths.sample_totals(row, self.ports)
+        self.data['recording_complete'] = True
 
     def measure(self, index, kind, rate, seconds):
         if self.idle_pair:
@@ -322,6 +341,11 @@ def main():
                 except Exception:
                     runner.diagnostics()
                     raise
+        if suite == CPU_SAMPLE:
+            baseline = result['arms']['baseline']
+            require(baseline['recording_complete'] and baseline['passed'], 'No verified CPU profile')
+            result.update(phase='finished', passed=True)
+            return
         result['matched_rates'] = paired_rates(result['arms']['baseline'], result['arms'][TRIALS[suite]])
         require(result['matched_rates'], 'No matched event cost sample')
         result.update(phase='finished', passed=True)

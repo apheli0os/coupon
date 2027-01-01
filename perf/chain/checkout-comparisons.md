@@ -22,3 +22,9 @@ Follow-up modes isolate different causes.
 The last three experiments use the same idle compatibility fetch options in both arms. Each arm starts a fresh stack and waits for unpaid releases when needed. Stop escalation on overload or incomplete reconciliation. For the compiler experiment only, a reconciled first arm with no qualified tier permits a diagnostic run on the second fresh stack. The comparison still fails without a common qualified tier. Inspect the aggregate artifact even when a step fails. HTTP traffic includes repeated queries. Payment throughput counts confirmed debits and is reported separately from merchant settlement. Short runs on different hosts cannot establish a sustained capacity ratio.
 
 The added application measurements are bounded counters. The three modes require no schema migration or production flag change. To roll back a comparison, stop dispatching that mode and restore the preceding workflow and measurement code together.
+
+## Finding CPU hotspots during protected checkout
+
+Select `component-event-cpu` to sample one baseline with live claims, order creation, coupon binding, payment and merchant posting. The four Java services use the same compatibility consumer settings as the intake comparison. The runner stops increasing load on the first failed stage and never goes above 40 buyers/s. Reconcile payments, coupon unlocks and inventory before using the observations.
+
+Compare method and allocation samples within the middle window of each probe. Execution samples show where a JVM spends time on CPU. They do not measure network latency or the cost of a database commit. Use service CPU time per paid buyer and request counts to prioritize changes. Treat overload samples as diagnostic only. Recording has overhead, so verify a proposed change on a separate run without profiling. Only aggregate counts leave the runner.

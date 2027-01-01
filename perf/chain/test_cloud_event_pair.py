@@ -23,6 +23,39 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_cpu_sampling_records_a_single_baseline_after_reconciliation(self):
+        self.assertEqual(('baseline',), pair.PROFILES[pair.CPU_SAMPLE])
+        self.assertNotIn(pair.CPU_SAMPLE, pair.TRIALS)
+        trial = pair.EventTrial.__new__(pair.EventTrial)
+        trial.experiment = pair.CPU_SAMPLE
+        self.assertEqual([('probe', r, 30) for r in (10, 20, 40)], [x for x in trial.schedule() if x[0] == 'probe'])
+        trial.ports = dict(order=1, coupon=2, gateway=3, seckill=4)
+        probe = dict(kind='probe', seconds=30, steady=dict(from_second=5, to_second=29))
+        trial.data = dict(stages=[dict(kind='warmup'), probe], recording_complete=False)
+        trial.sample_windows = [(100, 20100), (30000, 60000)]
+        trial.capture_profiles = Mock()
+        probe['jfr'] = {k: dict(java_area=dict(jdbc=4), java_total=dict(all=4)) for k in trial.ports}
+        trial.sample_checkout()
+        trial.capture_profiles.assert_called_once_with()
+        self.assertEqual([(100, 20100), (35000, 59000)], trial.sample_windows)
+        self.assertTrue(trial.data['recording_complete'])
+        self.assertEqual(4, probe['sample_totals']['order']['java'])
+
+    def test_cpu_sampling_rejects_missing_jvm_or_unmatched_windows(self):
+        trial = pair.EventTrial.__new__(pair.EventTrial)
+        trial.ports = dict(order=1, coupon=2, gateway=3, seckill=4)
+        probe = dict(kind='probe', seconds=30, steady=dict(from_second=5, to_second=29))
+        trial.data = dict(stages=[probe], recording_complete=False)
+        trial.capture_profiles = Mock()
+        trial.sample_windows = []
+        with self.assertRaisesRegex(RuntimeError, 'Unmatched sampling windows'):
+            trial.sample_checkout()
+        trial.capture_profiles.assert_not_called()
+        trial.sample_windows = [(30000, 60000)]
+        with self.assertRaisesRegex(RuntimeError, 'Incomplete service recording'):
+            trial.sample_checkout()
+        self.assertFalse(trial.data['recording_complete'])
+
     def test_intake_protection_and_created_delivery_do_not_mix_treatments(self):
         for suite in pair.OBSERVED_PAIRS:
             for arm in pair.PROFILES[suite]:

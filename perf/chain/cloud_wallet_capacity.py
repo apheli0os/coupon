@@ -18,6 +18,7 @@ IDLE_PAIR = 'component-event-idle'
 CREATED_PAIR = 'component-event-created'
 INTAKE_PAIR = 'component-event-intake'
 JIT_PAIR = 'component-event-jit'
+CPU_SAMPLE = 'component-event-cpu'
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -48,7 +49,7 @@ def require_mode(suite=CAPACITY):
     lab.check_host()
     mode = os.getenv('MODE')
     result_read = os.getenv('CHECKOUT_RESULT_READ')
-    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR)
+    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE)
             and os.getenv('SUITE') == suite
             and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and (mode is None or mode == '' or mode == 'smoke')
@@ -355,7 +356,7 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
             self.data['measurement_valid'] = bool(completed_rates)
             self.data['passed'] = self.data['measurement_valid']
             self.save()
-            if self.experiment != JIT_PAIR:
+            if self.experiment not in (JIT_PAIR, CPU_SAMPLE):
                 require(completed_rates, 'No verified capacity tier')
         finally:
             stages = self.data['stages']
