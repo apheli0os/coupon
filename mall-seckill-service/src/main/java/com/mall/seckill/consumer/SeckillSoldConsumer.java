@@ -44,13 +44,20 @@ public class SeckillSoldConsumer {
     private Counter fastBatches;
     private Counter fastRows;
     private Counter rereads;
+    private Counter entryBatches;
+    private Counter entryMessages;
 
     @Autowired(required = false)
     void configureSales(@Value("${mall.seckill.sales.fast-insert:false}") boolean enabled, MeterRegistry registry) {
         fastInsert = enabled;
+        if (registry == null) {
+            return;
+        }
         fastBatches = registry.counter("mall.seckill.sales.fast.batches");
         fastRows = registry.counter("mall.seckill.sales.fast.rows");
         rereads = registry.counter("mall.seckill.sales.fast.rereads");
+        entryBatches = registry.counter("mall.seckill.sales.entry.batches");
+        entryMessages = registry.counter("mall.seckill.sales.entry.messages");
         registry.gauge("mall.seckill.sales.fast.enabled", this, consumer -> consumer.fastInsert ? 1 : 0);
     }
 
@@ -68,7 +75,8 @@ public class SeckillSoldConsumer {
     @KafkaListener(topics = "#{@purchaseGroups.creationTopics()}",
             groupId = "#{@purchaseGroups.sales()}", containerFactory = "soldBatchListenerFactory")
     public void onSoldBatch(List<SeckillOrderMessage> messages) {
-        apply(messages, false);
+        int validMessages = apply(messages, false);
+        recordEntry(validMessages);
         if (signals != null) {
             try {
                 signals.afterCreation(messages);
@@ -78,19 +86,33 @@ public class SeckillSoldConsumer {
         }
     }
 
+    private void recordEntry(int validMessages) {
+        if (validMessages <= 0 || entryBatches == null || entryMessages == null) {
+            return;
+        }
+        try {
+            entryBatches.increment();
+            entryMessages.increment(validMessages);
+        } catch (RuntimeException ignored) {
+            log.debug("Sales entry metric recording skipped", ignored);
+        }
+    }
+
     @KafkaListener(topics = {CommonConstant.MQ_TOPIC_SECKILL_CANCEL, CommonConstant.MQ_TOPIC_DURABLE_CANCEL},
             groupId = "seckill-cancel-counter-group", containerFactory = "soldBatchListenerFactory")
     public void onCancelBatch(List<SeckillOrderMessage> messages) {
         apply(messages, true);
     }
 
-    private void apply(List<SeckillOrderMessage> messages, boolean cancelled) {
+    private int apply(List<SeckillOrderMessage> messages, boolean cancelled) {
         if (messages == null) {
-            return;
+            return 0;
         }
+        int validMessages = 0;
         Map<Long, ActivityBatch> groups = new TreeMap<>();
         for (SeckillOrderMessage message : messages) {
             if (message != null && scope(message) != null && message.getOrderId() != null) {
+                validMessages++;
                 int quantity = message.getQuantity() == null ? 1 : message.getQuantity();
                 var batch = groups.computeIfAbsent(scope(message), key -> new ActivityBatch());
                 batch.updates().putIfAbsent(message.getOrderId(), cancelled ? 0 : quantity);
@@ -119,6 +141,7 @@ public class SeckillSoldConsumer {
         if (firstFailure != null) {
             throw firstFailure;
         }
+        return validMessages;
     }
 
     private void applyGroup(long id, ActivityBatch batch, boolean cancelled, boolean tryFresh) {

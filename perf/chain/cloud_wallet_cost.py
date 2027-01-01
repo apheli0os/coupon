@@ -249,6 +249,29 @@ def build_cost_comparison(stages):
     return result
 
 
+def observation_service_options(service, committed_result=False):
+    options = []
+    if service == 'gateway':
+        options.append('--mall.gateway.payment-observation.enabled=true')
+        if committed_result:
+            options.append('--mall.gateway.committed-result.enabled=true')
+    if service == 'order':
+        options.append('--mall.order.checkout-observation.enabled=true')
+        if committed_result:
+            options += ['--mall.checkout.quote-context.enabled=true', '--mall.order.result.await-creation=true']
+    return options
+
+
+def add_committed_result_counters(counts, order_port):
+    order = lab.fetch(order_port, 'prometheus')
+    counts['quote_issued'] += cloud_paths.quote_counters(order, True, ('issued',))['quote_issued']
+    local = cloud_paths.first_signal_counters(order, 'mall_order_creation_read_')
+    for name, value in local.items():
+        counts['owner_' + name] = value
+        counts[name] += value
+    return counts
+
+
 class WalletCostCheckout(wallet_checkout.WalletCheckout):
     redis_issuance = True
     paired = False
@@ -308,25 +331,13 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
-        if service == 'gateway':
-            options.append('--mall.gateway.payment-observation.enabled=true')
-        if service == 'order':
-            options.append('--mall.order.checkout-observation.enabled=true')
-            if self.paired:
-                options += ['--mall.checkout.quote-context.enabled=true', '--mall.order.result.await-creation=true']
-        if self.paired and service == 'gateway':
-            options.append('--mall.gateway.committed-result.enabled=true')
+        options.extend(observation_service_options(service, committed_result=self.paired))
         return options
 
     def counters(self):
         counts = super().counters()
         if self.paired:
-            order = lab.fetch(self.ports['order'], 'prometheus')
-            counts['quote_issued'] += cloud_paths.quote_counters(order, True, ('issued',))['quote_issued']
-            local = cloud_paths.first_signal_counters(order, 'mall_order_creation_read_')
-            for name, value in local.items():
-                counts['owner_' + name] = value
-                counts[name] += value
+            add_committed_result_counters(counts, self.ports['order'])
         return counts
 
     def driver_environment(self):

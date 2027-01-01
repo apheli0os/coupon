@@ -5,8 +5,10 @@ Stages == {"orders", "sales"}
 SalesPolicies == {"enforce", "observe"}
 Lanes == {"primary", "peer"}
 States == {"unknown", "partial", "old", "ready"}
-VARIABLES peerEnabled, salesPolicy, evidence, streak, fresh, inserted, contributions, acknowledged
-vars == <<peerEnabled, salesPolicy, evidence, streak, fresh, inserted, contributions, acknowledged>>
+VARIABLES peerEnabled, salesPolicy, evidence, streak, fresh, inserted, contributions, acknowledged,
+          soldCount, entryBatches, batchOutcome
+vars == <<peerEnabled, salesPolicy, evidence, streak, fresh, inserted, contributions, acknowledged,
+          soldCount, entryBatches, batchOutcome>>
 Enabled == IF peerEnabled THEN Lanes ELSE {"primary"}
 GatedStages == IF salesPolicy = "enforce" THEN Stages ELSE {"orders"}
 Healthy(view) == \A stage \in GatedStages : \E lane \in Enabled : view[stage][lane] = "ready"
@@ -47,6 +49,7 @@ Init ==
     /\ evidence = [s \in Stages |-> [l \in Lanes |-> "unknown"]]
     /\ streak = 0 /\ fresh = FALSE
     /\ inserted = {} /\ contributions = {} /\ acknowledged = FALSE
+    /\ soldCount = 0 /\ entryBatches = 0 /\ batchOutcome = "idle"
 
 Observe(stage, lane, state, continuous) ==
     LET next == [evidence EXCEPT ![stage][lane] = state]
@@ -56,27 +59,36 @@ Observe(stage, lane, state, continuous) ==
           THEN UNCHANGED <<streak, fresh>>
           ELSE /\ fresh' = TRUE
                /\ streak' = IF ~Healthy(next) THEN 0 ELSE IF ~fresh \/ ~continuous THEN 1 ELSE IF streak = 3 THEN 3 ELSE streak + 1
-       /\ UNCHANGED <<peerEnabled, salesPolicy, inserted, contributions, acknowledged>>
+       /\ UNCHANGED <<peerEnabled, salesPolicy, inserted, contributions, acknowledged, soldCount, entryBatches, batchOutcome>>
 
 Expire ==
     /\ fresh /\ fresh' = FALSE
-    /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, inserted, contributions, acknowledged>>
+    /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, inserted, contributions, acknowledged, soldCount, entryBatches, batchOutcome>>
 
 Create(lane) ==
     /\ lane \in Enabled /\ evidence["orders"][lane] = "ready"
     /\ inserted' = inserted \cup {"order"}
-    /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, fresh, contributions, acknowledged>>
+    /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, fresh, contributions, acknowledged, soldCount, entryBatches, batchOutcome>>
 
 Confirm(lane) ==
     /\ lane \in Enabled /\ evidence["sales"][lane] = "ready"
     /\ "order" \in inserted
     /\ contributions' = contributions \cup {"order"} /\ acknowledged' = TRUE
+    /\ soldCount' = IF "order" \in contributions THEN soldCount ELSE soldCount + 1
+    /\ entryBatches' = IF entryBatches < 2 THEN entryBatches + 1 ELSE entryBatches
+    /\ batchOutcome' = "committed"
     /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, fresh, inserted>>
+
+ConfirmFail(lane) ==
+    /\ lane \in Enabled /\ evidence["sales"][lane] = "ready"
+    /\ "order" \in inserted
+    /\ batchOutcome' = "failed"
+    /\ UNCHANGED <<peerEnabled, salesPolicy, evidence, streak, fresh, inserted, contributions, acknowledged, soldCount, entryBatches>>
 
 Next ==
     \/ \E stage \in Stages, lane \in Lanes, state \in States, continuous \in BOOLEAN : Observe(stage, lane, state, continuous)
     \/ Expire
-    \/ \E lane \in Lanes : Create(lane) \/ Confirm(lane)
+    \/ \E lane \in Lanes : Create(lane) \/ Confirm(lane) \/ ConfirmFail(lane)
 
 Spec == Init /\ [][Next]_vars
 SeparateStageEvidence == Allowed => Healthy(evidence)
@@ -91,5 +103,8 @@ CrossGroupRecovery ==
         peerEnabled /\ evidence["orders"]["peer"] = "ready" /\ evidence["sales"]["primary"] = "ready"
 OneBusinessEffect == Cardinality(inserted) <= 1 /\ Cardinality(contributions) <= 1 /\ contributions \subseteq inserted
 AckAfterBusinessCommit == acknowledged => contributions = {"order"} /\ inserted = {"order"}
+EntryCountMatchesCommit == (entryBatches > 0) = acknowledged /\ soldCount = Cardinality(contributions) /\ soldCount <= 1
+FailedBatchNotConfirmed == [][batchOutcome' = "failed" => UNCHANGED <<contributions, acknowledged, soldCount, entryBatches>>]_vars
+ReplayPreservesBusinessEffect == [][acknowledged => UNCHANGED <<contributions, acknowledged, soldCount>>]_vars
 NoEarlyReopen == [][(~fresh /\ fresh') => streak' <= 1]_vars
 ====

@@ -433,3 +433,60 @@ class WalletCostCheckoutTest(unittest.TestCase):
         self.assertEqual([10, 20], [t['rate'] for t in runner2.data['cost_comparison']])
         self.assertTrue(all(not t['complete_tier'] for t in runner2.data['cost_comparison']))
         observe_returns2.assert_called_once_with(runner2)
+
+    def test_shared_observation_options_and_committed_result_counters(self):
+        self.assertEqual(
+            ['--mall.gateway.payment-observation.enabled=true'],
+            cost.observation_service_options('gateway', committed_result=False),
+        )
+        self.assertEqual(
+            ['--mall.gateway.payment-observation.enabled=true', '--mall.gateway.committed-result.enabled=true'],
+            cost.observation_service_options('gateway', committed_result=True),
+        )
+        self.assertEqual(
+            ['--mall.order.checkout-observation.enabled=true'],
+            cost.observation_service_options('order', committed_result=False),
+        )
+        self.assertEqual(
+            [
+                '--mall.order.checkout-observation.enabled=true',
+                '--mall.checkout.quote-context.enabled=true',
+                '--mall.order.result.await-creation=true',
+            ],
+            cost.observation_service_options('order', committed_result=True),
+        )
+        self.assertEqual([], cost.observation_service_options('coupon', committed_result=True))
+        self.assertEqual([], cost.observation_service_options('seckill', committed_result=True))
+
+        order_payload = '\n'.join([
+            'mall_checkout_quote_context_total{outcome="issued",} 7.0',
+            'mall_order_creation_read_extended_percent 100.0',
+            'mall_order_creation_read_extended_selected_total 7.0',
+            'mall_order_creation_read_extended_granted_total 6.0',
+            'mall_order_creation_read_extended_timeout_total 1.0',
+            'mall_order_creation_read_total{outcome="direct",} 2.0',
+            'mall_order_creation_read_total{outcome="signalled",} 4.0',
+            'mall_order_creation_read_total{outcome="timeout",} 1.0',
+            'mall_order_creation_read_total{outcome="skipped",} 0.0',
+        ])
+        counts = dict(
+            quote_issued=3,
+            first_extended_selected=1,
+            first_extended_granted=1,
+            first_extended_timeout=0,
+            first_signal_direct=1,
+            first_signal_signalled=0,
+            first_signal_timeout=0,
+            first_signal_skipped=0,
+        )
+        with patch.object(cost.lab, 'fetch', return_value=order_payload) as fetch:
+            merged = cost.add_committed_result_counters(counts, 23183)
+            fetch.assert_called_once_with(23183, 'prometheus')
+        self.assertIs(counts, merged)
+        self.assertEqual(10, counts['quote_issued'])
+        self.assertEqual(7, counts['owner_first_extended_selected'])
+        self.assertEqual(8, counts['first_extended_selected'])
+        self.assertEqual(4, counts['owner_first_signal_signalled'])
+        self.assertEqual(4, counts['first_signal_signalled'])
+        self.assertEqual(1, counts['owner_first_extended_timeout'])
+        self.assertEqual(1, counts['first_extended_timeout'])

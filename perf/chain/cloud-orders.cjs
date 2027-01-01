@@ -25,60 +25,73 @@ async function recoverReceipt(activity, user, send = driver.request, pause = sle
   throw new Error('missing_admission');
 }
 
-async function orders(first, rate, seconds, mode) {
-  validate(first, rate, seconds, mode);
-  const { activity } = await driver.setup(first, rate * seconds, seconds, false, true);
-  const calls = {};
-  const receipts = [];
-  const times = {};
-  const lostCaptures = [];
-  let awaited = 0;
-  const result = await timed(first, rate, seconds, async (user, sent) => {
-    const token = driver.credential(user);
+function createOrderState() {
+  return { calls: {}, receipts: [], times: {}, lostCaptures: [], awaited: 0 };
+}
+
+function orderOperation(activity, mode, state, deps = {}) {
+  const makeCredential = deps.credential ?? driver.credential;
+  const sendRequest = deps.request ?? driver.request;
+  const buyOrder = deps.buy ?? driver.buy;
+  const capturePayment = deps.capture ?? capture;
+  const now = deps.now ?? (() => performance.now());
+  return async (user, sent) => {
+    const token = makeCredential(user);
     const send = async (label, ...args) => {
-      if (label === 'result' && args[0].endsWith('&awaitCreation=true')) awaited++;
-      calls[label] = (calls[label] || 0) + 1;
+      if (label === 'result' && args[0].endsWith('&awaitCreation=true')) state.awaited++;
+      state.calls[label] = (state.calls[label] || 0) + 1;
       sent();
-      const start = performance.now();
-      const value = await driver.request(token, ...args);
-      (times[label] ??= []).push(performance.now() - start);
+      const start = now();
+      const value = await sendRequest(token, ...args);
+      (state.times[label] ??= []).push(now() - start);
       return value;
     };
-    const start = performance.now();
-    const row = await driver.buy(send, activity, user, 'plain-' + activity + '-' + user, true);
-    (times.visible ??= []).push(performance.now() - start);
-    receipts.push([user, row.orderId, row.partition, String(row.offset), row.allocationToken]);
+    const start = now();
+    const row = await buyOrder(send, activity, user, 'plain-' + activity + '-' + user, true);
+    (state.times.visible ??= []).push(now() - start);
+    state.receipts.push([user, row.orderId, row.partition, String(row.offset), row.allocationToken]);
     if (mode === 'create') return 'CREATED';
-    calls.pay = (calls.pay || 0) + 1;
+    state.calls.pay = (state.calls.pay || 0) + 1;
     sent();
-    const before = performance.now();
+    const before = now();
     try {
-      const status = await capture(user, row.orderId);
-      (times.pay ??= []).push(performance.now() - before);
+      const status = await capturePayment(user, row.orderId);
+      (state.times.pay ??= []).push(now() - before);
       return status;
     } catch (error) {
-      lostCaptures.push(user);
+      state.lostCaptures.push(user);
       throw error;
     }
-  });
+  };
+}
+
+async function recoverTimeouts(result, activity, first, mode, state, recover = recoverReceipt) {
   if (result.failures.timeout > 0 && result.failures.timeout <= 512 &&
       Object.keys(result.failures).length === 1) {
-    const seen = new Set(receipts.map(row => row[0]));
+    const seen = new Set(state.receipts.map(row => row[0]));
     const missing = Array.from({ length: result.launched }, (_, i) => first + i).filter(uid => !seen.has(uid));
-    if (mode === 'plain') result.unconfirmed = { missing, lostCaptures };
+    if (mode === 'plain') result.unconfirmed = { missing, lostCaptures: state.lostCaptures };
     result.recovered = 0;
     for (let start = 0; start < missing.length; start += 32) {
-      const check = await Promise.allSettled(missing.slice(start, start + 32).map(uid => recoverReceipt(activity, uid)));
+      const check = await Promise.allSettled(missing.slice(start, start + 32).map(uid => recover(activity, uid)));
       for (const record of check) {
         if (record.status === 'fulfilled') {
-          receipts.push(record.value);
+          state.receipts.push(record.value);
           result.recovered++;
         }
       }
     }
   }
-  result.durations = Object.fromEntries(Object.entries(times).map(([k, values]) => [k, driver.distribution(values)]));
-  return { ...result, mode, activity, calls, receipts, awaited_orders: awaited };
+}
+
+async function orders(first, rate, seconds, mode) {
+  validate(first, rate, seconds, mode);
+  const { activity } = await driver.setup(first, rate * seconds, seconds, false, true);
+  const state = createOrderState();
+  const result = await timed(first, rate, seconds, orderOperation(activity, mode, state));
+  await recoverTimeouts(result, activity, first, mode, state);
+  result.durations = Object.fromEntries(Object.entries(state.times).map(([k, values]) => [k, driver.distribution(values)]));
+  return { ...result, mode, activity, calls: state.calls, receipts: state.receipts, awaited_orders: state.awaited };
 }
 
 async function settle(receipts) {
@@ -127,4 +140,4 @@ if (require.main === module) {
   result.then(r => process.stdout.write(JSON.stringify(r))).finally(() => driver.close());
 }
 
-module.exports = { validate, settle, recoverReceipt, cancelLifecycle };
+module.exports = { validate, settle, recoverReceipt, cancelLifecycle, createOrderState, orderOperation, recoverTimeouts };

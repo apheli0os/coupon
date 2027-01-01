@@ -102,8 +102,8 @@ def schedule():
 
 
 class Orders(lab.Runner):
-    def __init__(self, stack, scope, arm=None, previous=None):
-        super().__init__(stack, 1, 'target')
+    def __init__(self, stack, scope, arm=None, previous=None, lanes=1, mode='target'):
+        super().__init__(stack, lanes, mode)
         require(scope in ('plain', 'create', 'cancel'), 'Unknown order scope')
         self.ports = {k: lab.PORTS[k] for k in ('order', 'seckill')}
         self.data.update(workload='component-orders', scope=scope, services=sorted(self.ports), gateway=False,

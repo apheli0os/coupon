@@ -395,7 +395,8 @@ class WalletCheckout(lab.Runner):
             if service == 'seckill':
                 options += ['--mall.seckill.result.await-creation=true', '--mall.seckill.result.extended-wait-percent=100']
             if service == 'order':
-                options += ['--mall.order.coupon.guarded-bind=true', '--mall.order.outbox-wake-delay-ms=25']
+                options += ['--mall.order.coupon.guarded-bind=true',
+                            f"--mall.order.outbox-wake-delay-ms={self.data.get('outbox_wake_delay_ms', 25)}"]
                 options[options.index('--mall.order.payment.merchant-batch-size=8')] = '--mall.order.payment.merchant-batch-size=16'
         if service == 'coupon':
             options[options.index('--spring.profiles.active=dev')] = '--spring.profiles.active=dev,redis-wallet-trial'
@@ -532,7 +533,8 @@ class WalletCheckout(lab.Runner):
         require(lab.order_assignment(payload) == ORDER_ASSIGNMENT, 'Order partition assignments changed')
         if self.is_trade():
             require(lab.value(payload, 'mall_order_payment_merchant_batch_limit') == 16, 'Wrong merchant batch limit')
-            require(lab.value(payload, 'mall_order_outbox_wake_delay_ms') == 25, 'Wrong outbox wake delay')
+            delay = self.data.get('outbox_wake_delay_ms', 25)
+            require(lab.value(payload, 'mall_order_outbox_wake_delay_ms') == delay, 'Wrong outbox wake delay')
             require(lab.value(payload, 'mall_order_coupon_bind_guarded') == 1, 'Unexpected guarded coupon setting')
         return {}
 

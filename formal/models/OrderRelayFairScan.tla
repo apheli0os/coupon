@@ -2,9 +2,9 @@
 EXTENDS Naturals, FiniteSets
 
 VARIABLES after, through, pending, delivered, acknowledged, available, inserted,
-          rounds, scanning, blocked, locked, contended, scope, wakePending
+          rounds, scanning, blocked, locked, contended, scope, wakePending, ackBatches, ackRows
 relay == <<after, through, pending, delivered, acknowledged, available, inserted,
-           rounds, scanning, blocked, locked, contended, wakePending>>
+           rounds, scanning, blocked, locked, contended, wakePending, ackBatches, ackRows>>
 vars == <<relay, scope>>
 Ids == 1..4
 First == 1..3
@@ -18,6 +18,7 @@ Init == /\ after = 0 /\ through = 0
         /\ locked = {} /\ contended = {}
         /\ scope \in {"disabled", "outbox"}
         /\ wakePending = FALSE
+        /\ ackBatches = 0 /\ ackRows = 0
 Candidates == {i \in pending: i > after /\ (through = 0 \/ i <= through)}
 CompleteWindow == after = 0 /\ ~blocked /\ Cardinality(pending) < PageSize
 FairPage == {i \in Candidates: Cardinality({j \in Candidates: j < i}) < PageSize}
@@ -42,13 +43,16 @@ Advance == IF ~FullPage
                    THEN /\ after' = 0 /\ through' = 0
                    ELSE /\ after' = MaxOf(Page) /\ through' = ceiling
 Scan == /\ scope # "idle" /\ scanning /\ rounds < MaxRounds /\ rounds' = rounds + 1
-        /\ Advance /\ \E confirmed \in SUBSET Ackable:
-            /\ delivered' = delivered \cup Sent
-            /\ acknowledged' = acknowledged \cup confirmed
-            /\ pending' = pending \ confirmed
-            /\ LET blockedPage == blocked \/ confirmed # Page
-               IN /\ blocked' = (after' # 0 /\ blockedPage)
-                  /\ scanning' = (FullPage /\ (after' # 0 \/ ~blockedPage))
+        /\ Advance /\ \E attempted \in SUBSET Ackable, ackCommitted \in BOOLEAN :
+            LET confirmed == IF ackCommitted THEN attempted ELSE {}
+            IN /\ delivered' = delivered \cup Sent
+               /\ acknowledged' = acknowledged \cup confirmed
+               /\ pending' = pending \ confirmed
+               /\ ackBatches' = IF confirmed # {} THEN ackBatches + 1 ELSE ackBatches
+               /\ ackRows' = ackRows + Cardinality(confirmed)
+               /\ LET blockedPage == blocked \/ confirmed # Page
+                  IN /\ blocked' = (after' # 0 /\ blockedPage)
+                     /\ scanning' = (FullPage /\ (after' # 0 \/ ~blockedPage))
         /\ UNCHANGED <<available, inserted, locked, contended, wakePending>>
 ReturnFromSweep ==
             /\ scope # "idle" /\ (~scanning \/ rounds = MaxRounds)
@@ -57,28 +61,28 @@ ReturnFromSweep ==
 WakeTick == /\ scope = "idle" /\ wakePending
             /\ scope' \in {"disabled", "outbox"}
             /\ rounds' = 0 /\ scanning' = TRUE /\ wakePending' = FALSE
-            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended>>
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended, ackBatches, ackRows>>
 WakeRejected ==
             /\ wakePending
             /\ wakePending' = FALSE
-            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, locked, contended, scope>>
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, locked, contended, scope, ackBatches, ackRows>>
 PollTick == /\ scope = "idle" /\ ~wakePending /\ pending # {}
             /\ scope' \in {"disabled", "outbox"}
             /\ rounds' = 0 /\ scanning' = TRUE
-            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended, wakePending>>
+            /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, blocked, locked, contended, wakePending, ackBatches, ackRows>>
 Insert == /\ ~inserted /\ inserted' = TRUE /\ pending' = pending \cup {4}
           /\ wakePending' = TRUE
-          /\ UNCHANGED <<after, through, delivered, acknowledged, available, rounds, scanning, blocked, locked, contended>>
+          /\ UNCHANGED <<after, through, delivered, acknowledged, available, rounds, scanning, blocked, locked, contended, ackBatches, ackRows>>
 Repair == /\ available # Ids /\ available' = Ids
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked, locked, contended, wakePending>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, inserted, rounds, scanning, blocked, locked, contended, wakePending, ackBatches, ackRows>>
 AcquireLock(i) ==
           /\ i \in pending /\ i \notin contended /\ locked = {}
           /\ locked' = {i} /\ contended' = contended \cup {i}
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, wakePending>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, wakePending, ackBatches, ackRows>>
 ReleaseAllLocks ==
           /\ locked # {}
           /\ locked' = {}
-          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended, wakePending>>
+          /\ UNCHANGED <<after, through, pending, delivered, acknowledged, available, inserted, rounds, scanning, blocked, contended, wakePending, ackBatches, ackRows>>
 RelayStep == Scan \/ Insert \/ Repair \/ (\E i \in Ids : AcquireLock(i)) \/ ReleaseAllLocks
 EmptyProbe == /\ scope = "idle" /\ pending = {} /\ ~wakePending /\ UNCHANGED vars
 Next == (RelayStep /\ UNCHANGED scope) \/ ReturnFromSweep \/ WakeTick \/ WakeRejected \/ PollTick \/ EmptyProbe
@@ -97,6 +101,14 @@ ExactOwnerAcknowledgment == Ackable \subseteq Sent
 ConfirmedOnlyAfterDelivery == acknowledged \subseteq delivered
 SkipLockedNeverAcksLocked == (acknowledged \cap locked) = {}
 PendingRecorded == pending \cup acknowledged = IF inserted THEN Ids ELSE First
+AckMetricsExact ==
+    /\ ackRows = Cardinality(acknowledged)
+    /\ ackBatches <= ackRows
+    /\ (ackRows = 0 => ackBatches = 0)
+FailedBatchNeverCounted ==
+    [][ /\ (acknowledged' = acknowledged => (ackBatches' = ackBatches /\ ackRows' = ackRows))
+        /\ (acknowledged' # acknowledged =>
+            (ackBatches' = ackBatches + 1 /\ ackRows' = ackRows + Cardinality(acknowledged' \ acknowledged))) ]_vars
 HealthyThirdProgress == <> (3 \in delivered)
 NewHealthyProgress == inserted ~> (4 \in delivered)
 RepairedProgress == (available = Ids /\ locked = {}) ~> (First \subseteq delivered)

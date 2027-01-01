@@ -9,6 +9,7 @@ const directClaim = process.env.CLAIM_DIRECT === 'true' && process.env.GITHUB_AC
 const port = directClaim ? gatewayPort + 1 : gatewayPort;
 const target = process.env.CHECKOUT_SCALE === 'true';
 const COST_SUITE = 'component-wallet-cost';
+const CAPACITY_SUITE = 'component-wallet-capacity';
 const COST_CASES = ['plain', 'held', 'live'];
 
 const destinations = new Map([['coupon', 23181], ['seckill', 23182], ['orders', 23183]]);
@@ -279,7 +280,8 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
   for (let i = 0; i < 14; i++) {
     if (trace) trace.resultReads++;
     const awaitResult = (wait && i === 0) || (fastAwaitRecheck && i === 1);
-    const localRead = process.env.SUITE === COST_SUITE && process.env.CHECKOUT_RESULT_READ === 'committed';
+    const localRead = (process.env.SUITE === COST_SUITE || process.env.SUITE === CAPACITY_SUITE)
+      && process.env.CHECKOUT_RESULT_READ === 'committed';
     const query = awaitResult ? '&awaitCreation=true' + (localRead ? '&resultVersion=2' : '') : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
@@ -815,7 +817,8 @@ async function drive(first, rate, seconds, ids, prepared = null, cost = null) {
   if (creation && prepared) throw new Error('invalid_creation_setup');
   const delivery = deliveryPlan(process.env, target, percent);
   const couponTrial = delivery === 'coupon';
-  const walletTrade = process.env.SUITE === 'component-wallet-trade' && process.env.CHECKOUT_REDIS_ISSUANCE === 'true';
+  const walletTrade = (process.env.SUITE === 'component-wallet-trade' || process.env.SUITE === CAPACITY_SUITE)
+    && process.env.CHECKOUT_REDIS_ISSUANCE === 'true';
   const traceReady = process.env.CHECKOUT_TRACK_READY === 'true';
   const pacing = process.env.CHECKOUT_RETRY_PACING;
   const firstSignal = process.env.CHECKOUT_FIRST_SIGNAL === 'true';
@@ -1101,7 +1104,7 @@ function redisIssuanceForSmoke(env, step, rate, seconds) {
   if (env.CHECKOUT_REDIS_ISSUANCE !== 'true') return false;
   if (env.GITHUB_ACTIONS !== 'true' || env.RUNNER_OS !== 'Linux' || env.RUNNER_ENVIRONMENT !== 'github-hosted'
       || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
-      || !['component-wallet-checkout', 'component-wallet-trade', COST_SUITE].includes(env.SUITE)
+      || !['component-wallet-checkout', 'component-wallet-trade', COST_SUITE, CAPACITY_SUITE].includes(env.SUITE)
       || env.CHECKOUT_GATEWAY_PORT !== '23180' || env.CHECKOUT_SECOND_STACK !== 'false'
       || env.CHECKOUT_SCALE !== 'false' || env.CHECKOUT_ROUTE !== undefined || env.CLAIM_DIRECT === 'true') {
     throw new Error('invalid_redis_issuance_scope');
@@ -1115,7 +1118,10 @@ function redisIssuanceForSmoke(env, step, rate, seconds) {
     }
     return true;
   }
-  const trade = env.SUITE === 'component-wallet-trade';
+  if (env.SUITE === CAPACITY_SUITE && env.CHECKOUT_RESULT_READ !== 'committed') {
+    throw new Error('invalid_redis_issuance_scope');
+  }
+  const trade = env.SUITE === 'component-wallet-trade' || env.SUITE === CAPACITY_SUITE;
   const allowed = trade ? (seconds === 20 && rate === 5) || (seconds === 30 && [10, 20, 40, 80, 160, 320].includes(rate))
     : seconds === 20 && [5, 10].includes(rate);
   if (step !== 'journey' || !(single || allowed)) {

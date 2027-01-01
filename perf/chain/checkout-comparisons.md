@@ -1,0 +1,13 @@
+# Checkout experiments on isolated runners
+
+Dispatch one mode of Checkout performance per job. Each runs on a standard GitHub-hosted Ubuntu machine with isolated synthetic buyers, MySQL, Redis and a three-broker Kafka cluster. The driver has its own CPU. Results include the measured revision and processor assignment. Each mode uses four creation partitions per activity on an eight-partition topic.
+
+| Mode | Controlled workload | Evidence |
+| --- | --- | --- |
+| `component-wallet-capacity` | Claim a new coupon, bind it and pay with gateway protections and order-owner reads enabled. After a canary and warmup, double the arrival rate from 10 to at most 320 buyers/s for 30 seconds per step. | Report the last reconciled step and the first stop reason separately. Measure captures, posting, redemption, inventory, effective concurrency, queue lag and CPU. |
+| `component-event-batch` | Run the protected checkout twice on the same machine with fresh stacks at 10 and 20 buyers/s. Compare 25 ms relay wakeup against 75 ms with mixed acknowledgment and fast sales insertion enabled. | Compare only matching successful populations. Count nonempty committed relay updates, affected rows, successful sales listener batches, input messages and database commits separately. Listener messages include replays. The paired change measures the bundle, so it cannot attribute a gain to any one option. |
+| `component-activity-collision` | Publish two activities together and pay without coupons through the order and seckill services directly. Compare identical and disjoint partition sets in alternating order at 10, 20 and 40 buyers/s per activity for 20 seconds. | Verify the actual broker partitions, offsets, consumer lag and both ledgers. Treat these as checkout experiments without a gateway. They do not change production placement. |
+
+Stop escalation on overload or incomplete reconciliation. Inspect the aggregate artifact even when a step fails. HTTP traffic includes repeated queries. Payment throughput counts confirmed debits and is reported separately from merchant settlement. Short runs on different hosts cannot establish a sustained capacity ratio.
+
+The added application measurements are bounded counters. The three modes require no schema migration or production flag change. To roll back a comparison, stop dispatching that mode and restore the preceding workflow and measurement code together.

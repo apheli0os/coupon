@@ -9,7 +9,10 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -24,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -310,6 +314,86 @@ class OrderEventRelayTest {
             assertEquals(1, registry.get("mall.order.outbox.combined.rounds").functionCounter().count());
             assertEquals(6, registry.get("mall.order.outbox.combined.groups").functionCounter().count());
             assertEquals(3, registry.get("mall.order.outbox.combined.rows").functionCounter().count());
+            assertEquals(1, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(3, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void acknowledgmentCountersTrackOnlyCommittedDatabaseUpdates() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var txManager = mock(PlatformTransactionManager.class);
+        var relay = new OrderEventRelay(mapper, kafka, new TransactionTemplate(txManager), 512, 32);
+        var registry = new SimpleMeterRegistry();
+        relay.bindMeters(registry);
+        try {
+            var created = List.of(order(1, 1), order(2, 1));
+            var paid = List.of(order(3, 2));
+            var missed = List.of(order(4, 1));
+            var failing = List.of(order(5, 1));
+            when(mapper.pendingEventWindow(512)).thenReturn(
+                    List.of(created.get(0), created.get(1), paid.get(0)),
+                    missed,
+                    failing);
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            var committed = new SimpleTransactionStatus();
+            var zeroHit = new SimpleTransactionStatus();
+            var commitFailed = new SimpleTransactionStatus();
+            when(txManager.getTransaction(any())).thenReturn(committed, zeroHit, commitFailed);
+            when(mapper.lockAcknowledgeableEvents(1, created)).thenReturn(created);
+            when(mapper.lockAcknowledgeableEvents(2, paid)).thenReturn(paid);
+            when(mapper.acknowledgeEvents(1, created)).thenReturn(1);
+            when(mapper.acknowledgeEvents(2, paid)).thenReturn(1);
+            relay.publishPending();
+            assertEquals(1.0, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(2.0, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
+
+            when(mapper.lockAcknowledgeableEvents(1, missed)).thenReturn(missed);
+            when(mapper.acknowledgeEvents(1, missed)).thenReturn(0);
+            relay.publishPending();
+            assertEquals(1.0, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(2.0, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
+
+            when(mapper.lockAcknowledgeableEvents(1, failing)).thenReturn(failing);
+            when(mapper.acknowledgeEvents(1, failing)).thenReturn(1);
+            doThrow(new IllegalStateException("commit lost")).when(txManager).commit(commitFailed);
+            assertThrows(IllegalStateException.class, relay::publishPending);
+            assertEquals(1.0, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(2.0, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void combinedEmptyOrFailedAcknowledgmentsDoNotIncrementAckCounters() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32);
+        var registry = new SimpleMeterRegistry();
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment()
+                .withProperty("mall.order.outbox-combined-ack", "true"));
+        relay.bindMeters(registry);
+        try {
+            when(mapper.pendingEventWindow(512)).thenReturn(List.of(order(1, 1), order(2, 2)));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            when(mapper.lockPendingEventOwners(any())).thenReturn(List.of());
+            relay.publishPending();
+            assertEquals(0.0, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
+
+            when(mapper.lockPendingEventOwners(any())).thenReturn(List.of(order(1, 1), order(2, 2)));
+            when(mapper.acknowledgeEventMasks(any())).thenReturn(1);
+            assertThrows(IllegalStateException.class, relay::publishPending);
+            assertEquals(0.0, registry.get("mall.order.outbox.ack.batches").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.ack.rows").functionCounter().count());
         } finally {
             relay.destroy();
             registry.close();

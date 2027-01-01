@@ -1221,3 +1221,144 @@ test('cost journey runs plain, held, and live without setup calls and isolates p
   assert.equal(unconfirmedPlain.paid, 0);
   assert.deepEqual(unconfirmedPlain.unconfirmed, [[510000030, '3030', '0', 'CAPTURED']]);
 });
+
+test('component-wallet-capacity enforces live staircase bounds and mandatory committed result read', () => {
+  const capEnv = { ...redisSmokeEnv, SUITE: 'component-wallet-capacity', CHECKOUT_RESULT_READ: 'committed' };
+  for (const [rate, seconds] of [[1, 1], [5, 20], [10, 30], [20, 30], [40, 30], [80, 30], [160, 30], [320, 30]]) {
+    assert.equal(validPlan(510000000, rate, seconds, false, 'journey'), true);
+    assert.equal(costCaseForRun(capEnv, 'journey', rate, seconds), null);
+    assert.equal(redisIssuanceForSmoke(capEnv, 'journey', rate, seconds), true);
+  }
+  for (const step of ['recover', 'observe']) {
+    assert.equal(costCaseForRun(capEnv, step, 1, 1), null);
+    assert.equal(redisIssuanceForSmoke(capEnv, step, 1, 1), false);
+    assert.throws(() => redisIssuanceForSmoke(capEnv, step, 5, 20), /invalid_redis_issuance_scope/);
+  }
+  for (const [rate, seconds] of [[5, 4], [10, 20], [20, 20], [40, 60], [640, 30], [1, 30]]) {
+    assert.throws(() => redisIssuanceForSmoke(capEnv, 'journey', rate, seconds), /invalid_redis_issuance_scope/);
+  }
+  for (const readMode of [undefined, '', 'relay', 'other']) {
+    assert.throws(() => redisIssuanceForSmoke({ ...capEnv, CHECKOUT_RESULT_READ: readMode }, 'journey', 10, 30),
+      /invalid_redis_issuance_scope/);
+  }
+  for (const step of ['prepare', 'bound-payment', 'cost-setup']) {
+    assert.throws(() => redisIssuanceForSmoke(capEnv, step, 1, 1), /invalid_redis_issuance_scope/);
+  }
+  assert.throws(() => costCaseForRun(capEnv, 'cost-setup', 1, 1), /invalid_cost_scope/);
+  assert.throws(() => costCaseForRun({ ...capEnv, CHECKOUT_COST_CASE: 'live' }, 'journey', 1, 1), /invalid_cost_scope/);
+  for (const change of [{ CHECKOUT_ROUTE: 'direct' }, { CHECKOUT_ROUTE: 'gateway' }, { CHECKOUT_SCALE: 'true' },
+    { CHECKOUT_SECOND_STACK: 'true' }, { GITHUB_EVENT_NAME: 'pull_request' }, { CLAIM_DIRECT: 'true' },
+    { RUNNER_OS: 'Windows' }, { CHECKOUT_GATEWAY_PORT: '24180' }]) {
+    assert.throws(() => redisIssuanceForSmoke({ ...capEnv, ...change }, 'journey', 10, 30),
+      /invalid_redis_issuance_scope/);
+  }
+});
+
+test('component-wallet-capacity drives live checkout with committed resultVersion=2 reads and no cost_case', async t => {
+  const saved = {
+    JWT_SECRET: process.env.JWT_SECRET,
+    SUITE: process.env.SUITE,
+    CHECKOUT_REDIS_ISSUANCE: process.env.CHECKOUT_REDIS_ISSUANCE,
+    CHECKOUT_AWAIT_DELIVERY: process.env.CHECKOUT_AWAIT_DELIVERY,
+    CHECKOUT_AWAIT_POSTING: process.env.CHECKOUT_AWAIT_POSTING,
+    CHECKOUT_FOCUSED_QUOTE: process.env.CHECKOUT_FOCUSED_QUOTE,
+    CHECKOUT_QUOTE_CONTEXT: process.env.CHECKOUT_QUOTE_CONTEXT,
+    CHECKOUT_FAST_ORDER_RECHECK: process.env.CHECKOUT_FAST_ORDER_RECHECK,
+    CHECKOUT_RESULT_READ: process.env.CHECKOUT_RESULT_READ,
+    CHECKOUT_CAPTURE_PERCENT: process.env.CHECKOUT_CAPTURE_PERCENT,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  process.env.JWT_SECRET = require('node:crypto').randomBytes(48).toString('hex');
+  process.env.SUITE = 'component-wallet-capacity';
+  process.env.CHECKOUT_REDIS_ISSUANCE = 'true';
+  process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+  process.env.CHECKOUT_AWAIT_POSTING = 'true';
+  process.env.CHECKOUT_FOCUSED_QUOTE = 'true';
+  process.env.CHECKOUT_QUOTE_CONTEXT = 'true';
+  process.env.CHECKOUT_FAST_ORDER_RECHECK = 'true';
+  process.env.CHECKOUT_RESULT_READ = 'committed';
+  process.env.CHECKOUT_CAPTURE_PERCENT = '0';
+
+  const accepted = { orderId: '345', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 1, offset: 11, allocationToken: '1:1:1' };
+  const buyPaths = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return accepted;
+    buyPaths.push(url);
+    return buyPaths.length < 3 ? { message: 'pending' } : { orderId: '345' };
+  }, '5', 120, 'entry', true, async () => {});
+  assert.deepEqual(buyPaths, [
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true&resultVersion=2',
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true&resultVersion=2',
+    '/api/seckill/result?activityId=5&orderId=345',
+  ]);
+  process.env.CHECKOUT_RESULT_READ = 'relay';
+  const relayPaths = [];
+  await buy(async (op, url) => {
+    if (op === 'buy') return accepted;
+    relayPaths.push(url);
+    return { orderId: '345' };
+  }, '5', 120, 'entry', true, async () => {});
+  assert.deepEqual(relayPaths, ['/api/seckill/result?activityId=5&orderId=345&awaitCreation=true']);
+  process.env.CHECKOUT_RESULT_READ = 'committed';
+
+  const { EventEmitter } = require('node:events');
+  const calls = [];
+  t.mock.method(require('node:http'), 'request', ({ path, method, headers }, receive) => {
+    const req = new EventEmitter();
+    req.end = payload => {
+      const body = payload ? JSON.parse(payload) : undefined;
+      const claims = JSON.parse(Buffer.from(headers.Authorization.slice(7).split('.')[1], 'base64url').toString('utf8'));
+      const orderId = String(3000 + (claims.userId % 100));
+      calls.push({ path, method, key: headers['Idempotency-Key'], body });
+      const res = Object.assign(new EventEmitter(), { statusCode: 200, headers: {}, setEncoding() {} });
+      let data;
+      if (path.startsWith('/api/coupon/claim/700/requests')) {
+        data = { claimId: '9001', userCouponId: '9001', state: 'DELIVERED' };
+      } else if (path === '/api/seckill/800/buy?receiptVersion=2') {
+        data = { orderId, state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+          partition: 2, offset: 7, allocationToken: '1:1:1' };
+      } else if (path.startsWith('/api/seckill/result?activityId=800&orderId=' + orderId)) {
+        data = { orderId, quoteContext: 'ctx-' + orderId };
+      } else if (path === '/api/coupon/quote') {
+        data = { availableCoupons: [{ userCouponId: body.userCouponId, payAmount: '0.90', discountAmount: '0.10' }], unavailableCoupons: [] };
+      } else if (path === '/api/orders/' + orderId + '/apply-coupon') {
+        data = { couponId: body.userCouponId, payAmount: '0.90' };
+      } else if (path === '/api/orders/' + orderId + '/pay-confirmed?receiptVersion=2') {
+        data = { orderId, paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' };
+      } else if (path.startsWith('/api/orders/' + orderId + '/payment')) {
+        data = { orderId, state: 'PAID', reason: 'SETTLED', paidAt: 'now', refundedAt: null,
+          capturedAmount: '0.90', refundedAmount: '0.00' };
+      } else {
+        assert.fail('unexpected path: ' + path);
+      }
+      receive(res);
+      res.emit('data', JSON.stringify({ code: 0, data }));
+      res.emit('end');
+    };
+    return req;
+  });
+
+  const liveResult = await drive(510000000, 1, 1, { template: '700', activity: '800' }, null, null);
+  assert.equal(liveResult.cost_case, undefined);
+  assert.equal(liveResult.paid, 1);
+  assert.deepEqual(liveResult.receipts, [[510000000, '3000', '9001', 2, '7', '1:1:1']]);
+  assert.equal(liveResult.parallel_ready.count, 1);
+  assert.equal(liveResult.per_second.schema, 'per_second_v1');
+  assert.equal(liveResult.requests.claim, 1);
+  assert.equal(liveResult.requests.buy, 1);
+  assert.equal(liveResult.requests.result, 1);
+  assert.equal(liveResult.requests.quote, 1);
+  assert.equal(liveResult.requests.apply, 1);
+  assert.equal(liveResult.requests.pay, 1);
+  assert.equal(liveResult.requests.payment_lookup, 1);
+  assert.ok(calls.some(c => c.path === '/api/seckill/result?activityId=800&orderId=3000&awaitCreation=true&resultVersion=2'));
+  assert.ok(calls.some(c => c.path === '/api/coupon/quote' && c.body.quoteContext === 'ctx-3000' && c.body.userCouponId === '9001'));
+  assert.ok(calls.some(c => c.path === '/api/orders/3000/pay-confirmed?receiptVersion=2'
+    && c.body.expectedPayAmount === '0.90' && c.body.expectedCouponId === '9001'));
+});

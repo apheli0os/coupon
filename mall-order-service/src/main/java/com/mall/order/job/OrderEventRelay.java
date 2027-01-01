@@ -49,6 +49,8 @@ public final class OrderEventRelay implements DisposableBean {
     private final LongAdder mixedRounds = new LongAdder();
     private final LongAdder mixedGroups = new LongAdder();
     private final LongAdder mixedRows = new LongAdder();
+    private final LongAdder ackBatches = new LongAdder();
+    private final LongAdder ackRows = new LongAdder();
     private final Map<Integer, Cursor> cursors = new HashMap<>();
     private final Set<Integer> blockedSweeps = new HashSet<>();
     private final AtomicBoolean wakeScheduled = new AtomicBoolean();
@@ -145,6 +147,8 @@ public final class OrderEventRelay implements DisposableBean {
             FunctionCounter.builder("mall.order.outbox.combined.rounds", mixedRounds, LongAdder::sum).register(registry);
             FunctionCounter.builder("mall.order.outbox.combined.groups", mixedGroups, LongAdder::sum).register(registry);
             FunctionCounter.builder("mall.order.outbox.combined.rows", mixedRows, LongAdder::sum).register(registry);
+            FunctionCounter.builder("mall.order.outbox.ack.batches", ackBatches, LongAdder::sum).register(registry);
+            FunctionCounter.builder("mall.order.outbox.ack.rows", ackRows, LongAdder::sum).register(registry);
         }
     }
 
@@ -251,19 +255,28 @@ public final class OrderEventRelay implements DisposableBean {
         if (combinedAck && canCombine(acknowledgments)) {
             acknowledgeTogether(acknowledgments);
         } else if (!acknowledgments.isEmpty()) {
-            transactions.executeWithoutResult(status -> {
+            Integer written = transactions.execute(status -> {
+                int updated = 0;
                 for (var ack : acknowledgments) {
                     List<SeckillOrder> target = skipLocked
                             ? orders.lockAcknowledgeableEvents(ack.flag(), ack.rows())
                             : ack.rows();
                     if (target != null && !target.isEmpty()) {
-                        orders.acknowledgeEvents(ack.flag(), target);
+                        int rows = orders.acknowledgeEvents(ack.flag(), target);
+                        if (rows > 0) {
+                            updated += rows;
+                        }
                     }
                     if (target == null || target.size() < ack.rows().size()) {
                         blockedSweeps.add(ack.flags());
                     }
                 }
+                return updated;
             });
+            if (written != null && written > 0) {
+                ackBatches.increment();
+                ackRows.add(written);
+            }
         }
         var next = new ArrayList<Integer>(scanning.size());
         for (int flags : scanning) {
@@ -338,6 +351,10 @@ public final class OrderEventRelay implements DisposableBean {
         mixedRounds.increment();
         mixedGroups.add(groups.size());
         mixedRows.add(written.size());
+        if (!written.isEmpty()) {
+            ackBatches.increment();
+            ackRows.add(written.size());
+        }
     }
 
     private List<SeckillOrder> nextPage(int flags) {
