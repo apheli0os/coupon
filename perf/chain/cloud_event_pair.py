@@ -9,7 +9,7 @@ import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
+    ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -24,17 +24,21 @@ PROFILES = {
     CPU_SAMPLE: ('baseline',),
     COUPON_FETCH[0]: ('baseline', 'long'),
     COUPON_FETCH[1]: ('long', 'baseline'),
+    DEBIT_PAIRS[0]: ('baseline', 'guarded'),
+    DEBIT_PAIRS[1]: ('guarded', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
 JIT_CONDITIONING = (('primer', 5, 20),) * 4 + (('primer', 10, 30),)
-OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH, *DEBIT_PAIRS)
 COUPON_GROUPS = dict(claim='coupon-claim-consumer-group', issue='coupon-issue-v2-group', paid='coupon-order-paid-group')
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
 
 
 def probe_rates(suite):
+    if suite in DEBIT_PAIRS:
+        return (*PROBES, 40, 80)
     return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH) else PROBES
 
 
@@ -51,6 +55,26 @@ def coupon_polls(payload):
 
 def coupon_activity(delta):
     return cloud_background.activity(delta, (*COUPON_GROUPS, 'wallet'), 2)
+
+
+def debit_evidence(row, guarded):
+    paid = row['verified_payments']
+    expected, other = ('guarded', 'locked') if guarded else ('locked', 'guarded')
+    timers = row['timers']['order']
+    prefix = 'mall_order_payment_capture_single_duration:'
+    actual = timers.get(prefix + expected) or {}
+    opposite = timers.get(prefix + other) or {}
+    groups = row['capture_groups']
+    delta = row['delta']
+    require(groups[expected]['launched'] == row['launched'] and groups[other]['launched'] == 0
+            and opposite.get('count', 0) == 0, 'Mixed payment strategies in one arm')
+    if paid == row['planned']:
+        require(groups[expected]['posted'] == actual.get('count') == paid
+                and delta['guarded_committed'] == (paid if guarded else 0)
+                and delta['guarded_rechecked'] == 0, 'Unverified payment execution path')
+    return dict(strategy=expected, duration=actual, committed=delta['guarded_committed'],
+                rechecked=delta['guarded_rechecked'], order_selects=row['sql_statements'].get(
+                    'mall_order:SELECT:seckill_order', {}).get('count'))
 
 
 def assert_compilation_profile(flags, tiered):
@@ -90,6 +114,10 @@ def validate_arms(control, trial):
         for arm in (control, trial):
             require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
                     and arm.get('reuse_created') == (arm['batch_profile'] == 'reuse'), 'Unexpected checkout treatment')
+    if suite in DEBIT_PAIRS:
+        for arm, percent in ((control, 0), (trial, 100)):
+            require(arm.get('guarded_capture_percent') == percent and arm.get('coupon_flags') == coupon_fetch_flags(True),
+                    'Changed debit or coupon settings')
     if suite in COUPON_FETCH:
         for arm, extended in ((control, False), (trial, True)):
             require(arm.get('coupon_flags') == coupon_fetch_flags(extended), 'Unexpected coupon consumer flags')
@@ -154,6 +182,10 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in DEBIT_PAIRS:
+                evidence = debit_evidence(row, data['batch_profile'] == 'guarded')
+                require(row.get('debit_path') == evidence and (evidence['order_selects'] or 0) >= row['paid'],
+                        'Unverified payment read count')
             if data['experiment'] in COUPON_FETCH:
                 require(row.get('coupon_fetches') == coupon_activity(row['delta'])
                         and all(group['fetch'] > 0 for group in row['coupon_fetches'].values()),
@@ -228,6 +260,9 @@ class EventTrial(WalletCapacityCheckout):
             self.data.update(sample_scope='middle-probe-window', recording_complete=False)
         if suite in COUPON_FETCH:
             self.data['coupon_flags'] = coupon_fetch_flags(profile == 'long')
+        if suite in DEBIT_PAIRS:
+            self.data.update(coupon_flags=coupon_fetch_flags(True),
+                             guarded_capture_percent=100 if profile == 'guarded' else 0)
         if suite == JIT_PAIR and profile == 'tiered':
             self.compilation = []
             self.data['application_compilation_flags'] = self.compilation
@@ -255,7 +290,7 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
-        if self.experiment in COUPON_FETCH and service == 'coupon':
+        if self.experiment in (*COUPON_FETCH, *DEBIT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
@@ -336,6 +371,8 @@ class EventTrial(WalletCapacityCheckout):
         for row in self.data['stages']:
             if self.experiment in COUPON_FETCH:
                 row['coupon_fetches'] = coupon_activity(row['delta'])
+            if self.experiment in DEBIT_PAIRS:
+                row['debit_path'] = debit_evidence(row, self.arm == 'guarded')
             row['sales_links'] = cloud_paths.verify_sales_links(
                 self.sql, row, row['final_counts']['orders'], row['verified_payments'])
             if self.experiment in OBSERVED_PAIRS:

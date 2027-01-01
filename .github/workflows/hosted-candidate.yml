@@ -71,12 +71,16 @@ jobs:
                      for r in runs for t in r.findall('testcase')):
               raise SystemExit('Required Redis grant recovery integration test did not run')
           order_reports = Path('mall-order-service/target/failsafe-reports')
-          expected = {'outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent',
+          expected = {'guardedCaptureRechecksDatabaseTimeAfterWaitingForTheOrderLock',
+                      'guardedCaptureRejectsExistingChargeConflictAndKeepsOriginalEvidence',
+                      'versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed',
+                      'payConfirmedSucceedsForNoCouponAndCouponAndRejectsMismatchAndRefundedCounterexample',
+                      'outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent',
                       'outboxCreatedAckProcessLossReplaysSafelyWithoutDuplicateDatabaseUpdate'}
           observed = {case.get('name').split('(')[0] for path in order_reports.glob('TEST-*.xml')
                       for case in ET.parse(path).getroot().findall('testcase') if case.find('skipped') is None}
           if not expected <= observed:
-              raise SystemExit('Required order relay integration tests did not run')
+              raise SystemExit('Required checkout and order relay integration tests did not run')
           PY
   issuance-models:
     if: github.event.repository.visibility == 'public'

@@ -23,6 +23,43 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_debit_pair_uses_one_strategy_and_unchanged_coupon_flags(self):
+        first, reverse = pair.DEBIT_PAIRS
+        self.assertEqual(('baseline', 'guarded'), pair.PROFILES[first])
+        self.assertEqual(('guarded', 'baseline'), pair.PROFILES[reverse])
+        for suite in pair.DEBIT_PAIRS:
+            for profile in pair.PROFILES[suite]:
+                def init(trial, stack):
+                    trial.data = {}
+                with patch.object(pair.WalletCapacityCheckout, '__init__', init):
+                    trial = pair.EventTrial(None, profile, suite)
+                self.assertEqual(100 if profile == 'guarded' else 0, trial.data['guarded_capture_percent'])
+                self.assertFalse(trial.data['early_intake'] or trial.data['reuse_created'])
+                self.assertEqual([10, 20, 40, 80], [s[1] for s in trial.schedule() if s[0] == 'probe'])
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    self.assertEqual(pair.coupon_fetch_flags(True), trial.service_options('coupon', 'coupon', 23182))
+
+    def test_debit_evidence_rejects_missing_commits_rechecks_and_mixed_strategies(self):
+        for guarded in (False, True):
+            expected, other = ('guarded', 'locked') if guarded else ('locked', 'guarded')
+            committed = 5 if guarded else 0
+            timer = 'mall_order_payment_capture_single_duration:'
+            row = dict(verified_payments=5, planned=5, launched=5, sql_statements={'mall_order:SELECT:seckill_order': dict(count=23)},
+                       capture_groups={expected: dict(launched=5, posted=5), other: dict(launched=0, posted=0)},
+                       delta=dict(guarded_committed=committed, guarded_rechecked=0),
+                       timers=dict(order={timer + expected: dict(count=5)}))
+            self.assertEqual(23, pair.debit_evidence(row, guarded)['order_selects'])
+            for bad in (row | dict(delta=dict(guarded_committed=committed + 1, guarded_rechecked=0)),
+                        row | dict(delta=dict(guarded_committed=committed, guarded_rechecked=1)),
+                        row | dict(timers=dict(order={})),
+                        row | dict(timers=dict(order={timer + other: dict(count=5)}))):
+                with self.assertRaises(RuntimeError):
+                    pair.debit_evidence(bad, guarded)
+            partial = row | dict(verified_payments=4)
+            self.assertEqual(expected, pair.debit_evidence(partial, guarded)['strategy'])
+            with self.assertRaises(RuntimeError):
+                pair.debit_evidence(partial, not guarded)
+
     def test_coupon_fetch_trial_changes_only_coupon_defaults_in_opposite_orders(self):
         first, second = pair.COUPON_FETCH
         self.assertEqual(('baseline', 'long'), pair.PROFILES[first])
@@ -116,6 +153,8 @@ class EventComparisonTest(unittest.TestCase):
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 self.assertEqual(['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()], gateway)
                 expected = (10, 20) if suite == pair.CREATED_PAIR else (10, 20, 40)
+                if suite in pair.DEBIT_PAIRS:
+                    expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
 
     def test_jit_uses_matching_conditioning_and_reads_actual_application_arguments(self):
