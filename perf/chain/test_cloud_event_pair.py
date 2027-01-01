@@ -179,6 +179,8 @@ class EventComparisonTest(unittest.TestCase):
                               early_intake=arm == 'early', reuse_created=arm == 'reuse')
                 if suite in pair.COMPAT_PAIRS:
                     t.data['compatibility_workers'] = 1 if arm == 'compact' else 8
+                if suite in pair.ASSIST_PAIRS:
+                    t.data['assist_enabled'] = arm == 'assist'
                 with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
                     order = t.service_options('order', 'order', 23183)
                     gateway = t.service_options('gateway', 'gateway', 23180)
@@ -187,6 +189,12 @@ class EventComparisonTest(unittest.TestCase):
                 expected_order = cloud_background.settings(True)
                 if suite in pair.COMPAT_PAIRS:
                     expected_order.append('--mall.order.kafka.compatibility-workers=' + ('1' if arm == 'compact' else '8'))
+                if suite in pair.ASSIST_PAIRS:
+                    flag = str(arm == 'assist').lower()
+                    expected_order.extend(['--mall.order.payment.capture-batches=' + flag,
+                                           '--mall.order.payment.guarded-batches=' + flag,
+                                           '--mall.order.payment.capture-workers=' + ('2' if arm == 'assist' else '1'),
+                                           '--mall.order.payment.capture-assist=' + flag])
                 self.assertEqual(expected_order, order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 expected_flags = ['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()]
@@ -197,6 +205,26 @@ class EventComparisonTest(unittest.TestCase):
                 if suite in pair.PAYMENT_PAIRS:
                     expected = (*expected, 80)
                 self.assertEqual(expected, pair.probe_rates(suite))
+
+    def test_live_capture_requires_guarded_payments_and_distinguishes_unacknowledged_debits(self):
+        delta = dict(capture_batches=2, capture_batched=32, capture_singles=1, capture_fallback=0,
+                     capture_queue_capacity=0, capture_queue_timeout=0, capture_queue_interrupted=0,
+                     capture_bypass=0, capture_queued=33, capture_failures=0, guarded_committed=33, assist_starts=1)
+        row = dict(assist_trial=True, launched=40, planned=40, requests=dict(pay=34), verified_payments=33,
+                   captured=32, delta=delta, capture_groups=dict(guarded=dict(launched=40), locked=dict(launched=0)),
+                   timers=dict(order={'mall_order_payment_capture_queue': dict(count=33, mean_ms=2)}))
+        self.assertEqual(1, pair.live_capture(row, True)['assist']['starts'])
+        self.assertEqual(32, pair.live_capture(row, True)['queue']['batched'])
+        with self.assertRaises(RuntimeError):
+            pair.live_capture(row, False)
+        for bad in (dict(verified_payments=31), dict(requests=dict(pay=30)), dict(timers=dict(order={})),
+                    dict(delta=delta | dict(guarded_committed=32)), dict(delta=delta | dict(assist_starts=34))):
+            with self.assertRaises(RuntimeError):
+                pair.live_capture(row | bad, True)
+        control = delta | dict(capture_batches=0, capture_batched=0, capture_singles=33, capture_queued=0, assist_starts=0)
+        self.assertFalse(pair.live_capture(row | dict(delta=control, timers=dict(order={})), False)['queue']['path_exercised'])
+        busy = row | dict(delta=delta | dict(capture_bypass=2, capture_queue_timeout=2))
+        self.assertIn('capture_bypass_over_5pct', pair.stage_stop_reasons(busy))
 
     def test_only_brokers_can_share_the_existing_driver_cpu(self):
         trial = pair.EventTrial.__new__(pair.EventTrial)

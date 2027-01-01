@@ -5,12 +5,13 @@ from contextlib import ExitStack
 
 import cloud_background
 import cloud_checkout as lab
+import cloud_component
 import cloud_paths
 import cloud_profile
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
+    ACK_PAIR, ASSIST_PAIRS, COMPAT_PAIRS, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
     HOLD_PAIRS, IDLE_PAIR, INDEX_PAIRS, INTAKE_PAIR, JIT_PAIR, PAYMENT_PAIRS, SHARE_PAIRS, SUBMIT_PAIRS, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
@@ -40,6 +41,8 @@ PROFILES = {
     SHARE_PAIRS[1]: ('shared', 'baseline'),
     COMPAT_PAIRS[0]: ('baseline', 'compact'),
     COMPAT_PAIRS[1]: ('compact', 'baseline'),
+    ASSIST_PAIRS[0]: ('baseline', 'assist'),
+    ASSIST_PAIRS[1]: ('assist', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
@@ -118,6 +121,27 @@ def submit_evidence(row, local):
     return result
 
 
+def capture_options(enabled):
+    state = str(enabled).lower()
+    return ['--mall.order.payment.capture-batches=' + state,
+            '--mall.order.payment.guarded-batches=' + state,
+            '--mall.order.payment.capture-workers=' + ('2' if enabled else '1'),
+            '--mall.order.payment.capture-assist=' + state]
+
+
+def live_capture(row, enabled):
+    groups, posted = row['capture_groups'], row['verified_payments']
+    require(row['assist_trial'] and groups['guarded']['launched'] == row['launched']
+            and groups['locked']['launched'] == 0 and row['captured'] <= posted <= row['requests'].get('pay', 0),
+            'Unexpected receipt cohort')
+    sample = dict(row, timers=row['timers']['order'], posted=posted, unknown_confirmed=posted - row['captured'])
+    evidence = cloud_component.capture_evidence(sample, 2 if enabled else 0)
+    assist = cloud_component.assist_evidence(dict(sample, capture_evidence=evidence), enabled)
+    return dict(queue=evidence, assist=assist, payment_attempts=row['requests'].get('pay', 0),
+                observed_capture=row['captured'], posted=posted,
+                queue_ms=sample['timers'].get('mall_order_payment_capture_queue', {}).get('mean_ms'))
+
+
 def debit_evidence(row, guarded):
     paid = row['verified_payments']
     expected, other = ('guarded', 'locked') if guarded else ('locked', 'guarded')
@@ -188,9 +212,12 @@ def validate_arms(control, trial):
             require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
                     and arm.get('reuse_created') == (arm['batch_profile'] == 'reuse'), 'Unexpected checkout treatment')
     if suite in PAYMENT_PAIRS:
-        for arm, percent in ((control, 0), (trial, 100 if suite in DEBIT_PAIRS else 0)):
+        for arm in (control, trial):
+            percent = 100 if suite in ASSIST_PAIRS or arm['batch_profile'] == 'guarded' else 0
             require(arm.get('guarded_capture_percent') == percent and arm.get('coupon_flags') == coupon_fetch_flags(True),
                     'Changed debit or coupon settings')
+            if suite in ASSIST_PAIRS:
+                require(arm.get('assist_enabled') == (arm['batch_profile'] == 'assist'), 'Changed receipt batch mode')
             if suite in HOLD_PAIRS:
                 require(arm.get('hold_recovery') == (arm['batch_profile'] == 'hold'), 'Changed payment recovery mode')
             if suite in SUBMIT_PAIRS:
@@ -272,6 +299,8 @@ def paired_rates(control, trial):
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
+            if data['experiment'] in ASSIST_PAIRS:
+                require(row.get('live_capture') == live_capture(row, data['assist_enabled']), 'Invalid live capture evidence')
             if data['experiment'] in INDEX_PAIRS:
                 require(row.get('wallet_index') == index_evidence(row, data['omit_eviction']), 'Invalid wallet evidence')
             if data['experiment'] in SUBMIT_PAIRS:
@@ -360,6 +389,8 @@ class EventTrial(WalletCapacityCheckout):
         if suite in PAYMENT_PAIRS:
             self.data.update(coupon_flags=coupon_fetch_flags(True),
                              guarded_capture_percent=100 if profile == 'guarded' else 0)
+        if suite in ASSIST_PAIRS:
+            self.data.update(guarded_capture_percent=100, assist_enabled=profile == 'assist')
         if suite in HOLD_PAIRS:
             self.data['hold_recovery'] = profile == 'hold'
         if suite in SUBMIT_PAIRS:
@@ -408,6 +439,8 @@ class EventTrial(WalletCapacityCheckout):
             options.extend(self.data['background_order_flags'])
             if self.experiment in COMPAT_PAIRS:
                 options.append('--mall.order.kafka.compatibility-workers=' + str(self.data['compatibility_workers']))
+            if self.experiment in ASSIST_PAIRS:
+                options.extend(capture_options(self.data['assist_enabled']))
         if self.experiment in (*FETCH_PAIRS, *PAYMENT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
             if self.experiment in INDEX_PAIRS:
@@ -461,6 +494,13 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_order_counters(self, payload):
         values = super().observed_order_counters(payload)
+        if self.experiment in ASSIST_PAIRS:
+            enabled = self.data['assist_enabled']
+            require(lab.value(payload, 'mall_order_payment_capture_assist_enabled') == int(enabled)
+                    and lab.value(payload, 'mall_order_payment_capture_guarded_batch_limit') == 16,
+                    'Unverified live assist setting')
+            values.update(cloud_paths.capture_counters(payload, enabled, workers=2 if enabled else 1, observe_queue=True))
+            values['assist_starts'] = counter(payload, 'mall_order_payment_capture_assist_starts')
         if self.experiment in SUBMIT_PAIRS:
             for scope in ('redis', 'local'):
                 values['submit_' + scope] = counter(payload, 'mall_submit_inflight_admitted', f'scope="{scope}"')
@@ -511,6 +551,8 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
+            if self.experiment in ASSIST_PAIRS:
+                row['live_capture'] = live_capture(row, self.data['assist_enabled'])
             if self.experiment in INDEX_PAIRS:
                 row['wallet_index'] = index_evidence(row, self.data['omit_eviction'])
             if self.experiment in SUBMIT_PAIRS:
@@ -553,6 +595,8 @@ class EventTrial(WalletCapacityCheckout):
         if self.idle_pair:
             self.fetch_times.clear()
         row = super().measure(index, kind, rate, seconds)
+        if self.experiment in ASSIST_PAIRS:
+            row['assist_trial'] = True
         row['batch_enabled'] = self.enabled
         row['event_counts'] = event_counts(row)
         if self.idle_pair:

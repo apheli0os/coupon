@@ -28,7 +28,8 @@ SUBMIT_PAIRS = ('component-event-submit', 'component-event-submit-reverse')
 INDEX_PAIRS = ('component-event-index', 'component-event-index-reverse')
 SHARE_PAIRS = ('component-event-share', 'component-event-share-reverse')
 COMPAT_PAIRS = ('component-event-compat', 'component-event-compat-reverse')
-PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS)
+ASSIST_PAIRS = ('component-event-assist', 'component-event-assist-reverse')
+PAYMENT_PAIRS = (*DEBIT_PAIRS, *HOLD_PAIRS, *SUBMIT_PAIRS, *INDEX_PAIRS, *SHARE_PAIRS, *COMPAT_PAIRS, *ASSIST_PAIRS)
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -48,7 +49,7 @@ def resolve_batch_profile():
 
 def batch_profile_options(profile, service):
     require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered', 'long', 'guarded', 'hold',
-                        'local', 'omit', 'shared', 'compact'),
+                        'local', 'omit', 'shared', 'compact', 'assist'),
             'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
@@ -147,6 +148,12 @@ def stage_stop_reasons(row):
         reasons.append('order_overdue')
     if cost.has_gateway_rejections(row) or has_backlog_blocks(row):
         reasons.append('gateway_overload')
+    if row.get('assist_trial'):
+        delta = row['delta']
+        if delta['capture_queue_interrupted'] or delta['capture_failures']:
+            reasons.append('capture_queue_failure')
+        if delta['capture_bypass'] * 20 > delta['capture_queued']:
+            reasons.append('capture_bypass_over_5pct')
     if row.get('kind') == 'probe':
         if (row.get('steady') or {}).get('eligible') is not True:
             reasons.append('steady_ineligible')
