@@ -58,8 +58,9 @@ Read ==
 Cancel ==
     /\ phase \in {"waiting", "extended", "lookup", "recheck"} /\ phase' = "done" /\ extended' = FALSE
     /\ UNCHANGED <<ownerRead, captured, committed, notified, released, current, answer, reads, rechecked>>
+Finished == phase = "done" /\ UNCHANGED vars
 Next ==
-    (Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k)))
+    Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k)) \/ Finished
 Spec == Init /\ [][Next]_vars /\ WF_vars(Register) /\ WF_vars(Timeout) /\ WF_vars(Read)
 ExtensionBound ==
     /\ (extended => phase \in {"waiting", "extended"})
