@@ -333,13 +333,11 @@ class WalletCapacityCheckoutTest(unittest.TestCase):
         runner = cap.WalletCapacityCheckout.__new__(cap.WalletCapacityCheckout)
         runner.data = dict(experiment=cap.CAPACITY, payment_priority='enforce', sales_policy='observe')
         runner.ports = dict(order=23183)
-        runner.service_ticks = Mock(side_effect=[
-            dict(gateway=10, coupon=20, seckill=30, order=40),
-            dict(gateway=25, coupon=35, seckill=50, order=90),
-        ])
-        with patch.object(cap.lab.Runner, 'run_driver', return_value=dict(scope='journey')), \
-                patch.object(cap.time, 'monotonic', side_effect=[100.0, 130.5]), \
-                patch('os.sysconf', return_value=100, create=True):
+        measured = dict(scope='journey')
+        cap.lab.record_service_cost(measured,
+                                    dict(gateway=10, coupon=20, seckill=30, order=40),
+                                    dict(gateway=25, coupon=35, seckill=50, order=90), 100, 30.5)
+        with patch.object(cap.lab.Runner, 'run_driver', return_value=measured):
             result = runner.run_driver(510000000, 10, 30)
             self.assertEqual(dict(gateway=150.0, coupon=150.0, seckill=200.0, order=500.0), result['service_cpu_ms'])
             self.assertEqual(30.5, result['measured_seconds'])

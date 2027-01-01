@@ -206,6 +206,11 @@ def layout_buckets(mode, lanes):
     return buckets
 
 
+def record_service_cost(result, before, after, clk, elapsed):
+    result['service_cpu_ms'] = {k: 1000 * (ticks - before[k]) / clk for k, ticks in after.items()}
+    result['measured_seconds'] = elapsed
+
+
 def activity_buckets(mode, lanes, redis_issuance=False):
     if redis_issuance:
         require(mode == 'smoke' and lanes in (1, 4, 8), 'Inconsistent Redis wallet layout')
@@ -1126,10 +1131,9 @@ class Runner:
         clk = os.sysconf('SC_CLK_TCK')
         result['mean_service_cores'] = {k: round((t - service_start[k]) / clk / elapsed, 3)
                                         for k, t in end_services.items()}
-        if self.data.get('experiment') == 'component-wallet-cost':
-            result['service_cpu_ms'] = {k: 1000 * (t - service_start[k]) / clk
-                                        for k, t in end_services.items()}
-            result['measured_seconds'] = elapsed
+        if self.data.get('experiment') in ('component-wallet-cost', 'component-wallet-capacity',
+                                           'component-event-batch', 'component-event-ack'):
+            record_service_cost(result, service_start, end_services, clk, elapsed)
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():
             current = end_compilers[service]

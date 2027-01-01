@@ -27,6 +27,8 @@ from cloud_checkout import require
 
 
 SUITE = 'component-activity-collision'
+REVERSE_SUITE = 'component-activity-reverse'
+SUITES = (SUITE, REVERSE_SUITE)
 DRIVER = 'perf/chain/cloud-collision.cjs'
 LAG_PROBE_SOURCE = 'perf/chain/CollisionLagProbe.java'
 LANES = 4
@@ -40,11 +42,27 @@ ALLOWED_TOTALS = (1, 20, 200, 400, 800)
 MAX_DRAFTS_PER_TIER = 36
 INITIAL_POOL_BATCH = 12
 FOLLOWUP_POOL_BATCH = 6
+MAX_DRAFTS_PER_SIX_ROUND = 64
+INITIAL_SIX_POOL_BATCH = 32
+FOLLOWUP_SIX_POOL_BATCH = 8
 WARMUP_PAIR = (5, 4)
 TIERS = (
     (10, 20, ('overlap', 'complementary')),
     (20, 20, ('complementary', 'overlap')),
     (40, 20, ('overlap', 'complementary')),
+)
+REVERSE_DUAL_TIERS = (
+    (10, 20, ('complementary', 'overlap')),
+    (20, 20, ('overlap', 'complementary')),
+    (40, 20, ('complementary', 'overlap')),
+)
+SIX_RATE = 10
+SIX_SECONDS = 20
+SIX_ACTIVITY_COUNT = 6
+SIX_ARMS = ('skewed_5_1', 'balanced_3_3')
+SIX_ROUNDS = (
+    (1, ('skewed_5_1', 'balanced_3_3')),
+    (2, ('balanced_3_3', 'skewed_5_1')),
 )
 ARMS = ('overlap', 'complementary')
 MAX_START_SKEW_MS = 250.0
@@ -63,8 +81,9 @@ def valid_first(first):
 
 def require_mode():
     lab.check_host()
+    suite = os.getenv('SUITE')
     require(
-        os.getenv('SUITE') == SUITE
+        suite in SUITES
         and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
         and os.getenv('CHECKOUT_SECOND_STACK') == 'false'
         and not lab.SECOND_STACK
@@ -73,6 +92,7 @@ def require_mode():
         and not os.getenv('CHECKOUT_ROUTE'),
         'Activity collision experiment requires an isolated single-stack hosted run',
     )
+    return suite
 
 
 def draft_partitions(activity_id):
@@ -123,6 +143,40 @@ def select_pair_quad(pool):
     return None
 
 
+def select_six_pair(pool):
+    buckets = {base: [] for base in range(TOPIC_PARTITIONS)}
+    seen_activities = set()
+    seen_firsts = set()
+    for draft in pool:
+        activity = draft['activity']
+        first = draft['first']
+        require(activity not in seen_activities and first not in seen_firsts,
+                'Duplicate activity or buyer cohort in six-activity pool')
+        seen_activities.add(activity)
+        seen_firsts.add(first)
+        base = draft['base_partition']
+        require(type(base) is int and 0 <= base < TOPIC_PARTITIONS, 'Invalid draft base partition')
+        buckets[base].append(draft)
+    half = TOPIC_PARTITIONS // 2
+    for prefer_same in (True, False):
+        for heavy in range(TOPIC_PARTITIONS):
+            light = (heavy + half) % TOPIC_PARTITIONS
+            if len(buckets[heavy]) < 5 or len(buckets[light]) < 1:
+                continue
+            skewed = buckets[heavy][:5] + buckets[light][:1]
+            remaining = {
+                k: (buckets[k][5:] if k == heavy else buckets[k][1:] if k == light else buckets[k])
+                for k in range(TOPIC_PARTITIONS)
+            }
+            candidates = [heavy % half] if prefer_same else [c for c in range(half) if c != heavy % half]
+            for base_low in candidates:
+                base_high = base_low + half
+                if len(remaining[base_low]) >= 3 and len(remaining[base_high]) >= 3:
+                    balanced = remaining[base_low][:3] + remaining[base_high][:3]
+                    return dict(skewed_5_1=skewed, balanced_3_3=balanced)
+    return None
+
+
 def pair_geometry(arm, drafts):
     require(len(drafts) == 2 and drafts[0]['activity'] != drafts[1]['activity']
             and drafts[0]['first'] != drafts[1]['first'],
@@ -148,6 +202,50 @@ def pair_geometry(arm, drafts):
     )
 
 
+def six_geometry(arm, drafts):
+    require(arm in SIX_ARMS and len(drafts) == SIX_ACTIVITY_COUNT,
+            'Six-activity arm requires six drafts')
+    activities = [d['activity'] for d in drafts]
+    firsts = [d['first'] for d in drafts]
+    require(len(set(activities)) == SIX_ACTIVITY_COUNT and len(set(firsts)) == SIX_ACTIVITY_COUNT,
+            'Six-activity arm requires six distinct activities and buyer cohorts')
+    bases = [d['base_partition'] for d in drafts]
+    base_counts = collections.Counter(bases)
+    require(len(base_counts) == 2, 'Six-activity arm must use exactly two complementary base partitions')
+    ordered_bases = sorted(base_counts, key=lambda b: (-base_counts[b], b))
+    first_base, second_base = ordered_bases[0], ordered_bases[1]
+    distance = (second_base - first_base) % TOPIC_PARTITIONS
+    require(distance == TOPIC_PARTITIONS // 2, 'Six-activity bases must differ by four partitions')
+    counts = sorted(base_counts.values(), reverse=True)
+    expected_counts = [5, 1] if arm == 'skewed_5_1' else [3, 3]
+    require(counts == expected_counts, f'Six-activity arm {arm} requires {expected_counts} base multiplicity')
+    multiplicity = {p: sum(1 for d in drafts if p in d['partitions']) for p in range(TOPIC_PARTITIONS)}
+    union = sorted(p for p, count in multiplicity.items() if count > 0)
+    require(union == list(range(TOPIC_PARTITIONS))
+            and max(multiplicity.values()) == expected_counts[0]
+            and min(multiplicity.values()) == expected_counts[1],
+            'Six-activity partition multiplicity diverged from expected geometry')
+    return dict(
+        arm=arm,
+        activity_count=SIX_ACTIVITY_COUNT,
+        bases=bases,
+        base_pair=[first_base, second_base],
+        base_counts={str(first_base): base_counts[first_base], str(second_base): base_counts[second_base]},
+        base_distance=distance,
+        expected_partitions=union,
+        expected_partition_count=len(union),
+        partition_multiplicity={str(p): multiplicity[p] for p in range(TOPIC_PARTITIONS)},
+        max_partition_multiplicity=expected_counts[0],
+        min_partition_multiplicity=expected_counts[1],
+    )
+
+
+def group_geometry(arm, drafts):
+    if arm in SIX_ARMS:
+        return six_geometry(arm, drafts)
+    return pair_geometry(arm, drafts)
+
+
 def validate_latency_summary(latency, completed):
     require(isinstance(latency, dict), 'Missing latency distribution')
     for phase in ('visible', 'pay'):
@@ -167,12 +265,20 @@ def validate_latency_summary(latency, completed):
 
 
 def validate_run_payload(payload, drafts, rate, seconds):
+    expected_count = len(drafts)
+    require(expected_count in (2, SIX_ACTIVITY_COUNT), 'Collision run supports only 2 or 6 activities')
+    if expected_count == SIX_ACTIVITY_COUNT:
+        require((rate, seconds) == (SIX_RATE, SIX_SECONDS), 'Six-activity run is restricted to 10/s for 20s')
     require(rate in ALLOWED_RATES and seconds in ALLOWED_SECONDS and rate * seconds in ALLOWED_TOTALS,
             'Unsupported collision workload shape')
-    require(isinstance(payload, dict) and isinstance(payload.get('rows'), list) and len(payload['rows']) == 2,
-            'Collision run requires two activity rows')
+    require(len({d['activity'] for d in drafts}) == expected_count
+            and len({d['first'] for d in drafts}) == expected_count,
+            'Duplicate activity or buyer cohort in run drafts')
+    require(isinstance(payload, dict) and isinstance(payload.get('rows'), list)
+            and len(payload['rows']) == expected_count,
+            f'Collision run requires {expected_count} activity rows')
     skew = payload.get('start_skew_ms')
-    require(is_finite_number(skew) and skew >= 0, 'Invalid dual-activity start skew')
+    require(is_finite_number(skew) and skew >= 0, 'Invalid multi-activity start skew')
     clocks = []
     for row, draft in zip(payload['rows'], drafts):
         require(isinstance(row, dict)
@@ -192,8 +298,8 @@ def validate_run_payload(payload, drafts, rate, seconds):
                 'Invalid activity clock window')
         clocks.append(clock)
         validate_latency_summary(row.get('latency_ms'), row['completed'])
-    overlap_ms = min(clocks[0][1], clocks[1][1]) - max(clocks[0][0], clocks[1][0])
-    span_ms = max(clocks[0][1], clocks[1][1]) - min(clocks[0][0], clocks[1][0])
+    overlap_ms = min(clock[1] for clock in clocks) - max(clock[0] for clock in clocks)
+    span_ms = max(clock[1] for clock in clocks) - min(clock[0] for clock in clocks)
     require(overlap_ms > 0 and span_ms > 0, 'Activities did not overlap in execution time')
     return dict(
         start_skew_ms=round(float(skew), 3),
@@ -378,8 +484,41 @@ def service_cpu_busy_pct(busy, servers):
     return round(sum(cores) / len(cores), 2)
 
 
+def geometry_valid(stage):
+    rows = stage.get('rows') or []
+    arm = stage.get('arm')
+    geom = stage.get('geometry') or {}
+    expected_count = SIX_ACTIVITY_COUNT if arm in SIX_ARMS else 2
+    if (len(rows) != expected_count
+            or len({r['activity'] for r in rows}) != expected_count
+            or len({r['first'] for r in rows}) != expected_count):
+        return False
+    bases = geom.get('bases')
+    if not isinstance(bases, list) or len(bases) != expected_count:
+        return False
+    if arm == 'overlap':
+        return (geom.get('base_distance') == 0 and geom.get('expected_partition_count') == LANES
+                and len(set(bases)) == 1)
+    if arm == 'complementary':
+        return (geom.get('base_distance') == TOPIC_PARTITIONS // 2
+                and geom.get('expected_partition_count') == TOPIC_PARTITIONS
+                and (bases[1] - bases[0]) % TOPIC_PARTITIONS == TOPIC_PARTITIONS // 2)
+    if arm in SIX_ARMS:
+        counts = collections.Counter(bases)
+        if len(counts) != 2:
+            return False
+        ordered = sorted(counts, key=lambda b: (-counts[b], b))
+        expected = [5, 1] if arm == 'skewed_5_1' else [3, 3]
+        return ((ordered[1] - ordered[0]) % TOPIC_PARTITIONS == TOPIC_PARTITIONS // 2
+                and sorted(counts.values(), reverse=True) == expected
+                and geom.get('expected_partition_count') == TOPIC_PARTITIONS)
+    return True
+
+
 def arm_stop_reasons(stage, servers):
     reasons = []
+    if not geometry_valid(stage):
+        reasons.append('invalid_geometry_or_duplicate_activity')
     for row in stage['rows']:
         if row['status'] != 'completed':
             reasons.append('incomplete_orders')
@@ -426,7 +565,7 @@ def arm_summary(stage):
     totals = stage['totals']
     lag = stage['lag']
     service_cores = stage['service_cores']
-    return dict(
+    summary = dict(
         arm=stage['arm'],
         clean=stage['clean'],
         stop_reasons=stage['stop_reasons'],
@@ -464,6 +603,89 @@ def arm_summary(stage):
         service_cores=service_cores,
         service_cpu_busy_pct=stage['service_cpu_busy_pct'],
     )
+    if stage['arm'] in SIX_ARMS:
+        summary.update(
+            round=stage.get('round'),
+            activity_count=len(stage['rows']),
+            base_pair=stage['geometry'].get('base_pair'),
+            base_counts=stage['geometry'].get('base_counts'),
+            max_partition_multiplicity=stage['geometry'].get('max_partition_multiplicity'),
+            min_partition_multiplicity=stage['geometry'].get('min_partition_multiplicity'),
+        )
+    return summary
+
+
+def arm_delta(reference, treatment):
+    delta = dict(
+        actual_partition_count=treatment['actual_partition_count'] - reference['actual_partition_count'],
+        client_failure_total=treatment['client_failure_total'] - reference['client_failure_total'],
+        seckill_backlog_rejected=treatment['seckill_backlog_rejected'] - reference['seckill_backlog_rejected'],
+    )
+    for key in ('busiest_partition_peak_lag', 'busiest_partition_growth_per_s',
+                'combined_paid_tps', 'max_visible_p99_ms', 'max_pay_p99_ms'):
+        if is_finite_number(treatment.get(key)) and is_finite_number(reference.get(key)):
+            diff = treatment[key] - reference[key]
+            delta[key] = diff if key == 'busiest_partition_peak_lag' else round(diff, 3)
+        else:
+            delta[key] = None
+    if (is_finite_number(treatment['service_cores'].get('total'))
+            and is_finite_number(reference['service_cores'].get('total'))):
+        delta['service_cores_total'] = round(
+            treatment['service_cores']['total'] - reference['service_cores']['total'], 3)
+    else:
+        delta['service_cores_total'] = None
+    return delta
+
+
+def build_six_comparison(six_stages):
+    grouped = {}
+    for stage in six_stages:
+        round_no = stage.get('round')
+        require(type(round_no) is int and round_no >= 1, 'Six-activity stage requires a round number')
+        entry = grouped.setdefault(
+            round_no,
+            dict(
+                round=round_no,
+                rate=stage['rate'],
+                seconds=stage['seconds'],
+                activity_count=SIX_ACTIVITY_COUNT,
+                total_per_activity=stage['rate'] * stage['seconds'],
+                combined_planned=SIX_ACTIVITY_COUNT * stage['rate'] * stage['seconds'],
+                order=[],
+                arms={},
+            ),
+        )
+        arm = stage['arm']
+        require(arm in SIX_ARMS and arm not in entry['arms'], 'Duplicate or unknown six-activity arm')
+        entry['order'].append(arm)
+        entry['arms'][arm] = arm_summary(stage)
+    result = []
+    for entry in grouped.values():
+        complete = set(entry['arms']) == set(SIX_ARMS)
+        entry['complete_pair'] = complete
+        entry['both_clean'] = complete and all(entry['arms'][a]['clean'] for a in SIX_ARMS)
+        if complete:
+            entry['balanced_minus_skewed'] = arm_delta(entry['arms']['skewed_5_1'], entry['arms']['balanced_3_3'])
+        result.append(entry)
+    return result
+
+
+def build_six_boundary(six_comparison, expected_rounds=len(SIX_ROUNDS)):
+    per_arm = {}
+    for arm in SIX_ARMS:
+        clean_rounds = [r['round'] for r in six_comparison if arm in r['arms'] and r['arms'][arm]['clean']]
+        overloaded = [r for r in six_comparison if arm in r['arms'] and not r['arms'][arm]['clean']]
+        per_arm[arm] = dict(
+            clean_rounds=clean_rounds,
+            overloaded_rounds=[r['round'] for r in overloaded],
+            stop_reasons_by_round={str(r['round']): r['arms'][arm]['stop_reasons'] for r in overloaded},
+        )
+    return dict(
+        rounds_attempted=[r['round'] for r in six_comparison],
+        rounds_complete=sum(1 for r in six_comparison if r['complete_pair']),
+        all_rounds_clean=len(six_comparison) == expected_rounds and all(r['both_clean'] for r in six_comparison),
+        arms=per_arm,
+    )
 
 
 def build_comparison(probe_stages):
@@ -491,26 +713,7 @@ def build_comparison(probe_stages):
         entry['complete_pair'] = complete
         entry['both_clean'] = complete and all(entry['arms'][a]['clean'] for a in ARMS)
         if complete:
-            ov = entry['arms']['overlap']
-            co = entry['arms']['complementary']
-            delta = dict(
-                actual_partition_count=co['actual_partition_count'] - ov['actual_partition_count'],
-                client_failure_total=co['client_failure_total'] - ov['client_failure_total'],
-                seckill_backlog_rejected=co['seckill_backlog_rejected'] - ov['seckill_backlog_rejected'],
-            )
-            for key in ('busiest_partition_peak_lag', 'busiest_partition_growth_per_s',
-                        'combined_paid_tps', 'max_visible_p99_ms', 'max_pay_p99_ms'):
-                if is_finite_number(co.get(key)) and is_finite_number(ov.get(key)):
-                    diff = co[key] - ov[key]
-                    delta[key] = diff if key == 'busiest_partition_peak_lag' else round(diff, 3)
-                else:
-                    delta[key] = None
-            if is_finite_number(co['service_cores'].get('total')) and is_finite_number(ov['service_cores'].get('total')):
-                delta['service_cores_total'] = round(
-                    co['service_cores']['total'] - ov['service_cores']['total'], 3)
-            else:
-                delta['service_cores_total'] = None
-            entry['complementary_minus_overlap'] = delta
+            entry['complementary_minus_overlap'] = arm_delta(entry['arms']['overlap'], entry['arms']['complementary'])
         result.append(entry)
     return result
 
@@ -588,6 +791,29 @@ def publish_collision_summary(data):
                 f"{cell(item['max_visible_p99_ms'])} | {cell(item['max_pay_p99_ms'])} | "
                 f"{item['client_failure_total']} | {cores_cell} |"
             )
+    six_comparison = data.get('six_comparison') or []
+    if six_comparison:
+        lines += [
+            '',
+            '### Six-activity collision comparison (5:1 vs 3:3, 6x10/s x 20s)',
+            '',
+            '| Round | Arm | Clean | Partitions | Busiest P | Peak Lag | Lag Growth/s | Paid/Planned | Paid TPS | Visible P99 ms | Pay P99 ms | Failures | Service Cores (or/sk) |',
+            '| ---: | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- |',
+        ]
+        for entry in six_comparison:
+            for arm in entry['order']:
+                item = entry['arms'][arm]
+                sc = item['service_cores']
+                cell = lambda value: 'n/a' if value is None else str(value)
+                cores_cell = f"{cell(sc.get('order'))}/{cell(sc.get('seckill'))}"
+                lines.append(
+                    f"| {entry['round']} | {arm} | {item['clean']} | "
+                    f"{item['actual_partition_count']} | {cell(item['busiest_partition'])} | "
+                    f"{cell(item['busiest_partition_peak_lag'])} | {cell(item['busiest_partition_growth_per_s'])} | "
+                    f"{item['verified_payments']}/{item['planned']} | {cell(item['combined_paid_tps'])} | "
+                    f"{cell(item['max_visible_p99_ms'])} | {cell(item['max_pay_p99_ms'])} | "
+                    f"{item['client_failure_total']} | {cores_cell} |"
+                )
     boundary = data.get('boundary')
     if boundary:
         lines += [
@@ -604,12 +830,13 @@ class CollisionRunner(orders.Orders):
     redis_issuance = True
 
     def __init__(self, stack):
-        require_mode()
+        self.suite = require_mode()
+        self.reverse = self.suite == REVERSE_SUITE
         super().__init__(stack, 'plain', lanes=LANES, mode='smoke')
         self.measure_stages = True
         self.data.update(
-            experiment=SUITE,
-            workload=SUITE,
+            experiment=self.suite,
+            workload=self.suite,
             scope='plain-collision',
             transport='direct',
             gateway=False,
@@ -621,6 +848,8 @@ class CollisionRunner(orders.Orders):
             pair_stages=[],
             pools=[],
         )
+        if self.reverse:
+            self.data['six_stages'] = []
         self.next_first = FIRST_START
         self.unselected_drafts = []
         self.published_rows = []
@@ -639,7 +868,7 @@ class CollisionRunner(orders.Orders):
             CHECKOUT_SCALE='true',
             CHECKOUT_ROUTE='direct',
             MODE='component-orders',
-            SUITE=SUITE,
+            SUITE=self.suite,
             CHECKOUT_SECOND_STACK='false',
             RUNNER_ENVIRONMENT='github-hosted',
             RUNNER_OS='Linux',
@@ -745,6 +974,35 @@ class CollisionRunner(orders.Orders):
                 self.save()
                 return selected
         raise RuntimeError(f'Could not select overlap and complementary pairs within {MAX_DRAFTS_PER_TIER} drafts')
+
+    def build_six_pool(self, round_no):
+        total = SIX_RATE * SIX_SECONDS
+        pool = []
+        while len(pool) < MAX_DRAFTS_PER_SIX_ROUND:
+            batch = (INITIAL_SIX_POOL_BATCH if not pool
+                     else min(FOLLOWUP_SIX_POOL_BATCH, MAX_DRAFTS_PER_SIX_ROUND - len(pool)))
+            pool.extend(self.create_draft_batch(batch, total, SIX_SECONDS))
+            selected = select_six_pair(pool)
+            if selected is not None:
+                chosen = {d['activity'] for arm in SIX_ARMS for d in selected[arm]}
+                require(len(chosen) == 2 * SIX_ACTIVITY_COUNT, 'Six-activity selection reused an activity')
+                for draft in pool:
+                    if draft['activity'] not in chosen:
+                        self.unselected_drafts.append(dict(activity=draft['activity'], first=draft['first'], total=total))
+                histogram = collections.Counter(d['base_partition'] for d in pool)
+                self.data['pools'].append(dict(
+                    kind='six',
+                    round=round_no,
+                    rate=SIX_RATE,
+                    seconds=SIX_SECONDS,
+                    total=total,
+                    created=len(pool),
+                    selected=len(chosen),
+                    base_histogram={str(p): histogram.get(p, 0) for p in range(TOPIC_PARTITIONS)},
+                ))
+                self.save()
+                return selected
+        raise RuntimeError(f'Could not select 5:1 and 3:3 six-activity groups within {MAX_DRAFTS_PER_SIX_ROUND} drafts')
 
     def verify_partial_row(self, row, released=False):
         act, first, planned = row['activity'], row['first'], row['planned']
@@ -925,16 +1183,17 @@ class CollisionRunner(orders.Orders):
             result = json.load(out)
         return result, samples
 
-    def run_pair(self, kind, arm, drafts, rate, seconds):
-        self.phase(f'{kind} {arm} 2x{rate}/s over {seconds}s')
-        geometry = pair_geometry(arm, drafts)
+    def run_pair(self, kind, arm, drafts, rate, seconds, round_no=None):
+        count = len(drafts)
+        self.phase(f'{kind} {arm} {count}x{rate}/s over {seconds}s')
+        geometry = group_geometry(arm, drafts)
         before_lag = self.drain_lag(f'pre-{kind}-{arm}-{rate}')
         pub = self.collision_command(
             'publish',
             dict(drafts=[dict(activity=d['activity'], first=d['first']) for d in drafts]),
-            timeout=45,
+            timeout=max(45, count * 15),
         )
-        require(isinstance(pub, dict) and pub.get('published') is True, 'Selected activity pair did not publish')
+        require(isinstance(pub, dict) and pub.get('published') is True, 'Selected activity group did not publish')
         initial_order = self.order_counters(self.ports['order'])
         initial_rejected = self.seckill_rejections()
         before_timers = self.read_timers()
@@ -964,7 +1223,7 @@ class CollisionRunner(orders.Orders):
                     require(row['completed'] + recovered == row['launched'] and not row['failures'],
                             'Incomplete orders without timeout evidence')
             else:
-                require(kind == 'probe' and bool(row['failures']),
+                require(kind in ('probe', 'six_probe') and bool(row['failures']),
                         'Missing receipts outside an overloaded probe')
                 self.partial_activities.add(act)
                 if unconfirmed is not None:
@@ -975,14 +1234,17 @@ class CollisionRunner(orders.Orders):
                             and len(missing) + len(lost) == len(set(missing + lost))
                             and set(missing + lost) <= cohort,
                             'Contradictory unconfirmed payment bounds on overloaded probe')
-        lab.until(lambda: all(self.verify_row(row) for row in rows), 45, 'Order or payment records differ')
+        lab.until(lambda: all(self.verify_row(row) for row in rows),
+                  45 if count == 2 else 60, 'Order or payment records differ')
         part_evidences = []
         for row in rows:
             complete = (row['activity'] not in self.partial_activities and row['launched'] == row['planned'])
             part_evidences.append(self.verify_activity_partitions(row, complete=complete))
-        coords_a = {(str(r[2]), str(r[3])) for r in self.receipts[rows[0]['activity']]}
-        coords_b = {(str(r[2]), str(r[3])) for r in self.receipts[rows[1]['activity']]}
-        require(coords_a.isdisjoint(coords_b), 'Cross-activity Kafka partition offset collision')
+        seen_coords = set()
+        for row in rows:
+            coords = {(str(r[2]), str(r[3])) for r in self.receipts[row['activity']]}
+            require(seen_coords.isdisjoint(coords), 'Cross-activity Kafka partition offset collision')
+            seen_coords.update(coords)
         after_lag = self.drain_lag(f'post-{kind}-{arm}-{rate}')
         lag_summary = summarize_lag(lag_samples, geometry['expected_partitions'], before_lag, after_lag, seconds=seconds)
         combined_counts = {
@@ -999,7 +1261,7 @@ class CollisionRunner(orders.Orders):
                         f'Unexpected Kafka traffic on unallocated partition {p}')
         union_observed = sorted({p for ev in part_evidences for p in ev['observed_partitions']})
         if all(row['activity'] not in self.partial_activities and row['launched'] == row['planned'] for row in rows):
-            if kind == 'probe':
+            if kind in ('probe', 'six_probe'):
                 require(union_observed == geometry['expected_partitions'],
                         'Observed active partitions did not match expected collision geometry')
         verified_total = sum(row.get('verified_payments', row['launched']) for row in rows)
@@ -1009,7 +1271,7 @@ class CollisionRunner(orders.Orders):
         delta = {k: end_order[k] - initial_order[k] for k in initial_order}
         require(delta['posted'] == verified_total
                 and not any(delta[k] for k in ('invalid', 'quarantined', 'failed', 'split')),
-                'Merchant posting anomalies across dual activities')
+                'Merchant posting anomalies across concurrent activities')
         for row in rows:
             totals = row['per_second']['totals']
             require(sum(row['calls'].values()) == totals['total_calls']
@@ -1060,8 +1322,8 @@ class CollisionRunner(orders.Orders):
                 orders_created=sum(row.get('actual_orders', row['launched']) for row in rows),
                 completed=sum(row['completed'] for row in rows),
                 verified_payments=verified_total,
-                combined_paid_tps=round(sum(paid_tps_values), 3) if len(paid_tps_values) == 2 else None,
-                combined_http_qps=round(sum(http_qps_values), 3) if len(http_qps_values) == 2 else None,
+                combined_paid_tps=round(sum(paid_tps_values), 3) if len(paid_tps_values) == count else None,
+                combined_http_qps=round(sum(http_qps_values), 3) if len(http_qps_values) == count else None,
                 max_visible_p99_ms=max_phase_p99(rows, 'visible'),
                 max_pay_p99_ms=max_phase_p99(rows, 'pay'),
             ),
@@ -1079,10 +1341,15 @@ class CollisionRunner(orders.Orders):
             statements=profile.statement_delta(sql_before, sql_after),
             delta=delta,
         )
-        stop = arm_stop_reasons(stage, self.servers) if kind == 'probe' else []
+        if round_no is not None:
+            stage['round'] = round_no
+        stop = arm_stop_reasons(stage, self.servers) if kind in ('probe', 'six_probe') else []
         stage['stop_reasons'] = stop
         stage['clean'] = not stop
-        self.data['pair_stages'].append(stage)
+        if kind == 'six_probe':
+            self.data['six_stages'].append(stage)
+        else:
+            self.data['pair_stages'].append(stage)
         self.published_rows.extend(rows)
         self.save()
         if kind == 'single':
@@ -1209,16 +1476,11 @@ class CollisionRunner(orders.Orders):
         warmup = self.run_pair('warmup', 'warmup', warmup_drafts, WARMUP_PAIR[0], WARMUP_PAIR[1])
         require(warmup['totals']['completed'] == 2 * WARMUP_PAIR[0] * WARMUP_PAIR[1],
                 'Warmup dual-activity pair did not complete cleanly')
-        for rate, seconds, order in TIERS:
-            selected = self.build_tier_pool(rate, seconds)
-            tier_arms = []
-            for arm in order:
-                tier_arms.append(self.run_pair('probe', arm, selected[arm], rate, seconds))
-            if not all(stage['clean'] for stage in tier_arms):
-                self.data['stop_tier'] = rate
-                self.data['stop_reasons'] = {stage['arm']: stage['stop_reasons']
-                                             for stage in tier_arms if stage['stop_reasons']}
-                break
+        dual_tiers = REVERSE_DUAL_TIERS if self.reverse else TIERS
+        if self.reverse:
+            self.run_reverse_schedule(dual_tiers)
+        else:
+            self.run_dual_tiers(dual_tiers)
         self.reconcile_closures()
         final_offsets = self.drain_lag('final')
         total_produced = sum(final_offsets['end'][p] - initial_offsets['end'][p] for p in range(TOPIC_PARTITIONS))
@@ -1228,13 +1490,52 @@ class CollisionRunner(orders.Orders):
         self.data['final_offsets'] = final_offsets
         probe_stages = [s for s in self.data['pair_stages'] if s['kind'] == 'probe']
         comparison = build_comparison(probe_stages)
-        boundary = build_boundary(comparison, TIERS)
+        boundary = build_boundary(comparison, dual_tiers)
         self.data['comparison'] = comparison
         self.data['boundary'] = boundary
         self.data['highest_observed_input'] = boundary['highest_paired_clean_rate']
-        self.data['passed'] = bool(comparison) and all(t['complete_pair'] for t in comparison)
+        passed = bool(comparison) and all(t['complete_pair'] for t in comparison)
+        if self.reverse:
+            six_comparison = build_six_comparison(self.data['six_stages'])
+            six_boundary = build_six_boundary(six_comparison)
+            self.data['six_comparison'] = six_comparison
+            self.data['six_boundary'] = six_boundary
+            passed = passed and all(r['complete_pair'] for r in six_comparison)
+        self.data['passed'] = passed
         self.phase('finished')
         require(self.data['passed'], 'No complete collision comparison tier')
+
+    def run_dual_tiers(self, tiers):
+        for rate, seconds, order in tiers:
+            selected = self.build_tier_pool(rate, seconds)
+            tier_arms = [self.run_pair('probe', arm, selected[arm], rate, seconds) for arm in order]
+            if not all(stage['clean'] for stage in tier_arms):
+                self.data['stop_tier'] = rate
+                self.data['stop_reasons'] = {stage['arm']: stage['stop_reasons']
+                                             for stage in tier_arms if stage['stop_reasons']}
+                return False
+        return True
+
+    def run_reverse_schedule(self, dual_tiers):
+        if not self.run_dual_tiers(dual_tiers[:2]):
+            return
+        six_all_clean = True
+        for round_no, order in SIX_ROUNDS:
+            selected = self.build_six_pool(round_no)
+            round_arms = [
+                self.run_pair('six_probe', arm, selected[arm], SIX_RATE, SIX_SECONDS, round_no=round_no)
+                for arm in order
+            ]
+            if not all(stage['clean'] for stage in round_arms):
+                six_all_clean = False
+                self.data['stop_tier'] = f'six-{SIX_RATE}-r{round_no}'
+                self.data['stop_reasons'] = {stage['arm']: stage['stop_reasons']
+                                             for stage in round_arms if stage['stop_reasons']}
+                if not any(stage['clean'] for stage in round_arms):
+                    return
+        if not six_all_clean:
+            return
+        self.run_dual_tiers(dual_tiers[2:])
 
 
 def main():

@@ -6,6 +6,8 @@ const driver = require('./cloud-checkout.cjs');
 const { createOrderState, orderOperation, recoverReceipt, recoverTimeouts } = require('./cloud-orders.cjs');
 
 const COLLISION_SUITE = 'component-activity-collision';
+const REVERSE_SUITE = 'component-activity-reverse';
+const ALLOWED_SUITES = [COLLISION_SUITE, REVERSE_SUITE];
 const MIN_FIRST = 560000000;
 const MAX_BUYER = 590000000;
 const COHORT_STRIDE = 100000;
@@ -39,7 +41,7 @@ function isValidFirst(first) {
 
 function validateScope(env = process.env) {
   if (env.MODE !== 'component-orders'
-      || env.SUITE !== COLLISION_SUITE
+      || !ALLOWED_SUITES.includes(env.SUITE)
       || env.GITHUB_ACTIONS !== 'true'
       || env.GITHUB_EVENT_NAME !== 'workflow_dispatch'
       || env.RUNNER_OS !== 'Linux'
@@ -70,30 +72,35 @@ function validateDraftsInput(payload) {
   return { first, count, total, seconds };
 }
 
-function validateDraftPair(drafts, errorCode) {
-  if (!Array.isArray(drafts) || drafts.length !== 2) throw new Error(errorCode);
-  const normalized = drafts.map(item => {
+function validateDraftGroup(drafts, errorCode, env = process.env) {
+  const allowedCounts = env.SUITE === REVERSE_SUITE ? [2, 6] : [2];
+  if (!Array.isArray(drafts) || !allowedCounts.includes(drafts.length)) throw new Error(errorCode);
+  const activities = new Set();
+  const firsts = new Set();
+  return drafts.map(item => {
     requireExactKeys(item, ['activity', 'first'], errorCode);
     if (!driver.id(item.activity) || !isValidFirst(item.first)) throw new Error(errorCode);
+    if (activities.has(item.activity) || firsts.has(item.first)) throw new Error(errorCode);
+    activities.add(item.activity);
+    firsts.add(item.first);
     return { activity: item.activity, first: item.first };
   });
-  if (normalized[0].activity === normalized[1].activity || normalized[0].first === normalized[1].first) {
-    throw new Error(errorCode);
-  }
-  return normalized;
 }
 
-function validatePublishInput(payload) {
+function validatePublishInput(payload, env = process.env) {
   requireExactKeys(payload, ['drafts'], 'invalid_publish');
-  return { drafts: validateDraftPair(payload.drafts, 'invalid_publish') };
+  return { drafts: validateDraftGroup(payload.drafts, 'invalid_publish', env) };
 }
 
-function validateRunInput(payload) {
+function validateRunInput(payload, env = process.env) {
   requireExactKeys(payload, ['drafts', 'rate', 'seconds'], 'invalid_run');
-  const drafts = validateDraftPair(payload.drafts, 'invalid_run');
+  const drafts = validateDraftGroup(payload.drafts, 'invalid_run', env);
   const { rate, seconds } = payload;
   if (!ALLOWED_RATES.includes(rate) || !ALLOWED_SECONDS.includes(seconds)
       || !ALLOWED_TOTALS.includes(rate * seconds)) {
+    throw new Error('invalid_run');
+  }
+  if (drafts.length === 6 && (env.SUITE !== REVERSE_SUITE || rate !== 10 || seconds !== 20)) {
     throw new Error('invalid_run');
   }
   return { drafts, rate, seconds };
@@ -138,8 +145,9 @@ async function createDrafts(payload, deps = {}) {
   return { drafts };
 }
 
-async function publishDrafts(payload, deps = {}) {
-  const { drafts } = validatePublishInput(payload);
+async function publishDrafts(payload, deps = {}, env = undefined) {
+  const runtimeEnv = env ?? deps.env ?? process.env;
+  const { drafts } = validatePublishInput(payload, runtimeEnv);
   const makeCredential = deps.credential ?? driver.credential;
   const sendRequest = deps.request ?? driver.request;
   await Promise.all(drafts.map(({ activity, first }) =>
@@ -172,8 +180,9 @@ function alignedClock(origin, now) {
   };
 }
 
-async function runCollision(payload, deps = {}) {
-  const { drafts, rate, seconds } = validateRunInput(payload);
+async function runCollision(payload, deps = {}, env = undefined) {
+  const runtimeEnv = env ?? deps.env ?? process.env;
+  const { drafts, rate, seconds } = validateRunInput(payload, runtimeEnv);
   const now = deps.now ?? (() => performance.now());
   const epochNow = deps.epochNow ?? Date.now;
   const pause = deps.pause ?? sleep;
@@ -247,8 +256,9 @@ async function runCollision(payload, deps = {}) {
   for (let i = 0; i < planned; i++) {
     const due = origin + i * 1000 / rate;
     if (now() < due) await waitForSlot(due, end, now, pause, yieldOnce);
-    const order = i % 2 === 0 ? [0, 1] : [1, 0];
-    for (const index of order) {
+    const offset = i % lanes.length;
+    for (let step = 0; step < lanes.length; step++) {
+      const index = (offset + step) % lanes.length;
       const lane = lanes[index];
       if (lane.stopped) continue;
       const arrived = now();
@@ -306,9 +316,8 @@ async function runCollision(payload, deps = {}) {
     };
   }));
 
-  const startA = lanes[0].firstLaunchPerf ?? lanes[0].stopPerf ?? origin;
-  const startB = lanes[1].firstLaunchPerf ?? lanes[1].stopPerf ?? origin;
-  return { rows, start_skew_ms: round(Math.abs(startA - startB)) };
+  const starts = lanes.map(lane => lane.firstLaunchPerf ?? lane.stopPerf ?? origin);
+  return { rows, start_skew_ms: round(Math.max(...starts) - Math.min(...starts)) };
 }
 
 function parseInput(raw) {
@@ -327,8 +336,8 @@ async function runCli(argv = process.argv.slice(2), env = process.env, rawInput 
   const text = rawInput === null ? fs.readFileSync(0, 'utf8') : rawInput;
   const payload = parseInput(text);
   if (argv[0] === 'drafts') return createDrafts(payload, deps);
-  if (argv[0] === 'publish') return publishDrafts(payload, deps);
-  return runCollision(payload, deps);
+  if (argv[0] === 'publish') return publishDrafts(payload, deps, env);
+  return runCollision(payload, deps, env);
 }
 
 if (require.main === module) {
@@ -342,6 +351,8 @@ if (require.main === module) {
 
 module.exports = {
   COLLISION_SUITE,
+  REVERSE_SUITE,
+  ALLOWED_SUITES,
   ALLOWED_RATES,
   ALLOWED_SECONDS,
   ALLOWED_TOTALS,

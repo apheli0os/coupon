@@ -5,7 +5,7 @@ import cloud_event_pair as pair
 
 
 def sample(enabled):
-    return dict(revision='revision', partitions=4, cpu_set={'services': '0,1,2', 'client': '3'},
+    return dict(revision='revision', experiment=pair.EVENT_PAIR, partitions=4, cpu_set={'services': '0,1,2', 'client': '3'},
                 durability={'replicas': 3}, inflight_limit=512, payment_priority='enforce',
                 sales_policy='observe', batch_profile='batch' if enabled else 'baseline',
                 outbox_wake_delay_ms=75 if enabled else 25, passed=True,
@@ -15,12 +15,29 @@ def sample(enabled):
                     paid=300, planned=300, verified_payments=300, rate=10, seconds=30, batch_enabled=enabled,
                     cost_evidence=dict(complete=True), owner_result_reads=300, launched=300,
                     committed_read_evidence=dict(complete=True), failures={}, late=0, dropped=0,
-                    event_counts=dict(ack_batches=200, ack_rows=450, sales_entry_batches=150,
+                    event_counts=dict(ack_batches=200, ack_rows=450, mixed_ack=dict(rounds=int(enabled)), sales_entry_batches=150,
                                       sales_entry_messages=300, commits={'order': 1200, 'coupon': 720, 'seckill': 400},
                                       outbox_commits=220, sales_fast_rows=300 if enabled else 0))])
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_acknowledgment_only_runs_first_without_fast_sales_or_extra_delay(self):
+        a, b = sample(False), sample(True)
+        self.assertEqual(('ack', 'baseline'), pair.PROFILES[pair.ACK_PAIR])
+        a['experiment'] = pair.ACK_PAIR
+        b.update(experiment=pair.ACK_PAIR, batch_profile='ack', outbox_wake_delay_ms=25)
+        counts = b['stages'][1]['event_counts']
+        with self.assertRaises(RuntimeError):
+            pair.paired_rates(a, b)
+        counts['sales_fast_rows'] = 0
+        self.assertEqual([10], pair.paired_rates(a, b))
+        for change in [dict(outbox_wake_delay_ms=75), dict(experiment=pair.EVENT_PAIR), dict(batch_profile='batch')]:
+            with self.assertRaises(RuntimeError):
+                pair.paired_rates(a, b | change)
+        counts['mixed_ack']['rounds'] = 0
+        with self.assertRaises(RuntimeError):
+            pair.paired_rates(a, b)
+
     def test_common_paid_rates_only(self):
         a, b = sample(False), sample(True)
         a['stages'].append(dict(a['stages'][1], rate=20))

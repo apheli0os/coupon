@@ -13,6 +13,7 @@ from cloud_checkout import require
 
 CAPACITY = 'component-wallet-capacity'
 EVENT_PAIR = 'component-event-batch'
+ACK_PAIR = 'component-event-ack'
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -31,12 +32,11 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in BATCH_PROFILES, 'Unsupported checkout batch profile')
-    flag = str(profile == 'batch').lower()
+    require(profile in (*BATCH_PROFILES, 'ack'), 'Unsupported checkout batch profile')
     if service == 'order':
-        return ['--mall.order.outbox-combined-ack=' + flag]
+        return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
     if service == 'seckill':
-        return ['--mall.seckill.sales.fast-insert=' + flag]
+        return ['--mall.seckill.sales.fast-insert=' + str(profile == 'batch').lower()]
     return []
 
 
@@ -44,7 +44,7 @@ def require_mode(suite=CAPACITY):
     lab.check_host()
     mode = os.getenv('MODE')
     result_read = os.getenv('CHECKOUT_RESULT_READ')
-    require(suite in (CAPACITY, EVENT_PAIR) and os.getenv('SUITE') == suite
+    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR) and os.getenv('SUITE') == suite
             and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and (mode is None or mode == '' or mode == 'smoke')
             and os.getenv('CHECKOUT_SECOND_STACK') == 'false' and not lab.SECOND_STACK
@@ -293,15 +293,7 @@ class WalletCapacityCheckout(wallet_checkout.WalletCheckout):
     def run_driver(self, first, rate, seconds, prepared=None, setup_payload=None):
         require(prepared is None and setup_payload is None,
                 'Wallet capacity staircase runs live journeys only')
-        service_start = self.service_ticks()
-        started = time.monotonic()
-        result = lab.Runner.run_driver(self, first, rate, seconds)
-        elapsed = time.monotonic() - started
-        clk = os.sysconf('SC_CLK_TCK')
-        end_services = self.service_ticks()
-        result['service_cpu_ms'] = {k: 1000 * (t - service_start[k]) / clk for k, t in end_services.items()}
-        result['measured_seconds'] = elapsed
-        return result
+        return lab.Runner.run_driver(self, first, rate, seconds)
 
     def collect_stage_evidence(self, row):
         super().collect_stage_evidence(row)

@@ -31,6 +31,7 @@ function validEnv(overrides = {}) {
 
 test('collision scope rejects non-hosted, non-direct, second-stack or mismatched suite env', () => {
   assert.doesNotThrow(() => validateScope(validEnv()));
+  assert.doesNotThrow(() => validateScope(validEnv({ SUITE: 'component-activity-reverse' })));
   for (const overrides of [
     { MODE: 'smoke' },
     { MODE: 'component-pay' },
@@ -439,4 +440,184 @@ test('runCli enforces scope, step names and stdin JSON parsing before network ca
   const res = await runCli(['drafts'], validEnv(), '{"first":560000000,"count":1,"total":1,"seconds":1}', deps);
   assert.deepEqual(res, { drafts: [{ activity: '12345', first: 560000000 }] });
   assert.equal(called, true);
+});
+
+test('reverse suite allows 6 drafts only for reverse publish and 10/s 20s run using passed env', async () => {
+  const six = Array.from({ length: 6 }, (_, i) => ({
+    activity: String(201 + i),
+    first: 560000000 + i * 100000,
+  }));
+  const collisionEnv = validEnv({ SUITE: 'component-activity-collision' });
+  const reverseEnv = validEnv({ SUITE: 'component-activity-reverse' });
+
+  assert.throws(() => validatePublishInput({ drafts: six }, collisionEnv), /invalid_publish/);
+  assert.throws(() => validateRunInput({ drafts: six, rate: 10, seconds: 20 }, collisionEnv), /invalid_run/);
+  assert.deepEqual(validatePublishInput({ drafts: six }, reverseEnv), { drafts: six });
+  assert.deepEqual(validateRunInput({ drafts: six, rate: 10, seconds: 20 }, reverseEnv),
+    { drafts: six, rate: 10, seconds: 20 });
+
+  for (const [rate, seconds] of [[1, 1], [5, 4], [20, 20], [40, 20]]) {
+    assert.deepEqual(validateRunInput({ drafts: six.slice(0, 2), rate, seconds }, reverseEnv),
+      { drafts: six.slice(0, 2), rate, seconds });
+    assert.throws(() => validateRunInput({ drafts: six, rate, seconds }, reverseEnv), /invalid_run/);
+  }
+  assert.throws(() => validatePublishInput({ drafts: six.slice(0, 5) }, reverseEnv), /invalid_publish/);
+  assert.throws(() => validatePublishInput({
+    drafts: [...six.slice(0, 5), { activity: '201', first: 560500000 }],
+  }, reverseEnv), /invalid_publish/);
+  assert.throws(() => validatePublishInput({
+    drafts: [...six.slice(0, 5), { activity: '206', first: 560000000 }],
+  }, reverseEnv), /invalid_publish/);
+
+  const published = [];
+  const resolvers = [];
+  const publishPromise = runCli(
+    ['publish'],
+    reverseEnv,
+    JSON.stringify({ drafts: six }),
+    {
+      credential: (userId, role) => `${role}:${userId}`,
+      request: (token, path, method) => new Promise(resolve => {
+        published.push({ token, path, method });
+        resolvers.push(resolve);
+      }),
+    }
+  );
+  assert.equal(published.length, 6);
+  assert.deepEqual(published[0], { token: 'ADMIN:559999999', path: '/api/seckill/activities/201/publish', method: 'POST' });
+  assert.deepEqual(published[5], { token: 'ADMIN:560499999', path: '/api/seckill/activities/206/publish', method: 'POST' });
+  resolvers.forEach(resolve => resolve(null));
+  assert.deepEqual(await publishPromise, { published: true });
+
+  let cliNetworkCalled = false;
+  await assert.rejects(
+    runCli(['publish'], collisionEnv, JSON.stringify({ drafts: six }), {
+      credential: () => 'ADMIN:559999999',
+      request: async () => { cliNetworkCalled = true; },
+    }),
+    /invalid_publish/
+  );
+  await assert.rejects(
+    runCli(['run'], collisionEnv, JSON.stringify({ drafts: six, rate: 10, seconds: 20 }), {
+      credential: () => 'USER:560000000',
+      request: async () => { cliNetworkCalled = true; },
+    }),
+    /invalid_run/
+  );
+  await assert.rejects(
+    runCli(['run'], reverseEnv, JSON.stringify({ drafts: six, rate: 20, seconds: 20 }), {
+      credential: () => 'USER:560000000',
+      request: async () => { cliNetworkCalled = true; },
+    }),
+    /invalid_run/
+  );
+  assert.equal(cliNetworkCalled, false);
+});
+
+test('runCollision rotates 6 lanes fairly at 10/s 20s, computes max-min skew and isolates failures', async () => {
+  const six = Array.from({ length: 6 }, (_, i) => ({
+    activity: String(601 + i),
+    first: 560000000 + i * 100000,
+  }));
+  const reverseEnv = validEnv({ SUITE: 'component-activity-reverse' });
+  let clock = 1000;
+  const epochStart = 1798761600000;
+  const launches = [];
+  const pause = async ms => {
+    await new Promise(resolve => setImmediate(resolve));
+    clock += ms;
+  };
+  const tick = async () => { clock += 1; };
+  const buy = async (send, activity, user, key) => {
+    launches.push([activity, user]);
+    assert.equal(key, `plain-${activity}-${user}`);
+    clock += 1;
+    await send('buy', `/api/seckill/${activity}/buy?receiptVersion=2`, 'POST', key);
+    await send('result', `/api/seckill/result?activityId=${activity}&orderId=${user}&awaitCreation=true`);
+    return { orderId: String(user), partition: user % 8, offset: user - 560000000, allocationToken: '1:1:1' };
+  };
+  const output = await runCollision(
+    { drafts: six, rate: 10, seconds: 20 },
+    {
+      now: () => clock,
+      epochNow: () => epochStart,
+      pause,
+      yieldOnce: tick,
+      schedulePoint: () => ({ time: clock, cpu: { user: 1000, system: 500 }, runtime: 1000000, runnable: 0 }),
+      credential: user => `USER:${user}`,
+      request: async () => {
+        clock += 0.5;
+        return { ok: true };
+      },
+      buy,
+      capture: async () => {
+        clock += 1;
+        return 'PAID';
+      },
+    },
+    reverseEnv
+  );
+
+  assert.equal(output.rows.length, 6);
+  assert.equal(output.start_skew_ms, 5);
+  assert.equal(launches.length, 1200);
+  assert.deepEqual(launches.slice(0, 6).map(row => row[0]), ['601', '602', '603', '604', '605', '606']);
+  assert.deepEqual(launches.slice(6, 12).map(row => row[0]), ['602', '603', '604', '605', '606', '601']);
+  assert.deepEqual(launches.slice(30, 36).map(row => row[0]), ['606', '601', '602', '603', '604', '605']);
+  const firstPositions = Object.fromEntries(six.map(d => [d.activity, 0]));
+  for (let i = 0; i < 200; i++) firstPositions[launches[i * 6][0]]++;
+  assert.deepEqual(firstPositions, { 601: 34, 602: 34, 603: 33, 604: 33, 605: 33, 606: 33 });
+
+  for (const [idx, draft] of six.entries()) {
+    const row = output.rows[idx];
+    assert.equal(row.activity, draft.activity);
+    assert.equal(row.first, draft.first);
+    assert.equal(row.planned, 200);
+    assert.equal(row.launched, 200);
+    assert.equal(row.completed, 200);
+    assert.deepEqual(row.failures, {});
+    assert.equal(row.receipts.length, 200);
+    assert.equal(row.per_second.totals.total_calls, 600);
+    assert.equal(row.per_second.totals.final_inflight, 0);
+    assert.equal(row.latency_ms.visible.count, 200);
+    assert.equal(row.latency_ms.pay.count, 200);
+    assert.ok(row.clock_ms[1] > row.clock_ms[0]);
+  }
+
+  let failClock = 2000;
+  const failPause = async ms => {
+    await new Promise(resolve => setImmediate(resolve));
+    failClock += ms;
+  };
+  const partial = await runCollision(
+    { drafts: six, rate: 10, seconds: 20 },
+    {
+      now: () => failClock,
+      epochNow: () => epochStart,
+      pause: failPause,
+      yieldOnce: async () => { failClock += 1; },
+      schedulePoint: () => ({ time: failClock, cpu: { user: 0, system: 0 }, runtime: 0, runnable: 0 }),
+      credential: user => `USER:${user}`,
+      request: async () => ({ ok: true }),
+      buy: async (send, activity, user, key) => {
+        await send('buy', `/api/seckill/${activity}/buy?receiptVersion=2`, 'POST', key);
+        if (activity === '603' && user === 560200000) throw new Error('http_503_503');
+        await send('result', `/api/seckill/result?activityId=${activity}&orderId=${user}&awaitCreation=true`);
+        return { orderId: String(user), partition: 0, offset: user - 560000000, allocationToken: '1:1:1' };
+      },
+      capture: async () => 'PAID',
+    },
+    reverseEnv
+  );
+  assert.equal(partial.rows.length, 6);
+  assert.equal(partial.rows[2].launched, 1);
+  assert.equal(partial.rows[2].completed, 0);
+  assert.equal(partial.rows[2].stop_at.reason, 'failure');
+  assert.deepEqual(partial.rows[2].failures, { http_503_503: 1 });
+  for (const idx of [0, 1, 3, 4, 5]) {
+    assert.equal(partial.rows[idx].launched, 200);
+    assert.equal(partial.rows[idx].completed, 200);
+    assert.deepEqual(partial.rows[idx].failures, {});
+    assert.equal(partial.rows[idx].per_second.totals.final_inflight, 0);
+  }
 });

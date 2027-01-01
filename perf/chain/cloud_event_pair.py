@@ -6,10 +6,10 @@ import cloud_checkout as lab
 import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
-from cloud_wallet_capacity import EVENT_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
+from cloud_wallet_capacity import ACK_PAIR, EVENT_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
 
 
-SUITE = EVENT_PAIR
+PROFILES = {EVENT_PAIR: ('baseline', 'batch'), ACK_PAIR: ('ack', 'baseline')}
 PROBES = (10, 20)
 
 
@@ -17,9 +17,11 @@ def validate_arms(control, trial):
     require(control.get('passed') is True and trial.get('passed') is True, 'Both arms must reconcile')
     for key in ('revision', 'partitions', 'cpu_set', 'durability', 'inflight_limit', 'payment_priority', 'sales_policy'):
         require(control.get(key) is not None and control[key] == trial.get(key), 'Mismatched event comparison: ' + key)
-    require(control['batch_profile'] == 'baseline' and trial['batch_profile'] == 'batch',
-            'Expected baseline then batch on the same runner')
-    require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) == (25, 75), 'Unexpected outbox delays')
+    suite = control.get('experiment')
+    require(suite in PROFILES and trial.get('experiment') == suite and control['batch_profile'] == 'baseline'
+            and trial['batch_profile'] == ('ack' if suite == ACK_PAIR else 'batch'), 'Unexpected comparison arms')
+    require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) ==
+            (25, 25 if suite == ACK_PAIR else 75), 'Unexpected outbox delays')
 
 
 def event_counts(row):
@@ -48,11 +50,12 @@ def paired_rates(control, trial):
             require(row['cost_evidence']['complete'] and row['owner_result_reads'] >= row['paid'],
                     'Checkout observations or order owner reads incomplete')
             require(row['rate'] in PROBES and row['rate'] not in rates, 'Repeated or unexpected probe rate')
-            require(row['batch_enabled'] == (data['batch_profile'] == 'batch'), 'Swapped event observations')
+            require(row['batch_enabled'] == (data['batch_profile'] != 'baseline'), 'Swapped event observations')
             counts = row['event_counts']
             require(all(isinstance(v, int) and v > 0 for v in counts['commits'].values())
                     and (counts['outbox_commits'] or 0) > 0, 'Missing transaction observations')
-            require(not row['batch_enabled'] or counts['sales_fast_rows'] > 0, 'Sales fast path not exercised')
+            require((counts['sales_fast_rows'] > 0) == (data['batch_profile'] == 'batch'), 'Unexpected sales fast path')
+            require(not row['batch_enabled'] or counts['mixed_ack']['rounds'] > 0, 'Mixed writer not exercised')
             require(0 < counts['ack_batches'] <= counts['ack_rows']
                     and 0 < counts['sales_entry_batches'] <= counts['sales_entry_messages']
                     and counts['sales_entry_messages'] >= row['paid'], 'Unverified event batches')
@@ -75,19 +78,18 @@ def counter(payload, name):
 
 
 class EventTrial(WalletCapacityCheckout):
-    experiment = EVENT_PAIR
-
-    def __init__(self, stack, profile):
-        require(profile in ('baseline', 'batch'), 'Unknown event arm')
+    def __init__(self, stack, profile, suite):
+        require(suite in PROFILES and profile in PROFILES[suite], 'Unknown event arm')
+        self.experiment = suite
         self.arm = profile
-        self.enabled = profile == 'batch'
+        self.enabled = profile != 'baseline'
         super().__init__(stack)
 
     def resolve_profile(self):
         return self.arm
 
     def check_mode(self):
-        require_mode(EVENT_PAIR)
+        require_mode(self.experiment)
 
     def schedule(self):
         return [s for s in super().schedule() if s[0] != 'probe' or s[1] in PROBES]
@@ -102,7 +104,7 @@ class EventTrial(WalletCapacityCheckout):
     def counters(self):
         counts = super().counters()
         sales = lab.fetch(self.ports['seckill'], 'prometheus')
-        counts.update(cloud_paths.sales_counters(sales, self.enabled))
+        counts.update(cloud_paths.sales_counters(sales, self.arm == 'batch'))
         counts.update(sales_entry_batches=counter(sales, 'mall_seckill_sales_entry_batches'),
                       sales_entry_messages=counter(sales, 'mall_seckill_sales_entry_messages'))
         return counts
@@ -123,18 +125,17 @@ class EventTrial(WalletCapacityCheckout):
 
 
 def main():
-    lab.check_host()
-    require(os.getenv('SUITE') == SUITE and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
-            and os.getenv('CHECKOUT_SECOND_STACK') == 'false' and not os.getenv('CHECKOUT_ROUTE')
-            and not os.getenv('CLAIM_DIRECT'), 'Event comparison requires the isolated checkout runner')
-    result = dict(revision=os.environ['GITHUB_SHA'], experiment=SUITE, stages=[], arms={}, passed=False)
+    suite = os.getenv('SUITE')
+    require(suite in PROFILES, 'Unsupported event comparison')
+    require_mode(suite)
+    result = dict(revision=os.environ['GITHUB_SHA'], experiment=suite, stages=[], arms={}, passed=False)
     try:
-        for profile in ('baseline', 'batch'):
-            if profile == 'batch':
+        for profile in PROFILES[suite]:
+            if result['arms']:
                 ephemeral = tuple(map(int, lab.Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
                 wait_for_reuse(lab.LAB_PORTS, ephemeral)
             with ExitStack() as stack:
-                runner = EventTrial(stack, profile)
+                runner = EventTrial(stack, profile, suite)
                 result['arms'][profile] = runner.data
                 try:
                     runner.run()
@@ -142,7 +143,8 @@ def main():
                 except Exception:
                     runner.diagnostics()
                     raise
-        result['matched_rates'] = paired_rates(result['arms']['baseline'], result['arms']['batch'])
+        trial = 'ack' if suite == ACK_PAIR else 'batch'
+        result['matched_rates'] = paired_rates(result['arms']['baseline'], result['arms'][trial])
         require(result['matched_rates'], 'No matched event cost sample')
         result.update(phase='finished', passed=True)
         print('Verified event comparison', result['matched_rates'], flush=True)
