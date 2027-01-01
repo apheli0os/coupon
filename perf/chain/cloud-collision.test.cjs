@@ -523,12 +523,14 @@ test('runCollision rotates 6 lanes fairly at 10/s 20s, computes max-min skew and
   let clock = 1000;
   const epochStart = 1798761600000;
   const launches = [];
+  const firstStart = new Map();
   const pause = async ms => {
     await new Promise(resolve => setImmediate(resolve));
     clock += ms;
   };
   const tick = async () => { clock += 1; };
   const buy = async (send, activity, user, key) => {
+    if (!firstStart.has(activity)) firstStart.set(activity, clock);
     launches.push([activity, user]);
     assert.equal(key, `plain-${activity}-${user}`);
     clock += 1;
@@ -559,7 +561,9 @@ test('runCollision rotates 6 lanes fairly at 10/s 20s, computes max-min skew and
   );
 
   assert.equal(output.rows.length, 6);
-  assert.equal(output.start_skew_ms, 5);
+  assert.equal(firstStart.size, six.length);
+  assert.equal(output.start_skew_ms, Math.max(...firstStart.values()) - Math.min(...firstStart.values()));
+  assert.equal(output.start_skew_ms, (six.length - 1) * (1 + 0.5));
   assert.equal(launches.length, 1200);
   assert.deepEqual(launches.slice(0, 6).map(row => row[0]), ['601', '602', '603', '604', '605', '606']);
   assert.deepEqual(launches.slice(6, 12).map(row => row[0]), ['602', '603', '604', '605', '606', '601']);
