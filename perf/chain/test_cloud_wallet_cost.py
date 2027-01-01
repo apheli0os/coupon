@@ -237,8 +237,9 @@ class WalletCostCheckoutTest(unittest.TestCase):
         runner.expected_receipts['25'] = [(510000000, '70', '901')]
         seen_payloads = []
 
-        def fake_measure(index, kind, rate, seconds):
-            seen_payloads.append(runner.pending_setup_payload)
+        def fake_measure(subject, index, kind, rate, seconds):
+            self.assertIs(subject, runner)
+            seen_payloads.append(subject.pending_setup_payload)
             return dict(held_row)
 
         with patch.object(cost.lab, 'until'), \

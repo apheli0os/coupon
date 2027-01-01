@@ -150,18 +150,22 @@ def _valid_timer(entry):
             and _non_negative_number(entry.get('total_ms')))
 
 
+def _timer_sample(entry):
+    return (isinstance(entry, dict) and _non_negative_number(entry.get('count'))
+            and float(entry['count']).is_integer() and _non_negative_number(entry.get('sum')))
+
+
 def timer_delta(before, after):
-    if not isinstance(before, dict) or not before or not isinstance(after, dict):
+    if (not isinstance(before, dict) or not isinstance(after, dict)
+            or not any(_timer_sample(entry) for entry in before.values())):
         return {}
     result = {}
     for key, end in after.items():
-        if not isinstance(end, dict) or not all(_non_negative_number(end.get(k)) for k in ('count', 'sum')):
+        if not _timer_sample(end):
             continue
         if key in before:
             start = before[key]
-            if not isinstance(start, dict) or not all(
-                _non_negative_number(start.get(k)) and end[k] >= start[k] for k in ('count', 'sum')
-            ):
+            if not _timer_sample(start) or end['count'] < start['count'] or end['sum'] < start['sum']:
                 continue
             count = end['count'] - start['count']
             elapsed = (end['sum'] - start['sum']) * 1000

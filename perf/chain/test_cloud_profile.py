@@ -152,6 +152,8 @@ class CloudProfileTest(unittest.TestCase):
         self.assertNotIn('jvm_gc_pause', delta)
         self.assertEqual({}, profile.timer_delta({}, after))
         self.assertEqual({}, profile.timer_delta({'mall_checkout_phase:pay_total': {}}, after))
+        self.assertEqual({}, profile.timer_delta({'partial': {'count': 0}}, after))
+        self.assertEqual({}, profile.timer_delta({'broken': {'count': 1.5, 'sum': 0}}, after))
         smaller = profile.timer_snapshot(_phase_payload(dict(pay_total=(3, 0.05))))
         self.assertEqual({}, profile.timer_delta(after, smaller))
 
