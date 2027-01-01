@@ -9,7 +9,8 @@ import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
+    ACK_PAIR, COUPON_FETCH, CPU_SAMPLE, CREATED_PAIR, DEBIT_PAIRS, EVENT_PAIR, FETCH_PAIRS,
+    IDLE_PAIR, INTAKE_PAIR, JIT_PAIR, WALLET_FETCH,
     WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
@@ -24,13 +25,15 @@ PROFILES = {
     CPU_SAMPLE: ('baseline',),
     COUPON_FETCH[0]: ('baseline', 'long'),
     COUPON_FETCH[1]: ('long', 'baseline'),
+    WALLET_FETCH[0]: ('baseline', 'long'),
+    WALLET_FETCH[1]: ('long', 'baseline'),
     DEBIT_PAIRS[0]: ('baseline', 'guarded'),
     DEBIT_PAIRS[1]: ('guarded', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items() if len(profiles) > 1}
 PROBES = (10, 20)
 JIT_CONDITIONING = (('primer', 5, 20),) * 4 + (('primer', 10, 30),)
-OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH, *DEBIT_PAIRS)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS, *DEBIT_PAIRS)
 COUPON_GROUPS = dict(claim='coupon-claim-consumer-group', issue='coupon-issue-v2-group', paid='coupon-order-paid-group')
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
@@ -39,11 +42,15 @@ DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'har
 def probe_rates(suite):
     if suite in DEBIT_PAIRS:
         return (*PROBES, 40, 80)
-    return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *COUPON_FETCH) else PROBES
+    return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR, CPU_SAMPLE, *FETCH_PAIRS) else PROBES
 
 
-def coupon_fetch_flags(extended):
+def coupon_fetch_flags(extended, wallet=False):
     base = '--spring.kafka.consumer.properties[fetch.'
+    if wallet:
+        return coupon_fetch_flags(True) + [
+            '--mall.coupon.redis-wallet.fetch-min-bytes=' + ('1' if extended else '4096'),
+            '--mall.coupon.redis-wallet.fetch-max-wait-ms=' + ('500' if extended else '8')]
     return [base + 'min.bytes]=' + ('1' if extended else '16384'),
             base + 'max.wait.ms]=' + ('500' if extended else '30')]
 
@@ -118,14 +125,18 @@ def validate_arms(control, trial):
         for arm, percent in ((control, 0), (trial, 100)):
             require(arm.get('guarded_capture_percent') == percent and arm.get('coupon_flags') == coupon_fetch_flags(True),
                     'Changed debit or coupon settings')
-    if suite in COUPON_FETCH:
+    if suite in FETCH_PAIRS:
         for arm, extended in ((control, False), (trial, True)):
-            require(arm.get('coupon_flags') == coupon_fetch_flags(extended), 'Unexpected coupon consumer flags')
+            require(arm.get('coupon_flags') == coupon_fetch_flags(extended, suite in WALLET_FETCH),
+                    'Unexpected coupon consumer flags')
+            if suite in WALLET_FETCH:
+                require(arm.get('guarded_capture_percent') == 0, 'Unexpected debit rollout')
             idle = arm.get('idle_coupon_polls', {})
             require(arm.get('coupon_idle_seconds', 0) >= 4 and set(idle) == {*COUPON_GROUPS, 'wallet'}
                     and all(g['fetch'] > 0 for g in idle.values()),
                     'Missing idle coupon measurements')
-        for kind in ('claim', 'issue'):
+        observed_groups = ('wallet',) if suite in WALLET_FETCH else ('claim', 'issue')
+        for kind in observed_groups:
             rates = [data['idle_coupon_polls'][kind]['fetch'] / data['coupon_idle_seconds']
                      for data in (control, trial)]
             require(rates[1] < rates[0] / 2, 'Coupon consumer idle fetch reduction not observed')
@@ -186,7 +197,7 @@ def paired_rates(control, trial):
                 evidence = debit_evidence(row, data['batch_profile'] == 'guarded')
                 require(row.get('debit_path') == evidence and (evidence['order_selects'] or 0) >= row['paid'],
                         'Unverified payment read count')
-            if data['experiment'] in COUPON_FETCH:
+            if data['experiment'] in FETCH_PAIRS:
                 require(row.get('coupon_fetches') == coupon_activity(row['delta'])
                         and all(group['fetch'] > 0 for group in row['coupon_fetches'].values()),
                         'Incomplete coupon consumer observations')
@@ -258,8 +269,8 @@ class EventTrial(WalletCapacityCheckout):
         if suite == CPU_SAMPLE:
             self.profiling = True
             self.data.update(sample_scope='middle-probe-window', recording_complete=False)
-        if suite in COUPON_FETCH:
-            self.data['coupon_flags'] = coupon_fetch_flags(profile == 'long')
+        if suite in FETCH_PAIRS:
+            self.data['coupon_flags'] = coupon_fetch_flags(profile == 'long', suite in WALLET_FETCH)
         if suite in DEBIT_PAIRS:
             self.data.update(coupon_flags=coupon_fetch_flags(True),
                              guarded_capture_percent=100 if profile == 'guarded' else 0)
@@ -290,7 +301,7 @@ class EventTrial(WalletCapacityCheckout):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
-        if self.experiment in (*COUPON_FETCH, *DEBIT_PAIRS) and service == 'coupon':
+        if self.experiment in (*FETCH_PAIRS, *DEBIT_PAIRS) and service == 'coupon':
             options.extend(self.data['coupon_flags'])
         if self.experiment in OBSERVED_PAIRS:
             if service == 'order':
@@ -305,7 +316,7 @@ class EventTrial(WalletCapacityCheckout):
             self.data['observed_compilation'] = verify_running_compilers(self.apps, self.arm == 'tiered')
         if self.idle_pair:
             self.phase('idle consumer baseline')
-            if self.experiment in COUPON_FETCH:
+            if self.experiment in FETCH_PAIRS:
                 def snapshot():
                     return coupon_polls(lab.fetch(self.ports['coupon'], 'prometheus'))
                 coupon_before, started = snapshot(), time.monotonic()
@@ -314,7 +325,7 @@ class EventTrial(WalletCapacityCheckout):
             self.check_apps()
             after = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus'))
             elapsed = time.monotonic() - start
-            if self.experiment in COUPON_FETCH:
+            if self.experiment in FETCH_PAIRS:
                 coupon_after = snapshot()
                 require(coupon_before.keys() == coupon_after.keys(), 'Changed idle coupon consumers')
                 counts = coupon_activity({k: v - coupon_before[k] for k, v in coupon_after.items()})
@@ -325,7 +336,7 @@ class EventTrial(WalletCapacityCheckout):
 
     def observed_coupon_counters(self, payload):
         readings = super().observed_coupon_counters(payload)
-        if self.experiment in COUPON_FETCH:
+        if self.experiment in FETCH_PAIRS:
             readings.update(coupon_polls(payload))
         return readings
 
@@ -369,7 +380,7 @@ class EventTrial(WalletCapacityCheckout):
         qualified = self.data['passed']
         self.data['passed'] = False
         for row in self.data['stages']:
-            if self.experiment in COUPON_FETCH:
+            if self.experiment in FETCH_PAIRS:
                 row['coupon_fetches'] = coupon_activity(row['delta'])
             if self.experiment in DEBIT_PAIRS:
                 row['debit_path'] = debit_evidence(row, self.arm == 'guarded')

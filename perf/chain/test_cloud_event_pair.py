@@ -23,6 +23,24 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_wallet_fetch_pair_modifies_only_the_active_wallet_consumer(self):
+        self.assertEqual(('baseline', 'long'), pair.PROFILES[pair.WALLET_FETCH[0]])
+        self.assertEqual(('long', 'baseline'), pair.PROFILES[pair.WALLET_FETCH[1]])
+        for suite in pair.WALLET_FETCH:
+            for arm in pair.PROFILES[suite]:
+                def init(trial, stack):
+                    trial.data = dict(guarded_capture_percent=0)
+                with patch.object(pair.WalletCapacityCheckout, '__init__', init):
+                    trial = pair.EventTrial(None, arm, suite)
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    options = trial.service_options('coupon', 'coupon', 23182)
+                self.assertEqual(pair.coupon_fetch_flags(True), options[:2])
+                self.assertEqual(['1', '500'] if arm == 'long' else ['4096', '8'],
+                                 [flag.split('=')[1] for flag in options[2:]])
+                self.assertEqual(0, trial.data['guarded_capture_percent'])
+                self.assertFalse(trial.data['early_intake'] or trial.data['reuse_created'])
+                self.assertEqual(cloud_background.settings(True), trial.data['background_order_flags'])
+
     def test_debit_pair_uses_one_strategy_and_unchanged_coupon_flags(self):
         first, reverse = pair.DEBIT_PAIRS
         self.assertEqual(('baseline', 'guarded'), pair.PROFILES[first])

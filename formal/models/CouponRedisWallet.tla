@@ -107,10 +107,16 @@ Send(k) ==
   /\ enqueued' = enqueued \cup {k}
   /\ UNCHANGED <<ids, state, remaining, phase, trusted, async, ready>>
 
+Deliverable(S) == {k \in S : state[k] \in {"fresh", "due"}}
+
 Consume(S) ==
   /\ async /\ ready /\ S \subseteq enqueued
-  /\ Persist({k \in S : state[k] \in {"fresh", "due"}}, S)
+  /\ Persist(Deliverable(S), S)
   /\ UNCHANGED <<async, enqueued, ready>>
+
+Poll ==
+  \/ \E k \in enqueued : Consume({k})
+  \/ \E a,b \in enqueued : a < b /\ Consume({a,b})
 
 ResolveDue(k) ==
   /\ ready /\ (~async \/ k \in enqueued)
@@ -121,7 +127,7 @@ WalletNext ==
   \/ AssignPartitions
   \/ /\ WalletStep /\ UNCHANGED <<async, enqueued, ready>>
   \/ \E k \in Keys : Send(k) \/ ResolveDue(k)
-  \/ \E a,b \in Keys : Consume({a,b})
+  \/ Poll
 
 NotifyWaiter ==
   /\ state[Watched] \in Committed
@@ -168,6 +174,13 @@ StrictBatch ==
     IN /\ InsertResult(S, Cardinality(S) - 1) = state
        /\ ((state[a] \notin {"fresh", "due"} \/ state[b] \notin {"fresh", "due"})
            => InsertResult(S, Cardinality(S)) = state)
+
+PollBatchIsolation ==
+  \A a,b \in enqueued :
+    LET writes == Deliverable({a,b})
+        committed == InsertResult(writes, Cardinality(writes))
+    IN /\ \A k \in writes : committed[k] = "wallet" /\ ids[k] # 0
+       /\ \A k \in (Keys \ writes) : committed[k] = state[k]
 
 ReceiptIntegrity ==
   \A k \in Keys, buyer \in 1..2 :

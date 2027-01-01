@@ -19,10 +19,12 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.listener.MessageListenerContainer;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.transaction.TransactionSystemException;
 
 import java.nio.file.Path;
@@ -459,6 +461,51 @@ class RedisCouponWalletTest {
         kafka.publish(template, List.of(a));
         assertEquals(2, metric("kafka_deferred"));
         verify(grants, never()).acknowledge(any(), anyList());
+    }
+
+    @Test
+    void walletListenerFetchSettingsKeepTheOriginalBatchAndRecoveryBounds() throws NoSuchMethodException {
+        var listener = RedisWalletKafka.class.getMethod("onTasks", List.class).getAnnotation(KafkaListener.class);
+        var defaults = new MockEnvironment();
+        var interactive = new MockEnvironment()
+                .withProperty("mall.coupon.redis-wallet.fetch-min-bytes", "1")
+                .withProperty("mall.coupon.redis-wallet.fetch-max-wait-ms", "500");
+        var properties = List.of(listener.properties());
+        assertEquals(List.of("max.poll.records=256", "fetch.min.bytes=4096", "fetch.max.wait.ms=8",
+                "session.timeout.ms=12000", "heartbeat.interval.ms=3000"),
+                properties.stream().map(defaults::resolveRequiredPlaceholders).toList());
+        assertEquals(List.of("max.poll.records=256", "fetch.min.bytes=1", "fetch.max.wait.ms=500",
+                "session.timeout.ms=12000", "heartbeat.interval.ms=3000"),
+                properties.stream().map(interactive::resolveRequiredPlaceholders).toList());
+    }
+
+    @Test
+    void oneRecordAndBatchedPollsReuseOriginalGrantsAfterAnInterleavedRedelivery() {
+        ObjectProvider<RedisCouponWallet> provider = mock();
+        var templates = mock(com.mall.coupon.mapper.CouponTemplateMapper.class);
+        template.setRedisIssueEpoch("epoch");
+        template.setStatus(com.mall.coupon.domain.enums.CouponEnums.TEMPLATE_ACTIVE);
+        when(templates.findReadOnly(51)).thenReturn(template);
+        var wallet = new RedisCouponWallet(templates, grants, rows, signals, meters);
+        when(provider.getObject()).thenReturn(wallet);
+        var kafka = new RedisWalletKafka(mock(), provider, meters, mock());
+        wallet.configureKafka(kafka);
+        var a = new RedisWalletTask(51, 1, "a", 101);
+        var b = new RedisWalletTask(51, 2, "b", 102);
+        var original = live(1, "a", 101);
+        var next = live(2, "b", 102);
+        when(grants.outstanding(template, List.of(a))).thenReturn(List.of(original));
+        when(grants.outstanding(template, List.of(a, b))).thenReturn(List.of(next));
+        kafka.onTasks(List.of(a));
+        kafka.onTasks(List.of(a, b));
+        var delivery = org.mockito.Mockito.inOrder(rows, grants);
+        delivery.verify(rows).persist(template, List.of(original));
+        delivery.verify(grants).acknowledge(template, List.of(original));
+        delivery.verify(rows).persist(template, List.of(next));
+        delivery.verify(grants).acknowledge(template, List.of(next));
+        verifyNoMoreInteractions(rows);
+        assertEquals(1, metric("kafka_replayed_or_stale"));
+        verify(grants, never()).allocate(any(), anyList());
     }
 
     @Test

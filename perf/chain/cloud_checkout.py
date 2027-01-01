@@ -1136,7 +1136,8 @@ class Runner:
                                            'component-event-created', 'component-event-intake', 'component-event-jit',
                                            'component-event-cpu', 'component-event-coupon-fetch',
                                            'component-event-coupon-reverse', 'component-event-debit',
-                                           'component-event-debit-reverse'):
+                                           'component-event-debit-reverse', 'component-event-wallet-fetch',
+                                           'component-event-wallet-reverse'):
             record_service_cost(result, service_start, end_services, clk, elapsed)
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():

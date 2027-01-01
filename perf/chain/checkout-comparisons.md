@@ -42,3 +42,9 @@ Run `component-event-debit` and `component-event-debit-reverse` on a hosted runn
 The guarded path updates only an owned, open, unexpired order matching the confirmed amount and coupon. A second statement inside the transaction checks the deadline again after acquiring the row and inserts the charge. Failed or ambiguous attempts retain the original locked verification and replay rules. The candidate checks require the existing MySQL deadline race, conflicting charge, payment confirmation and broker delivery tests. No database migration or production rollout is involved.
 
 Inspect `debit_path`, client strategy counters, commit counts and the number of order table reads per successful buyer. The SQL digest includes background reads. Compare only equal fully reconciled populations. Retain failed tiers for diagnosis, including delayed releases and unknown client outcomes. Stop dispatching these modes to return to the previous comparison set.
+
+## Wallet grant listener
+
+`component-event-wallet-fetch` and `component-event-wallet-reverse` isolate the active wallet listener on the protected checkout. Both arms use 1 byte / 500 ms for inherited coupon consumers, the original locked debit path, the same number of partitions and no Java profiling. The control uses the wallet defaults of 4096 bytes and 8 ms. The other arm uses 1 byte and 500 ms. A short wait can be useful for batch formation on a busy issuance stream. A small byte threshold can return one record promptly on a sparse stream.
+
+Check idle and live fetch rates, wallet insert statements per grant, redemption and payment latency on matching tiers. Keep the combined checkout result separate from standalone issuance capacity. Remove `mall.coupon.redis-wallet.fetch-min-bytes` and `mall.coupon.redis-wallet.fetch-max-wait-ms` overrides on restart to restore the original wallet policy. This comparison changes no offsets or group identifiers.
