@@ -67,6 +67,24 @@ class CaptureTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     runner.service_options('order', 'order', port)
 
+    def test_merchant_pair_retains_capture_limit_and_distinguishes_committed_wide_rows(self):
+        for suite, limits in module.MERCHANT_ARMS.items():
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            for report, limit in zip((first, second), limits):
+                self.assertEqual(limit, report['batch_limit'])
+                self.assertTrue(report['capture_assist'])
+                self.assertEqual(16, report['capture_batch_limit'])
+                self.assertEqual(2, report['capture_workers'])
+                item = second['comparison'][f'merchant-{limit}'][-1]['posting']
+                self.assertEqual(32 if limit == 32 else 0, item['large_rows'])
+                last = report['stages'][-1]
+                for changed in (dict(merchant_large_rows=33), dict(merchant_large_batches=2), dict(bulk_orders=1)):
+                    with self.assertRaises(RuntimeError):
+                        module.merchant_evidence(last | dict(delta=last['delta'] | changed), limit)
+            with self.assertRaises(RuntimeError):
+                module.verify_reference(first | dict(batch_limit=limits[1]), second)
+
     def test_assist_arms_retain_one_or_two_workers_and_verify_actual_promotions(self):
         for suite, maxima in module.ASSIST_ARMS.items():
             first = self.simulate(suite)
@@ -335,7 +353,14 @@ class CaptureTest(unittest.TestCase):
                                         capture_batched=size, capture_large_batches=int(size > 0), capture_large_rows=size)
                 row['capture_evidence'] = module.capture_evidence(row, workers, width)
                 row['poll_evidence']['capture'] = row['capture_evidence']
-                if suite in module.ASSIST_ARMS:
+                if suite in module.MERCHANT_ARMS:
+                    limit = runner.data['batch_limit']
+                    large = int(limit == 32 and row['posted'] >= 32)
+                    batches = int(row['posted'] >= limit)
+                    row['delta'].update(merchant_large_batches=large, merchant_large_rows=large * 32,
+                                        bulk_batches=batches, bulk_orders=batches * limit)
+                    row['poll_evidence']['posting'] = module.merchant_evidence(row, limit)
+                if suite in module.ASSIST_TRIALS:
                     row['delta']['assist_starts'] = int(runner.data['capture_assist'] and rate >= 80)
                     row['poll_evidence']['assist'] = module.assist_evidence(row, runner.data['capture_assist'])
                 if suite in module.SUBMIT_ARMS:
@@ -362,7 +387,10 @@ class CaptureTest(unittest.TestCase):
             stack.enter_context(patch.object(module.lab, 'check_host'))
             stack.enter_context(patch.object(module.lab, 'check_loopback'))
             stack.enter_context(patch.object(module.lab, 'until', side_effect=lambda check, *args: self.assertTrue(check())))
-            stack.enter_context(patch.object(module.lab, 'fetch', side_effect=[self.payload(1)] * 4 + [self.payload(2)]))
+            limit = module.MERCHANT_ARMS.get(suite, (16, 16))[second]
+            samples = [self.payload(i).replace('merchant_batch_limit 16', f'merchant_batch_limit {limit}')
+                       for i in (1, 1, 1, 1, 2)]
+            stack.enter_context(patch.object(module.lab, 'fetch', side_effect=samples))
             stack.enter_context(patch.object(module.time, 'monotonic', side_effect=[0, 4]))
             stack.enter_context(patch.object(module.time, 'sleep'))
             stack.enter_context(patch('builtins.print'))

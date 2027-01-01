@@ -87,6 +87,7 @@ jobs:
                       'guardedCaptureRejectsExistingChargeConflictAndKeepsOriginalEvidence',
                       'versionedCheckoutPostsFromKafkaWithTheDatabaseRetryJobDelayed',
                       'concurrentReceiptCapturesWithoutSharedSubmitLockKeepOneChargeAndOnePublish',
+                      'merchantWideBatchPostsOnceAndReplaysInMysql',
                       'payConfirmedSucceedsForNoCouponAndCouponAndRejectsMismatchAndRefundedCounterexample',
                       'outboxCreatedAckReuseAfterMysqlSkipLockedPreservesConcurrentPaidEvent',
                       'outboxCreatedAckProcessLossReplaysSafelyWithoutDuplicateDatabaseUpdate'}

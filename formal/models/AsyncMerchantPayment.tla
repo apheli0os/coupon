@@ -15,6 +15,22 @@ vars == <<coreVars, batchVars>>
 
 BatchIds == {"a", "b", "c"}
 Buyers == {"owner", "other"}
+MerchantLimit(size, singleDatabase, asynchronous, bulk) ==
+    IF size \in 1..16 THEN size
+    ELSE IF size = 32 /\ singleDatabase /\ asynchronous /\ bulk THEN 32 ELSE 0
+PostingSliceSize(width, remaining) == IF remaining > width THEN width ELSE remaining
+MerchantWidthSafety ==
+    /\ \A n \in 0..33, singleDatabase, asynchronous, bulk \in BOOLEAN :
+        LET width == MerchantLimit(n, singleDatabase, asynchronous, bulk)
+        IN /\ (n \in 1..16 => width = n)
+           /\ (width > 16 <=> n = 32 /\ singleDatabase /\ asynchronous /\ bulk)
+           /\ (width # 0 => width = n)
+    /\ \A size \in 1..64, width \in {16, 32} :
+        LET full == (size - 1) \div width
+            tail == PostingSliceSize(width, size - full * width)
+        IN /\ tail \in 1..width /\ full * width + tail = size
+           /\ full + 1 <= (size + 15) \div 16
+ASSUME MerchantWidthSafety
 
 Init ==
     /\ asyncV2 \in {FALSE, TRUE}

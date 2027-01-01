@@ -46,6 +46,8 @@ import java.util.OptionalInt;
 public class LocalPaymentTransactions {
 
     static final int DEFAULT_CAPTURE_BATCH_LIMIT = 16;
+    static final int DEFAULT_MERCHANT_BATCH_LIMIT = 16;
+    static final int WIDE_MERCHANT_BATCH_LIMIT = 32;
 
     private final SeckillOrderMapper orders;
     private final LocalPaymentMapper payments;
@@ -55,9 +57,12 @@ public class LocalPaymentTransactions {
     private final boolean combinedPaymentRead;
     private final boolean combinedCapture;
     private final int guardedBatchLimit;
+    private final int merchantBatchLimit;
     private final boolean bulkPosting;
     private final Counter bulkBatches;
     private final Counter bulkOrders;
+    private final Counter largeBatches;
+    private final Counter largeRows;
     private final Counter combinedCaptureHits;
     private MerchantPostingObserver observer;
 
@@ -69,16 +74,19 @@ public class LocalPaymentTransactions {
     @Autowired
     public LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments,
                                     Environment environment, MeterRegistry registry) {
-        this(orders, payments, environment, registry, configuredGuardedBatchLimit(environment));
+        this(orders, payments, environment, registry,
+                configuredGuardedBatchLimit(environment), configuredMerchantBatchLimit(environment));
     }
 
     private LocalPaymentTransactions(SeckillOrderMapper orders, LocalPaymentMapper payments,
-                                     Environment environment, MeterRegistry registry, int guardedBatchLimit) {
+                                     Environment environment, MeterRegistry registry,
+                                     int guardedBatchLimit, int merchantBatchLimit) {
         this.orders = orders;
         this.payments = payments;
         sharded = OrderShardRouting.sharded(environment);
         singleDatabase = !sharded;
         this.guardedBatchLimit = guardedBatchLimit;
+        this.merchantBatchLimit = merchantBatchLimit;
         shardGrouped = OrderShardRouting.shardGroupedEnabled(environment);
         bulkPosting = shardGrouped && environment.getProperty("mall.order.payment.merchant-bulk-sql", Boolean.class, false);
         combinedPaymentRead = OrderShardRouting.combinedPaymentReadEnabled(environment);
@@ -90,7 +98,27 @@ public class LocalPaymentTransactions {
         registry.gauge("mall.order.payment.shard_grouped", this, service -> service.sharded && service.shardGrouped ? 1.0 : 0.0);
         bulkBatches = registry.counter("mall.order.payment.merchant.bulk.batches");
         bulkOrders = registry.counter("mall.order.payment.merchant.bulk.orders");
+        largeBatches = registry.counter("mall.order.payment.merchant.large.batches");
+        largeRows = registry.counter("mall.order.payment.merchant.large.rows");
         combinedCaptureHits = registerCombinedCaptureHits(registry);
+    }
+
+    public static int configuredMerchantBatchLimit(Environment environment) {
+        String raw = environment.getProperty("mall.order.payment.merchant-batch-size", "1");
+        if ("32".equals(raw)) {
+            if (OrderShardRouting.sharded(environment)
+                    || !"true".equalsIgnoreCase(environment.getProperty("mall.order.payment.async-posting"))
+                    || !"true".equalsIgnoreCase(environment.getProperty("mall.order.payment.merchant-bulk-sql"))) {
+                throw new IllegalArgumentException(
+                        "32-row merchant posting requires one database, async posting and bulk SQL");
+            }
+            return WIDE_MERCHANT_BATCH_LIMIT;
+        }
+        int parsed = Integer.parseInt(raw.trim());
+        if (parsed < 1 || parsed > DEFAULT_MERCHANT_BATCH_LIMIT) {
+            throw new IllegalArgumentException("mall.order.payment.merchant-batch-size must be in 1..16 or 32");
+        }
+        return DEFAULT_MERCHANT_BATCH_LIMIT;
     }
 
     static int configuredGuardedBatchLimit(Environment environment) {
@@ -450,7 +478,7 @@ public class LocalPaymentTransactions {
     }
 
     private int postLockedDeliveries(List<Delivery> deliveries) {
-        if (deliveries.isEmpty() || deliveries.size() > 16) {
+        if (deliveries.isEmpty() || deliveries.size() > merchantBatchLimit) {
             throw new IllegalArgumentException("Invalid merchant batch size");
         }
         if (!singleDatabase) {
@@ -548,6 +576,10 @@ public class LocalPaymentTransactions {
                     try {
                         bulkBatches.increment();
                         bulkOrders.increment(size);
+                        if (size > DEFAULT_MERCHANT_BATCH_LIMIT) {
+                            largeBatches.increment();
+                            largeRows.increment(size);
+                        }
                     } catch (RuntimeException ignored) {
                     }
                 }

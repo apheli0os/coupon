@@ -20,7 +20,9 @@ WORKER_ARMS = {'component-pay-workers': (1, 2), 'component-pay-workers-reverse':
 WIDTH_ARMS = {'component-pay-width': (16, 32), 'component-pay-width-reverse': (32, 16)}
 SUBMIT_ARMS = {'component-pay-submit': ('redis', 'local'), 'component-pay-submit-reverse': ('local', 'redis')}
 ASSIST_ARMS = {'component-pay-assist': (1, 2), 'component-pay-assist-reverse': (2, 1)}
-CAPTURE_TRIALS = WORKER_ARMS.keys() | WIDTH_ARMS.keys() | SUBMIT_ARMS.keys() | ASSIST_ARMS.keys()
+MERCHANT_ARMS = {'component-pay-merchant': (16, 32), 'component-pay-merchant-reverse': (32, 16)}
+ASSIST_TRIALS = ASSIST_ARMS.keys() | MERCHANT_ARMS.keys()
+CAPTURE_TRIALS = WORKER_ARMS.keys() | WIDTH_ARMS.keys() | SUBMIT_ARMS.keys() | ASSIST_TRIALS
 WORKER_PLAN = (*PLAN[:-2], (1500, 20), (2000, 20))
 
 
@@ -33,11 +35,12 @@ def payment_arm(suite, second):
     arm = POLL_ARMS[suite][second] if suite in POLL_ARMS else None
     if suite in CAPTURE_TRIALS:
         arm = 'long'
-    workers = ASSIST_ARMS.get(suite, WORKER_ARMS.get(suite, (1, 1)))[second]
+    workers = 2 if suite in MERCHANT_ARMS else ASSIST_ARMS.get(suite, WORKER_ARMS.get(suite, (1, 1)))[second]
     return dict(experiment=suite, second_stack=second, order_port=lab.listener_ports(second)[0]['order'],
                 batched=arm is not None or second, fetch_arm=arm,
                 submit_scope=SUBMIT_ARMS.get(suite, (None, None))[second],
-                capture_workers=workers, capture_assist=suite in ASSIST_ARMS and workers == 2,
+                capture_workers=workers, capture_assist=suite in ASSIST_TRIALS and workers == 2,
+                batch_limit=MERCHANT_ARMS.get(suite, (16, 16))[second],
                 capture_queue_limit=64, capture_wait_ms=120,
                 capture_batch_limit=WIDTH_ARMS.get(suite, (16, 16))[second],
                 fetch_options=background.settings(arm == 'long') if arm else [])
@@ -65,10 +68,21 @@ def assist_evidence(row, enabled):
     return dict(enabled=enabled, starts=started)
 
 
+def merchant_evidence(row, limit):
+    delta = row['delta']
+    batches, orders = delta['bulk_batches'], delta['bulk_orders']
+    large, wide = delta['merchant_large_batches'], delta['merchant_large_rows']
+    require(limit in (16, 32) and all(type(x) is int for x in (batches, orders, large, wide))
+            and 0 <= large <= batches and 17 * large <= wide <= limit * large
+            and 2 * (batches - large) <= orders - wide <= 16 * (batches - large)
+            and 0 <= orders <= row['posted'], 'Invalid committed merchant batch evidence')
+    return dict(limit=limit, batches=batches, orders=orders, large_batches=large, large_rows=wide)
+
+
 def verify_arm(data, suite, second):
     require(all(data.get(k) == v for k, v in payment_arm(suite, second).items())
             and data['workload'] == 'component-pay' and data['local_session_state'] is True
-            and data['workers'] == 2 and data['partitions'] == 8 and data['batch_limit'] == 16
+            and data['workers'] == 2 and data['partitions'] == 8
             and data['guarded_capture_percent'] == 100
             and data['inflight_limit'] == 512, 'Unexpected payment configuration')
     rows = data['stages']
@@ -82,7 +96,10 @@ def verify_arm(data, suite, second):
         workers = data['capture_workers']
         width = data['capture_batch_limit'] if suite in WIDTH_ARMS else None
         for row in rows:
-            if suite in ASSIST_ARMS:
+            if suite in MERCHANT_ARMS:
+                require(row['poll_evidence'].get('posting') == merchant_evidence(row, data['batch_limit']),
+                        'Unverified merchant posting width')
+            if suite in ASSIST_TRIALS:
                 require(row['poll_evidence'].get('assist') == assist_evidence(row, data['capture_assist']),
                         'Unverified batch assistance')
             if suite in SUBMIT_ARMS:
@@ -118,6 +135,8 @@ def verify_reference(base, current):
 
 
 def comparison_key(data):
+    if data['experiment'] in MERCHANT_ARMS:
+        return 'merchant-' + str(data['batch_limit'])
     if data['experiment'] in ASSIST_ARMS:
         return 'assist' if data['capture_assist'] else 'single'
     if data['experiment'] in SUBMIT_ARMS:
@@ -269,7 +288,7 @@ class DirectPayment(merchant.MerchantDrain):
         expected = payment_arm(self.data['experiment'], self.data['second_stack'])
         require(all(self.data.get(k) == v for k, v in expected.items()), 'Unexpected payment service settings')
         flags = super().service_options(service, name, port)
-        if self.data['experiment'] in ASSIST_ARMS:
+        if self.data['experiment'] in ASSIST_TRIALS:
             flags.append('--mall.order.payment.capture-assist=' + str(self.data['capture_assist']).lower())
         if self.data['experiment'] in SUBMIT_ARMS:
             flags.extend(['--mall.order.checkout-observation.enabled=true',
@@ -311,7 +330,12 @@ class DirectPayment(merchant.MerchantDrain):
         if width is not None:
             self.data['observed_capture_batch_limit'] = int(lab.value(payload, 'mall_order_payment_capture_guarded_batch_limit'))
         self.data['observed_capture_workers'] = int(lab.value(payload, 'mall_order_payment_capture_workers'))
-        if self.data['experiment'] in ASSIST_ARMS:
+        if self.data['experiment'] in MERCHANT_ARMS:
+            for key in ('batches', 'rows'):
+                reading = lab.value(payload, 'mall_order_payment_merchant_large_' + key + '_total')
+                require(reading is not None and reading >= 0 and reading.is_integer(), 'Missing merchant width counter')
+                counters['merchant_large_' + key] = int(reading)
+        if self.data['experiment'] in ASSIST_TRIALS:
             starts = lab.value(payload, 'mall_order_payment_capture_assist_starts_total')
             require(lab.value(payload, 'mall_order_payment_capture_assist_enabled') == int(self.data['capture_assist'])
                     and lab.value(payload, 'mall_order_payment_capture_guarded_batch_limit') == 16
@@ -454,7 +478,9 @@ class DirectPayment(merchant.MerchantDrain):
         row['stop_reasons'] = stop_reasons(row, capture_trial)
         if self.data['fetch_arm']:
             row['poll_evidence'] = poll_evidence(row)
-            if self.data['experiment'] in ASSIST_ARMS:
+            if self.data['experiment'] in MERCHANT_ARMS:
+                row['poll_evidence']['posting'] = merchant_evidence(row, self.data['batch_limit'])
+            if self.data['experiment'] in ASSIST_TRIALS:
                 row['poll_evidence']['assist'] = assist_evidence(row, self.data['capture_assist'])
             if self.data['experiment'] in SUBMIT_ARMS:
                 row['poll_evidence']['submit'] = submit_evidence(row, self.data['submit_scope'])
@@ -480,7 +506,7 @@ class DirectPayment(merchant.MerchantDrain):
         ephemeral = tuple(map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split()))
         lab.check_lab_ports(lab.LAB_PORTS, ephemeral, lab.check_loopback)
         self.data.update(workload='component-pay', scope='seeded-unbound-capture', services=['order'],
-                         front_end='CAPTURED', gateway=False, order_polling=False, batch_limit=16,
+                         front_end='CAPTURED', gateway=False, order_polling=False,
                          local_session_state=True, run_id=os.environ['GITHUB_RUN_ID'],
                          run_attempt=os.environ['GITHUB_RUN_ATTEMPT'])
         if lab.SECOND_STACK:
@@ -496,7 +522,7 @@ class DirectPayment(merchant.MerchantDrain):
             lab.check_loopback(lab.PORTS[key])
         lab.until(lambda: lab.assignments(lab.fetch(port, 'prometheus'), merchant.GROUP) == [4, 4],
                   50, 'Missing merchant consumer assignments')
-        require(lab.value(lab.fetch(port, 'prometheus'), 'mall_order_payment_merchant_batch_limit') == 16,
+        require(lab.value(lab.fetch(port, 'prometheus'), 'mall_order_payment_merchant_batch_limit') == self.data['batch_limit'],
                 'Unexpected batch limit')
         if self.data['fetch_arm']:
             self.observe_idle(port)

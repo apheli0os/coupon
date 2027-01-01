@@ -710,6 +710,108 @@ class OrderServiceIntegrationIT {
         }
     }
 
+    private LocalPaymentTransactions wideMerchantChannel(MeterRegistry meters) {
+        var environment = new MockEnvironment()
+                .withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.merchant-bulk-sql", "true")
+                .withProperty("mall.order.payment.merchant-batch-size", "32");
+        var proxy = new ProxyFactory(new LocalPaymentTransactions(orderMapper, paymentMapper, environment, meters));
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(transactions.getTransactionManager());
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        proxy.addAdvice(advice);
+        return (LocalPaymentTransactions) proxy.getProxy();
+    }
+
+    @Test
+    void merchantWideBatchPostsOnceAndReplaysInMysql() {
+        var meters = new SimpleMeterRegistry();
+        var owners = new ArrayList<Delivery>();
+        var total = new BigDecimal("17.00");
+        try {
+            var wide = wideMerchantChannel(meters);
+            for (int i = 0; i < 50; i++) {
+                var owner = new Delivery(915900L + i, "merchant-wide-" + i);
+                owners.add(owner);
+                insertBatchPaymentOrder(owner, 94590L, total, total);
+                assertEquals(PostingAction.PUBLISH,
+                        channel.captureForDelivery(owner.userId(), owner.orderId(), new ConfirmedPayment(total, null)));
+            }
+            var batch17 = owners.subList(0, 17);
+            var batch32 = owners.subList(17, 49);
+            assertThrows(IllegalArgumentException.class, () -> channel.postCapturedBatch(batch17));
+            assertThrows(IllegalArgumentException.class, () -> wide.postCapturedBatch(owners.subList(0, 33)));
+
+            assertEquals(17, wide.postCapturedBatch(batch17));
+            assertEquals(0, wide.postCapturedBatch(batch17));
+            assertEquals(1, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(17, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(17, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            jdbcTemplate.execute("""
+                    CREATE TRIGGER reject_wide_merchant_ledger BEFORE INSERT ON order_payment_ledger
+                    FOR EACH ROW BEGIN
+                        IF NEW.user_id = 915948 AND NEW.order_id = 'merchant-wide-48' THEN
+                            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Reject wide merchant ledger';
+                        END IF;
+                    END
+                    """);
+            try {
+                assertThrows(DataAccessException.class, () -> wide.postCapturedBatch(batch32));
+                assertEquals(32, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM seckill_order WHERE user_id BETWEEN 915917 AND 915948 AND status=3",
+                        Integer.class));
+                assertEquals(0, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM order_payment_ledger WHERE user_id BETWEEN 915917 AND 915948",
+                        Integer.class));
+                assertEquals(32, jdbcTemplate.queryForObject(
+                        "SELECT COUNT(*) FROM local_channel_charge WHERE user_id BETWEEN 915917 AND 915948 AND next_attempt IS NOT NULL",
+                        Integer.class));
+                assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+                assertEquals(17, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+            } finally {
+                jdbcTemplate.execute("DROP TRIGGER reject_wide_merchant_ledger");
+            }
+
+            assertEquals(32, wide.postCapturedBatch(batch32));
+            assertEquals(0, wide.postCapturedBatch(batch32));
+            assertEquals(2, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(2, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            var mixed32 = owners.subList(18, 50);
+            assertEquals(1, wide.postCapturedBatch(mixed32));
+            assertEquals(0, wide.postCapturedBatch(mixed32));
+            assertEquals(2, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+            assertEquals(2, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(49, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+            assertEquals(0, jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM local_channel_charge WHERE user_id BETWEEN 915900 AND 915949 AND next_attempt IS NOT NULL",
+                    Integer.class));
+            for (var owner : owners) {
+                var charge = paymentMapper.charge(owner.userId(), owner.orderId());
+                var ledger = paymentMapper.ledger(owner.userId(), owner.orderId());
+                assertEquals(1, orderMapper.paymentStatus(owner.orderId(), owner.userId()));
+                assertEquals(total, charge.capturedAmount());
+                assertEquals(total, ledger.capturedAmount());
+                assertEquals(charge.capturedAt(), ledger.paidAt());
+                assertEquals(State.PAID, ledger.state());
+                assertEquals(Reason.SETTLED, ledger.reason());
+            }
+        } finally {
+            meters.close();
+            for (var row : owners) {
+                jdbcTemplate.update("DELETE FROM order_payment_ledger WHERE user_id=? AND order_id=?", row.userId(), row.orderId());
+            }
+            deleteBatchPaymentOrders(owners.toArray(Delivery[]::new));
+        }
+    }
+
     @Test
     void guardedBatchRollsBackPartialSelectionDuplicateChargeAndDeliveryFailureBeforeRetry() {
         var first = new Delivery(910081L, "guarded-r-a");

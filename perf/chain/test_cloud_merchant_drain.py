@@ -10,6 +10,7 @@ class MerchantDrainTest(unittest.TestCase):
         settings = ['before', flag+'8', 'after']
         self.assertEqual(['before', flag+'16', 'after'], drain.merchant_options(settings, 16))
         self.assertEqual(settings, drain.merchant_options(settings, 8))
+        self.assertEqual(['before', flag+'32', 'after'], drain.merchant_options(settings, 32))
         for options, width in (([], 8), (settings * 2, 16), (settings, 18), ([flag+'16'], 8)):
             with self.assertRaises(RuntimeError):
                 drain.merchant_options(options, width)

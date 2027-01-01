@@ -494,6 +494,115 @@ class AsyncMerchantPaymentTest {
         assertEquals(1, count("local_channel_charge WHERE next_attempt IS NOT NULL"));
     }
 
+    private static MockEnvironment wideMerchantEnv() {
+        return new MockEnvironment()
+                .withProperty("mall.order.payment.combined-read", "true")
+                .withProperty("mall.order.payment.async-posting", "true")
+                .withProperty("mall.order.payment.merchant-bulk-sql", "true")
+                .withProperty("mall.order.payment.merchant-batch-size", "32");
+    }
+
+    private void rejectWideMerchant(MockEnvironment env, int consumerBatchSize) {
+        assertThrows(IllegalArgumentException.class, () -> new LocalPaymentTransactions(orders, mapper, env, meters));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PaymentCapturedConsumer(tx, env, meters, consumerBatchSize, null, publisher));
+    }
+
+    @Test
+    void wideMerchantLimitRequiresSingleDatabaseAsyncPostingAndBulkSqlAtBothEntrypoints() {
+        var base = new MockEnvironment();
+        assertEquals(16, LocalPaymentTransactions.configuredMerchantBatchLimit(base));
+        assertThrows(IllegalArgumentException.class, () -> tx.postCapturedBatch(fresh(17, 1100)));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, base, meters, 0));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, base, meters, 17));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, base, meters, 32));
+        assertEquals(16, LocalPaymentTransactions.configuredMerchantBatchLimit(
+                base.withProperty("mall.order.payment.merchant-batch-size", "01")));
+        for (String malformed : List.of("", "0", "17", "31", "33", "032", " 32", "32.0", "wide")) {
+            rejectWideMerchant(wideMerchantEnv().withProperty("mall.order.payment.merchant-batch-size", malformed), 16);
+        }
+        for (String option : List.of("async-posting", "merchant-bulk-sql")) {
+            rejectWideMerchant(wideMerchantEnv().withProperty("mall.order.payment." + option, "false"), 32);
+            rejectWideMerchant(wideMerchantEnv().withProperty("mall.order.payment." + option, "1"), 32);
+        }
+        var sharded = wideMerchantEnv();
+        sharded.setActiveProfiles("sharding");
+        rejectWideMerchant(sharded, 32);
+
+        var valid = wideMerchantEnv();
+        assertEquals(32, LocalPaymentTransactions.configuredMerchantBatchLimit(valid));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, valid, meters, 17));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, valid, meters, 31));
+        assertThrows(IllegalArgumentException.class, () -> new PaymentCapturedConsumer(tx, valid, meters, 33));
+        var registry = new SimpleMeterRegistry();
+        try {
+            var wideTx = new LocalPaymentTransactions(orders, mapper, valid, registry);
+            new PaymentCapturedConsumer(wideTx, valid, registry, 32, null, publisher);
+            assertEquals(32, registry.get("mall.order.payment.merchant.batch.limit").gauge().value());
+            assertEquals(0, registry.get("mall.order.payment.merchant.large.batches").counter().count());
+            assertEquals(0, registry.get("mall.order.payment.merchant.large.rows").counter().count());
+        } finally {
+            registry.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {17, 32})
+    void wideMerchantBatchPostsInFiveStatementsAndCountsLargeOnlyAboveSixteen(int size) {
+        var wide = transactions(wideMerchantEnv());
+        var rows = fresh(size, 1200);
+        dialect.statements = 0;
+        assertEquals(size, wide.postCapturedBatch(rows));
+        assertEquals(5, dialect.statements);
+        dialect.statements = 0;
+        assertEquals(0, wide.postCapturedBatch(rows));
+        assertEquals(1, dialect.statements);
+        assertEquals(1, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+        assertEquals(size, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+        assertEquals(size, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+        assertEquals(size, count("order_payment_ledger WHERE state='PAID'"));
+        assertThrows(IllegalArgumentException.class, () -> wide.postCapturedBatch(fresh(33, 1300)));
+    }
+
+    @Test
+    void wideMerchantMixedReplayFailureAndConsumerDeliveryKeepExactLargeCounts() {
+        var env = wideMerchantEnv();
+        var wide = transactions(env);
+        var rows = fresh(32, 1400);
+        assertEquals(16, wide.postCapturedBatch(rows.subList(0, 16)));
+        assertEquals(16, wide.postCapturedBatch(rows));
+        assertEquals(2, meters.get("mall.order.payment.merchant.bulk.batches").counter().count());
+        assertEquals(32, meters.get("mall.order.payment.merchant.bulk.orders").counter().count());
+        assertEquals(0, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+        assertEquals(0, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+        var retryRows = fresh(20, 1500);
+        db.execute("ALTER TABLE local_channel_charge ADD CONSTRAINT keep_wide CHECK(user_id<>1510 OR next_attempt IS NOT NULL)");
+        assertThrows(RuntimeException.class, () -> wide.postCapturedBatch(retryRows));
+        assertEquals(0, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+        assertEquals(0, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+        assertEquals(20, count("seckill_order WHERE user_id BETWEEN 1501 AND 1520 AND status=3"));
+        db.execute("ALTER TABLE local_channel_charge DROP CONSTRAINT keep_wide");
+        assertEquals(20, wide.postCapturedBatch(retryRows));
+        assertEquals(1, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+        assertEquals(20, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+
+        var consumerRows = fresh(32, 1600);
+        var receiver = new PaymentCapturedConsumer(wide, env, meters, 32, null, publisher);
+        var records = new ArrayList<ConsumerRecord<String, PaymentCapturedMessage>>(32);
+        for (int i = 0; i < consumerRows.size(); i++) {
+            var item = consumerRows.get(i);
+            records.add(new ConsumerRecord<>(PaymentCapturedMessage.TOPIC, 0, i, item.orderId(),
+                    new PaymentCapturedMessage(item.userId(), item.orderId())));
+        }
+        receiver.consume(records);
+        receiver.consume(records);
+        assertEquals(2, meters.get("mall.order.payment.merchant.large.batches").counter().count());
+        assertEquals(52, meters.get("mall.order.payment.merchant.large.rows").counter().count());
+        assertEquals(84, count("order_payment_ledger WHERE state='PAID'"));
+    }
+
     private int count(String table) {
         return db.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class);
     }

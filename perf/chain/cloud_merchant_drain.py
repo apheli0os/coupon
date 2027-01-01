@@ -57,7 +57,7 @@ def validate_counts(delta, posted, sent):
 
 def merchant_options(options, batch):
     flag = '--mall.order.payment.merchant-batch-size='
-    require(batch in (8, 16) and [x for x in options if x.startswith(flag)] == [flag + '8'],
+    require(batch in (8, 16, 32) and [x for x in options if x.startswith(flag)] == [flag + '8'],
             'Ambiguous merchant batch configuration')
     return [flag + str(batch) if x.startswith(flag) else x for x in options]
 
