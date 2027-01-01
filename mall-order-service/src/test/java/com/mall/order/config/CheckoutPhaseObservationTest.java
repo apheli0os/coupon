@@ -255,13 +255,13 @@ class CheckoutPhaseObservationTest {
                     filter.doFilter(payRequest, new MockHttpServletResponse(), (req, res) -> {
                         assertThrows(BizException.class, () ->
                                 controller.payWithReceipt("ORD-1", new ConfirmedPaymentRequest("12.30", "NONE")));
-                        res.setStatus(200);
                     });
                     state.failPay.set(false);
                     assertNull(tracker.active());
                     assertClosedGroup(registry, PAY_SEGMENTS, CheckoutPhaseTracker.PAY_TOTAL, 1L);
 
-                    filter.doFilter(payRequest, new MockHttpServletResponse(), (req, res) -> res.setStatus(401));
+                    var unauthorized = new MockHttpServletResponse();
+                    filter.doFilter(payRequest, unauthorized, (req, res) -> unauthorized.setStatus(401));
                     assertClosedGroup(registry, PAY_SEGMENTS, CheckoutPhaseTracker.PAY_TOTAL, 1L);
 
                     assertThrows(IOException.class, () -> filter.doFilter(payRequest, new MockHttpServletResponse(), (req, res) -> {
@@ -281,7 +281,6 @@ class CheckoutPhaseObservationTest {
                     state.failBind.set(true);
                     filter.doFilter(bindRequest, new MockHttpServletResponse(), (req, res) -> {
                         assertThrows(BizException.class, () -> controller.applyCoupon("ORD-1", bindDto));
-                        res.setStatus(200);
                     });
                     state.failBind.set(false);
                     assertClosedGroup(registry, BIND_SEGMENTS, CheckoutPhaseTracker.BIND_TOTAL, 1L);
