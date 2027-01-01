@@ -1,8 +1,10 @@
 package com.mall.coupon.domain.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.math.BigDecimal;
@@ -28,6 +30,9 @@ public class CouponTemplate {
     private String productCode;
     private Integer total;
     private Integer received;
+    @JsonIgnore
+    @TableField(select = false)
+    private String redisIssueEpoch;
     private Integer perUserLimit;
     /** 领取后有效天数 */
     private Integer validDays;
@@ -37,4 +42,8 @@ public class CouponTemplate {
     private Integer status;
     private LocalDateTime createTime;
     private LocalDateTime updateTime;
+
+    public boolean usesRedisInventory() {
+        return redisIssueEpoch != null;
+    }
 }

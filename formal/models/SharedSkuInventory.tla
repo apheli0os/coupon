@@ -35,9 +35,17 @@ StopAdmission(c) ==
   /\ c \in open \ closing
   /\ closing' = closing \cup {c}
   /\ UNCHANGED <<free,open,closed,assigned,pending,sales,ordinary,returned,lateReturns>>
+Outstanding(c) == Cardinality(sales \cap ({c} \X Customers))
+CloseSnapshot(c, count, firstRead, finalRead) ==
+  /\ count = Outstanding(c)
+  /\ firstRead = finalRead
+  /\ finalRead + count = assigned[c] + Outstanding(c)
 Close(c) ==
   /\ c \in closing /\ \A u \in Customers : <<c,u>> \notin pending
-  /\ free' = free + assigned[c] /\ assigned' = [assigned EXCEPT ![c] = 0]
+  /\ \E remaining \in 0..Total :
+       /\ CloseSnapshot(c, Outstanding(c), remaining, assigned[c])
+       /\ free' = free + remaining
+  /\ assigned' = [assigned EXCEPT ![c] = 0]
   /\ open' = open \ {c} /\ closing' = closing \ {c} /\ closed' = closed \cup {c}
   /\ UNCHANGED <<pending,sales,ordinary,returned,lateReturns>>
 Cancel(c,u) ==
@@ -70,5 +78,8 @@ Conserved == free + Cardinality(QuotaUnits) + Cardinality(pending) + Cardinality
                 + Cardinality(ordinary) + Cardinality(lateReturns) = Total
 NoResurrection == sales \cap returned = {} /\ \A u \in ordinary : <<0,u>> \notin returned
 ClosedHasNoPending == \A c \in closed : \A u \in Customers : <<c,u>> \notin pending
+StaleCloseRejected ==
+  \A c \in closing, a,b \in 0..Total :
+    (a # b \/ b # assigned[c]) => ~CloseSnapshot(c, Outstanding(c), a, b)
 ClosingRetainsQuota == closing \subseteq open /\ closing \cap closed = {}
 ====

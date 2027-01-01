@@ -18,6 +18,18 @@ AdmissionComplete ==
   /\ response' \in {"none", "refused"}
   /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
 
+ReadyWithoutGrant == {"refused", "unknown", "expiredUndelivered"}
+InlineDecision ==
+  /\ response = "none"
+  /\ response' \in ReadyWithoutGrant
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
+InlineReceipt ==
+  /\ response = "none"
+  /\ call \in {Owner(id) : id \in confirmed}
+  /\ response' = "inline"
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
 ObserveConfirmed ==
   /\ response = "none" /\ call \in sent
   /\ response' = "delivered" /\ waiting' = {} /\ budget' = 0
@@ -53,6 +65,12 @@ Commit(batch, changed) ==
              THEN sent \cup {Owner(id) : id \in batch} ELSE sent
   /\ UNCHANGED <<deadline, wallet, waiting, response, call, admission, budget>>
 
+ConfirmWallet(id) ==
+  /\ id \in wallet
+  /\ confirmed' = confirmed \cup {id}
+  /\ sent' = sent \cup {Owner(id)}
+  /\ UNCHANGED <<deadline, wallet, waiting, response, call, admission, budget>>
+
 Notify ==
   /\ response \in {"pending", "signal"}
   /\ call \in waiting \cap sent
@@ -61,25 +79,72 @@ Notify ==
 
 Timeout ==
   /\ call \in waiting
-  /\ waiting' = {} /\ response' = "lookup"
+  /\ waiting' = {} /\ response' = IF response = "pending" THEN "writing" ELSE "lookup"
   /\ budget' = 0 /\ UNCHANGED <<deadline, wallet, confirmed, sent, call, admission>>
+
+NoSlot ==
+  /\ response = "none"
+  /\ response' = "writing"
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
+
+OriginalRequest(id) == IF id = 1 THEN "A" ELSE "B"
+RecentReceipt(owner, request) ==
+  {id \in Items : Owner(id) = owner /\ owner \in sent /\ OriginalRequest(id) = request}
+AtWrite(buyer, request, valid) ==
+  IF valid /\ buyer = call /\ RecentReceipt(buyer, request) # {} THEN "refreshed" ELSE "lookup"
+
+WritePending ==
+  /\ response = "writing"
+  /\ \E buyer \in Keys, request \in {"A", "B", "unseen"}, valid \in BOOLEAN :
+       response' = AtWrite(buyer, request, valid)
+  /\ UNCHANGED <<deadline, wallet, confirmed, waiting, sent, call, admission, budget>>
 
 LoseNotification ==
   /\ sent' = {}
   /\ UNCHANGED <<deadline, wallet, confirmed, response, waiting, call, admission, budget>>
 
 Next ==
-  \/ AdmissionComplete \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ AdmissionComplete \/ InlineDecision \/ InlineReceipt \/ ObserveConfirmed \/ Observe \/ LoseNotification \/ Notify \/ Timeout
+  \/ NoSlot \/ WritePending
   \/ \E available \in BOOLEAN : ObserveSignal(available)
   \/ SignalDeadline
-  \/ \E id \in Items : Materialize(id)
+  \/ \E id \in Items : Materialize(id) \/ ConfirmWallet(id)
   \/ \E batch \in SUBSET Items : \E credited \in SUBSET batch : Commit(batch, credited)
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Timeout) /\ WF_vars(WritePending)
+RefreshSafety ==
+  /\ (response = "refreshed" => call \in {Owner(id) : id \in confirmed \cap wallet})
+  /\ \A buyer \in Keys, request \in {"A", "B", "unseen"}, valid \in BOOLEAN :
+       AtWrite(buyer, request, valid) = "refreshed" =>
+         /\ valid /\ buyer = call /\ call \in sent
+         /\ \E id \in confirmed \cap wallet : Owner(id) = call /\ OriginalRequest(id) = request
+RefreshOnce == [][
+  /\ (response # "refreshed" /\ response' = "refreshed" =>
+        /\ response = "writing" /\ call \in sent
+        /\ UNCHANGED <<wallet, confirmed, waiting, sent, call, admission, budget>>)
+  /\ (response = "refreshed" => response' = "refreshed")
+]_vars
+PendingWritten == [](response = "writing" => <>(response \in {"lookup","refreshed"}))
+RecentReceiptSafety ==
+  \A owner \in Keys, request \in {"A", "B", "unseen"} :
+    LET hit == RecentReceipt(owner, request)
+    IN /\ Cardinality(hit) <= 1
+       /\ hit \subseteq (wallet \cap confirmed)
+       /\ \A id \in hit : owner = Owner(id) /\ request = OriginalRequest(id)
 AfterCommitOnly ==
   /\ confirmed \subseteq wallet
   /\ sent \subseteq {Owner(id) : id \in confirmed}
   /\ (response = "delivered" => call \in {Owner(id) : id \in confirmed})
+InlineReceiptSafety ==
+  response = "inline" =>
+    /\ waiting = {} /\ budget = 0
+    /\ call \in {Owner(id) : id \in confirmed \cap wallet}
+InlineDoesNotWake == [][
+  /\ (response # "inline" /\ response' = "inline" =>
+        /\ response = "none"
+        /\ UNCHANGED <<wallet, confirmed, waiting, sent, call, admission, budget>>)
+  /\ (response = "inline" => response' = "inline")
+]_vars
 ObserveAfterAdmission == [][
   /\ (response # "pending" /\ response' = "pending" => response = "none")
   /\ (response # "signal" /\ response' = "signal" => response = "readPending" /\ admission < 120)
@@ -92,6 +157,10 @@ CommittedWakeOnly == [][
      /\ waiting' = {} /\ budget' = 0
 ]_vars
 RefusalIsTerminal == [][response = "refused" => response' = "refused"]_vars
+InlineDecisionIsFinal == [][
+  /\ (response \in ReadyWithoutGrant => response' = response)
+  /\ (response' \in ReadyWithoutGrant => waiting' = {} /\ budget' = 0)
+]_vars
 Bounded == waiting \subseteq {call} /\ (response \in {"pending", "signal", "signalExpired"}) = (call \in waiting)
 GraceBound ==
   /\ ((waiting = {} \/ response = "signalExpired") = (budget = 0))

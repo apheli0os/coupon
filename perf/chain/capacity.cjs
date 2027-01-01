@@ -170,6 +170,32 @@ async function query(sql) {
   return stdout.trim();
 }
 
+async function prepareSmokeCountQuery(isSmoke, env, containerQuery = query, run = runCommand) {
+  if (!isSmoke || !env.BENCH_CI_PORT_PREFIX) return containerQuery;
+  const { mysql: mysqlPort } = chainPorts(env);
+  const hostQuery = async sql => {
+    try {
+      const { stdout } = await run('mysql', ['--no-defaults', '--protocol=TCP', '--host=127.0.0.1', '--port=' + mysqlPort,
+        '--user=root', '--batch', '--skip-column-names', '--connect-timeout=2', '-e', sql],
+        { env: { ...env, MYSQL_PWD: secrets.BENCH_DB_PASSWORD }, timeout: 10000, windowsHide: true });
+      return stdout.trim();
+    } catch {
+      throw new Error('Hosted smoke MySQL count query failed');
+    }
+  };
+  const sql = 'SELECT @@server_uuid';
+  const [container, host] = await Promise.allSettled([containerQuery(sql), hostQuery(sql)]);
+  if (container.status !== 'fulfilled' || host.status !== 'fulfilled') {
+    throw new Error('Smoke MySQL server identity probe failed');
+  }
+  const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+  if (typeof container.value !== 'string' || container.value.length !== 36 || !uuid.test(container.value)
+      || container.value !== host.value) {
+    throw new Error('Smoke MySQL server identity mismatch');
+  }
+  return hostQuery;
+}
+
 async function dbActivity(id, withTimings = false) {
   const sql = 'SELECT COUNT(*),COUNT(DISTINCT user_id),COUNT(DISTINCT order_id) '
     + 'FROM mall_order.seckill_order WHERE activity_id=' + id
@@ -466,7 +492,7 @@ function counterDelta(before, after) {
   }));
 }
 
-async function stage(rate, seconds, phase, sampleVisibility = true) {
+async function stage(rate, seconds, phase, sampleVisibility = true, countQuery = query) {
   const planned = rate * seconds;
   const row = { phase, rate, planned, requested_duration_s: seconds, step: 'prepare', scheduled: 0,
     outcomes: {}, measurement_errors: {}, measurement_complete: false, accounting_passed: false, passes: false };
@@ -481,7 +507,7 @@ async function stage(rate, seconds, phase, sampleVisibility = true) {
     if (freeGiB() < reserveGiB + 0.5) throw new Error('Insufficient free host RAM to start stage');
     row.step = 'create_publish_activity';
     row.activity_id = await stockActivity(initialStock);
-    await measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context);
+    await measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context, countQuery);
     if (row.memory_stopped) throw new Error('Host RAM reserve reached');
     if (!row.measurement_complete) {
       const errors = Object.entries(row.measurement_errors).map(([field, cause]) => field + ': ' + cause);
@@ -518,7 +544,7 @@ function writeReport(directory, file) {
   writeFileSync(join(directory, file), JSON.stringify(report, null, 2) + '\n');
 }
 
-async function measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context) {
+async function measureActivity(rate, seconds, sampleVisibility, row, initialStock, insertDelay, context, countQuery) {
   const activityId = row.activity_id;
   row.step = 'baseline';
   const planned = rate * seconds;
@@ -551,7 +577,7 @@ async function measureActivity(rate, seconds, sampleVisibility, row, initialStoc
       minimum_free_gib: +minFreeGiB.toFixed(2), memory_stopped: memoryStopped });
     return recoveryReceipts(firstUser, activityId, acknowledged, unknown, skipped, origins);
   };
-  const countOrders = () => query('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
+  const countOrders = () => countQuery('SELECT COUNT(*) FROM mall_order.seckill_order WHERE activity_id=' + activityId);
   const baseline = smokePhases.has(row.phase) ? { probe: 'activity_order_count' } : null;
   if (baseline) row.baseline = baseline;
   let timingBefore, seckillBefore, rejectedBefore, receiptRejectedBefore;
@@ -989,7 +1015,13 @@ async function main() {
     return;
   }
   if (smoke) {
-    await runSmoke(process.argv.includes('--smoke-preflight'));
+    const countQuery = await prepareSmokeCountQuery(smoke, process.env).catch(error => {
+      report.readiness.blocker = error.message === 'Smoke MySQL server identity mismatch'
+        ? 'mysql_identity_mismatch' : 'mysql_identity_probe_failed';
+      throw error;
+    });
+    await runSmoke(process.argv.includes('--smoke-preflight'), (rate, seconds, phase) =>
+      stage(rate, seconds, phase, true, countQuery));
     return;
   }
   const calibrate = process.argv.find(arg => arg.startsWith('--rate='));
@@ -1048,5 +1080,5 @@ if (require.main === module) {
 }
 
 module.exports = { metricsEndpoint, stage, stockActivity, credential, query, redisStock, partitionSample, closeClients, state,
-  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure, runSmoke,
+  readSeckillPool, summarizeSeckillPool, readSmokeTimingBaseline, baselineFailure, runSmoke, prepareSmokeCountQuery,
   gatewayRequest: (path, jwt, method, requestId, signal) => request(gateway, path, jwt, null, agent, method, requestId, signal) };

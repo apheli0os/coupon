@@ -31,6 +31,7 @@ async function orders(first, rate, seconds, mode) {
   const calls = {};
   const receipts = [];
   const times = {};
+  const lostCaptures = [];
   let awaited = 0;
   const result = await timed(first, rate, seconds, async (user, sent) => {
     const token = driver.credential(user);
@@ -51,14 +52,20 @@ async function orders(first, rate, seconds, mode) {
     calls.pay = (calls.pay || 0) + 1;
     sent();
     const before = performance.now();
-    const status = await capture(user, row.orderId);
-    (times.pay ??= []).push(performance.now() - before);
-    return status;
+    try {
+      const status = await capture(user, row.orderId);
+      (times.pay ??= []).push(performance.now() - before);
+      return status;
+    } catch (error) {
+      lostCaptures.push(user);
+      throw error;
+    }
   });
-  if (mode === 'create' && result.failures.timeout > 0 && result.failures.timeout <= 512 &&
+  if (result.failures.timeout > 0 && result.failures.timeout <= 512 &&
       Object.keys(result.failures).length === 1) {
     const seen = new Set(receipts.map(row => row[0]));
     const missing = Array.from({ length: result.launched }, (_, i) => first + i).filter(uid => !seen.has(uid));
+    if (mode === 'plain') result.unconfirmed = { missing, lostCaptures };
     result.recovered = 0;
     for (let start = 0; start < missing.length; start += 32) {
       const check = await Promise.allSettled(missing.slice(start, start + 32).map(uid => recoverReceipt(activity, uid)));
@@ -88,13 +95,36 @@ async function settle(receipts) {
   return receipts.length;
 }
 
+const lifecycleFirst = 589000000;
+
+async function reserveLifecycle() {
+  const { activity } = await driver.setup(lifecycleFirst, 3, 1, false, true);
+  const receipts = [];
+  for (const user of [lifecycleFirst, lifecycleFirst + 1, lifecycleFirst + 2]) {
+    const token = driver.credential(user);
+    const send = (_, ...args) => driver.request(token, ...args);
+    const row = await driver.buy(send, activity, user, 'plain-' + activity + '-' + user, true);
+    receipts.push([user, row.orderId, row.partition, String(row.offset), row.allocationToken]);
+  }
+  return { activity, receipts };
+}
+
+async function cancelLifecycle(user, order, send = driver.request) {
+  if (![lifecycleFirst, lifecycleFirst + 1].includes(user) || !driver.id(order)) throw new Error('invalid_cancel');
+  await send(driver.credential(user), '/api/orders/' + order + '/cancel', 'POST');
+  return true;
+}
+
 if (require.main === module) {
   if (process.env.MODE !== 'component-orders' || process.env.CHECKOUT_ROUTE !== 'direct' ||
     driver.pathPort('/api/seckill/activities', process.env, 0) !== 23182) throw new Error('isolated_only');
   const [mode, first, rate, seconds] = process.argv.slice(2);
-  const result = mode === 'settle' ? settle(JSON.parse(fs.readFileSync(0, 'utf8'))) :
+  const lifecycle = process.env.SUITE === 'component-cancel';
+  const result = lifecycle && mode === 'reserve-lifecycle' ? reserveLifecycle() :
+    lifecycle && mode === 'cancel' ? cancelLifecycle(Number(first), rate) :
+    mode === 'settle' ? settle(JSON.parse(fs.readFileSync(0, 'utf8'))) :
     orders(Number(first), Number(rate), Number(seconds), mode);
   result.then(r => process.stdout.write(JSON.stringify(r))).finally(() => driver.close());
 }
 
-module.exports = { validate, settle, recoverReceipt };
+module.exports = { validate, settle, recoverReceipt, cancelLifecycle };

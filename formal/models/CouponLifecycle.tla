@@ -504,6 +504,11 @@ RaceReplayConflictNeverReusesOrMutates ==
   [][(raceReplayOutcome = "idle" /\ raceReplayOutcome' = "rejected") =>
       (~raceReplayMatched' /\ UNCHANGED <<settlement, dbCoupon, orderBound>>)]_vars
 
+ClaimUsesCurrentStock ==
+  [][(~pendingSend /\ pendingSend') =>
+      (stock > 0 /\ claimedRedis = 0 /\ stock' = stock - 1
+       /\ claimedRedis' = 1 /\ token' = "raw" /\ ~rollbackGuard')]_vars
+
 CombinedPrefetchOutcomeValid ==
   prefetchOutcome \in {"idle", "new_lock", "replayed", "fallback", "rejected"}
 

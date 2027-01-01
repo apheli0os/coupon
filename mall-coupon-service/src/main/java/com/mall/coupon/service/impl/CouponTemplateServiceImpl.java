@@ -26,9 +26,9 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -56,9 +56,14 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
     private final CouponTemplateAuditService auditService;
     private final CouponMerchantAccess access;
     private final CouponStockOperations stockOperations;
+    private RedisCouponWallet redisWallet;
+
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet) {
+        redisWallet = wallet;
+    }
 
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public Long create(CouponTemplateCreateDTO dto, Long merchantId) {
         validateCreateDto(dto);
         int target = dto.getTarget() == null ? CouponEnums.TARGET_ALL : dto.getTarget();
@@ -76,14 +81,22 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
         t.setReceived(0);
         t.setPerUserLimit(dto.getPerUserLimit());
         t.setValidDays(dto.getValidDays());
-        t.setStartTime(dto.getStartTime());
-        t.setEndTime(dto.getEndTime());
+        t.setStartTime(dto.issuanceStart());
+        t.setEndTime(dto.issuanceEnd());
         t.setStatus(CouponEnums.TEMPLATE_DRAFT);
         t.setCreateTime(LocalDateTime.now());
         t.setUpdateTime(t.getCreateTime());
-        templateMapper.insert(t);
-        scheduleBloomAdd(t.getId());
-        auditService.record(t.getId(), "CREATE", "total=" + t.getTotal() + ",type=" + t.getType());
+        if (dto.isRedisIssuance()) {
+            if (!t.getEndTime().isAfter(t.getStartTime())) {
+                throw new BizException(ResultCode.PARAM_ERROR, "活动有效期不足一秒");
+            }
+            requireRedisWallet().seed(t);
+        }
+        transactionTemplate.executeWithoutResult(tx -> {
+            templateMapper.insert(t);
+            scheduleBloomAdd(t.getId());
+            auditService.record(t.getId(), "CREATE", "total=" + t.getTotal() + ",type=" + t.getType());
+        });
         return t.getId();
     }
 
@@ -144,10 +157,18 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
                 throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
             }
             LocalDateTime now = LocalDateTime.now();
+            var selected = redisWallet == null ? null : redisWallet.selected(templateId);
+            if (selected != null) {
+                publishRedis(selected, now);
+                return;
+            }
             PublishContext ctx = transactionTemplate.execute(txStatus -> {
                 CouponTemplate t = templateMapper.findForPublish(templateId);
                 if (t == null) {
                     throw new BizException(ResultCode.COUPON_TEMPLATE_NOT_FOUND);
+                }
+                if (t.usesRedisInventory()) {
+                    throw new BizException(ResultCode.PARAM_ERROR, "此活动使用 Redis 裁决库存");
                 }
                 if (Integer.valueOf(CouponEnums.TEMPLATE_ENDED).equals(t.getStatus())) {
                     throw new BizException(ResultCode.COUPON_ENDED, "活动已终止，无法重新发布");
@@ -184,6 +205,27 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
                 lock.unlock();
             }
         }
+    }
+
+    private RedisCouponWallet requireRedisWallet() {
+        if (redisWallet == null) {
+            throw new BizException(ResultCode.PARAM_ERROR, "当前部署未启用 Redis 裁决库存");
+        }
+        return redisWallet;
+    }
+
+    private void publishRedis(CouponTemplate template, LocalDateTime now) {
+        if (template.getStatus() == CouponEnums.TEMPLATE_ENDED || !now.isBefore(template.getEndTime())) {
+            throw new BizException(ResultCode.COUPON_ENDED);
+        }
+        redisWallet.open(template);
+        if (!now.isBefore(template.getStartTime()) && template.getStatus() == CouponEnums.TEMPLATE_DRAFT
+                && templateMapper.updateStatusIfMatch(template.getId(), CouponEnums.TEMPLATE_DRAFT, CouponEnums.TEMPLATE_ACTIVE, now) != 1) {
+            throw new BizException(ResultCode.SYSTEM_ERROR, "优惠券模板状态已变更，请重试");
+        }
+        multiLevelCache.invalidate(RedisKey.couponTemplateCache(template.getId()));
+        bloomFilter.add(template.getId());
+        auditService.record(template.getId(), "PUBLISH", "authority=REDIS");
     }
 
     @Override
@@ -226,6 +268,14 @@ public class CouponTemplateServiceImpl implements CouponTemplateService {
                 throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
             }
             LocalDateTime now = LocalDateTime.now();
+            var selected = redisWallet == null ? null : redisWallet.selected(templateId);
+            if (selected != null) {
+                redisWallet.close(selected);
+                templateMapper.terminate(templateId);
+                multiLevelCache.invalidate(RedisKey.couponTemplateCache(templateId));
+                auditService.record(templateId, "TERMINATE", "authority=REDIS");
+                return;
+            }
             CouponTemplate template = transactionTemplate.execute(txStatus -> {
                 CouponTemplate t = templateMapper.selectById(templateId);
                 if (t == null) {

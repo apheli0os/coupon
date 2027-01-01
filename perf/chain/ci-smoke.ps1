@@ -87,6 +87,18 @@ function Get-SmokeStageEvidence($Stage) {
         measurement_complete = $Stage.measurement_complete
         measurement_error_fields = @($Stage.measurement_errors.PSObject.Properties.Name | Where-Object { $_ })
     }
+    if ($null -ne $Stage.committed_window) {
+        $evidence.commit_cutoff = [ordered]@{}
+        foreach ($field in 'sent_after_start_ms','returned_after_start_ms','target_ms','allowed_lateness_ms') {
+            $value = $Stage.committed_window.$field
+            if (($value -is [int] -or $value -is [long] -or $value -is [double]) -and [double]::IsFinite([double]$value)) {
+                $evidence.commit_cutoff[$field] = $value
+            }
+        }
+        if ($Stage.committed_window.within_cutoff_tolerance -is [bool]) {
+            $evidence.commit_cutoff.within_cutoff_tolerance = $Stage.committed_window.within_cutoff_tolerance
+        }
+    }
     if ($Stage.baseline) {
         $evidence.baseline = [ordered]@{
             probe = $Stage.baseline.probe

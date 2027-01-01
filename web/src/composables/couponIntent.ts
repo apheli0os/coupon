@@ -45,6 +45,7 @@ export function describeIntent(intent?: CouponIntent) {
   if (intent.refused) return '本次未受理，' + refusals[intent.refused]
   const receipt = intent.receipt
   if (receipt?.state === 'DELIVERED') return '优惠券已到账'
+  if (receipt?.state === 'EXPIRED_UNDELIVERED') return '优惠券在到账前已过期，请保留本次领取标识以便核对。'
   if (receipt?.state === 'APPLIED') return `已增发 ${intent.delta} 张，操作后总量 ${receipt.total} 张`
   if (intent.delta != null) {
     return receipt ? `增发 ${intent.delta} 张处理中，可按原数量重试。` : `增发 ${intent.delta} 张结果未确认，请重试原操作。`
@@ -110,7 +111,7 @@ export function pendingClaims(userId: string): string[] {
     const template = address.slice(prefix.length)
     if (!/^[1-9][0-9]{0,18}$/.test(template)) continue
     const entry = readIntent(address, 'claim')
-    if (entry && (unresolved(entry) || entry.conflict)) ids.add(template)
+    if (entry && (unresolved(entry) || entry.conflict || entry.receipt?.state === 'EXPIRED_UNDELIVERED')) ids.add(template)
   }
   return [...ids].sort()
 }

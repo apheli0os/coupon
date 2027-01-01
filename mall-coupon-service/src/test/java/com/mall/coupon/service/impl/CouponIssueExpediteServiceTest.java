@@ -8,6 +8,7 @@ import com.mall.common.exception.CouponClaimThrottledException;
 import com.mall.common.message.CouponClaimMessage;
 import com.mall.common.message.OrderQueryResult;
 import com.mall.coupon.controller.CouponController;
+import com.mall.coupon.domain.entity.CouponTemplate;
 import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.domain.vo.CouponClaimReceipt;
 import com.mall.coupon.feign.OrderFeignClient;
@@ -92,6 +93,30 @@ class CouponIssueExpediteServiceTest {
     void setUp() {
         UserContext.set(BUYER_ID);
         service = newService(true, 2, 8, 1500L, 8);
+    }
+
+    @Test
+    void redisExpediteKeepsUnknownAndExpiredDistinctAndValidatesTheOrderOnlyForLiveGrants() {
+        var wallet = mock(RedisCouponWallet.class);
+        var template = new CouponTemplate();
+        when(wallet.selected(TEMPLATE_ID)).thenReturn(template);
+        when(wallet.expedite(org.mockito.ArgumentMatchers.eq(template), org.mockito.ArgumentMatchers.eq(BUYER_ID),
+                org.mockito.ArgumentMatchers.eq(KEY), org.mockito.ArgumentMatchers.eq(true), any()))
+                .thenReturn(CouponClaimReceipt.unknown(), CouponClaimReceipt.expiredUndelivered(CLAIM_ID))
+                .thenAnswer(call -> {
+                    java.util.function.Consumer<CouponClaimMessage> validate = call.getArgument(4);
+                    validate.accept(validSnapshot());
+                    return CouponClaimReceipt.of(CLAIM_ID, true);
+                });
+        service.configureRedisWallet(wallet);
+        assertEquals(CouponClaimReceipt.unknown(), service.expediteIfPendingAsync(TEMPLATE_ID, KEY, ORDER_ID).join());
+        assertEquals(CouponClaimReceipt.expiredUndelivered(CLAIM_ID), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        verify(orderFeignClient, never()).getOrder(anyString(), anyLong());
+        when(orderFeignClient.getOrder(ORDER_ID, BUYER_ID))
+                .thenReturn(R.ok(order(ORDER_ID, BUYER_ID, 0, null, MERCHANT_ID, BigDecimal.valueOf(100), "SKU-1")));
+        assertEquals(CouponClaimReceipt.of(CLAIM_ID, true), service.expedite(TEMPLATE_ID, KEY, ORDER_ID));
+        verify(orderFeignClient).getOrder(ORDER_ID, BUYER_ID);
+        verify(issues, never()).expediteState(anyLong(), anyLong(), anyString());
     }
 
     @AfterEach

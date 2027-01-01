@@ -1,6 +1,86 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { recordIntakeDecision, failedResponse, emptyOrderResponse, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, setup, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+
+const redisSmokeEnv = {
+  CHECKOUT_REDIS_ISSUANCE: 'true', GITHUB_ACTIONS: 'true', RUNNER_OS: 'Linux', RUNNER_ENVIRONMENT: 'github-hosted',
+  GITHUB_EVENT_NAME: 'workflow_dispatch', SUITE: 'component-wallet-checkout', CHECKOUT_GATEWAY_PORT: '23180',
+  CHECKOUT_SECOND_STACK: 'false', CHECKOUT_SCALE: 'false',
+};
+const redisSmokeStages = [[1, 1], [5, 20], [10, 20]];
+
+test('wallet staircase has a fixed schedule and cannot target another route or relax smoke limits', () => {
+  const env = { ...redisSmokeEnv, SUITE: 'component-wallet-trade' };
+  for (const rate of [10, 20, 40, 80, 160, 320]) {
+    assert.equal(redisIssuanceForSmoke(env, 'journey', rate, 30), true);
+    assert.throws(() => redisIssuanceForSmoke(redisSmokeEnv, 'journey', rate, 30));
+  }
+  for (const change of [{ CHECKOUT_ROUTE: 'direct' }, { GITHUB_EVENT_NAME: 'pull_request' }, { CHECKOUT_SCALE: 'true' }]) {
+    assert.throws(() => redisIssuanceForSmoke({ ...env, ...change }, 'journey', 10, 30));
+  }
+  assert.throws(() => redisIssuanceForSmoke(env, 'journey', 640, 30));
+  assert.throws(() => redisIssuanceForSmoke(env, 'journey', 40, 60));
+});
+
+test('Redis issuance requires an isolated gateway smoke journey', () => {
+  for (const [rate, seconds] of redisSmokeStages) {
+    assert.equal(redisIssuanceForSmoke(redisSmokeEnv, 'journey', rate, seconds), true);
+  }
+  for (const step of ['recover', 'observe']) {
+    assert.equal(validPlan(510000000, 1, 1, false, step), true);
+    assert.equal(redisIssuanceForSmoke(redisSmokeEnv, step, 1, 1), false);
+  }
+  assert.equal(redisIssuanceForSmoke({}, 'journey', 10, 20), false);
+  for (const key of Object.keys(redisSmokeEnv)) {
+    if (key === 'CHECKOUT_REDIS_ISSUANCE') continue;
+    assert.throws(() => redisIssuanceForSmoke({ ...redisSmokeEnv, [key]: undefined }, 'journey', 1, 1),
+      /invalid_redis_issuance_scope/);
+  }
+  for (const extra of [{ CHECKOUT_ROUTE: 'direct' }, { CHECKOUT_ROUTE: 'gateway' }, { CLAIM_DIRECT: 'true' }]) {
+    assert.throws(() => redisIssuanceForSmoke({ ...redisSmokeEnv, ...extra }, 'journey', 1, 1),
+      /invalid_redis_issuance_scope/);
+  }
+  for (const [step, rate, seconds] of [['prepare', 1, 1], ['bound-payment', 1, 1], ['recover', 5, 20],
+    ['observe', 5, 20], ['journey', 10, 1], ['journey', 1, 20], ['journey', 5, 30]]) {
+    assert.throws(() => redisIssuanceForSmoke(redisSmokeEnv, step, rate, seconds), /invalid_redis_issuance_scope/);
+  }
+});
+
+test('only the opted-in smoke coupon template carries the Redis issuance flag', async t => {
+  const secret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = require('node:crypto').randomBytes(48).toString('hex');
+  t.after(() => {
+    if (secret === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = secret;
+  });
+  const { EventEmitter } = require('node:events');
+  const calls = [];
+  t.mock.method(require('node:http'), 'request', ({ path, method }, receive) => {
+    const req = new EventEmitter();
+    req.end = payload => {
+      calls.push({ path, method, body: payload && JSON.parse(payload) });
+      const res = Object.assign(new EventEmitter(), { statusCode: 200, setEncoding() {} });
+      receive(res);
+      res.emit('data', JSON.stringify({ code: 0, data: path === '/api/coupon/templates' ? '42' : '43' }));
+      res.emit('end');
+    };
+    return req;
+  });
+
+  for (const [env, rate, seconds] of [[{}, 1, 1], ...redisSmokeStages.map(stage => [redisSmokeEnv, ...stage])]) {
+    const redisIssuance = redisIssuanceForSmoke(env, 'journey', rate, seconds);
+    const total = rate * seconds;
+    assert.deepEqual(await setup(510000000, total, seconds, false, false, redisIssuance), { template: '42', activity: '43' });
+    assert.deepEqual(calls.map(({ path, method }) => [path, method]), [
+      ['/api/coupon/templates', 'POST'], ['/api/coupon/templates/42/publish', 'POST'],
+      ['/api/seckill/activities', 'POST'], ['/api/seckill/activities/43/publish', 'POST'],
+    ]);
+    assert.equal(calls[0].body.redisIssuance, env === redisSmokeEnv ? true : undefined);
+    assert.equal(calls[0].body.total, total);
+    assert.equal(calls[2].body.redisIssuance, undefined);
+    calls.length = 0;
+  }
+});
 
 test('only consecutive verified pending claims advance the second read, never a post', async () => {
   const env = { ...process.env };
@@ -11,10 +91,13 @@ test('only consecutive verified pending claims advance the second read, never a 
       const trace = retryTrace(quick);
       const steps = [], delays = [];
       await claim(async (label, path, method, key) => {
-        steps.push([label, method, key]);
+        steps.push([label, path, method, key]);
         return { claimId: '12', userCouponId: '12', state: steps.length === 4 ? 'DELIVERED' : 'PENDING' };
       }, '44', 7, 'once', trace, async n => delays.push(n));
-      assert.deepEqual(steps, [['claim', 'POST', 'once'], ...Array(3).fill(['receipt', 'GET', 'once'])]);
+      assert.deepEqual(steps, [
+        ['claim', '/api/coupon/claim/44/requests?receiptVersion=2&awaitDelivery=true', 'POST', 'once'],
+        ...Array(3).fill(['receipt', '/api/coupon/claim/44/receipt?receiptVersion=2', 'GET', 'once']),
+      ]);
       assert.equal(trace.receiptReads, 3);
       assert.equal(trace.couponEarlier, quick);
       assert.deepEqual(delays, [0, 1, 2].map(i => claimDelay(i, 7, true, quick)));

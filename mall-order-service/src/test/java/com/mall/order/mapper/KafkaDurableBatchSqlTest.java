@@ -26,12 +26,12 @@ class KafkaDurableBatchSqlTest {
     void fixedShapePlansDoNotRetainOrderOrBuyerData(int size) {
         var config = new MybatisConfiguration();
         config.addMapper(KafkaDurableRecordMapper.class);
-        for (var method : List.of("allNewAllocations", "insertCreatedBatch")) {
+        for (var method : List.of("noReplayOrBlockedAllocation", "insertCreatedBatch")) {
             var statement = config.getMappedStatement(KafkaDurableRecordMapper.class.getName() + "." + method);
             var a = statement.getBoundSql(Map.of("rows", rows(size, 10)));
             var b = statement.getBoundSql(Map.of("rows", rows(size, 200)));
             var bindings = b.getParameterMappings();
-            assertEquals(size * (method.equals("allNewAllocations") ? 11 : 12), bindings.size());
+            assertEquals(size * (method.equals("noReplayOrBlockedAllocation") ? 7 : 12), bindings.size());
             assertFalse(b.getSql().contains("order'200"));
             assertSame(a.getParameterMappings(), bindings);
             var current = config.newMetaObject(b.getParameterObject());
@@ -43,7 +43,7 @@ class KafkaDurableBatchSqlTest {
     }
 
     @Test
-    void reusingASizeMustKeepAllSixHistoryChecksAndFreshCoordinates() {
+    void reusingASizeKeepsReleaseAndQuarantineGuardsAndReliesOnStrictUniqueWrites() {
         try (var database = new DurableOrderDatabase()) {
             checkMappings(database);
         }
@@ -58,14 +58,16 @@ class KafkaDurableBatchSqlTest {
         var after = rows(2, 200);
         try (var session = sessions.openSession(false)) {
             var mapper = session.getMapper(KafkaDurableRecordMapper.class);
-            assertTrue(mapper.allNewAllocations(before));
+            assertTrue(mapper.noReplayOrBlockedAllocation(before));
             assertEquals(2, mapper.insertCreatedBatch(before));
             session.commit();
-            assertFalse(mapper.allNewAllocations(before));
-            assertTrue(mapper.allNewAllocations(after));
+            assertFalse(mapper.noReplayOrBlockedAllocation(before));
+            assertThrows(org.apache.ibatis.exceptions.PersistenceException.class, () -> mapper.insertCreatedBatch(before));
+            session.rollback();
+            assertTrue(mapper.noReplayOrBlockedAllocation(after));
             assertEquals(2, mapper.insertCreatedBatch(after));
             session.rollback();
-            assertTrue(mapper.allNewAllocations(after));
+            assertTrue(mapper.noReplayOrBlockedAllocation(after));
             assertEquals(2, mapper.insertCreatedBatch(after));
             session.commit();
         }
@@ -95,8 +97,12 @@ class KafkaDurableBatchSqlTest {
             }
             try (var session = sessions.openSession()) {
                 var mapper = session.getMapper(KafkaDurableRecordMapper.class);
-                assertFalse(mapper.allNewAllocations(pair), "History check " + i);
-                assertTrue(mapper.allNewAllocations(rows(2, 700 + i * 10)));
+                if (i == 3 || i == 5) {
+                    assertTrue(mapper.noReplayOrBlockedAllocation(pair));
+                } else {
+                    assertFalse(mapper.noReplayOrBlockedAllocation(pair), "History check " + i);
+                }
+                assertTrue(mapper.noReplayOrBlockedAllocation(rows(2, 700 + i * 10)));
             }
         }
     }

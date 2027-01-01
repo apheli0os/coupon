@@ -157,9 +157,13 @@ class UserContextInterceptorTest {
             when(redis.hasKey(key)).thenReturn(false).thenReturn(true).thenReturn(null).thenReturn(false);
             assertTrue(interceptor.preHandle(req, new MockHttpServletResponse(), this));
             assertEquals(19L, UserContext.get());
+            assertEquals(0, meters.get("mall.auth.claim.async.redispatch").counter().count());
+            req.setDispatcherType(jakarta.servlet.DispatcherType.ASYNC);
             var response = new MockHttpServletResponse();
             assertThrows(BizException.class, () -> interceptor.preHandle(req, response, this));
             assertEquals(401, response.getStatus());
+            assertEquals(1, meters.get("mall.auth.claim.async.redispatch").counter().count());
+            req.setDispatcherType(jakarta.servlet.DispatcherType.REQUEST);
             assertNull(UserContext.get());
             assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class,
                     () -> interceptor.preHandle(req, new MockHttpServletResponse(), this)).getCode());
@@ -169,6 +173,7 @@ class UserContextInterceptorTest {
             assertEquals(1000, meters.get("mall.auth.claim.wait.us").gauge().value());
             assertEquals(3, meters.get("mall.auth.claim.verify").timer().count());
             assertEquals(3, meters.get("mall.auth.claim.revocation").timer().count());
+            assertEquals(1, meters.get("mall.auth.claim.async.redispatch").counter().count());
         } finally {
             meters.close();
         }

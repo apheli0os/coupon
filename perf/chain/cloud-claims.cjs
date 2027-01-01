@@ -5,8 +5,9 @@ const cohortStride = 300000;
 const wideRates = new Set([2000, 2250, 2500, 3000, 4000]);
 const rates = new Set([10, 25, 50, 100, 200, 400, 600, 800, 1000, 1100, 1200, 1400, 1600]);
 
-function validate(first, rate, seconds, wide = false) {
-  const allowed = rate === 10000 ? wide && seconds === 15
+function validate(first, rate, seconds, wide = false, fixedWalletRate = null) {
+  const allowed = [5000, 6000, 8000].includes(rate) ? wide && fixedWalletRate === rate && seconds === 30
+    : rate === 10000 ? wide && seconds === 15
     : rate === 4500 ? wide && [30, 60].includes(seconds)
     : (rates.has(rate) || (wide && wideRates.has(rate))) && [15, 30, 60].includes(seconds);
   if (!Number.isSafeInteger(first) || first < 800000000 || first > 810000000 ||
@@ -46,8 +47,8 @@ function bufferedBuyers(first, count, sign) {
   };
 }
 
-function prepareBuyers(first, rate, seconds, sign = credential, storage = 'array') {
-  validate(first, rate, seconds, true);
+function prepareBuyers(first, rate, seconds, sign = credential, storage = 'array', fixedWalletRate = null) {
+  validate(first, rate, seconds, true, fixedWalletRate);
   if (storage === 'buffer') return bufferedBuyers(first, rate * seconds, sign);
   if (storage !== 'array') throw new Error('invalid_buyer_storage');
   const tokens = Array.from({ length: rate * seconds }, (_, index) => sign(first + index));
@@ -141,7 +142,7 @@ function worstDelay(start, rate, sends, stopAt, entries) {
     gc_major_count: gc.major_count, gc_overlap_ms: gc.total_ms };
 }
 
-function clientDiagnostics(storage) {
+function clientDiagnostics(storage, preparationGc = null, reuseFlush = false) {
   const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks');
   const batches = [];
   const observer = new PerformanceObserver(list => batches.push(list));
@@ -152,10 +153,13 @@ function clientDiagnostics(storage) {
   observer.observe({ entryTypes: ['gc'] });
   const before = clientPoint();
   return {
+    preparationGc,
+    reuseFlush,
     prepared() { prepared = clientPoint(); },
     start() {
       opening = clientPoint();
       loop.enable();
+      return opening;
     },
     async finish(start, end, rate, sends, stopAt) {
       loop.disable();
@@ -193,20 +197,109 @@ function parkBeforeDeadline(due, now, park) {
   if (remaining > 0.15 && remaining < 3) park(remaining - 0.15);
 }
 
-async function yieldAtBoundary(due, precise, poll) {
+async function yieldAtBoundary(due, precise, poll, spin = false, trace) {
   if (precise) {
     if (poll) await yieldLoop();
-    else await new Promise(resolve => process.nextTick(resolve));
-    parkBeforeDeadline(due, () => performance.now(), delay => Atomics.wait(boundaryClock, 0, 0, delay));
+    else if (!trace?.reuse) await new Promise(resolve => process.nextTick(resolve));
+    if (trace) trace.resume = performance.now();
+    if (!spin) parkBeforeDeadline(due, () => performance.now(), delay => {
+      if (trace) trace.park = delay;
+      Atomics.wait(boundaryClock, 0, 0, delay);
+    });
+    if (trace) trace.wake = performance.now();
   } else {
     await yieldLoop();
   }
   while (performance.now() < due) {}
 }
 
-async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary, wide = false, pacing = null, available = null, diagnostics = null) {
-  validate(first, rate, seconds, wide);
+function timingWindow(start, end, first, point, preparationGc, reuseFlush) {
+  let opening;
+  let tail;
+  let closed;
+  let last;
+  let reused = 0;
+  const micros = ms => Math.round(ms * 1000);
+  return {
+    checkpoint(tick) {
+      if (!opening && tick - start >= 400) {
+        opening = point();
+        return true;
+      }
+      if (!tail && tick >= end - 25 && tick < end - 10) {
+        tail = point();
+        return true;
+      }
+      return false;
+    },
+    wait(tick, due) {
+      last = { tick, due, kind: 'timer', park: 0, reuse: false };
+      return last;
+    },
+    afterFlush() {
+      if (reuseFlush) {
+        last.reuse = true;
+        reused++;
+      }
+    },
+    close() { closed ??= point(); },
+    summary(writes) {
+      closed ??= point();
+      const span = (a, b) => {
+        const { gc, ...phase } = clientPhase(a, b, []);
+        phase.main_slices = Number.isSafeInteger(a.schedule[2]) && Number.isSafeInteger(b.schedule[2])
+          ? b.schedule[2] - a.schedule[2] : null;
+        return phase;
+      };
+      let edge = null;
+      if (last) {
+        const { tick, due, kind, park, ready, resume, wake, returned } = last;
+        edge = { kind, reused_flush: last.reuse, due_before_end_us: micros(end - due), entered_before_end_us: micros(end - tick),
+          flush_us: ready == null ? null : micros(ready - tick),
+          yield_us: resume == null ? null : micros(resume - ready),
+          park_requested_us: micros(park), park_elapsed_us: wake == null ? null : micros(wake - resume),
+          elapsed_us: micros(returned - tick), overshoot_us: micros(returned - due) };
+      }
+      return { preparation_gc: preparationGc, reuse_flush: reuseFlush, reused_turns: reused,
+        serial_v8: process.execArgv.includes('--single-threaded'),
+        opening: span(first, opening ?? closed), tail: tail && span(tail, closed),
+        last_wait: edge, last_write_before_end_us: writes.end_margin_us };
+    }
+  };
+}
+
+async function yieldAtStartup(target, tick, now, pause, yieldOnce) {
+  const deadline = yieldOnce === yieldAtBoundary
+    ? performance.now() + Math.max(0, target - tick)
+    : Math.max(target, tick);
+  await yieldOnce(deadline, true, true, true);
+  const next = now();
+  if (next <= tick && next < target) {
+    await pause(Math.max(1, target - next));
+    const resumed = now();
+    if (resumed <= tick) throw new Error('pacing_clock_stalled');
+    return resumed;
+  }
+  return next;
+}
+
+async function drive(first, rate, seconds, template, send, now = () => performance.now(), pause = wait, yieldOnce = yieldAtBoundary,
+                     wide = false, pacing = null, available = null, diagnostics = null, fixedWalletRate = null, tailSpinMs = 5,
+                     explore = false, firstPace = 'off') {
+  validate(first, rate, seconds, wide, fixedWalletRate);
   if (pacing !== null && (!wide || !['loop', 'tick'].includes(pacing))) throw new Error('invalid_pacing');
+  const fixedProbe = fixedWalletRate === rate && wide && pacing === 'tick' && available !== null;
+  if (explore && !fixedProbe) throw new Error('invalid_exploration');
+  if (!['off', 'observe', 'paced'].includes(firstPace) ||
+      (firstPace !== 'off' && (!fixedProbe || explore || rate < 4000))) throw new Error('invalid_first_pace');
+  let paceStartup = firstPace === 'paced';
+  const startupWindowMs = 100;
+  const startupTransitionMs = 2;
+  const startupSpacing = (1000 / rate) * 0.9;
+  const responseBatch = 16;
+  let shifted = 0;
+  let resume;
+  let consecutive = 0;
   const limit = wide ? 1536 : 256;
   const ids = Array.isArray(template) ? template : [template];
   if (![1, 10].includes(ids.length) || !ids.every(id) || new Set(ids).size !== ids.length ||
@@ -225,27 +318,41 @@ async function drive(first, rate, seconds, template, send, now = () => performan
   let stop = '';
   let firstError = null;
   let delay = 0;
-  diagnostics?.start();
+  const firstPoint = diagnostics?.start();
   const initialCpu = process.cpuUsage();
   const epoch = Date.now();
   const start = now();
   const end = start + seconds * 1000;
+  const timing = fixedProbe && diagnostics?.preparationGc
+    ? timingWindow(start, end, firstPoint, clientPoint, diagnostics.preparationGc, diagnostics.reuseFlush) : null;
+  const slowWrites = timing ? new Map() : null;
+  const startupPacingEnd = start + startupWindowMs + startupTransitionMs;
   let stopAt = null;
   const writes = { pacing, observed: 0, early: 0, past_end: 0, end_margin_us: null, max_delay_us: 0 };
+  const startup = firstPace === 'off' ? null : {
+    mode: firstPace, slots: Math.ceil(rate * startupWindowMs / 1000), launched: 0, observed: 0, fresh: 0,
+    max_launch_lag_us: 0, max_write_lag_us: 0, turns: 0,
+  };
+  if (startup) writes.startup = startup;
+  if (explore) writes.exploration = { late_resets: 0, capacity_waits: 0, capacity_wait_ms: 0, offset_ms: 0 };
   const connection = () => ({ count: 0, total_write_us: 0, max_write_us: 0, over_100ms: 0 });
   if (pacing) {
     writes.connections = { fresh: connection(), reused: connection() };
     writes.tail = [];
     if (available) writes.boundary = { rounds: 0, polls: 0, shortage: 0, flushTurns: 0, flushed: 0 };
+    if (fixedProbe) Object.assign(writes.boundary, { responseTurns: 0, tailSpins: 0 });
   }
-  function observedWrite(due, sent, reused) {
+  function observedWrite(index, due, sent, reused, startupSlot) {
     const time = now();
     const write = writes.connections[reused ? 'reused' : 'fresh'];
     const elapsed = time - start - sent;
     write.count++;
     write.total_write_us += Math.round(elapsed * 1000);
     write.max_write_us = Math.max(write.max_write_us, Math.ceil(elapsed * 1000));
-    if (elapsed > 100) write.over_100ms++;
+    if (elapsed > 100) {
+      write.over_100ms++;
+      if (slowWrites && !slowWrites.has(index)) slowWrites.set(index, [index, elapsed, Boolean(reused)]);
+    }
     if (end - due <= 10) {
       writes.tail.push([Math.round((end - due) * 1000), Math.floor((end - start - sent) * 1000),
         Math.floor((end - time) * 1000), reused ? 1 : 0]);
@@ -255,50 +362,115 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     if (time < due) writes.early++;
     if (time >= end) writes.past_end++;
     writes.end_margin_us = Math.floor((end - time) * 1000);
-    writes.max_delay_us = Math.max(writes.max_delay_us, Math.ceil((time - due) * 1000));
+    if (timing && writes.observed === sends.length) timing.close();
+    const writeLag = Math.ceil((time - due) * 1000);
+    writes.max_delay_us = Math.max(writes.max_delay_us, writeLag);
+    if (startupSlot) {
+      startup.observed++;
+      if (!reused) startup.fresh++;
+      startup.max_write_lag_us = Math.max(startup.max_write_lag_us, writeLag);
+    }
     return micros;
   }
   for (let index = 0; index < rate * seconds && !stop; index++) {
-    const due = start + index * 1000 / rate;
+    const planned = start + index * 1000 / rate;
+    const due = Math.min(end, planned + shifted);
+    const startupSlot = startup !== null && index < startup.slots;
     let tick = now();
+    if (timing?.checkpoint(tick)) tick = now();
+    if (paceStartup) {
+      const target = index === 0 ? due : Math.max(due, start + sends[index - 1] + startupSpacing);
+      paceStartup = tick < startupPacingEnd && target < startupPacingEnd && index < startup.slots + responseBatch &&
+        (startupSlot || tick > due || target > due);
+      if (!paceStartup && tick > due) consecutive = responseBatch;
+      if (paceStartup && index > 0 && (tick < due || (tick - due <= 100 && pending.size < limit))) {
+        do {
+          consecutive = 0;
+          if (startupSlot) startup.turns++;
+          tick = await yieldAtStartup(target, tick, now, pause, yieldOnce);
+        } while (tick < target && !stop);
+      }
+    }
+    if (!paceStartup && fixedProbe && consecutive >= responseBatch && tick >= due && end - tick > 10 &&
+        tick - due <= 100 && pending.size < limit) {
+      await yieldLoop();
+      writes.boundary.responseTurns++;
+      if (startupSlot) startup.turns++;
+      consecutive = 0;
+      tick = now();
+    }
     while (tick < due && !stop) {
+      consecutive = 0;
       const remaining = due - tick;
+      const trace = timing && end - tick <= 25 ? timing.wait(tick, due) : null;
       if (end - tick <= 10 && remaining < 3) {
         let poll = false;
         if (pacing === 'tick' && available) {
           const left = rate * seconds - index;
-          let shortage = available() < left;
+          let shortage = available(left) < left;
           if (!shortage && writes.observed < launched) {
             writes.boundary.flushTurns++;
             await new Promise(resolve => process.nextTick(resolve));
-            if (stop) break;
+            if (stop) {
+              if (trace) trace.returned = now();
+              break;
+            }
             if (writes.observed === launched) writes.boundary.flushed++;
-            shortage = available() < left;
+            shortage = available(left) < left;
+            if (trace && !shortage && writes.observed === launched) timing.afterFlush();
           }
           poll = shortage || writes.observed < launched;
           writes.boundary.rounds++;
           if (shortage) writes.boundary.shortage++;
           if (poll) writes.boundary.polls++;
         }
-        await yieldOnce(due, pacing === 'tick', poll);
+        const spin = fixedProbe && !poll && end - tick <= tailSpinMs;
+        if (spin) writes.boundary.tailSpins++;
+        if (trace) {
+          trace.kind = poll ? 'poll' : spin ? 'spin' : 'park';
+          trace.ready = now();
+        }
+        await yieldOnce(due, pacing === 'tick', poll, spin, trace);
       } else {
         await pause(Math.max(1, Math.floor(remaining)));
       }
-      tick = now();
+      const next = now();
+      if (trace) trace.returned = next;
+      if (firstPace === 'paced' && !stop && next <= tick) throw new Error('pacing_clock_stalled');
+      tick = next;
     }
     if (stop) break;
+    const blocked = explore && pending.size >= limit && now() < end;
+    if (blocked) {
+      const waiting = now();
+      writes.exploration.capacity_waits++;
+      await new Promise(resolve => { resume = resolve; });
+      writes.exploration.capacity_wait_ms += now() - waiting;
+      if (stop) break;
+    }
     const sent = now() - start;
-    delay = Math.max(delay, sent - index * 1000 / rate);
-    if (delay > 100 || pending.size >= limit || sent >= seconds * 1000) {
-      stop = pending.size >= limit ? 'inflight' : 'scheduler';
-      stopAt = { reason: stop === 'inflight' ? stop : delay > 100 ? 'late' : 'window_end',
-        due_ms: due - start, observed_ms: sent, remaining: rate * seconds - index };
+    const lag = sent - index * 1000 / rate;
+    delay = Math.max(delay, lag);
+    if ((!explore && delay > 100) || pending.size >= limit || sent >= seconds * 1000) {
+      stop = !explore && pending.size >= limit ? 'inflight' : 'scheduler';
+      stopAt = { reason: stop === 'inflight' ? stop : !explore && delay > 100 ? 'late' : 'window_end',
+        due_ms: planned - start, observed_ms: sent, remaining: rate * seconds - index };
       break;
+    }
+    if (explore && (blocked || lag - shifted > 100)) {
+      if (lag - shifted > 100) writes.exploration.late_resets++;
+      shifted = Math.max(shifted, lag);
+      writes.exploration.offset_ms = shifted;
     }
     const user = first + index;
     sends[index] = sent;
     launched++;
-    const observeWrite = pacing ? reused => observedWrite(due, sent, reused) : undefined;
+    if (startupSlot) {
+      startup.launched++;
+      startup.max_launch_lag_us = Math.max(startup.max_launch_lag_us, Math.ceil(lag * 1000));
+    }
+    consecutive++;
+    const observeWrite = pacing ? reused => observedWrite(index, planned, sent, reused, startupSlot) : undefined;
     const path = paths[Math.floor(index / 2) % paths.length];
     const job = send(user, path, 'issue-' + user, observeWrite).then(receiptId).catch(error => {
       const reason = /^(http_\d{3}_(\d+|invalid)|invalid_receipt|timeout|network|read_error|not_forwarded)$/.test(error.message)
@@ -322,14 +494,23 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     }).then(claim => {
       completions[index] = now() - start;
       receipts[index] = claim;
-    }).finally(() => pending.delete(job));
+    }).finally(() => {
+      pending.delete(job);
+      if (resume) {
+        resume();
+        resume = undefined;
+      }
+    });
     pending.add(job);
     peak = Math.max(peak, pending.size);
   }
+  if (stop && timing) timing.close();
   await Promise.all(pending);
   const cpu = process.cpuUsage(initialCpu);
   const finished = now();
+  const elapsedWall = Date.now() - epoch;
   const busy = (cpu.user + cpu.system) / Math.max(1, (finished - start) * 1000);
+  if (timing) writes.timing = timing.summary(writes);
   if (diagnostics) {
     writes.client_diagnostics = await diagnostics.finish(start, finished, rate, sends.subarray(0, launched), stopAt);
   }
@@ -339,7 +520,11 @@ async function drive(first, rate, seconds, template, send, now = () => performan
     stop = 'scheduler';
     stopAt = { reason: 'late_write', remaining: 0, past_end: writes.past_end };
   }
-  return { epoch, samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures, transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
+  const calibration = process.env.WALLET_COMMIT_CLOCK === 'true'
+    ? { wall_span_ms: elapsedWall, monotonic_span_ms: finished - start } : {};
+  return { epoch, ...calibration, ...(slowWrites ? { slow_writes: Array.from(slowWrites.values()) } : {}),
+    samples, writes: pacing ? writes : undefined, client_limit: limit, client_cpu_cores: busy, peak, failures,
+    transport, stop_at: stopAt, first_error: firstError, stop, delay_ms: Math.round(delay * 1000) / 1000 };
 }
 
 function assignedPool(index) {
@@ -408,10 +593,29 @@ function preloadCount(first, rate, seconds) {
   return [0, 256, 256, 0][index - 2];
 }
 
-async function preloadedPool(count) {
-  if (port !== 23181 || process.env.CLAIM_DIRECT !== 'true' || process.env.GITHUB_ACTIONS !== 'true' ||
-      process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || process.env.CHECKOUT_SECOND_STACK !== 'false' ||
-      ![0, 256].includes(count)) throw new Error('unexpected_pool_host');
+function preconnectAllowed(env) {
+  return env.WALLET_PRECONNECT === '1536' && env.WALLET_INTAKE_ONLY === 'true'
+    && env.WALLET_FIXED_TARGET === '4000' && env.WALLET_COMMIT_CLOCK === 'true'
+    && env.WALLET_KAFKA_PAIR === 'true' && env.WALLET_REDIS_PAIR === 'true'
+    && env.WALLET_REDIS_SCALE === 'true' && env.WALLET_ARM === 'redis'
+    && env.WALLET_SCHEDULE === undefined && env.WALLET_CEILING === undefined
+    && env.WALLET_AUTH === undefined && env.WALLET_STEADY === undefined && env.WALLET_BURST_RATE === undefined
+    && env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.RUNNER_OS === 'Linux'
+    && env.CLAIM_CAPACITY_RUN === 'true' && env.CHECKOUT_SCALE === 'true'
+    && (!env.CHECKOUT_ROUTE || env.CHECKOUT_ROUTE === 'gateway');
+}
+
+async function preloadedPool(count, env = process.env, listener = port) {
+  const hosted = env.CLAIM_DIRECT === 'true' && env.GITHUB_ACTIONS === 'true'
+    && env.RUNNER_ENVIRONMENT === 'github-hosted';
+  const firstStack = listener === 23181 && env.CHECKOUT_SECOND_STACK === 'false' && env.WALLET_PRECONNECT === undefined;
+  const fixed = firstStack && count === 1536 && env.WALLET_STEADY === 'true' && env.WALLET_ARM === 'direct'
+    && env.WALLET_AUTH === 'plain' && env.RUNNER_OS === 'Linux'
+    && ['2000', '3000', '4000', '5000', '6000', '8000', '10000'].includes(env.WALLET_BURST_RATE);
+  const intakePreconnect = count === 1536 && preconnectAllowed(env)
+    && sessionEndpoint(env.CHECKOUT_SECOND_STACK, env.CHECKOUT_GATEWAY_PORT, listener);
+  const staged = fixed || intakePreconnect;
+  if (!hosted || (!staged && (!firstStack || ![0, 256].includes(count)))) throw new Error('unexpected_pool_host');
   const http = require('node:http');
   const net = require('node:net');
   const { once } = require('node:events');
@@ -436,8 +640,9 @@ async function preloadedPool(count) {
   const before = performance.now();
   try {
     for (let i = 0; i < count; i += 16) {
+      if (staged && i > 0) await wait(2);
       await Promise.all(Array.from({ length: 16 }, async () => {
-        const socket = net.createConnection({ host: '127.0.0.1', port });
+        const socket = net.createConnection({ host: '127.0.0.1', port: listener });
         reserve.push(socket);
         known.add(socket);
         socket.on('error', () => socket.destroy());
@@ -445,11 +650,23 @@ async function preloadedPool(count) {
       }));
     }
     statistics.setup_ms = performance.now() - before;
-    const free = () => Object.values(pool.freeSockets).reduce((n, sockets) =>
-      n + sockets.filter(socket => !socket.destroyed && socket.writable).length, 0);
+    const ready = socket => !socket.destroyed && socket.writable;
+    const idle = () => Object.values(pool.freeSockets).reduce((n, sockets) => n + sockets.filter(ready).length, 0);
+    const free = needed => {
+      let count = idle();
+      if (intakePreconnect) {
+        for (let i = reserve.length - 1; i >= 0 && count < needed; i--) {
+          if (ready(reserve[i])) count++;
+        }
+      }
+      return count;
+    };
     return {
       dispose, free,
-      snapshot: () => ({ ...statistics, unused: reserve.length, free: free() }),
+      snapshot() {
+        const unused = intakePreconnect ? reserve.filter(ready).length : reserve.length;
+        return { ...statistics, unused, expired: statistics.expired + reserve.length - unused, free: idle() };
+      },
       trial: () => ({ agent: pool, index: null, record(socket, reused) {
         if (reused) statistics.reused++;
         else if (known.has(socket)) statistics.used++;
@@ -563,14 +780,14 @@ async function measure(first, rate, seconds) {
   return { template, templates, setup_ms: Math.round(setupMs * 1000) / 1000, port, quota_headers: quotaHeaders, ...result };
 }
 
-async function cohorts(lines, run, publish) {
+async function cohorts(lines, run, publish, fixedWalletRate = null) {
   let index = 0;
   for await (const line of lines) {
     if (index >= 16 || !/^\d{9} (?:\d{2,4}|10000) \d{2}$/.test(line)) throw new Error('invalid_cohort');
     const [first, rate, seconds] = line.split(' ').map(Number);
-    validate(first, rate, seconds, true);
+    validate(first, rate, seconds, true, fixedWalletRate);
     if (first !== 800000000 + index * cohortStride || rate * seconds >= cohortStride) throw new Error('unexpected_cohort_order');
-    if (rate === 10000 && index !== 6) throw new Error('unexpected_burst_order');
+    if (rate === 10000 && index !== (fixedWalletRate === 10000 ? 2 : 6)) throw new Error('unexpected_burst_order');
     const idle = idleSockets();
     const result = await run(first, rate, seconds);
     result.writes.cohort = index++;
@@ -646,4 +863,4 @@ if (require.main === module) main().catch(error => {
   process.exitCode = 1;
 }).finally(close);
 
-module.exports = { reserveForStage, preloadCount, preloadedPool, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };
+module.exports = { reserveForStage, preloadCount, preloadedPool, preconnectAllowed, assignedPool, connectionTrial, connectionTrace, validate, drive, receiptId, prepareBuyers, buyerStorage, clientDiagnostics, clientPhase, worstDelay, parkBeforeDeadline, cohorts, sessionEndpoint, checkRevocations, cohortStride };

@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 class KafkaDurableFenceFollowerTest {
 
@@ -315,6 +316,133 @@ class KafkaDurableFenceFollowerTest {
         } finally {
             release.countDown();
             pool.shutdownNow();
+            registry.close();
+        }
+    }
+
+    @Test
+    void laterReadBetweenUnlockAndReturnCannotRewritePriorResult() {
+        var p = new TopicPartition(TOPIC, 0);
+        var mock = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        mock.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        mock.updateBeginningOffsets(Map.of(p, 0L));
+        mock.updateEndOffsets(Map.of(p, 0L));
+        var registry = org.mockito.Mockito.mock(io.micrometer.core.instrument.MeterRegistry.class);
+        var syncs = org.mockito.Mockito.mock(io.micrometer.core.instrument.Counter.class);
+        org.mockito.Mockito.when(registry.counter("mall.seckill.kafka_durable.fence_syncs")).thenReturn(syncs);
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(5), mock, false);
+        follower.configureReadSharing(true, registry);
+        var calls = new AtomicInteger();
+        org.mockito.Mockito.doAnswer(invocation -> {
+            if (calls.incrementAndGet() == 1) {
+                mock.updateEndOffsets(Map.of(p, 1L));
+                mock.schedulePollTask(() -> mock.addRecord(new ConsumerRecord<>(TOPIC, 0, 0, "41",
+                        signed(41, "a", 1, "k", 1, 1, 1, 7))));
+                assertEquals(7L, follower.syncAndGetMaxSeq(41));
+            }
+            return null;
+        }).when(syncs).increment();
+        try {
+            assertEquals(0L, follower.syncAndGetMaxSeq(41));
+            assertEquals(2, calls.get());
+            assertEquals(7L, follower.syncAndGetMaxSeq(41));
+        } finally {
+            follower.close();
+            registry.close();
+        }
+    }
+
+    @Test
+    void callersQueuedBeforeTheNextMetadataReadKeepTheirPlace() throws Exception {
+        var arrival = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var partition = new TopicPartition(TOPIC, 0);
+        var reader = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST) {
+            @Override
+            public Map<TopicPartition, Long> endOffsets(Collection<TopicPartition> partitions, Duration timeout) {
+                arrival.add(Thread.currentThread().getName());
+                return Map.of(partition, 0L);
+            }
+        };
+        reader.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        reader.updateBeginningOffsets(Map.of(partition, 0L));
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(5), reader, false);
+        var access = (java.util.concurrent.locks.ReentrantLock)
+                org.springframework.test.util.ReflectionTestUtils.getField(follower, "access");
+        assertNotNull(access);
+        assertTrue(access.isFair());
+        var first = Executors.newSingleThreadExecutor(task -> new Thread(task, "first"));
+        var next = Executors.newSingleThreadExecutor(task -> new Thread(task, "next"));
+        try {
+            java.util.concurrent.Future<Long> a;
+            java.util.concurrent.Future<Long> b;
+            access.lock();
+            try {
+                a = first.submit(() -> follower.syncAndGetMaxSeq(41));
+                waitForQueue(access, 1);
+                b = next.submit(() -> follower.syncAndGetMaxSeq(42));
+                waitForQueue(access, 2);
+            } finally {
+                access.unlock();
+            }
+            assertEquals(0L, a.get(5, TimeUnit.SECONDS));
+            assertEquals(0L, b.get(5, TimeUnit.SECONDS));
+            assertEquals(List.of("first", "next"), arrival);
+        } finally {
+            first.shutdownNow();
+            next.shutdownNow();
+            follower.close();
+        }
+    }
+
+    private static void waitForQueue(java.util.concurrent.locks.ReentrantLock access, int count) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (access.getQueueLength() < count && System.nanoTime() < deadline) {
+            Thread.sleep(2);
+        }
+        assertEquals(count, access.getQueueLength());
+    }
+
+    @Test
+    void failedSharedReadReleasesAllWaitersAndNextCallRetriesFromKafka() throws Exception {
+        var reader = new MockConsumer<String, SeckillOrderMessage>(OffsetResetStrategy.EARLIEST);
+        var partition = new TopicPartition(TOPIC, 0);
+        reader.updatePartitions(TOPIC, List.of(metadata(TOPIC, 0)));
+        reader.updateBeginningOffsets(Map.of(partition, 0L));
+        var registry = new SimpleMeterRegistry();
+        var follower = new KafkaDurableFenceFollower(TOPIC, Duration.ofSeconds(6), reader, false);
+        follower.configureReadSharing(true, registry);
+        var access = (java.util.concurrent.locks.ReentrantLock)
+                org.springframework.test.util.ReflectionTestUtils.getField(follower, "access");
+        var requests = (AtomicLong) org.springframework.test.util.ReflectionTestUtils.getField(follower, "requested");
+        assertNotNull(access);
+        assertNotNull(requests);
+        var pool = Executors.newFixedThreadPool(3);
+        var calls = new java.util.ArrayList<java.util.concurrent.Future<Long>>();
+        try {
+            access.lock();
+            try {
+                for (int i = 0; i < 3; i++) {
+                    calls.add(pool.submit(() -> follower.syncAndGetMaxSeq(42)));
+                }
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (requests.get() < 3 && System.nanoTime() < deadline) {
+                    Thread.sleep(2);
+                }
+                assertEquals(3L, requests.get());
+                waitForQueue(access, 1);
+            } finally {
+                access.unlock();
+            }
+            for (var future : calls) {
+                var error = assertThrows(java.util.concurrent.ExecutionException.class, () -> future.get(3, TimeUnit.SECONDS));
+                assertTrue(error.getCause() instanceof IllegalStateException);
+            }
+            assertEquals(0, registry.get("mall.seckill.kafka_durable.fence_shared_reads").counter().count());
+            reader.updateEndOffsets(Map.of(partition, 0L));
+            assertEquals(0L, follower.syncAndGetMaxSeq(42));
+        } finally {
+            pool.shutdownNow();
+            follower.close();
             registry.close();
         }
     }

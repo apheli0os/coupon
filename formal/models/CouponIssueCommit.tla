@@ -15,6 +15,33 @@ Issued == Used(issuer)
 Receipt(k, buyer) == IF k \in Issued /\ Buyer(k) = buyer
     THEN [id |-> issuer[k], delivered |-> issuer[k] \notin pending]
     ELSE [id |-> 0, delivered |-> FALSE]
+WalletReceipt(grant, committed, owned, finalRefusal) ==
+    IF committed /\ owned THEN "DELIVERED"
+    ELSE IF grant /\ owned THEN "PENDING"
+    ELSE IF finalRefusal /\ ~grant /\ ~committed THEN "REJECTED"
+    ELSE "UNKNOWN"
+WalletReceiptAuthority ==
+    \A grant, committed, owned, finalRefusal \in BOOLEAN :
+        LET result == WalletReceipt(grant, committed, owned, finalRefusal)
+        IN /\ (result = "DELIVERED" <=> committed /\ owned)
+           /\ (result = "PENDING" => grant /\ owned)
+           /\ (result = "REJECTED" => ~grant /\ ~committed)
+           /\ (~owned => result \notin {"DELIVERED", "PENDING"})
+DirectBatchValid(rows) ==
+    /\ Cardinality(rows) <= Capacity
+    /\ \A buyer \in Buyers : Cardinality({k \in rows : Buyer(k) = buyer}) <= PerBuyer
+DirectWrite(old, selected, written) ==
+    IF selected = written /\ DirectBatchValid(old \cup selected)
+    THEN [rows |-> old \cup selected, debit |-> Cardinality(selected \ old)]
+    ELSE [rows |-> old, debit |-> 0]
+DirectWriteAtomic ==
+    \A old, selected \in SUBSET Keys : \A written \in SUBSET selected :
+        LET effect == DirectWrite(old, selected, written)
+        IN /\ Cardinality(effect.rows) = Cardinality(old) + effect.debit
+           /\ (written # selected => effect.rows = old)
+           /\ (DirectBatchValid(old) => DirectBatchValid(effect.rows))
+           /\ (written = selected => DirectWrite(effect.rows, selected, selected).debit = 0)
+ASSUME DirectWriteAtomic
 Held == Used(hold)
 Occupied == Issued \cup Held
 ForBuyer(k) == {j \in Occupied : Buyer(k) = Buyer(j)}

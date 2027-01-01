@@ -1026,7 +1026,6 @@ public class OrderServiceImpl implements OrderService {
         } catch (Exception failure) {
             throw new IllegalStateException("Failed sending kafka durable cancel " + order.getOrderId(), failure);
         }
-        orderMapper.markStockRestored(order.getOrderId(), order.getUserId());
     }
 
     private void tryRestoreStockQuietly(SeckillOrder order) {

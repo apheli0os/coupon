@@ -99,7 +99,8 @@ class KafkaDurableProtectionGuardTest {
     void everyDurableTopicMustPassBeforeAdmissionResumes() {
         var mode = new SeckillAdmissionProperties(SeckillAdmissionProperties.Mode.REDIS_KAFKA_DURABLE);
         var props = KafkaDurableProperties.defaults();
-        for (String failed : List.of(props.topic(), props.topic() + ".DLQ", props.cancelTopic())) {
+        for (String failed : List.of(props.topic(), props.topic() + ".DLQ",
+                    props.cancelTopic(), props.cancelTopic() + ".DLQ")) {
             var guard = new KafkaDurableProtectionGuard(mode, props, (topic, cfg, now) ->
                     new KafkaDurableProtectionGuard.Snapshot(!topic.equals(failed), 3, 2, 2, true, now, "CHECK"),
                     () -> 1L, new SimpleMeterRegistry());

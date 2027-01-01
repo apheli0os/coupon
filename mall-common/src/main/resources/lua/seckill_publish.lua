@@ -6,7 +6,7 @@ local count = #KEYS - 5
 local statusKey = KEYS[count + 1]
 local status = redis.call('GET', statusKey)
 if phase == 'close' then
-  if status and string.sub(status, 1, 2) == 'D:' then
+  if status ~= '0' and status ~= '1' and status ~= 'CLOSING' then
     return {-1, 0}
   end
   redis.call('SET', statusKey, 'CLOSING', 'EX', ttl)

@@ -1,14 +1,15 @@
 ---- MODULE PaymentRecoveryScan ----
 EXTENDS Naturals, FiniteSets
 
-Rows == 1..3
+Rows == 1..5
+PageLimit == 4
 VARIABLES cursor, sent, saved, retried, attempted, healthy, remaining, visited, dispatched
 scan == <<remaining, visited, dispatched>>
 vars == <<cursor, sent, saved, retried, attempted, healthy, scan>>
 
 Init == /\ cursor = 1 /\ sent = {} /\ saved = {} /\ retried = {}
         /\ attempted = {} /\ healthy = FALSE
-        /\ remaining = 4 /\ visited = {} /\ dispatched = 0
+        /\ remaining = PageLimit /\ visited = {} /\ dispatched = 0
 
 Step(outcome) ==
     /\ cursor \in Rows
@@ -26,9 +27,9 @@ Step(outcome) ==
     /\ UNCHANGED healthy
 
 Scan == \/ \E result \in {"ack", "ackWriteUnknown", "backoff", "backoffWriteFailed"} : Step(result)
-        \/ /\ cursor = 4 \/ remaining = 0 \/ cursor \in visited
-           /\ cursor' = IF cursor = 4 THEN 1 ELSE cursor
-           /\ remaining' = 4 /\ visited' = {} /\ dispatched' = 0
+        \/ /\ cursor = 6 \/ remaining = 0 \/ cursor \in visited
+           /\ cursor' = IF cursor = 6 THEN 1 ELSE cursor
+           /\ remaining' = PageLimit /\ visited' = {} /\ dispatched' = 0
            /\ UNCHANGED <<sent, saved, retried, attempted, healthy>>
         \/ /\ ~healthy /\ remaining > 0 /\ visited # {} /\ cursor \in Rows
            /\ cursor' \in visited
@@ -37,12 +38,12 @@ Scan == \/ \E result \in {"ack", "ackWriteUnknown", "backoff", "backoffWriteFail
 Recover == /\ ~healthy /\ healthy' = TRUE
            /\ UNCHANGED <<cursor, sent, saved, retried, attempted, scan>>
 Spec == Init /\ [][Scan \/ Recover]_vars /\ WF_vars(Scan) /\ WF_vars(Recover)
-BoundedRecovery == remaining \in 0..4 /\ dispatched + remaining <= 4
+BoundedRecovery == remaining \in 0..PageLimit /\ dispatched + remaining <= PageLimit
 NoDuplicateInTick == /\ dispatched = Cardinality(visited)
                      /\ visited \subseteq attempted
                      /\ visited \subseteq Rows
 NoLostWork == saved \subseteq sent /\ sent \subseteq attempted /\ retried \subseteq attempted
-NoSkippedRow == cursor = 4 => attempted = Rows
+NoSkippedRow == cursor = 6 => attempted = Rows
 NoBlockedTail == <>(attempted = Rows)
 Converges == <>(saved = Rows)
 ====

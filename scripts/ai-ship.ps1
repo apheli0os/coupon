@@ -8,7 +8,9 @@ param(
     [switch]$FullLocal,
     [switch]$WithContainers,
     [switch]$BenchmarkOnly,
-    [ValidateSet('component-pay','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-capture-pair','component-capture-reverse','component-notify-pair','component-notify-reverse','component-expedite-pair','component-expedite-reverse','component-bind-pair','component-bind-reverse','component-admit-pair','component-admit-reverse','component-quota-pair','component-quota-reverse','component-lanes-pair','component-lanes-reverse','component-pay-poll','component-pay-poll-reverse','component-pay-workers','component-pay-workers-reverse','component-pay-width','component-pay-width-reverse','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption','component-redemption-pair','component-redemption-reverse')][string]$Component,
+    [switch]$HostedCandidate,
+    [long]$ReviewHosted = 0,
+    [ValidateSet('component-pay','component-direct-wallet','component-direct-wallet-reverse','component-redis-wallet','component-redis-wallet-reverse','component-wallet-fill','component-wallet-fill-reverse','component-wallet-ceiling','component-wallet-burst','component-wallet-auth','component-wallet-auth-reverse','component-green','component-create','component-plain','component-poll','component-poll-reverse','component-existing','component-instant','component-delivery','component-capture-pair','component-capture-reverse','component-notify-pair','component-notify-reverse','component-expedite-pair','component-expedite-reverse','component-bind-pair','component-bind-reverse','component-admit-pair','component-admit-reverse','component-quota-pair','component-quota-reverse','component-lanes-pair','component-lanes-reverse','component-pay-poll','component-pay-poll-reverse','component-pay-workers','component-pay-workers-reverse','component-pay-width','component-pay-width-reverse','component-stages','component-recovery','component-issuer','component-pools','component-preload','component-redemption','component-redemption-pair','component-redemption-reverse')][string]$Component,
     [switch]$MerchantDrain,
     [switch]$CheckoutPaths,
     [switch]$CouponGrace,
@@ -178,6 +180,14 @@ if ($IssuerControl -eq 'width' -and $IssuerProfile -ne '128x256') {
 if ($IssuerControl -in @('templates', 'wallet') -and ($IssuerBuckets -ne '2' -or $IssuerProfile -ne '64x256' -or $IssuerTarget -ne '1600')) {
     throw "Template diagnostics require two buckets, 64x256 and the bounded 1600 target."
 }
+$reviewing = $ReviewHosted -gt 0
+$hosted = $HostedCandidate -or $reviewing
+if ($ReviewHosted -lt 0 -or ($hosted -and ($Branch -cnotmatch '^ai/hosted-[a-z0-9][a-z0-9-]*$' -or
+        ($HostedCandidate -and $reviewing) -or -not $NoAutoMerge -or ($PSBoundParameters.Keys | Where-Object {
+            $_ -notin @('HostedCandidate','ReviewHosted','NoAutoMerge','Branch','Message','PrTitle','PrBody')
+        })))) {
+    throw "Hosted candidates require their own ai/hosted- branch and -NoAutoMerge."
+}
 $promoting = $PromoteBenchmark -gt 0
 $experiment = $Branch -cmatch '^ai/bench-[a-z0-9][a-z0-9-]*$'
 if ($PromoteBenchmark -lt 0 -or ($BenchmarkOnly -and $promoting) -or
@@ -214,8 +224,8 @@ try {
     & python -B scripts/check_project_content.py
     if ($LASTEXITCODE -ne 0) { throw "Project content check failed before ship." }
     $status = git status --porcelain
-    if ($LASTEXITCODE -or ($promoting -and $status)) { throw "Promotion requires a clean checkout." }
-    if (-not $status -and -not $promoting) {
+    if ($LASTEXITCODE -or (($promoting -or $reviewing) -and $status)) { throw "Promotion requires a clean checkout." }
+    if (-not $status -and -not $promoting -and -not $reviewing) {
         throw "Working tree is clean; nothing to ship."
     }
 
@@ -226,7 +236,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source branch." }
     $reviewedHead = (git rev-parse HEAD).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Cannot resolve source revision." }
-    if ($promoting -and $currentBranch -cne $Branch) { throw "Open the tested branch before promotion." }
+    if (($promoting -or $hosted) -and $currentBranch -cne $Branch) { throw "Open the tested branch before promotion." }
     if ($currentBranch -ne $Branch) {
         git show-ref --verify --quiet "refs/heads/$Branch"
         if ($LASTEXITCODE -ne 1) { throw "Open the target branch in its own reviewed checkout before shipping." }
@@ -263,11 +273,15 @@ try {
     }
     $fingerprint = python -B scripts/verify_changed.py --fingerprint
     if ($LASTEXITCODE -ne 0 -or $fingerprint -notmatch '^[0-9a-f]{64}$') { throw "Cannot identify candidate." }
-    if ($experiment) {
+    if ($experiment -or $hosted) {
         git merge-base --is-ancestor $localBase $reviewedHead
         if ($LASTEXITCODE) { throw "Refresh the experiment with the reviewed main revision." }
     }
-    if ($promoting) {
+    if ($hosted) {
+        $visibility = gh api "repos/$repo" --jq '.visibility'
+        if ($LASTEXITCODE -or $visibility -cne 'public') { throw "Hosted candidate requires a public repository." }
+        & python -B scripts/verify_changed.py --plan --against-main
+    } elseif ($promoting) {
         & python -B scripts/verify_changed.py --against-main
     } elseif ($WithContainers) {
         & powershell -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "verify-all.ps1") -WithContainers
@@ -296,6 +310,9 @@ try {
         throw "New benchmark PRs require -PromoteBenchmark RUN_ID."
     }
     $prUrl = $null
+    if ($HostedCandidate -and $existing.Count -eq 1 -and -not $existing[0].isDraft) {
+        throw "Hosted candidates may only update a draft."
+    }
     if ($existing.Count -eq 1) {
         $prUrl = $existing[0].url
         if ($existing[0].headRefOid -cne $reviewedHead) { throw "Existing PR has a different head." }
@@ -308,7 +325,26 @@ try {
         }
     }
 
-    if ($promoting) {
+    if ($reviewing) {
+        & python -B scripts/check_project_content.py --outgoing
+        if ($LASTEXITCODE) { throw "Cannot review outgoing tree." }
+        $info = gh api "repos/$repo/actions/runs/$ReviewHosted"
+        if ($LASTEXITCODE) { throw "Cannot read hosted checks." }
+        $run = $info | ConvertFrom-Json
+        $tip = gh api "repos/$repo/commits/$Branch" --jq '.sha'
+        if ($LASTEXITCODE -or $tip -cne $reviewedHead -or $run.head_sha -cne $reviewedHead -or
+                $run.head_branch -cne $Branch -or $run.head_repository.full_name -cne $repo -or
+                $run.event -cne 'push' -or $run.path -cne '.github/workflows/hosted-candidate.yml' -or
+                $run.conclusion -cne 'success' -or $run.status -cne 'completed') {
+            throw "Hosted verification does not match the reviewed revision."
+        }
+        $jobs = gh api "repos/$repo/actions/runs/$ReviewHosted/jobs?filter=latest" --jq '.jobs[] | select(.conclusion == "success") | .name'
+        if ($LASTEXITCODE -or $jobs -cnotcontains 'incremental' -or $jobs -cnotcontains 'issuance-integration' -or
+                $jobs -cnotcontains 'issuance-models') {
+            throw "Missing hosted checks."
+        }
+        if ((git status --porcelain) -or (git rev-parse HEAD) -cne $reviewedHead) { throw "Review checkout changed." }
+    } elseif ($promoting) {
         & python -B scripts/check_project_content.py --outgoing
         if ($LASTEXITCODE) { throw "Outgoing history rejected." }
         & python -B scripts/check_benchmark_run.py $repo $Branch $reviewedHead $PromoteBenchmark $IssuerTarget $IssuerWaitMs $IssuerProfile $IssuerBuckets
@@ -342,6 +378,14 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "git push failed"
         }
+    }
+    if ($HostedCandidate) {
+        $publishedHead = git rev-parse HEAD
+        if ($LASTEXITCODE -or $publishedHead -cne (gh api "repos/$repo/commits/$Branch" --jq '.sha')) {
+            throw "Unexpected hosted candidate head."
+        }
+        Write-Output "Hosted validation pending for $publishedHead. No review or merge requested."
+        return
     }
     if ($BenchmarkOnly) {
         $publishedHead = git rev-parse HEAD
@@ -431,7 +475,7 @@ try {
     if (!$prUrl) {
         $title = if ([string]::IsNullOrWhiteSpace($PrTitle)) { $Message } else { $PrTitle }
         $body = if ([string]::IsNullOrWhiteSpace($PrBody)) {
-            "Local checks passed. Full CI on this revision is required before merge."
+            "Incremental checks passed. Full CI on this revision is required before merge."
         } else {
             $PrBody
         }

@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { claimCoupon, getClaimReceipt, increaseTemplateStock } from '@/api'
+import { claimCoupon, getClaimReceipt, increaseTemplateStock, TerminalClaimRefusal } from '@/api'
 import {
   isPurchaseSessionStorageKey, matchesPurchaseSession, PurchaseSessionChanged, type PurchaseSession,
 } from '@/api/request'
@@ -195,6 +195,7 @@ export function useCouponOperation(
   async function run(command: 'query' | 'submit', expected?: CouponIntent, delta?: number, automatic = false) {
     const view = active
     if (!view || busy.value || !current(view)) return
+    if (intent.value?.receipt?.state === 'EXPIRED_UNDELIVERED') return
     if (kind === 'increase' && (command === 'query' || !validDelta(delta))) {
       note.value = '增发数量必须是有效的正整数。'
       return
@@ -260,7 +261,8 @@ export function useCouponOperation(
       await edit(view, saved => {
         if (!saved || saved.key !== key || !unresolved(saved)) return saved
         if (code === 409) return { ...saved, conflict: true }
-        if (!query && saved.round === 1 && !saved.receipt && refusal(code)) return { ...saved, refused: code }
+        if (!query && !saved.receipt && refusal(code)
+          && (saved.round === 1 || error instanceof TerminalClaimRefusal)) return { ...saved, refused: code }
         return saved
       })
     } finally {

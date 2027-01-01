@@ -78,11 +78,15 @@ public class CouponIssueSnapshot {
         message.setStatus(CouponEnums.COUPON_UNUSED);
         message.setCreateTime(now);
         message.setUpdateTime(now);
-        LocalDateTime validUntil = now.plusDays(template.getValidDays());
-        message.setExpireTime(validUntil.isAfter(template.getEndTime()) ? template.getEndTime() : validUntil);
+        message.setExpireTime(expiry(template, now));
         message.setReservationTracked(true);
         message.setOriginTraceId(TraceIdSupport.normalizeOrCreate(traceId));
         return message;
+    }
+
+    static LocalDateTime expiry(CouponTemplate template, LocalDateTime grantedAt) {
+        var validUntil = grantedAt.plusDays(template.getValidDays());
+        return validUntil.isAfter(template.getEndTime()) ? template.getEndTime() : validUntil;
     }
 
     String encode(CouponClaimMessage message) {

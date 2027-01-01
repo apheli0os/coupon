@@ -12,6 +12,7 @@ import com.mall.coupon.mapper.CouponTemplateMapper;
 import com.mall.coupon.mapper.CouponIssueMapper;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.impl.CouponClaimCountPages;
+import com.mall.coupon.service.impl.RedisCouponWallet;
 import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
@@ -52,6 +53,12 @@ public class CouponStockReconcileJob {
     private final CouponIssueMapper issuance;
     private final long maxAutoFixDiff;
     private final CouponClaimCountPages claimCounts;
+    private RedisCouponWallet redisWallet;
+
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet) {
+        redisWallet = wallet;
+    }
 
     public CouponStockReconcileJob(
             CouponTemplateMapper templateMapper,
@@ -88,7 +95,7 @@ public class CouponStockReconcileJob {
         this.maxAutoFixDiff = Math.max(0L, maxAutoFixDiff);
     }
 
-    @Scheduled(fixedDelayString = "${mall.coupon.reconcile-scan-ms:300000}", initialDelay = 60000)
+    @Scheduled(fixedDelayString = "${mall.coupon.reconcile-scan-ms:300000}", initialDelayString = "${mall.coupon.reconcile-initial-delay-ms:60000}")
     public void reconcileActiveTemplates() {
         RLock lock = redissonClient.getLock(RedisKey.couponReconcileJobLock());
         boolean locked = false;
@@ -168,6 +175,9 @@ public class CouponStockReconcileJob {
 
     private void reconcileSingle(CouponTemplate template, LocalDateTime now, boolean tokensScanned) {
         Long templateId = template.getId();
+        if (redisWallet != null && redisWallet.selected(templateId) != null) {
+            return;
+        }
         RLock templateLock = redissonClient.getLock(RedisKey.couponTemplateLock(templateId));
         boolean locked = false;
         try {
@@ -289,6 +299,9 @@ public class CouponStockReconcileJob {
             locked = lock.tryLock(3, TimeUnit.SECONDS);
             if (!locked) {
                 throw new BizException(ResultCode.LOCK_ACQUIRE_FAILED);
+            }
+            if (redisWallet != null && redisWallet.selected(templateId) != null) {
+                throw new BizException(ResultCode.PARAM_ERROR, "Redis 裁决活动须保留原名额记录");
             }
             CouponTemplate template = templateMapper.selectById(templateId);
             LocalDateTime now = LocalDateTime.now();

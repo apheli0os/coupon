@@ -5,6 +5,9 @@
     ]
   },
   "perf/chain": {
+    "redis-wallet.sql": [
+      "CouponRedisWallet"
+    ],
     "start-apps.ps1": [
       "ServiceAdmissionPolicy"
     ]
@@ -139,6 +142,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "message/RedisWalletTask.java": [
+      "CouponRedisWallet"
+    ],
     "pricing/OrderQuoteContext.java": [
       "OrderQuoteContext"
     ],
@@ -288,6 +294,7 @@
     ],
     "util/LuaScriptExecutor.java": [
       "CouponLifecycle",
+      "CouponRedisWallet",
       "SeckillProtocol",
       "SeckillAdmission",
       "SeckillReservationRecovery",
@@ -318,6 +325,24 @@
     ]
   },
   "mall-coupon-service/src/main/java/com/mall/coupon": {
+    "domain/dto/CouponTemplateCreateDTO.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisCouponGrants.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisWalletKafka.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisCouponWallet.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisCouponWalletRows.java": [
+      "CouponRedisWallet"
+    ],
+    "service/impl/RedisWalletTrial.java": [
+      "CouponRedisWallet"
+    ],
     "service/impl/CouponIssuerReadinessCheck.java": [
       "CouponIssuerHandoff"
     ],
@@ -329,6 +354,7 @@
       "TemplateBloomWarmup"
     ],
     "cache/UserCouponCacheService.java": [
+      "CouponRedisWallet",
       "CouponLifecycle",
       "RefundWalletVisibility",
       "CacheFillFence",
@@ -354,6 +380,7 @@
       "OrderShardCutover"
     ],
     "consumer/CouponClaimConsumer.java": [
+      "CouponRedisWallet",
       "CouponIssuerHandoff",
       "CouponClaimRecovery",
       "CouponLifecycle",
@@ -379,6 +406,7 @@
       "MerchantCouponRefund"
     ],
     "domain/entity/CouponTemplate.java": [
+      "CouponRedisWallet",
       "ActivityTemplateLifecycle"
     ],
     "domain/entity/UserCoupon.java": [
@@ -405,12 +433,14 @@
       "StockReconcileDebounce"
     ],
     "job/CouponStockReconcileJob.java": [
+      "CouponRedisWallet",
       "StockReconcileDebounce",
       "CouponClaimRecoveryQueue",
       "CouponIssueCommit",
       "CouponStockIncrease"
     ],
     "job/CouponTemplateActivationJob.java": [
+      "CouponRedisWallet",
       "ActivityTemplateLifecycle"
     ],
     "mapper/CouponSettlementMapper.java": [
@@ -419,6 +449,7 @@
       "CouponSettlementRouting"
     ],
     "mapper/CouponTemplateMapper.java": [
+      "CouponRedisWallet",
       "ActivityTemplateLifecycle",
       "CouponClaimRecovery",
       "StockReconcileDebounce",
@@ -465,15 +496,18 @@
       "RefundWalletVisibility"
     ],
     "service/impl/CouponTemplateServiceImpl.java": [
+      "CouponRedisWallet",
       "ActivityTemplateLifecycle",
       "CouponClaimRecovery",
       "CouponStockIncrease"
     ],
     "controller/CouponController.java": [
+      "CouponRedisWallet",
       "CouponIssueCommit",
       "CouponExpedite"
     ],
     "service/impl/CouponIssueExpediteService.java": [
+      "CouponRedisWallet",
       "CouponExpedite",
       "OptionalCouponCheckout"
     ],
@@ -492,9 +526,11 @@
       "CouponIssueCommit"
     ],
     "domain/vo/CouponClaimReceipt.java": [
+      "CouponRedisWallet",
       "CouponIssueCommit"
     ],
     "service/impl/CouponIssueLedger.java": [
+      "CouponRedisWallet",
       "CouponWalletGrouping",
       "CouponIssueCommit",
       "CouponIssueScheduling",
@@ -508,7 +544,15 @@
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
+    "service/impl/DirectCouponWallet.java": [
+      "CouponRedisWallet",
+      "CouponDirectWallet"
+    ],
+    "service/impl/DirectWalletTrial.java": [
+      "CouponDirectWallet"
+    ],
     "service/impl/CouponIssueBatcher.java": [
+      "CouponRedisWallet",
       "CouponIssueScheduling",
       "CouponTemplateBuckets"
     ],
@@ -524,6 +568,9 @@
     ],
     "controller/CouponDeliveryController.java": [
       "CouponIssueScheduling",
+      "CouponDeliverySignals"
+    ],
+    "controller/CouponPendingReceiptAdvice.java": [
       "CouponDeliverySignals"
     ],
     "service/impl/CouponDeliverySignals.java": [
@@ -552,6 +599,7 @@
       "CouponInitialPublisher"
     ],
     "service/impl/CouponIssueRequests.java": [
+      "CouponRedisWallet",
       "CouponInitialPublisher",
       "CouponIssueCommit",
       "CouponIssueScheduling",
@@ -594,6 +642,7 @@
       "CouponStockIncrease"
     ],
     "service/CouponStockOperations.java": [
+      "CouponRedisWallet",
       "CouponStockIncrease",
       "CouponTemplateBuckets"
     ],
@@ -705,6 +754,7 @@
       "OrderReadinessDrain"
     ],
     "order/controller/OrderController.java": [
+      "KafkaDurableClose",
       "LocalChannelPayment",
       "OptionalCouponCheckout"
     ],
@@ -1188,6 +1238,7 @@
       "CouponClaimClient"
     ],
     "composables/useCouponOperation.ts": [
+      "CouponRedisWallet",
       "CouponClaimClient"
     ],
     "composables/useCouponWallet.ts": [
@@ -1201,6 +1252,7 @@
       "OrderDetailRead"
     ],
     "api/index.ts": [
+      "CouponRedisWallet",
       "OrderQuoteContext",
       "OrderCreationSignal",
       "CouponClaimClient",
@@ -1250,6 +1302,9 @@
     ]
   },
   "mall-coupon-service/src/main/resources": {
+    "redis/coupon-redis-wallet.lua": [
+      "CouponRedisWallet"
+    ],
     "sharding.yaml": [
       "CouponIssueCommit",
       "CouponStockIncrease",

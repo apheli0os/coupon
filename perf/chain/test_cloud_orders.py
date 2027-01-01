@@ -5,6 +5,18 @@ import cloud_orders as orders
 
 
 class DirectOrderTest(unittest.TestCase):
+    def test_cancellation_requires_applied_credit_and_preserves_paid_identity(self):
+        receipts = [[1, '11'], [2, '12'], [3, '13']]
+        actual = [['1', '11', '2', '1', '0', 'RELEASED', '0', 'NULL', 'NULL', 'NULL'],
+                  ['2', '12', '0', '0', '0', 'CREATED', '1', 'NULL', 'NULL', 'NULL'],
+                  ['3', '13', '1', '0', '0', 'CREATED', '1', '1.00', '1.00', 'PAID']]
+        self.assertTrue(orders.lifecycle_orders_match(receipts, actual, [2, 0, 1]))
+        self.assertFalse(orders.lifecycle_orders_match(receipts, actual, [2, 2, 1]))
+        for i, j, value in [(0, 3, '0'), (1, 6, '0'), (2, 1, '99'), (2, 8, '0.00')]:
+            broken = [r.copy() for r in actual]
+            broken[i][j] = value
+            self.assertFalse(orders.lifecycle_orders_match(receipts, broken, [2, 0, 1]))
+
     def test_hosted_preflight_reaches_isolated_dependencies_before_running(self):
         runner = object.__new__(orders.Orders)
         runner.dependencies = MagicMock(side_effect=RuntimeError('dependency marker'))
@@ -15,6 +27,18 @@ class DirectOrderTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'dependency marker'):
                 runner.run()
 
+    def test_separates_buy_requests_from_committed_batch_timings(self):
+        times = {'order': {}, 'seckill': {}}
+        end = {'order': {}, 'seckill': {}}
+        for app, key in [('order', 'mall_order_kafka_durable_batch_phase:finish'),
+                         ('seckill', orders.profile.FENCE_TIMER + ':purchase:redis_reserve:ok'),
+                         ('seckill', orders.profile.FENCE_TIMER + ':recovery:redis_reserve:ok')]:
+            times[app][key] = {'count': 1, 'sum': 0.1}
+            end[app][key] = {'count': 3, 'sum': 0.11}
+        evidence = orders.transaction_phases(times, end)
+        self.assertEqual({'redis_reserve:ok'}, set(evidence['seckill']))
+        self.assertEqual(5, evidence['order']['finish']['mean_ms'])
+
     def test_exact_kafka_identity_and_unique_slots(self):
         receipts = [[1, '21', 2, '4', '1:1:1'], [2, '22', 2, '5', '1:2:1']]
         rows = [tuple(map(str, r)) for r in receipts]
@@ -24,6 +48,37 @@ class DirectOrderTest(unittest.TestCase):
         for pos in [0, 1, 3, 4]:
             duplicate = [rows[0], tuple(rows[0][i] if i == pos else v for i, v in enumerate(rows[1]))]
             self.assertFalse(orders.matches(duplicate, duplicate, 1, 2))
+
+    def test_reconcile_only_known_requests_and_never_credit_a_new_capture(self):
+        row = dict(first=1, launched=3, completed=1, recovered=1, calls={'pay': 2}, failures={'timeout': 2})
+        uncertain = dict(missing=[2], lostCaptures=[3])
+        self.assertEqual(({1}, {1, 3}), orders.payment_bounds(row, uncertain))
+        for buyers in (dict(missing=[1], lostCaptures=[1]), dict(missing=[4], lostCaptures=[3])):
+            with self.assertRaises(RuntimeError):
+                orders.payment_bounds(row, buyers)
+        for error in (dict(recovered=0), dict(completed=2), dict(calls={'pay': 3}), dict(failures={'other': 2})):
+            with self.assertRaises(RuntimeError):
+                orders.payment_bounds(dict(row, **error), uncertain)
+
+    def test_timeout_reconciliation_requires_the_same_paid_orders_through_expiry(self):
+        runner = object.__new__(orders.Orders)
+        row = dict(activity='12', first=1, planned=4, launched=3, completed=1)
+        runner.receipts = {'12': [[i, str(10+i), 0, str(i), f'1:{i}:1'] for i in range(1, 4)]}
+        runner.bounds = {'12': ({1}, {1, 3})}
+        def verify(states, released=False):
+            facts = '\n'.join('\t'.join(map(str, [*rec, state]))
+                              for rec, state in zip(runner.receipts['12'], states))
+            paid = states.count(1)
+            totals = f'4 {paid if released else 3} 3 3 0 {paid} {paid} 0'
+            runner.sql = MagicMock(side_effect=[facts, totals])
+            return runner.verify(row, True, released)
+        self.assertFalse(verify([0, 0, 1]))
+        self.assertFalse(verify([1, 1, 0]))
+        self.assertTrue(verify([1, 0, 1]))
+        self.assertEqual((1, 2), (row['completed'], row['verified_payments']))
+        self.assertFalse(verify([1, 2, 2], True))
+        self.assertFalse(verify([1, 1, 2], True))
+        self.assertTrue(verify([1, 2, 1], True))
 
     def test_exact_sku_closure_across_different_table_collations(self):
         runner = object.__new__(orders.Orders)

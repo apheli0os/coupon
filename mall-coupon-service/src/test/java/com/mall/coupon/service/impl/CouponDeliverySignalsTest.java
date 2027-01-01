@@ -1,5 +1,6 @@
 package com.mall.coupon.service.impl;
 
+import com.mall.common.R;
 import com.mall.common.context.UserContext;
 import com.mall.common.exception.BizException;
 import com.mall.coupon.controller.CouponAsyncAdmissionController;
@@ -20,6 +21,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -45,6 +47,23 @@ class CouponDeliverySignalsTest {
     void clear() {
         UserContext.clear();
         meters.close();
+    }
+
+    @Test
+    void committedWalletBatchPreservesIdentitiesAndReplayCannotSignalTwice() {
+        var first = new RedisCouponGrants.Grant(23, "first", 7, java.time.LocalDateTime.of(2026, 1, 1, 0, 0));
+        var other = new RedisCouponGrants.Grant(24, "second", 8, first.allocatedAt());
+        var waiter = signals.await(41, 23, pending).toCompletableFuture();
+        signals.afterWalletCommit(42, List.of(first));
+        assertFalse(waiter.isDone());
+        signals.afterWalletCommit(41, List.of(other, first));
+        assertEquals(delivered, waiter.getNow(null));
+        assertTrue(signals.confirmed(41, 23, 7, "first"));
+        assertTrue(signals.confirmed(41, 24, 8, "second"));
+        assertFalse(signals.confirmed(41, 23, 7, "second"));
+        assertFalse(signals.confirmed(41, 24, 7, "first"));
+        signals.afterWalletCommit(41, List.of(first));
+        assertEquals(1, count("notified"));
     }
 
     @Test
@@ -211,9 +230,8 @@ class CouponDeliverySignalsTest {
             signals.afterConfirmation(List.of(row(41, 23, 7)), 1);
             return pending;
         });
-        var reply = controller.request(41, "2", "fast").toCompletableFuture();
-        assertTrue(reply.isDone());
-        assertEquals(delivered, reply.getNow(null).getData());
+        var reply = assertInstanceOf(R.class, controller.request(41, "2", "fast"));
+        assertEquals(delivered, reply.getData());
         assertEquals(1, observed(meters, "early"));
         assertEquals(0, waiting());
     }

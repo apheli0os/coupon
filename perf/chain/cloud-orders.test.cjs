@@ -33,3 +33,24 @@ test('order recovery reads the original identity without a second purchase', asy
     else process.env.JWT_SECRET = previous;
   }
 });
+
+test('the cancellation drill cannot address its paid buyer or an arbitrary path', async () => {
+  const { cancelLifecycle } = require('./cloud-orders.cjs');
+  const previous = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = require('node:crypto').randomBytes(48).toString('hex');
+  try {
+    let calls = 0;
+    const send = async (_, path, method) => {
+      assert.equal(path, '/api/orders/72/cancel');
+      assert.equal(method, 'POST');
+      calls++;
+    };
+    assert.equal(await cancelLifecycle(589000000, '72', send), true);
+    await assert.rejects(cancelLifecycle(589000002, '72', send), /invalid_cancel/);
+    await assert.rejects(cancelLifecycle(589000001, '7/2', send), /invalid_cancel/);
+    assert.equal(calls, 1);
+  } finally {
+    if (previous === undefined) delete process.env.JWT_SECRET;
+    else process.env.JWT_SECRET = previous;
+  }
+});

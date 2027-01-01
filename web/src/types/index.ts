@@ -61,7 +61,7 @@ export interface CouponTemplatePageQuery {
 export interface CouponClaimReceipt {
   claimId: string
   userCouponId: string
-  state: 'PENDING' | 'DELIVERED'
+  state: 'PENDING' | 'DELIVERED' | 'EXPIRED_UNDELIVERED'
 }
 
 export interface StockIncreaseReceipt {

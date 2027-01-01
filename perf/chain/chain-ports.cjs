@@ -5,7 +5,7 @@ function chainPorts(env) {
     throw new Error('Unexpected smoke port settings');
   }
   const base = Number(prefix || '33') * 1000;
-  return { gateway: base + 180, seckill: base + 182, order: base + 183 };
+  return { gateway: base + 180, seckill: base + 182, order: base + 183, mysql: base + 406 };
 }
 
 module.exports = { chainPorts };

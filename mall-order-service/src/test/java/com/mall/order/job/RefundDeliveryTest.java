@@ -154,6 +154,20 @@ class RefundDeliveryTest {
     }
 
     @Test
+    void defaultRecoveryOnlyReadsMorePagesWhenThereIsBacklog() {
+        var mapper = mock(LocalPaymentMapper.class);
+        var payments = mock(LocalPayments.class);
+        var job = new LocalPaymentDeliveryJob(mapper, payments, new SimpleMeterRegistry());
+        when(mapper.due()).thenReturn(List.of()).thenReturn(page(1)).thenReturn(page(51))
+                .thenReturn(page(101)).thenReturn(page(151)).thenReturn(page(201));
+        job.retryDue();
+        verify(mapper).due();
+        job.retryDue();
+        verify(mapper, times(5)).due();
+        verify(payments).deliver(200, "p200");
+    }
+
+    @Test
     void recoveryBoundsTheTickAndStopsAfterAPartialPage() {
         var mapper = mock(LocalPaymentMapper.class);
         var payments = mock(LocalPayments.class);

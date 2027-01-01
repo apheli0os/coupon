@@ -14,6 +14,8 @@ import java.time.LocalDateTime;
 @Data
 public class CouponTemplateCreateDTO {
 
+    private boolean redisIssuance;
+
     @NotBlank(message = "券名称不能为空")
     private String name;
 
@@ -58,4 +60,12 @@ public class CouponTemplateCreateDTO {
     @NotNull(message = "结束时间不能为空")
     @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss", timezone = "GMT+8")
     private LocalDateTime endTime;
+
+    public LocalDateTime issuanceStart() {
+        return redisIssuance ? startTime.withNano(0) : startTime;
+    }
+
+    public LocalDateTime issuanceEnd() {
+        return redisIssuance ? endTime.withNano(0) : endTime;
+    }
 }

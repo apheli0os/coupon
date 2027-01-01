@@ -42,6 +42,7 @@ import java.util.stream.IntStream;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -104,6 +105,44 @@ class KafkaDurableOrderTransactionTest {
     void close() {
         registry.close();
         database.close();
+    }
+
+    @Test
+    void closingNeedsEveryAllocationAndTheActualOutstandingCount() {
+        assertTrue(service.readyToClose(42, 0, 0));
+        listener.accept(records(2, 2));
+        assertTrue(service.readyToClose(42, 2, 2));
+        assertFalse(service.readyToClose(42, 1, 1));
+        assertFalse(service.readyToClose(42, 3, 2));
+        assertFalse(service.readyToClose(42, 2, 1));
+        var jdbc = database.jdbc();
+        jdbc.update("UPDATE seckill_order SET status=1 WHERE user_id=1");
+        jdbc.update("UPDATE seckill_order SET status=3 WHERE user_id=2");
+        assertTrue(service.readyToClose(42, 2, 2));
+        assertFalse(service.readyToClose(42, 0, 0));
+        jdbc.update("UPDATE seckill_kafka_durable_record SET allocation_seq=2 WHERE user_id=1");
+        assertFalse(service.readyToClose(42, 2, 2));
+        jdbc.update("UPDATE seckill_kafka_durable_record SET allocation_seq=1, state='QUARANTINED' WHERE user_id=1");
+        assertFalse(service.readyToClose(42, 2, 2));
+    }
+
+    @Test
+    void returnConfirmationRequiresOriginalReleasedAllocationAndCancelledOrder() {
+        var rows = records(1, 1);
+        listener.accept(rows);
+        var event = rows.get(0).value();
+        assertFalse(service.confirmStockReturn(event));
+        service.markReleasedOnCancel("o-1", 1);
+        assertFalse(service.confirmStockReturn(event));
+        database.jdbc().update("UPDATE seckill_order SET status=2 WHERE user_id=1");
+        assertTrue(service.readyToClose(42, 1, 1));
+        var stale = event.copy();
+        stale.setAllocationVersion(2);
+        assertFalse(service.confirmStockReturn(stale));
+        assertFalse(service.readyToClose(42, 1, 0));
+        assertTrue(service.confirmStockReturn(event));
+        assertTrue(service.confirmStockReturn(event));
+        assertTrue(service.readyToClose(42, 1, 0));
     }
 
     @ParameterizedTest
@@ -257,6 +296,48 @@ class KafkaDurableOrderTransactionTest {
         verifyRows(1);
         assertEquals(1, registry.get("mall.order.kafka_durable.consume").tag("outcome", "created").counter().count());
         assertEquals(1, registry.get("mall.order.kafka_durable.consume").tag("outcome", "idempotent_replay").counter().count());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void uniquenessConflictInLastRowRollsBackBothTables(int conflict) {
+        var rows = records(2, 2);
+        var jdbc = database.jdbc();
+        if (conflict == 0) {
+            jdbc.update("INSERT INTO seckill_order(order_id, user_id, status) VALUES ('o-2', 2, 1)");
+        } else if (conflict == 1) {
+            jdbc.update("INSERT INTO seckill_kafka_durable_record(order_id) VALUES ('o-2')");
+        } else {
+            jdbc.update("INSERT INTO seckill_kafka_durable_record(order_id,activity_id,user_id,request_key) VALUES ('other',42,2,'r-2')");
+        }
+        assertFalse(service.tryCreateBatch(rows));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_order WHERE order_id='o-1'", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM seckill_kafka_durable_record WHERE order_id='o-1'", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT (SELECT COUNT(*) FROM seckill_order)"
+                + " + (SELECT COUNT(*) FROM seckill_kafka_durable_record)", Integer.class));
+        verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
+    }
+
+    @Test
+    void preAckConsumptionChecksOriginalTermsWithoutASecondPayloadWrite() {
+        var rows = records(2, 2);
+        var original = rows.get(0).value().copy();
+        original.setAdmissionEpoch(null);
+        original.setAllocationSlot(null);
+        original.setAllocationVersion(null);
+        original.setAllocationSeq(null);
+        original.setStockBucket(null);
+        original.setAllocationSignature(null);
+        when(reservations.findReservation(42, "o-1")).thenReturn(new ReservationSnapshot(
+                "o-1", ReservationState.RESERVED_PENDING, 1, "r-1", 3, 1, 1, 1, 1, -1, -1, original));
+        original.setSeckillPrice(BigDecimal.ONE);
+        assertFalse(service.tryCreateBatch(rows));
+        original.setSeckillPrice(new BigDecimal("2.50"));
+        assertTrue(service.tryCreateBatch(rows));
+        verifyRows(2);
+        assertNull(original.getAllocationSignature());
+        assertNull(original.getAdmissionEpoch());
+        assertEquals(1, transactions.commits);
     }
 
     @Test

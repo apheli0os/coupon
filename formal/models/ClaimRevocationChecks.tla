@@ -13,26 +13,30 @@ InternalScanConservative ==
     /\ RouteAllowed(s, TRUE, TRUE)
     /\ RouteAllowed(s, FALSE, FALSE)
 ASSUME InternalScanConservative
-VARIABLES revoked, waiting, reading, checked, allowed, denied, arrivals
-vars == <<revoked, waiting, reading, checked, allowed, denied, arrivals>>
+VARIABLES revoked, waiting, reading, checked, allowed, denied, arrivals, redispatches, posts
+vars == <<revoked, waiting, reading, checked, allowed, denied, arrivals, redispatches, posts>>
 Done == allowed \cup denied
 Members(q) == {q[i] : i \in DOMAIN q}
 Active == Members(waiting) \cup Members(reading)
 Init ==
   /\ revoked = {} /\ waiting = <<>> /\ reading = <<>>
   /\ checked = {} /\ allowed = {} /\ denied = {} /\ arrivals = {}
+  /\ redispatches = {} /\ posts = 0
 Revoke(k) ==
   /\ k \notin revoked /\ revoked' = revoked \cup {k}
-  /\ UNCHANGED <<waiting, reading, checked, allowed, denied, arrivals>>
-Join(i) ==
+  /\ UNCHANGED <<waiting, reading, checked, allowed, denied, arrivals, redispatches, posts>>
+Join(i, again) ==
   /\ i \notin Active \cup Done /\ Len(waiting) < 2
+  /\ (~again \/ (i = 3 /\ 1 \in allowed))
+  /\ redispatches' = IF again THEN redispatches \cup {i} ELSE redispatches
+  /\ posts' = IF again THEN posts ELSE posts + 1
   /\ waiting' = Append(waiting, i)
   /\ arrivals' = IF Key(i) \in revoked THEN arrivals \cup {i} ELSE arrivals
   /\ UNCHANGED <<revoked, reading, checked, allowed, denied>>
 Detach ==
   /\ reading = <<>> /\ waiting # <<>>
   /\ reading' = waiting /\ waiting' = <<>>
-  /\ UNCHANGED <<revoked, checked, allowed, denied, arrivals>>
+  /\ UNCHANGED <<revoked, checked, allowed, denied, arrivals, redispatches, posts>>
 Finish(valid) ==
   /\ reading # <<>>
   /\ LET reply == [i \in DOMAIN reading |-> Key(reading[i]) \in revoked]
@@ -42,12 +46,21 @@ Finish(valid) ==
         /\ denied' = denied \cup (Members(reading) \ admitted)
         /\ checked' = IF valid THEN checked \cup Members(reading) ELSE checked
   /\ reading' = <<>>
-  /\ UNCHANGED <<revoked, waiting, arrivals>>
-Next == Detach \/ (\E k \in Tokens : Revoke(k)) \/ (\E i \in Requests : Join(i)) \/ (\E ok \in BOOLEAN : Finish(ok))
+  /\ UNCHANGED <<revoked, waiting, arrivals, redispatches, posts>>
+Next ==
+  \/ Detach
+  \/ \E k \in Tokens : Revoke(k)
+  \/ \E i \in Requests, again \in BOOLEAN : Join(i, again)
+  \/ \E ok \in BOOLEAN : Finish(ok)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Detach) /\ WF_vars(\E ok \in BOOLEAN : Finish(ok))
 NoUnchecked == allowed \subseteq checked /\ arrivals \cap allowed = {} /\ denied \cap allowed = {}
 Unique == /\ Active \cap Done = {} /\ Len(waiting) + Len(reading) = Cardinality(Active)
           /\ Len(waiting) <= 2 /\ Len(reading) <= 2
+DispatchAccounting ==
+  /\ Cardinality(Active \cup Done) = posts + Cardinality(redispatches)
+  /\ redispatches \subseteq (Active \cup Done)
+  /\ (redispatches # {} => (1 \in allowed /\ redispatches = {3}))
+  /\ (redispatches \cap arrivals) \cap allowed = {}
 BoundToRead == [][
   allowed' # allowed =>
      /\ (allowed' \ allowed) \subseteq Members(reading)

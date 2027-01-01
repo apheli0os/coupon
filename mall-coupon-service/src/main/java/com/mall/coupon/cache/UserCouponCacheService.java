@@ -11,6 +11,9 @@ import com.mall.coupon.domain.enums.CouponEnums;
 import com.mall.coupon.mapper.UserCouponMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -85,6 +88,7 @@ public class UserCouponCacheService {
     private final StringRedisTemplate stringRedisTemplate;
     private final UserCouponMapper userCouponMapper;
     private final CacheReadMetrics metrics;
+    private boolean directWalletReads;
     private enum ReadPath { DATABASE, CHECK_EMPTY }
 
     private final Cache<Long, ReadPath> readHints = Caffeine.newBuilder()
@@ -92,12 +96,17 @@ public class UserCouponCacheService {
             .expireAfterWrite(Duration.ofSeconds(30))
             .build();
 
+    @Autowired
+    void configureRedisWalletReads(Environment environment) {
+        directWalletReads = environment.acceptsProfiles(Profiles.of("redis-wallet-trial"));
+    }
+
     public List<UserCoupon> listUnusedCoupons(Long userId, LocalDateTime now) {
         if (userId == null) {
             return List.of();
         }
         ReadPath path = readHints.getIfPresent(userId);
-        if (path == ReadPath.DATABASE) {
+        if (directWalletReads || path == ReadPath.DATABASE) {
             metrics.wallet(Outcome.DIRECT);
             var current = loadWallet(userId, now, null);
             if (current.isEmpty()) {

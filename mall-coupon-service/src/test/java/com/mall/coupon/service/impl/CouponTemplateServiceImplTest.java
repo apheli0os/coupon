@@ -48,8 +48,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -126,6 +128,67 @@ class CouponTemplateServiceImplTest {
     void clearContext() {
         registry.close();
         UserContext.clear();
+    }
+
+    @Test
+    void redisWindowHasSecondPrecisionWhileOrdinaryTemplatesKeepTheirTimes() {
+        var input = new CouponTemplateCreateDTO();
+        var time = LocalDateTime.of(2026, 1, 1, 14, 0, 0, 500000000);
+        input.setStartTime(time);
+        input.setEndTime(time.plusSeconds(2));
+        assertEquals(time, input.issuanceStart());
+        assertEquals(time.plusSeconds(2), input.issuanceEnd());
+        input.setRedisIssuance(true);
+        assertEquals(time.withNano(0), input.issuanceStart());
+        assertEquals(time.withNano(0).plusSeconds(2), input.issuanceEnd());
+        var template = new CouponTemplate();
+        assertFalse(template.usesRedisInventory());
+        template.setRedisIssueEpoch("origin");
+        assertTrue(template.usesRedisInventory());
+    }
+
+    @Test
+    void redisCreationRequiresTheProfileAndSeedsBeforeWritingTheTemplate() {
+        var input = new CouponTemplateCreateDTO();
+        input.setRedisIssuance(true);
+        input.setName("Redis wallet");
+        input.setType(CouponEnums.TYPE_FIXED);
+        input.setDiscountValue(BigDecimal.ONE);
+        input.setTotal(3);
+        input.setStartTime(LocalDateTime.now().plusHours(1));
+        input.setEndTime(LocalDateTime.now().plusHours(2));
+        when(idGenerator.nextId()).thenReturn(3102L);
+        assertEquals(ResultCode.PARAM_ERROR.getCode(), assertThrows(BizException.class, () -> service.create(input)).getCode());
+        var redisWallet = mock(RedisCouponWallet.class);
+        service.configureRedisWallet(redisWallet);
+        assertEquals(3102L, service.create(input));
+        var order = org.mockito.Mockito.inOrder(redisWallet, templateMapper);
+        order.verify(redisWallet).seed(any(CouponTemplate.class));
+        order.verify(templateMapper).insert(any(CouponTemplate.class));
+    }
+
+    @Test
+    void redisPreheatOpensOnlyRedisAndStartedDraftMustCommitItsSqlActivation() {
+        long id = 3101L;
+        var redisWallet = mock(RedisCouponWallet.class);
+        service.configureRedisWallet(redisWallet);
+        var template = new CouponTemplate();
+        template.setId(id);
+        template.setStatus(CouponEnums.TEMPLATE_DRAFT);
+        template.setStartTime(LocalDateTime.now().plusHours(1));
+        template.setEndTime(LocalDateTime.now().plusHours(2));
+        when(redisWallet.selected(id)).thenReturn(template);
+        service.publish(id);
+        verify(redisWallet).open(template);
+        verify(templateMapper, never()).updateStatusIfMatch(anyLong(), anyInt(), anyInt(), any());
+        template.setStartTime(LocalDateTime.now().minusMinutes(1));
+        when(templateMapper.updateStatusIfMatch(eq(id), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ACTIVE), any()))
+                .thenReturn(0, 1);
+        assertEquals(ResultCode.SYSTEM_ERROR.getCode(), assertThrows(BizException.class, () -> service.publish(id)).getCode());
+        service.publish(id);
+        verify(templateMapper, org.mockito.Mockito.times(2))
+                .updateStatusIfMatch(eq(id), eq(CouponEnums.TEMPLATE_DRAFT), eq(CouponEnums.TEMPLATE_ACTIVE), any());
+        verify(luaExecutor, never()).execute(anyString(), anyList(), any(Object[].class));
     }
 
     @Test

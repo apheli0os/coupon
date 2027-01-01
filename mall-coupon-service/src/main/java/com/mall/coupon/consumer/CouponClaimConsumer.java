@@ -7,6 +7,7 @@ import com.mall.common.util.LuaScriptExecutor;
 import com.mall.coupon.mapper.UserCouponMapper;
 import com.mall.coupon.service.CouponClaimReservations;
 import com.mall.coupon.service.impl.CouponIssueDelivery;
+import com.mall.coupon.service.impl.RedisCouponWallet;
 import io.micrometer.core.instrument.DistributionSummary;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.RequiredArgsConstructor;
@@ -20,6 +21,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.TreeMap;
 
@@ -31,11 +33,17 @@ public class CouponClaimConsumer {
     private final LuaScriptExecutor luaExecutor;
     private final CouponClaimReservations reservations;
     private final CouponIssueDelivery delivery;
+    private RedisCouponWallet redisWallet;
 
     private volatile int fetchWaitMillis;
     private volatile int fetchMinimumBytes;
     private volatile int heartbeatMillis;
     private DistributionSummary fetched;
+
+    @Autowired(required = false)
+    void configureRedisWallet(RedisCouponWallet wallet) {
+        redisWallet = wallet;
+    }
 
     @Autowired
     void configureIssueFetch(@Value("${mall.coupon.issue.fetch-wait-ms:0}") int millis, MeterRegistry registry) {
@@ -90,7 +98,7 @@ public class CouponClaimConsumer {
                 } catch (RuntimeException ignored) {
                 }
             }
-            delivery.consume(messages, true);
+            delivery.consume(legacyTemplates(messages), true);
         }
     }
 
@@ -103,7 +111,7 @@ public class CouponClaimConsumer {
         var valid = new ArrayList<CouponClaimMessage>(messages.size());
         var tracked = new TreeMap<Long, List<CouponClaimMessage>>();
         boolean malformed = false;
-        for (var message : messages) {
+        for (var message : legacyTemplates(messages)) {
             if (message == null || message.getTemplateId() == null || message.getId() == null || message.getUserId() == null) {
                 malformed = true;
             } else if (message.tracksReservation()) {
@@ -125,6 +133,15 @@ public class CouponClaimConsumer {
         if (malformed) {
             throw new DataIntegrityViolationException("Missing coupon reservation identity");
         }
+    }
+
+    private List<CouponClaimMessage> legacyTemplates(List<CouponClaimMessage> messages) {
+        if (redisWallet == null) {
+            return messages;
+        }
+        var selected = new HashMap<Long, Boolean>();
+        return messages.stream().filter(message -> message == null || message.getTemplateId() == null
+                || !selected.computeIfAbsent(message.getTemplateId(), id -> redisWallet.selected(id) != null)).toList();
     }
 
     private boolean claimToken(CouponClaimMessage message) {

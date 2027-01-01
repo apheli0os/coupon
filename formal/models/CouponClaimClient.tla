@@ -43,6 +43,7 @@ ServerAccept ==
 
 ServerComplete ==
     /\ saved.key \in accepted \ completed
+    /\ saved.state # "EXPIRED_UNDELIVERED"
     /\ completed' = completed \cup {saved.key}
     /\ UNCHANGED <<kind, sameSession, saved, viewed, posts, accepted, delayed, polls, earlyKey, recheckKey, expedited>>
 
@@ -90,6 +91,16 @@ Reject(tab) ==
     /\ Observe(tab, IF saved.round = 1 THEN [saved EXCEPT !.state = "REFUSED"] ELSE saved)
     /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
 
+RedisTerminalRefusal(tab) ==
+    /\ kind = "claim" /\ saved.state = "UNKNOWN" /\ saved.round = 2 /\ saved.key \notin accepted
+    /\ Observe(tab, [saved EXCEPT !.state = "REFUSED"])
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
+
+RedisUndeliveredExpiry(tab) ==
+    /\ kind = "claim" /\ Unresolved /\ saved.key \in accepted \ completed
+    /\ Observe(tab, [saved EXCEPT !.state = "EXPIRED_UNDELIVERED"])
+    /\ UNCHANGED <<delayed, polls, earlyKey, recheckKey, expedited>>
+
 Throttled(tab) ==
     /\ kind = "claim" /\ Unresolved
     /\ Observe(tab, saved)
@@ -111,6 +122,7 @@ Reload(tab) ==
 Next ==
     \/ ServerAccept \/ ServerComplete \/ FirstDeliveryReply \/ CaptureReply \/ ReplaceSession
     \/ \E tab \in Tabs : Poll(tab) \/ Expedite(tab) \/ Receive(tab) \/ Reject(tab) \/ Conflict(tab) \/ Reload(tab) \/ Throttled(tab)
+    \/ \E tab \in Tabs : RedisTerminalRefusal(tab) \/ RedisUndeliveredExpiry(tab)
     \/ \E tab \in Tabs, amount \in Amounts : NewAction(tab, amount) \/ ManualRetry(tab, amount)
 Spec == Init /\ [][Next]_vars
 
@@ -118,7 +130,11 @@ StableAmount ==
     \A i, j \in 1..Len(posts) : posts[i][1] = posts[j][1] => posts[i][2] = posts[j][2]
 StableKey == saved.key # 0 => posts[Len(posts)] = <<saved.key, saved.amount>>
 NoFalseSuccess == saved.state = Done => saved.key \in completed
-NoFalseRefusal == saved.state = "REFUSED" => saved.round = 1 /\ saved.key \notin accepted
+NoFalseRefusal == saved.state = "REFUSED" => (saved.round = 1 \/ kind = "claim") /\ saved.key \notin accepted
+RepeatRefusalNeedsFinalDecision == [][
+    (saved.state # "REFUSED" /\ saved'.state = "REFUSED" /\ saved'.round = 2) =>
+        (\E tab \in Tabs : RedisTerminalRefusal(tab))
+]_vars
 BoundedReads == polls \in 0..MaxPolls
 EarlyOnlyAfterAcceptance ==
     earlyKey # 0 => kind = "claim" /\ sameSession /\ saved.key = earlyKey /\ saved.round = 1 /\ earlyKey \in accepted
@@ -144,6 +160,7 @@ BoundSession == [][(saved' # saved \/ posts' # posts) => sameSession]_vars
 NoRotationWhileUncertain == [][~CanStart => saved'.key = saved.key]_vars
 ThrottleKeepsReceipt == [][(\E tab \in Tabs : Throttled(tab)) => UNCHANGED <<saved, posts, accepted, completed>>]_vars
 TerminalCannotRegress == [][(saved.state = Done /\ saved'.key = saved.key) => saved'.state = Done]_vars
+UndeliveredExpiryCannotRegress == [][saved.state = "EXPIRED_UNDELIVERED" => saved' = saved]_vars
 DeliveredResponseRequiresCommit ==
     delayed.state = "DELIVERED" => delayed.key \in completed
 FirstReplyPreservesIntent ==

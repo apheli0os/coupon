@@ -1,6 +1,9 @@
 package com.mall.seckill.service.impl;
 
+import com.mall.common.R;
 import com.mall.common.cache.MultiLevelCache;
+import com.mall.seckill.feign.OrderFeignClient;
+import com.mall.seckill.service.KafkaDurableAdmissionService;
 import com.mall.common.constants.RedisKey;
 import com.mall.common.seckill.KafkaDurableReservationStore;
 import com.mall.common.exception.BizException;
@@ -58,9 +61,11 @@ class ShardedActivityLifecycleTest {
     private final SkuSales skus = mock();
     private final SeckillSoldOutGate gate = mock();
     private final PlatformTransactionManager tx = mock();
+    private final OrderFeignClient orders = mock();
+    private final KafkaDurableAdmissionService authority = mock();
     private final SeckillActivityServiceImpl service = new SeckillActivityServiceImpl(activities, lua, locks,
             mock(), cache, new TransactionTemplate(tx), ledger, durable, skus,
-            new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate);
+            new SeckillAdmissionProperties(Mode.REDIS_SHARDED), gate, null, null, orders);
     private final SeckillActivity activity = new SeckillActivity();
 
     @BeforeEach
@@ -85,13 +90,17 @@ class ShardedActivityLifecycleTest {
         var store = mock(KafkaDurableReservationStore.class);
         var kafka = new SeckillActivityServiceImpl(activities, lua, locks, mock(), cache,
                 new TransactionTemplate(tx), ledger, durable, skus, new SeckillAdmissionProperties(Mode.REDIS_KAFKA_DURABLE),
-                gate, store, null, null);
+                gate, store, authority, orders);
         activity.setStatus(1);
         activity.setEndTime(LocalDateTime.now().minusMinutes(1));
         when(activities.changeStatus(ID, 1, 2)).thenReturn(1);
-        when(store.close(eq(ID), any())).thenReturn(new KafkaDurableReservationStore.CloseResult("CORRUPT", 0),
-                new KafkaDurableReservationStore.CloseResult("ALREADY_CLOSED", 7));
+        when(store.close(eq(ID), any())).thenReturn(new KafkaDurableReservationStore.CloseResult("CORRUPT", 0, -1),
+                new KafkaDurableReservationStore.CloseResult("ALREADY_CLOSED", 7, 15));
+        when(authority.coversAcceptedAllocations(ID, 15)).thenReturn(false, true);
+        when(orders.readyToClose(ID, 15, 12)).thenReturn(R.ok(false), R.ok(true));
         assertThrows(BizException.class, () -> kafka.end(ID));
+        assertFalse(kafka.end(ID));
+        assertFalse(kafka.end(ID));
         verifyNoInteractions(skus);
         assertTrue(kafka.end(ID));
         verify(skus).requireNativeAllocation(activity);
@@ -170,6 +179,29 @@ class ShardedActivityLifecycleTest {
     }
 
     @Test
+    void oldSnapshotOrUnreachableOrdersKeepTheAllocationFrozen() {
+        activity.setStatus(1);
+        activity.setEndTime(LocalDateTime.now().minusMinutes(1));
+        reply("close", 1, STOCK);
+        assertFalse(service.end(ID));
+        when(orders.outstandingStockCountForCutover(ID)).thenReturn(R.ok(1L));
+        assertFalse(service.end(ID));
+        verify(activities, never()).changeStatus(ID, 1, 2);
+        verifyNoInteractions(skus);
+    }
+
+    @Test
+    void simultaneousReturnChangesTheSnapshotAndDefersClose() {
+        activity.setStatus(1);
+        activity.setEndTime(LocalDateTime.now().minusMinutes(1));
+        when(lua.execute(eq(PUBLISH), anyList(), eq("close"), anyInt(), eq(STOCK), anyLong()))
+                .thenReturn(List.of(1L, 18L), List.of(1L, 19L));
+        when(orders.outstandingStockCountForCutover(ID)).thenReturn(R.ok(1L));
+        assertFalse(service.end(ID));
+        verifyNoInteractions(skus);
+    }
+
+    @Test
     void expiryWaitsForReservationsAndReturnsTheBucketSum() {
         activity.setStatus(1);
         activity.setEndTime(LocalDateTime.now().minusMinutes(1));
@@ -180,6 +212,7 @@ class ShardedActivityLifecycleTest {
         verify(activities, never()).changeStatus(ID, 1, 2);
 
         reply("close", 1, 6);
+        when(orders.outstandingStockCountForCutover(ID)).thenReturn(R.ok(13L));
         assertTrue(service.end(ID));
         verify(skus).closeSharded(ID, 6);
         verify(cache).invalidate(RedisKey.seckillActivityCache(ID));

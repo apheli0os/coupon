@@ -296,12 +296,160 @@ test('intermediate claim probes retain non-overlapping cohort limits', () => {
   assert.throws(() => validate(first, 1601, 30));
 });
 
+test('fixed probes yield during catch-up and only avoid parking at the tail with idle sockets', async () => {
+  for (const idle of [0, 64]) {
+    let clock = 0;
+    let spins = 0;
+    const result = await drive(first, 1000, 15, '123', async (user, path, key, write) => {
+      write(true);
+      return accepted(user);
+    }, () => clock, async delay => { clock += clock === 0 ? 43 : delay; }, async (due, precise, poll, spin) => {
+      assert.ok(precise);
+      if (spin) {
+        assert.ok(!poll && clock >= 14995 && due < 15000);
+        spins++;
+      }
+      clock = due;
+    }, true, 'tick', () => idle, null, 1000);
+    assert.equal(result.writes.boundary.responseTurns, 2);
+    assert.equal(result.writes.boundary.tailSpins, spins);
+    assert.equal(spins > 0, idle > 0);
+    assert.equal(result.stop, '');
+    assert.equal(result.samples.length, 15000);
+    assert.ok(result.samples.every((sample, i) => sample[1] >= i && sample[1] < 15000));
+  }
+});
+
 test('submillisecond tail parking holds the original absolute deadline', () => {
   const parks = [];
   for (const remaining of [-2, 0, 0.1, 0.15, 0.5, 2, 3, 10]) {
     parkBeforeDeadline(remaining, () => 0, ms => parks.push(ms));
   }
   assert.deepEqual(parks, [0.35, 1.85]);
+});
+
+test('startup observation uses planned slots and includes writes completed after the first 100 ms', async () => {
+  async function measure(mode) {
+    let clock = 40;
+    let lastStartupWrite;
+    return drive(first, 4000, 30, '123', async (user, path, key, write) => {
+      const index = user - first;
+      if (index === 399) lastStartupWrite = write;
+      else write(index !== 0 && index !== 400);
+      if (index === 400) {
+        clock += 5;
+        lastStartupWrite(false);
+        clock += 100;
+      }
+      return accepted(user);
+    }, () => clock, async delay => { clock += delay; }, undefined,
+    true, 'tick', () => 64, null, 4000, 5, false, mode);
+  }
+
+  const baseline = await measure();
+  const observed = await measure('observe');
+  const { startup, ...writes } = observed.writes;
+  assert.equal(baseline.writes.startup, undefined);
+  assert.deepEqual(writes, baseline.writes);
+  assert.deepEqual(observed.samples, baseline.samples);
+  assert.deepEqual(observed.stop_at, baseline.stop_at);
+  assert.equal(observed.samples.length, 401);
+  assert.equal(observed.samples.at(-1)[1], 100);
+  assert.deepEqual(startup, {
+    mode: 'observe', slots: 400, launched: 400, observed: 400, fresh: 2,
+    max_launch_lag_us: 750, max_write_lag_us: 5250, turns: 0,
+  });
+});
+
+test('startup pacing spaces overdue launches through a bounded transition', async () => {
+  let clock = 0;
+  const pauses = [];
+  const targets = [];
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => {
+    pauses.push(clock);
+    clock += 101 + delay;
+  }, async (target, precise, poll) => {
+    assert.ok(precise && poll);
+    assert.ok(target >= clock);
+    targets.push(target);
+    clock = target === 99.75 ? target + 2 : target;
+  }, true, 'tick', () => 64, null, 4000, 5, false, 'paced');
+
+  assert.deepEqual(result.writes.startup, {
+    mode: 'paced', slots: 400, launched: 400, observed: 400, fresh: 0,
+    max_launch_lag_us: 2000, max_write_lag_us: 2000, turns: 399,
+  });
+  assert.equal(result.writes.early, 0);
+  assert.equal(result.samples[399][1], 101.75);
+  assert.equal(targets.length, 400);
+  assert.ok(targets.at(-1) > 100 && targets.at(-1) < 102);
+  assert.equal(result.writes.boundary.responseTurns, 1);
+  assert.equal(pauses.length, 1);
+  assert.ok(pauses[0] > 100);
+  assert.equal(result.stop_at.reason, 'late');
+  assert.equal(result.stop_at.remaining, 120000 - result.samples.length);
+  assert.ok(result.samples.every(([user, sent], index) => user === first + index && sent >= index / 4));
+  assert.ok(result.samples.slice(0, 401).every(([, sent], index) =>
+    (index === 0 || sent - result.samples[index - 1][1] >= 0.224999)));
+});
+
+test('startup pacing hands overdue work back to the baseline I/O batches', async () => {
+  let clock = 0;
+  let turns = 0;
+  const result = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += 101 + delay; }, async target => {
+    turns++;
+    clock = target === 99.75 ? target + 20 : target;
+  }, true, 'tick', () => 64, null, 4000, 5, false, 'paced');
+
+  assert.equal(turns, 399);
+  assert.equal(result.writes.startup.turns, 399);
+  assert.equal(result.writes.boundary.responseTurns, 5);
+  assert.equal(result.samples.length, 480);
+  assert.equal(result.writes.early, 0);
+  assert.equal(result.stop_at.reason, 'late');
+});
+
+test('startup pacing allows an injected clock to advance through the pause fallback', async () => {
+  let clock = 1e9;
+  const result = await drive(first, 8000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay + 101; }, undefined,
+  true, 'tick', () => 64, null, 8000, 5, false, 'paced');
+
+  assert.deepEqual(result.writes.startup, {
+    mode: 'paced', slots: 800, launched: 1, observed: 1, fresh: 0,
+    max_launch_lag_us: 0, max_write_lag_us: 0, turns: 1,
+  });
+  assert.equal(result.stop_at.reason, 'late');
+  assert.equal(result.stop_at.due_ms, 0.125);
+});
+
+test('startup pacing exits if neither the I/O turn nor the pause advances the clock', async () => {
+  let launched = 0;
+  await assert.rejects(drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    launched++;
+    write(true);
+    return accepted(user);
+  }, () => 0, async () => {}, async () => {}, true, 'tick', () => 64, null, 4000, 5, false, 'paced'),
+  /pacing_clock_stalled/);
+  assert.equal(launched, 1);
+});
+
+test('startup modes are restricted to strict fixed high-rate probes', async () => {
+  for (const [rate, fixedRate, explore, mode] of [
+    [2000, 2000, false, 'observe'], [4000, null, false, 'paced'],
+    [4000, 4000, true, 'paced'], [4000, 4000, false, 'invalid'],
+  ]) {
+    await assert.rejects(drive(first, rate, 30, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', () => 64, null, fixedRate, 5, explore, mode), /invalid_first_pace/);
+  }
 });
 
 test('the last fractional millisecond arrival stays within the original window', async () => {
@@ -374,6 +522,199 @@ test('tight tail scheduling records the final socket handoff and preserves absol
   }
 });
 
+test('measuring the last dispatch separates preemption, launch and finish without moving any slot', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  const run = async outcome => {
+    let clock = 0;
+    const diagnostics = clientDiagnostics('buffer', 'auto');
+    diagnostics.prepared();
+    try {
+      return await drive(first, 1000, 15, '123', async (buyer, path, key, write) => {
+        if (buyer === first + 14999 && outcome === 'write') clock = 15000;
+        write(true);
+        return accepted(buyer);
+      }, () => clock, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        assert.ok(precise && !poll);
+        trace.resume = clock + .125;
+        trace.wake = trace.resume;
+        clock = due + (due === 14999 && outcome === 'launch' ? 1.5 : 0);
+      }, true, 'tick', required => {
+        assert.ok(required > 0 && required <= 10);
+        return required;
+      }, diagnostics, 1000, 1.5);
+    } finally {
+      diagnostics.close();
+    }
+  };
+  for (const [outcome, expected, reason] of [['ok', 15000, undefined], ['launch', 14999, 'window_end'],
+    ['write', 15000, 'late_write']]) {
+    const row = await run(outcome);
+    const timing = row.writes.timing;
+    assert.equal(row.stop_at?.reason, reason);
+    assert.equal(row.samples.length, expected);
+    assert.ok(row.samples.every((sample, i) => sample[1] === i));
+    assert.equal(timing.preparation_gc, 'auto');
+    assert.equal(timing.last_wait.due_before_end_us, 1000);
+    assert.equal(timing.last_wait.yield_us, 125);
+    assert.equal(timing.last_wait.overshoot_us, outcome === 'launch' ? 1500 : 0);
+    assert.equal(timing.last_write_before_end_us, outcome === 'write' ? 0 : outcome === 'launch' ? 2000 : 1000);
+    assert.ok(timing.opening.elapsed_ms >= 0 && timing.tail.elapsed_ms >= 0);
+  }
+});
+
+test('a completed socket flush replaces only the redundant turn when the rest of the window has capacity', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  for (const scenario of ['control', 'ready', 'shortage', 'stalled']) {
+    const diagnostics = clientDiagnostics('buffer', 'auto', scenario !== 'control');
+    let clock = 0;
+    let pendingWrite;
+    let checked = 0;
+    diagnostics.prepared();
+    try {
+      const row = await drive(first, 1000, 15, '123', async (buyer, path, key, written) => {
+        if (clock < 14990 || clock >= 14999) written(true);
+        else if (scenario === 'stalled') pendingWrite = written;
+        else process.nextTick(written, true);
+        return accepted(buyer);
+      }, () => clock, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        assert.equal(trace.reuse, scenario === 'ready');
+        assert.equal(poll, scenario === 'shortage' || scenario === 'stalled');
+        if (pendingWrite) {
+          pendingWrite(false);
+          pendingWrite = undefined;
+        }
+        clock = due;
+      }, true, 'tick', needed => scenario === 'shortage' && ++checked % 2 === 0 ? 0 : needed,
+      diagnostics, 1000, 1.5);
+      assert.equal(row.stop, '');
+      assert.equal(row.writes.timing.reused_turns, scenario === 'ready' ? 9 : 0);
+      assert.equal(row.writes.timing.last_wait.reused_flush, scenario === 'ready');
+      assert.equal(row.writes.observed, 15000);
+      assert.equal(row.writes.past_end + row.writes.early, 0);
+    } finally {
+      diagnostics.close();
+    }
+  }
+});
+
+test('timing reports the runtime mode on reused flushes and preserves late slot and callback evidence', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  for (const scenario of ['ready', 'shortage', 'launch', 'write']) {
+    const diagnostics = clientDiagnostics('buffer', 'auto', true);
+    let clock = 0;
+    let finalFlush = false;
+    let polls = 0;
+    diagnostics.prepared();
+    try {
+      const row = await drive(first, 2000, 15, '123', async (buyer, path, key, written) => {
+        if (buyer === first + 29998) {
+          process.nextTick(() => {
+            written(true);
+            finalFlush = true;
+          });
+        } else {
+          if (buyer === first + 29999 && scenario === 'write') clock = 15000;
+          written(true);
+        }
+        return accepted(buyer);
+      }, () => clock, async ms => { clock += ms; }, async (due, precise, poll, spin, trace) => {
+        if (poll) polls++;
+        trace.resume = trace.wake = clock;
+        clock = due === 14999.5 && scenario === 'launch' ? 15000 : due;
+      }, true, 'tick', needed => scenario === 'shortage' && finalFlush ? 0 : needed, diagnostics, 2000, 1.5);
+      assert.equal(row.writes.timing.serial_v8, process.execArgv.includes('--single-threaded'));
+      assert.equal(row.writes.timing.last_wait.reused_flush, scenario !== 'shortage');
+      assert.ok(Object.hasOwn(row.writes.timing.opening, 'main_slices'));
+      assert.equal(polls, Number(scenario === 'shortage'));
+      assert.equal(row.stop_at?.reason, scenario === 'launch' ? 'window_end' : scenario === 'write' ? 'late_write' : undefined);
+      assert.equal(row.samples.length, scenario === 'launch' ? 29999 : 30000);
+      assert.equal(row.writes.observed, row.samples.length);
+      assert.equal(row.writes.early, 0);
+      assert.equal(row.writes.past_end, Number(scenario === 'write'));
+    } finally {
+      diagnostics.close();
+    }
+  }
+});
+
+test('a saturated client reports its partial opening without inventing a final wait', async () => {
+  const { clientDiagnostics } = require('./cloud-claims.cjs');
+  const diagnostics = clientDiagnostics('buffer', 'forced');
+  diagnostics.prepared();
+  let clock = 0;
+  try {
+    const row = await drive(first, 4000, 30, '123', async (buyer, path, key, finish) => {
+      finish(false);
+      return accepted(buyer);
+    }, () => clock, async () => { clock += 120; }, undefined, true, 'tick', () => 0, diagnostics, 4000);
+    assert.equal(row.samples.length, 1);
+    assert.equal(row.stop_at.reason, 'late');
+    assert.equal(row.writes.timing.last_wait, null);
+    assert.equal(row.writes.timing.tail, undefined);
+    assert.equal(row.writes.timing.preparation_gc, 'forced');
+  } finally {
+    diagnostics.close();
+  }
+});
+
+test('timed fixed probes report raw slow writes by planned slot in completion order', async () => {
+  for (const [fixedRate, preparationGc] of [[1000, 'auto'], [1000, null], [null, 'forced']]) {
+    let clock = 50;
+    const finishes = [];
+    const diagnostics = {
+      preparationGc,
+      start: () => ({ at: 0, cpu: { user: 0, system: 0 }, schedule: [] }),
+      finish: () => null,
+    };
+    const row = await drive(first, 1000, 15, '123', (buyer, path, key, written) => new Promise(resolve => {
+      finishes.push(reused => {
+        written(reused);
+        resolve(accepted(buyer));
+      });
+    }), () => clock, async delay => {
+      if (finishes.length < 3) {
+        clock += delay;
+        return;
+      }
+      clock = 151;
+      finishes[1](true);
+      clock = 152.00048828125;
+      finishes[2](true);
+      clock = 153.12548828125;
+      finishes[0](false);
+    }, undefined, true, 'tick', () => 0, diagnostics, fixedRate);
+
+    assert.equal(row.stop_at.reason, 'late');
+    assert.deepEqual(row.samples.map(sample => sample[1]), [0, 1, 2]);
+    assert.equal(row.writes.observed, 3);
+    assert.equal(row.writes.connections.reused.over_100ms, 1);
+    assert.equal(row.writes.connections.fresh.over_100ms, 1);
+    assert.equal(Object.hasOwn(row.writes, 'slow_writes'), false);
+    if (fixedRate && preparationGc) {
+      assert.deepEqual(row.slow_writes, [[2, 100.00048828125, true], [0, 103.12548828125, false]]);
+    } else {
+      assert.equal(Object.hasOwn(row, 'slow_writes'), false);
+    }
+  }
+});
+
+test('short final spin preserves the exact arrival grid and write deadline', async () => {
+  for (const [window, spins] of [[undefined, 9], [1.5, 2]]) {
+    let clock = 0;
+    const row = await drive(first, 2000, 15, '123', async (user, path, key, written) => {
+      written(true);
+      return accepted(user);
+    }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+    true, 'tick', () => 64, null, 2000, window);
+    assert.equal(row.stop, '');
+    assert.equal(row.writes.boundary.tailSpins, spins);
+    assert.equal(row.writes.observed, 30000);
+    assert.equal(row.samples.at(-1)[1], 14999.5);
+    assert.equal(row.writes.end_margin_us, 500);
+    assert.equal(row.writes.early + row.writes.past_end, 0);
+  }
+});
+
 test('new connections at the end of a window get a poll turn without moving the deadlines', async () => {
   for (const idle of [0, 30]) {
     let clock = 0;
@@ -423,6 +764,56 @@ test('queued socket handoffs get a turn before polling unrelated responses', asy
     assert.equal(row.samples.at(-1)[1], 14999);
     assert.equal(row.stop, '');
   }
+});
+
+test('a lagging exploration resets its pacing without backfilling the missed burst', async () => {
+  for (const explore of [false, true]) {
+    let clock = 0;
+    const row = await drive(first, 10, 15, '123', async (buyer, path, key, written) => {
+      written(true);
+      if (buyer === first) clock = 450;
+      return accepted(buyer);
+    }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+    true, 'tick', () => 8, null, 10, 1.5, explore);
+    assert.equal(row.delay_ms, 350);
+    if (!explore) {
+      assert.equal(row.samples.length, 1);
+      assert.equal(row.stop_at.reason, 'late');
+      assert.equal(row.writes.exploration, undefined);
+      continue;
+    }
+    assert.deepEqual(row.samples.slice(0, 4).map(s => s[1]), [0, 450, 550, 650]);
+    assert.equal(row.stop_at.reason, 'window_end');
+    assert.equal(row.stop_at.remaining, 3);
+    assert.equal(row.writes.exploration.late_resets, 1);
+    assert.equal(row.writes.exploration.offset_ms, 350);
+    assert.equal(row.writes.observed, 147);
+    assert.equal(row.writes.early + row.writes.past_end, 0);
+  }
+});
+
+test('exploration waits at the in-flight limit, resumes on completion, and stops on an error', async () => {
+  let clock = 0;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const row = await drive(first, 200, 15, '123', async (buyer, path, key, written) => {
+    written(true);
+    if (buyer < first + 1536) {
+      if (buyer === first + 1535) setImmediate(() => { clock += 30; release(); });
+      await gate;
+    } else {
+      throw new Error('network');
+    }
+    return accepted(buyer);
+  }, () => clock, async ms => { clock += ms; }, async due => { clock = due; },
+  true, 'tick', () => 8, null, 200, 1.5, true);
+  assert.equal(row.peak, 1536);
+  assert.equal(row.writes.exploration.capacity_waits, 1);
+  assert.equal(row.writes.exploration.capacity_wait_ms, 30);
+  assert.equal(row.writes.exploration.offset_ms, 30);
+  assert.equal(row.stop, 'request_failed');
+  assert.ok(row.failures.network > 0);
+  assert.ok(row.samples.length >= 1537 && row.samples.length < 3000);
 });
 
 test('an on-time call with a late socket write never qualifies', async () => {
@@ -587,4 +978,124 @@ test('only the isolated preload ladder can opt into a new pool on sustained tier
   assert.equal(reserveForStage(first + cohortStride * 9, 3000, 60, env), 256);
   assert.throws(() => reserveForStage(first, 10000, 15, env));
   assert.throws(() => reserveForStage(first, 1600, 30, { ...env, CLAIM_PRELOAD_PAIR: 'true' }));
+});
+
+test('Kafka intake preconnect opens 1536 TCP sockets on either hosted stack and cleans up on failure', async t => {
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  const { EventEmitter } = require('node:events');
+  const net = require('node:net');
+  const base = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  for (const [second, gateway, listener] of [['false', '23180', 23181], ['true', '24180', 24181]]) {
+    const env = { ...base, CHECKOUT_SECOND_STACK: second, CHECKOUT_GATEWAY_PORT: gateway };
+    const sockets = [];
+    const restore = t.mock.method(net, 'createConnection', options => {
+      assert.deepEqual(options, { host: '127.0.0.1', port: listener });
+      const socket = Object.assign(new EventEmitter(), {
+        writable: true, destroyed: false,
+        destroy() { this.destroyed = true; this.writable = false; },
+      });
+      sockets.push(socket);
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    });
+    let pool;
+    try {
+      pool = await preloadedPool(1536, env, listener);
+      assert.equal(sockets.length, 1536);
+      const trial = pool.trial();
+      assert.equal(trial.index, null);
+      sockets.at(-1).destroy();
+      assert.equal(pool.free(40), 40);
+      const first = trial.agent.createConnection();
+      assert.equal(first, sockets.at(-2));
+      trial.record(first, false);
+      trial.record(first, true);
+      trial.record({}, false);
+      first.destroy();
+      const snap = pool.snapshot();
+      assert.equal(snap.requested, 1536);
+      assert.equal(snap.used, 1);
+      assert.equal(snap.reused, 1);
+      assert.equal(snap.cold, 1);
+      assert.equal(snap.unused, 1534);
+      assert.equal(snap.expired, 1);
+      sockets[0].destroy();
+      assert.equal(pool.snapshot().unused, 1533);
+      assert.equal(pool.snapshot().expired, 2);
+      assert.equal(snap.used + snap.expired + snap.unused, snap.requested);
+      assert.equal(snap.free, 0);
+      assert.equal(typeof snap.setup_ms, 'number');
+    } finally {
+      restore.mock.restore();
+      pool?.dispose();
+    }
+    assert.ok(sockets.every(s => s.destroyed));
+  }
+  const partial = [];
+  const failRestore = t.mock.method(net, 'createConnection', () => {
+    const socket = Object.assign(new EventEmitter(), {
+      writable: true, destroyed: false,
+      destroy() { this.destroyed = true; this.writable = false; },
+    });
+    partial.push(socket);
+    const index = partial.length;
+    queueMicrotask(() => socket.emit(index === 18 ? 'error' : 'connect', new Error('refused')));
+    return socket;
+  });
+  try {
+    await assert.rejects(preloadedPool(1536, { ...base, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181));
+  } finally {
+    failRestore.mock.restore();
+  }
+  assert.equal(partial.length, 32);
+  assert.ok(partial.every(s => s.destroyed));
+});
+
+test('preloadedPool rejects wrong Kafka preconnect scopes and keeps burst and 256 pools on the first stack', async () => {
+  const { preloadedPool } = require('./cloud-claims.cjs');
+  const intake = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_PRECONNECT: '1536',
+  };
+  for (const [patch, count, listener] of [
+    [{}, 256, 23181], [{}, 1536, 24181], [{}, 1536, 23180],
+    [{ CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 1536, 23181],
+    [{ CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '23180' }, 1536, 24181],
+    [{ WALLET_PRECONNECT: '256' }, 1536, 23181],
+    [{ WALLET_INTAKE_ONLY: undefined }, 1536, 23181],
+    [{ WALLET_FIXED_TARGET: '6000' }, 1536, 23181],
+    [{ WALLET_COMMIT_CLOCK: 'false' }, 1536, 23181],
+    [{ WALLET_KAFKA_PAIR: undefined }, 1536, 23181],
+    [{ WALLET_REDIS_PAIR: 'false' }, 1536, 23181],
+    [{ WALLET_REDIS_SCALE: 'false' }, 1536, 23181],
+    [{ WALLET_ARM: 'direct' }, 1536, 23181],
+    [{ WALLET_SCHEDULE: 'strict' }, 1536, 23181],
+    [{ GITHUB_EVENT_NAME: 'push' }, 1536, 23181],
+    [{ RUNNER_OS: 'Windows' }, 1536, 23181],
+    [{ RUNNER_ENVIRONMENT: 'self-hosted' }, 1536, 23181],
+    [{ CHECKOUT_ROUTE: 'direct' }, 1536, 23181],
+  ]) {
+    await assert.rejects(preloadedPool(count, { ...intake, ...patch }, listener), /unexpected_pool_host/);
+  }
+  const burst = {
+    CLAIM_DIRECT: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180', WALLET_STEADY: 'true',
+    WALLET_ARM: 'direct', WALLET_AUTH: 'plain', WALLET_BURST_RATE: '4000',
+  };
+  await assert.rejects(preloadedPool(1536, burst, 24181), /unexpected_pool_host/);
+  await assert.rejects(preloadedPool(256, {
+    CLAIM_DIRECT: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted',
+    CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180',
+  }, 24181), /unexpected_pool_host/);
 });

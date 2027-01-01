@@ -536,6 +536,8 @@ def issuer_redo_options(data):
 
 
 class Runner:
+    redis_issuance = False
+
     def __init__(self, stack, lanes, mode):
         self.stack = stack
         self.name = 'checkout-' + secrets.token_hex(6)
@@ -1134,6 +1136,8 @@ class Runner:
         expected = dict.fromkeys(('orders','charges','postings','issues','wallet','settlements','records',
                                   'sold','stock','received','quota','contributions'), total)
         expected.update(closed=2, quarantine=0)
+        if self.redis_issuance:
+            expected.update(issues=0, received=0)
         deadline = time.monotonic() + 35
         while True:
             counts = self.accounting(row)
@@ -1151,6 +1155,11 @@ class Runner:
 
     def verified_payments(self, row):
         act, tpl, lanes = row['activity'], row['template'], self.lanes
+        issue = "JOIN mall_coupon.coupon_claim_issue i ON i.claim_id=w.id AND i.user_id=o.user_id AND i.template_id=w.template_id"
+        key = "i.request_key"
+        delivered = "i.delivered_at IS NOT NULL"
+        if self.redis_issuance:
+            issue, key, delivered = "", "w.request_key", "w.request_key IS NOT NULL"
         matches = self.sql(f"""
             SELECT o.user_id,o.order_id,o.coupon_id,r.kafka_partition,r.kafka_offset,
                    CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
@@ -1159,15 +1168,15 @@ class Runner:
             JOIN mall_order.order_payment_ledger l ON l.user_id=o.user_id AND l.order_id=o.order_id
             JOIN mall_coupon.user_coupon w ON w.user_id=o.user_id AND w.id=o.coupon_id AND w.order_id=o.order_id
             JOIN mall_coupon.coupon_settlement s ON s.user_id=o.user_id AND s.user_coupon_id=w.id AND s.order_id=o.order_id
-            JOIN mall_coupon.coupon_claim_issue i ON i.claim_id=w.id AND i.user_id=o.user_id AND i.template_id=w.template_id
+            {issue}
             JOIN mall_order.seckill_kafka_durable_record r ON r.user_id=o.user_id AND r.order_id=o.order_id
             WHERE o.activity_id={act} AND r.activity_id=o.activity_id AND r.state='CREATED'
-              AND r.request_key=i.request_key AND i.request_key=CONCAT('checkout-',{tpl},'-',o.user_id)
+              AND r.request_key={key} AND {key}=CONCAT('checkout-',{tpl},'-',o.user_id)
               AND MOD(o.user_id,{lanes})=MOD(r.allocation_slot-1,{lanes}) AND MOD(o.user_id,{lanes})=MOD(r.stock_bucket,{lanes})
               AND w.template_id={tpl} AND s.template_id={tpl} AND w.status=1 AND s.status=1
               AND o.status=1 AND o.stock_bucket=-3 AND o.event_flags=0 AND o.total_amount=1 AND o.pay_amount=0.90
               AND o.discount_amount=0.10 AND c.captured_amount=o.pay_amount AND l.captured_amount=o.pay_amount
-              AND s.pay_amount=o.pay_amount AND s.discount_amount=o.discount_amount AND i.delivered_at IS NOT NULL
+              AND s.pay_amount=o.pay_amount AND s.discount_amount=o.discount_amount AND {delivered}
               AND c.next_attempt IS NULL AND c.refunded_at IS NULL AND l.refunded_at IS NULL AND l.refunded_amount=0
               AND l.state='PAID' AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at
         """)
@@ -1235,7 +1244,8 @@ class Runner:
         if row['closing_inventory'] != [2, sold, total, total - sold, total, 1]:
             return False
         if not (final['orders'] == final['records'] == final['contributions'] == sold <= total
-                and final['received'] == final['wallet'] == final['issues'] <= total
+                and final['wallet'] <= total
+                and final['received'] == final['issues'] == (0 if self.redis_issuance else final['wallet'])
                 and final['quarantine'] == row['delta']['quarantined'] == row['delta']['invalid'] == 0):
             return False
         matched = self.verified_payments(row)
@@ -1888,9 +1898,9 @@ def check_host():
     require(shutil.disk_usage(ROOT).free >= 8 * 1024**3, 'Insufficient runner disk')
 
 
-def run_checkout(args):
+def run_checkout(args, runner_class=Runner):
     with ExitStack() as stack:
-        runner = Runner(stack, args.lanes, args.mode)
+        runner = runner_class(stack, args.lanes, args.mode)
         try:
             runner.run()
         except Exception as error:

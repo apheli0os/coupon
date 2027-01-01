@@ -5,6 +5,8 @@ import com.mall.common.message.OrderFailureProtocol;
 import com.mall.common.message.PurchaseGroups;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.ProducerConfig;
+import org.apache.kafka.common.TopicPartition;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -20,6 +22,7 @@ import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.ContainerProperties;
+import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.support.ProducerListener;
 import org.springframework.kafka.support.converter.RecordMessageConverter;
@@ -91,6 +94,12 @@ public class KafkaConfig {
                         .config("min.insync.replicas", Integer.toString(durableMinIsr))
                         .config("unclean.leader.election.enable", "false")
                         .build(),
+                TopicBuilder.name(durableProperties.cancelTopic() + ".DLQ")
+                        .partitions(partitions)
+                        .replicas(durableReplicas)
+                        .config("min.insync.replicas", Integer.toString(durableMinIsr))
+                        .config("unclean.leader.election.enable", "false")
+                        .build(),
                 TopicBuilder.name(durableProperties.cancelTopic())
                         .partitions(partitions)
                         .replicas(durableReplicas)
@@ -141,13 +150,17 @@ public class KafkaConfig {
     @Bean("kafkaDurableCancelListenerFactory")
     @ConditionalOnProperty(name = "mall.seckill.admission.mode", havingValue = "redis-kafka-durable")
     public ConcurrentKafkaListenerContainerFactory<Object, Object> kafkaDurableCancelListenerFactory(
+            @Qualifier("kafkaDurableKafkaTemplate") KafkaTemplate<String, Object> publisher,
             ConsumerFactory<Object, Object> consumerFactory,
             ConcurrentKafkaListenerContainerFactoryConfigurer configurer) {
         var factory = new ConcurrentKafkaListenerContainerFactory<Object, Object>();
         configurer.configure(factory, consumerFactory);
         factory.setBatchListener(false);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.RECORD);
-        factory.setCommonErrorHandler(new DefaultErrorHandler(new FixedBackOff(1000L, FixedBackOff.UNLIMITED_ATTEMPTS)));
+        var recoverer = new DeadLetterPublishingRecoverer(publisher,
+                (record, ex) -> new TopicPartition(record.topic() + ".DLQ", record.partition()));
+        recoverer.setFailIfSendResultIsError(true);
+        factory.setCommonErrorHandler(new DefaultErrorHandler(recoverer, new FixedBackOff(1000L, 3)));
         return factory;
     }
 

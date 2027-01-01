@@ -33,6 +33,7 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -56,6 +57,7 @@ public class KafkaDurableOrderService {
     private final KafkaDurableReservationStore reservations;
     private final TransactionTemplate transactionTemplate;
     private final InternalServiceKey internalServiceKey;
+    private final Counter deadlockRetries;
     private final Counter createdBatches;
     private final Counter batchedOrders;
     private final Counter pipelinedReads;
@@ -114,6 +116,7 @@ public class KafkaDurableOrderService {
         this.reservations = reservations;
         this.transactionTemplate = transactionTemplate;
         this.internalServiceKey = internalServiceKey;
+        deadlockRetries = registry.counter("mall.order.kafka_durable.batch_deadlock_retries");
         createdBatches = registry.counter("mall.order.kafka_durable.created_batches");
         batchedOrders = registry.counter("mall.order.kafka_durable.batched_orders");
         pipelinedReads = registry.counter("mall.order.kafka_durable.pipelined_reads");
@@ -185,7 +188,7 @@ public class KafkaDurableOrderService {
         }
         try {
             timing.prepared = System.nanoTime();
-            if (!Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)))) {
+            if (!commitFreshBatch(records, allocations, orders, timing)) {
                 return false;
             }
         } catch (DuplicateKeyException duplicate) {
@@ -342,13 +345,34 @@ public class KafkaDurableOrderService {
         return true;
     }
 
+    private static boolean matchesPayload(ReservationSnapshot snapshot, SeckillOrderMessage message) {
+        var stored = snapshot.message();
+        if (stored == null || stored.getAllocationSignature() != null) {
+            return message.equals(stored);
+        }
+        if (snapshot.partition() != -1 || snapshot.offset() != -1
+                || snapshot.state() != ReservationState.RESERVED_PENDING && snapshot.state() != ReservationState.ORDER_CREATED
+                || !Objects.equals(snapshot.seq(), message.getAllocationSeq())
+                || !Objects.equals(snapshot.bucket(), message.getStockBucket())) {
+            return false;
+        }
+        var original = message.copy();
+        original.setAdmissionEpoch(null);
+        original.setAllocationSlot(null);
+        original.setAllocationVersion(null);
+        original.setAllocationSeq(null);
+        original.setStockBucket(null);
+        original.setAllocationSignature(null);
+        return original.equals(stored);
+    }
+
     private static boolean matchesBatchSnapshot(ConsumerRecord<String, SeckillOrderMessage> record,
             ReservationSnapshot snapshot, ActivityMeta meta, boolean replay) {
         var message = record.value();
         if (message.getProductCode() == null || message.getProductCode().isBlank()
                 || message.getQuantity() == null || message.getQuantity() < 1 || message.getSeckillPrice() == null
                 || snapshot == null || !message.getOrderId().equals(snapshot.orderId())
-                || !message.equals(snapshot.message()) || snapshot.seq() < 1 || snapshot.bucket() < 0
+                || !matchesPayload(snapshot, message) || snapshot.seq() < 1 || snapshot.bucket() < 0
                 || !Objects.equals(snapshot.seq(), message.getAllocationSeq())
                 || !Objects.equals(snapshot.bucket(), message.getStockBucket())
                 || reservationConflict(snapshot, meta, message) != null) {
@@ -363,9 +387,26 @@ public class KafkaDurableOrderService {
                 || snapshot.state() == ReservationState.KAFKA_ACKED && original;
     }
 
+    private boolean commitFreshBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records,
+                                     List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
+        try {
+            return Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)));
+        } catch (DataAccessException failure) {
+            if (!(failure.getMostSpecificCause() instanceof SQLException sql)
+                    || sql.getErrorCode() != 1213 || !"40001".equals(sql.getSQLState())) {
+                throw failure;
+            }
+            if (!eligibleBatch(records, false)) {
+                return false;
+            }
+            increment(deadlockRetries, 1);
+            return Boolean.TRUE.equals(transactionTemplate.execute(tx -> insertFreshBatch(allocations, orders, timing)));
+        }
+    }
+
     private boolean insertFreshBatch(List<DurableRecord> allocations, List<SeckillOrder> orders, BatchTiming timing) {
         timing.opened = System.nanoTime();
-        if (!recordMapper.allNewAllocations(allocations)) {
+        if (!recordMapper.noReplayOrBlockedAllocation(allocations)) {
             return false;
         }
         timing.checked = System.nanoTime();
@@ -521,7 +562,7 @@ public class KafkaDurableOrderService {
                     && Objects.equals(message.getAllocationSignature(), record.allocationSig())
                     && message.getProductCode() != null && !message.getProductCode().isBlank()
                     && message.getQuantity() != null && message.getQuantity() > 0 && message.getSeckillPrice() != null
-                    && (snapshot == null || message.equals(snapshot.message()));
+                    && (snapshot == null || matchesPayload(snapshot, message));
         }
     }
 
@@ -775,6 +816,34 @@ public class KafkaDurableOrderService {
                 record.kafkaPartition(),
                 record.kafkaOffset(),
                 record.quarantineReason());
+    }
+
+    public boolean readyToClose(long activityId, long sequence, long outstanding) {
+        return sequence >= 0 && outstanding >= 0 && outstanding <= sequence
+                && recordMapper.completeHistory(activityId, sequence)
+                && recordMapper.countQuarantineLog(activityId) == 0
+                && recordMapper.countCreated(activityId) <= outstanding
+                && orderMapper.outstandingStockCountForCutover(activityId) == outstanding;
+    }
+
+    public boolean confirmStockReturn(SeckillOrderMessage event) {
+        DurableRecord record = recordMapper.findByOrderId(event.getOrderId());
+        if (record == null || !"RELEASED".equals(record.state())
+                || !Objects.equals(event.getUserId(), record.userId())
+                || !Objects.equals(event.getActivityId(), record.activityId())
+                || !Objects.equals(event.getRequestKey(), record.requestKey())
+                || !Objects.equals(event.getAdmissionEpoch(), record.admissionEpoch())
+                || !Objects.equals(event.getAllocationSlot(), record.allocationSlot())
+                || !Objects.equals(event.getAllocationVersion(), record.allocationVersion())
+                || !Objects.equals(event.getStockBucket(), record.stockBucket())) {
+            return false;
+        }
+        if (orderMapper.markStockRestored(record.orderId(), record.userId()) == 1) {
+            return true;
+        }
+        var order = orderMapper.findByReceipt(record.activityId(), record.userId(), record.orderId());
+        return order != null && Integer.valueOf(2).equals(order.getStatus())
+                && Integer.valueOf(1).equals(order.getStockRestored());
     }
 
     public int countRecordedForActivity(long activityId) {

@@ -464,6 +464,15 @@ DeliveredMatchesState == (issueState = "DELIVERED") = (credited = 1)
 DeliveredImpliesMaterialized == (issueState = "DELIVERED") => (wallet /\ evicted)
 ReceiptHitRequiresCredit == issueState = "DELIVERED" => (credited = 1 /\ ~ENABLED ExpediteStart)
 ReadHitIsCommitted == lastRejection \in {"READ_HIT", "SIGNAL_HIT"} => (credited = 1 /\ wallet /\ evicted)
+RedisExpedite(granted, visible, eligible, enabled) ==
+  IF visible # 0 THEN [serve |-> visible, write |-> 0]
+  ELSE IF eligible /\ enabled THEN [serve |-> 0, write |-> granted]
+  ELSE [serve |-> 0, write |-> 0]
+RedisExpeditePreservesGrant ==
+  \A granted, visible \in 0..2, eligible, enabled \in BOOLEAN :
+    LET result == RedisExpedite(granted, visible, eligible, enabled)
+    IN /\ (result.write # 0 => result.write = granted /\ eligible /\ enabled /\ visible = 0)
+       /\ (visible # 0 => result.serve = visible /\ result.write = 0)
 LookupCannotIssue == [][
   (ReadOnlyFallback \/ QueuePending(TRUE, TRUE, TRUE) \/ ReservePending(TRUE, TRUE, TRUE)) =>
     UNCHANGED <<wallet, credited, issueState, budgetUsed, inFlight, expediteLeased, recoveryLeased>>

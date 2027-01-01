@@ -27,12 +27,13 @@ InitialTotal == 3
 MaxTotal == 4
 PerUserLimit == 2
 
-VARIABLES total, quota, issued, confirmed, pending, userIssued, increased
+VARIABLES total, quota, issued, confirmed, pending, userIssued, increased, redisAuthority
 
-vars == <<total, quota, issued, confirmed, pending, userIssued, increased>>
+vars == <<total, quota, issued, confirmed, pending, userIssued, increased, redisAuthority>>
 
 Init ==
     /\ total = InitialTotal
+    /\ redisAuthority \in BOOLEAN
     /\ quota = [b \in Buckets |-> IF b = 0 THEN 2 ELSE 1]
     /\ issued = [b \in Buckets |-> 0]
     /\ confirmed = [b \in Buckets |-> 0]
@@ -153,14 +154,20 @@ IncreaseTotal(targetB) ==
     /\ quota' = [quota EXCEPT ![targetB] = @ + 1]
     /\ UNCHANGED <<issued, confirmed, pending, userIssued>>
 
-Next ==
+BucketActions ==
     \/ \E b \in Buckets : \E group \in SUBSET BucketBuyers(b) : AdmitBatch(b, group)
     \/ \E targetB \in Buckets, donorB \in Buckets : BorrowOnEmpty(targetB, donorB)
     \/ \E counts \in [Buckets -> 0..MaxTotal] : ConfirmBatch(counts)
     \/ \E fromB \in Buckets, toB \in Buckets, amt \in 1..MaxTotal : TransferQuota(fromB, toB, amt)
     \/ \E b \in Buckets : IncreaseTotal(b)
 
+Next == /\ ~redisAuthority /\ BucketActions /\ UNCHANGED redisAuthority
+
 Spec == Init /\ [][Next]_vars
+
+RedisActivityCannotSpendBuckets ==
+    redisAuthority => /\ total = InitialTotal /\ ~increased
+                      /\ \A b \in Buckets : issued[b] = 0 /\ confirmed[b] = 0 /\ pending[b] = 0
 
 OneLanePerAdmission ==
     [][issued' # issued =>
