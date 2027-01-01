@@ -21,11 +21,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Resolve Maven cache identity
+        id: maven
+        shell: bash
+        run: |
+          echo "repository=$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+          echo "prefix=setup-java-$RUNNER_OS-${RUNNER_ARCH,,}-maven-" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.m2/repository
-          key: setup-java-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || runner.arch }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: setup-java-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || runner.arch }}-maven-
+          path: ${{ steps.maven.outputs.repository }}
+          key: ${{ steps.maven.outputs.prefix }}${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ steps.maven.outputs.prefix }}
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -54,11 +60,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Resolve Maven cache identity
+        id: maven
+        shell: bash
+        run: |
+          echo "repository=$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+          echo "prefix=setup-java-$RUNNER_OS-${RUNNER_ARCH,,}-maven-" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v4
         with:
-          path: ~/.m2/repository
-          key: setup-java-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || runner.arch }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: setup-java-${{ runner.os }}-${{ runner.arch == 'X64' && 'x64' || runner.arch }}-maven-
+          path: ${{ steps.maven.outputs.repository }}
+          key: ${{ steps.maven.outputs.prefix }}${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ steps.maven.outputs.prefix }}
       - name: Verify the isolated MySQL, Redis and Kafka paths
         run: |
           python3 -B scripts/ci_maven.py -B -ntp -pl mall-coupon-service,mall-order-service -am -Dskip.ut=true -Djacoco.skip=true verify
