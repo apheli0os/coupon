@@ -17,6 +17,7 @@ ACK_PAIR = 'component-event-ack'
 IDLE_PAIR = 'component-event-idle'
 CREATED_PAIR = 'component-event-created'
 INTAKE_PAIR = 'component-event-intake'
+JIT_PAIR = 'component-event-jit'
 CAPACITY_LANES = cost.COST_LANES
 CAPACITY_RATES = wallet_checkout.TRADE_RATES
 BATCH_PROFILES = ('baseline', 'batch')
@@ -35,7 +36,7 @@ def resolve_batch_profile():
 
 
 def batch_profile_options(profile, service):
-    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early'), 'Unsupported checkout batch profile')
+    require(profile in (*BATCH_PROFILES, 'ack', 'idle', 'reuse', 'early', 'tiered'), 'Unsupported checkout batch profile')
     if service == 'order':
         return ['--mall.order.outbox-combined-ack=' + str(profile in ('batch', 'ack')).lower()]
     if service == 'seckill':
@@ -47,7 +48,7 @@ def require_mode(suite=CAPACITY):
     lab.check_host()
     mode = os.getenv('MODE')
     result_read = os.getenv('CHECKOUT_RESULT_READ')
-    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR)
+    require(suite in (CAPACITY, EVENT_PAIR, ACK_PAIR, IDLE_PAIR, CREATED_PAIR, INTAKE_PAIR, JIT_PAIR)
             and os.getenv('SUITE') == suite
             and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and (mode is None or mode == '' or mode == 'smoke')

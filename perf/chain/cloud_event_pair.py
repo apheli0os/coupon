@@ -9,7 +9,8 @@ import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
 from cloud_wallet_capacity import (
-    ACK_PAIR, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons,
+    ACK_PAIR, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, JIT_PAIR,
+    WalletCapacityCheckout, require_mode, stage_stop_reasons,
 )
 
 
@@ -19,16 +20,34 @@ PROFILES = {
     IDLE_PAIR: ('baseline', 'idle'),
     CREATED_PAIR: ('reuse', 'baseline'),
     INTAKE_PAIR: ('baseline', 'early'),
+    JIT_PAIR: ('tiered', 'baseline'),
 }
 TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items()}
 PROBES = (10, 20)
-OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR, JIT_PAIR)
 CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
 DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
 
 
 def probe_rates(suite):
-    return (*PROBES, 40) if suite == INTAKE_PAIR else PROBES
+    return (*PROBES, 40) if suite in (INTAKE_PAIR, JIT_PAIR) else PROBES
+
+
+def assert_compilation_profile(flags, tiered):
+    require(flags == ([] if tiered else lab.compilation_flags('smoke')), 'Incorrect benchmark compiler settings')
+
+
+def verify_running_compilers(apps, tiered):
+    require(set(apps) == {'order', 'coupon', 'seckill', 'gateway'}, 'Not all application JVMs are live')
+    verified = {}
+    for name, process in apps.items():
+        cmd = lab.Path(f'/proc/{process.pid}/cmdline').read_bytes().decode().split(chr(0))
+        require('-jar' in cmd, 'No application jar in JVM command')
+        flags = [flag for flag in cmd[:cmd.index('-jar')]
+                 if flag.startswith(('-XX:TieredStopAtLevel=', '-XX:CICompilerCount=', '-XX:-TieredCompilation'))]
+        assert_compilation_profile(flags, tiered)
+        verified[name] = flags
+    return verified
 
 
 def valid_offsets(offsets, empty, expected=0):
@@ -51,6 +70,15 @@ def validate_arms(control, trial):
         for arm in (control, trial):
             require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
                     and arm.get('reuse_created') == (arm['batch_profile'] == 'reuse'), 'Unexpected checkout treatment')
+    if suite == JIT_PAIR:
+        for arm, tiered in ((control, False), (trial, True)):
+            assert_compilation_profile(arm['application_compilation_flags'], tiered)
+            require(arm['observed_compilation'] == {
+                k: arm['application_compilation_flags'] for k in ('order', 'coupon', 'seckill', 'gateway')
+            }, 'JVM flags differ between services')
+            primers = [r for r in arm['stages'] if r['kind'] == 'primer']
+            require(len(primers) == 1 and primers[0]['verified_payments'] == primers[0]['planned'] == 300,
+                    'Incomplete JIT conditioning')
     if suite == IDLE_PAIR or suite in OBSERVED_PAIRS:
         require(control.get('background_order_flags') == cloud_background.settings(suite in OBSERVED_PAIRS)
                 and trial.get('background_order_flags') == cloud_background.settings(True), 'Unexpected background settings')
@@ -159,6 +187,9 @@ class EventTrial(WalletCapacityCheckout):
             self.fetch_times = []
         if suite in OBSERVED_PAIRS:
             self.data.update(early_intake=profile == 'early', reuse_created=profile == 'reuse')
+        if suite == JIT_PAIR and profile == 'tiered':
+            self.compilation = []
+            self.data['application_compilation_flags'] = self.compilation
 
     def resolve_profile(self):
         return self.arm
@@ -167,7 +198,16 @@ class EventTrial(WalletCapacityCheckout):
         require_mode(self.experiment)
 
     def schedule(self):
-        return [s for s in super().schedule() if s[0] != 'probe' or s[1] in probe_rates(self.experiment)]
+        schedule = [s for s in super().schedule() if s[0] != 'probe' or s[1] in probe_rates(self.experiment)]
+        if self.experiment == JIT_PAIR:
+            schedule.insert(schedule.index(('probe', 10, 30)), ('primer', 10, 30))
+        return schedule
+
+    def settle_after(self, index, kind, rate, seconds, schedule):
+        if self.experiment == JIT_PAIR and kind == 'primer':
+            self.settle('conditioning')
+        else:
+            super().settle_after(index, kind, rate, seconds, schedule)
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
@@ -182,6 +222,8 @@ class EventTrial(WalletCapacityCheckout):
 
     def launch(self):
         super().launch()
+        if self.experiment == JIT_PAIR:
+            self.data['observed_compilation'] = verify_running_compilers(self.apps, self.arm == 'tiered')
         if self.idle_pair:
             self.phase('idle consumer baseline')
             before, start = cloud_background.counters(lab.fetch(self.ports['order'], 'prometheus')), time.monotonic()

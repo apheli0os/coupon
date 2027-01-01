@@ -36,7 +36,22 @@ class EventComparisonTest(unittest.TestCase):
                 self.assertEqual(cloud_background.settings(True), order[:-1])
                 self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
                 self.assertEqual(['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()], gateway)
-                self.assertEqual((10, 20, 40) if suite == pair.INTAKE_PAIR else (10, 20), pair.probe_rates(suite))
+                expected = (10, 20) if suite == pair.CREATED_PAIR else (10, 20, 40)
+                self.assertEqual(expected, pair.probe_rates(suite))
+
+    def test_jit_uses_matching_conditioning_and_reads_actual_application_arguments(self):
+        t = pair.EventTrial.__new__(pair.EventTrial)
+        t.experiment = pair.JIT_PAIR
+        self.assertEqual([('single', 1, 1), ('warmup', 5, 20), ('primer', 10, 30),
+                          ('probe', 10, 30), ('probe', 20, 30), ('probe', 40, 30)], t.schedule())
+        apps = {k: Mock(pid=i) for i, k in enumerate(('order', 'coupon', 'seckill', 'gateway'))}
+        for tiered in (True, False):
+            flags = [] if tiered else pair.lab.compilation_flags('smoke')
+            command = chr(0).join(['java', *flags, '-Xmx384m', '-jar', 'app.jar', '--unused']).encode()
+            with patch.object(pair.lab.Path, 'read_bytes', return_value=command):
+                self.assertEqual({k: flags for k in apps}, pair.verify_running_compilers(apps, tiered))
+                with self.assertRaises(RuntimeError):
+                    pair.verify_running_compilers(apps, not tiered)
 
     def test_reconciles_unique_outcomes_before_reporting_protection_and_reuse(self):
         row = dict(planned=100, verified_payments=90, final_counts=dict(orders=93),
