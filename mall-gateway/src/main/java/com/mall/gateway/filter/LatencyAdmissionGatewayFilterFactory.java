@@ -27,6 +27,8 @@ import reactor.core.publisher.SignalType;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.EnumMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -45,6 +47,8 @@ public class LatencyAdmissionGatewayFilterFactory
     private static final String PAYMENT = PaymentPriority.PAYMENT_TAG;
     private final MeterRegistry metrics;
     private final Counter paymentReserveUsed;
+    private final Counter paymentEarlyIntake;
+    private final Map<AdaptiveConcurrencyLimiter.ReserveDenial, Counter> paymentReserveDenied;
     private volatile PaymentPriority paymentPriority;
     private ClaimPermitWait claimWait;
     private final ObjectProvider<KafkaBacklogGuard> backlogGuard;
@@ -56,6 +60,14 @@ public class LatencyAdmissionGatewayFilterFactory
         this.metrics = metrics;
         this.backlogGuard = backlogGuard;
         this.paymentReserveUsed = Counter.builder("mall.gateway.payment.reserve.used").register(metrics);
+        this.paymentEarlyIntake = Counter.builder("mall.gateway.payment.early.intake").register(metrics);
+        this.paymentReserveDenied = new EnumMap<>(AdaptiveConcurrencyLimiter.ReserveDenial.class);
+        for (var reason : AdaptiveConcurrencyLimiter.ReserveDenial.values()) {
+            this.paymentReserveDenied.put(reason, Counter.builder("mall.gateway.payment.reserve.denied")
+                    .tag("reason", reason.tag).register(metrics));
+        }
+        Gauge.builder("mall.gateway.payment.early.intake.enabled", this,
+                factory -> factory.earlyIntakeActive() ? 1 : 0).register(metrics);
     }
 
     @Autowired
@@ -63,9 +75,16 @@ public class LatencyAdmissionGatewayFilterFactory
         claimWait = new ClaimPermitWait(millis, metrics);
     }
 
+    void configurePriority(String mode) {
+        configurePriority(mode, false);
+    }
+
     @Autowired
-    void configurePriority(@Value("${mall.gateway.payment-priority.mode:off}") String mode) {
-        installPriority("off".equals(mode) ? null : new PaymentPriority(mode, metrics.config().clock()::monotonicTime));
+    void configurePriority(
+            @Value("${mall.gateway.payment-priority.mode:off}") String mode,
+            @Value("${mall.gateway.payment-priority.early-intake:false}") boolean earlyIntake) {
+        installPriority("off".equals(mode) ? null
+                : new PaymentPriority(mode, earlyIntake, metrics.config().clock()::monotonicTime));
     }
 
     void installPriority(PaymentPriority priority) {
@@ -75,13 +94,31 @@ public class LatencyAdmissionGatewayFilterFactory
         Gauge.builder("mall.gateway.payment.intake.percent", this, factory -> factory.intakePercent()).register(metrics);
     }
 
+    private boolean earlyIntakeActive() {
+        var priority = paymentPriority;
+        return priority != null && priority.earlyIntakeEnabled();
+    }
+
+    private boolean paymentEnforcing() {
+        var state = enforcement.get(PAYMENT);
+        return state != null && state.get() == 1;
+    }
+
     private int intakePercent() {
+        return intakePercent(earlyIntakeActive() && paymentEnforcing());
+    }
+
+    private int baselineIntakePercent() {
+        return intakePercent(false);
+    }
+
+    private int intakePercent(boolean early) {
         var state = enforcement.get(PAYMENT);
         var payment = routes.get(PAYMENT);
         if (paymentPriority == null || state == null || state.get() == 0 || payment == null) {
             return 100;
         }
-        return payment.admission().intakePercent();
+        return payment.admission().intakePercent(early);
     }
 
     @Override
@@ -168,15 +205,24 @@ public class LatencyAdmissionGatewayFilterFactory
             }
             PaymentPriority activePriority = paymentPriority;
             PaymentPriority priority = intakeRoute ? activePriority : null;
-            if (priority != null && priority.defer(exchange, intakePercent())) {
-                var state = enforcement.get(PAYMENT);
-                if (!shadow && priority.enforcing() && state != null && state.get() == 1) {
-                    (shed != null ? shed : rejectionCounter(config, "payment_pressure")).increment();
-                    exchange.getResponse().getHeaders().set("X-Mall-Admission-Reason", "payment_pressure");
-                    return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
-                            "seckill-buy".equals(config.metricTag));
+            if (priority != null) {
+                boolean enforceIntake = !shadow && priority.enforcing() && paymentEnforcing();
+                int basePercent = baselineIntakePercent();
+                int activePercent = enforceIntake && priority.earlyIntakeEnabled()
+                        ? intakePercent(true) : basePercent;
+                var decision = priority.evaluate(exchange, activePercent, basePercent);
+                if (decision.deferred()) {
+                    if (enforceIntake) {
+                        (shed != null ? shed : rejectionCounter(config, "payment_pressure")).increment();
+                        if (decision == PaymentPriority.Decision.DEFER_EARLY) {
+                            paymentEarlyIntake.increment();
+                        }
+                        exchange.getResponse().getHeaders().set("X-Mall-Admission-Reason", "payment_pressure");
+                        return reject(exchange, HttpStatus.TOO_MANY_REQUESTS, "正在处理已有订单，请稍后再试",
+                                "seckill-buy".equals(config.metricTag));
+                    }
+                    (wouldShed != null ? wouldShed : observationCounter(config, "payment_pressure")).increment();
                 }
-                (wouldShed != null ? wouldShed : observationCounter(config, "payment_pressure")).increment();
             }
             var activity = activities == null ? null : activities.acquire(activityId, limiter.limit() - 1,
                     limiter.maximum() - 1, shadow);
@@ -189,7 +235,8 @@ public class LatencyAdmissionGatewayFilterFactory
                     ? limiter.acquirePayment(
                             !shadow && activePriority != null && activePriority.enforcing()
                                     && PaymentPriority.isProtectedPayment(exchange),
-                            shadow)
+                            shadow,
+                            reason -> paymentReserveDenied.get(reason).increment())
                     : limiter.acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, capture);
             if (admission == AdaptiveConcurrencyLimiter.Acquisition.SATURATED && capture && !shadow
                     && activities == null && guard == null && claimWait != null && claimWait.enabled()) {

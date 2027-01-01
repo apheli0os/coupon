@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 final class AdaptiveConcurrencyLimiter {
@@ -20,6 +21,21 @@ final class AdaptiveConcurrencyLimiter {
 
     enum Acquisition {
         ACQUIRED, RESERVED, OBSERVED, SATURATED, RETIRED
+    }
+
+    enum ReserveDenial {
+        URGENT_CUT("urgent_cut"),
+        RECENT_CUT("recent_cut"),
+        FAILURES("failures"),
+        SEVERE_LATENCY("severe_latency"),
+        HARD_CAP("hard_cap"),
+        RESERVE_EXHAUSTED("reserve_exhausted");
+
+        final String tag;
+
+        ReserveDenial(String tag) {
+            this.tag = tag;
+        }
     }
 
     record Saturation(int inFlight, int limit, int maximum, double windowMillis, long successes, long failures,
@@ -97,20 +113,25 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     Acquisition acquire(int ceiling, int hardCeiling, boolean shadow, boolean observeSaturation) {
-        return acquire(ceiling, hardCeiling, shadow, observeSaturation, false);
+        return acquire(ceiling, hardCeiling, shadow, observeSaturation, false, null);
     }
 
     Acquisition acquirePayment(boolean allowReserve, boolean shadow) {
-        return acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, false, allowReserve);
+        return acquirePayment(allowReserve, shadow, null);
+    }
+
+    Acquisition acquirePayment(boolean allowReserve, boolean shadow, Consumer<ReserveDenial> reserveDenied) {
+        return acquire(Integer.MAX_VALUE, Integer.MAX_VALUE, shadow, false, allowReserve, reserveDenied);
     }
 
     private Acquisition acquire(int ceiling, int hardCeiling, boolean shadow, boolean observeSaturation,
-                                boolean allowReserve) {
+                                boolean allowReserve, Consumer<ReserveDenial> reserveDenied) {
         rotate(clock.getAsLong());
         long current;
         int inFlight;
         int limit;
         int effectiveLimit;
+        ReserveDenial denial;
         do {
             current = admissionState.get();
             if (current < 0) {
@@ -118,9 +139,17 @@ final class AdaptiveConcurrencyLimiter {
             }
             inFlight = inFlight(current);
             limit = currentLimit(current);
-            effectiveLimit = allowReserve ? protectedPaymentLimit(limit) : limit;
+            denial = allowReserve ? paymentReserveDenial(limit) : null;
+            effectiveLimit = allowReserve && denial == null ? expandedPaymentLimit(limit) : limit;
             if (inFlight >= policy.maximum() || inFlight >= hardCeiling
                     || !shadow && (inFlight >= effectiveLimit || inFlight >= ceiling)) {
+                if (allowReserve && !shadow && reserveDenied != null) {
+                    ReserveDenial cause = denial != null ? denial : ReserveDenial.RESERVE_EXHAUSTED;
+                    try {
+                        reserveDenied.accept(cause);
+                    } catch (RuntimeException ignored) {
+                    }
+                }
                 if (rejectionObserver != null) {
                     try {
                         rejectionObserver.rejected(inFlight, shadow ? policy.maximum() : effectiveLimit,
@@ -149,22 +178,32 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     private int protectedPaymentLimit(int limit) {
-        if (!paymentReserveHealthy()) {
-            return limit;
-        }
+        return paymentReserveDenial(limit) == null ? expandedPaymentLimit(limit) : limit;
+    }
+
+    private int expandedPaymentLimit(int limit) {
         int reserve = Math.max(1, limit / 4);
         return (int) Math.min(policy.maximum(), (long) limit + reserve);
     }
 
-    private boolean paymentReserveHealthy() {
+    private ReserveDenial paymentReserveDenial(int limit) {
+        if (limit >= policy.maximum()) {
+            return ReserveDenial.HARD_CAP;
+        }
         if (urgentCut) {
-            return false;
+            return ReserveDenial.URGENT_CUT;
         }
         if (hasCut && clock.getAsLong() - lastCut < windowNanos) {
-            return false;
+            return ReserveDenial.RECENT_CUT;
         }
         Window seen = window.get();
-        return seen.failed() == 0 && seen.severe() == 0;
+        if (seen.failed() > 0) {
+            return ReserveDenial.FAILURES;
+        }
+        if (seen.severe() > 0) {
+            return ReserveDenial.SEVERE_LATENCY;
+        }
+        return null;
     }
 
     boolean retireIfIdle() {
@@ -234,8 +273,34 @@ final class AdaptiveConcurrencyLimiter {
     }
 
     int intakePercent() {
+        return intakePercent(false);
+    }
+
+    int intakePercent(boolean earlyIntake) {
         int limit = limit();
-        return Math.min(cutIntakePercent(limit), liveIntakePercent(limit));
+        int baseline = Math.min(cutIntakePercent(limit), liveIntakePercent(limit));
+        return earlyIntake ? Math.min(baseline, earlyIntakeShare(limit)) : baseline;
+    }
+
+    private int earlyIntakeShare(int limit) {
+        int share = 100;
+        if (urgentCut && hasCut) {
+            double elapsedWindows = (double) (clock.getAsLong() - lastCut) / windowNanos;
+            if (elapsedWindows < 3.0) {
+                int urgentShare = Math.min(100, 50 + (int) (25.0 * Math.max(0.0, elapsedWindows - 1.0)));
+                share = Math.min(share, urgentShare);
+            }
+        }
+        Window seen = window.get();
+        long total = seen.total();
+        if (total >= SATURATED_MIN_SAMPLES) {
+            long success = seen.success();
+            boolean halfCapacity = inFlight(admissionState.get()) * 2L >= limit || seen.peak() * 2L >= limit;
+            if (seen.severe() * 20L > success || halfCapacity && seen.elevated() * 20L > success) {
+                share = Math.min(share, 75);
+            }
+        }
+        return share;
     }
 
     private int cutIntakePercent(int limit) {

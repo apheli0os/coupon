@@ -21,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -447,6 +448,209 @@ class OrderEventRelayTest {
         } finally {
             relay.destroy();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void createdCountersObserveSkipLockedResendWhenReuseDisabledByDefault() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32);
+        var registry = new SimpleMeterRegistry();
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment());
+        relay.bindMeters(registry);
+        try {
+            var row = createdOrder(1, 1, 88L, 2, -3);
+            var lockedProjection = new SeckillOrder();
+            lockedProjection.setOrderId(row.getOrderId());
+            lockedProjection.setUserId(row.getUserId());
+            when(mapper.pendingEventWindow(512)).thenReturn(List.of(row), List.of(row));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            when(mapper.lockAcknowledgeableEvents(1, List.of(row))).thenReturn(List.of(), List.of(lockedProjection));
+            when(mapper.acknowledgeEvents(1, List.of(lockedProjection))).thenReturn(1);
+
+            relay.publishPending();
+            assertEquals(0.0, registry.get("mall.order.outbox.created.reuse.enabled").gauge().value());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.skipped").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.acked").functionCounter().count());
+
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("88"), any());
+            assertEquals(2.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.skipped").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.acked").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void createdAckReuseAvoidsDuplicateSendAtMostOnceAndWorksWithCombinedAck() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var now = new AtomicLong(1_000L);
+        var scheduler = mock(ScheduledExecutorService.class);
+        var relay = new OrderEventRelay(mapper, kafka, TransactionOperations.withoutTransaction(), 512, 32, true, 0L, scheduler, now::get);
+        var registry = new SimpleMeterRegistry();
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment()
+                .withProperty("mall.order.outbox-combined-ack", "true")
+                .withProperty("mall.order.outbox-reuse-created-ack", "true"));
+        relay.bindMeters(registry);
+        try {
+            var firstCreated = createdOrder(1, 1, 77L, 1, -3);
+            var firstPaid = createdOrder(1, 3, 77L, 1, -3);
+            firstPaid.setPayTime(LocalDateTime.of(2026, 1, 1, 2, 0));
+            var secondContended = createdOrder(2, 1, 78L, 1, -3);
+            when(mapper.pendingEventWindow(512)).thenReturn(
+                    List.of(firstCreated),
+                    List.of(firstPaid),
+                    List.of(secondContended),
+                    List.of(secondContended),
+                    List.of(secondContended));
+            when(kafka.send(any(String.class), any(String.class), any())).thenReturn(CompletableFuture.completedFuture(null));
+            when(mapper.lockAcknowledgeableEvents(1, List.of(firstCreated))).thenReturn(List.of());
+            when(mapper.lockPendingEventOwners(List.of(new SeckillOrderMapper.EventAck("0001", 1, 3))))
+                    .thenReturn(List.of(order(1, 3)));
+            when(mapper.acknowledgeEventMasks(List.of(new SeckillOrderMapper.EventAck("0001", 1, 3)))).thenReturn(1);
+
+            relay.publishPending();
+            assertEquals(1.0, registry.get("mall.order.outbox.created.reuse.enabled").gauge().value());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.skipped").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.acked").functionCounter().count());
+
+            now.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+            relay.publishPending();
+            verify(kafka, times(1)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("77"), any());
+            verify(kafka, times(1)).send(eq(CommonConstant.MQ_TOPIC_ORDER_PAID), eq("0001"), any());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.skipped").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.created.acked").functionCounter().count());
+            assertEquals(1.0, registry.get("mall.order.outbox.combined.rounds").functionCounter().count());
+
+            when(mapper.lockAcknowledgeableEvents(1, List.of(secondContended)))
+                    .thenReturn(List.of(), List.of(), List.of(secondContended));
+            when(mapper.acknowledgeEvents(1, List.of(secondContended))).thenReturn(1);
+
+            relay.publishPending();
+            relay.publishPending();
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("78"), any());
+            assertEquals(3.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            assertEquals(3.0, registry.get("mall.order.outbox.created.skipped").functionCounter().count());
+            assertEquals(2.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+            assertEquals(2.0, registry.get("mall.order.outbox.created.acked").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void createdAckReuseExpiresAndNeverCachesFailuresRollbackOrPaidEvents() {
+        var mapper = mock(SeckillOrderMapper.class);
+        KafkaTemplate<String, Object> kafka = mock(KafkaTemplate.class);
+        var txManager = mock(PlatformTransactionManager.class);
+        var now = new AtomicLong(10_000L);
+        var scheduler = mock(ScheduledExecutorService.class);
+        var relay = new OrderEventRelay(mapper, kafka, new TransactionTemplate(txManager), 512, 32, true, 0L, scheduler, now::get);
+        var registry = new SimpleMeterRegistry();
+        relay.configureAcknowledgments(new org.springframework.mock.env.MockEnvironment()
+                .withProperty("mall.order.outbox-reuse-created-ack", "true"));
+        relay.bindMeters(registry);
+        try {
+            var brokerFailed = createdOrder(1, 1, 91L, 1, -3);
+            var txFailed = createdOrder(2, 1, 92L, 1, -3);
+            var paidSkipped = createdOrder(3, 2, 93L, 1, -3);
+            var expiring = createdOrder(4, 1, 94L, 1, -3);
+            var mutatedBefore = createdOrder(5, 1, 95L, 1, -3);
+            var mutatedAfter = createdOrder(5, 1, 95L, 2, -3);
+            when(mapper.pendingEventWindow(512)).thenReturn(
+                    List.of(brokerFailed),
+                    List.of(brokerFailed),
+                    List.of(txFailed),
+                    List.of(paidSkipped),
+                    List.of(paidSkipped),
+                    List.of(expiring),
+                    List.of(expiring),
+                    List.of(mutatedBefore),
+                    List.of(mutatedAfter));
+            when(mapper.pendingEvents(1, null, null, 512)).thenReturn(List.of(txFailed));
+            var failedSend = CompletableFuture.<SendResult<String, Object>>failedFuture(new IllegalStateException("broker down"));
+            var okSend = CompletableFuture.<SendResult<String, Object>>completedFuture(null);
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("91"), any())).thenReturn(failedSend, okSend);
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("92"), any())).thenReturn(okSend);
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_ORDER_PAID), eq("0003"), any())).thenReturn(okSend);
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("94"), any())).thenReturn(okSend);
+            when(kafka.send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("95"), any())).thenReturn(okSend);
+
+            var rollbackTx = new SimpleTransactionStatus();
+            when(txManager.getTransaction(any())).thenReturn(
+                    new SimpleTransactionStatus(),
+                    rollbackTx,
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus(),
+                    new SimpleTransactionStatus());
+            doThrow(new IllegalStateException("commit error")).when(txManager).commit(rollbackTx);
+
+            when(mapper.lockAcknowledgeableEvents(1, List.of(brokerFailed))).thenReturn(List.of(brokerFailed));
+            when(mapper.acknowledgeEvents(1, List.of(brokerFailed))).thenReturn(1);
+            relay.publishPending();
+            assertEquals(0.0, registry.get("mall.order.outbox.created.sent").functionCounter().count());
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("91"), any());
+
+            when(mapper.lockAcknowledgeableEvents(1, List.of(txFailed))).thenReturn(List.of(), List.of(txFailed));
+            when(mapper.acknowledgeEvents(1, List.of(txFailed))).thenReturn(1);
+            assertThrows(IllegalStateException.class, relay::publishPending);
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("92"), any());
+
+            when(mapper.lockAcknowledgeableEvents(2, List.of(paidSkipped))).thenReturn(List.of(), List.of(paidSkipped));
+            when(mapper.acknowledgeEvents(2, List.of(paidSkipped))).thenReturn(1);
+            relay.publishPending();
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_ORDER_PAID), eq("0003"), any());
+
+            when(mapper.lockAcknowledgeableEvents(1, List.of(expiring))).thenReturn(List.of(), List.of(expiring));
+            when(mapper.acknowledgeEvents(1, List.of(expiring))).thenReturn(1);
+            relay.publishPending();
+            now.addAndGet(OrderEventRelay.CREATED_ACK_REUSE_TTL_NANOS);
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("94"), any());
+
+            when(mapper.lockAcknowledgeableEvents(1, List.of(mutatedBefore))).thenReturn(List.of());
+            when(mapper.lockAcknowledgeableEvents(1, List.of(mutatedAfter))).thenReturn(List.of(mutatedAfter));
+            when(mapper.acknowledgeEvents(1, List.of(mutatedAfter))).thenReturn(1);
+            relay.publishPending();
+            relay.publishPending();
+            verify(kafka, times(2)).send(eq(CommonConstant.MQ_TOPIC_SECKILL_ORDER_CREATED), eq("95"), any());
+            assertEquals(0.0, registry.get("mall.order.outbox.created.reused").functionCounter().count());
+        } finally {
+            relay.destroy();
+            registry.close();
+        }
+    }
+
+    private static SeckillOrder createdOrder(int id, int flags, long activityId, int quantity, int stockBucket) {
+        var row = order(id, flags);
+        row.setActivityId(activityId);
+        row.setQuantity(quantity);
+        row.setStockBucket(stockBucket);
+        row.setCreateTime(LocalDateTime.of(2026, 1, 1, 1, 0));
+        return row;
     }
 
     private static SeckillOrder order(int id, int flags) {

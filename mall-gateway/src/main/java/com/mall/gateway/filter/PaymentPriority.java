@@ -18,20 +18,38 @@ final class PaymentPriority {
     private static final String PAYMENT_ROUTE_ID = "order-confirmed-pay-route";
     private static final Pattern CONFIRMED_PAY_PATH = Pattern.compile("^/api/orders/[A-Za-z0-9_-]{1,64}/pay-confirmed/?$");
 
-    private final Cache<Long, Boolean> intake;
+    enum Decision {
+        ALLOW, DEFER_BASELINE, DEFER_EARLY;
+
+        boolean deferred() {
+            return this != ALLOW;
+        }
+    }
+
+    private final Cache<Long, Decision> intake;
     private final IntSupplier percentile;
     private final boolean enforce;
+    private final boolean earlyIntake;
 
     PaymentPriority(String mode, LongSupplier clock) {
-        this(mode, clock, () -> ThreadLocalRandom.current().nextInt(100));
+        this(mode, false, clock);
+    }
+
+    PaymentPriority(String mode, boolean earlyIntake, LongSupplier clock) {
+        this(mode, earlyIntake, clock, () -> ThreadLocalRandom.current().nextInt(100));
     }
 
     PaymentPriority(String mode, LongSupplier clock, IntSupplier percentile) {
+        this(mode, false, clock, percentile);
+    }
+
+    PaymentPriority(String mode, boolean earlyIntake, LongSupplier clock, IntSupplier percentile) {
         this.enforce = switch (mode) {
             case "shadow" -> false;
             case "enforce" -> true;
             default -> throw new IllegalArgumentException("Invalid checkout priority mode");
         };
+        this.earlyIntake = this.enforce && earlyIntake;
         this.percentile = percentile;
         this.intake = Caffeine.newBuilder().maximumSize(8192).ticker(clock::getAsLong)
                 .expireAfterWrite(Duration.ofSeconds(1)).build();
@@ -39,6 +57,10 @@ final class PaymentPriority {
 
     boolean enforcing() {
         return enforce;
+    }
+
+    boolean earlyIntakeEnabled() {
+        return earlyIntake;
     }
 
     static boolean isIntake(String route) {
@@ -62,18 +84,30 @@ final class PaymentPriority {
     }
 
     boolean defer(ServerWebExchange exchange, int percent) {
+        return evaluate(exchange, percent, percent).deferred();
+    }
+
+    Decision evaluate(ServerWebExchange exchange, int effectivePercent, int baselinePercent) {
         if (exchange.getRequest().getMethod() != HttpMethod.POST) {
-            return false;
+            return Decision.ALLOW;
         }
         long id = authenticatedBuyer(exchange);
         if (id <= 0) {
-            return false;
+            return Decision.ALLOW;
         }
-        if (percent >= 100) {
-            intake.put(id, Boolean.TRUE);
-            return false;
+        int baseline = Math.max(0, Math.min(100, baselinePercent));
+        int effective = Math.max(0, Math.min(baseline, effectivePercent));
+        if (effective >= 100) {
+            intake.put(id, Decision.ALLOW);
+            return Decision.ALLOW;
         }
-        return Boolean.FALSE.equals(intake.get(id, ignored -> percentile.getAsInt() < percent));
+        return intake.get(id, ignored -> {
+            int draw = percentile.getAsInt();
+            if (draw < effective) {
+                return Decision.ALLOW;
+            }
+            return draw < baseline ? Decision.DEFER_EARLY : Decision.DEFER_BASELINE;
+        });
     }
 
     private static long authenticatedBuyer(ServerWebExchange exchange) {

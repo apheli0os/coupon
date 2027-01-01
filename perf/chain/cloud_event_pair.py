@@ -8,12 +8,27 @@ import cloud_checkout as lab
 import cloud_paths
 from cloud_checkout import require
 from cloud_orders import wait_for_reuse
-from cloud_wallet_capacity import ACK_PAIR, EVENT_PAIR, IDLE_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons
+from cloud_wallet_capacity import (
+    ACK_PAIR, CREATED_PAIR, EVENT_PAIR, IDLE_PAIR, INTAKE_PAIR, WalletCapacityCheckout, require_mode, stage_stop_reasons,
+)
 
 
-PROFILES = {EVENT_PAIR: ('baseline', 'batch'), ACK_PAIR: ('ack', 'baseline'), IDLE_PAIR: ('baseline', 'idle')}
-TRIALS = {EVENT_PAIR: 'batch', ACK_PAIR: 'ack', IDLE_PAIR: 'idle'}
+PROFILES = {
+    EVENT_PAIR: ('baseline', 'batch'),
+    ACK_PAIR: ('ack', 'baseline'),
+    IDLE_PAIR: ('baseline', 'idle'),
+    CREATED_PAIR: ('reuse', 'baseline'),
+    INTAKE_PAIR: ('baseline', 'early'),
+}
+TRIALS = {suite: next(p for p in profiles if p != 'baseline') for suite, profiles in PROFILES.items()}
 PROBES = (10, 20)
+OBSERVED_PAIRS = (CREATED_PAIR, INTAKE_PAIR)
+CREATED_METRICS = ('sent', 'skipped', 'reused', 'acked')
+DENIAL_REASONS = ('urgent_cut', 'recent_cut', 'failures', 'severe_latency', 'hard_cap', 'reserve_exhausted')
+
+
+def probe_rates(suite):
+    return (*PROBES, 40) if suite == INTAKE_PAIR else PROBES
 
 
 def valid_offsets(offsets, empty, expected=0):
@@ -32,8 +47,12 @@ def validate_arms(control, trial):
             and trial['batch_profile'] == TRIALS[suite], 'Unexpected comparison arms')
     require((control['outbox_wake_delay_ms'], trial['outbox_wake_delay_ms']) ==
             (25, 75 if suite == EVENT_PAIR else 25), 'Unexpected outbox delays')
-    if suite == IDLE_PAIR:
-        require(control.get('background_order_flags') == cloud_background.settings(False)
+    if suite in OBSERVED_PAIRS:
+        for arm in (control, trial):
+            require(arm.get('early_intake') == (arm['batch_profile'] == 'early')
+                    and arm.get('reuse_created') == (arm['batch_profile'] == 'reuse'), 'Unexpected checkout treatment')
+    if suite == IDLE_PAIR or suite in OBSERVED_PAIRS:
+        require(control.get('background_order_flags') == cloud_background.settings(suite in OBSERVED_PAIRS)
                 and trial.get('background_order_flags') == cloud_background.settings(True), 'Unexpected background settings')
         for arm in (control, trial):
             idle, orders = arm.get('idle_consumers'), sum((r.get('final_counts') or {}).get('orders', 0) for r in arm['stages'])
@@ -70,7 +89,8 @@ def paired_rates(control, trial):
                 continue
             require(row['cost_evidence']['complete'] and row['owner_result_reads'] >= row['paid'],
                     'Checkout observations or order owner reads incomplete')
-            require(row['rate'] in PROBES and row['rate'] not in rates, 'Repeated or unexpected probe rate')
+            require(row['rate'] in probe_rates(data['experiment']) and row['rate'] not in rates,
+                    'Repeated or unexpected probe rate')
             mixed = data['batch_profile'] in ('batch', 'ack')
             require(row['batch_enabled'] == mixed, 'Swapped event observations')
             counts = row['event_counts']
@@ -81,7 +101,7 @@ def paired_rates(control, trial):
             require(0 < counts['ack_batches'] <= counts['ack_rows']
                     and 0 < counts['sales_entry_batches'] <= counts['sales_entry_messages']
                     and counts['sales_entry_messages'] >= row['paid'], 'Unverified event batches')
-            if data['experiment'] == IDLE_PAIR:
+            if data['experiment'] == IDLE_PAIR or data['experiment'] in OBSERVED_PAIRS:
                 require(isinstance(row.get('consumer_seconds'), (int, float)) and row['consumer_seconds'] > 0
                         and row.get('consumer_activity') == cloud_background.stage(row),
                         'Incomplete background consumer observations')
@@ -97,10 +117,33 @@ def paired_rates(control, trial):
     return shared
 
 
-def counter(payload, name):
-    value = lab.value(payload, name + '_total')
+def counter(payload, name, *tags):
+    value = lab.value(payload, name + '_total', *tags)
     require(value is not None and value >= 0 and value.is_integer(), 'Invalid event counter: ' + name)
     return int(value)
+
+
+def reconcile_delivery(row, reuse, early):
+    delta, orders = row['delta'], row['final_counts']['orders']
+    outcome = row['buyer_outcomes']
+    require(sum(outcome.values()) == row['planned'] and outcome['paid'] == row['verified_payments']
+            and orders == outcome['paid'] + outcome['both_unpaid'] + outcome['order_only'],
+            'Buyer and order populations differ')
+    counts = {key: delta['created_' + key] for key in CREATED_METRICS}
+    require(min(counts.values()) >= 0 and delta['early_intake'] >= 0, 'Negative delivery counter')
+    require(reuse or not counts['reused'], 'Reused an acknowledgment in a control arm')
+    require(early or not delta['early_intake'], 'Early intake in a control arm')
+    require(counts['acked'] == orders and counts['sent'] >= orders, 'Missing created-event acknowledgment')
+    pay = row['gateway_evidence']['payment_protection']
+    reasons = {reason: delta['denial_' + reason] for reason in DENIAL_REASONS}
+    require(min(reasons.values()) >= 0 and sum(reasons.values()) <= pay['pay_concurrency_rejected'],
+            'Inconsistent payment denial attribution')
+    reasons['unattributed'] = pay['pay_concurrency_rejected'] - sum(reasons.values())
+    return dict(created=counts, extra_sends=counts['sent'] - orders, early_intake=delta['early_intake'],
+                reserve_denial=reasons,
+                orders=orders, paid=outcome['paid'], pay_rejected=pay['pay_concurrency_rejected'],
+                intake_requests_shed=pay['intake_shed_total'], mixed_outcomes=outcome['coupon_only'] + outcome['order_only'],
+                locked_at_close=row['settlement_states']['ledger']['locked'])
 
 
 class EventTrial(WalletCapacityCheckout):
@@ -109,11 +152,13 @@ class EventTrial(WalletCapacityCheckout):
         self.experiment = suite
         self.arm = profile
         self.enabled = profile in ('batch', 'ack')
-        self.idle_pair = suite == IDLE_PAIR
+        self.idle_pair = suite == IDLE_PAIR or suite in OBSERVED_PAIRS
         super().__init__(stack)
         if self.idle_pair:
-            self.data['background_order_flags'] = cloud_background.settings(profile == 'idle')
+            self.data['background_order_flags'] = cloud_background.settings(profile == 'idle' or suite in OBSERVED_PAIRS)
             self.fetch_times = []
+        if suite in OBSERVED_PAIRS:
+            self.data.update(early_intake=profile == 'early', reuse_created=profile == 'reuse')
 
     def resolve_profile(self):
         return self.arm
@@ -122,12 +167,17 @@ class EventTrial(WalletCapacityCheckout):
         require_mode(self.experiment)
 
     def schedule(self):
-        return [s for s in super().schedule() if s[0] != 'probe' or s[1] in PROBES]
+        return [s for s in super().schedule() if s[0] != 'probe' or s[1] in probe_rates(self.experiment)]
 
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
         if self.idle_pair and service == 'order':
             options.extend(self.data['background_order_flags'])
+        if self.experiment in OBSERVED_PAIRS:
+            if service == 'order':
+                options.append('--mall.order.outbox-reuse-created-ack=' + str(self.data['reuse_created']).lower())
+            if service == 'gateway':
+                options.append('--mall.gateway.payment-priority.early-intake=' + str(self.data['early_intake']).lower())
         return options
 
     def launch(self):
@@ -150,6 +200,22 @@ class EventTrial(WalletCapacityCheckout):
         if self.idle_pair:
             self.fetch_times.append(time.monotonic())
             values.update(cloud_background.counters(payload))
+        if self.experiment in OBSERVED_PAIRS:
+            require(lab.value(payload, 'mall_order_outbox_created_reuse_enabled') == int(self.data['reuse_created']),
+                    'Unexpected created-event protection setting')
+            for key in CREATED_METRICS:
+                values['created_' + key] = counter(payload, 'mall_order_outbox_created_' + key)
+        return values
+
+    def observed_gateway_counters(self, payload):
+        values = super().observed_gateway_counters(payload)
+        if self.experiment in OBSERVED_PAIRS:
+            require(lab.value(payload, 'mall_gateway_payment_early_intake_enabled') == int(self.data['early_intake']),
+                    'Unexpected early intake setting')
+            values['early_intake'] = counter(payload, 'mall_gateway_payment_early_intake')
+            for reason in DENIAL_REASONS:
+                values['denial_' + reason] = counter(payload, 'mall_gateway_payment_reserve_denied',
+                                                    f'reason="{reason}"')
         return values
 
     def counters(self):
@@ -166,6 +232,8 @@ class EventTrial(WalletCapacityCheckout):
         for row in self.data['stages']:
             row['sales_links'] = cloud_paths.verify_sales_links(
                 self.sql, row, row['final_counts']['orders'], row['verified_payments'])
+            if self.experiment in OBSERVED_PAIRS:
+                row['delivery_evidence'] = reconcile_delivery(row, self.data['reuse_created'], self.data['early_intake'])
         if self.idle_pair:
             self.phase('order topic isolation check')
             self.data['end_offsets'] = cloud_background.observe_offsets(

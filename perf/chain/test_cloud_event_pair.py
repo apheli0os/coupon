@@ -23,6 +23,43 @@ def sample(enabled):
 
 
 class EventComparisonTest(unittest.TestCase):
+    def test_intake_protection_and_created_delivery_do_not_mix_treatments(self):
+        for suite in pair.OBSERVED_PAIRS:
+            for arm in pair.PROFILES[suite]:
+                t = pair.EventTrial.__new__(pair.EventTrial)
+                t.experiment, t.idle_pair = suite, True
+                t.data = dict(background_order_flags=cloud_background.settings(True),
+                              early_intake=arm == 'early', reuse_created=arm == 'reuse')
+                with patch.object(pair.WalletCapacityCheckout, 'service_options', side_effect=lambda *args: []):
+                    order = t.service_options('order', 'order', 23183)
+                    gateway = t.service_options('gateway', 'gateway', 23180)
+                self.assertEqual(cloud_background.settings(True), order[:-1])
+                self.assertEqual('--mall.order.outbox-reuse-created-ack=' + str(arm == 'reuse').lower(), order[-1])
+                self.assertEqual(['--mall.gateway.payment-priority.early-intake=' + str(arm == 'early').lower()], gateway)
+                self.assertEqual((10, 20, 40) if suite == pair.INTAKE_PAIR else (10, 20), pair.probe_rates(suite))
+
+    def test_reconciles_unique_outcomes_before_reporting_protection_and_reuse(self):
+        row = dict(planned=100, verified_payments=90, final_counts=dict(orders=93),
+                   buyer_outcomes=dict(paid=90, both_unpaid=2, order_only=1, coupon_only=3, neither=4, not_launched=0),
+                   delta=dict(created_sent=98, created_skipped=6, created_acked=93, created_reused=1, early_intake=0),
+                   gateway_evidence=dict(payment_protection=dict(pay_concurrency_rejected=2, intake_shed_total=11)),
+                   settlement_states=dict(ledger=dict(locked=2)))
+        row['delta'].update({'denial_' + key: 0 for key in pair.DENIAL_REASONS})
+        row['delta']['denial_severe_latency'] = 1
+        observed = pair.reconcile_delivery(row, True, False)
+        self.assertEqual(1, observed['reserve_denial']['unattributed'])
+        self.assertEqual((90, 5, 4), (observed['paid'], observed['extra_sends'], observed['mixed_outcomes']))
+        with self.assertRaises(RuntimeError):
+            pair.reconcile_delivery(row, False, False)
+        row['delta'].update(created_reused=0, early_intake=15)
+        self.assertEqual(15, pair.reconcile_delivery(row, False, True)['early_intake'])
+        for change in [dict(created_acked=92), dict(created_sent=92), dict(created_skipped=-1), dict(early_intake=-1),
+                       dict(denial_recent_cut=2), dict(denial_severe_latency=-1)]:
+            with self.assertRaises(RuntimeError):
+                pair.reconcile_delivery(row | dict(delta=row['delta'] | change), False, True)
+        with self.assertRaises(RuntimeError):
+            pair.reconcile_delivery(row | dict(planned=101), False, True)
+
     def test_measure_attaches_writer_mode_before_interpreting_live_counts(self):
         for enabled, idle in [(False, True), (False, False), (True, False)]:
             with self.subTest(enabled=enabled, idle=idle):
