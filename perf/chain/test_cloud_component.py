@@ -67,6 +67,31 @@ class CaptureTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     runner.service_options('order', 'order', port)
 
+    def test_assist_arms_retain_one_or_two_workers_and_verify_actual_promotions(self):
+        for suite, maxima in module.ASSIST_ARMS.items():
+            first = self.simulate(suite)
+            second = self.simulate(suite, first)
+            for index, report in enumerate((first, second)):
+                enabled = maxima[index] == 2
+                self.assertEqual(enabled, report['capture_assist'])
+                self.assertEqual(maxima[index], report['capture_workers'])
+                key = 'assist' if enabled else 'single'
+                self.assertEqual(int(enabled), second['comparison'][key][-1]['assist']['starts'])
+                trial = object.__new__(module.DirectPayment)
+                trial.data = report | dict(buckets=1)
+                trial.lanes = 1
+                with patch.object(module.lab, 'PORTS', module.lab.listener_ports(bool(index))[0]):
+                    flags = trial.service_options('order', 'order', report['order_port'])
+                self.assertIn('--mall.order.payment.capture-assist=' + str(enabled).lower(), flags)
+                self.assertIn('--mall.order.payment.capture-workers=' + str(maxima[index]), flags)
+                last = report['stages'][-1]
+                for invalid in (-1, last['planned'] + 1):
+                    with self.assertRaises(RuntimeError):
+                        module.assist_evidence(last | dict(delta=dict(assist_starts=invalid)), enabled)
+                if enabled:
+                    with self.assertRaises(RuntimeError):
+                        module.assist_evidence(last, False)
+
     def test_payment_submit_modes_change_only_guard_on_identically_observed_orders(self):
         for suite, expected in module.SUBMIT_ARMS.items():
             for second in (False, True):
@@ -310,6 +335,9 @@ class CaptureTest(unittest.TestCase):
                                         capture_batched=size, capture_large_batches=int(size > 0), capture_large_rows=size)
                 row['capture_evidence'] = module.capture_evidence(row, workers, width)
                 row['poll_evidence']['capture'] = row['capture_evidence']
+                if suite in module.ASSIST_ARMS:
+                    row['delta']['assist_starts'] = int(runner.data['capture_assist'] and rate >= 80)
+                    row['poll_evidence']['assist'] = module.assist_evidence(row, runner.data['capture_assist'])
                 if suite in module.SUBMIT_ARMS:
                     scope = runner.data['submit_scope']
                     row['delta'].update(submit_local=0, submit_redis=0)

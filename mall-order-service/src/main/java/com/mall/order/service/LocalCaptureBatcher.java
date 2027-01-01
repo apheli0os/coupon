@@ -67,7 +67,9 @@ final class LocalCaptureBatcher {
     private final Counter guardedRecheck;
     private final boolean sharded;
     private final int workers;
+    private final boolean assist;
     private final long waitMillis;
+    private final Counter assistStarts;
     private final Counter committed;
     private final Counter batched;
     private final Counter largeBatches;
@@ -92,7 +94,8 @@ final class LocalCaptureBatcher {
                 OrderShardRouting.shardGroupedEnabled(environment)
                         ? environment.getProperty("mall.order.payment.guarded-capture-percent", Integer.class, 0) : 0,
                 environment.getProperty("mall.order.payment.guarded-batches", Boolean.class, false),
-                LocalPaymentTransactions.configuredGuardedBatchLimit(environment));
+                LocalPaymentTransactions.configuredGuardedBatchLimit(environment),
+                configuredAssist(environment));
     }
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, MeterRegistry registry, long waitMillis) {
@@ -110,12 +113,12 @@ final class LocalCaptureBatcher {
 
     LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
                         MeterRegistry registry, long waitMillis, int workers, int guardedPercent, boolean guardedBatches) {
-        this(transactions, enabled, sharded, registry, waitMillis, workers, guardedPercent, guardedBatches, BATCH_LIMIT);
+        this(transactions, enabled, sharded, registry, waitMillis, workers, guardedPercent, guardedBatches, BATCH_LIMIT, false);
     }
 
     private LocalCaptureBatcher(LocalPaymentTransactions transactions, boolean enabled, boolean sharded,
                                 MeterRegistry registry, long waitMillis, int workers, int guardedPercent, boolean guardedBatches,
-                                int guardedBatchLimit) {
+                                int guardedBatchLimit, boolean assist) {
         if (workers != 1 && workers != 2) {
             throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         }
@@ -131,10 +134,15 @@ final class LocalCaptureBatcher {
         if (guardedBatches && (!enabled || sharded || guardedPercent != 100)) {
             throw new IllegalArgumentException("Guarded batches require one database, capture batches and 100% guarded capture");
         }
+        if (assist && (!guardedBatches || sharded || workers != 2)) {
+            throw new IllegalArgumentException("Payment capture assist requires single-database guarded batches and two capture workers");
+        }
         this.guardedBatches = guardedBatches;
         this.guardedBatchLimit = guardedBatchLimit;
+        this.assist = assist;
         registry.gauge(METRIC + "guarded.batch.limit", this, batcher -> batcher.guardedBatchLimit);
         registry.gauge(METRIC + "guarded.batches.enabled", this, batcher -> batcher.guardedBatches ? 1 : 0);
+        registry.gauge(METRIC + "assist.enabled", this, batcher -> batcher.assist ? 1 : 0);
         this.guardedPercent = guardedPercent;
         registry.gauge(METRIC + "guarded.percent", this, batcher -> batcher.guardedPercent);
         guardedDuration = registry.timer(METRIC + "single.duration", "strategy", "guarded");
@@ -146,6 +154,7 @@ final class LocalCaptureBatcher {
         registry.gauge(METRIC + "enabled", this, batcher -> batcher.enabled ? 1.0 : 0.0);
         registry.gauge(METRIC + "workers", this, batcher -> batcher.workers);
         registry.gauge(METRIC + "shard_grouped", this, batcher -> batcher.enabled && batcher.sharded ? 1.0 : 0.0);
+        assistStarts = registry.counter(METRIC + "assist.starts");
         committed = registry.counter(METRIC + "batches");
         batched = registry.counter(METRIC + "batched");
         largeBatches = registry.counter(METRIC + "large.batches");
@@ -169,6 +178,17 @@ final class LocalCaptureBatcher {
             case "2" -> 2;
             default -> throw new IllegalArgumentException("mall.order.payment.capture-workers must be 1 or 2");
         };
+    }
+
+    private static boolean configuredAssist(Environment environment) {
+        String value = environment.getProperty("mall.order.payment.capture-assist", "false");
+        if ("false".equalsIgnoreCase(value)) {
+            return false;
+        }
+        if ("true".equalsIgnoreCase(value)) {
+            return true;
+        }
+        throw new IllegalArgumentException("mall.order.payment.capture-assist must be true or false");
     }
 
     void capture(long userId, String orderId) {
@@ -253,7 +273,8 @@ final class LocalCaptureBatcher {
 
     private synchronized Turn enqueue(Ticket ticket) {
         Lane lane = lanes.computeIfAbsent(ticket.shard, ignored -> new Lane());
-        if (lane.activeWorkers < workers) {
+        int immediateWorkers = assist ? 1 : workers;
+        if (lane.activeWorkers < immediateWorkers) {
             lane.activeWorkers++;
             return Turn.LEAD;
         }
@@ -262,7 +283,29 @@ final class LocalCaptureBatcher {
             return Turn.SINGLE;
         }
         lane.waiting.addLast(ticket);
+        if (assist && lane.activeWorkers == 1 && hasFullDeferredPrefix(lane)) {
+            Ticket promoted = lane.waiting.removeFirst();
+            lane.activeWorkers++;
+            count(assistStarts, 1);
+            promoted.turn.complete(Turn.LEAD);
+        }
         return null;
+    }
+
+    private boolean hasFullDeferredPrefix(Lane lane) {
+        if (lane.waiting.size() < guardedBatchLimit) {
+            return false;
+        }
+        int count = 0;
+        for (Ticket waiting : lane.waiting) {
+            if (waiting.mode != Mode.DEFERRED) {
+                return false;
+            }
+            if (++count == guardedBatchLimit) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Turn await(Ticket ticket) {
@@ -374,6 +417,10 @@ final class LocalCaptureBatcher {
     private synchronized void handoff(ShardKey shard) {
         Lane lane = lanes.get(shard);
         if (lane == null) {
+            return;
+        }
+        if (assist && lane.activeWorkers > 1 && !hasFullDeferredPrefix(lane)) {
+            lane.activeWorkers--;
             return;
         }
         Ticket next = lane.waiting.pollFirst();
