@@ -727,3 +727,54 @@ class CloudCheckoutTest(unittest.TestCase):
         self.assertEqual(3, counts['seckill-buy_priority_shed'])
         self.assertEqual(1, counts['coupon-claim_priority_shed'])
         self.assertEqual(0, counts['seckill-buy_priority_observed'])
+
+    def test_plain_cost_reconciliation_and_is_plain_row_are_scoped_to_cost_experiment(self):
+        legacy = Runner.__new__(Runner)
+        legacy.data = dict(experiment='component-wallet-p0')
+        self.assertFalse(legacy.is_plain_row(dict(template='1', activity='2')))
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            legacy.is_plain_row(dict(cost_case='plain'))
+        bare = Runner.__new__(Runner)
+        self.assertFalse(bare.is_plain_row(dict(template='1', activity='2')))
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            bare.is_plain_row(dict(cost_case='plain'))
+        cost_runner = Runner.__new__(Runner)
+        cost_runner.lanes = 4
+        cost_runner.data = dict(experiment='component-wallet-cost')
+        self.assertTrue(cost_runner.is_plain_row(dict(cost_case='plain')))
+        self.assertFalse(cost_runner.is_plain_row(dict(cost_case='held')))
+        self.assertFalse(cost_runner.is_plain_row(dict(cost_case='live')))
+        with self.assertRaises(RuntimeError):
+            cost_runner.is_plain_row(dict(cost_case='unknown'))
+        queries = []
+        cost_runner.sql = lambda q: (queries.append(q), '')[1]
+        cost_runner.verified_payments(dict(activity='13', template='12', cost_case='plain'))
+        self.assertIn('o.coupon_id IS NULL', queries[0])
+        self.assertIn('o.pay_amount=1.00', queries[0])
+        self.assertIn('o.discount_amount=0', queries[0])
+        self.assertNotIn('user_coupon', queries[0])
+        self.assertNotIn('coupon_settlement', queries[0])
+
+        receipts = [(i, i + 100, '0', (5 + i % 4) % 8, i, '1:1:1') for i in range(4)]
+        found = [tuple(map(str, r)) for r in receipts]
+        self.assertTrue(match_receipts(found, receipts, 4, 0, 4, plain=True))
+        self.assertFalse(match_receipts(found, receipts, 4, 0, 4, plain=False))
+        self.assertFalse(match_receipts([(*found[0][:2], '99', *found[0][3:]), *found[1:]], receipts, 4, 0, 4, plain=True))
+
+        empty = settlement_summary('')
+        self.assertTrue(settlement_matches(empty, dict(settlements=0, wallet=0), 4, plain=True))
+        self.assertFalse(settlement_matches(empty, dict(settlements=1, wallet=0), 4, plain=True))
+        self.assertFalse(settlement_matches(empty, dict(settlements=0, wallet=1), 4, plain=True))
+
+        row = dict(kind='probe', paid=1, captured=1, planned=2, first=0,
+                   final_counts=dict(charges=2, postings=2, orders=2))
+        self.assertTrue(reconcile_postings(row, found[:2], receipts[:1], plain=True))
+        self.assertEqual(
+            [[1, '101', '0']],
+            recovery_identities(row, found[:2], receipts[:1], [[1, '101', '0']], plain=True),
+        )
+        with self.assertRaisesRegex(RuntimeError, 'placeholder'):
+            recovery_identities(row, found[:2], receipts[:1], [[1, '101', '901']], plain=True)
+        with self.assertRaises(RuntimeError):
+            cost_runner.data['experiment'] = 'component-wallet-p0'
+            cost_runner.run_driver(510000000, 1, 1, setup_payload='{}')

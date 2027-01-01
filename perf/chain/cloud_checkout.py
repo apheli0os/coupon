@@ -962,6 +962,17 @@ class Runner:
                     CHECKOUT_FOCUSED_QUOTE=str(self.data['focused_quote']).lower(),
                     CHECKOUT_CAPTURE_PERCENT=str(self.data['guarded_capture_percent']))
 
+    def driver_environment_for(self, row=None):
+        return self.driver_environment()
+
+    def is_plain_row(self, row):
+        case = row.get('cost_case')
+        if getattr(self, 'data', {}).get('experiment') != 'component-wallet-cost':
+            require(case is None, 'Cost case is only valid for component-wallet-cost')
+            return False
+        require(case in ('plain', 'held', 'live'), 'Unexpected cost case')
+        return case == 'plain'
+
     def driver_command(self, first, rate, seconds, step):
         return ['taskset', '-c', self.client, 'node', 'perf/chain/cloud-checkout.cjs', str(first), str(rate),
                 str(seconds), step]
@@ -1040,12 +1051,18 @@ class Runner:
         lag = value(gauge, 'mall_gateway_adaptive_kafka_lag')
         return lag, sample_routes(gauge, elapsed) if elapsed is not None else None
 
-    def run_driver(self, first, rate, seconds, prepared=None):
+    def run_driver(self, first, rate, seconds, prepared=None, setup_payload=None):
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as payload:
+            require(prepared is None or setup_payload is None, 'Cannot mix bound payment preparation with journey setup')
+            require(setup_payload is None or getattr(self, 'data', {}).get('experiment') == 'component-wallet-cost',
+                    'Setup payload is only valid for component-wallet-cost')
             scope = 'bound-payment' if prepared is not None else 'journey'
             cmd = self.driver_command(first, rate, seconds, scope)
             if prepared is not None:
                 payload.write(json.dumps(prepared).encode())
+                payload.seek(0)
+            elif setup_payload is not None:
+                payload.write(setup_payload.encode('utf8'))
                 payload.seek(0)
             if self.measure_stages:
                 sql_before = profile.statement_snapshot(self.sql)
@@ -1106,8 +1123,13 @@ class Runner:
             result['timers'] = {app: profile.timer_delta(timer_before[app], timer_after[app]) for app in self.ports}
             result['sql_statements'] = profile.statement_delta(sql_before, profile.statement_snapshot(self.sql))
         result['host_cpu'] = profile.cpu_breakdown(ticks, end_ticks)
-        result['mean_service_cores'] = {k: round((t - service_start[k]) / os.sysconf('SC_CLK_TCK') / elapsed, 3)
+        clk = os.sysconf('SC_CLK_TCK')
+        result['mean_service_cores'] = {k: round((t - service_start[k]) / clk / elapsed, 3)
                                         for k, t in end_services.items()}
+        if self.data.get('experiment') == 'component-wallet-cost':
+            result['service_cpu_ms'] = {k: 1000 * (t - service_start[k]) / clk
+                                        for k, t in end_services.items()}
+            result['measured_seconds'] = elapsed
         result['observed_compiler_cpu_ms'] = {}
         for service, app in self.apps.items():
             current = end_compilers[service]
@@ -1144,11 +1166,14 @@ class Runner:
 
     def audit(self, row, receipts):
         lanes, total = self.lanes, row['planned']
+        plain = self.is_plain_row(row)
         expected = dict.fromkeys(('orders','charges','postings','issues','wallet','settlements','records',
                                   'sold','stock','received','quota','contributions'), total)
         expected.update(closed=2, quarantine=0)
         if self.redis_issuance:
             expected.update(issues=0, received=0)
+        if plain:
+            expected.update(wallet=0, settlements=0, issues=0, received=0)
         deadline = time.monotonic() + 35
         while True:
             counts = self.accounting(row)
@@ -1160,12 +1185,30 @@ class Runner:
             time.sleep(1)
         found = self.verified_payments(row)
         row['matched_receipts'] = len(found)
-        if not match_receipts(found, receipts, total, row['first'], lanes):
+        if not match_receipts(found, receipts, total, row['first'], lanes, plain=plain):
             return False
         return self.inventory(row, receipts)
 
     def verified_payments(self, row):
         act, tpl, lanes = row['activity'], row['template'], self.lanes
+        if self.is_plain_row(row):
+            matches = self.sql(f"""
+                SELECT o.user_id,o.order_id,'0',r.kafka_partition,r.kafka_offset,
+                       CONCAT(r.admission_epoch,':',r.allocation_slot,':',r.allocation_version)
+                FROM mall_order.seckill_order o
+                JOIN mall_order.local_channel_charge c ON c.user_id=o.user_id AND c.order_id=o.order_id
+                JOIN mall_order.order_payment_ledger l ON l.user_id=o.user_id AND l.order_id=o.order_id
+                JOIN mall_order.seckill_kafka_durable_record r ON r.user_id=o.user_id AND r.order_id=o.order_id
+                WHERE o.activity_id={act} AND r.activity_id=o.activity_id AND r.state='CREATED'
+                  AND r.request_key=CONCAT('checkout-',{tpl},'-',o.user_id)
+                  AND MOD(o.user_id,{lanes})=MOD(r.allocation_slot-1,{lanes}) AND MOD(o.user_id,{lanes})=MOD(r.stock_bucket,{lanes})
+                  AND o.coupon_id IS NULL AND o.status=1 AND o.stock_bucket=-3 AND o.event_flags=0
+                  AND o.total_amount=1 AND o.pay_amount=1.00 AND o.discount_amount=0
+                  AND c.captured_amount=o.pay_amount AND l.captured_amount=o.pay_amount
+                  AND c.next_attempt IS NULL AND c.refunded_at IS NULL AND l.refunded_at IS NULL AND l.refunded_amount=0
+                  AND l.state='PAID' AND l.reason='SETTLED' AND l.paid_at=c.captured_at AND o.pay_time=c.captured_at
+            """)
+            return [tuple(s.split('\t')) for s in matches.splitlines()]
         issue = "JOIN mall_coupon.coupon_claim_issue i ON i.claim_id=w.id AND i.user_id=o.user_id AND i.template_id=w.template_id"
         key = "i.request_key"
         delivered = "i.delivered_at IS NOT NULL"
@@ -1259,21 +1302,22 @@ class Runner:
                 and final['received'] == final['issues'] == (0 if self.redis_issuance else final['wallet'])
                 and final['quarantine'] == row['delta']['quarantined'] == row['delta']['invalid'] == 0):
             return False
+        plain = self.is_plain_row(row)
         matched = self.verified_payments(row)
         row['verified_payments'] = len(matched)
         row['settlement_states'] = self.settlement_states(row['template'])
-        if not settlement_matches(row['settlement_states'], final, len(matched)):
+        if not settlement_matches(row['settlement_states'], final, len(matched), plain=plain):
             return False
         receipts = self.expected_receipts[act]
-        if not reconcile_postings(row, matched, receipts):
+        if not reconcile_postings(row, matched, receipts, plain=plain):
             return False
         if row['audit_passed'] and final != row['audit']:
             return False
         if 'recovery' not in row:
-            checks = recovery_identities(row, matched, receipts, self.unconfirmed[act])
+            checks = recovery_identities(row, matched, receipts, self.unconfirmed[act], plain=plain)
             if checks:
                 result = json.loads(execute(self.driver_command(row['first'], 1, 1, 'recover'),
-                                            self.driver_environment(), data=json.dumps(checks), timeout=45))
+                                            self.driver_environment_for(row), data=json.dumps(checks), timeout=45))
                 require(result == dict(confirmed=len(checks), reads=2 * len(checks)), 'Incomplete payment recovery')
                 row['recovery'] = dict(result, replay=row['kind'] == 'single')
         return True
@@ -1327,10 +1371,16 @@ class Runner:
         if self.data['workload'] == 'replica':
             row['replicas'] = {member: {k: delta[member + '_' + k] for k in ('captures', 'postings')}
                                for member in order_members(self.apps)}
+        cost_experiment = self.data.get('experiment') == 'component-wallet-cost'
+        if not cost_experiment:
+            require(row.get('cost_case') is None, 'Cost case is only valid for component-wallet-cost')
         if self.data['await_delivery'] and payment_only:
             require(self.data['workload'] == 'bound-capture'
                     and not any(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')),
                     'Coupon delivery leaked into payment window')
+        elif self.data['await_delivery'] and cost_experiment and row.get('cost_case') in ('plain', 'held'):
+            require(not any(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')),
+                    'Coupon delivery leaked into non-live cost window')
         elif self.data['await_delivery'] and row['paid'] == row['planned']:
             require(sum(delta['delivery_' + k] for k in ('direct', 'notified', 'timeout')) == row['paid'],
                     'Delivery waits do not match paid buyers')
@@ -1716,7 +1766,7 @@ def probe_plan(mode):
     return [('probe', n, 30) for n in RATES]
 
 
-def recovery_identities(row, matched, receipts, unconfirmed):
+def recovery_identities(row, matched, receipts, unconfirmed, plain=False):
     client = {tuple(map(str, record)) for record in receipts}
     late = set(matched) - client
     require(all(isinstance(attempt, list) and len(attempt) in (3, 4)
@@ -1725,9 +1775,14 @@ def recovery_identities(row, matched, receipts, unconfirmed):
     known = {tuple(map(str, attempt[:3])) for attempt in unconfirmed}
     captured = {tuple(map(str, attempt[:3])) for attempt in unconfirmed if len(attempt) == 4}
     posted = {record[:3] for record in late}
+    unique_fields = (0, 1) if plain else range(3)
+    require(not plain or (all(record[2] == '0' for record in client)
+                          and all(identity[2] == '0' for identity in known)
+                          and all(record[2] == '0' for record in posted)),
+            'Plain checkout recovery requires placeholder coupon zero')
     require(len(known) == len(unconfirmed) and posted <= known
-            and all(len({identity[k] for identity in known}) == len(known) for k in range(3))
-            and not any({record[k] for record in client} & {identity[k] for identity in known} for k in range(3)),
+            and all(len({identity[k] for identity in known}) == len(known) for k in unique_fields)
+            and not any({record[k] for record in client} & {identity[k] for identity in known} for k in unique_fields),
             'Posted payment lacks a matching client attempt')
     require(captured <= posted and len(captured) == row.get('captured', row['paid']) - row['paid'],
             'Captured receipt lacks the same posted order')
@@ -1753,20 +1808,26 @@ def settlement_summary(data):
     return summary
 
 
-def settlement_matches(summary, final, verified):
+def settlement_matches(summary, final, verified, plain=False):
     ledger, wallet = summary['ledger'], summary['wallet']
+    if plain:
+        return (not summary['invalid_links'] and final['settlements'] == 0 and final['wallet'] == 0
+                and sum(ledger.values()) == 0 and sum(wallet.values()) == 0)
     return (not summary['invalid_links'] and sum(ledger.values()) == final['settlements']
             and sum(wallet.values()) == final['wallet'] and ledger['locked'] == wallet['locked']
             and ledger['settled'] == wallet['used'] == verified)
 
 
-def reconcile_postings(row, matched, receipts):
+def reconcile_postings(row, matched, receipts, plain=False):
     final = row['final_counts']
     expected = {tuple(map(str, record)) for record in receipts}
+    unique_fields = (0, 1) if plain else (0, 1, 2)
+    coupon_ok = all(v[2] == '0' for v in matched) if plain else True
     if not (len(expected) == len(receipts) == row['paid'] <= row['captured'] <= len(matched)
             and len(matched) == final['charges'] == final['postings'] <= final['orders']
             and len(set(matched)) == len(matched) and expected.issubset(set(matched))
-            and all(len({v[i] for v in matched}) == len(matched) for i in (0, 1, 2))
+            and all(len({v[i] for v in matched}) == len(matched) for i in unique_fields)
+            and coupon_ok
             and all(row['first'] <= int(v[0]) < row['first'] + row['planned'] for v in matched)):
         return False
     row['posted_without_client_confirmation'] = len(matched) - row['paid']
@@ -1783,11 +1844,14 @@ def eligible(row):
             and row['steady']['effective_inflight'] is not None)
 
 
-def match_receipts(found, receipts, total, first, lanes):
+def match_receipts(found, receipts, total, first, lanes, plain=False):
     expected = {tuple(map(str, row)) for row in receipts}
+    unique_fields = (1,) if plain else (1, 2)
+    coupon_ok = all(r[2] == '0' for r in found) if plain else True
     return (len(found) == len(expected) == len(receipts) == total and set(found) == expected
             and {int(r[0]) for r in found} == set(range(first, first + total))
-            and all(len({r[i] for r in found}) == total for i in (1, 2))
+            and all(len({r[i] for r in found}) == total for i in unique_fields)
+            and coupon_ok
             and len({(r[3], r[4]) for r in found}) == total
             and len({int(r[3]) for r in found}) == min(lanes, total)
             and len({(int(r[3]) - int(r[0]) % lanes) % 8 for r in found}) == 1)
@@ -1894,8 +1958,9 @@ def publish_summary(data):
                 reserve_cell = str(prot.get('payment_reserve_used_delta'))
             else:
                 reserve_cell = 'n/a'
+            stage_label = f"{stage['kind']} {stage['cost_case']} {stage['rate']}" if stage.get('cost_case') else f"{stage['kind']} {stage['rate']}"
             lines.append(
-                f"| {stage['kind']} {stage['rate']} | {observed_parts} | {part.get('verified_records', 'n/a')} | "
+                f"| {stage_label} | {observed_parts} | {part.get('verified_records', 'n/a')} | "
                 f"{rej.get('seckill-buy', {}).get('concurrency', 'n/a')} | "
                 f"{rej.get('seckill-buy', {}).get('backlog', 'n/a')} | "
                 f"{sat.get('seckill-buy_activity', 'n/a')} | "
@@ -1908,8 +1973,26 @@ def publish_summary(data):
                 f"{blocks.get('sales_overdue', 'n/a')} | "
                 f"{order_sig} | {coupon_sig} |"
             )
-        if data.get('experiment') == 'component-wallet-p0':
+        if data.get('experiment') in ('component-wallet-p0', 'component-wallet-cost'):
             lines.append('Reserve used reports the per-stage delta of mall_gateway_payment_reserve_used_total; 0 means not triggered and missing means unreported.')
+    if data.get('cost_comparison'):
+        lines += ['', '### Cost comparison (plain vs held vs live)', '',
+                  '| Tier | Case | Paid/Planned | Eligible | Cost Complete | Complete Tier | Paid TPS | HTTP QPS | Checkout P99 ms | Service CPU ms (gw/cp/sk/or) |',
+                  '| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- |']
+        for tier in data['cost_comparison']:
+            for case, item in tier['cases'].items():
+                cpu = item.get('service_cpu_ms') or {}
+                cpu_str = '/'.join(
+                    f"{cpu[s]:.1f}" if isinstance(cpu.get(s), (int, float)) else 'n/a'
+                    for s in ('gateway', 'coupon', 'seckill', 'order'))
+                lines.append(
+                    f"| {tier['rate']}/s x {tier['seconds']}s | {case} | {item['paid']}/{item['planned']} | "
+                    f"{item['eligible']} | {item.get('cost_evidence_complete', False)} | {tier.get('complete_tier', False)} | "
+                    f"{item.get('paid_tps', 'n/a')} | {item.get('http_qps', 'n/a')} | "
+                    f"{item.get('p99_ms', 'n/a')} | {cpu_str} |"
+                )
+        if 'highest_observed_input' in data:
+            lines.append(f"Highest observed tier {data['highest_observed_input']}.")
     if 'highest_clean_input' in data:
         lines += ['', f"Highest qualified input {data['highest_clean_input']}. "
                   f"Repeated at both durations {data.get('highest_repeated_input') or 'none'}. "

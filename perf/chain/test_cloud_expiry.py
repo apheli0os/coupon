@@ -76,3 +76,32 @@ class UnpaidRecoveryTest(unittest.TestCase):
         self.row['verified_payments'] = 4
         expiry.observe_returns(self.runner)
         self.runner.sql.assert_not_called()
+
+    def test_plain_cost_expiry_is_scoped_to_cost_experiment_and_checks_zero_coupon_returns(self):
+        plain_row = cohort()
+        plain_row['cost_case'] = 'plain'
+        plain_row['final_counts'].update(wallet=0, issues=0, received=0, settlements=0)
+        plain_row['settlement_states'] = dict(
+            ledger=dict(locked=0, settled=0, cancelled=0, refunded=0),
+            wallet=dict(locked=0, used=0, unused=0, expired=0),
+            invalid_links=0,
+        )
+        counts = dict(plain_row['final_counts'], sold=2, contributions=2)
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            expiry.completed_returns(plain_row, counts, plain_row['settlement_states'], 2, 3, 0)
+        self.assertTrue(expiry.completed_returns(
+            plain_row, counts, plain_row['settlement_states'], 2, 3, 0, allow_plain=True))
+        self.assertFalse(expiry.completed_returns(
+            plain_row, dict(counts, wallet=1), plain_row['settlement_states'], 2, 3, 0, allow_plain=True))
+        self.runner.data = dict(experiment='component-wallet-p0', stages=[plain_row])
+        with self.assertRaisesRegex(RuntimeError, 'component-wallet-cost'):
+            expiry.observe_returns(self.runner)
+        self.runner.data = dict(experiment='component-wallet-cost', stages=[plain_row], passed=True, measurement_valid=True)
+        self.runner.accounting.return_value = counts
+        self.runner.settlement_states.return_value = plain_row['settlement_states']
+        self.runner.sql.side_effect = ['0', '', '2 3', '']
+        expiry.observe_returns(self.runner)
+        self.assertTrue(plain_row['unpaid_recovery']['complete'])
+        self.assertEqual((2, 3, 0), (plain_row['unpaid_recovery']['returned'],
+                                     plain_row['unpaid_recovery']['available'],
+                                     plain_row['unpaid_recovery']['unlocked']))

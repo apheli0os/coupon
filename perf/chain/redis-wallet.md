@@ -155,10 +155,13 @@ Lua 只给本次首次分配的返回值加 `NEW:` 前缀，Redis 存储的原�
 | `component-recovery` | 已扣款但待入账的消息恢复 | 比较每轮处理 1 页与 4 页，并执行中断后入账验证 |
 | `component-wallet-trade` | 带网关领取新券、抢购、试算、绑券、支付、查询商户结果 | 逐单核对扣款、入账、核销、活动关闭和剩余商品。未付订单等到自然超时后再核验库存释放和解锁 |
 | `component-wallet-p0` | 同提交四组并行独立托管矩阵：旧策略 1 分区对照与 P0 新策略 1、4、8 分区受保护新券交易阶梯 | 复用 `redis-kafka-durable` 路由、同持久化与同阶梯，核验订单与秒杀实际分区数、消费组分配、每条订单回执分区归属、网关拒绝分类、支付保护、通知、到账及未付自然到期返库 |
+| `component-wallet-cost` | 同机单作业 4 分区 P0 栈三组交易成本对照：`plain`、`held`、`live` | 采样前经 `cost-setup` 预建场并在内存通过 stdin 传入驱动，`plain` 按原价 1.00 无券与 `'0'` 占位核账，`held` 计时前真实领券到账且计时不含领券，`live` 保持并行领券下单；完整档同时要求业务 `eligible` 与 `cost_evidence.complete` |
 
 带保护阶梯先做单笔和每秒 5 人的预热，再从每秒 10 人起倍增，每档 30 秒，最多每秒 320 人、512 人在途。首个不可持续档停发，按原键补查的成交单独记录。只有付款、商户入账、核销、库存和客户端回执均通过校验的完整档位才可用于报告。单机多进程和同机三副本不能证明跨主机容灾。
 
 `component-wallet-p0` 仅以手动工作流触发，矩阵并行度为 4，单组超时 35 分钟，不改动默认分区配置，原有 `component-wallet-trade` 继续作为单分区旧策略入口独立可用。对照组保持 `--mall.gateway.payment-priority.mode=off` 与 `--mall.gateway.adaptive.kafka.sales-policy=enforce`，不传 `CHECKOUT_FAST_ORDER_RECHECK`；1、4、8 分区实验组启用 `--mall.gateway.payment-priority.mode=enforce`、`--mall.gateway.adaptive.kafka.sales-policy=observe` 并向驱动显式传入 `CHECKOUT_FAST_ORDER_RECHECK=true`。四组均在网关、订单、秒杀和券服务保持同等扣款并发硬上限、订单积压保护、单活动隔离与持久化。每档单独核验 `mall_order_kafka_durable_activity_partitions`、`mall_seckill_kafka_durable_activity_partitions`、消费组分区分配与 `seckill_kafka_durable_record` 的 Kafka 分区、槽位和库存桶归属，并记录网关各路由拒绝分类、订单与销量积压观测、`mall_gateway_payment_reserve_used_total` 测前测后差值（缺失时明确标注为 `missing`，差值为 0 仅表示未触发而不计作保护已触发）、发券/建单/入账通知以及未付订单自然到期后的返库与买家结果核账。
+
+`component-wallet-cost` 在单个标准 `ubuntu-latest` 托管作业内共享同一 4 分区 P0 栈（启用全部 P0 开关以及 `--mall.gateway.payment-observation.enabled=true` 和 `--mall.order.checkout-observation.enabled=true`，超时 35 分钟），依次执行三组单笔校验与 `5/s × 4s` 预热，再在 `10/s × 20s` 正序（`plain`、`held`、`live`）及满足洁净与非饱和条件时的 `20/s × 20s` 逆序（`live`、`held`、`plain`）下做同机对照。每组每档使用互不相交的买家、模板与活动；计时前由 `cost-setup` 建空 Redis A 模板与商品活动（`held` 经网关真实领券并排空等待全部到账），stdout JSON 仅驻留内存并原样经 stdin 传给 `journey`，不写入工件。`plain` 严格限定仅在 `component-wallet-cost` 内生效，按原价 1.00、零核销、零用户券与占位 `'0'` 核对支付、回放与未付到期返库；每档额外记录各 JVM 精确 CPU 毫秒 `service_cpu_ms`、`measured_seconds` 以及由 `checkout_cost_evidence(row)` 汇总的网关与订单分段成本。`cost_comparison` 的完整档同时校验业务 `eligible` 与 `cost_evidence.complete`，遇到拒绝、积压或业务核 CPU 饱和时停止升档，同时保留最高档观测、到期返库与买家结果证据。
 
 带券阶梯用独立的每轮临时报价密钥，只提供给秒杀和券服务。密钥不进入驱动或报告。启用订单首次等候、指定券试算、锁券合并读取、限额合并检查和商户合批。支付前仍按原订单、买家、券号和实付金额校验。Redis 使用 AOF always，独立建单实验使用 AOF everysec，二者不可直接相除计算收益。
 

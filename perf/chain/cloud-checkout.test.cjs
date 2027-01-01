@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordIntakeDecision, failedResponse, emptyOrderResponse, orderRetryDelay, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, setup, readDuringWithdrawal } = require('./cloud-checkout.cjs');
+const { drive, costCaseForRun, validateCostCohort, setupCostCohort, assertPaidLedger, checkPageOrder, recordIntakeDecision, failedResponse, emptyOrderResponse, orderRetryDelay, retrySummary, retryTrace, quoteRequest, readinessSplit, pathPort, countResultFailure, deliveryPlan, gracePolicy, graceTrials, graceSummary, waitPolicy, readinessTrials, readinessSummary, creationTrials, creationSummary, recoverPayments, openPage, readPagePayment, readPolicy, postingTrials, postingSummary, pay, claim, claimDelay, buy, distribution, payBound, validateCohort, stageShares, captureStrategy, captureGroups, validPlan, redisIssuanceForSmoke, setup, readDuringWithdrawal } = require('./cloud-checkout.cjs');
 
 const redisSmokeEnv = {
   CHECKOUT_REDIS_ISSUANCE: 'true', GITHUB_ACTIONS: 'true', RUNNER_OS: 'Linux', RUNNER_ENVIRONMENT: 'github-hosted',
@@ -850,4 +850,347 @@ test('explicit fast order recheck reuses awaitCreation once with bounded jitter 
     assert.ok(fast >= 100 && fast < 250);
     assert.ok(second >= 2000 && second < 2500);
   }
+});
+
+test('component-wallet-cost strictly enforces suite, case, step, and 400-buyer schedule boundaries', () => {
+  const costEnv = { ...redisSmokeEnv, SUITE: 'component-wallet-cost', CHECKOUT_COST_CASE: 'plain' };
+  for (const costCase of ['plain', 'held', 'live']) {
+    const env = { ...costEnv, CHECKOUT_COST_CASE: costCase };
+    for (const step of ['cost-setup', 'journey']) {
+      for (const [rate, seconds] of [[1, 1], [5, 4], [10, 20], [20, 20]]) {
+        assert.equal(validPlan(510000000, rate, seconds, false, step), true);
+        assert.equal(costCaseForRun(env, step, rate, seconds), costCase);
+        assert.equal(redisIssuanceForSmoke(env, step, rate, seconds), true);
+      }
+      for (const [rate, seconds] of [[5, 20], [1, 4], [10, 4], [20, 4], [40, 20], [20, 30], [10, 30], [1, 20], [5, 30], [320, 30]]) {
+        assert.throws(() => costCaseForRun(env, step, rate, seconds), /invalid_cost_scope/);
+        assert.throws(() => redisIssuanceForSmoke(env, step, rate, seconds), /invalid_redis_issuance_scope/);
+      }
+    }
+    for (const step of ['recover', 'observe']) {
+      assert.equal(costCaseForRun(env, step, 1, 1), costCase);
+      assert.equal(redisIssuanceForSmoke(env, step, 1, 1), false);
+      assert.throws(() => costCaseForRun(env, step, 5, 4), /invalid_cost_scope/);
+      assert.throws(() => redisIssuanceForSmoke(env, step, 5, 4), /invalid_redis_issuance_scope/);
+      assert.throws(() => costCaseForRun(env, step, 10, 20), /invalid_cost_scope/);
+    }
+    for (const step of ['prepare', 'bound-payment']) {
+      for (const [rate, seconds] of [[1, 1], [5, 4], [10, 20]]) {
+        assert.throws(() => costCaseForRun(env, step, rate, seconds), /invalid_cost_scope/);
+        assert.throws(() => redisIssuanceForSmoke(env, step, rate, seconds), /invalid_redis_issuance_scope/);
+      }
+    }
+  }
+  assert.equal(validPlan(510000000, 1, 1, true, 'cost-setup'), false);
+  assert.throws(() => costCaseForRun({ ...costEnv, CHECKOUT_COST_CASE: undefined }, 'journey', 1, 1), /invalid_cost_case/);
+  assert.throws(() => costCaseForRun({ ...costEnv, CHECKOUT_COST_CASE: 'other' }, 'journey', 1, 1), /invalid_cost_case/);
+  for (const change of [{ CHECKOUT_REDIS_ISSUANCE: 'false' }, { CHECKOUT_ROUTE: 'direct' }, { CHECKOUT_ROUTE: 'gateway' },
+    { CHECKOUT_SCALE: 'true' }, { CHECKOUT_SECOND_STACK: 'true' }, { GITHUB_EVENT_NAME: 'pull_request' },
+    { CLAIM_DIRECT: 'true' }, { RUNNER_OS: 'Windows' }, { CHECKOUT_GATEWAY_PORT: '24180' }]) {
+    assert.throws(() => costCaseForRun({ ...costEnv, ...change }, 'journey', 1, 1), /invalid_cost_scope/);
+  }
+  const tradeEnv = { ...redisSmokeEnv, SUITE: 'component-wallet-trade' };
+  for (const legacyEnv of [redisSmokeEnv, tradeEnv]) {
+    assert.equal(redisIssuanceForSmoke(legacyEnv, 'journey', 5, 20), true);
+    assert.throws(() => redisIssuanceForSmoke(legacyEnv, 'journey', 5, 4), /invalid_redis_issuance_scope/);
+  }
+  for (const otherSuite of [{}, redisSmokeEnv, tradeEnv]) {
+    assert.equal(costCaseForRun(otherSuite, 'journey', 5, 20), null);
+    assert.equal(costCaseForRun(otherSuite, 'journey', 5, 4), null);
+    assert.throws(() => costCaseForRun({ ...otherSuite, CHECKOUT_COST_CASE: 'plain' }, 'journey', 5, 20), /invalid_cost_scope/);
+    assert.throws(() => costCaseForRun(otherSuite, 'cost-setup', 1, 1), /invalid_cost_scope/);
+  }
+});
+
+test('cost cohort validation requires empty coupons for plain and live and exact unique buyer mappings for held', () => {
+  assert.deepEqual(validateCostCohort({ template: '10', activity: '20', coupons: {} }, 510000000, 2, 'plain'),
+    { template: '10', activity: '20', coupons: {} });
+  assert.deepEqual(validateCostCohort({ template: '10', activity: '20', coupons: {} }, 510000000, 2, 'live'),
+    { template: '10', activity: '20', coupons: {} });
+  for (const mode of ['plain', 'live']) {
+    assert.throws(() => validateCostCohort({ template: '10', activity: '20', coupons: { '510000000': '88' } }, 510000000, 1, mode),
+      /invalid_cost_cohort/);
+  }
+  const held = validateCostCohort({ template: '10', activity: '20', coupons: { '510000000': '88', '510000001': '89' } },
+    510000000, 2, 'held');
+  assert.equal(held.coupons['510000000'], '88');
+  assert.equal(held.coupons['510000001'], '89');
+  for (const bad of [
+    null,
+    { template: '0', activity: '20', coupons: { '510000000': '88' } },
+    { template: '10', activity: '20', coupons: [] },
+    { template: '10', activity: '20', coupons: {} },
+    { template: '10', activity: '20', coupons: { '510000000': '0', '510000001': '89' } },
+    { template: '10', activity: '20', coupons: { '510000000': 'NONE', '510000001': '89' } },
+    { template: '10', activity: '20', coupons: { '510000000': '88', '510000001': '88' } },
+    { template: '10', activity: '20', coupons: { '510000000': '88', '510000002': '89' } },
+  ]) {
+    assert.throws(() => validateCostCohort(bad, 510000000, 2, 'held'), /invalid_cost_cohort/);
+  }
+});
+
+test('cost-setup creates template first, bounds held pre-claim concurrency before activity, and closes template on failure', async () => {
+  for (const mode of ['plain', 'live']) {
+    const order = [];
+    const cohort = await setupCostCohort(510000000, 5, 20, mode, {
+      setup: async (first, total, seconds, templateOnly, activityOnly, redisIssuance) => {
+        order.push([first, total, seconds, templateOnly, activityOnly, redisIssuance]);
+        return templateOnly ? { template: '701' } : { activity: '801' };
+      },
+      claim: async () => assert.fail('unexpected claim for ' + mode),
+      closeTemplate: async () => assert.fail('unexpected close'),
+    });
+    assert.deepEqual(cohort, { template: '701', activity: '801', coupons: {} });
+    assert.deepEqual(order, [
+      [510000000, 5, 20, true, false, true],
+      [510000000, 5, 20, false, true, false],
+    ]);
+  }
+
+  const events = [];
+  let active = 0;
+  let peak = 0;
+  const heldCohort = await setupCostCohort(510000000, 20, 20, 'held', {
+    setup: async (first, total, seconds, templateOnly, activityOnly, redisIssuance) => {
+      events.push(templateOnly ? 'template' : 'activity');
+      assert.equal(redisIssuance, templateOnly);
+      return templateOnly ? { template: '702' } : { activity: '802' };
+    },
+    credential: user => 'tok-' + user,
+    request: async (token, path, method, key) => {
+      active++;
+      peak = Math.max(peak, active);
+      await new Promise(resolve => setImmediate(resolve));
+      active--;
+      assert.equal(method, 'POST');
+      assert.match(path, /^\/api\/coupon\/claim\/702\/requests\?receiptVersion=2/);
+      const user = Number(token.slice(4));
+      assert.equal(key, 'checkout-702-' + user);
+      const coupon = String(9000 + (user - 510000000));
+      return { claimId: coupon, userCouponId: coupon, state: 'DELIVERED' };
+    },
+    closeTemplate: async () => assert.fail('unexpected close'),
+  });
+  assert.deepEqual(events, ['template', 'activity']);
+  assert.ok(peak > 1 && peak <= 8, 'unexpected concurrency peak: ' + peak);
+  assert.equal(heldCohort.template, '702');
+  assert.equal(heldCohort.activity, '802');
+  assert.equal(Object.keys(heldCohort.coupons).length, 20);
+  assert.equal(heldCohort.coupons['510000000'], '9000');
+  assert.equal(heldCohort.coupons['510000019'], '9019');
+
+  const closedOnClaim = [];
+  await assert.rejects(setupCostCohort(510000000, 4, 20, 'held', {
+    setup: async (_f, _t, _s, templateOnly) => templateOnly ? { template: '703' } : assert.fail('activity created after claim error'),
+    credential: user => 'tok-' + user,
+    request: async token => {
+      if (token === 'tok-510000001') throw new Error('http_503_503');
+      return { claimId: '9100', userCouponId: '9100', state: 'DELIVERED' };
+    },
+    closeTemplate: async (first, tpl) => {
+      closedOnClaim.push([first, tpl]);
+      throw new Error('close_failed');
+    },
+  }), /cost_setup_claim_http_503_503/);
+  assert.deepEqual(closedOnClaim, [[510000000, '703']]);
+
+  const closedOnActivity = [];
+  await assert.rejects(setupCostCohort(510000000, 1, 1, 'plain', {
+    setup: async (_f, _t, _s, templateOnly) => {
+      if (templateOnly) return { template: '704' };
+      throw new Error('create_activity_http_500_500');
+    },
+    closeTemplate: async (first, tpl) => closedOnActivity.push([first, tpl]),
+  }), /create_activity_http_500_500/);
+  assert.deepEqual(closedOnActivity, [[510000000, '704']]);
+});
+
+test('plain payment sends NONE at 1.00, rejects placeholder 0 to server, and validates plain recovery and ledger amounts', async () => {
+  const plainCalls = [];
+  let captured = 0;
+  await payBound(async (label, path, method, key, body) => {
+    plainCalls.push([label, path, method, body]);
+    if (label === 'pay') return { orderId: '11', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' };
+    return { orderId: '11', state: 'PAID', reason: 'SETTLED', paidAt: 'now', refundedAt: null, capturedAmount: '1.00', refundedAmount: '0.00' };
+  }, '11', null, () => captured++, false);
+  assert.equal(captured, 1);
+  assert.deepEqual(plainCalls, [
+    ['pay', '/api/orders/11/pay-confirmed?receiptVersion=2', 'POST', { expectedPayAmount: '1.00', expectedCouponId: 'NONE' }],
+    ['payment_lookup', '/api/orders/11/payment', undefined, undefined],
+  ]);
+
+  await assert.rejects(payBound(async label => {
+    if (label === 'pay') return { orderId: '11', paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' };
+    return { orderId: '11', state: 'PAID', reason: 'SETTLED', paidAt: 'now', refundedAt: null, capturedAmount: '0.90', refundedAmount: '0.00' };
+  }, '11', null, () => {}, false), /ledger/);
+
+  for (const badCoupon of ['0', 'NONE', '', undefined]) {
+    await assert.rejects(payBound(async () => assert.fail('must not call server'), '11', badCoupon, assert.fail, false),
+      /payment_coupon_identity/);
+  }
+
+  const plainOrder = { orderId: '11', userId: '510000000', status: 1, couponId: null, discountAmount: 0, payAmount: 1 };
+  const plainLedger = { orderId: '11', state: 'PAID', reason: 'SETTLED', paidAt: 'now', refundedAt: null, capturedAmount: '1.00', refundedAmount: '0.00' };
+  assert.deepEqual(await recoverPayments(510000000, [[510000000, '11', '0']], (_, path) =>
+    path.endsWith('/payment') ? plainLedger : plainOrder, 'plain'), { confirmed: 1, reads: 2 });
+
+  await assert.rejects(recoverPayments(510000000, [[510000000, '11', '88']], assert.fail, 'plain'), /recovery_identity/);
+  await assert.rejects(recoverPayments(510000000, [[510000000, '11', '0']], assert.fail, 'held'), /recovery_identity/);
+  await assert.rejects(recoverPayments(510000000, [[510000000, '11', '0']], assert.fail, 'live'), /recovery_identity/);
+  await assert.rejects(recoverPayments(510000000, [[510000000, '11', '0']], assert.fail), /recovery_identity/);
+
+  for (const badOrder of [{ couponId: '88' }, { couponId: '0' }, { payAmount: 0.9 }, { discountAmount: 0.1 }, { payAmount: null }]) {
+    await assert.rejects(recoverPayments(510000000, [[510000000, '11', '0']], (_, path) =>
+      path.endsWith('/payment') ? plainLedger : { ...plainOrder, ...badOrder }, 'plain'), /wrong_page_price/);
+  }
+  await assert.rejects(recoverPayments(510000000, [[510000000, '11', '0']], (_, path) =>
+    path.endsWith('/payment') ? { ...plainLedger, capturedAmount: '0.90' } : plainOrder, 'plain'), /ledger/);
+
+  const discountedOrder = { orderId: '12', userId: '510000001', status: 1, couponId: '88', discountAmount: 0.1, payAmount: 0.9 };
+  const discountedLedger = { ...plainLedger, orderId: '12', capturedAmount: '0.90' };
+  for (const mode of ['held', 'live']) {
+    assert.deepEqual(await recoverPayments(510000000, [[510000001, '12', '88']], (_, path) =>
+      path.endsWith('/payment') ? discountedLedger : discountedOrder, mode), { confirmed: 1, reads: 2 });
+    await assert.rejects(recoverPayments(510000000, [[510000001, '12', '88']], (_, path) =>
+      path.endsWith('/payment') ? { ...discountedLedger, capturedAmount: '1.00' } : discountedOrder, mode), /ledger/);
+  }
+
+  let clock = 0;
+  const withdrawal = await readDuringWithdrawal('11', async () => plainLedger, () => clock, async ms => { clock += ms; }, () => {}, 1);
+  assert.equal(withdrawal.seen, 120);
+  await assert.rejects(readDuringWithdrawal('11', async () => ({ ...plainLedger, capturedAmount: '0.90' }),
+    () => 0, async () => {}, assert.fail, 1), /ledger/);
+  assert.doesNotThrow(() => checkPageOrder(plainOrder, '11', 510000000, [1], null));
+  assert.doesNotThrow(() => assertPaidLedger(plainLedger, '11', 1));
+});
+
+test('cost journey runs plain, held, and live without setup calls and isolates pre-claim from timed execution', async t => {
+  const saved = {
+    JWT_SECRET: process.env.JWT_SECRET,
+    SUITE: process.env.SUITE,
+    CHECKOUT_REDIS_ISSUANCE: process.env.CHECKOUT_REDIS_ISSUANCE,
+    CHECKOUT_AWAIT_DELIVERY: process.env.CHECKOUT_AWAIT_DELIVERY,
+    CHECKOUT_AWAIT_POSTING: process.env.CHECKOUT_AWAIT_POSTING,
+    CHECKOUT_FOCUSED_QUOTE: process.env.CHECKOUT_FOCUSED_QUOTE,
+    CHECKOUT_QUOTE_CONTEXT: process.env.CHECKOUT_QUOTE_CONTEXT,
+    CHECKOUT_FAST_ORDER_RECHECK: process.env.CHECKOUT_FAST_ORDER_RECHECK,
+    CHECKOUT_CAPTURE_PERCENT: process.env.CHECKOUT_CAPTURE_PERCENT,
+  };
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+  process.env.JWT_SECRET = require('node:crypto').randomBytes(48).toString('hex');
+  process.env.SUITE = 'component-wallet-cost';
+  process.env.CHECKOUT_REDIS_ISSUANCE = 'true';
+  process.env.CHECKOUT_AWAIT_DELIVERY = 'true';
+  process.env.CHECKOUT_AWAIT_POSTING = 'true';
+  process.env.CHECKOUT_FOCUSED_QUOTE = 'true';
+  process.env.CHECKOUT_QUOTE_CONTEXT = 'true';
+  process.env.CHECKOUT_FAST_ORDER_RECHECK = 'true';
+  process.env.CHECKOUT_CAPTURE_PERCENT = '100';
+
+  const { EventEmitter } = require('node:events');
+  const calls = [];
+  const paidAmounts = new Map();
+  let failLookup = false;
+  t.mock.method(require('node:http'), 'request', ({ path, method, headers }, receive) => {
+    const req = new EventEmitter();
+    req.end = payload => {
+      const body = payload ? JSON.parse(payload) : undefined;
+      const claims = JSON.parse(Buffer.from(headers.Authorization.slice(7).split('.')[1], 'base64url').toString('utf8'));
+      const orderId = String(3000 + (claims.userId % 100));
+      calls.push({ path, method, key: headers['Idempotency-Key'], body, userId: claims.userId });
+      const res = Object.assign(new EventEmitter(), { statusCode: 200, headers: {}, setEncoding() {} });
+      let data;
+      if (path.startsWith('/api/coupon/templates') || path.startsWith('/api/seckill/activities')) {
+        assert.fail('setup leaked into timed journey: ' + path);
+      } else if (path.startsWith('/api/coupon/claim/700/requests')) {
+        data = { claimId: '9001', userCouponId: '9001', state: 'DELIVERED' };
+      } else if (path === '/api/seckill/800/buy?receiptVersion=2') {
+        data = { orderId, state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+          partition: 2, offset: 7, allocationToken: '1:1:1' };
+      } else if (path.startsWith('/api/seckill/result?activityId=800&orderId=' + orderId)) {
+        data = { orderId, quoteContext: 'ctx-' + orderId };
+      } else if (path === '/api/coupon/quote') {
+        data = { availableCoupons: [{ userCouponId: body.userCouponId, payAmount: '0.90', discountAmount: '0.10' }], unavailableCoupons: [] };
+      } else if (path === '/api/orders/' + orderId + '/apply-coupon') {
+        data = { couponId: body.userCouponId, payAmount: '0.90' };
+      } else if (path === '/api/orders/' + orderId + '/pay-confirmed?receiptVersion=2') {
+        paidAmounts.set(orderId, body.expectedPayAmount);
+        data = { orderId, paymentStatus: 'CAPTURED', merchantStatus: 'PENDING' };
+      } else if (path.startsWith('/api/orders/' + orderId + '/payment')) {
+        if (failLookup) {
+          res.statusCode = 500;
+          receive(res);
+          res.emit('data', JSON.stringify({ code: 500, message: 'err' }));
+          res.emit('end');
+          return;
+        }
+        data = { orderId, state: 'PAID', reason: 'SETTLED', paidAt: 'now', refundedAt: null,
+          capturedAmount: paidAmounts.get(orderId), refundedAmount: '0.00' };
+      } else {
+        assert.fail('unexpected path: ' + path);
+      }
+      receive(res);
+      res.emit('data', JSON.stringify({ code: 0, data }));
+      res.emit('end');
+    };
+    return req;
+  });
+
+  const ids = { template: '700', activity: '800' };
+  const [plainResult, heldResult, liveResult] = await Promise.all([
+    drive(510000000, 1, 1, ids, null, { case: 'plain', coupons: {} }),
+    drive(510000010, 1, 1, ids, null, { case: 'held', coupons: { '510000010': '9002' } }),
+    drive(510000020, 1, 1, ids, null, { case: 'live', coupons: {} }),
+  ]);
+
+  assert.equal(plainResult.cost_case, 'plain');
+  assert.equal(plainResult.paid, 1);
+  assert.deepEqual(plainResult.receipts, [[510000000, '3000', '0', 2, '7', '1:1:1']]);
+  assert.equal(plainResult.requests.claim, undefined);
+  assert.equal(plainResult.requests.quote, undefined);
+  assert.equal(plainResult.requests.apply, undefined);
+  assert.equal(plainResult.requests.buy, 1);
+  assert.equal(plainResult.requests.pay, 1);
+  assert.equal(plainResult.journey_ms.mean.quote, 0);
+  assert.equal(plainResult.journey_ms.mean.apply, 0);
+  assert.equal(plainResult.parallel_ready, undefined);
+
+  assert.equal(heldResult.cost_case, 'held');
+  assert.equal(heldResult.paid, 1);
+  assert.deepEqual(heldResult.receipts, [[510000010, '3010', '9002', 2, '7', '1:1:1']]);
+  assert.equal(heldResult.requests.claim, undefined);
+  assert.equal(heldResult.requests.receipt, undefined);
+  assert.equal(heldResult.requests.quote, 1);
+  assert.equal(heldResult.requests.apply, 1);
+  assert.equal(heldResult.requests.pay, 1);
+  assert.equal(heldResult.parallel_ready, undefined);
+
+  assert.equal(liveResult.cost_case, 'live');
+  assert.equal(liveResult.paid, 1);
+  assert.deepEqual(liveResult.receipts, [[510000020, '3020', '9001', 2, '7', '1:1:1']]);
+  assert.equal(liveResult.requests.claim, 1);
+  assert.equal(liveResult.requests.quote, 1);
+  assert.equal(liveResult.requests.apply, 1);
+  assert.equal(liveResult.requests.pay, 1);
+  assert.equal(liveResult.parallel_ready.count, 1);
+
+  const payBodies = calls.filter(c => c.path.includes('/pay-confirmed')).map(c => c.body);
+  assert.ok(payBodies.some(b => b.expectedPayAmount === '1.00' && b.expectedCouponId === 'NONE'));
+  assert.ok(payBodies.some(b => b.expectedPayAmount === '0.90' && b.expectedCouponId === '9002'));
+  assert.ok(payBodies.some(b => b.expectedPayAmount === '0.90' && b.expectedCouponId === '9001'));
+  assert.ok(calls.every(c => c.body?.expectedCouponId !== '0'));
+  assert.ok(calls.filter(c => c.path === '/api/seckill/800/buy?receiptVersion=2')
+    .every(c => /^checkout-700-5100000(?:00|10|20)$/.test(c.key)));
+  assert.ok(calls.filter(c => c.path.startsWith('/api/seckill/result')).every(c => c.path.endsWith('&awaitCreation=true')));
+
+  failLookup = true;
+  const unconfirmedPlain = await drive(510000030, 1, 1, ids, null, { case: 'plain', coupons: {} });
+  assert.equal(unconfirmedPlain.cost_case, 'plain');
+  assert.equal(unconfirmedPlain.paid, 0);
+  assert.deepEqual(unconfirmedPlain.unconfirmed, [[510000030, '3030', '0', 'CAPTURED']]);
 });
