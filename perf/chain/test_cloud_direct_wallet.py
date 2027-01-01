@@ -311,6 +311,8 @@ class DirectWalletTest(unittest.TestCase):
                             ('component-wallet-pool-reverse', ('pool2p', 'intake2p')),
                             ('component-wallet-prime', ('intake2p', 'prime2p')),
                             ('component-wallet-prime-reverse', ('prime2p', 'intake2p')),
+                            ('component-wallet-catchup', ('prime2p', 'catchup2p')),
+                            ('component-wallet-catchup-reverse', ('catchup2p', 'prime2p')),
                             ('component-wallet-grace', ('kafka2p', 'grace2p')),
                             ('component-wallet-grace-reverse', ('grace2p', 'kafka2p')),
                             ('component-wallet-refresh', ('kafka2p', 'refresh2p')),
@@ -325,8 +327,10 @@ class DirectWalletTest(unittest.TestCase):
                 plan = trial.wallet_plan(False, False)
                 fixed = suite in trial.commit_clock.TARGET
                 if fixed:
-                    self.assertEqual((('warmup', 10, 30), ('ready', 100, 15),
-                                      ('probe', 4000, 30), ('steady', 4000, 60)), plan)
+                    expected_fixed = (('warmup', 10, 30), ('ready', 100, 15),
+                                      *(('primer', 1000, 30),) if suite in trial.commit_clock.CATCHUP else (),
+                                      ('probe', 4000, 30), ('steady', 4000, 60))
+                    self.assertEqual(expected_fixed, plan)
                 elif suite in trial.commit_clock.SUITES:
                     self.assertEqual((('warmup', 10, 30), ('ready', 100, 15)), plan[:2])
                     self.assertEqual((('probe', 4000, 30), ('steady', 4000, 60)), plan[6:8])
@@ -349,18 +353,24 @@ class DirectWalletTest(unittest.TestCase):
                     self.assertEqual(4000 if fixed else 10000, runner.data['issuer_target'])
                     self.assertEqual('4000' if fixed else None, env.get('WALLET_FIXED_TARGET'))
                     options = runner.service_options('coupon', 'coupon', trial.lab.PORTS['coupon'])
-                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p'), env.get('WALLET_INTAKE_ONLY') == 'true')
-                    self.assertEqual('1000' if arm == 'prime2p' else None, env.get('WALLET_PRIME'))
+                    self.assertEqual(arm in ('intake2p', 'pool2p', 'prime2p', 'catchup2p'),
+                                     env.get('WALLET_INTAKE_ONLY') == 'true')
+                    self.assertEqual('1000' if arm in ('prime2p', 'catchup2p') else None, env.get('WALLET_PRIME'))
+                    self.assertEqual('bounded' if arm == 'catchup2p' else None, env.get('WALLET_CATCHUP'))
                     if suite in trial.commit_clock.PRIME:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         observed = trial.wallet_plan(False, False, arm)
                         self.assertEqual((*plan[:2], ('primer', 1000, 30), *plan[2:]) if arm == 'prime2p' else plan, observed)
-                    if suite in trial.commit_clock.PRIME or suite in trial.commit_clock.REFRESH:
+                    if suite in trial.commit_clock.CATCHUP:
+                        self.assertEqual('true', env['WALLET_HTTP_TRACE'])
+                        self.assertEqual(plan, trial.wallet_plan(False, False, arm))
+                    if suite in trial.commit_clock.PRIME or suite in trial.commit_clock.CATCHUP or suite in trial.commit_clock.REFRESH:
                         self.assertEqual('true', env['WALLET_HTTP_TRACE'])
                         self.assertIn('--server.tomcat.accesslog.enabled=true', options)
                         options.remove('--server.tomcat.accesslog.directory=' + str(runner.directory))
                     self.assertEqual('1536' if arm == 'pool2p' else None, env.get('WALLET_PRECONNECT'))
-                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p', 'prime2p', 'refresh2p')
+                    queued = arm in ('kafka24', 'kafka2p', 'intake2p', 'listen2p', 'pool2p', 'grace2p',
+                                     'prime2p', 'refresh2p', 'catchup2p')
                     wake = '--mall.coupon.issue.batch-wake-size=' + ('24' if arm == 'redis24' or queued else '8')
                     self.assertIn(wake, options)
                     switch = '--mall.coupon.redis-wallet.kafka=true'
@@ -891,3 +901,47 @@ class DirectWalletTest(unittest.TestCase):
         for invalid in (dict(idle_before=-1), dict(idle_after=True), dict(observed=29)):
             with patch.dict(writes, invalid), self.assertRaisesRegex(RuntimeError, 'Invalid wallet session'):
                 trial.connection_summary(writes, 2)
+
+    @patch.dict(trial.os.environ, GITHUB_SHA='revision', GITHUB_RUN_ID='101', GITHUB_RUN_ATTEMPT='1',
+                GITHUB_EVENT_NAME='workflow_dispatch')
+    def test_catchup_evidence_and_compare_enforce_policy_fields_at_4000_only(self):
+        bounded = dict(policy='bounded', max_batch=125, max_run_ms=4, max_turn_ms=3.5, yields=7)
+        legacy = dict(policy='legacy', max_batch=16, max_run_ms=0, max_turn_ms=1.2, yields=7)
+        boundary = dict(responseTurns=7)
+        trial.verify_catchup(dict(rate=4000, writes=dict(catchup=bounded, boundary=boundary)), 'catchup2p')
+        trial.verify_catchup(dict(rate=4000, writes=dict(catchup=legacy, boundary=boundary)), 'prime2p')
+        for rate in (10, 100, 1000):
+            trial.verify_catchup(dict(rate=rate, writes=dict(boundary=boundary)), 'catchup2p')
+            with self.assertRaises(RuntimeError):
+                trial.verify_catchup(dict(rate=rate, writes=dict(catchup=bounded, boundary=boundary)), 'catchup2p')
+        for arm, sample in (('catchup2p', bounded), ('prime2p', legacy)):
+            for bad_writes in (
+                dict(boundary=boundary),
+                dict(catchup=sample, boundary=dict(responseTurns=6)),
+                dict(catchup=sample, boundary=boundary, exploration={}),
+                dict(catchup=sample | dict(policy='legacy' if arm == 'catchup2p' else 'bounded'), boundary=boundary),
+                dict(catchup=sample | dict(max_batch=16 if arm == 'catchup2p' else 125), boundary=boundary),
+                dict(catchup=sample | dict(max_run_ms=0 if arm == 'catchup2p' else 4), boundary=boundary),
+                dict(catchup=sample | dict(max_turn_ms=-0.1), boundary=boundary),
+                dict(catchup=sample | dict(max_turn_ms=float('nan')), boundary=boundary),
+                dict(catchup=sample | dict(max_turn_ms=True), boundary=boundary),
+                dict(catchup=sample | dict(yields=True), boundary=boundary),
+            ):
+                with self.assertRaises(RuntimeError):
+                    trial.verify_catchup(dict(rate=4000, writes=bad_writes), arm)
+        common = dict.fromkeys(('machine', 'cpu_set', 'processors_per_service', 'java',
+                                'application_compilation_flags', 'durability', 'issuer_heap', 'issuer_redo_bytes',
+                                'issuer_codec', 'issue_fetch_min_bytes', 'issuer_bound_producer_ms',
+                                'revocation_wait_us', 'reconcile_initial_ms', 'partitions', 'issue_workers',
+                                'coupon_pool', 'snapshot_mode', 'wallet_arm', 'ledger_arm', 'preflight_mode'))
+        common.update(single_host='same-host', revision='revision', run_id='101', run_attempt='1',
+                      passed=True, receipt_clock='pending_only', stages=[])
+        for reverse, suite in enumerate(trial.commit_clock.CATCHUP):
+            order = ('catchup2p', 'prime2p') if reverse else ('prime2p', 'catchup2p')
+            arms_data = [dict(common, arm=arm, second_stack=bool(idx)) for idx, arm in enumerate(order)]
+            with patch.dict(trial.os.environ, SUITE=suite), patch.object(trial, 'verify_arm'):
+                report = trial.compare(arms_data)
+            self.assertEqual(list(order), report['order'])
+            self.assertEqual({'prime2p': 'pending_only', 'catchup2p': 'pending_only'}, report['rate_clocks'])
+            self.assertEqual({'prime2p': True, 'catchup2p': True}, report['target_qualified'])
+            self.assertTrue(report['passed'])

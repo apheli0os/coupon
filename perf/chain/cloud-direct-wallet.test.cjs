@@ -1214,3 +1214,60 @@ test('HTTP trace and prime warmups enforce scope and select either four-step or 
   await assert.rejects(recovery(['submit', '807000001', '42'], { ...base, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
   await assert.rejects(recovery(['submit', '807000001', '42'], { ...primed, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
 });
+
+test('WALLET_CATCHUP=bounded is restricted to primed intake runs and enables bounded catchup only at 4000', async () => {
+  const { recovery } = require('./cloud-direct-wallet.cjs');
+  const primedIntake = {
+    GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted', RUNNER_OS: 'Linux',
+    GITHUB_EVENT_NAME: 'workflow_dispatch', CLAIM_DIRECT: 'true', CLAIM_CAPACITY_RUN: 'true',
+    CHECKOUT_SCALE: 'true', JWT_SECRET: 'test', CHECKOUT_SECOND_STACK: 'false', CHECKOUT_GATEWAY_PORT: '23180',
+    WALLET_REDIS_PAIR: 'true', WALLET_REDIS_SCALE: 'true', WALLET_KAFKA_PAIR: 'true',
+    WALLET_COMMIT_CLOCK: 'true', WALLET_FIXED_TARGET: '4000', WALLET_INTAKE_ONLY: 'true',
+    WALLET_ARM: 'redis', WALLET_HTTP_TRACE: 'true', WALLET_PRIME: '1000',
+  };
+  const catchupEnv = { ...primedIntake, WALLET_CATCHUP: 'bounded' };
+  scope(catchupEnv, 23181);
+  scope({ ...catchupEnv, CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180' }, 24181);
+  const plan = ['800000000 10 30', '800300000 100 15', '800600000 1000 30', '800900000 4000 30', '801200000 4000 60'];
+  const policies = [];
+  const run = (args, arm, activeEnv) => measure(args, arm, activeEnv, {
+    setup: async () => ({ template: '97' }),
+    prepareBuyers: () => () => 'tok',
+    gc: () => assert.fail('unexpected forced gc'),
+    clientDiagnostics: () => ({ prepared() {}, close() {} }),
+    drive: async (...driveArgs) => {
+      policies.push([driveArgs[1], driveArgs[16] ?? 'legacy']);
+      return { samples: [], writes: {}, stop: '', failures: {} };
+    },
+  });
+  await runRedisScaleSession(plan, noWait, catchupEnv, run, () => 0);
+  assert.deepEqual(policies, [[10, 'legacy'], [100, 'legacy'], [1000, 'legacy'], [4000, 'bounded'], [4000, 'bounded']]);
+
+  const legacyPolicies = [];
+  await runRedisScaleSession(plan, noWait, primedIntake, (args, arm, activeEnv) => measure(args, arm, activeEnv, {
+    setup: async () => ({ template: '98' }),
+    prepareBuyers: () => () => 'tok',
+    gc: () => assert.fail('unexpected forced gc'),
+    clientDiagnostics: () => ({ prepared() {}, close() {} }),
+    drive: async (...driveArgs) => {
+      legacyPolicies.push([driveArgs[1], driveArgs.length]);
+      return { samples: [], writes: {}, stop: '', failures: {} };
+    },
+  }), () => 0);
+  assert.deepEqual(legacyPolicies, [[10, 16], [100, 16], [1000, 16], [4000, 16], [4000, 16]]);
+
+  for (const patch of [
+    { WALLET_CATCHUP: 'legacy' }, { WALLET_CATCHUP: '' }, { WALLET_CATCHUP: 'true' },
+    { WALLET_PRIME: undefined }, { WALLET_INTAKE_ONLY: undefined }, { WALLET_INTAKE_ONLY: 'false' },
+    { WALLET_FIXED_TARGET: undefined }, { WALLET_HTTP_TRACE: undefined }, { WALLET_COMMIT_CLOCK: undefined },
+    { WALLET_KAFKA_PAIR: undefined }, { WALLET_ARM: 'direct' }, { WALLET_PRECONNECT: '1536' },
+    { WALLET_SCHEDULE: 'strict' }, { GITHUB_EVENT_NAME: 'pull_request' },
+  ]) {
+    const invalid = { ...catchupEnv, ...patch };
+    assert.throws(() => scope(invalid, 23181), /invalid_wallet_scope/);
+    assert.throws(() => cohort(['800900000', '4000', '30'], invalid), /invalid_wallet_scope/);
+    await assert.rejects(runRedisScaleSession([plan[0]], noWait, invalid, async () => ({ writes: {}, failures: {} })),
+      /invalid_redis_scale_session/);
+  }
+  await assert.rejects(recovery(['submit', '807000001', '42'], { ...catchupEnv, WALLET_RESTART: 'true' }), /invalid_recovery_stack/);
+});

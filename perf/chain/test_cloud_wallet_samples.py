@@ -112,6 +112,29 @@ class CloudWalletSamplesTest(unittest.TestCase):
                     self.assertEqual(run.call_args.args[0][-4:], ["CheckoutProfile", str(recording), "6000", "6251"])
                     self.assertEqual(row["execution"]["duration_ms"], 251)
 
+    def test_catchup_suites_and_arm_are_allowed_by_commit_clock_and_sampling(self):
+        self.assertEqual(("component-wallet-catchup", "component-wallet-catchup-reverse"), clock.CATCHUP)
+        for suite in clock.CATCHUP:
+            self.assertIn(suite, clock.TARGET)
+            self.assertIn(suite, clock.SUITES)
+            for arm in ("prime2p", "catchup2p"):
+                with TemporaryDirectory() as directory, patch.object(clock.lab, "check_host"), \
+                        patch.dict(clock.os.environ, SUITE=suite, GITHUB_EVENT_NAME="workflow_dispatch",
+                                   WALLET_JAVA_SAMPLES="true"), \
+                        patch.object(clock.lab, "execute"):
+                    self.assertTrue(clock.sampling())
+                    runner = SimpleNamespace(directory=Path(directory), redis_wallet=True, data={"arm": arm},
+                                             apps={"coupon": SimpleNamespace(pid=17)})
+                    observer = clock.CommitClock(runner)
+                    self.assertEqual("17", observer.pid)
+        with TemporaryDirectory() as directory, patch.object(clock.lab, "check_host"), \
+                patch.dict(clock.os.environ, SUITE="component-wallet-catchup", GITHUB_EVENT_NAME="workflow_dispatch",
+                           WALLET_JAVA_SAMPLES="false"):
+            runner = SimpleNamespace(directory=Path(directory), redis_wallet=True, data={"arm": "other2p"},
+                                     apps={"coupon": SimpleNamespace(pid=17)})
+            with self.assertRaises(RuntimeError):
+                clock.CommitClock(runner)
+
 
 if __name__ == "__main__":
     unittest.main()

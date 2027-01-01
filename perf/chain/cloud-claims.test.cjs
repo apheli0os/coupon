@@ -1099,3 +1099,154 @@ test('preloadedPool rejects wrong Kafka preconnect scopes and keeps burst and 25
     CHECKOUT_SECOND_STACK: 'true', CHECKOUT_GATEWAY_PORT: '24180',
   }, 24181), /unexpected_pool_host/);
 });
+
+test('bounded catchup yields up to 125 requests or 4ms while keeping legacy 16-request behavior unchanged', async () => {
+  async function runOverdue(policy, stepMs) {
+    let clock = 0;
+    let jumped = false;
+    return drive(first, 4000, 30, '123', async (user, path, key, write) => {
+      clock += stepMs;
+      write(true);
+      return accepted(user);
+    }, () => clock, async delay => {
+      if (!jumped && clock > 0) {
+        jumped = true;
+        clock += 40;
+        return;
+      }
+      if (clock >= 50) {
+        clock += 105;
+        return;
+      }
+      clock += delay;
+    }, undefined, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', policy);
+  }
+
+  const legacy = await runOverdue('legacy', 0.01);
+  const bounded = await runOverdue('bounded', 0.01);
+  assert.equal(legacy.writes.catchup.policy, 'legacy');
+  assert.equal(legacy.writes.catchup.max_batch, 16);
+  assert.equal(legacy.writes.catchup.max_run_ms, 0);
+  assert.equal(legacy.writes.catchup.yields, legacy.writes.boundary.responseTurns);
+  assert.ok(legacy.writes.catchup.yields >= 9);
+  assert.ok(legacy.writes.catchup.max_turn_ms >= 0);
+
+  assert.equal(bounded.writes.catchup.policy, 'bounded');
+  assert.equal(bounded.writes.catchup.max_batch, 125);
+  assert.equal(bounded.writes.catchup.max_run_ms, 4);
+  assert.equal(bounded.writes.catchup.yields, bounded.writes.boundary.responseTurns);
+  assert.equal(bounded.writes.catchup.yields, 1);
+  assert.ok(bounded.writes.catchup.max_turn_ms >= 1.2 && bounded.writes.catchup.max_turn_ms < 4);
+  assert.equal(bounded.stop_at.reason, 'late');
+
+  const timeCapped = await runOverdue('bounded', 0.2);
+  assert.equal(timeCapped.writes.catchup.policy, 'bounded');
+  assert.equal(timeCapped.writes.catchup.yields, timeCapped.writes.boundary.responseTurns);
+  assert.ok(timeCapped.writes.catchup.yields >= 4);
+  assert.ok(timeCapped.writes.catchup.max_turn_ms >= 4);
+});
+
+test('bounded catchup still yields at 16 under high inflight and preserves 100ms, 1536 and tail cutoffs', async () => {
+  let clock = 0;
+  let jumped = false;
+  const held = [];
+  let released = false;
+  const highInflight = await drive(first, 4000, 30, '123', (user, path, key, write) => {
+    clock += 0.01;
+    write(true);
+    if (!released && user < first + 400) {
+      return new Promise(resolve => { held.push(() => resolve(accepted(user))); });
+    }
+    return Promise.resolve(accepted(user));
+  }, () => clock, async delay => {
+    if (!jumped && held.length >= 384) {
+      jumped = true;
+      setImmediate(() => {
+        released = true;
+        held.splice(0).forEach(done => done());
+      });
+      clock += 40;
+      return;
+    }
+    if (jumped && released && clock > 140) {
+      clock += 105;
+      return;
+    }
+    clock += delay;
+  }, undefined, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(highInflight.writes.catchup.policy, 'bounded');
+  assert.equal(highInflight.writes.catchup.yields, highInflight.writes.boundary.responseTurns);
+  assert.equal(highInflight.writes.catchup.yields, 2);
+  assert.equal(highInflight.stop_at.reason, 'late');
+
+  let tailClock = 0;
+  let tailJumped = false;
+  let tailSpins = 0;
+  const tailRun = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => tailClock, async delay => {
+    if (!tailJumped && tailClock >= 29989) {
+      tailJumped = true;
+      tailClock = 29995;
+      return;
+    }
+    tailClock += delay;
+  }, async (due, precise, poll, spin) => {
+    assert.ok(precise);
+    if (spin) tailSpins++;
+    tailClock = due;
+  }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(tailRun.stop, '');
+  assert.equal(tailRun.samples.length, 120000);
+  assert.equal(tailRun.writes.catchup.yields, 0);
+  assert.equal(tailRun.writes.boundary.responseTurns, 0);
+  assert.ok(tailSpins > 0);
+  assert.equal(tailRun.writes.early + tailRun.writes.past_end, 0);
+
+  let capClock = 0;
+  let releaseCap;
+  const capGate = new Promise(resolve => { releaseCap = resolve; });
+  const inflightStop = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    if (user === first + 1535) setImmediate(releaseCap);
+    await capGate;
+    return accepted(user);
+  }, () => capClock, async delay => { capClock += delay; }, undefined,
+  true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(inflightStop.stop, 'inflight');
+  assert.equal(inflightStop.peak, 1536);
+  assert.equal(inflightStop.samples.length, 1536);
+  assert.equal(inflightStop.writes.catchup.yields, inflightStop.writes.boundary.responseTurns);
+
+  let endClock = 0;
+  const windowEnd = await drive(first, 4000, 30, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => endClock, async delay => {
+    endClock += endClock >= 29990 ? 15 : delay;
+  }, async due => { endClock = due; }, true, 'tick', () => 64, null, 4000, 1.5, false, 'observe', 'bounded');
+  assert.equal(windowEnd.stop, 'scheduler');
+  assert.equal(windowEnd.stop_at.reason, 'window_end');
+  assert.equal(windowEnd.writes.catchup.yields, windowEnd.writes.boundary.responseTurns);
+  assert.ok(windowEnd.samples.every(sample => sample[1] < 30000));
+});
+
+test('bounded catchup is restricted to strict fixed 4000 probes and non-4000 omits catchup evidence', async () => {
+  for (const [rate, fixedRate, explore, policy] of [
+    [1000, 1000, false, 'bounded'],
+    [4000, null, false, 'bounded'],
+    [4000, 4000, true, 'bounded'],
+    [4000, 4000, false, 'other'],
+  ]) {
+    await assert.rejects(drive(first, rate, 30, '123', undefined, undefined, undefined, undefined,
+      true, 'tick', () => 64, null, fixedRate, 1.5, explore, 'off', policy), /invalid_catchup/);
+  }
+  let clock = 0;
+  const lowRate = await drive(first, 1000, 15, '123', async (user, path, key, write) => {
+    write(true);
+    return accepted(user);
+  }, () => clock, async delay => { clock += delay; }, async due => { clock = due; },
+  true, 'tick', () => 64, null, 1000, 1.5, false, 'off', 'legacy');
+  assert.equal(lowRate.writes.catchup, undefined);
+});

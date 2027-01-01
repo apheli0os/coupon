@@ -48,6 +48,8 @@ KAFKA_ARMS = {
     'component-wallet-pool-reverse': ('pool2p', 'intake2p'),
     'component-wallet-prime': ('intake2p', 'prime2p'),
     'component-wallet-prime-reverse': ('prime2p', 'intake2p'),
+    'component-wallet-catchup': ('prime2p', 'catchup2p'),
+    'component-wallet-catchup-reverse': ('catchup2p', 'prime2p'),
     'component-wallet-grace': ('kafka2p', 'grace2p'),
     'component-wallet-grace-reverse': ('grace2p', 'kafka2p'),
     'component-wallet-refresh': ('kafka2p', 'refresh2p'),
@@ -56,7 +58,8 @@ KAFKA_ARMS = {
     'component-wallet-listen-reverse': ('listen2p', 'kafka2p'),
     'component-wallet-restart': ('kafka2p',),
 }
-INTAKE_ARMS = ('intake2p', 'pool2p', 'prime2p')
+INTAKE_ARMS = ('intake2p', 'pool2p', 'prime2p', 'catchup2p')
+PRIME_ARMS = ('prime2p', 'catchup2p')
 WAIT_ARMS = ('kafka2p', 'listen2p', 'grace2p', 'refresh2p')
 QUEUE_PARTITIONS = {'kafka24': 8, **dict.fromkeys((*INTAKE_ARMS, *WAIT_ARMS), 2)}
 LISTEN_LIMITS = {'kafka2p': 100, 'listen2p': claims.WIDE_CLIENT}
@@ -99,7 +102,7 @@ def burst_rate():
 
 def trace_http():
     suite = os.environ.get('SUITE')
-    return (suite in commit_clock.PRIME or suite in commit_clock.REFRESH
+    return (suite in commit_clock.PRIME or suite in commit_clock.CATCHUP or suite in commit_clock.REFRESH
             or (suite in commit_clock.INTAKE and os.getenv('WALLET_TOMCAT_TRACE') == 'true'))
 
 
@@ -113,7 +116,7 @@ def wallet_plan(steady, ceiling, arm=None):
         if suite in commit_clock.SUITES:
             startup = (('warmup', 10, 30), ('ready', 100, 15))
             target = (('probe', 4000, 30), ('steady', 4000, 60))
-            if suite in commit_clock.PRIME and arm == 'prime2p':
+            if suite in commit_clock.CATCHUP or (suite in commit_clock.PRIME and arm == 'prime2p'):
                 return (*startup, ('primer', 1000, 30), *target)
             if suite in commit_clock.TARGET:
                 return (*startup, *target)
@@ -681,6 +684,26 @@ def connection_summary(writes, index):
     return counts
 
 
+def verify_catchup(row, arm):
+    writes = row['writes']
+    observed = writes.get('catchup')
+    if row['rate'] != 4000:
+        require(observed is None, 'Unexpected client catchup pacing')
+        return
+    bounded = arm == 'catchup2p'
+    boundary = writes.get('boundary')
+    require(isinstance(observed, dict) and 'exploration' not in writes
+            and observed.get('policy') == ('bounded' if bounded else 'legacy')
+            and type(observed.get('max_batch')) is int and observed['max_batch'] == (125 if bounded else 16)
+            and type(observed.get('max_run_ms')) is int and observed['max_run_ms'] == (4 if bounded else 0)
+            and type(observed.get('max_turn_ms')) in (int, float)
+            and math.isfinite(observed['max_turn_ms']) and observed['max_turn_ms'] >= 0
+            and type(observed.get('yields')) is int and observed['yields'] >= 0
+            and isinstance(boundary, dict) and type(boundary.get('responseTurns')) is int
+            and observed['yields'] == boundary['responseTurns'],
+            'Missing or inconsistent client catchup evidence')
+
+
 def verify_startup(row):
     writes = row['writes']
     observed = writes.get('startup')
@@ -853,8 +876,10 @@ class WalletTrial(issuer.ThreadExperiment):
                 env['WALLET_PRECONNECT'] = str(claims.WIDE_CLIENT)
             if self.http_trace:
                 env['WALLET_HTTP_TRACE'] = 'true'
-                if self.data['arm'] == 'prime2p':
+                if self.data['arm'] in PRIME_ARMS:
                     env['WALLET_PRIME'] = '1000'
+            if self.data['arm'] == 'catchup2p':
+                env['WALLET_CATCHUP'] = 'bounded'
         if self.redis_scale:
             env.update(WALLET_REDIS_SCALE='true', GITHUB_EVENT_NAME=os.environ['GITHUB_EVENT_NAME'])
             if os.environ['SUITE'] in SCHEDULE_ARMS:
@@ -1039,6 +1064,8 @@ class WalletTrial(issuer.ThreadExperiment):
         if os.environ.get('SUITE') in KAFKA_ARMS:
             verify_queue(row, self.data['arm'] in QUEUE_PARTITIONS)
         verify_wait_evidence(row, self.data['arm'])
+        if os.environ.get('SUITE') in commit_clock.CATCHUP:
+            verify_catchup(row, self.data['arm'])
         if self.auth:
             row['auth'] = self.auth
         row.update(admission_summary(row, self.collected))
@@ -1120,6 +1147,8 @@ def summary(row):
         result['client_timing'] = row['writes']['timing']
         if 'pool' in row['writes']:
             result['preconnected_pool'] = row['writes']['pool']
+        if 'catchup' in row['writes']:
+            result['catchup'] = row['writes']['catchup']
     if 'wait_evidence' in row:
         result['wait_evidence'] = row['wait_evidence']
         if 'refresh_checked' in row['delta']:
@@ -1242,6 +1271,8 @@ def verify_arm(data, arm):
         verify_wait_evidence(row, arm)
         if os.environ.get('SUITE') in commit_clock.GRACE:
             verify_grace(row, arm)
+        if os.environ.get('SUITE') in commit_clock.CATCHUP:
+            verify_catchup(row, arm)
         if os.environ.get('SUITE') in SCHEDULE_ARMS and row['kind'] == 'probe':
             require(row['observation'] == schedule_observation(row, arm), 'Changed scheduling evidence')
         else:
@@ -1305,7 +1336,7 @@ def compare(arms):
         report['highest_qualified_rate'] = {
             a['arm']: max((r['rate'] for r in a['stages'] if r['kind'] == 'probe' and r['qualified']), default=None)
             for a in arms}
-        if 'intake2p' in order:
+        if any(arm in INTAKE_ARMS for arm in order):
             report['rate_clocks'] = {a['arm']: a['receipt_clock'] for a in arms}
             if suite in commit_clock.TARGET:
                 report['target_qualified'] = {a['arm']: a['passed'] for a in arms}
