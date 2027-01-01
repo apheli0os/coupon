@@ -10,11 +10,15 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executor;
+import java.util.function.Supplier;
 
 @Component
 @ConditionalOnProperty(name = "mall.seckill.result.await-creation", havingValue = "true")
-public final class OrderCreationSignals extends CommittedOrderReads {
+public final class OrderCreationSignals {
+    private final CommittedOrderReads signals;
+
     @Autowired
     public OrderCreationSignals(@Qualifier("applicationTaskExecutor") Executor reads, MeterRegistry registry,
                                 @Value("${mall.seckill.result.extended-wait-percent:0}") int extendedPercent) {
@@ -30,7 +34,19 @@ public final class OrderCreationSignals extends CommittedOrderReads {
     }
 
     OrderCreationSignals(Executor reads, MeterRegistry registry, int limit, long waitMillis, int extendedPercent) {
-        super(reads, registry, limit, waitMillis, extendedPercent, "mall.seckill.creation.read");
+        signals = new CommittedOrderReads(reads, registry, limit, waitMillis, extendedPercent, "mall.seckill.creation.read");
+    }
+
+    public <T> CompletionStage<T> read(long activity, long buyer, String order, Supplier<T> query) {
+        return signals.read(activity, buyer, order, query);
+    }
+
+    long notificationBudget(boolean extended) {
+        return signals.notificationBudget(extended);
+    }
+
+    static boolean extendedBuyer(long buyer, int percent) {
+        return CommittedOrderReads.extendedBuyer(buyer, percent);
     }
 
     public void afterCreation(List<SeckillOrderMessage> messages) {
@@ -43,7 +59,7 @@ public final class OrderCreationSignals extends CommittedOrderReads {
                     || !Integer.valueOf(SeckillOrderMessage.KAFKA_DURABLE_STOCK_BUCKET).equals(message.getStockBucket())) {
                 continue;
             }
-            committed(message.getActivityId(), message.getUserId(), message.getOrderId());
+            signals.committed(message.getActivityId(), message.getUserId(), message.getOrderId());
         }
     }
 }

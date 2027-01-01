@@ -164,6 +164,14 @@ Lua 只给本次首次分配的返回值加 `NEW:` 前缀，Redis 存储的原�
 
 `component-wallet-cost` 在单个标准 `ubuntu-latest` 托管作业内共享同一 4 分区 P0 栈（启用全部 P0 开关以及 `--mall.gateway.payment-observation.enabled=true` 和 `--mall.order.checkout-observation.enabled=true`，超时 35 分钟），依次执行三组单笔校验与 `5/s × 4s` 预热，再在 `10/s × 20s` 正序（`plain`、`held`、`live`）及满足洁净与非饱和条件时的 `20/s × 20s` 逆序（`live`、`held`、`plain`）下做同机对照。每组每档使用互不相交的买家、模板与活动；计时前由 `cost-setup` 建空 Redis A 模板与商品活动（`held` 经网关真实领券并排空等待全部到账），stdout JSON 仅驻留内存并原样经 stdin 传给 `journey`，不写入工件。`plain` 严格限定仅在 `component-wallet-cost` 内生效，按原价 1.00、零核销、零用户券与占位 `'0'` 核对支付、回放与未付到期返库；每档额外记录各 JVM 精确 CPU 毫秒 `service_cpu_ms`、`measured_seconds` 以及由 `checkout_cost_evidence(row)` 汇总的网关与订单分段成本。`cost_comparison` 的完整档同时校验业务 `eligible` 与 `cost_evidence.complete`，遇到拒绝、积压或业务核 CPU 饱和时停止升档，同时保留最高档观测、到期返库与买家结果证据。
 
+### 已知订单号的查单路径
+
+原路径由秒杀服务等待建单事件，再经内部 HTTP 查询订单库。候选路径复用同一网关读路由的鉴权、并发保护和熔断。网关只把指定版本、活动号、订单号且要求等待建单的 GET 请求交给订单服务。订单服务在事务提交后发出本进程唤醒信号，按登录买家、活动和订单号读库。信号只缩短等待。跨实例未收到通知时，等待到期仍会查库。未确认时不得上报订单成功。
+
+先在订单服务开启 `mall.order.result.await-creation=true`，如需复用试算上下文，还应开启 `mall.checkout.quote-context.enabled=true` 并配置与优惠券服务一致的独立上下文密钥。验证所有实例后再开启网关 `mall.gateway.committed-result.enabled=true`。前端同时开启 `VITE_SECKILL_AWAIT_CREATION` 和 `VITE_SECKILL_COMMITTED_RESULT` 时才附加 `resultVersion=2`。其余查询继续走秒杀服务。回退时先关闭网关开关，再停订单端新接口。没有库存迁移或新增数据库写入。
+
+对照按相邻同档成对采集。分别看实际订单服务本地结果读取计数、秒杀服务的 `findByActivity` 次数和原始结果请求数。比较 CPU 时使用四个业务 JVM 的进程时间增量除以核实成交数，包含编译和后台工作。顺序相反的两轮都完整通过，才比较其汇总结果。
+
 带券阶梯用独立的每轮临时报价密钥，只提供给秒杀和券服务。密钥不进入驱动或报告。启用订单首次等候、指定券试算、锁券合并读取、限额合并检查和商户合批。支付前仍按原订单、买家、券号和实付金额校验。Redis 使用 AOF always，独立建单实验使用 AOF everysec，二者不可直接相除计算收益。
 
 ## 更新和故障处理

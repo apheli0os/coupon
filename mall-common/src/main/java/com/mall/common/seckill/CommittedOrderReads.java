@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
-public class CommittedOrderReads {
+public final class CommittedOrderReads {
     private static final long EXTENDED_WAIT_MS = 200L;
     private static final Duration RECENT_TTL = Duration.ofSeconds(5);
     private final Cache<Key, Boolean> recent = Caffeine.newBuilder()
@@ -36,8 +36,8 @@ public class CommittedOrderReads {
 
     private record Key(long activity, long buyer, String order) { }
 
-    protected CommittedOrderReads(Executor reads, MeterRegistry registry, int limit, long waitMillis,
-                                  int extendedPercent, String metric) {
+    public CommittedOrderReads(Executor reads, MeterRegistry registry, int limit, long waitMillis,
+                               int extendedPercent, String metric) {
         if (extendedPercent < 0 || extendedPercent > 100) {
             throw new IllegalArgumentException("Invalid order notification rollout");
         }
@@ -59,7 +59,7 @@ public class CommittedOrderReads {
         registry.gauge(metric + ".waiting", slots, state -> limit - state.availablePermits());
     }
 
-    public final void committed(long activity, long buyer, String order) {
+    public void committed(long activity, long buyer, String order) {
         var key = new Key(activity, buyer, order);
         recent.put(key, true);
         var future = waiting.get(key);

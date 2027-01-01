@@ -348,16 +348,20 @@ class KafkaDurableOrderTransactionTest {
 
     @Test
     void failedWriteRollsBackAllocationsAndOrdersTogether() {
+        OrderResultReads reads = mock(OrderResultReads.class);
+        service.attachResultReads(reads);
         database.jdbc().execute("ALTER TABLE seckill_order ADD CONSTRAINT reject_third CHECK(user_id <> 3)");
         var rows = records(4);
         var error = assertThrows(BatchListenerFailedException.class, () -> listener.accept(rows));
         assertEquals(0, error.getIndex());
         verifyRows(0);
         assertEquals(0, transactions.commits);
+        verify(reads, never()).committed(anyLong(), anyLong(), anyString());
         verify(reservations, never()).complete(anyLong(), anyLong(), anyString(), anyString(), anyLong(), anyInt(), anyInt());
         database.jdbc().execute("ALTER TABLE seckill_order DROP CONSTRAINT reject_third");
         listener.accept(rows);
         verifyRows(16);
+        verify(reads).committed(42L, 1L, "o-1");
     }
 
     @Test
