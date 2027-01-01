@@ -16,7 +16,9 @@ from cloud_checkout import require
 
 
 COST = 'component-wallet-cost'
+COST_PAIR = 'component-wallet-cost-pair'
 CASES = ('plain', 'held', 'live')
+READS = ('relay', 'committed')
 COST_LANES = 4
 WARMUP = (5, 4)
 TIERS = (
@@ -34,9 +36,14 @@ def cost_schedule():
     )
 
 
+def paired_schedule(order, reverse):
+    return [(case, source) for i, case in enumerate(order)
+            for source in (READS[::-1] if (i + reverse) % 2 else READS)]
+
+
 def require_mode():
     lab.check_host()
-    require(os.getenv('SUITE') == COST and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
+    require(os.getenv('SUITE') in (COST, COST_PAIR) and os.getenv('GITHUB_EVENT_NAME') == 'workflow_dispatch'
             and os.getenv('CHECKOUT_SECOND_STACK') == 'false' and not lab.SECOND_STACK
             and not os.getenv('CLAIM_DIRECT') and not os.getenv('CHECKOUT_ROUTE')
             and not os.getenv('WALLET_P0_ARM'),
@@ -200,9 +207,14 @@ def build_cost_comparison(stages):
     for row in stages:
         if row.get('kind') != 'probe':
             continue
-        key = (row['rate'], row['seconds'])
-        entry = grouped.setdefault(key, dict(rate=row['rate'], seconds=row['seconds'], order=[], cases={}))
+        repeat = row.get('pair_round')
+        key = (row['rate'], row['seconds'], repeat)
+        entry = grouped.setdefault(key, dict(rate=row['rate'], seconds=row['seconds'], repeat=repeat, order=[], cases={}))
         case = row['cost_case']
+        if repeat is not None:
+            require(row['result_read'] in READS and case in CASES, 'Unknown paired checkout case')
+            case = f"{case}/{row['result_read']}/{repeat}"
+        require(case not in entry['cases'], 'Duplicate checkout observation')
         entry['order'].append(case)
         steady = row.get('steady') or {}
         business_eligible = lab.eligible(row) if row.get('expiry_confirmed') and 'steady' in row else False
@@ -230,7 +242,7 @@ def build_cost_comparison(stages):
     result = []
     for entry in grouped.values():
         entry['complete_tier'] = (
-            set(entry['cases']) == set(CASES)
+            len(entry['cases']) == len(CASES) * (len(READS) if entry['repeat'] is not None else 1)
             and all(item['eligible'] and item['cost_evidence_complete'] for item in entry['cases'].values())
         )
         result.append(entry)
@@ -239,6 +251,9 @@ def build_cost_comparison(stages):
 
 class WalletCostCheckout(wallet_checkout.WalletCheckout):
     redis_issuance = True
+    paired = False
+    source = 'relay'
+    repeat = 1
 
     def __init__(self, stack, lanes=COST_LANES, mode='smoke'):
         require_mode()
@@ -246,6 +261,7 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
                 'Cost comparison requires a single 4-partition smoke stack')
         lab.Runner.__init__(self, stack, COST_LANES, 'smoke')
         self.trade = True
+        self.paired = os.getenv('SUITE') == COST_PAIR
         self.arm = 'cost'
         self.observe_evidence = True
         self.previous_quote_lookup = None
@@ -256,6 +272,7 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
         self.data.update(
             experiment=COST,
             arm='cost',
+            result_pair=self.paired,
             cases=list(CASES),
             await_delivery=True,
             payment_priority='enforce',
@@ -283,13 +300,34 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
     def is_p0_treatment(self):
         return True
 
+    def service_environment(self, service):
+        env = super().service_environment(service)
+        if self.paired and service == 'order':
+            return dict(env, MALL_QUOTE_CONTEXT_KEY=self.context_key)
+        return env
+
     def service_options(self, service, name, port):
         options = super().service_options(service, name, port)
         if service == 'gateway':
             options.append('--mall.gateway.payment-observation.enabled=true')
         if service == 'order':
             options.append('--mall.order.checkout-observation.enabled=true')
+            if self.paired:
+                options += ['--mall.checkout.quote-context.enabled=true', '--mall.order.result.await-creation=true']
+        if self.paired and service == 'gateway':
+            options.append('--mall.gateway.committed-result.enabled=true')
         return options
+
+    def counters(self):
+        counts = super().counters()
+        if self.paired:
+            order = lab.fetch(self.ports['order'], 'prometheus')
+            counts['quote_issued'] += cloud_paths.quote_counters(order, True, ('issued',))['quote_issued']
+            local = cloud_paths.first_signal_counters(order, 'mall_order_creation_read_')
+            for name, value in local.items():
+                counts['owner_' + name] = value
+                counts[name] += value
+        return counts
 
     def driver_environment(self):
         require(self.current_cost_case in CASES, 'Missing active checkout cost case')
@@ -297,6 +335,8 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
         env['CHECKOUT_QUOTE_CONTEXT'] = 'true'
         env['CHECKOUT_FAST_ORDER_RECHECK'] = 'true'
         env['CHECKOUT_COST_CASE'] = self.current_cost_case
+        if self.paired:
+            env['CHECKOUT_RESULT_READ'] = self.source
         keys = ('RUNNER_OS', 'RUNNER_ENVIRONMENT', 'GITHUB_EVENT_NAME')
         return env | {k: os.environ[k] for k in keys} | dict(SUITE=COST, CHECKOUT_REDIS_ISSUANCE='true')
 
@@ -359,6 +399,17 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
         row['quote_path'] = (check_plain_quote_unused(row) if case == 'plain'
                              else cloud_paths.check_quote_path(row, True))
         row['cost_evidence'] = lab.profile.checkout_cost_evidence(row)
+        if self.paired:
+            row.update(result_read=self.source, pair_round=self.repeat)
+            selected = row['delta']['owner_first_extended_selected']
+            row['owner_result_reads'] = selected
+            if row['audit_passed'] and row['kind'] == 'probe':
+                calls = row['timers']['seckill'].get('mall_internal_http:mall-order-service:findByActivity:200', {}).get('count', 0)
+                if self.source == 'committed':
+                    require(selected >= row['paid'] and selected + calls == row['requests']['result'],
+                            'Committed read coverage is incomplete')
+                else:
+                    require(selected == 0 and calls == row['requests']['result'], 'Relay control differed')
 
     def measure(self, index, kind, rate, seconds):
         row = lab.Runner.measure(self, index, kind, rate, seconds)
@@ -425,6 +476,7 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
         try:
             index = 0
             boot_ok = True
+            self.source = 'committed' if self.paired else 'relay'
             for case in CASES:
                 row = self.measure_case(index, 'single', case, 1, 1)
                 index += 1
@@ -433,6 +485,7 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
                     boot_ok = False
                     break
             if boot_ok:
+                self.source = 'relay'
                 for case in CASES:
                     row = self.measure_case(index, 'warmup', case, WARMUP[0], WARMUP[1])
                     index += 1
@@ -443,19 +496,23 @@ class WalletCostCheckout(wallet_checkout.WalletCheckout):
                 if boot_ok:
                     self.settle('warmup')
             if boot_ok:
-                for rate, seconds, order in TIERS:
+                trials = [(rate, seconds, order, repeat)
+                          for rate, seconds, order in TIERS
+                          for repeat in ((1, 2) if self.paired and rate == 10 else (1,))]
+                for rate, seconds, order, self.repeat in trials:
                     tier_rows = []
                     tier_stopped = False
-                    for position, case in enumerate(order):
+                    series = paired_schedule(order, self.repeat - 1) if self.paired else [(case, 'relay') for case in order]
+                    for position, (case, self.source) in enumerate(series):
                         row = self.measure_case(index, 'probe', case, rate, seconds)
                         index += 1
                         tier_rows.append(row)
                         if stage_must_stop_tier(row, self.servers):
                             tier_stopped = True
                             break
-                        if position + 1 < len(order):
+                        if position + 1 < len(series):
                             self.settle(f'tier-{rate}-{case}')
-                    if tier_stopped or len(tier_rows) != len(order) or not all(
+                    if tier_stopped or len(tier_rows) != len(series) or not all(
                             stage_clean_for_escalation(r, self.servers) for r in tier_rows):
                         break
                     self.settle(f'tier-{rate}')

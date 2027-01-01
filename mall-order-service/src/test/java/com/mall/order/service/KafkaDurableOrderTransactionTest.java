@@ -148,9 +148,15 @@ class KafkaDurableOrderTransactionTest {
     @ParameterizedTest
     @ValueSource(ints = {1, 4, 16})
     void commitsOncePerContiguousActivity(int length) {
+        var signals = new OrderResultReads(Runnable::run, registry);
+        service.attachResultReads(signals);
         listener.accept(records(length));
         verifyRows(16);
         assertEquals(16 / length, transactions.commits);
+        var message = records(length).get(0).value();
+        var returned = signals.read(message.getActivityId(), message.getUserId(), message.getOrderId(), () -> true);
+        assertTrue(returned.toCompletableFuture().isDone());
+        assertEquals(1.0, registry.get("mall.order.creation.read").tag("outcome", "direct").counter().count());
     }
 
     @Test

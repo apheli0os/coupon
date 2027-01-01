@@ -69,11 +69,17 @@ public class KafkaDurableOrderService {
     private final Map<String, Counter> metrics = new HashMap<>();
     private final Map<String, Timer> batchPhases = new HashMap<>();
     private final AtomicBoolean combinedReceiptRead = new AtomicBoolean();
+    private volatile OrderResultReads resultReads;
     private volatile boolean combinedCheck;
     private volatile boolean batchRedis;
     private volatile boolean sharded;
     private volatile int activityPartitions = KafkaDurablePartitioning.DEFAULT_ACTIVITY_PARTITIONS;
     private volatile int topicPartitions = KafkaDurablePartitioning.DEFAULT_TOPIC_PARTITIONS;
+
+    @Autowired(required = false)
+    void attachResultReads(OrderResultReads target) {
+        resultReads = target;
+    }
 
     @Autowired
     void configureCombinedCheck(Environment environment) {
@@ -210,9 +216,22 @@ public class KafkaDurableOrderService {
     }
 
     private void completeCommittedBatch(List<ConsumerRecord<String, SeckillOrderMessage>> records) {
+        if (resultReads != null) {
+            for (var record : records) {
+                var item = record.value();
+                signalCreation(item.getActivityId(), item.getUserId(), item.getOrderId());
+            }
+        }
         for (int start = 0; start < records.size(); start += DurableOrderBatch.REDIS_CHUNK) {
             int end = Math.min(records.size(), start + DurableOrderBatch.REDIS_CHUNK);
             completeChunk(records.subList(start, end));
+        }
+    }
+
+    private void signalCreation(long activityId, long userId, String orderId) {
+        var reads = resultReads;
+        if (reads != null) {
+            afterOrderCommit(() -> reads.committed(activityId, userId, orderId));
         }
     }
 
@@ -486,6 +505,7 @@ public class KafkaDurableOrderService {
             long epoch = message.getAdmissionEpoch();
             int slot = message.getAllocationSlot();
             int version = message.getAllocationVersion();
+            signalCreation(activityId, userId, orderId);
             afterOrderCommit(() -> {
                 if (outcome != Outcome.IDEMPOTENT_REPLAY) {
                     recordCreation(outcome, delivery);

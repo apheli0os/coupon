@@ -2,10 +2,11 @@
 EXTENDS Naturals, FiniteSets
 Buyers == {1, 2}
 Keys == {<<1, 1, 10>>, <<1, 2, 10>>, <<1, 1, 11>>, <<2, 1, 10>>}
-VARIABLES phase, captured, committed, notified, released, current, answer, reads, extended, rechecked
-vars == <<phase, captured, committed, notified, released, current, answer, reads, extended, rechecked>>
+VARIABLES ownerRead, phase, captured, committed, notified, released, current, answer, reads, extended, rechecked
+vars == <<ownerRead, phase, captured, committed, notified, released, current, answer, reads, extended, rechecked>>
 Empty == <<0, 0, 0>>
 Init ==
+    /\ ownerRead \in BOOLEAN
     /\ phase = "start" /\ captured \in Keys /\ current = captured[2]
     /\ committed = FALSE /\ notified = FALSE /\ released = FALSE
     /\ answer = Empty /\ reads = 0 /\ extended = FALSE /\ rechecked = FALSE
@@ -16,8 +17,13 @@ Register ==
     /\ UNCHANGED <<captured, committed, notified, released, current, answer, reads, rechecked>>
 Commit ==
     /\ ~committed /\ committed' = TRUE
-    /\ UNCHANGED <<phase, captured, notified, released, current, answer, reads, extended, rechecked>>
+    /\ notified' \in IF ownerRead THEN BOOLEAN ELSE {FALSE}
+    /\ IF notified' /\ phase \in {"waiting", "extended"}
+       THEN /\ phase' = "lookup" /\ extended' = FALSE
+       ELSE UNCHANGED <<phase, extended>>
+    /\ UNCHANGED <<captured, released, current, answer, reads, rechecked>>
 Wake(key) ==
+    /\ ~ownerRead
     /\ committed \/ key # captured
     /\ notified' = (notified \/ key = captured)
     /\ IF phase \in {"waiting", "extended"} /\ key = captured
@@ -52,7 +58,9 @@ Read ==
 Cancel ==
     /\ phase \in {"waiting", "extended", "lookup", "recheck"} /\ phase' = "done" /\ extended' = FALSE
     /\ UNCHANGED <<captured, committed, notified, released, current, answer, reads, rechecked>>
-Next == Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k))
+Next ==
+    /\ UNCHANGED ownerRead
+    /\ (Register \/ Commit \/ Timeout \/ Read \/ Cancel \/ Release \/ ChangeSession \/ (\E k \in Keys : Wake(k)))
 Spec == Init /\ [][Next]_vars /\ WF_vars(Register) /\ WF_vars(Timeout) /\ WF_vars(Read)
 ExtensionBound ==
     /\ (extended => phase \in {"waiting", "extended"})
@@ -64,6 +72,7 @@ ReadBound ==
     /\ (phase = "recheck" => rechecked /\ reads = 1 /\ answer = Empty /\ ~extended)
 Authoritative == answer = Empty \/ (answer = captured /\ current = captured[2] /\ reads \in 1..2 /\ committed)
 NoFalseWake == notified => committed
+LocalWakeAfterCommit == [][ownerRead /\ ~notified /\ notified' => Commit /\ committed' /\ UNCHANGED answer]_vars
 NeverReadReleased == [][(Read /\ released) => answer' = Empty]_vars
 WrongEventIgnored == [][(\E k \in Keys \ {captured} : Wake(k)) => UNCHANGED <<phase, answer, notified, extended>>]_vars
 PriceContextRequiresOwnedRead == [][answer = Empty /\ answer' # Empty =>

@@ -70,6 +70,9 @@ CommitQuarantine ==
 Next == DuplicateOrder \/ RollbackAuthority \/ CommitQuarantine \/ Read \/ Reject \/ Write \/ Replay \/ RejectReplay \/ AttemptProjection \/ Restart \/ Ack
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 AtomicCommit == durable \in {0, chunks} /\ (durable > 0 => verified = chunks)
+ReadyToNotify == phase = "project" /\ attempted = 0
+SignalNeedsCommit == ReadyToNotify => (durable = chunks /\ verified = chunks /\ acknowledged = 0)
+NoRejectedNotification == [][(Reject \/ RejectReplay \/ DuplicateOrder) => ~ReadyToNotify']_vars
 SuffixCannotEscape == phase \in {"split", "retry"} => (attempted = 0 /\ acknowledged = 0)
 NoEarlyAck == acknowledged <= attempted /\ attempted <= durable /\ acknowledged \in {0, chunks}
 ReplayCannotDoubleWrite == [][durable = chunks => durable' = chunks]_vars

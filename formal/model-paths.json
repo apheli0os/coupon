@@ -142,6 +142,9 @@
     ]
   },
   "mall-common/src/main/java/com/mall/common": {
+    "seckill/CommittedOrderReads.java": [
+      "OrderCreationSignal"
+    ],
     "message/RedisWalletTask.java": [
       "CouponRedisWallet"
     ],
@@ -663,6 +666,9 @@
     ]
   },
   "mall-gateway/src/main/java/com/mall/gateway": {
+    "filter/CommittedResultRoute.java": [
+      "OrderCreationSignal"
+    ],
     "GatewayApplication.java": [
       "ReceiptReadRouting",
       "InstanceSelection"
@@ -750,6 +756,12 @@
     ]
   },
   "mall-order-service/src/main/java/com/mall": {
+    "order/controller/CommittedResultController.java": [
+      "OrderCreationSignal"
+    ],
+    "order/service/OrderResultReads.java": [
+      "OrderCreationSignal"
+    ],
     "order/config/OrderReadinessDrain.java": [
       "OrderReadinessDrain"
     ],
@@ -904,6 +916,7 @@
       "CouponExperiment"
     ],
     "order/service/KafkaDurableOrderService.java": [
+      "OrderCreationSignal",
       "KafkaAdmissionRollout",
       "OrderCommitChunks",
       "RedisKafkaDurable",

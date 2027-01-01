@@ -747,6 +747,33 @@ test('already delivered and unavailable orders never accelerate', async () => {
   }
 });
 
+test('a committed lookup requires the comparison suite and a confirmed receipt', async t => {
+  const before = new Map(['SUITE', 'CHECKOUT_RESULT_READ'].map(k => [k, process.env[k]]));
+  t.after(() => {
+    for (const [key, value] of before) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.SUITE = 'component-wallet-cost';
+  process.env.CHECKOUT_RESULT_READ = 'committed';
+  const accepted = { orderId: '345', state: 'KAFKA_DURABLE_ACCEPTED', protocolVersion: 'redis-kafka-durable-v1',
+    partition: 1, offset: 11, allocationToken: '1:1:1' };
+  const paths = [];
+  const send = async (op, url) => {
+    if (op === 'buy') return accepted;
+    paths.push(url);
+    return { orderId: '345' };
+  };
+  await buy(send, '5', 120, 'entry', true);
+  process.env.SUITE = 'component-wallet-trade';
+  await buy(send, '5', 120, 'entry', true);
+  assert.deepEqual(paths, [
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true&resultVersion=2',
+    '/api/seckill/result?activityId=5&orderId=345&awaitCreation=true',
+  ]);
+});
+
 test('explicit fast order recheck reuses awaitCreation once with bounded jitter only when waitForCreation is enabled', async t => {
   const before = process.env.CHECKOUT_FAST_ORDER_RECHECK;
   t.after(() => {

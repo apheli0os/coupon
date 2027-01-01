@@ -473,8 +473,7 @@ def quote_counters(payload, enabled, outcomes):
     return counters
 
 
-def first_signal_counters(payload):
-    prefix = 'mall_seckill_creation_read_'
+def first_signal_counters(payload, prefix='mall_seckill_creation_read_'):
     require(lab.value(payload, prefix + 'extended_percent') == 100, 'Wrong initial order wait rollout')
     result = {}
     for name in ('selected', 'granted', 'timeout'):

@@ -278,7 +278,9 @@ async function buy(send, activity, user, key, waitForCreation = false, pause = s
   if (!wait) await trackPause(trace, 'order', 200 + Math.floor(150 * jitter(seed, 0)), pause);
   for (let i = 0; i < 14; i++) {
     if (trace) trace.resultReads++;
-    const query = (wait && i === 0) || (fastAwaitRecheck && i === 1) ? '&awaitCreation=true' : '';
+    const awaitResult = (wait && i === 0) || (fastAwaitRecheck && i === 1);
+    const localRead = process.env.SUITE === COST_SUITE && process.env.CHECKOUT_RESULT_READ === 'committed';
+    const query = awaitResult ? '&awaitCreation=true' + (localRead ? '&resultVersion=2' : '') : '';
     const value = await send('result', '/api/seckill/result?activityId=' + activity + '&orderId=' + order + query);
     if (value?.releaseReason || (value?.receiptOrderId != null && value.receiptOrderId !== order)
         || (value?.orderId != null && value.orderId !== order)) throw new Error('order_identity');

@@ -62,6 +62,20 @@ def probe_row(case, rate, seconds=20, complete=True, eligible=True, cpu=42.0, re
 
 
 class WalletCostCheckoutTest(unittest.TestCase):
+    def test_pairing_rotates_read_owner_with_identical_cohorts_and_rejects_missing_arms(self):
+        first = cost.paired_schedule(cost.CASES, 0)
+        second = cost.paired_schedule(cost.CASES, 1)
+        self.assertEqual(first[::2], second[1::2])
+        self.assertEqual(first[1::2], second[::2])
+        rows = [dict(probe_row(case, 10), result_read=source, pair_round=n)
+                for n, series in enumerate((first, second), start=1) for case, source in series]
+        groups = cost.build_cost_comparison(rows)
+        self.assertEqual(2, len(groups))
+        self.assertTrue(all(t['complete_tier'] for t in groups))
+        self.assertFalse(cost.build_cost_comparison(rows[:-1])[-1]['complete_tier'])
+        with self.assertRaisesRegex(RuntimeError, 'Duplicate'):
+            cost.build_cost_comparison(rows + rows[:1])
+
     def test_require_mode_and_schedule_keep_warmup_and_reject_invalid_scopes(self):
         self.assertEqual((5, 4), cost.WARMUP)
         self.assertEqual(((10, 20, ('plain', 'held', 'live')), (20, 20, ('live', 'held', 'plain'))), cost.TIERS)
