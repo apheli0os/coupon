@@ -84,10 +84,14 @@ AdmitOther(r) ==
     /\ inflight[r] < 1
     /\ (r \in NewWork /\ Fresh /\ mode = "enforce" => cohort # "defer")
     /\ inflight' = [inflight EXCEPT ![r] = @ + 1]
-    /\ IF r \in NewWork /\ Fresh /\ mode # "off" /\ cohort = "absent"
-       THEN cohort' \in IF mode = "shadow" THEN {"allow", "defer"} ELSE {"allow"}
+    /\ IF r \in NewWork /\ mode # "off"
+       THEN IF ~Fresh
+            THEN cohort' = "allow"
+            ELSE IF cohort = "absent"
+                 THEN cohort' \in IF mode = "shadow" THEN {"allow", "defer"} ELSE {"allow"}
+                 ELSE UNCHANGED cohort
        ELSE UNCHANGED cohort
-    /\ action' = "other"
+    /\ action' = IF r \in NewWork /\ ~Fresh THEN "intake-healthy" ELSE "other"
     /\ UNCHANGED <<limit, age, mode, healthy, slow>>
 
 Reject(r) ==
@@ -155,7 +159,13 @@ NoRevocation ==
     [][action' # "complete" => \A r \in Routes : inflight'[r] >= inflight[r]]_vars
 
 PreserveDecision ==
-    [][cohort # "absent" /\ action' # "tick" => cohort' = cohort]_vars
+    [][cohort # "absent" /\ Fresh /\ action' # "tick" => cohort' = cohort]_vars
+
+NoHealthyToPressureSplit ==
+    [][cohort = "allow" /\ action' # "tick" => cohort' = "allow"]_vars
+
+RecoveryClearsDefer ==
+    [][action' = "intake-healthy" /\ mode # "off" => cohort' = "allow"]_vars
 
 ReserveAdmissionBound ==
     [][/\ (action' = "pay-reserve" =>

@@ -517,6 +517,67 @@ class AdaptiveConcurrencyLimiterTest {
         assertEquals(100, limiter.intakePercent());
     }
 
+    @Test
+    void lowConcurrencySlowSamplesStayOpenWhileAcuteSustainedSevereAndActiveCutsRestrict() {
+        var window = Duration.ofSeconds(2);
+        var payment = new AdaptiveConcurrencyLimiter(
+                new AdaptiveConcurrencyLimiter.Policy(4, 32, 64, window, 100, Duration.ofMillis(250)), time::get);
+
+        recordBurst(payment, 10, 300);
+        record(payment, 30, 300, SUCCESS);
+        assertEquals(100, payment.intakePercent());
+        record(payment, 60, 300, SUCCESS);
+        assertEquals(100, payment.intakePercent());
+        time.addAndGet(window.toNanos());
+        assertEquals(32, payment.limit());
+        assertEquals(100, payment.intakePercent());
+
+        recordBurst(payment, 5, 50);
+        record(payment, 13, 50, SUCCESS);
+        record(payment, 2, 600, SUCCESS);
+        assertEquals(100, payment.intakePercent());
+        time.addAndGet(window.toNanos());
+        assertEquals(32, payment.limit());
+        assertEquals(100, payment.intakePercent());
+
+        recordBurst(payment, 3, 50);
+        record(payment, 6, 50, SUCCESS);
+        record(payment, 11, 600, SUCCESS);
+        assertEquals(50, payment.intakePercent());
+        time.addAndGet(window.toNanos());
+        assertEquals(32, payment.limit());
+        assertEquals(100, payment.intakePercent());
+
+        recordBurst(payment, 5, 50);
+        record(payment, 89, 50, SUCCESS);
+        record(payment, 6, 600, SUCCESS);
+        assertEquals(100, payment.intakePercent());
+        time.addAndGet(window.toNanos());
+        assertEquals(32, payment.limit());
+        assertEquals(75, payment.intakePercent());
+
+        recordBurst(payment, 5, 50);
+        record(payment, 89, 50, SUCCESS);
+        record(payment, 6, 600, SUCCESS);
+        time.addAndGet(window.toNanos());
+        assertEquals(25, payment.limit());
+        assertEquals(78, payment.intakePercent());
+        assertEquals(25, payment.protectedPaymentLimit());
+
+        time.addAndGet(window.toNanos());
+        assertEquals(25, payment.limit());
+        time.addAndGet(window.toNanos());
+        assertEquals(25, payment.limit());
+        assertEquals(100, payment.intakePercent());
+        recordBurst(payment, 5, 50);
+        record(payment, 89, 50, SUCCESS);
+        record(payment, 6, 300, SUCCESS);
+        assertEquals(75, payment.intakePercent());
+
+        time.addAndGet(window.toNanos() * 2);
+        assertEquals(100, payment.intakePercent());
+    }
+
     private void recordSlowWindow() {
         recordBurst(limiter, 8, 20);
         record(limiter, 86, 20, SUCCESS);

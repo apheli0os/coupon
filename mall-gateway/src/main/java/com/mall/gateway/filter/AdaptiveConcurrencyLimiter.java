@@ -269,14 +269,21 @@ final class AdaptiveConcurrencyLimiter {
         long total = seen.total();
         if (total >= SATURATED_MIN_SAMPLES) {
             long success = seen.success();
+            boolean nearCapacity = inFlight * 5L >= limit * 4L || seen.peak() * 5L >= limit * 4L;
+            int required = nearCapacity ? SATURATED_MIN_SAMPLES : policy.minSamples();
             if (seen.failed() * 10L >= total || seen.severe() * 2L > success) {
                 latencyShare = Math.min(latencyShare, 50);
-            } else if (seen.severe() * 20L > success || seen.elevated() * 20L > success
-                    || seen.slow() * 20L > success) {
+            } else if (total >= required && (nearCapacity || hasActiveCut(limit))
+                    && (seen.severe() * 20L > success || seen.elevated() * 20L > success)) {
                 latencyShare = Math.min(latencyShare, 75);
             }
         }
         return Math.min(concurrencyShare, latencyShare);
+    }
+
+    private boolean hasActiveCut(int limit) {
+        return hasCut && limit < Math.max(policy.initial(), cutReference)
+                && (double) (clock.getAsLong() - lastCut) / windowNanos < 4.0;
     }
 
     int inFlight() {

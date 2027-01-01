@@ -62,11 +62,18 @@ final class PaymentPriority {
     }
 
     boolean defer(ServerWebExchange exchange, int percent) {
-        if (percent >= 100 || exchange.getRequest().getMethod() != HttpMethod.POST) {
+        if (exchange.getRequest().getMethod() != HttpMethod.POST) {
             return false;
         }
         long id = authenticatedBuyer(exchange);
-        return id > 0 && Boolean.FALSE.equals(intake.get(id, ignored -> percentile.getAsInt() < percent));
+        if (id <= 0) {
+            return false;
+        }
+        if (percent >= 100) {
+            intake.put(id, Boolean.TRUE);
+            return false;
+        }
+        return Boolean.FALSE.equals(intake.get(id, ignored -> percentile.getAsInt() < percent));
     }
 
     private static long authenticatedBuyer(ServerWebExchange exchange) {
